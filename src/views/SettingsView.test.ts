@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
 import UwpLoopbackDialog from '../components/UwpLoopbackDialog.vue'
 import { createDemoBackend } from '../lib/demo'
+import { entryById } from '../lib/settings/catalog'
 import { createStore, STORE } from '../lib/store'
 import SettingsView from './SettingsView.vue'
 
@@ -203,6 +204,11 @@ describe('SettingsView & panes (T7)', () => {
       expect(engineCard.classes()).toContain('sgroup')
       expect(engineCard.classes()).not.toContain('card')
       expect(engineCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
+      // T9: independent editions display current kernel read-only without switchers or selected/unselected badges.
+      expect(engineCard.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(engineCard.find('[data-value="rust"]').exists()).toBe(false)
+      expect(engineCard.text()).not.toContain('已选择')
+      expect(engineCard.text()).not.toContain('未选择')
 
       // Picking a concrete log level uses setRuntimeLogLevel for live hot-switching.
       await wrapper.get('[data-testid="log-level-select"]').trigger('click')
@@ -410,6 +416,72 @@ describe('SettingsView & panes (T7)', () => {
     } finally {
       wrapper.unmount()
       store.stop()
+    }
+  })
+
+  it('renders KernelPane read-only for both Rust desktop and iOS editions and removes switch wording from catalog (T9)', async () => {
+    const kernelEntry = entryById('kernel-engine')
+    expect(kernelEntry).toBeDefined()
+    expect(kernelEntry?.description?.()).not.toContain('切换')
+    expect(kernelEntry?.keywords).not.toContain('切换')
+
+    const exitIpEntry = entryById('exit-ip')
+    expect(exitIpEntry?.description?.()).toContain('隐藏')
+
+    // Rust desktop edition shows only Rust kernel read-only without switcher or selection tags.
+    const rustBackend = createDemoBackend()
+    const baseApp = await rustBackend.appInfo()
+    rustBackend.appInfo = async () => ({ ...baseApp, edition: 'rust' })
+    const rustStore = createStore(rustBackend)
+    const rustWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: rustStore } },
+    })
+    try {
+      rustStore.start()
+      await flushPromises()
+      await rustWrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      const card = rustWrapper.get('[data-testid="engine-card"]')
+      expect(card.text()).toContain('Rust 内核')
+      expect(card.text()).not.toContain('Mihomo')
+      expect(card.text()).not.toContain('已选择')
+      expect(card.text()).not.toContain('未选择')
+      expect(card.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(card.find('[data-setting="kernel-engine"]').exists()).toBe(true)
+    } finally {
+      rustWrapper.unmount()
+      rustStore.stop()
+    }
+
+    // iOS edition shows current extension read-only with no switcher Segmented control.
+    const iosBackend = createDemoBackend({ os: 'ios' })
+    const iosApp = await iosBackend.appInfo()
+    iosBackend.appInfo = async () => ({ ...iosApp, platform: 'ios', edition: null })
+    iosBackend.iosEngines = async () => [
+      { engine: 'mihomo', installed: true, connected: false, version: 'v1', engineVersion: null, lastError: null },
+      { engine: 'rust', installed: true, connected: false, version: 'v1', engineVersion: null, lastError: null },
+    ]
+    const iosStore = createStore(iosBackend)
+    const iosWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: iosStore } },
+    })
+    try {
+      iosStore.start()
+      await flushPromises()
+      await iosWrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      const iosCard = iosWrapper.get('[data-testid="ios-vpn-card"]')
+      expect(iosCard.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(iosCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
+      expect(iosCard.findAll('.srow-title').map((el) => el.text())).toContain('Mihomo')
+      expect(iosCard.findAll('.srow-title').map((el) => el.text())).not.toContain('Rust')
+    } finally {
+      iosWrapper.unmount()
+      iosStore.stop()
     }
   })
 })

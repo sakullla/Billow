@@ -3576,7 +3576,6 @@ enum BackendAction {
     SystemProxy,
     Tun,
     Mode(String),
-    Engine(String),
     Profile(String),
     Node { group: String, node: String },
     TestAll,
@@ -3595,7 +3594,6 @@ impl BackendAction {
             TrayCommand::SystemProxy => Self::SystemProxy,
             TrayCommand::Tun => Self::Tun,
             TrayCommand::Mode(mode) => Self::Mode(mode),
-            TrayCommand::Engine(id) => Self::Engine(id),
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
             TrayCommand::TestAll => Self::TestAll,
@@ -3891,7 +3889,6 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
             set_tun_enabled(app.clone(), !on)
         }
         BackendAction::Mode(mode) => Ok(set_outbound_mode(app.clone(), mode)),
-        BackendAction::Engine(id) => switch_engine_now(app, Engine::parse(&id)?),
         BackendAction::Profile(id) => Ok(enable_profile(app.clone(), id)),
         BackendAction::Node { group, node } => Ok(select_profile_node(app.clone(), group, node)),
         BackendAction::Show
@@ -3969,26 +3966,120 @@ fn macos_tray_speed_active(show_tray_speed: bool, connected: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_TRAY_SPEED_WIDTH: f64 = 124.0;
+
+#[cfg(target_os = "macos")]
+const MACOS_TRAY_SPEED_FONT_SIZE: f64 = 11.5;
+
+#[cfg(target_os = "macos")]
+struct MacosTrayTitleState {
+    title: Option<String>,
+    fixed_layout: bool,
+}
+
+#[cfg(target_os = "macos")]
 static MACOS_TRAY_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
-static LAST_TRAY_TITLE: Mutex<Option<String>> = Mutex::new(None);
+static LAST_TRAY_TITLE: Mutex<MacosTrayTitleState> = Mutex::new(MacosTrayTitleState {
+    title: None,
+    fixed_layout: false,
+});
 
 #[cfg(target_os = "macos")]
 static LAST_TRAY_SPEED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
-fn clear_macos_tray_title(app: &AppHandle) {
-    let mut guard = LAST_TRAY_TITLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.take().is_some() {
-        if let Some(tray) = app.tray_by_id("billow") {
-            let _ = tray.set_title(None::<&str>);
+fn configure_macos_tray_speed_layout(tray: &tauri::tray::TrayIcon, fixed: bool) {
+    let _ = tray.with_inner_tray_icon(move |inner| {
+        if fixed
+            && !macos_tray_speed_active(
+                SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+                TRAY_CONNECTED.load(Ordering::Relaxed),
+            )
+        {
+            return;
         }
+        let Some(status_item) = inner.ns_status_item() else {
+            return;
+        };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        use objc2_app_kit::{
+            NSFont, NSFontWeightMedium, NSLineBreakMode, NSVariableStatusItemLength,
+        };
+        if fixed {
+            status_item.setLength(MACOS_TRAY_SPEED_WIDTH);
+            if let Some(button) = status_item.button(mtm) {
+                // SAFETY: `NSFontWeightMedium` is an AppKit extern constant initialized by the framework.
+                let weight = unsafe { NSFontWeightMedium };
+                let font = NSFont::monospacedSystemFontOfSize_weight(
+                    MACOS_TRAY_SPEED_FONT_SIZE,
+                    weight,
+                );
+                button.setFont(Some(&font));
+                button.setUsesSingleLineMode(true);
+                button.setLineBreakMode(NSLineBreakMode::ByClipping);
+            }
+        } else {
+            if let Some(button) = status_item.button(mtm) {
+                let default_font = NSFont::menuBarFontOfSize(0.0);
+                button.setFont(Some(&default_font));
+                button.setUsesSingleLineMode(false);
+            }
+            status_item.setLength(NSVariableStatusItemLength);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_tray_title_fast(tray: &tauri::tray::TrayIcon, title: &str) {
+    let text = title.to_string();
+    let _ = tray.with_inner_tray_icon(move |inner| {
+        if !macos_tray_speed_active(
+            SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+            TRAY_CONNECTED.load(Ordering::Relaxed),
+        ) {
+            return;
+        }
+        let Some(status_item) = inner.ns_status_item() else {
+            return;
+        };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(button) = status_item.button(mtm) {
+            let ns_title = objc2_foundation::NSString::from_str(&text);
+            button.setTitle(&ns_title);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn reset_macos_tray_ui(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("billow") {
+        configure_macos_tray_speed_layout(&tray, false);
+        let _ = tray.set_title(None::<&str>);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_tray_title(app: &AppHandle) {
+    let need_clear = {
+        let mut guard = LAST_TRAY_TITLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let had_title = guard.title.take().is_some();
+        let had_layout = guard.fixed_layout;
+        guard.fixed_layout = false;
+        had_title || had_layout
+    };
     if let Ok(mut ts) = LAST_TRAY_SPEED_AT.lock() {
         *ts = None;
+    }
+    if need_clear {
+        reset_macos_tray_ui(app);
     }
 }
 
@@ -4019,27 +4110,54 @@ pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
         *ts = Some(now);
     }
     let formatted = tray::format_tray_speed(up, down);
-    let mut guard = LAST_TRAY_TITLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Re-check under the title lock so a concurrent disconnect/clear cannot be overwritten.
-    if !macos_tray_speed_active(
-        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
-        TRAY_CONNECTED.load(Ordering::Relaxed),
-    ) {
-        if guard.take().is_some() {
-            if let Some(tray) = app.tray_by_id("billow") {
-                let _ = tray.set_title(None::<&str>);
+    let first_activation = {
+        let mut guard = LAST_TRAY_TITLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check under the title lock so a concurrent disconnect/clear cannot be overwritten.
+        if !macos_tray_speed_active(
+            SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+            TRAY_CONNECTED.load(Ordering::Relaxed),
+        ) {
+            let need_clear = guard.title.take().is_some() || guard.fixed_layout;
+            guard.fixed_layout = false;
+            drop(guard);
+            if need_clear {
+                reset_macos_tray_ui(&app);
             }
+            return;
         }
-        return;
-    }
-    if guard.as_deref() == Some(formatted.as_str()) {
-        return;
-    }
+        if guard.fixed_layout && guard.title.as_deref() == Some(formatted.as_str()) {
+            return;
+        }
+        let first_activation = !guard.fixed_layout;
+        guard.fixed_layout = true;
+        guard.title = Some(formatted.clone());
+        first_activation
+    };
     if let Some(tray) = app.tray_by_id("billow") {
-        let _ = tray.set_title(Some(&formatted));
-        *guard = Some(formatted);
+        if first_activation {
+            // Lock fixed width & monospaced font once, then call `tray.set_title` once so
+            // `TaoTrayTarget` syncs its clickable hit area to the fixed width.
+            configure_macos_tray_speed_layout(&tray, true);
+            if macos_tray_speed_active(
+                SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+                TRAY_CONNECTED.load(Ordering::Relaxed),
+            ) {
+                let _ = tray.set_title(Some(&formatted));
+            }
+            if !macos_tray_speed_active(
+                SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+                TRAY_CONNECTED.load(Ordering::Relaxed),
+            ) {
+                clear_macos_tray_title(&app);
+                reset_macos_tray_ui(&app);
+            }
+        } else {
+            // Steady-state updates only mutate `NSStatusBarButton.title`, skipping
+            // `tray_target.update_dimensions()` and width recalculations to eliminate drift/flicker.
+            set_macos_tray_title_fast(&tray, &formatted);
+        }
     }
 }
 

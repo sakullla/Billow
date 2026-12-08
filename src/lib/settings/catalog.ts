@@ -262,7 +262,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'dns-flush', tab: 'dns', title: () => tr('清除 DNS 缓存'), keywords: 'flush dns cache 缓存' },
   { id: 'dns-query', tab: 'dns', title: () => tr('DNS 查询'), keywords: 'lookup resolve nslookup dig 查询' },
   // 内核
-  { id: 'kernel-engine', tab: 'kernel', title: () => tr('内核引擎'), description: () => tr('Mihomo 与 Rust 内核状态与切换'), keywords: 'engine kernel mihomo rust extension 引擎 内核 切换 扩展' },
+  { id: 'kernel-engine', tab: 'kernel', title: () => tr('内核引擎'), description: () => tr('查看当前发行版内核与运行状态'), keywords: 'engine kernel mihomo rust extension 引擎 内核 状态 扩展' },
   { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), keywords: 'channel stable preview alpha 预览', when: mihomoKernelManageable },
   { id: 'kernel-update', tab: 'kernel', title: () => tr('检查更新'), keywords: 'kernel update mihomo 内核 更新', when: mihomoKernelManageable },
   { id: 'log-level', tab: 'kernel', title: () => tr('日志级别'), keywords: 'log-level debug info warning error silent 日志 静默' },
@@ -278,7 +278,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), keywords: 'reset follow 恢复 覆盖' },
   // 通用（首页与统计）
-  { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), description: () => tr('关闭时仍可在首页手动点击检测当前出口 IP'), keywords: 'exit ip manual 出口 手动 ip.sb ipinfo' },
+  { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), description: () => tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏'), keywords: 'exit ip 出口 ip.sb ipinfo' },
   { id: 'traffic-history', tab: 'general', title: () => tr('流量历史'), keywords: 'traffic history stats usage export csv json 流量 统计 导出' },
   // 备份与同步
   { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password 备份 导出 导入 恢复 加密 口令' },

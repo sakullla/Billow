@@ -38,6 +38,7 @@ const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const connected = store.connected
+const trafficHistoryEnabled = computed(() => Boolean(store.app.value?.traffic_history))
 const desktop = computed(() => !store.isAndroid.value && !store.isIos.value)
 const profile = computed(() => store.current.value)
 const activeProfileLabel = computed(
@@ -654,16 +655,16 @@ onBeforeUnmount(() => {
           </span>
           <div class="hero-pills-right">
             <button
+              v-if="trafficHistoryEnabled && !snap.connected"
               type="button"
               class="hero-stats-btn"
-              :class="{ 'icon-only': snap.connected }"
               :title="t('settings.traffic.viewButton')"
               :aria-label="t('settings.traffic.viewButton')"
               data-testid="home-traffic-stats"
               @click="store.openTrafficStats()"
             >
               <Icon name="activity" :size="13" />
-              <span :class="{ 'sr-only': snap.connected }">{{ t('traffic.viewStats') }}</span>
+              <span>{{ t('traffic.viewStats') }}</span>
             </button>
             <button
               v-if="desktop && snap.mixed_port"
@@ -826,8 +827,8 @@ onBeforeUnmount(() => {
                 :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
                 hide-legend
               >
-                <!-- History lives one click away from the live chart, even before recording is turned on (R43, R8). -->
-                <template #head-end>
+                <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
+                <template v-if="trafficHistoryEnabled" #head-end>
                   <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats()">
                     {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
                   </button>
@@ -1066,14 +1067,11 @@ onBeforeUnmount(() => {
             <p v-else class="empty-line muted">{{ tr('还没有启用配置，去配置页选择一份') }}</p>
           </section>
 
-          <!-- Exit IP (R40, R5): always shown while connected (on-demand when auto-query is off), or when auto-query is enabled. -->
+          <!-- Exit IP (R40, R4): only shown on Home when auto exit IP lookup is enabled. -->
           <section
-            v-if="snap.connected || store.autoExitIp.value"
+            v-if="store.autoExitIp.value"
             class="card exit-ip-card"
-            :class="{
-              stale: store.exitIpStale.value,
-              'on-demand': snap.connected && !store.autoExitIp.value && !store.exitIp.value,
-            }"
+            :class="{ stale: store.exitIpStale.value }"
             data-testid="exit-ip-card"
           >
             <header class="card-head">
@@ -1132,13 +1130,6 @@ onBeforeUnmount(() => {
             <p v-if="store.exitIp.value" class="muted small exit-ip-meta" data-testid="exit-ip-meta">
               {{ t('exitIp.meta', { service: store.exitIp.value.service, time: formatClock(store.exitIp.value.time_ms) }) }}
             </p>
-            <p
-              v-if="snap.connected && !store.exitIp.value && !store.autoExitIp.value"
-              class="muted small exit-ip-on-demand-hint"
-              data-testid="exit-ip-on-demand-hint"
-            >
-              {{ t('exitIp.onDemandHint') }}
-            </p>
             <p v-if="store.exitIpError.value" class="field-error small exit-ip-note" role="alert" data-testid="exit-ip-error">
               <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
             </p>
@@ -1161,9 +1152,7 @@ onBeforeUnmount(() => {
                   ? t('exitIp.querying')
                   : store.exitIpError.value
                     ? t('exitIp.retry')
-                    : !store.autoExitIp.value
-                      ? t('exitIp.detect')
-                      : t('exitIp.query')
+                    : t('exitIp.query')
               }}
             </button>
           </section>
@@ -1465,12 +1454,6 @@ onBeforeUnmount(() => {
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
-.hero-stats-btn.icon-only {
-  width: 28px;
-  padding: 0;
-  justify-content: center;
-}
-
 .hero-stats-btn .icon {
   flex: none;
   color: var(--text-3);
@@ -1491,24 +1474,11 @@ onBeforeUnmount(() => {
   padding: 0 8px;
 }
 
-:global(.compact .hero-stats-btn.icon-only) {
-  padding: 0;
-}
-
 .exit-ip-auto-chip {
   height: 24px;
   padding: 0 8px;
   font-size: 11px;
   border-radius: var(--radius-pill);
-}
-
-.exit-ip-card.on-demand .card-head {
-  margin-bottom: 6px;
-}
-
-.exit-ip-on-demand-hint {
-  margin: 0;
-  line-height: 1.45;
 }
 
 .exit-ip-result {

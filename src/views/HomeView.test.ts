@@ -39,33 +39,50 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('HomeView on-demand Exit IP (R5) & explicit Traffic Stats entry (R8)', () => {
-  it('shows an explicit traffic stats button even when disconnected with recording off and opens the dialog', async () => {
+describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () => {
+  it('hides traffic stats entries while traffic_history is off and shows a single non-duplicated entry when enabled', async () => {
     const { wrapper, store } = await mountHome()
 
     expect(store.connected.value).toBe(false)
     expect(store.app.value?.traffic_history).toBe(false)
 
-    const statsBtn = wrapper.find('[data-testid="home-traffic-stats"]')
-    expect(statsBtn.exists()).toBe(true)
-    expect(statsBtn.text()).toContain('流量统计')
+    // Recording off + disconnected: no Home traffic stats entry.
+    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
 
-    await statsBtn.trigger('click')
-    await flushPromises()
-    expect(store.trafficStatsOpen.value).toBe(true)
-    expect(document.querySelector('[data-testid="traffic-off"]')).not.toBeNull()
-
-    // Also keeps the chart-level entry visible once connected even while recording is off.
-    store.trafficStatsOpen.value = false
-    await flushPromises()
+    // Recording off + connected: still no topbar or chart-header stats entry.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
-    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
+
+    // Recording on + connected: only the chart header entry renders (no topbar duplicate).
+    await store.setTrafficRecording(true)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
+    const chartBtn = wrapper.find('[data-testid="open-traffic-stats"]')
+    expect(chartBtn.exists()).toBe(true)
+    await chartBtn.trigger('click')
+    await flushPromises()
+    expect(store.trafficStatsOpen.value).toBe(true)
+    store.trafficStatsOpen.value = false
+    await flushPromises()
+
+    // Recording on + disconnected: topbar entry appears and opens the dialog.
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(800)
+    expect(store.connected.value).toBe(false)
+    const topBtn = wrapper.find('[data-testid="home-traffic-stats"]')
+    expect(topBtn.exists()).toBe(true)
+    expect(topBtn.text()).toContain('流量统计')
+    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
+    await topBtn.trigger('click')
+    await flushPromises()
+    expect(store.trafficStatsOpen.value).toBe(true)
   })
 
-  it('always renders the Exit IP card when connected with auto-query off, checks manually on click, and marks stale on switches without background requests', async () => {
+  it('hides the Exit IP card when auto_exit_ip is off and shows/auto-queries it only when enabled', async () => {
     const { wrapper, store, backend } = await mountHome()
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
@@ -74,60 +91,64 @@ describe('HomeView on-demand Exit IP (R5) & explicit Traffic Stats entry (R8)', 
     expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // Connect -> card appears in on-demand state with zero background requests.
+    // Connect with auto-query off -> card stays hidden with zero background requests.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
+    expect(store.connected.value).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
     expect(exitSpy).not.toHaveBeenCalled()
 
+    // Enabling auto_exit_ip reveals the card and triggers lookup while connected.
+    await store.setAutoExitIp(true)
+    await settle(600)
     const card = () => wrapper.find('[data-testid="exit-ip-card"]')
     expect(card().exists()).toBe(true)
-    expect(card().classes()).toContain('on-demand')
-    expect(card().find('[data-testid="exit-ip-on-demand-hint"]').exists()).toBe(true)
-    const detectBtn = card().find('[data-testid="exit-ip-query"]')
-    expect(detectBtn.exists()).toBe(true)
-    expect(detectBtn.text()).toContain('检测出口 IP')
-    expect(detectBtn.attributes('disabled')).toBeUndefined()
-
-    // Manual click performs a single check and renders the exit IP result.
-    await detectBtn.trigger('click')
-    await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
     expect(card().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
     expect(card().find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
 
-    // Switching node or mode marks the result stale without firing any automatic request.
-    void store.selectNode('节点选择', '日本 01')
-    await settle(800)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(card().find('[data-testid="exit-ip-stale"]').exists()).toBe(true)
-    expect(card().find('[data-testid="exit-ip-stale"]').text()).toContain('可能已变化')
-
-    // Manual refresh re-checks and clears the stale marker; failure retains the previous IP.
+    // Manual refresh handles failure by keeping previous IP, then recovers on retry.
     exitSpy.mockRejectedValueOnce(new Error('出口 IP 查询超时'))
     await card().find('[data-testid="exit-ip-refresh"]').trigger('click')
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(2)
     expect(card().find('[data-testid="exit-ip-error"]').text()).toContain('出口 IP 查询超时')
     expect(card().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
-    expect(card().find('[data-testid="exit-ip-stale"]').exists()).toBe(true)
 
     await card().find('[data-testid="exit-ip-refresh"]').trigger('click')
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(3)
     expect(card().find('[data-testid="exit-ip-error"]').exists()).toBe(false)
-    expect(card().find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
+
+    // Disconnecting keeps the card visible with an offline note while auto_exit_ip stays enabled.
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(800)
+    expect(store.connected.value).toBe(false)
+    expect(card().exists()).toBe(true)
+    expect(card().find('[data-testid="exit-ip-offline"]').exists()).toBe(true)
+
+    // Turning auto_exit_ip off hides the card again.
+    await store.setAutoExitIp(false)
+    await flushPromises()
+    expect(card().exists()).toBe(false)
   })
 
-  it('renders localized English labels for on-demand Exit IP and Traffic Stats', async () => {
-    const { wrapper } = await mountHome({ systemLocale: 'en' })
+  it('renders localized English labels for Exit IP and Traffic Stats when enabled', async () => {
+    const { wrapper, store } = await mountHome({ systemLocale: 'en' })
+    await store.setTrafficRecording(true)
+    await store.setAutoExitIp(true)
+    await flushPromises()
+
     expect(wrapper.find('[data-testid="home-traffic-stats"]').text()).toContain('Traffic stats')
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
 
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
+    expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(true)
     const card = wrapper.find('[data-testid="exit-ip-card"]')
     expect(card.exists()).toBe(true)
-    expect(card.find('[data-testid="exit-ip-query"]').text()).toContain('Detect exit IP')
-    expect(card.find('[data-testid="exit-ip-on-demand-hint"]').text()).toContain('no background requests')
+    expect(card.find('[data-testid="exit-ip-refresh"]').exists()).toBe(true)
   })
 })
 
@@ -314,16 +335,17 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     expect(ios.wrapper.find('[data-testid="connect-spinner"]').exists()).toBe(true)
 
     const { wrapper, store } = await mountHome()
+    await store.setAutoExitIp(true)
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
 
     const autoToggle = wrapper.find('[data-testid="exit-ip-auto-toggle"]')
     expect(autoToggle.exists()).toBe(true)
-    expect(autoToggle.attributes('aria-pressed')).toBe('false')
+    expect(autoToggle.attributes('aria-pressed')).toBe('true')
     await autoToggle.trigger('click')
     await settle(300)
-    expect(store.autoExitIp.value).toBe(true)
-    expect(autoToggle.attributes('aria-pressed')).toBe('true')
+    expect(store.autoExitIp.value).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
 
     // TrafficChart supports pointerdown for touch inspection.
     store.trafficSamples.value = 10
