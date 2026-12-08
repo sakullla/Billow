@@ -80,6 +80,8 @@ export interface NodeTestEvent {
   failed: boolean
   tested: number
   total: number
+  /** Backend test run sequence number used to discard late events from cancelled/prior runs (R3). */
+  run_id?: number | null
 }
 
 /** Everything the UI can ask of the Rust side. Each mutating call returns the fresh snapshot. */
@@ -197,7 +199,11 @@ export interface Backend {
   testGroup(group: string): Promise<Snapshot>
   testAll(): Promise<Snapshot>
   testNode(node: string): Promise<Snapshot>
-  /** Subscribes to per-node progress while `testAll` runs. Returns an unsubscribe callback. */
+  /** Retest only currently failed/timed-out nodes globally or inside one group (R3). */
+  testFailedNodes(group?: string | null): Promise<Snapshot>
+  /** Cancel any in-flight node latency test; returns true when an active test was signalled (R3). */
+  cancelNodeTest(): Promise<boolean>
+  /** Subscribes to per-node progress while a node test runs. Returns an unsubscribe callback. */
   onNodeTest(handler: (event: NodeTestEvent) => void): Promise<() => void>
 
   closeConnection(id: string | null): Promise<Snapshot>
@@ -284,12 +290,17 @@ export function normalizeNodeTest(raw: unknown): NodeTestEvent {
   const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   const delay =
     typeof value.delay === 'number' && Number.isFinite(value.delay) ? value.delay : null
+  const runId =
+    typeof value.run_id === 'number' && Number.isFinite(value.run_id) && value.run_id >= 0
+      ? value.run_id
+      : null
   return {
     node: typeof value.node === 'string' ? value.node : '',
     delay,
     failed: Boolean(value.failed),
     tested: typeof value.tested === 'number' ? value.tested : 0,
     total: typeof value.total === 'number' ? value.total : 0,
+    run_id: runId,
   }
 }
 
@@ -345,11 +356,17 @@ export function normalizeRemoteBackupDetail(raw: unknown): RemoteBackupDetail {
 
 export function normalizeRemoteBackup(raw: unknown): RemoteBackup {
   const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const name = typeof value.name === 'string' ? value.name : ''
+  const encrypted =
+    typeof value.encrypted === 'boolean'
+      ? value.encrypted
+      : name.startsWith('billow-backup-enc-')
   return {
-    name: typeof value.name === 'string' ? value.name : '',
+    name,
     device: typeof value.device === 'string' ? value.device : '',
     modified: typeof value.modified === 'string' ? value.modified : null,
     size: typeof value.size === 'number' && Number.isFinite(value.size) ? value.size : null,
+    encrypted,
   }
 }
 
@@ -540,6 +557,8 @@ function createTauriBackend(): Backend {
     testGroup: (group) => snap('test_profile_group', { group }),
     testAll: () => snap('test_all_nodes'),
     testNode: (node) => snap('test_node', { node }),
+    testFailedNodes: (group) => snap('test_failed_nodes', { group: group ?? null }),
+    cancelNodeTest: async () => Boolean(await call<unknown>('cancel_node_test')),
     async onNodeTest(handler) {
       const { listen } = await import('@tauri-apps/api/event')
       return listen<unknown>('node-test', (event) => handler(normalizeNodeTest(event.payload)))

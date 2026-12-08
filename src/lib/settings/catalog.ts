@@ -1,5 +1,6 @@
 import { tr } from '../i18n'
 import type { SettingsTab } from '../store'
+import type { KernelEngine } from '../types'
 
 /**
  * Settings information architecture (v3): categories follow what the user is
@@ -18,6 +19,14 @@ export interface PlatformContext {
   windows: boolean
   linux: boolean
   mac: boolean
+  /** Compact/mobile viewport (< 760px); hides desktop-only sections such as keyboard shortcuts. */
+  compact?: boolean
+  /** Single-engine distribution (`mihomo` | `rust`) or `null`/undefined for dual-engine builds. */
+  edition?: KernelEngine | null
+  /** Whether OS login-item autostart is supported (`app.autostart != null`); undefined assumes true on desktop. */
+  autostartAvailable?: boolean
+  /** Whether debug log level is currently active (gates `/debug/gc`); undefined keeps it searchable with prerequisite hint. */
+  debugLogging?: boolean
 }
 
 /** A settings page the user picks in the menu. It shows one or more panes. */
@@ -98,6 +107,13 @@ export function categoryOf(tab: SettingsTab): SettingsCategory {
     SETTINGS_CATEGORIES.find((category) => category.id === tab || category.panes.includes(tab)) ?? SETTINGS_CATEGORIES[0]!
   )
 }
+export interface SettingsEntryDependency {
+  /** Prerequisite `data-setting` id to highlight when the target row is conditionally hidden. */
+  setting: string
+  /** User-facing guidance explaining how to reveal the target row. */
+  hint: () => string
+}
+
 export interface SettingsEntry {
   /** Rendered as `data-setting` on the row. */
   id: string
@@ -107,33 +123,60 @@ export interface SettingsEntry {
   /** Extra search terms: mihomo keys and English words, so both audiences find it. */
   keywords?: string
   when?: (ctx: PlatformContext) => boolean
+  /** Prerequisite toggle or mode when this row is conditionally hidden inside its pane (R7). */
+  requires?: SettingsEntryDependency
 }
 
-const windows = (ctx: PlatformContext) => ctx.windows
-const mac = (ctx: PlatformContext) => ctx.mac
+const windowsTakeover = (ctx: PlatformContext) => desktopTakeover(ctx) && ctx.windows
+const mac = (ctx: PlatformContext) => desktop(ctx) && ctx.mac
 const linuxTakeover = (ctx: PlatformContext) => desktopTakeover(ctx) && ctx.linux
+const notCompact = (ctx: PlatformContext) => !ctx.compact
+const autostartSupported = (ctx: PlatformContext) => desktop(ctx) && ctx.autostartAvailable !== false
+const mihomoKernelManageable = (ctx: PlatformContext) => !ctx.ios && ctx.edition !== 'rust'
+const debugLogEnabled = (ctx: PlatformContext) => ctx.debugLogging !== false
 
 export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 通用
   { id: 'theme', tab: 'general', title: () => tr('主题'), description: () => tr('浅色、深色或跟随系统'), keywords: 'theme dark light 深色 浅色 外观' },
   { id: 'palette', tab: 'general', title: () => tr('配色方案'), description: () => tr('碧潮、晴空蓝、星夜靛、暖砂陶、绯莓、墨韵'), keywords: 'palette color scheme accent 配色 颜色 外观 碧潮 晴空蓝 星夜靛 暖砂陶 绯莓 墨韵' },
   { id: 'language', tab: 'general', title: () => tr('界面语言'), keywords: 'language english 中文 语言' },
-  { id: 'shortcuts', tab: 'general', title: () => tr('键盘快捷键'), keywords: 'shortcut hotkey keyboard 快捷键 热键 全局' },
+  { id: 'shortcuts', tab: 'general', title: () => tr('键盘快捷键'), keywords: 'shortcut hotkey keyboard 快捷键 热键 全局', when: notCompact },
   { id: 'auto-connect', tab: 'general', title: () => tr('打开时自动启动内核'), keywords: 'auto connect start 自动连接' },
-  { id: 'autostart', tab: 'general', title: () => tr('开机自启'), keywords: 'autostart login boot 开机', when: desktop },
-  { id: 'silent-start', tab: 'general', title: () => tr('静默启动'), keywords: 'silent tray 托盘', when: desktop },
+  { id: 'autostart', tab: 'general', title: () => tr('开机自启'), keywords: 'autostart login boot 开机', when: autostartSupported },
+  {
+    id: 'silent-start',
+    tab: 'general',
+    title: () => tr('静默启动'),
+    keywords: 'silent tray 托盘',
+    when: autostartSupported,
+    requires: { setting: 'autostart', hint: () => tr('请先开启「开机自启」') },
+  },
   { id: 'close-to-tray', tab: 'general', title: () => tr('关闭时最小化到托盘'), keywords: 'tray close minimize 托盘', when: desktop },
-  { id: 'release-ui', tab: 'general', title: () => tr('关闭窗口时释放界面'), keywords: 'lightweight memory 轻量 内存', when: desktop },
+  {
+    id: 'release-ui',
+    tab: 'general',
+    title: () => tr('关闭窗口时释放界面'),
+    keywords: 'lightweight memory 轻量 内存',
+    when: desktop,
+    requires: { setting: 'close-to-tray', hint: () => tr('请先开启「关闭时最小化到托盘」') },
+  },
   { id: 'tray-speed', tab: 'general', title: () => tr('状态栏显示实时速率'), description: () => tr('连接后在 macOS 菜单栏显示简洁的实时下行与上行速率'), keywords: 'tray menu bar speed traffic macos 状态栏 菜单栏 速率 网速', when: mac },
   { id: 'custom-nodes', tab: 'general', title: () => tr('自建节点与落地'), description: () => tr('在配置页管理独立自建节点、链式代理与落地分流规则；关闭后隐藏入口并停止注入'), keywords: 'custom node chain landing 自建 节点 链式 落地 分流' },
   // 系统代理
   { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理', when: desktopTakeover },
   { id: 'proxy-guard', tab: 'proxy', title: () => tr('系统代理守卫'), description: () => tr('定期核查系统代理是否被外部修改并自动恢复'), keywords: 'system proxy guard protect restore 守卫 守护 保护 恢复', when: desktopTakeover },
   { id: 'proxy-mode', tab: 'proxy', title: () => tr('代理模式'), description: () => tr('手动或 PAC'), keywords: 'pac manual mode', when: desktopTakeover },
-  { id: 'pac-script', tab: 'proxy', title: () => tr('PAC 脚本'), keywords: 'pac script', when: desktopTakeover },
+  {
+    id: 'pac-script',
+    tab: 'proxy',
+    title: () => tr('PAC 脚本'),
+    keywords: 'pac script',
+    when: desktopTakeover,
+    requires: { setting: 'proxy-mode', hint: () => tr('请先将代理模式切换为 PAC') },
+  },
   { id: 'proxy-host', tab: 'proxy', title: () => tr('代理主机'), keywords: 'host 127.0.0.1', when: desktopTakeover },
   { id: 'proxy-bypass', tab: 'proxy', title: () => tr('代理绕过列表'), keywords: 'bypass exclude 绕过 直连 局域网', when: desktopTakeover },
-  { id: 'uwp', tab: 'proxy', title: () => tr('UWP 工具'), keywords: 'uwp loopback windows store 回环', when: windows },
+  { id: 'uwp', tab: 'proxy', title: () => tr('UWP 工具'), keywords: 'uwp loopback windows store 回环', when: windowsTakeover },
   // TUN
   { id: 'tun', tab: 'tun', title: () => tr('启用 TUN'), keywords: 'tun vpn 虚拟网卡', when: desktopTakeover },
   { id: 'tun-linux-auth', tab: 'tun', title: () => tr('Linux TUN 权限授权'), description: () => tr('检查 /dev/net/tun 与内核网络能力，支持图形授权或复制终端命令'), keywords: 'linux tun pkexec setcap getcap cap_net_admin 权限 授权 提权', when: linuxTakeover },
@@ -148,9 +191,16 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'tun-route-include', tab: 'tun', title: () => tr('只让这些地址走 TUN'), keywords: 'route-address', when: desktopTakeover },
   // 网络与端口
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
-  { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口' },
+  { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
   { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网' },
-  { id: 'lan-access', tab: 'network', title: () => tr('访问控制'), description: () => tr('访问认证与允许的设备'), keywords: 'authentication lan-allowed-ips password 密码 认证' },
+  {
+    id: 'lan-access',
+    tab: 'network',
+    title: () => tr('访问控制'),
+    description: () => tr('访问认证与允许的设备'),
+    keywords: 'authentication lan-allowed-ips password 密码 认证',
+    requires: { setting: 'allow-lan', hint: () => tr('请先开启「局域网连接」') },
+  },
   { id: 'ipv6', tab: 'network', title: () => 'IPv6', keywords: 'ipv6' },
   { id: 'tcp-concurrent', tab: 'network', title: () => tr('TCP 并发'), keywords: 'tcp-concurrent' },
   { id: 'keep-alive', tab: 'network', title: () => tr('TCP 保活'), keywords: 'keep-alive-interval 保活 省电', when: desktop },
@@ -160,7 +210,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'test-timeout', tab: 'behavior', title: () => tr('测速超时'), keywords: 'timeout 超时' },
   { id: 'unified-delay', tab: 'behavior', title: () => tr('统一延迟'), keywords: 'unified-delay 延迟' },
   { id: 'sniffer', tab: 'behavior', title: () => tr('域名嗅探'), keywords: 'sniffer sniff 嗅探' },
-  { id: 'sniffer-options', tab: 'behavior', title: () => tr('嗅探选项'), keywords: 'sniff ports force-domain skip-domain override-destination' },
+  {
+    id: 'sniffer-options',
+    tab: 'behavior',
+    title: () => tr('嗅探选项'),
+    keywords: 'sniff ports force-domain skip-domain override-destination',
+    requires: { setting: 'sniffer', hint: () => tr('请先开启「域名嗅探」') },
+  },
   { id: 'process-mode', tab: 'behavior', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktop },
   { id: 'subscription-ua', tab: 'behavior', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
   // DNS
@@ -177,9 +233,27 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'dns-use-hosts', tab: 'dns', title: () => tr('使用 hosts'), keywords: 'use-hosts hosts' },
   { id: 'dns-system-hosts', tab: 'dns', title: () => tr('读取系统 Hosts'), keywords: 'use-system-hosts hosts' },
   { id: 'dns-hosts', tab: 'dns', title: () => tr('自定义 Hosts'), keywords: 'hosts 映射' },
-  { id: 'dns-fake-ip-range', tab: 'dns', title: () => tr('Fake-IP 地址段'), keywords: 'fake-ip-range' },
-  { id: 'dns-filter-mode', tab: 'dns', title: () => tr('过滤列表模式'), keywords: 'fake-ip-filter-mode blacklist whitelist' },
-  { id: 'dns-fake-ip-filter', tab: 'dns', title: () => tr('Fake-IP 过滤'), keywords: 'fake-ip-filter' },
+  {
+    id: 'dns-fake-ip-range',
+    tab: 'dns',
+    title: () => tr('Fake-IP 地址段'),
+    keywords: 'fake-ip-range',
+    requires: { setting: 'dns-mode', hint: () => tr('请先将域名映射模式切换为 Fake-IP') },
+  },
+  {
+    id: 'dns-filter-mode',
+    tab: 'dns',
+    title: () => tr('过滤列表模式'),
+    keywords: 'fake-ip-filter-mode blacklist whitelist',
+    requires: { setting: 'dns-mode', hint: () => tr('请先将域名映射模式切换为 Fake-IP') },
+  },
+  {
+    id: 'dns-fake-ip-filter',
+    tab: 'dns',
+    title: () => tr('Fake-IP 过滤'),
+    keywords: 'fake-ip-filter',
+    requires: { setting: 'dns-mode', hint: () => tr('请先将域名映射模式切换为 Fake-IP') },
+  },
   { id: 'dns-listen', tab: 'dns', title: () => tr('DNS 监听地址'), keywords: 'listen 53 1053' },
   { id: 'dns-ipv6', tab: 'dns', title: () => tr('IPv6 解析'), keywords: 'ipv6 aaaa' },
   { id: 'dns-prefer-h3', tab: 'dns', title: () => tr('DoH 优先 HTTP/3'), keywords: 'prefer-h3 quic' },
@@ -188,12 +262,20 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'dns-flush', tab: 'dns', title: () => tr('清除 DNS 缓存'), keywords: 'flush dns cache 缓存' },
   { id: 'dns-query', tab: 'dns', title: () => tr('DNS 查询'), keywords: 'lookup resolve nslookup dig 查询' },
   // 内核
-  { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), keywords: 'channel stable preview alpha 预览' },
-  { id: 'kernel-update', tab: 'kernel', title: () => tr('检查更新'), keywords: 'kernel update mihomo 内核 更新' },
+  { id: 'kernel-engine', tab: 'kernel', title: () => tr('内核引擎'), description: () => tr('Mihomo 与 Rust 内核状态与切换'), keywords: 'engine kernel mihomo rust extension 引擎 内核 切换 扩展' },
+  { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), keywords: 'channel stable preview alpha 预览', when: mihomoKernelManageable },
+  { id: 'kernel-update', tab: 'kernel', title: () => tr('检查更新'), keywords: 'kernel update mihomo 内核 更新', when: mihomoKernelManageable },
   { id: 'log-level', tab: 'kernel', title: () => tr('日志级别'), keywords: 'log-level debug info warning error silent 日志 静默' },
   { id: 'effective-config', tab: 'kernel', title: () => tr('生效配置'), keywords: 'config yaml effective 配置' },
   { id: 'kernel-restart', tab: 'kernel', title: () => tr('重启内核'), keywords: 'restart 重启' },
-  { id: 'kernel-gc', tab: 'kernel', title: () => tr('回收内存'), keywords: 'gc memory 内存' },
+  {
+    id: 'kernel-gc',
+    tab: 'kernel',
+    title: () => tr('回收内存'),
+    keywords: 'gc memory 内存',
+    when: debugLogEnabled,
+    requires: { setting: 'log-level', hint: () => tr('请先将日志级别切换为调试（debug）') },
+  },
   { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), keywords: 'reset follow 恢复 覆盖' },
   // 通用（首页与统计）
   { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), description: () => tr('关闭时仍可在首页手动点击检测当前出口 IP'), keywords: 'exit ip manual 出口 手动 ip.sb ipinfo' },
@@ -227,8 +309,13 @@ export function searchSettings(query: string, ctx: PlatformContext): SettingsEnt
   return scored.sort((a, b) => a.score - b.score).map((item) => item.entry)
 }
 
+/** Look up a single catalog entry by `data-setting` id. */
+export function entryById(id: string): SettingsEntry | undefined {
+  return SETTINGS_INDEX.find((item) => item.id === id)
+}
+
 /** Where the effective-config viewer and error banners send a mihomo key. */
 export function settingFor(id: string): { tab: CategoryId; id: string } | null {
-  const entry = SETTINGS_INDEX.find((item) => item.id === id)
+  const entry = entryById(id)
   return entry ? { tab: entry.tab, id: entry.id } : null
 }

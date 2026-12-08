@@ -1,6 +1,6 @@
 import { compareText } from './format'
 import { locale, tr } from './i18n'
-import type { NodeItem } from './types'
+import type { NodeGroup, NodeItem } from './types'
 
 /**
  * Shared pure utilities for proxy node region classification, per-group
@@ -400,6 +400,65 @@ export interface SortProxyNodesOptions<T extends Pick<NodeItem, 'name' | 'delay_
   /** Override to supply live in-memory delay/failure state instead of static snapshot fields. */
   getDelayState?: (node: T) => ProxyNodeDelayState
   compareName?: (a: string, b: string) => number
+  /**
+   * Optional frozen node order (captured before a batch latency test starts) so
+   * delay-sorted lists do not jump under the pointer while streamed results arrive (R3).
+   */
+  frozenOrder?: readonly string[] | ReadonlyMap<string, number> | null
+}
+
+/** Capture the current visual order of nodes as a name -> rank lookup map for anti-jump freezing (R3). */
+export function buildFrozenNodeOrder(
+  nodes: readonly (string | Pick<NodeItem, 'name'>)[],
+): ReadonlyMap<string, number> {
+  const order = new Map<string, number>()
+  nodes.forEach((item, index) => {
+    const name = typeof item === 'string' ? item : item.name
+    if (name && !order.has(name)) order.set(name, index)
+  })
+  return order
+}
+
+function toFrozenOrderMap(
+  frozenOrder?: readonly string[] | ReadonlyMap<string, number> | null,
+): ReadonlyMap<string, number> | null {
+  if (!frozenOrder) return null
+  if (frozenOrder instanceof Map || ('get' in frozenOrder && 'size' in frozenOrder)) {
+    return frozenOrder.size > 0 ? frozenOrder : null
+  }
+  return frozenOrder.length > 0 ? buildFrozenNodeOrder(frozenOrder) : null
+}
+
+/**
+ * Collect deduplicated failed (timed-out) leaf node names across all groups or one specific group,
+ * skipping nested policy-group references so counts match backend `test_failed_nodes` (R3).
+ */
+export function collectFailedNodeNames(
+  groups: readonly Pick<NodeGroup, 'name' | 'nodes'>[],
+  options: {
+    group?: string | null
+    testResults?: Readonly<Record<string, { delay: number | null; failed: boolean }>>
+  } = {},
+): string[] {
+  const groupNames = new Set(groups.map((item) => item.name))
+  const targetGroups = options.group
+    ? groups.filter((item) => item.name === options.group)
+    : groups
+  const results = options.testResults
+  const seen = new Set<string>()
+  const failed: string[] = []
+  for (const group of targetGroups) {
+    for (const node of group.nodes) {
+      if (groupNames.has(node.name) || seen.has(node.name)) continue
+      const live = results?.[node.name]
+      const isFailed = live ? live.failed : node.failed
+      if (isFailed) {
+        seen.add(node.name)
+        failed.push(node.name)
+      }
+    }
+  }
+  return failed
 }
 
 function toFavoriteSet(favorites?: ReadonlySet<string> | readonly string[]): ReadonlySet<string> | null {
@@ -420,12 +479,15 @@ function delaySortKey(state: ProxyNodeDelayState): number {
  * Stably sort proxy nodes with favorited nodes always pinned ahead of
  * non-favorited nodes, preserving the chosen sub-sort (`default`, `delay`, `name`)
  * inside each bucket and original index on ties.
+ * When `sort === 'delay'` and `frozenOrder` is supplied, preserves the frozen
+ * order inside each bucket so cards stay still while live latency results stream in.
  */
 export function sortProxyNodes<T extends Pick<NodeItem, 'name' | 'delay_ms' | 'failed'>>(
   nodes: readonly T[],
   options: SortProxyNodesOptions<T>,
 ): T[] {
   const favSet = toFavoriteSet(options.favorites)
+  const frozenMap = options.sort === 'delay' ? toFrozenOrderMap(options.frozenOrder) : null
   if (options.sort === 'default' && !favSet) {
     return nodes.slice()
   }
@@ -437,7 +499,11 @@ export function sortProxyNodes<T extends Pick<NodeItem, 'name' | 'delay_ms' | 'f
     node,
     index,
     favorite: favSet ? favSet.has(node.name) : false,
-    delayKey: options.sort === 'delay' ? delaySortKey(getState ? getState(node) : node) : 0,
+    frozenRank: frozenMap ? (frozenMap.get(node.name) ?? Number.MAX_SAFE_INTEGER) : 0,
+    delayKey:
+      options.sort === 'delay' && !frozenMap
+        ? delaySortKey(getState ? getState(node) : node)
+        : 0,
   }))
 
   indexed.sort((a, b) => {
@@ -446,6 +512,9 @@ export function sortProxyNodes<T extends Pick<NodeItem, 'name' | 'delay_ms' | 'f
       return nameCompare(a.node.name, b.node.name) || a.index - b.index
     }
     if (options.sort === 'delay') {
+      if (frozenMap) {
+        return a.frozenRank - b.frozenRank || a.index - b.index
+      }
       return a.delayKey - b.delayKey || a.index - b.index
     }
     return a.index - b.index

@@ -944,6 +944,8 @@ export interface RemoteBackup {
   /** Server `getlastmodified` text, shown as is. */
   modified: string | null
   size: number | null
+  /** Whether the remote file name indicates an encrypted v2 backup (R7). */
+  encrypted: boolean
 }
 
 /** WebDAV account and whether this session's connection test succeeded (R38). */
