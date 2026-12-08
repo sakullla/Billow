@@ -136,6 +136,8 @@ function sheetOptionElement(index = activeIndex.value): HTMLElement | null {
 }
 
 function resolveSheetInitialFocus(): HTMLElement | null | undefined {
+  const coarsePointer = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true
+  if (coarsePointer) return undefined
   if (searchable.value && sheetSearchRef.value) return sheetSearchRef.value
   return sheetOptionElement(activeIndex.value) ?? undefined
 }
@@ -240,7 +242,10 @@ function onSheetKeydown(event: KeyboardEvent) {
     event.preventDefault()
     activeIndex.value = Math.max(0, count - 1)
     void nextTick(focusSheetOption)
-  } else if (event.key === 'Enter') {
+  } else if (
+    event.key === 'Enter' &&
+    (inSearch || (event.target instanceof Element && event.target.matches('[role="option"]')))
+  ) {
     event.preventDefault()
     const picked = visibleOptions.value[activeIndex.value]
     if (picked) choose(picked)

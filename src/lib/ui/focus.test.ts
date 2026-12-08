@@ -121,4 +121,86 @@ describe('focus utilities', () => {
     first.unmount()
     expect(shell.hasAttribute('inert')).toBe(false)
   })
+
+  it('restores focus to the originating trigger even when stacked traps unmount parent-first', async () => {
+    const app = document.createElement('div')
+    const trigger = document.createElement('button')
+    trigger.id = 'open-parent'
+    app.appendChild(trigger)
+    document.body.appendChild(app)
+    trigger.focus()
+    expect(document.activeElement).toBe(trigger)
+
+    const createDialog = (btnId: string) =>
+      defineComponent({
+        setup() {
+          const panel = ref<HTMLElement | null>(null)
+          useFocusTrap(() => panel.value)
+          return () =>
+            h('div', { class: 'overlay' }, [
+              h('section', { ref: panel, role: 'dialog' }, [
+                h('button', { id: btnId }, btnId),
+              ]),
+            ])
+        },
+      })
+
+    const parent = mount(createDialog('parent-btn'), { attachTo: document.body })
+    await nextTick()
+    expect(document.activeElement?.id).toBe('parent-btn')
+
+    const child = mount(createDialog('child-btn'), { attachTo: document.body })
+    await nextTick()
+    expect(document.activeElement?.id).toBe('child-btn')
+
+    // Simulate closing both dialogs in the same tick where parent unmounts before child.
+    parent.unmount()
+    child.unmount()
+    expect(document.activeElement).toBe(trigger)
+    expect(app.hasAttribute('inert')).toBe(false)
+  })
+
+  it('preserves an independent external trigger on the upper trap when a lower trap closes', async () => {
+    const app = document.createElement('div')
+    const shell = document.createElement('div')
+    const firstTrigger = document.createElement('button')
+    firstTrigger.id = 'trigger-a'
+    shell.appendChild(firstTrigger)
+    const toastLayer = document.createElement('div')
+    toastLayer.setAttribute('data-toast-layer', '')
+    const secondTrigger = document.createElement('button')
+    secondTrigger.id = 'trigger-b'
+    toastLayer.appendChild(secondTrigger)
+    app.appendChild(shell)
+    app.appendChild(toastLayer)
+    document.body.appendChild(app)
+
+    const createDialog = (btnId: string) =>
+      defineComponent({
+        setup() {
+          const panel = ref<HTMLElement | null>(null)
+          useFocusTrap(() => panel.value)
+          return () =>
+            h('div', { class: 'overlay' }, [
+              h('section', { ref: panel, role: 'dialog' }, [
+                h('button', { id: btnId }, btnId),
+              ]),
+            ])
+        },
+      })
+
+    firstTrigger.focus()
+    const first = mount(createDialog('first-btn'), { attachTo: document.body })
+    await nextTick()
+
+    // Upper trap opens from an interactive toast action outside the lower dialog.
+    secondTrigger.focus()
+    expect(document.activeElement).toBe(secondTrigger)
+    const second = mount(createDialog('second-btn'), { attachTo: document.body })
+    await nextTick()
+
+    first.unmount()
+    second.unmount()
+    expect(document.activeElement).toBe(secondTrigger)
+  })
 })

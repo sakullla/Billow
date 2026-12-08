@@ -104,7 +104,13 @@ export interface FocusTrapHandle {
   readonly active: boolean
 }
 
-const traps: number[] = []
+interface TrapEntry {
+  id: number
+  getTrigger: () => HTMLElement | null
+  setTrigger: (next: HTMLElement | null) => void
+}
+
+const traps: TrapEntry[] = []
 let nextTrapId = 0
 let scrollLocks = 0
 let scrollTarget: HTMLElement | null = null
@@ -232,7 +238,7 @@ function releaseInert(inerted: readonly HTMLElement[]): void {
 }
 
 function isTopmost(id: number): boolean {
-  return traps[traps.length - 1] === id
+  return traps[traps.length - 1]?.id === id
 }
 
 /**
@@ -246,6 +252,7 @@ export function useFocusTrap(
   let id = 0
   let active = false
   let trigger: HTMLElement | null = null
+  let activeContainer: HTMLElement | null = null
   let inerted: HTMLElement[] = []
   let scrollLocked = false
   let releaseLayer: (() => void) | null = null
@@ -294,10 +301,17 @@ export function useFocusTrap(
   function activate(): void {
     if (active) return
     const container = getContainer()
+    activeContainer = container ?? null
     const focused = document.activeElement
     trigger = focused instanceof HTMLElement && focused !== document.body ? focused : null
     id = ++nextTrapId
-    traps.push(id)
+    traps.push({
+      id,
+      getTrigger: () => trigger,
+      setTrigger: (next) => {
+        trigger = next
+      },
+    })
     active = true
     releaseLayer = registerLayer(() => options.onClose?.())
     if (container) {
@@ -318,7 +332,8 @@ export function useFocusTrap(
     document.removeEventListener('keydown', onKeydown)
     document.removeEventListener('focusin', onFocusIn)
     const wasTopmost = isTopmost(id)
-    const index = traps.lastIndexOf(id)
+    const index = traps.findIndex((entry) => entry.id === id)
+    const above = index >= 0 && index + 1 < traps.length ? traps[index + 1] : null
     if (index >= 0) traps.splice(index, 1)
     releaseLayer?.()
     releaseLayer = null
@@ -328,10 +343,20 @@ export function useFocusTrap(
       unlockBackgroundScroll()
       scrollLocked = false
     }
-    if (options.restoreFocus !== false && wasTopmost && trigger?.isConnected) {
-      trigger.focus({ preventScroll: true })
+    const container = getContainer() ?? activeContainer
+    if (options.restoreFocus !== false) {
+      if (wasTopmost) {
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+      } else if (above && trigger) {
+        const aboveTrigger = above.getTrigger()
+        const insideClosing = Boolean(container && aboveTrigger && container.contains(aboveTrigger))
+        if (!aboveTrigger || !aboveTrigger.isConnected || insideClosing) {
+          above.setTrigger(trigger)
+        }
+      }
     }
     trigger = null
+    activeContainer = null
   }
 
   onMounted(activate)

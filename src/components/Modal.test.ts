@@ -262,4 +262,60 @@ describe('SelectField accessibility and viewport dismissal', () => {
     expect(wrapper.emitted('update:modelValue')).toEqual([['upload']])
     wrapper.unmount()
   })
+
+  it('does not intercept Enter on the clear-search button in a searchable sheet', async () => {
+    const wrapper = mount(SelectField, {
+      attachTo: document.body,
+      props: { modelValue: 'opt-1', options, label: '排序方式', sheet: true },
+    })
+    await wrapper.get('button.select-trigger').trigger('click')
+    await settle()
+
+    const search = document.body.querySelector<HTMLInputElement>('[data-testid="select-sheet-search"]')!
+    search.value = 'opt-2'
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle()
+
+    const clearBtn = document.body.querySelector<HTMLButtonElement>('.select-sheet-body .search button.icon-btn')!
+    expect(clearBtn).not.toBeNull()
+    clearBtn.focus()
+    const enterEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    clearBtn.dispatchEvent(enterEvent)
+    await settle()
+
+    // Enter is not prevented by onSheetKeydown and does not pick an option behind the user's back.
+    expect(enterEvent.defaultPrevented).toBe(false)
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(document.body.querySelector('[data-testid="select-sheet-search"]')).not.toBeNull()
+    wrapper.unmount()
+  })
+
+  it('avoids auto-focusing the search input on coarse-pointer sheets', async () => {
+    const origMatchMedia = window.matchMedia
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === '(pointer: coarse)',
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+    try {
+      const wrapper = mount(SelectField, {
+        attachTo: document.body,
+        props: { modelValue: 'opt-1', options, label: '排序方式', sheet: true },
+      })
+      await wrapper.get('button.select-trigger').trigger('click')
+      await settle()
+
+      const search = document.body.querySelector<HTMLInputElement>('[data-testid="select-sheet-search"]')!
+      expect(document.activeElement).not.toBe(search)
+      expect(document.activeElement?.classList.contains('modal')).toBe(true)
+      wrapper.unmount()
+    } finally {
+      window.matchMedia = origMatchMedia
+    }
+  })
 })

@@ -9,6 +9,7 @@ import BrandMark from './components/BrandMark.vue'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
+import TrafficStatsDialog from './components/TrafficStatsDialog.vue'
 import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { looksLikeCustomNodeInput } from './lib/links'
@@ -628,7 +629,7 @@ function onPaletteAction(id: string) {
     case 'dns-query':
       // Opens after the palette has released focus, like the shortcut sheet.
       void nextTick(() => {
-        store.dnsQueryOpen.value = true
+        store.openDnsQuery()
       })
       break
     case 'open-shortcuts':
@@ -1319,11 +1320,16 @@ defineExpose({ store })
     <ConfigViewer v-if="store.configView.value" />
 
     <DnsQueryDialog
-      v-if="store.dnsQueryOpen.value"
+      :open="store.dnsQueryOpen.value"
       :running="snap.kernel_running"
       :query="store.dnsQuery"
       :compact="compact"
       @close="store.dnsQueryOpen.value = false"
+    />
+
+    <TrafficStatsDialog
+      v-if="store.trafficStatsOpen.value"
+      @close="store.trafficStatsOpen.value = false"
     />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">
