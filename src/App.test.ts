@@ -236,10 +236,13 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="rates"]').exists()).toBe(true)
     await wrapper.find('[data-testid="toggle-tun"]').trigger('click')
     await settle(1000)
+    expect(wrapper.find('[data-testid="status"]').text()).toBe('仅内核运行')
+    await wrapper.find('[data-testid="stop-bare-kernel"]').trigger('click')
+    await settle(1000)
     expect(wrapper.find('[data-testid="status"]').text()).toBe('未连接')
   })
 
-  it('T6: switches the engine from settings and reports the running engine', async () => {
+  it('T6: displays read-only bundled engine status in settings and reports the running engine', async () => {
     const { wrapper, backend } = await mountApp()
     const store = (wrapper.vm as unknown as { store: Store }).store
     const setEngine = vi.spyOn(backend, 'setEngine')
@@ -249,8 +252,13 @@ describe('App', () => {
     const engineCard = () => wrapper.find('[data-testid="engine-card"]')
     expect(engineCard().exists()).toBe(true)
     expect(engineCard().text()).toContain('Mihomo')
-    // Disconnected: only the selection changes, nothing claims to run.
-    await engineCard().find('[data-value="rust"]').trigger('click')
+    expect(engineCard().text()).toContain('未运行')
+    // Single-edition distribution renders read-only status without switcher controls.
+    expect(engineCard().find('[role="radiogroup"]').exists()).toBe(false)
+    expect(engineCard().find('[data-value="rust"]').exists()).toBe(false)
+
+    // Store-level engine selection still works via serialized path when needed.
+    void store.setEngine('rust')
     await settle(600)
     expect(setEngine).toHaveBeenCalledWith('rust')
     expect(store.snapshot.value.engine).toBe('rust')
@@ -872,7 +880,7 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
-    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources'])
+    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats'])
     await wrapper.find('[data-tool="rules"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('rules')
@@ -1067,7 +1075,7 @@ describe('App', () => {
     expect(main.scrollTop).toBe(0)
   })
 
-  it('resets scroll on width changes but keeps it on height-only resizes', async () => {
+  it('preserves scroll position across both height-only and width resizes', async () => {
     const original = window.innerWidth
     try {
       vi.useFakeTimers()
@@ -1084,7 +1092,7 @@ describe('App', () => {
 
       window.innerWidth = original - 400
       window.dispatchEvent(new Event('resize'))
-      expect(main.scrollTop).toBe(0)
+      expect(main.scrollTop).toBe(180)
     } finally {
       window.innerWidth = original
     }
@@ -1223,12 +1231,20 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="status"]').text()).toBe('已连接')
   })
 
-  it('stops a failed launch while the home screen reads disconnected', async () => {
+  it('shows stop button on failure banner only when kernel is still running', async () => {
     const { wrapper, backend } = await mountApp()
+    const store = storeOf(wrapper)
     vi.spyOn(backend, 'connect').mockRejectedValueOnce(new Error('bind 127.0.0.1:7890 failed'))
     const stop = vi.spyOn(backend, 'disconnect')
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
+    // Kernel did not start, so failure banner hides the stop button.
+    expect(wrapper.find('[data-testid="home-failure"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="stop-failed-session"]').exists()).toBe(false)
+
+    // When kernel is still running without active takeover alongside a failure, stop button is shown and disconnects.
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: true, connected: false }
+    await flushPromises()
     await wrapper.find('[data-testid="stop-failed-session"]').trigger('click')
     await settle(1500)
     expect(stop).toHaveBeenCalledOnce()
@@ -2535,7 +2551,8 @@ describe('App', () => {
     await scroller().trigger('scroll')
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
     await appendOne(3)
-    expect(element().scrollTop).toBe(1200)
+    // Trimming 1 oldest row (32px) from the front compensates scrollTop so the viewport stays anchored.
+    expect(element().scrollTop).toBe(1168)
     expect(gap()).toBeGreaterThan(0)
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
 
@@ -3180,10 +3197,7 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="toggle-options"]').trigger('click')
-    await flushPromises()
-
+    // Multi-group jump strip is directly visible on phones without opening the options drawer.
     const strip = wrapper.find('[data-testid="group-jump-bar"]')
     expect(strip.exists()).toBe(true)
     // Pick a group that starts collapsed

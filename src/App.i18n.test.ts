@@ -82,7 +82,7 @@ describe('R42 language setting', () => {
       await settle(80)
       expectEnglish(`page ${page}`)
     }
-    for (const tab of ['general', 'proxy', 'kernel', 'tun', 'backup', 'dns']) {
+    for (const tab of ['general', 'proxy', 'kernel', 'tun', 'network', 'behavior', 'backup', 'about', 'dns']) {
       store.go('settings')
       store.settingsTab.value = tab
       await settle(80)
@@ -92,6 +92,20 @@ describe('R42 language setting', () => {
     await wrapper.get('[data-testid="open-dns-query"]').trigger('click')
     await settle(20)
     expectEnglish('DNS query dialog')
+  })
+
+  it('keeps mobile settings root and diagnostic tool shortcuts free of untranslated text', async () => {
+    const backend = createDemoBackend({ latin: true, systemLocale: 'en' })
+    vi.useFakeTimers()
+    const wrapper = mount(App, { props: { backend, width: 390 }, attachTo: document.body })
+    mounted.push(wrapper)
+    await settle(50)
+
+    await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
+    await settle(60)
+    expectEnglish('mobile settings root')
+    expect(wrapper.find('[data-testid="tool-grid"] [data-tool="dns-query"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tool-grid"] [data-tool="traffic-stats"]').exists()).toBe(true)
   })
 })
 

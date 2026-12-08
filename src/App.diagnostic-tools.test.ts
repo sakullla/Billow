@@ -455,20 +455,26 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await settle(1500)
       expect(wrapper.find('[data-testid="retry-failed-proxy"]').exists()).toBe(false)
 
-      // Open the large MRS rule provider (cn-domains, > 400 rows) -> progressive "显示更多" & single-row copy.
+      // Open the large MRS rule provider (cn-domains, > 400 rows) -> virtualized list & single-row copy.
       const largeRuleBtn = wrapper.find('[data-testid="open-provider-cn-domains"]')
       expect(largeRuleBtn.exists()).toBe(true)
       await largeRuleBtn.trigger('click')
       await settle(300)
 
-      const initialDetailRows = body().findAll('.detail-rules > li:not(.detail-more-row):not(.empty-line)').length
-      expect(initialDetailRows).toBe(400)
-      const showMoreBtn = body().find('[data-testid="detail-show-more"]')
-      expect(showMoreBtn.exists()).toBe(true)
-      await showMoreBtn.trigger('click')
+      const list = body().find('[data-testid="detail-rules-list"]')
+      expect(list.exists()).toBe(true)
+      const initialDetailRows = body().findAll('.detail-rule-row').length
+      expect(initialDetailRows).toBeGreaterThan(0)
+      expect(initialDetailRows).toBeLessThan(400)
+      expect(body().find('[data-testid="detail-show-more"]').exists()).toBe(false)
+
+      // Scrolling the virtualized rule list advances the rendered row window.
+      const listEl = list.element as HTMLElement
+      listEl.scrollTop = 32 * 500
+      await list.trigger('scroll')
       await settle(50)
-      const expandedRows = body().findAll('.detail-rules > li:not(.detail-more-row):not(.empty-line)').length
-      expect(expandedRows).toBe(800)
+      const firstVisibleIdx = Number(body().find('.detail-rule-row').attributes('data-rule-row'))
+      expect(firstVisibleIdx).toBeGreaterThan(0)
 
       const copyRuleBtn = body().find('[data-testid="copy-detail-rule"]')
       expect(copyRuleBtn.exists()).toBe(true)
@@ -630,5 +636,39 @@ describe('Smart connection diagnostics', () => {
     expect(body().get('.modal').text()).not.toContain('Smart 选路')
     await openPage(wrapper, 'proxies')
     expect(wrapper.find('[data-testid="clear-smart-history"]').exists()).toBe(false)
+  })
+
+  it('R5/R7: prefills DNS query across pages from Connections detail and switches kernel log level from Logs DBG nudge', async () => {
+    const { wrapper, backend } = await mountApp({ stableConnections: 1 })
+    await connect(wrapper)
+    await openPage(wrapper, 'connections')
+    await settle(80)
+
+    // Click first connection row to open desktop non-blocking side inspector and trigger DNS lookup for its host.
+    const row = wrapper.get('[data-testid="connection-row"]')
+    await row.trigger('click')
+    await flushPromises()
+    const dnsBtn = body().find('[data-testid="dns-query-conn"]')
+    expect(dnsBtn.exists()).toBe(true)
+    await dnsBtn.trigger('click')
+    await flushPromises()
+
+    const dnsInput = body().find('[data-testid="dns-query-name"]')
+    expect(dnsInput.exists()).toBe(true)
+    expect((dnsInput.element as HTMLInputElement).value.trim().length).toBeGreaterThan(0)
+    await body().find('.modal-head .icon-btn').trigger('click')
+    await flushPromises()
+
+    // Switch to Logs, filter DBG while kernel level is info -> DBG nudge banner appears and one-click switches to debug.
+    const setLogLevelSpy = vi.spyOn(backend, 'setRuntimeLogLevel')
+    await openPage(wrapper, 'logs')
+    await settle(100)
+    await wrapper.get('.toolbar [data-value="debug"]').trigger('click')
+    await flushPromises()
+    const enableDebugBtn = wrapper.find('[data-testid="logs-enable-debug"]')
+    expect(enableDebugBtn.exists()).toBe(true)
+    await enableDebugBtn.trigger('click')
+    await settle(200)
+    expect(setLogLevelSpy).toHaveBeenCalledWith('debug')
   })
 })

@@ -1,7 +1,19 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { locale, applyLocale, normalizeLanguage, normalizeLocale, resolveLanguage, t, tr, translate } from './index'
 import { EN } from './en'
+import { UI_EN } from './ui-en'
 import { ZH_CN } from './zh-CN'
+
+function sourceFiles(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const full = join(dir, name)
+    if (statSync(full).isDirectory()) return name === 'i18n' ? [] : sourceFiles(full)
+    if (!/\.(ts|vue)$/.test(name) || name.endsWith('.test.ts')) return []
+    return [full]
+  })
+}
 
 afterEach(() => {
   applyLocale('zh-CN')
@@ -18,10 +30,45 @@ describe('frontend dictionary', () => {
     expect(tr('The override could not be applied: YAML 第 3 行有误：unexpected token')).toBe(
       'The override could not be applied: YAML error on line 3: unexpected token',
     )
+    expect(tr('读取 iOS 扩展失败：timeout')).toBe('Could not read iOS extension state: timeout')
+    expect(tr('已准备资源 v1.0（mihomo / rust）')).toBe('Prepared resources v1.0 (mihomo / rust)')
+    expect(tr('准备资源失败：disk full')).toBe('Could not prepare resources: disk full')
     applyLocale('zh-CN')
     expect(tr('共 112480 条，只列出前 5000 条；搜索会查找全部规则')).toBe(
       '共 112480 条，只列出前 5000 条；搜索会查找全部规则',
     )
+  })
+
+  it('covers every static Chinese tr() call in src/ and keeps new bilingual copy aligned', () => {
+    const srcRoot = join(__dirname, '..', '..')
+    const missing: string[] = []
+    const trRe = /\btr\(\s*(['"`])((?:\\.|(?!\1)[\s\S])*?)\1/g
+    for (const file of sourceFiles(srcRoot)) {
+      const content = readFileSync(file, 'utf8')
+      for (const match of content.matchAll(trRe)) {
+        const key = match[2]!
+          .replace(/\\'/g, "'")
+          .replace(/\\"/g, '"')
+          .replace(/\\n/g, '\n')
+          .replace(/\\\\/g, '\\')
+        if (/[\u3400-\u9fff]/.test(key) && !UI_EN[key]) {
+          missing.push(`${file}: ${key}`)
+        }
+      }
+    }
+    expect(missing).toEqual([])
+
+    applyLocale('en')
+    expect(tr('取消测速')).toBe('Cancel test')
+    expect(tr('重测超时 ({0})', { 0: 3 })).toBe('Retest timed out (3)')
+    expect(tr('仅内核运行')).toBe('Kernel only')
+    expect(tr('查看当前发行版内核与运行状态')).toBe('View the bundled kernel and runtime status')
+    expect(tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏')).toBe(
+      'Shows the exit IP card on Home with automatic lookup when on; hides it when off',
+    )
+    expect(t('settings.exitIp.detail')).toContain('hides the card when off')
+    expect(t('settings.exitIp.detail')).toContain('ip.sb')
+    expect(t('settings.exitIp.detail')).toContain('ipinfo.io')
   })
   it('falls back to Chinese when a key has no English text', () => {
     // An empty dictionary is how an untranslated key behaves: never a key or a blank.

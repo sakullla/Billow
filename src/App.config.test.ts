@@ -220,7 +220,7 @@ describe('LAN sharing', () => {
     expect(rowWith(wrapper, '访问控制').text()).toContain('需要密码 · 限 2 个地址')
   })
 
-  it('R23: 撤销 restores the saved values', async () => {
+  it('R23: 撤销 asks before discarding dirty edits and restores the saved values', async () => {
     const { wrapper, saved } = await mountApp()
     await openPane(wrapper, 'network')
     await rowWith(wrapper, '局域网连接').find('[role="switch"]').trigger('click')
@@ -229,6 +229,11 @@ describe('LAN sharing', () => {
     await openEditor(wrapper, 'open-lan-access')
     await body().find('[data-testid="lan-ips"]').setValue('10.0.0.0/8')
     await body().find('[data-testid="undo-lan"]').trigger('click')
+    await flushPromises()
+    // Dirty EditorDialog intercepts close and asks for confirmation before discarding.
+    expect(body().find('[data-testid="discard-edits"]').exists()).toBe(true)
+    expect(body().find('[data-testid="save-lan"]').exists()).toBe(true)
+    await body().find('[data-testid="discard-edits"]').trigger('click')
     await flushPromises()
     expect(body().find('[data-testid="save-lan"]').exists()).toBe(false)
     expect(saved.length).toBe(before)

@@ -178,21 +178,19 @@ describe('phone layout', () => {
     expect(testNode).toHaveBeenCalledWith('日本 02')
   })
 
-  it('lets Android users switch to Rust in the kernel settings pane', async () => {
-    const { wrapper, backend } = await mountPhone({ platform: 'android' })
+  it('displays read-only bundled kernel status on Android without an engine switcher', async () => {
+    const { wrapper } = await mountPhone({ platform: 'android' })
     expect(document.documentElement.hasAttribute('data-ios-compact')).toBe(false)
-    const setEngine = vi.spyOn(backend, 'setEngine')
     const store = storeOf(wrapper)
     store.go('settings')
     await flushPromises()
 
     await wrapper.get('[data-testid="open-kernel"]').trigger('click')
-    const rust = wrapper.get('[data-testid="engine-card"] [data-value="rust"]')
-    await rust.trigger('click')
-    await settle(500)
-
-    expect(setEngine).toHaveBeenCalledWith('rust')
-    expect(rust.attributes('aria-checked')).toBe('true')
+    const card = wrapper.get('[data-testid="engine-card"]')
+    expect(card.text()).toContain('Mihomo')
+    expect(card.text()).toContain('未运行')
+    expect(card.find('[role="radiogroup"]').exists()).toBe(false)
+    expect(card.find('[data-value="rust"]').exists()).toBe(false)
   })
 
   it('shows only the bundled engine and uses its version on the home page', async () => {
@@ -317,16 +315,16 @@ describe('phone layout', () => {
     expect(wrapper.find('.toasts').text()).toContain('最新版本')
   })
 
-  it('keeps the compact proxies top bar uncluttered and reveals quick filters and group jump inside options', async () => {
+  it('shows mobile mode switcher and group jump directly while keeping quick filters inside options', async () => {
     const { wrapper } = await mountPhone()
     expect(wrapper.find('[data-testid="mobile-open-palette"]').exists()).toBe(false)
     storeOf(wrapper).go('proxies')
     await settle(100)
 
-    // Default compact proxies view stays a single row: no mode bar, filter chips, or group jump strip.
-    expect(wrapper.find('[data-testid="proxies-mobile-mode"]').exists()).toBe(false)
+    // Compact proxies exposes mode switcher and multi-group jump strip directly, while quick filters stay folded in options.
+    expect(wrapper.find('[data-testid="proxies-mobile-mode"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(false)
 
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
@@ -684,5 +682,31 @@ describe('phone layout', () => {
     await wrapper.get('[data-testid="open-behavior"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="process-mode-select"]').exists()).toBe(false)
+  })
+
+  it('syncs .compact onto documentElement, keeps toast layer interactive behind modals, and opens DNS/traffic tools from mobile grid', async () => {
+    const { wrapper } = await mountPhone()
+    const store = storeOf(wrapper)
+    expect(document.documentElement.classList.contains('compact')).toBe(true)
+
+    store.go('settings')
+    await flushPromises()
+
+    // Mobile tool grid opens DNS query dialog while keeping [data-toast-layer] non-inert.
+    await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
+    await flushPromises()
+    expect(body().find('[data-testid="dns-query-form"]').exists()).toBe(true)
+    const toastLayer = document.querySelector<HTMLElement>('[data-toast-layer]')
+    expect(toastLayer).not.toBeNull()
+    expect(toastLayer!.hasAttribute('inert')).toBe(false)
+
+    await body().find('.modal-head .icon-btn').trigger('click')
+    await flushPromises()
+    expect(body().find('[data-testid="dns-query-form"]').exists()).toBe(false)
+
+    // Mobile tool grid opens traffic stats dialog directly.
+    await wrapper.get('[data-testid="tool-grid"] [data-tool="traffic-stats"]').trigger('click')
+    await flushPromises()
+    expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
   })
 })
