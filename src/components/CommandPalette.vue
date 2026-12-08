@@ -50,6 +50,8 @@ const props = withDefaults(
     currentPage?: string
     mode?: string | null
     sidebarCollapsed?: boolean
+    /** Compact/narrow viewport hides the desktop sidebar, so toggle-sidebar is omitted. */
+    compact?: boolean
     /** Android hides the TUN category in settings, so the palette must skip it too. */
     packetTunnel?: boolean
     platform?: 'desktop' | 'android' | 'ios'
@@ -76,6 +78,7 @@ const props = withDefaults(
     systemProxy: false,
     tun: false,
     sidebarCollapsed: false,
+    compact: false,
     platform: 'desktop',
   },
 )
@@ -111,6 +114,9 @@ const listId = useId()
 const query = ref('')
 const active = ref(0)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
+const availablePages = computed(() =>
+  props.pages.filter((page) => page.id !== 'apps' || props.platform === 'android'),
+)
 const settings = computed(() => [
   ...props.settings.filter(
     (item) => !((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')),
@@ -192,12 +198,16 @@ const defaultActions = computed<PaletteAction[]>(() => [
   ...(props.platform !== 'desktop'
     ? []
     : [
-        {
-          id: 'toggle-sidebar',
-          label: props.sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏'),
-          icon: props.sidebarCollapsed ? 'panel-left-open' : 'panel-left-close',
-          hint: shortcutKeyLabel(getShortcut('sidebar').combo),
-        },
+        ...(props.compact
+          ? []
+          : [
+              {
+                id: 'toggle-sidebar',
+                label: props.sidebarCollapsed ? tr('展开侧边栏') : tr('收起侧边栏'),
+                icon: props.sidebarCollapsed ? 'panel-left-open' : 'panel-left-close',
+                hint: shortcutKeyLabel(getShortcut('sidebar').combo),
+              },
+            ]),
         { id: 'copy-proxy-env', get label() { return tr('复制终端环境变量') }, icon: 'terminal', hint: 'HTTP / SOCKS5' },
         { id: 'open-shortcuts', get label() { return tr('查看快捷键说明') }, icon: 'keyboard', hint: '?' },
       ]),
@@ -384,7 +394,7 @@ const groups = computed(() => {
     for (const rec of recentRecords.value) {
       const recentKey = `recent:${rec.kind}:${rec.id}${rec.groupName ? `:${rec.groupName}` : ''}`
       if (rec.kind === 'page') {
-        const page = props.pages.find((item) => item.id === rec.id)
+        const page = availablePages.value.find((item) => item.id === rec.id)
         if (!page) continue
         recentEntries.push({
           key: recentKey,
@@ -571,7 +581,7 @@ const groups = computed(() => {
     build(
       'page',
       tr('页面'),
-      props.pages,
+      availablePages.value,
       (item) => item.icon,
       (item) => (props.currentPage && item.id === props.currentPage ? tr('当前') : pageKeyHint(item.id)),
       () => false,
@@ -633,10 +643,10 @@ function onKeydown(event: KeyboardEvent) {
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     setActive((current - 1 + count) % count)
-  } else if (event.key === 'Home') {
+  } else if (event.key === 'Home' && event.target !== inputEl.value) {
     event.preventDefault()
     setActive(0)
-  } else if (event.key === 'End') {
+  } else if (event.key === 'End' && event.target !== inputEl.value) {
     event.preventDefault()
     setActive(count - 1)
   } else if (event.key === 'Enter') {

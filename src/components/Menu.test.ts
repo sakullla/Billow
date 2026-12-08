@@ -1,6 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
 import { nextTick } from 'vue'
+import { applyLocale } from '../lib/i18n'
+import ContextMenu from './ContextMenu.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 
 const items: MenuItem[] = [
@@ -31,6 +33,7 @@ function mountMenu() {
 
 afterEach(() => {
   document.body.innerHTML = ''
+  applyLocale('zh-CN')
 })
 
 describe('Menu', () => {
@@ -126,10 +129,69 @@ describe('Menu', () => {
       const wrapper = mount(Menu, { attachTo: anchor, props: { items, label: '行操作' } })
       await settle()
       // The viewport (768px) has room below, but the scroller ends at 500px.
-      expect(document.body.querySelector('[role="menu"]')?.classList.contains('above')).toBe(true)
+      const menuEl = document.body.querySelector<HTMLElement>('[role="menu"]')
+      expect(menuEl?.classList.contains('above')).toBe(true)
+      expect(menuEl?.style.getPropertyValue('--menu-max-h')).toMatch(/^\d+px$/)
       wrapper.unmount()
     } finally {
       HTMLElement.prototype.getBoundingClientRect = original
     }
+  })
+
+  it('flips horizontal alignment when an end-aligned menu would clip past the left viewport edge', async () => {
+    const rect = (left: number, width: number, top: number, height: number) =>
+      ({ top, bottom: top + height, height, left, right: left + width, width, x: left, y: top, toJSON() {} }) as DOMRect
+    const trigger = document.createElement('button')
+    trigger.getBoundingClientRect = () => rect(12, 30, 100, 28)
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const original = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.getAttribute('role') === 'menu' ? rect(-120, 180, 134, 140) : original.call(this)
+    }
+    try {
+      const wrapper = mount(Menu, { attachTo: document.body, props: { items, align: 'end' } })
+      await settle()
+      expect(document.body.querySelector('[role="menu"]')?.classList.contains('start')).toBe(true)
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = original
+    }
+  })
+})
+
+describe('ContextMenu', () => {
+  it('restores focus on Escape, exposes aria-describedby for disabled items, and updates default label on locale switch', async () => {
+    applyLocale('en')
+    const trigger = document.createElement('button')
+    trigger.textContent = 'Row'
+    document.body.appendChild(trigger)
+    trigger.focus()
+
+    const wrapper = mount(ContextMenu, {
+      attachTo: document.body,
+      props: {
+        x: 40,
+        y: 60,
+        items: [
+          { id: 'copy', label: 'Copy' },
+          { id: 'pin', label: 'Pin', disabled: true, reason: 'Offline' },
+        ],
+      },
+    })
+    await settle()
+
+    const menu = document.body.querySelector<HTMLElement>('[data-testid="context-menu"]')
+    expect(menu?.getAttribute('aria-label')).not.toBe('快捷操作')
+    const disabled = menu?.querySelector<HTMLElement>('[data-menu-item="pin"]')
+    expect(disabled?.getAttribute('aria-disabled')).toBe('true')
+    const describedBy = disabled?.getAttribute('aria-describedby')
+    expect(describedBy).toBeTruthy()
+    expect(document.getElementById(describedBy!)?.textContent).toBe('Offline')
+
+    press(document.activeElement ?? document, 'Escape')
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(document.activeElement).toBe(trigger)
+    wrapper.unmount()
   })
 })

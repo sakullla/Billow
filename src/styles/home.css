@@ -89,6 +89,7 @@
 .compact .home-columns [data-testid='control-card'] { order: 1; }
 .compact .home-columns [data-testid='groups-card'] { order: 2; }
 .compact .home-columns [data-testid='profile-card'] { order: 3; }
+.compact .home-columns [data-testid='exit-ip-card'] { order: 4; }
 
 .card-count {
   margin-left: 6px;
@@ -322,7 +323,7 @@
   width: 36px;
   height: 36px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.18);
+  background: color-mix(in srgb, var(--on-accent) 18%, transparent);
   color: inherit;
   flex: none;
   transition: background var(--dur-base) var(--ease), color var(--dur-base) var(--ease), transform var(--dur-fast) var(--ease);
@@ -937,7 +938,7 @@
 .compact .hero-sub {
   justify-content: center;
 }
-/* The orb: the status word under it is the only state text; its label stays for screen readers. */
+/* The orb: disconnected = solid accent action orb, pending = soft dashed checking orb, connected = ringed calm orb. */
 .compact .hero .connect-control {
   min-height: 0;
   padding: 6px;
@@ -949,16 +950,26 @@
 .compact .hero .connect-glyph {
   width: 76px;
   height: 76px;
+  border: 2px solid transparent;
   background: var(--accent);
   color: var(--on-accent);
-  box-shadow: 0 12px 28px -12px var(--accent), 0 0 0 7px color-mix(in srgb, var(--accent) 10%, transparent);
+  box-shadow: 0 12px 28px -12px var(--accent), 0 0 0 7px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 .compact .hero .connect-control.on .connect-glyph {
-  background: var(--accent);
-  color: var(--on-accent);
+  background: color-mix(in srgb, var(--accent-soft) 62%, var(--surface));
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-sm), 0 0 0 6px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.compact .hero.bare .connect-control.on .connect-glyph {
+  background: color-mix(in srgb, var(--fair-soft) 68%, var(--surface));
+  border-color: var(--fair);
+  color: var(--fair-ink);
+  box-shadow: var(--shadow-sm), 0 0 0 6px color-mix(in srgb, var(--fair) 14%, transparent);
 }
 .compact .hero .connect-control.pending .connect-glyph {
   background: var(--accent-soft);
+  border: 2px dashed color-mix(in srgb, var(--accent) 52%, transparent);
   color: var(--accent-ink);
   box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent) 8%, transparent);
 }
@@ -1004,13 +1015,14 @@
   font-size: 19px;
 }
 .compact .runtime {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2) var(--space-3);
   padding-top: 12px;
 }
-@media (max-width: 340px) {
+@media (min-width: 481px) {
   .compact .runtime {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-2);
   }
 }
 .compact .runtime-item dd {

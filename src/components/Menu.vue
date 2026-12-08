@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { registerLayer } from '../lib/ui/focus'
 import Icon from './Icon.vue'
 
@@ -30,6 +30,9 @@ const emit = defineEmits<{ select: [item: MenuItem]; close: [] }>()
 const root = ref<HTMLElement | null>(null)
 const active = ref(0)
 const above = ref(false)
+const effectiveAlign = ref<'start' | 'end'>(props.align)
+const menuStyle = ref<Record<string, string>>({})
+const idPrefix = useId()
 let trigger: HTMLElement | null = null
 let releaseLayer: (() => void) | null = null
 let mounted = false
@@ -63,6 +66,8 @@ function activateMenu() {
   if (!mounted || !props.open) return
   active.value = 0
   above.value = false
+  effectiveAlign.value = props.align
+  menuStyle.value = {}
   const focused = document.activeElement
   const anchorEl = props.anchor ?? root.value?.closest<HTMLElement>('.menu-anchor') ?? null
   trigger =
@@ -80,10 +85,24 @@ function activateMenu() {
       const rect = el.getBoundingClientRect()
       const anchorRect = (trigger ?? anchorEl)?.getBoundingClientRect()
       const band = visibleBand(el)
-      if (rect.height > 0 && rect.bottom > band.bottom - 8 && anchorRect) {
-        const roomAbove = anchorRect.top - band.top
-        const roomBelow = band.bottom - anchorRect.bottom
-        if (roomAbove > rect.height + 12 || roomAbove > roomBelow) above.value = true
+      if (rect.height > 0 && anchorRect) {
+        const roomAbove = Math.max(0, anchorRect.top - band.top)
+        const roomBelow = Math.max(0, band.bottom - anchorRect.bottom)
+        if (rect.bottom > band.bottom - 8 && (roomAbove > rect.height + 12 || roomAbove > roomBelow)) {
+          above.value = true
+        }
+        const available = Math.floor((above.value ? roomAbove : roomBelow) - 12)
+        if (available > 0) {
+          menuStyle.value = { '--menu-max-h': `${Math.max(120, Math.min(320, available))}px` }
+        }
+      }
+      if (rect.width > 0) {
+        const vw = window.innerWidth || 1024
+        if (effectiveAlign.value === 'end' && rect.left < 8 && (anchorRect?.left ?? 0) + rect.width <= vw - 8) {
+          effectiveAlign.value = 'start'
+        } else if (effectiveAlign.value === 'start' && rect.right > vw - 8 && (anchorRect?.right ?? vw) - rect.width >= 8) {
+          effectiveAlign.value = 'end'
+        }
       }
     }
     focusItem(active.value)
@@ -95,7 +114,7 @@ function buttons(): HTMLButtonElement[] {
 }
 
 function reasonId(index: number): string {
-  return `menu-reason-${props.items[index]?.id ?? index}`
+  return `${idPrefix}-reason-${props.items[index]?.id ?? index}`
 }
 
 function reasonText(item: MenuItem): string | undefined {
@@ -206,7 +225,8 @@ onBeforeUnmount(() => {
       v-if="open"
       ref="root"
       class="menu"
-      :class="[align, { above }]"
+      :class="[effectiveAlign, { above }]"
+      :style="menuStyle"
       role="menu"
       :aria-label="label"
       @keydown="onKeydown"

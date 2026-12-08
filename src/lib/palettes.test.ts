@@ -133,4 +133,61 @@ describe('palette metadata single source of truth', () => {
       )
     }
   })
+
+  it('meets WCAG AA contrast for --text-3 and dark danger buttons across all 12 palette blocks and cleans dead tokens', () => {
+    const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
+    const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
+    const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
+    const homeCss = readFileSync(resolve(process.cwd(), 'src/styles/home.css'), 'utf8')
+
+    const blocks: Array<{ label: string; tokens: Record<string, string> }> = [
+      { label: 'teal.light', tokens: extractBlockTokens(redesignCss, ':root') },
+      { label: 'teal.dark (media)', tokens: extractBlockTokens(redesignCss, ":root:not([data-theme='light'])") },
+      { label: 'teal.dark (explicit)', tokens: extractBlockTokens(redesignCss, ":root[data-theme='dark']") },
+    ]
+    const alternatePalettes: Exclude<PalettePreference, 'teal'>[] = ['sapphire', 'indigo', 'terracotta', 'berry', 'graphite']
+    for (const id of alternatePalettes) {
+      blocks.push(
+        { label: `${id}.light`, tokens: extractBlockTokens(palettesCss, `:root[data-palette='${id}']`) },
+        {
+          label: `${id}.dark (media)`,
+          tokens: extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`),
+        },
+        {
+          label: `${id}.dark (explicit)`,
+          tokens: extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`),
+        },
+      )
+    }
+
+    for (const { label, tokens } of blocks) {
+      const text3 = tokens['--text-3']!
+      expect(text3, `${label} --text-3`).toMatch(HEX_COLOR)
+      expect(contrastRatio(text3, tokens['--bg']!), `${label} text-3/bg`).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(text3, tokens['--surface']!), `${label} text-3/surface`).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(text3, tokens['--surface-2']!), `${label} text-3/surface-2`).toBeGreaterThanOrEqual(4.5)
+    }
+
+    // Light and dark danger button tokens achieve >= 4.5:1 against --on-poor.
+    const lightRoot = extractBlockTokens(redesignCss, ':root')
+    const darkRoot = extractBlockTokens(redesignCss, ":root[data-theme='dark']")
+    expect(contrastRatio(lightRoot['--danger-bg']!, lightRoot['--on-poor']!), 'light danger contrast').toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(darkRoot['--danger-bg']!, darkRoot['--on-poor']!), 'dark danger contrast').toBeGreaterThanOrEqual(4.5)
+
+    // Dead 2.0 tokens are removed from stylesheets.
+    for (const token of ['--brand-gradient', '--orb-fill-off', '--orb-shadow-off', '--hero-stage-off', '--radius-dock', '--bg-glow']) {
+      expect(stylesCss, `styles.css ${token}`).not.toContain(token)
+      expect(redesignCss, `redesign.css ${token}`).not.toContain(token)
+      expect(palettesCss, `palettes.css ${token}`).not.toContain(token)
+    }
+
+    // Contrast, focus, reduced-motion, and mobile layout invariants.
+    expect(stylesCss).toMatch(/\.toggle\.on \.toggle-knob\s*\{[^}]*background:\s*var\(--on-accent\)/)
+    expect(stylesCss).not.toMatch(/\.profile:focus\s*\{/)
+    expect(stylesCss).toContain('.profile:focus-visible')
+    expect(stylesCss).toContain('@keyframes reduced-pulse')
+    expect(stylesCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
+    expect(homeCss).toContain(".compact .home-columns [data-testid='exit-ip-card'] { order: 4; }")
+    expect(homeCss).toMatch(/\.compact \.runtime\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/)
+  })
 })

@@ -191,17 +191,31 @@ function unlockBackgroundScroll(): void {
 }
 
 const inertCounts = new Map<HTMLElement, number>()
+const TOAST_LAYER_SELECTOR = '[data-toast-layer]'
 
-function inertBackground(root: HTMLElement): HTMLElement[] {
-  const inerted: HTMLElement[] = []
-  for (const child of Array.from(document.body.children)) {
-    if (!(child instanceof HTMLElement) || child === root) continue
+function containsToastLayer(element: HTMLElement): boolean {
+  return element.matches(TOAST_LAYER_SELECTOR) || Boolean(element.querySelector(TOAST_LAYER_SELECTOR))
+}
+
+function inertSiblings(parent: HTMLElement, skip: HTMLElement, inerted: HTMLElement[]): void {
+  for (const child of Array.from(parent.children)) {
+    if (!(child instanceof HTMLElement) || child === skip) continue
+    if (child.matches(TOAST_LAYER_SELECTOR)) continue
+    if (containsToastLayer(child)) {
+      inertSiblings(child, skip, inerted)
+      continue
+    }
     if (child.hasAttribute('inert') && !inertCounts.has(child)) continue
     const count = inertCounts.get(child) ?? 0
     if (count === 0) child.setAttribute('inert', '')
     inertCounts.set(child, count + 1)
     inerted.push(child)
   }
+}
+
+function inertBackground(root: HTMLElement): HTMLElement[] {
+  const inerted: HTMLElement[] = []
+  inertSiblings(document.body, root, inerted)
   return inerted
 }
 
@@ -255,7 +269,7 @@ export function useFocusTrap(
     if (!active || !isTopmost(id)) return
     const container = getContainer()
     const target = event.target
-    if (target instanceof Element && target.closest('[data-focus-portal]')) return
+    if (target instanceof Element && target.closest('[data-focus-portal], [data-toast-layer]')) return
     if (container && target instanceof Node && !container.contains(target)) {
       focusInitial(container, options.initialFocus)
     }

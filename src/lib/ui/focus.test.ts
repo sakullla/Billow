@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest'
-import { getFocusable, isEditableElement, topLevelElement } from './focus'
+import { afterEach, describe, expect, it } from 'vitest'
+import { defineComponent, h, nextTick, ref } from 'vue'
+import { mount } from '@vue/test-utils'
+import { getFocusable, isEditableElement, topLevelElement, useFocusTrap } from './focus'
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 
 describe('focus utilities', () => {
   it('lists focusable descendants in DOM order and skips disabled or hidden controls', () => {
@@ -38,5 +44,59 @@ describe('focus utilities', () => {
     document.body.appendChild(root)
     expect(topLevelElement(dialog)).toBe(root)
     root.remove()
+  })
+
+  it('marks background shell inert while keeping [data-toast-layer] interactive and focusable during dialogs', async () => {
+    const app = document.createElement('div')
+    app.id = 'app'
+    const shell = document.createElement('div')
+    shell.className = 'shell'
+    const bgBtn = document.createElement('button')
+    bgBtn.id = 'bg-btn'
+    shell.appendChild(bgBtn)
+    const toastLayer = document.createElement('div')
+    toastLayer.className = 'toasts'
+    toastLayer.setAttribute('data-toast-layer', '')
+    const toastBtn = document.createElement('button')
+    toastBtn.id = 'toast-close'
+    toastLayer.appendChild(toastBtn)
+    app.appendChild(shell)
+    app.appendChild(toastLayer)
+    document.body.appendChild(app)
+
+    const DialogHost = defineComponent({
+      setup() {
+        const panel = ref<HTMLElement | null>(null)
+        useFocusTrap(() => panel.value)
+        return () =>
+          h('div', { class: 'overlay' }, [
+            h('section', { ref: panel, role: 'dialog' }, [h('button', { id: 'dialog-btn' }, 'ok')]),
+          ])
+      },
+    })
+
+    const first = mount(DialogHost, { attachTo: document.body })
+    await nextTick()
+
+    expect(app.hasAttribute('inert')).toBe(false)
+    expect(shell.hasAttribute('inert')).toBe(true)
+    expect(toastLayer.hasAttribute('inert')).toBe(false)
+
+    // Focus inside the toast layer is allowed and not stolen back to the dialog.
+    toastBtn.focus()
+    expect(document.activeElement).toBe(toastBtn)
+
+    // Nested dialog preserves shell inertness until both close.
+    const second = mount(DialogHost, { attachTo: document.body })
+    await nextTick()
+    expect(shell.hasAttribute('inert')).toBe(true)
+    expect(toastLayer.hasAttribute('inert')).toBe(false)
+
+    second.unmount()
+    expect(shell.hasAttribute('inert')).toBe(true)
+    expect(toastLayer.hasAttribute('inert')).toBe(false)
+
+    first.unmount()
+    expect(shell.hasAttribute('inert')).toBe(false)
   })
 })

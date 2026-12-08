@@ -405,4 +405,55 @@ describe('CommandPalette', () => {
     expect(option('recent:page:logs')).not.toBeNull()
     blocked.wrapper.unmount()
   })
+
+  it('filters out the Android-only apps page on desktop and iOS, and hides toggle-sidebar in compact mode', async () => {
+    localStorage.setItem('billow:palette-recent', JSON.stringify([{ kind: 'page', id: 'apps' }]))
+
+    const desktop = mountPalette({ platform: 'desktop', compact: false })
+    await settle()
+    expect(option('page:apps')).toBeNull()
+    expect(option('recent:page:apps')).toBeNull()
+    expect(option('action:toggle-sidebar')).not.toBeNull()
+    desktop.wrapper.unmount()
+
+    const narrowDesktop = mountPalette({ platform: 'desktop', compact: true })
+    await settle()
+    expect(option('page:apps')).toBeNull()
+    expect(option('action:toggle-sidebar')).toBeNull()
+    narrowDesktop.wrapper.unmount()
+
+    const ios = mountPalette({ platform: 'ios', compact: true })
+    await settle()
+    expect(option('page:apps')).toBeNull()
+    ios.wrapper.unmount()
+
+    const android = mountPalette({ platform: 'android', compact: true })
+    await settle()
+    expect(option('page:apps')).not.toBeNull()
+    android.wrapper.unmount()
+  })
+
+  it('leaves Home and End to text cursor editing when focus is in the search input', async () => {
+    const { wrapper } = mountPalette()
+    await settle()
+    const input = document.body.querySelector<HTMLInputElement>('.palette-search input')!
+    expect(input.getAttribute('aria-activedescendant')).toBe('page:home')
+
+    press(input, 'ArrowDown')
+    await nextTick()
+    expect(input.getAttribute('aria-activedescendant')).toBe('page:proxies')
+
+    const homeEvent = new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true })
+    input.dispatchEvent(homeEvent)
+    await nextTick()
+    expect(homeEvent.defaultPrevented).toBe(false)
+    expect(input.getAttribute('aria-activedescendant')).toBe('page:proxies')
+
+    const endEvent = new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true })
+    input.dispatchEvent(endEvent)
+    await nextTick()
+    expect(endEvent.defaultPrevented).toBe(false)
+    expect(input.getAttribute('aria-activedescendant')).toBe('page:proxies')
+    wrapper.unmount()
+  })
 })

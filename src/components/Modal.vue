@@ -43,6 +43,7 @@ const titleId = useId()
 const subtitleId = useId()
 const closing = ref(false)
 const dragY = ref(0)
+const dragging = ref(false)
 let dragStartX = 0
 let dragStartY = 0
 let dragStartAt = 0
@@ -50,24 +51,41 @@ let dragTracking = false
 let dragLocked = false
 
 watch(() => props.open, (open) => {
-  if (!open) {
+  if (open) {
     dragY.value = 0
+    dragging.value = false
+    dragTracking = false
+    dragLocked = false
+  } else {
+    dragging.value = false
     dragTracking = false
     dragLocked = false
   }
 })
 
-const sheetStyle = computed(() =>
-  dragY.value > 0 ? { transform: `translateY(${dragY.value}px)`, transition: 'none' } : undefined,
-)
+function onAfterLeave() {
+  dragY.value = 0
+  dragging.value = false
+}
+
+const sheetStyle = computed(() => {
+  if (dragY.value <= 0) return undefined
+  return dragging.value
+    ? { transform: `translateY(${dragY.value}px)`, transition: 'none' }
+    : { transform: `translateY(${dragY.value}px)` }
+})
 const overlayStyle = computed(() => {
   if (dragY.value <= 0) return undefined
   const alpha = Math.max(0.08, 0.46 * (1 - dragY.value / 340))
-  return { background: `rgba(6, 11, 22, ${alpha.toFixed(3)})`, transition: 'none' }
+  return {
+    background: `rgba(var(--overlay-rgb, 12, 18, 20), ${alpha.toFixed(3)})`,
+    ...(dragging.value ? { transition: 'none' } : {}),
+  }
 })
 
 function isSheetViewport(): boolean {
-  return typeof window !== 'undefined' && window.innerWidth <= 560
+  if (typeof document !== 'undefined' && document.documentElement.classList.contains('compact')) return true
+  return typeof window !== 'undefined' && window.innerWidth < 760
 }
 
 function onSheetTouchStart(event: TouchEvent) {
@@ -97,6 +115,7 @@ function onSheetTouchMove(event: TouchEvent) {
     }
     if (dy > 8 && dy > Math.abs(dx) * 1.2) {
       dragLocked = true
+      dragging.value = true
     } else if (Math.abs(dx) > 12) {
       dragTracking = false
       return
@@ -108,34 +127,40 @@ function onSheetTouchMove(event: TouchEvent) {
   dragY.value = Math.max(0, Math.round(dy))
 }
 
-function onSheetTouchEnd() {
+async function onSheetTouchEnd() {
   if (!dragTracking) return
   const distance = dragY.value
   const elapsed = Math.max(1, Date.now() - dragStartAt)
   const velocity = distance / elapsed
   dragTracking = false
   dragLocked = false
-  dragY.value = 0
+  dragging.value = false
   if (distance > 96 || (distance > 32 && velocity > 0.45)) {
     haptic('light')
-    void requestClose()
+    const closed = await requestClose()
+    if (!closed) dragY.value = 0
+    return
   }
+  dragY.value = 0
 }
 
 function onSheetTouchCancel() {
   dragTracking = false
   dragLocked = false
+  dragging.value = false
   dragY.value = 0
 }
 
-async function requestClose() {
-  if (closing.value || !props.open) return
+async function requestClose(): Promise<boolean> {
+  if (closing.value || !props.open) return false
   closing.value = true
   try {
-    if (props.beforeClose && !(await props.beforeClose())) return
+    if (props.beforeClose && !(await props.beforeClose())) return false
     emit('close')
+    return true
   } catch (error) {
     console.error(error)
+    return false
   } finally {
     closing.value = false
   }
@@ -169,12 +194,12 @@ function resolveInitialFocus(): HTMLElement | null | undefined {
 
 <template>
   <Teleport to="body">
-    <Transition name="overlay-fade" appear>
+    <Transition name="overlay-fade" appear @after-leave="onAfterLeave">
       <div v-if="open" class="overlay" :style="overlayStyle" @mousedown.self="onBackdrop">
         <section
           ref="panel"
           class="modal"
-          :class="{ wide, dragging: dragY > 0 }"
+          :class="{ wide, dragging }"
           :style="sheetStyle"
           role="dialog"
           aria-modal="true"

@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { registerLayer } from '../lib/ui/focus'
 import GroupIcon from './GroupIcon.vue'
 import Icon from './Icon.vue'
@@ -44,7 +44,10 @@ const popoverStyle = ref<Record<string, string>>({})
 const triggerRef = ref<HTMLButtonElement | null>(null)
 const popoverRef = ref<HTMLDivElement | null>(null)
 const listRef = ref<HTMLDivElement | null>(null)
+const sheetListRef = ref<HTMLDivElement | null>(null)
 const searchRef = ref<HTMLInputElement | null>(null)
+const sheetSearchRef = ref<HTMLInputElement | null>(null)
+const listId = useId()
 
 let releaseLayer: (() => void) | null = null
 
@@ -60,6 +63,30 @@ const visibleOptions = computed(() => {
       String(option.value).toLowerCase().includes(needle),
   )
 })
+
+function optionId(index: number): string {
+  return `${listId}-opt-${index}`
+}
+
+const activeOptionId = computed(() =>
+  open.value && activeIndex.value >= 0 && activeIndex.value < visibleOptions.value.length
+    ? optionId(activeIndex.value)
+    : undefined,
+)
+
+function visibleScrollBand(el: HTMLElement): { top: number; bottom: number } {
+  let top = 0
+  let bottom = window.innerHeight || 768
+  for (let node = el.parentElement; node && node !== document.body; node = node.parentElement) {
+    const overflow = getComputedStyle(node).overflowY
+    if (overflow === 'visible') continue
+    const rect = node.getBoundingClientRect()
+    if (rect.height <= 0) continue
+    top = Math.max(top, rect.top)
+    bottom = Math.min(bottom, rect.bottom)
+  }
+  return { top, bottom }
+}
 
 function updatePosition() {
   const trigger = triggerRef.value
@@ -95,7 +122,7 @@ function updatePosition() {
 }
 
 function scrollActiveIntoView() {
-  const list = listRef.value
+  const list = props.sheet ? sheetListRef.value : listRef.value
   if (!list) return
   const el = list.children[activeIndex.value] as HTMLElement | undefined
   el?.scrollIntoView?.({ block: 'nearest' })
@@ -175,6 +202,30 @@ function onPopoverKeydown(event: KeyboardEvent) {
   }
 }
 
+function onSheetKeydown(event: KeyboardEvent) {
+  const count = visibleOptions.value.length
+  if (!count) return
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    moveActive(1)
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    moveActive(-1)
+  } else if (event.key === 'Home' && event.target !== sheetSearchRef.value) {
+    event.preventDefault()
+    activeIndex.value = 0
+    void nextTick(scrollActiveIntoView)
+  } else if (event.key === 'End' && event.target !== sheetSearchRef.value) {
+    event.preventDefault()
+    activeIndex.value = Math.max(0, count - 1)
+    void nextTick(scrollActiveIntoView)
+  } else if (event.key === 'Enter' && event.target === sheetSearchRef.value) {
+    event.preventDefault()
+    const picked = visibleOptions.value[activeIndex.value]
+    if (picked) choose(picked)
+  }
+}
+
 function onOutsideMouseDown(event: Event) {
   const target = event.target
   if (!(target instanceof Node)) return
@@ -186,6 +237,18 @@ function onOutsideMouseDown(event: Event) {
 function onViewportScroll(event: Event) {
   const target = event.target
   if (target instanceof Node && popoverRef.value?.contains(target)) return
+  const trigger = triggerRef.value
+  if (trigger && typeof window !== 'undefined') {
+    const rect = trigger.getBoundingClientRect()
+    if (rect.width > 0 || rect.height > 0) {
+      const vw = window.innerWidth || 1024
+      const band = visibleScrollBand(trigger)
+      if (rect.bottom <= band.top || rect.top >= band.bottom || rect.right <= 0 || rect.left >= vw) {
+        closePopover(false)
+        return
+      }
+    }
+  }
   updatePosition()
 }
 
@@ -209,7 +272,12 @@ watch(filterQuery, () => {
 })
 
 watch(open, (isOpen) => {
-  if (props.sheet) return
+  if (props.sheet) {
+    if (isOpen) {
+      void nextTick(scrollActiveIntoView)
+    }
+    return
+  }
   if (isOpen) {
     attachDesktopListeners()
     void nextTick(() => {
@@ -254,51 +322,62 @@ onBeforeUnmount(detachDesktopListeners)
       <span v-if="current?.hint" class="select-trigger-hint mono">{{ current.hint }}</span>
       <Icon name="chevron-down" :size="14" class="select-chevron" />
     </button>
-    <Modal v-if="open" :title="label" @close="closePopover(false)">
-      <div v-if="searchable" class="search">
-        <Icon name="search" :size="15" />
-        <input
-          v-model="filterQuery"
-          type="search"
-          :placeholder="tr('搜索选项…')"
-          :aria-label="tr('筛选选项')"
-          data-testid="select-sheet-search"
-        />
-        <button
-          v-if="filterQuery"
-          type="button"
-          class="icon-btn sm"
-          :aria-label="tr('清空')"
-          @click="filterQuery = ''"
-        >
-          <Icon name="x" :size="13" />
-        </button>
-      </div>
-      <div class="option-list" role="listbox" :aria-label="label">
-        <button
-          v-for="option in visibleOptions"
-          :key="String(option.value)"
-          type="button"
-          role="option"
-          class="option-row"
-          :class="{ active: option.value === modelValue }"
-          :aria-selected="option.value === modelValue"
-          :data-option-value="String(option.value)"
-          @click="choose(option)"
-        >
-          <GroupIcon
-            v-if="option.groupIcon !== undefined || option.groupType"
-            :icon="option.groupIcon"
-            :type="option.groupType"
-            :size="20"
-            class="select-option-icon"
+    <Modal :open="open" :title="label" @close="closePopover(false)">
+      <div class="select-sheet-body" @keydown="onSheetKeydown">
+        <div v-if="searchable" class="search">
+          <Icon name="search" :size="15" />
+          <input
+            ref="sheetSearchRef"
+            v-model="filterQuery"
+            type="search"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="open"
+            :aria-controls="listId"
+            :aria-activedescendant="activeOptionId"
+            :placeholder="tr('搜索选项…')"
+            :aria-label="tr('筛选选项')"
+            data-testid="select-sheet-search"
           />
-          <Icon v-else-if="option.icon" :name="option.icon" :size="16" class="select-option-glyph" />
-          <span class="option-label">{{ option.label }}</span>
-          <span v-if="option.hint" class="option-hint">{{ option.hint }}</span>
-          <Icon v-if="option.value === modelValue" name="check" :size="18" :stroke="2.4" class="option-check" />
-        </button>
-        <p v-if="!visibleOptions.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
+          <button
+            v-if="filterQuery"
+            type="button"
+            class="icon-btn sm"
+            :aria-label="tr('清空')"
+            @click="filterQuery = ''"
+          >
+            <Icon name="x" :size="13" />
+          </button>
+        </div>
+        <div :id="listId" ref="sheetListRef" class="option-list" role="listbox" :aria-label="label">
+          <button
+            v-for="(option, index) in visibleOptions"
+            :id="optionId(index)"
+            :key="String(option.value)"
+            type="button"
+            role="option"
+            class="option-row"
+            :class="{ active: option.value === modelValue, focused: index === activeIndex }"
+            :aria-selected="option.value === modelValue"
+            :data-option-value="String(option.value)"
+            @mouseenter="activeIndex = index"
+            @focus="activeIndex = index"
+            @click="choose(option)"
+          >
+            <GroupIcon
+              v-if="option.groupIcon !== undefined || option.groupType"
+              :icon="option.groupIcon"
+              :type="option.groupType"
+              :size="20"
+              class="select-option-icon"
+            />
+            <Icon v-else-if="option.icon" :name="option.icon" :size="16" class="select-option-glyph" />
+            <span class="option-label">{{ option.label }}</span>
+            <span v-if="option.hint" class="option-hint">{{ option.hint }}</span>
+            <Icon v-if="option.value === modelValue" name="check" :size="18" :stroke="2.4" class="option-check" />
+          </button>
+          <p v-if="!visibleOptions.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
+        </div>
       </div>
     </Modal>
   </template>
@@ -307,10 +386,13 @@ onBeforeUnmount(detachDesktopListeners)
     <button
       ref="triggerRef"
       type="button"
+      role="combobox"
       class="input select-trigger"
       :class="[size, { open }]"
       aria-haspopup="listbox"
       :aria-expanded="open"
+      :aria-controls="open ? listId : undefined"
+      :aria-activedescendant="activeOptionId"
       :aria-label="`${label}：${current?.label ?? tr('未选择')}`"
       v-bind="$attrs"
       @click="toggle"
@@ -347,6 +429,11 @@ onBeforeUnmount(detachDesktopListeners)
             ref="searchRef"
             v-model="filterQuery"
             type="search"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="open"
+            :aria-controls="listId"
+            :aria-activedescendant="activeOptionId"
             :placeholder="tr('搜索选项…')"
             :aria-label="tr('筛选下拉选项')"
             data-testid="select-search"
@@ -362,9 +449,10 @@ onBeforeUnmount(detachDesktopListeners)
           </button>
         </div>
 
-        <div ref="listRef" class="select-options" role="listbox" :aria-label="label">
+        <div :id="listId" ref="listRef" class="select-options" role="listbox" :aria-label="label">
           <button
             v-for="(option, index) in visibleOptions"
+            :id="optionId(index)"
             :key="String(option.value)"
             type="button"
             role="option"
