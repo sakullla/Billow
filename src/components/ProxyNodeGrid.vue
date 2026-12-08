@@ -64,6 +64,14 @@ function unpark() {
   parked.value = false
 }
 
+function updateParkedHeight() {
+  const el = root.value
+  if (!parked.value || !el) return
+  const tracks = getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean).length
+  const perRow = Math.max(1, tracks)
+  parkedHeight.value = Math.max(0, Math.ceil(props.nodes.length / perRow) * stride.value - gap.value)
+}
+
 /** Sized like the real grid (tracks resolve without items), or rendered now when already in view. */
 function park() {
   const el = root.value
@@ -78,9 +86,7 @@ function park() {
     unpark()
     return
   }
-  const tracks = getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean).length
-  const perRow = Math.max(1, tracks)
-  parkedHeight.value = Math.max(0, Math.ceil(props.nodes.length / perRow) * stride.value - gap.value)
+  updateParkedHeight()
   parkObserver = new IntersectionObserver((entries) => {
     if (entries.some((entry) => entry.isIntersecting)) unpark()
   }, { root: area ?? null, rootMargin: `${PARK_MARGIN}px 0px` })
@@ -146,7 +152,16 @@ watch(virtual, (enabled) => {
   if (enabled) observe()
   else disconnect()
 }, { flush: 'post' })
-watch(() => [props.nodes, props.dense, props.list, props.compact], () => { void nextTick(schedule) })
+watch(() => [props.nodes, props.dense, props.list, props.compact], () => {
+  if (parked.value) {
+    if (props.nodes.length <= PARK_MIN) {
+      unpark()
+    } else {
+      updateParkedHeight()
+    }
+  }
+  void nextTick(schedule)
+})
 onBeforeUnmount(() => {
   disposed = true
   disconnect()

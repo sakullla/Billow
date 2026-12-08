@@ -15,6 +15,8 @@ export type KernelChannel = 'stable' | 'preview'
 /** Which kernel carries traffic. Older installs have no stored value and use Mihomo. */
 export type KernelEngine = 'mihomo' | 'rust'
 export type LogLevel = 'debug' | 'info' | 'warning' | 'error'
+export const RUNTIME_LOG_LEVELS = ['debug', 'info', 'warning', 'error', 'silent'] as const
+export type RuntimeLogLevel = (typeof RUNTIME_LOG_LEVELS)[number]
 export type Platform = 'desktop' | 'android' | 'ios'
 
 export interface ProfileItem {
@@ -142,6 +144,8 @@ export interface SystemProxySettings {
   mode: SystemProxyMode
   pac_script: string
   bypass: string[]
+  /** Periodically verify and restore OS system proxy when externally modified (R4). */
+  guard?: boolean
 }
 
 export interface GeoUrls {
@@ -547,6 +551,45 @@ export interface CustomNodesImportResult {
   errors: ParseItemError[]
 }
 
+/** Direct latency probe result for one custom node (R7). */
+export interface CustomNodeDelayResult {
+  id: string
+  name: string
+  runtime_name: string | null
+  delay_ms: number | null
+  failed: boolean
+  error: string | null
+}
+
+/** URI / YAML share payload for one custom node (R7). */
+export interface CustomNodeShare {
+  id: string
+  name: string
+  protocol: string
+  uri: string | null
+  reason: string | null
+  yaml: string
+}
+
+/** Result of switching the kernel log level at runtime (R8). */
+export interface RuntimeLogLevelResult {
+  level: RuntimeLogLevel
+  applied_live: boolean
+  snapshot: Snapshot
+}
+
+/** Linux TUN device accessibility, capabilities and graphical elevation status (R4). */
+export interface LinuxTunStatus {
+  supported: boolean
+  tun_device_accessible: boolean
+  kernel_path: string | null
+  has_capabilities: boolean
+  ready: boolean
+  pkexec_available: boolean
+  sudo_command: string | null
+  message: string | null
+}
+
 export const DEFAULT_LANDING_PRESETS: readonly LandingPresetInfo[] = [
   {
     id: 'ai',
@@ -620,6 +663,7 @@ export interface Snapshot {
   tun: boolean
   vpn: boolean
   pending_url: string | null
+  pending_name: string | null
   failure: string | null
   /** Structured settings shortcut for a failed action; null when no settings page applies (T8). */
   failure_hint: FailureHint | null
@@ -800,6 +844,8 @@ export interface AppInfo {
   auto_exit_ip: boolean
   /** Keep a daily traffic history; off by default (R43). */
   traffic_history: boolean
+  /** macOS menu bar live speed display; off by default (R3). */
+  show_tray_speed: boolean
   data_dir: string | null
 }
 
@@ -918,9 +964,10 @@ export interface BackupProfileSummary {
   active: boolean
 }
 
-/** What a cloud backup holds, read without restoring it. */
+/** What a local or cloud backup holds, read without restoring it (R38, R9). */
 export interface RemoteBackupDetail {
   name: string
+  encrypted: boolean
   app_version: string
   platform: string
   device: string
@@ -929,6 +976,8 @@ export interface RemoteBackupDetail {
   size: number
   profiles: BackupProfileSummary[]
 }
+
+export type BackupDetail = RemoteBackupDetail
 
 export interface WebdavTestResult {
   available: boolean
@@ -1102,6 +1151,7 @@ export function defaultSystemProxy(): SystemProxySettings {
     mode: 'manual',
     pac_script: DEFAULT_PAC_SCRIPT,
     bypass: [...DEFAULT_PROXY_BYPASS],
+    guard: false,
   }
 }
 
@@ -1248,6 +1298,7 @@ export function emptySnapshot(): Snapshot {
     tun: false,
     vpn: false,
     pending_url: null,
+    pending_name: null,
     failure: null,
     failure_hint: null,
     input_error: null,
@@ -1451,6 +1502,7 @@ function normalizeSystemProxy(raw: unknown): SystemProxySettings {
     mode: mode === 'pac' ? 'pac' : 'manual',
     pac_script: pacScript || base.pac_script,
     bypass: Array.isArray(value.bypass) ? strings(value.bypass) : base.bypass,
+    ...(typeof value.guard === 'boolean' ? { guard: value.guard } : {}),
   }
 }
 
@@ -1711,6 +1763,59 @@ export function normalizeCustomNodesImportResult(raw: unknown): CustomNodesImpor
   }
 }
 
+export function normalizeCustomNodeDelayResult(raw: unknown): CustomNodeDelayResult {
+  const value = obj(raw)
+  const failed = Boolean(value.failed)
+  return {
+    id: str(value.id),
+    name: str(value.name),
+    runtime_name: optStr(value.runtime_name),
+    delay_ms: failed ? null : num(value.delay_ms),
+    failed,
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeCustomNodeShare(raw: unknown): CustomNodeShare {
+  const value = obj(raw)
+  return {
+    id: str(value.id),
+    name: str(value.name),
+    protocol: str(value.protocol),
+    uri: optStr(value.uri),
+    reason: optStr(value.reason),
+    yaml: str(value.yaml),
+  }
+}
+
+export function normalizeRuntimeLogLevel(value: unknown): RuntimeLogLevel {
+  const text = str(value).trim().toLowerCase()
+  return (RUNTIME_LOG_LEVELS as readonly string[]).includes(text) ? (text as RuntimeLogLevel) : 'info'
+}
+
+export function normalizeRuntimeLogLevelResult(raw: unknown): RuntimeLogLevelResult {
+  const value = obj(raw)
+  return {
+    level: normalizeRuntimeLogLevel(value.level),
+    applied_live: Boolean(value.applied_live),
+    snapshot: normalizeSnapshot(value.snapshot),
+  }
+}
+
+export function normalizeLinuxTunStatus(raw: unknown): LinuxTunStatus {
+  const value = obj(raw)
+  return {
+    supported: Boolean(value.supported),
+    tun_device_accessible: Boolean(value.tun_device_accessible),
+    kernel_path: optStr(value.kernel_path),
+    has_capabilities: Boolean(value.has_capabilities),
+    ready: Boolean(value.ready),
+    pkexec_available: Boolean(value.pkexec_available),
+    sudo_command: optStr(value.sudo_command),
+    message: optStr(value.message),
+  }
+}
+
 /** Accepts whatever the backend sends and fills every field the UI reads. */
 function normalizeSmartDecision(raw: unknown): SmartDecision | undefined {
   const value = obj(raw)
@@ -1759,6 +1864,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     tun: Boolean(source.tun),
     vpn: Boolean(source.vpn),
     pending_url: optStr(source.pending_url),
+    pending_name: optStr(source.pending_name),
     failure: optStr(source.failure),
     failure_hint: source.failure_hint === 'port' || source.failure_hint === 'tun' ? source.failure_hint : null,
     input_error: optStr(source.input_error),

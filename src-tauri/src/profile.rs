@@ -877,6 +877,7 @@ pub struct ProfileSnapshot {
     pub tun: bool,
     pub vpn: bool,
     pub pending_url: Option<String>,
+    pub pending_name: Option<String>,
     pub failure: Option<String>,
     /// Structured shortcut for the failure banner; set from the launch error, never parsed from text (T8).
     pub failure_hint: Option<FailureHint>,
@@ -959,6 +960,23 @@ pub struct CustomNodesImportResult {
     pub snapshot: ProfileSnapshot,
     pub imported: Vec<CustomNode>,
     pub errors: Vec<ParseItemError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CustomNodeDelayResult {
+    pub id: String,
+    pub name: String,
+    pub runtime_name: Option<String>,
+    pub delay_ms: Option<u64>,
+    pub failed: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RuntimeLogLevelResult {
+    pub level: String,
+    pub applied_live: bool,
+    pub snapshot: ProfileSnapshot,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3251,6 +3269,7 @@ pub struct ProfileBook {
     profiles: Vec<Profile>,
     takeover: Takeover,
     pending_url: Option<String>,
+    pending_name: Option<String>,
     packet_status_error: Option<String>,
     packet_session_state: PacketSessionState,
     packet_controller_ready: bool,
@@ -3348,6 +3367,7 @@ struct BookRestorePoint {
     home_failure: Option<String>,
     input_error: Option<String>,
     pending_url: Option<String>,
+    pending_name: Option<String>,
     mixed_port: Option<i64>,
     mode: Option<String>,
     connected: bool,
@@ -3367,6 +3387,7 @@ impl ProfileBook {
             profiles: Vec::new(),
             takeover: Takeover::default(),
             pending_url: None,
+            pending_name: None,
             packet_status_error: None,
             packet_session_state: PacketSessionState::Unknown,
             packet_controller_ready: false,
@@ -3475,6 +3496,7 @@ impl ProfileBook {
             tun: self.takeover.tun,
             vpn: self.takeover.vpn,
             pending_url: self.pending_url.clone(),
+            pending_name: self.pending_name.clone(),
             failure: self.packet_status_error.clone().or_else(|| self.home_failure.clone()),
             failure_hint: self.home_failure_hint,
             input_error: self.input_error.clone(),
@@ -3601,6 +3623,10 @@ impl ProfileBook {
     }
 
     pub fn add_subscription(&mut self, url: &str) -> ProfileSnapshot {
+        self.add_subscription_named(url, None)
+    }
+
+    pub fn add_subscription_named(&mut self, url: &str, name: Option<&str>) -> ProfileSnapshot {
         match validate_subscription_url(url.trim()) {
             Ok(url) => {
                 // Trimmed comparison against existing sources: deep links and other
@@ -3612,9 +3638,13 @@ impl ProfileBook {
                 {
                     self.input_error = Some(duplicate_error());
                 } else {
+                    let fallback = subscription_name(&url);
+                    let display_name = name
+                        .map(|raw| clean_name(raw, &fallback))
+                        .unwrap_or(fallback);
                     self.push_profile(
                         ProfileKind::Subscription,
-                        subscription_name(&url),
+                        display_name,
                         url,
                         String::new(),
                     );
@@ -3632,8 +3662,15 @@ impl ProfileBook {
             self.input_error = Some(content_error());
             return self.snapshot();
         }
+        let stored = match parse_config(content) {
+            Ok(value) if !is_uri_list_mapping(&value) => content.to_string(),
+            _ => match parse_subscription_content(content.to_string()) {
+                Ok((wrapped, _)) => wrapped,
+                Err(_) => content.to_string(),
+            },
+        };
         let name = clean_name(name, "本地配置");
-        self.push_profile(ProfileKind::Local, name, String::new(), content.to_string());
+        self.push_profile(ProfileKind::Local, name, String::new(), stored);
         self.input_error = None;
         self.persist();
         self.snapshot()
@@ -3641,8 +3678,9 @@ impl ProfileBook {
 
     pub fn stage_install_link(&mut self, raw: &str) -> ProfileSnapshot {
         match parse_install_link(raw) {
-            Ok(url) => {
+            Ok((url, name)) => {
                 self.pending_url = Some(url);
+                self.pending_name = name;
                 self.input_error = None;
             }
             Err(message) => self.input_error = Some(message),
@@ -3654,10 +3692,12 @@ impl ProfileBook {
         let Some(url) = self.pending_url.clone() else {
             return self.snapshot();
         };
+        let pending_name = self.pending_name.clone();
         let before = self.profiles.len();
-        let snapshot = self.add_subscription(&url);
+        let snapshot = self.add_subscription_named(&url, pending_name.as_deref());
         if self.profiles.len() == before + 1 {
             self.pending_url = None;
+            self.pending_name = None;
             self.input_error = None;
             self.persist();
         }
@@ -3669,6 +3709,7 @@ impl ProfileBook {
 
     pub fn cancel_pending(&mut self) -> ProfileSnapshot {
         self.pending_url = None;
+        self.pending_name = None;
         self.input_error = None;
         self.snapshot()
     }
@@ -4027,6 +4068,69 @@ impl ProfileBook {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub fn record_failure_log(&mut self, message: &str) {
         self.append_logs(vec![diagnostics::failure_log(message)]);
+    }
+
+    pub fn record_info_log(&mut self, message: &str) {
+        self.append_logs(vec![LogView {
+            level: "info".to_string(),
+            message: message.to_string(),
+            time_ms: now_ms(),
+            hint: None,
+            hint_kind: None,
+        }]);
+    }
+
+    /// Returns `(host, port)` of the active local mixed proxy when connected.
+    pub fn active_proxy_endpoint(&self) -> Option<(String, u16)> {
+        if !self.connected {
+            return None;
+        }
+        let host = self.settings.system_proxy.effective_host();
+        let port = self
+            .mixed_port
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .or_else(|| self.our_endpoint.as_ref().map(|ep| ep.port))
+            .unwrap_or(FALLBACK_MIXED_PORT as u16);
+        Some((host, port))
+    }
+
+    /// Whether the currently running (or selected) engine is the native Rust kernel.
+    pub fn is_rust_engine_active(&self) -> bool {
+        self.engine_runtime
+            .as_ref()
+            .map(|identity| identity.engine == Engine::Rust)
+            .unwrap_or(self.engine == Engine::Rust)
+    }
+
+    /// Checks whether the OS system proxy still points at Billow when the optional
+    /// system proxy guard is enabled (R4). Returns `true` when external tampering
+    /// was detected and Billow restored its proxy settings.
+    pub fn check_system_proxy_guard(&mut self, proxy: &mut dyn SystemProxy) -> bool {
+        if self.platform != ClientPlatform::Desktop
+            || !self.connected
+            || !self.kernel_running
+            || !self.takeover.system_proxy
+            || !self.settings.system_proxy.guard
+            || self.shutting_down
+        {
+            return false;
+        }
+        let Some(endpoint) = self.our_endpoint.clone() else {
+            return false;
+        };
+        let settings = self.settings.system_proxy.clone().normalized();
+        match proxy.matches(&endpoint, &settings) {
+            Ok(false) => {
+                proxy.configure(&settings);
+                if proxy.set_http_https(&endpoint).is_ok() {
+                    self.record_info_log(crate::i18n::tr(crate::i18n::Key::ProxyGuardRestored));
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
     }
 
     /// 重启内核 (R35): stops the process and respawns it with the current effective
@@ -5585,6 +5689,7 @@ impl ProfileBook {
             home_failure: self.home_failure.clone(),
             input_error: self.input_error.clone(),
             pending_url: self.pending_url.clone(),
+            pending_name: self.pending_name.clone(),
             mixed_port: self.mixed_port,
             mode: self.mode.clone(),
             connected: self.connected,
@@ -5607,6 +5712,7 @@ impl ProfileBook {
         self.home_failure = point.home_failure;
         self.input_error = point.input_error;
         self.pending_url = point.pending_url;
+        self.pending_name = point.pending_name;
         self.mixed_port = point.mixed_port;
         self.mode = point.mode;
         self.connected = point.connected;
@@ -5709,6 +5815,7 @@ impl ProfileBook {
         self.home_failure = None;
         self.input_error = None;
         self.pending_url = None;
+        self.pending_name = None;
         self.recompute_effective();
         if let Some(mode) = self.chosen_mode.clone() {
             self.mode = Some(mode);
@@ -7180,8 +7287,48 @@ fn ensure_tun_dns(yaml: &str, settings: &KernelSettings) -> Result<String, Strin
     serde_yaml::to_string(&value).map_err(|_| content_error())
 }
 
+fn is_uri_list_mapping(value: &Value) -> bool {
+    let Some(map) = value.as_mapping() else {
+        return false;
+    };
+    if map.is_empty() {
+        return false;
+    }
+    const CLASH_KEYS: &[&str] = &[
+        "proxies",
+        "proxy-providers",
+        "proxy-groups",
+        "rules",
+        "rule-providers",
+        "mixed-port",
+        "port",
+        "socks-port",
+        "mode",
+        "dns",
+        "tun",
+        "listeners",
+        "allow-lan",
+        "external-controller",
+        "hosts",
+        "sniffer",
+    ];
+    if map
+        .keys()
+        .filter_map(Value::as_str)
+        .any(|key| CLASH_KEYS.contains(&key))
+    {
+        return false;
+    }
+    map.keys()
+        .filter_map(Value::as_str)
+        .any(|key| key.contains("://"))
+}
+
 fn subscription_proxy_count(text: &str) -> Option<usize> {
     let value = parse_config(text).ok()?;
+    if is_uri_list_mapping(&value) {
+        return None;
+    }
     Some(mapping_get(&value, "proxies").and_then(Value::as_sequence).map_or(0, Vec::len))
 }
 
@@ -8254,6 +8401,213 @@ impl ProfileBook {
         self.snapshot()
     }
 
+    /// Updates `settings.log_level` persistently and applies it live via
+    /// `PATCH /configs {"log-level": ...}` when the kernel is running (R8).
+    pub fn set_runtime_log_level(
+        &mut self,
+        level: &str,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<RuntimeLogLevelResult, String> {
+        let normalized = level.trim().to_ascii_lowercase();
+        if !matches!(
+            normalized.as_str(),
+            "debug" | "info" | "warning" | "error" | "silent"
+        ) {
+            return Err("不支持的日志级别".to_string());
+        }
+        self.settings.log_level = Some(normalized.clone());
+        self.recompute_effective();
+        self.persist();
+
+        let applied_live = if kernel.running() {
+            if let Some(endpoint) = kernel.controller() {
+                let ok = nodes::patch_log_level(&endpoint, &normalized).is_ok();
+                if ok {
+                    if let Some(base) = self.runtime_base.as_deref() {
+                        if let Ok(mut value) = serde_yaml::from_str::<Value>(base) {
+                            if let Some(map) = value.as_mapping_mut() {
+                                map.insert(
+                                    Value::String("log-level".to_string()),
+                                    Value::String(normalized.clone()),
+                                );
+                                if let Ok(updated) = serde_yaml::to_string(&value) {
+                                    self.runtime_base = Some(updated);
+                                }
+                            }
+                        }
+                    }
+                }
+                ok
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        Ok(RuntimeLogLevelResult {
+            level: normalized,
+            applied_live,
+            snapshot: self.snapshot(),
+        })
+    }
+
+    /// Resolves deterministic `CustomNode.id -> runtime_name` mapping for the
+    /// currently active profile (standalone or subscription overlay) (R7).
+    pub fn custom_node_runtime_names(&self) -> std::collections::HashMap<String, String> {
+        if self.active_id.as_deref() == Some(CUSTOM_PROFILE_ID) {
+            return custom_nodes::resolve_standalone_runtime_names(&self.custom_nodes)
+                .unwrap_or_default();
+        }
+        if !self.custom_nodes.overlay_enabled || !self.custom_nodes.has_enabled_nodes() {
+            return std::collections::HashMap::new();
+        }
+        if let Some(profile) = self
+            .active_id
+            .as_deref()
+            .and_then(|id| self.profiles.iter().find(|p| p.id == id))
+        {
+            if let Ok(prepared) =
+                prepare_named(&profile.content, &profile.applied_override, &profile.name)
+            {
+                return custom_nodes::resolve_overlay_runtime_names(
+                    &prepared.yaml,
+                    &self.custom_nodes,
+                )
+                .unwrap_or_default();
+            }
+        }
+        std::collections::HashMap::new()
+    }
+
+    /// Directly probes one custom node by its stable `CustomNode.id` (R7).
+    pub fn test_custom_node(
+        &mut self,
+        id: &str,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<CustomNodeDelayResult, String> {
+        self.sync_nodes(kernel);
+        let Some(node) = self.custom_nodes.nodes.iter().find(|n| n.id == id).cloned() else {
+            return Err("未找到该自建节点".to_string());
+        };
+        if !self.kernel_running || !self.connected {
+            return Err("请先连接代理后再测速".to_string());
+        }
+        if !node.enabled {
+            return Ok(CustomNodeDelayResult {
+                id: node.id,
+                name: node.name,
+                runtime_name: None,
+                delay_ms: None,
+                failed: true,
+                error: Some("节点已停用，启用后才能测速".to_string()),
+            });
+        }
+        let runtime_names = self.custom_node_runtime_names();
+        let Some(runtime_name) = runtime_names.get(&node.id).cloned() else {
+            return Ok(CustomNodeDelayResult {
+                id: node.id,
+                name: node.name,
+                runtime_name: None,
+                delay_ms: None,
+                failed: true,
+                error: Some("节点未注入当前运行配置，请检查叠加开关或前置节点配置".to_string()),
+            });
+        };
+        let results = kernel.probe_delays("", std::slice::from_ref(&runtime_name))?;
+        let delay_ms = results.first().and_then(|item| item.delay_ms);
+        if let Some(target) = self.nodes_target() {
+            if let Some(groups) = self.delay_target_groups(target) {
+                let profile_id = self.target_id(target);
+                self.record_delays(&profile_id, &groups, results);
+            }
+        }
+        Ok(CustomNodeDelayResult {
+            id: node.id,
+            name: node.name,
+            runtime_name: Some(runtime_name),
+            delay_ms,
+            failed: delay_ms.is_none(),
+            error: None,
+        })
+    }
+
+    /// Directly probes all enabled custom nodes using the concurrent delay pool (R7).
+    pub fn test_all_custom_nodes(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<Vec<CustomNodeDelayResult>, String> {
+        self.sync_nodes(kernel);
+        if !self.kernel_running || !self.connected {
+            return Err("请先连接代理后再测速".to_string());
+        }
+        let enabled_nodes: Vec<CustomNode> = self
+            .custom_nodes
+            .nodes
+            .iter()
+            .filter(|node| node.enabled)
+            .cloned()
+            .collect();
+        if enabled_nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let runtime_names = self.custom_node_runtime_names();
+        let mut to_probe: Vec<String> = Vec::new();
+        for node in &enabled_nodes {
+            if let Some(runtime_name) = runtime_names.get(&node.id) {
+                if !to_probe.contains(runtime_name) {
+                    to_probe.push(runtime_name.clone());
+                }
+            }
+        }
+        let mut delay_by_name: std::collections::HashMap<String, Option<u64>> =
+            std::collections::HashMap::new();
+        if !to_probe.is_empty() {
+            let results = kernel.probe_delays("", &to_probe)?;
+            for item in &results {
+                delay_by_name.insert(item.name.clone(), item.delay_ms);
+            }
+            if let Some(target) = self.nodes_target() {
+                if let Some(groups) = self.delay_target_groups(target) {
+                    let profile_id = self.target_id(target);
+                    self.record_delays(&profile_id, &groups, results);
+                }
+            }
+        }
+        Ok(enabled_nodes
+            .into_iter()
+            .map(|node| match runtime_names.get(&node.id).cloned() {
+                Some(runtime_name) => {
+                    let delay_ms = delay_by_name.get(&runtime_name).copied().flatten();
+                    CustomNodeDelayResult {
+                        id: node.id,
+                        name: node.name,
+                        runtime_name: Some(runtime_name),
+                        delay_ms,
+                        failed: delay_ms.is_none(),
+                        error: None,
+                    }
+                }
+                None => CustomNodeDelayResult {
+                    id: node.id,
+                    name: node.name,
+                    runtime_name: None,
+                    delay_ms: None,
+                    failed: true,
+                    error: Some("节点未注入当前运行配置，请检查叠加开关或前置节点配置".to_string()),
+                },
+            })
+            .collect())
+    }
+
+    /// Exports one custom node as a standard share URI or graceful YAML fallback (R7).
+    pub fn export_custom_node_share(&self, id: &str) -> Result<custom_nodes::CustomNodeShare, String> {
+        let Some(node) = self.custom_nodes.nodes.iter().find(|node| node.id == id) else {
+            return Err("未找到该自建节点".to_string());
+        };
+        Ok(custom_nodes::export_node_share(node))
+    }
+
     fn custom_nodes_warnings(&self) -> Vec<CustomNodeWarning> {
         if self.active_id.as_deref() == Some(CUSTOM_PROFILE_ID) {
             if self.custom_nodes.nodes.is_empty() {
@@ -9023,15 +9377,12 @@ fn usage_from_parts(used: Option<u64>, total: Option<u64>, expire: Option<u64>) 
     }
 }
 
-fn parse_install_link(raw: &str) -> Result<String, String> {
+fn parse_install_link(raw: &str) -> Result<(String, Option<String>), String> {
     let raw = raw.trim();
-    if raw.to_ascii_lowercase().starts_with("clash://") {
-        return Err(link_error());
-    }
-    let Some(rest) = strip_prefix_ignore_ascii_case(raw, "billow://") else {
-        return Err(link_error());
-    };
-    let Some((host, query)) = rest.split_once('?') else {
+    let rest = strip_prefix_ignore_ascii_case(raw, "billow://")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw, "clash://"))
+        .ok_or_else(link_error)?;
+    let Some((host, query_and_frag)) = rest.split_once('?') else {
         return Err(link_error());
     };
     if !host
@@ -9040,7 +9391,9 @@ fn parse_install_link(raw: &str) -> Result<String, String> {
     {
         return Err(link_error());
     }
+    let query = query_and_frag.split('#').next().unwrap_or(query_and_frag);
     let mut urls = Vec::new();
+    let mut name: Option<String> = None;
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -9048,12 +9401,18 @@ fn parse_install_link(raw: &str) -> Result<String, String> {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key.eq_ignore_ascii_case("url") {
             urls.push(percent_decode(value));
+        } else if key.eq_ignore_ascii_case("name") && name.is_none() {
+            let decoded = percent_decode(&value.replace('+', " "));
+            let cleaned = clean_name(&decoded, "");
+            if !cleaned.is_empty() {
+                name = Some(cleaned);
+            }
         }
     }
     if urls.len() != 1 {
         return Err(one_link_error());
     }
-    validate_subscription_url(&urls[0])
+    Ok((validate_subscription_url(&urls[0])?, name))
 }
 
 fn validate_subscription_url(url: &str) -> Result<String, String> {
@@ -9138,6 +9497,138 @@ fn clean_name(name: &str, fallback: &str) -> String {
     }
 }
 
+fn looks_like_html_document(raw: &str) -> bool {
+    let lower = raw.trim_start().to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || lower.contains("</html>")
+        || lower.contains("</body>")
+}
+
+/// Validates that an `http://` or `https://` line inside a pure-node subscription
+/// has strict proxy-URI shape (no non-root path, no HTML/prose wrapper, and either
+/// explicit credentials `user:pass@` or an explicit non-zero `:port`), preventing
+/// web URLs in HTTP 200 error/notice pages from being misparsed as HTTP proxies.
+fn is_strict_http_proxy_uri(line: &str) -> bool {
+    let Some((scheme, rest)) = line.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    let before_frag = rest.split_once('#').map_or(rest, |(left, _)| left);
+    if before_frag.is_empty()
+        || before_frag
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
+    {
+        return false;
+    }
+    let authority_and_path = before_frag.split_once('?').map_or(before_frag, |(left, _)| left);
+    let authority = match authority_and_path.split_once('/') {
+        Some((auth, path)) => {
+            if !path.is_empty() {
+                return false;
+            }
+            auth
+        }
+        None => authority_and_path,
+    };
+    if authority.is_empty() {
+        return false;
+    }
+    let (has_userinfo, hostport) = match authority.rsplit_once('@') {
+        Some((user, hp)) => (!user.is_empty(), hp),
+        None => (false, authority),
+    };
+    if hostport.is_empty() {
+        return false;
+    }
+    let (host, explicit_port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let Some((h, after)) = stripped.split_once(']') else {
+            return false;
+        };
+        let port = match after.strip_prefix(':') {
+            Some(raw_port) => match raw_port.parse::<u16>() {
+                Ok(p) if p > 0 => Some(p),
+                _ => return false,
+            },
+            None if after.is_empty() => None,
+            None => return false,
+        };
+        (h, port)
+    } else if let Some((h, raw_port)) = hostport.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        match raw_port.parse::<u16>() {
+            Ok(p) if p > 0 => (h, Some(p)),
+            _ => return false,
+        }
+    } else {
+        (hostport, None)
+    };
+    if host.is_empty() {
+        return false;
+    }
+    has_userinfo || explicit_port.is_some()
+}
+
+fn is_subscription_node_uri_line(line: &str) -> bool {
+    let Some((scheme, rest)) = line.split_once("://") else {
+        return false;
+    };
+    if rest.trim().is_empty() {
+        return false;
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "vless" | "vmess" | "trojan" | "ss" | "hysteria" | "hysteria2" | "hy2" | "tuic"
+        | "anytls" | "socks5" | "socks5h" | "socks" => true,
+        "http" | "https" => is_strict_http_proxy_uri(line),
+        _ => false,
+    }
+}
+
+fn wrap_nodes_as_subscription_yaml(raw: &str) -> Option<(String, usize)> {
+    if looks_like_html_document(raw) {
+        return None;
+    }
+    let candidates: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| is_subscription_node_uri_line(line))
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let filtered = candidates.join("\n");
+    let parsed = custom_nodes::parse_nodes_input(&filtered, &[]);
+    if parsed.parsed.is_empty() {
+        return None;
+    }
+    let mut state = CustomNodesState {
+        overlay_enabled: false,
+        rules_enabled: false,
+        ..CustomNodesState::default()
+    };
+    for item in parsed.parsed {
+        let id = state.alloc_node_id();
+        state.nodes.push(CustomNode {
+            id,
+            name: item.name,
+            enabled: true,
+            note: item.note,
+            protocol: item.protocol,
+            raw_yaml: item.raw_yaml,
+            dialer: custom_nodes::DialerTarget::Direct,
+        });
+    }
+    let standalone = custom_nodes::generate_standalone_yaml(&state).ok()?;
+    Some((standalone.yaml, standalone.node_count))
+}
+
 fn parse_subscription_content(mut content: String) -> Result<(String, usize), String> {
     fn trim_body(text: &mut String) {
         text.truncate(text.trim_end().len());
@@ -9148,17 +9639,25 @@ fn parse_subscription_content(mut content: String) -> Result<(String, usize), St
     if let Some(count) = subscription_proxy_count(&content) {
         return Ok((content, count));
     }
+    let raw_trimmed = content.clone();
     content.retain(|ch| !ch.is_whitespace());
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
     for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
         if let Ok(bytes) = engine.decode(&content) {
-            let mut decoded = String::from_utf8(bytes).map_err(|_| content_error())?;
-            trim_body(&mut decoded);
-            if let Some(count) = subscription_proxy_count(&decoded) {
-                return Ok((decoded, count));
+            if let Ok(mut decoded) = String::from_utf8(bytes) {
+                trim_body(&mut decoded);
+                if let Some(count) = subscription_proxy_count(&decoded) {
+                    return Ok((decoded, count));
+                }
+                if let Some(wrapped) = wrap_nodes_as_subscription_yaml(&decoded) {
+                    return Ok(wrapped);
+                }
             }
             break;
         }
+    }
+    if let Some(wrapped) = wrap_nodes_as_subscription_yaml(&raw_trimmed) {
+        return Ok(wrapped);
     }
     Err(content_error())
 }
@@ -11553,12 +12052,29 @@ rules:\n  - MATCH,pick\n",
         assert!(confirmed.active_id.is_none());
         assert!(book.confirm_pending().profiles.len() == 1);
 
+        let clash_staged = book.stage_install_link(
+            "clash://install-config?url=https%3A%2F%2Fexample.com%2Fother&name=My%20Airport",
+        );
+        assert_eq!(clash_staged.input_error, None);
+        assert_eq!(clash_staged.pending_url.as_deref(), Some("https://example.com/other"));
+        assert_eq!(clash_staged.pending_name.as_deref(), Some("My Airport"));
+        assert_eq!(clash_staged.profiles.len(), 1);
+        let clash_cancelled = book.cancel_pending();
+        assert!(clash_cancelled.pending_url.is_none());
+        assert!(clash_cancelled.pending_name.is_none());
+        assert_eq!(clash_cancelled.profiles.len(), 1);
+
         let before = book.snapshot();
         let rejected =
-            book.stage_install_link("clash://install-config?url=https://example.com/other");
+            book.stage_install_link("shadowrocket://install-config?url=https://example.com/other");
         assert_eq!(rejected.input_error.as_deref(), Some(link_error().as_str()));
         assert_eq!(rejected.profiles.len(), before.profiles.len());
         assert!(rejected.pending_url.is_none());
+        assert!(rejected.pending_name.is_none());
+
+        let bad_clash = book.stage_install_link("clash://install-config?url=ftp://example.com/a");
+        assert!(bad_clash.input_error.is_some());
+        assert!(bad_clash.pending_url.is_none());
 
         let doubled = book.stage_install_link(
             "billow://install-config?url=https://a.example/x&url=https://b.example/y",
@@ -12150,21 +12666,16 @@ rules:\n  - MATCH,pick\n",
     }
 
     #[test]
-    fn deep_link_scheme_is_billow_only() {
+    fn deep_link_schemes_register_billow_and_clash() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         assert_eq!(
             config["plugins"]["deep-link"]["desktop"]["schemes"],
-            serde_json::json!(["billow"])
+            serde_json::json!(["billow", "clash"])
         );
         assert_eq!(
             config["plugins"]["deep-link"]["mobile"][0]["scheme"],
-            serde_json::json!(["billow"])
-        );
-        assert!(
-            !include_str!("../tauri.conf.json")
-                .to_ascii_lowercase()
-                .contains("clash")
+            serde_json::json!(["billow", "clash"])
         );
         let capability: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
@@ -12187,6 +12698,13 @@ rules:\n  - MATCH,pick\n",
             "allow-preview-profile-override",
             "allow-set-profile-age-key",
             "allow-export-logs",
+            "allow-test-custom-node",
+            "allow-test-all-custom-nodes",
+            "allow-export-node-share",
+            "allow-set-runtime-log-level",
+            "allow-linux-tun-status",
+            "allow-authorize-linux-tun",
+            "allow-inspect-backup-text",
         ] {
             assert!(permissions.contains(&permission), "{permission}");
         }
@@ -16917,5 +17435,240 @@ rules:
             .expect("switch to pure custom profile should succeed");
         assert!(switched.custom_profile_active);
         assert!(book.disabled_rules.is_empty());
+    }
+
+    #[test]
+    fn clash_install_link_confirm_uses_pending_name_and_wraps_pure_node_subscriptions() {
+        use base64::Engine;
+        let dir = temp_dir("clash-and-nodes");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = CustomTestKernel::default();
+
+        // Confirming clash:// with optional `name` applies it as the profile display name.
+        let staged = book.stage_install_link(
+            "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fnodes&name=%E6%98%9F%E6%B2%B3+Sub",
+        );
+        assert_eq!(staged.pending_url.as_deref(), Some("https://sub.example.com/nodes"));
+        assert_eq!(staged.pending_name.as_deref(), Some("星河 Sub"));
+        let confirmed = book.confirm_pending();
+        assert!(confirmed.pending_url.is_none());
+        assert!(confirmed.pending_name.is_none());
+        assert_eq!(confirmed.profiles.len(), 1);
+        assert_eq!(confirmed.profiles[0].name, "星河 Sub");
+        assert_eq!(confirmed.profiles[0].source, "https://sub.example.com/nodes");
+
+        // Plaintext URI list with one invalid line wraps valid nodes and preserves source URL.
+        let raw_nodes = "vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=tls#HK\n\
+                         not-a-valid-line\n\
+                         trojan://secret@jp.example.com:443#JP\n";
+        let (wrapped_plain, count_plain) = parse_subscription_content(raw_nodes.to_string()).unwrap();
+        assert_eq!(count_plain, 2);
+        assert!(wrapped_plain.contains("proxy-groups:"));
+        assert!(wrapped_plain.contains("节点选择"));
+        assert!(wrapped_plain.contains("自动选择"));
+
+        // Base64-encoded node URI list wraps cleanly as well.
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw_nodes);
+        let (wrapped_b64, count_b64) = parse_subscription_content(encoded.clone()).unwrap();
+        assert_eq!(count_b64, 2);
+        assert!(wrapped_b64.contains("hk.example.com"));
+        assert!(wrapped_b64.contains("jp.example.com"));
+
+        // Purely invalid text is rejected.
+        assert!(parse_subscription_content("<html>not a subscription</html>".to_string()).is_err());
+
+        // Remote subscription enable + failed refresh keeps previous working config.
+        struct ToggleSource {
+            body: std::cell::RefCell<Result<String, String>>,
+        }
+        impl SubscriptionSource for ToggleSource {
+            fn fetch(&self, _url: &str) -> Result<FetchedSubscription, String> {
+                self.body.borrow().clone().map(|content| FetchedSubscription {
+                    content,
+                    userinfo: None,
+                })
+            }
+        }
+        let source = ToggleSource {
+            body: std::cell::RefCell::new(Ok(encoded)),
+        };
+        let id = confirmed.profiles[0].id.clone();
+        let enabled = book.enable(&id, &source, &mut kernel);
+        assert_eq!(enabled.active_id.as_deref(), Some(id.as_str()));
+        assert_eq!(enabled.profiles[0].proxy_count, 2);
+        let before_yaml = book.effective_config().unwrap();
+
+        *source.body.borrow_mut() = Ok("not valid at all".to_string());
+        let refreshed = book.refresh_profile(&id, &source, &mut kernel);
+        assert!(refreshed.profiles[0].failure.is_some());
+        assert_eq!(book.effective_config().unwrap(), before_yaml);
+
+        // Local import of plaintext node URIs automatically wraps into usable Mihomo YAML.
+        let local = book.add_local("local-nodes", raw_nodes);
+        let local_id = local.profiles.last().unwrap().id.clone();
+        let local_enabled = book.enable(&local_id, &RejectSource, &mut kernel);
+        assert_eq!(local_enabled.active_id.as_deref(), Some(local_id.as_str()));
+        assert!(local_enabled.failure.is_none());
+
+        // Regression (a): URI remarks containing `: ` (which serde_yaml would otherwise
+        // parse as a YAML mapping with 0 proxies) must wrap cleanly in plaintext, Base64,
+        // and `add_local`.
+        let colon_remark_nodes = "\
+            vless://11111111-1111-1111-1111-111111111111@hk.example.com:443?security=tls#HK: 01\n\
+            trojan://secret@jp.example.com:443#剩余流量: 120 GB\n";
+        let (wrapped_colon_plain, count_colon_plain) =
+            parse_subscription_content(colon_remark_nodes.to_string()).unwrap();
+        assert_eq!(count_colon_plain, 2);
+        assert!(wrapped_colon_plain.contains("proxies:"));
+        assert!(wrapped_colon_plain.contains("HK: 01"));
+        assert!(wrapped_colon_plain.contains("剩余流量: 120 GB"));
+
+        let colon_b64 = base64::engine::general_purpose::STANDARD.encode(colon_remark_nodes);
+        let (wrapped_colon_b64, count_colon_b64) = parse_subscription_content(colon_b64).unwrap();
+        assert_eq!(count_colon_b64, 2);
+        assert!(wrapped_colon_b64.contains("hk.example.com"));
+
+        let local_colon = book.add_local("colon-nodes", colon_remark_nodes);
+        let local_colon_id = local_colon.profiles.last().unwrap().id.clone();
+        let local_colon_enabled = book.enable(&local_colon_id, &RejectSource, &mut kernel);
+        assert_eq!(local_colon_enabled.active_id.as_deref(), Some(local_colon_id.as_str()));
+        assert!(local_colon_enabled.failure.is_none());
+        let local_colon_yaml = book.effective_config().unwrap();
+        assert!(local_colon_yaml.contains("proxies:"));
+        assert!(local_colon_yaml.contains("HK: 01"));
+
+        // Regression (b): HTTP 200 expired-subscription notice / HTML error pages containing
+        // plain web URLs must NOT be misparsed as `type: http` proxy nodes, and refresh must
+        // preserve the previous working subscription.
+        let html_error_page = "\
+            <!DOCTYPE html><html><body>\n\
+            <p>Your subscription has expired. Renew at:</p>\n\
+            https://airport.example.com/panel\n\
+            </body></html>\n";
+        assert!(parse_subscription_content(html_error_page.to_string()).is_err());
+
+        let text_notice = "您的订阅已过期，请续费：\nhttps://airport.example.com/panel\n";
+        assert!(parse_subscription_content(text_notice.to_string()).is_err());
+        assert!(parse_subscription_content("https://airport.example.com".to_string()).is_err());
+
+        // Strict HTTP/HTTPS proxy URIs (credentials or explicit port, no non-root path) still work.
+        let strict_http_proxies = "\
+            http://user:pass@proxy.example.com:8080#US-HTTP\n\
+            https://proxy.example.com:8443#US-HTTPS\n";
+        let (_, http_proxy_count) =
+            parse_subscription_content(strict_http_proxies.to_string()).unwrap();
+        assert_eq!(http_proxy_count, 2);
+
+        // Re-enable the working remote subscription and verify HTTP 200 notice page does not overwrite it.
+        book.enable(&id, &source, &mut kernel);
+        *source.body.borrow_mut() = Ok(text_notice.to_string());
+        let refreshed_notice = book.refresh_profile(&id, &source, &mut kernel);
+        assert!(refreshed_notice.profiles[0].failure.is_some());
+        assert_eq!(book.effective_config().unwrap(), before_yaml);
+    }
+
+    #[test]
+    fn custom_node_direct_test_share_runtime_log_level_and_proxy_guard() {
+        #[derive(Default)]
+        struct DelayCustomKernel {
+            running: bool,
+            delays: HashMap<String, Option<u64>>,
+        }
+        impl KernelLaunch for DelayCustomKernel {
+            fn start_or_reload(&mut self, _yaml: &str) -> Result<(), String> {
+                self.running = true;
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                self.running
+            }
+            fn probe_delays(&mut self, _group: &str, nodes: &[String]) -> Result<Vec<NodeDelay>, String> {
+                Ok(nodes
+                    .iter()
+                    .map(|name| NodeDelay {
+                        name: name.clone(),
+                        delay_ms: self.delays.get(name).copied().flatten(),
+                    })
+                    .collect())
+            }
+        }
+
+        let dir = temp_dir("custom-test-and-guard");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let mut kernel = DelayCustomKernel::default();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+
+        let sub_yaml = "mode: rule\nmixed-port: 7890\nproxies:\n  - { name: HK, type: ss, server: 1.1.1.1, port: 443 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [HK] }\nrules:\n  - MATCH,Proxy\n";
+        let added = book.add_local("Sub", sub_yaml);
+        let profile_id = added.profiles[0].id.clone();
+        book.enable(&profile_id, &RejectSource, &mut kernel);
+
+        let imported = book
+            .import_custom_nodes(
+                "vless://11111111-1111-1111-1111-111111111111@hk-exit.example.com:443?security=tls#HK\n\
+                 socks5://user:pass@us-exit.example.com:1080#US",
+                None,
+                &mut kernel,
+            )
+            .unwrap();
+        let id1 = imported.imported[0].id.clone();
+        let id2 = imported.imported[1].id.clone();
+
+        // Not connected yet -> direct speed test returns a clear error.
+        assert!(book.test_custom_node(&id1, &mut kernel).is_err());
+        assert!(book.test_all_custom_nodes(&mut kernel).is_err());
+
+        // Share export works even when disconnected.
+        let share = book.export_custom_node_share(&id1).unwrap();
+        assert!(share.uri.as_deref().unwrap().starts_with("vless://"));
+        assert!(share.reason.is_none());
+
+        // Connect and enable system proxy with guard.
+        book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        kernel.delays.insert("HK · 自建".to_string(), Some(42));
+        kernel.delays.insert("US".to_string(), None);
+
+        let one = book.test_custom_node(&id1, &mut kernel).unwrap();
+        assert_eq!(one.runtime_name.as_deref(), Some("HK · 自建"));
+        assert_eq!(one.delay_ms, Some(42));
+        assert!(!one.failed);
+
+        let all = book.test_all_custom_nodes(&mut kernel).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, id1);
+        assert_eq!(all[0].delay_ms, Some(42));
+        assert_eq!(all[1].id, id2);
+        assert!(all[1].failed);
+
+        // Runtime log-level persists even when MemoryKernel has no HTTP controller.
+        let lvl = book.set_runtime_log_level("debug", &mut kernel).unwrap();
+        assert_eq!(lvl.level, "debug");
+        assert!(!lvl.applied_live);
+        assert_eq!(book.snapshot().settings.log_level.as_deref(), Some("debug"));
+        assert!(book.set_runtime_log_level("invalid", &mut kernel).is_err());
+
+        // System proxy guard restores external tampering while guard is enabled,
+        // and stops once the user disables system proxy.
+        let mut settings = book.snapshot().settings;
+        settings.system_proxy.guard = true;
+        book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        book.set_system_proxy(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!book.check_system_proxy_guard(&mut proxy));
+
+        // Simulate external app clearing the system proxy behind Billow's back.
+        proxy.http = None;
+        proxy.https = None;
+        let sets_before = proxy.sets;
+        assert!(book.check_system_proxy_guard(&mut proxy));
+        assert_eq!(proxy.sets, sets_before + 1);
+        assert!(proxy.http.is_some());
+
+        // User actively disables system proxy -> guard must not re-enable it.
+        book.set_system_proxy(false, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!book.check_system_proxy_guard(&mut proxy));
+        assert!(proxy.http.is_none());
     }
 }

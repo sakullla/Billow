@@ -13,6 +13,15 @@ import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { looksLikeCustomNodeInput } from './lib/links'
 import { getPaletteMeta } from './lib/palettes'
+import {
+  canScanNativeQr,
+  extractImageFromClipboardData,
+  importQrFromCamera,
+  importQrFromClipboard,
+  importQrFromClipboardEvent,
+  importQrFromImage,
+  type QrImportOutcome,
+} from './lib/qrImport'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
@@ -198,13 +207,19 @@ function onNativeScheme(dark: boolean) {
 
 // Add-profile dialog
 const addTab = ref<'url' | 'file'>('url')
+const addModalSubtitle = computed(() => tr('支持订阅链接（含 billow:// / clash://）、节点分享链接列表与 Clash / Mihomo YAML 文件'))
 const url = ref('')
 const dragging = ref(false)
 const addErrorCleared = ref(true)
+const qrBusy = ref(false)
+const qrError = ref<string | null>(null)
 const paletteOpen = ref(false)
 const helpOpen = ref(false)
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const sidebarKey = shortcutKeyLabel(getShortcut('sidebar').combo)
+const nativeQrAvailable = ref(canScanNativeQr())
+const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid.value || store.isIos.value)
+const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
 provide('openShortcuts', () => {
   helpOpen.value = true
 })
@@ -213,7 +228,9 @@ watch(
   () => store.adding.value,
   (open) => {
     if (open) {
+      nativeQrAvailable.value = canScanNativeQr()
       addErrorCleared.value = true
+      qrError.value = null
       dragging.value = false
     }
   },
@@ -221,6 +238,7 @@ watch(
 
 watch(addTab, () => {
   addErrorCleared.value = true
+  qrError.value = null
   dragging.value = false
 })
 
@@ -243,6 +261,16 @@ function openCustomNodeSetting() {
 async function submitUrl() {
   const value = url.value.trim()
   if (!value) return
+  qrError.value = null
+  if (/^(billow|clash):\/\//i.test(value)) {
+    addErrorCleared.value = false
+    const res = await store.stageInstallLink(value)
+    if (res?.pending_url) {
+      url.value = ''
+      store.adding.value = false
+    }
+    return
+  }
   if (looksLikeCustomNodeInput(value)) {
     if (store.customNodesVisible.value) handoffCustomNodeImport(value)
     return
@@ -262,6 +290,121 @@ async function submitUrl() {
     )
     const added = snap.value.profiles[snap.value.profiles.length - 1]
     if (!snap.value.active_id && added) void store.enable(added.id)
+  }
+}
+
+function formatQrOutcomeError(outcome: Exclude<QrImportOutcome, { status: 'ok' }>): string | null {
+  switch (outcome.status) {
+    case 'cancelled':
+      return null
+    case 'denied':
+      return outcome.source === 'camera'
+        ? tr('未获得相机权限，请在系统设置中允许访问相机，或改为从图片识别')
+        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+    case 'unavailable':
+      return outcome.source === 'camera'
+        ? tr('当前设备不支持相机扫码，请改为从图片识别')
+        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+    case 'not_found':
+      if (outcome.source === 'clipboard') {
+        return store.isMac.value
+          ? tr('剪贴板中没有图片，也可直接按 ⌘V 粘贴截图')
+          : tr('剪贴板中没有图片，也可直接按 Ctrl+V 粘贴截图')
+      }
+      return tr('图片中未识别到二维码')
+    case 'too_large':
+      return tr('图片体积超过限制，请选择更小的二维码图片')
+    case 'unsupported':
+      return outcome.reason === 'invalid_install_link'
+        ? tr('二维码中的导入链接格式无效')
+        : tr('二维码内容不是受支持的订阅链接或节点分享链接')
+    case 'error':
+      return tr('二维码识别失败：{0}', { 0: outcome.message || tr('操作没有完成') })
+  }
+}
+
+async function handleAddQrOutcome(outcome: QrImportOutcome) {
+  if (outcome.status !== 'ok') {
+    const message = formatQrOutcomeError(outcome)
+    if (message) qrError.value = message
+    return
+  }
+  qrError.value = null
+  if (outcome.route.kind === 'nodes') {
+    if (store.customNodesVisible.value) {
+      handoffCustomNodeImport(outcome.route.raw)
+    } else {
+      url.value = outcome.route.raw
+      addTab.value = 'url'
+      addErrorCleared.value = true
+    }
+    return
+  }
+  const installLink =
+    outcome.route.kind === 'install-link'
+      ? outcome.route.raw
+      : `billow://install-config?url=${encodeURIComponent(outcome.route.url)}`
+  addErrorCleared.value = true
+  const res = await store.stageInstallLink(installLink)
+  if (res?.pending_url) {
+    url.value = ''
+    store.adding.value = false
+  } else if (res?.input_error) {
+    qrError.value = tr(res.input_error)
+  }
+}
+
+async function scanAddQrCamera() {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  qrError.value = null
+  try {
+    await handleAddQrOutcome(await importQrFromCamera())
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+async function scanAddQrImageFile(file: File) {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  qrError.value = null
+  try {
+    await handleAddQrOutcome(await importQrFromImage(file))
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+function onAddQrFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) void scanAddQrImageFile(file)
+}
+
+async function scanAddQrClipboard() {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  qrError.value = null
+  try {
+    await handleAddQrOutcome(await importQrFromClipboard())
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+async function onAddPaste(event: ClipboardEvent) {
+  if (qrBusy.value) return
+  if (!extractImageFromClipboardData(event.clipboardData)) return
+  event.preventDefault()
+  qrBusy.value = true
+  qrError.value = null
+  try {
+    const outcome = await importQrFromClipboardEvent(event)
+    if (outcome) await handleAddQrOutcome(outcome)
+  } finally {
+    qrBusy.value = false
   }
 }
 
@@ -332,7 +475,13 @@ function preventMobileZoom(event: Event) {
 
 function onDrop(event: DragEvent) {
   dragging.value = false
-  void addFile(event.dataTransfer?.files?.[0])
+  const file = event.dataTransfer?.files?.[0]
+  if (!file) return
+  if (file.type.startsWith('image/')) {
+    void scanAddQrImageFile(file)
+    return
+  }
+  void addFile(file)
 }
 
 // ── Command palette ──
@@ -1146,13 +1295,14 @@ defineExpose({ store })
       </div>
     </Modal>
 
-    <Modal :open="store.adding.value" :title="tr('添加配置')" :subtitle="tr('订阅链接或 Clash / Mihomo YAML 文件')" @close="store.adding.value = false">
+    <Modal :open="store.adding.value" :title="tr('添加配置')" :subtitle="addModalSubtitle" @close="store.adding.value = false">
       <div
         class="add-modal-drop"
         :class="{ 'drop-over': dragging && addTab === 'url' }"
         @dragover.prevent="dragging = true"
         @dragleave.self="dragging = false"
         @drop.prevent="onDrop"
+        @paste="onAddPaste"
       >
         <div class="tabs-inline" role="tablist">
           <button type="button" role="tab" :class="{ active: addTab === 'url' }" :aria-selected="addTab === 'url'" @click="addTab = 'url'">
@@ -1160,6 +1310,48 @@ defineExpose({ store })
           <button type="button" role="tab" :class="{ active: addTab === 'file' }" :aria-selected="addTab === 'file'" @click="addTab = 'file'">
             <Icon name="file" :size="16" /> {{ tr('本地文件') }} </button>
         </div>
+        <div class="add-qr-actions" data-testid="add-qr-actions">
+          <button
+            v-if="showCameraScan"
+            type="button"
+            class="btn ghost sm"
+            :disabled="qrBusy"
+            data-testid="add-qr-camera"
+            @click="scanAddQrCamera"
+          >
+            <Icon name="locate" :size="14" /> {{ tr('相机扫码') }}
+          </button>
+          <label
+            class="btn ghost sm add-qr-file-btn"
+            :class="{ disabled: qrBusy }"
+            data-testid="add-qr-image"
+          >
+            <Icon name="grid" :size="14" /> {{ tr('从图片识别') }}
+            <input
+              type="file"
+              accept="image/*"
+              hidden
+              :disabled="qrBusy"
+              data-testid="add-qr-file"
+              @change="onAddQrFile"
+            />
+          </label>
+          <button
+            v-if="showClipboardScan"
+            type="button"
+            class="btn ghost sm"
+            :disabled="qrBusy"
+            :title="tr('从剪贴板识别二维码')"
+            data-testid="add-qr-clipboard"
+            @click="scanAddQrClipboard"
+          >
+            <Icon name="clipboard" :size="14" /> {{ tr('粘贴二维码截图') }}
+          </button>
+          <span v-if="qrBusy" class="muted small add-qr-busy" data-testid="add-qr-busy">
+            <span class="spinner xs" aria-hidden="true" /> {{ tr('正在识别二维码…') }}
+          </span>
+        </div>
+        <p v-if="qrError" class="field-error small" role="alert" data-testid="add-qr-error">{{ qrError }}</p>
         <form v-if="addTab === 'url'" class="stack" data-testid="add-url" @submit.prevent="submitUrl">
           <label class="field">
             <span>{{ tr('订阅地址') }}</span>
@@ -1174,12 +1366,12 @@ defineExpose({ store })
                 autocomplete="off"
                 spellcheck="false"
                 :autofocus="!compact"
-                @input="addErrorCleared = true"
+                @input="addErrorCleared = true; qrError = null"
               />
               <button type="button" class="btn ghost" :title="tr('从剪贴板粘贴')" data-testid="paste-url" @click="pasteUrl"><Icon name="clipboard" :size="16" />{{ tr('粘贴') }}</button>
             </div>
           </label>
-          <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ snap.input_error }}</p>
+          <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ tr(snap.input_error) }}</p>
           <div v-if="urlLooksLikeNode" class="add-node-notice" data-testid="add-node-detected" role="status">
             <Icon name="sparkles" :size="16" />
             <div class="add-node-notice-body">
@@ -1228,10 +1420,17 @@ defineExpose({ store })
     </Modal>
 
     <Modal :open="Boolean(snap.pending_url)" :title="tr('导入订阅')" :subtitle="tr('来自外部链接的订阅，确认后才会添加')" @close="store.cancelInstall()">
-      <p class="url-box mono">{{ snap.pending_url }}</p>
+      <div class="stack-sm">
+        <div v-if="snap.pending_name" class="field" data-testid="pending-install-name">
+          <span class="muted small">{{ tr('配置名称') }}</span>
+          <strong>{{ snap.pending_name }}</strong>
+        </div>
+        <p class="url-box mono" data-testid="pending-install-url">{{ snap.pending_url }}</p>
+        <p v-if="snap.input_error" class="field-error small" role="alert" data-testid="pending-install-error">{{ tr(snap.input_error) }}</p>
+      </div>
       <template #footer>
-        <button type="button" class="btn ghost" @click="store.cancelInstall()">{{ tr('取消') }}</button>
-        <button type="button" class="btn primary" @click="store.confirmInstall()">{{ tr('添加') }}</button>
+        <button type="button" class="btn ghost" data-testid="cancel-install" @click="store.cancelInstall()">{{ tr('取消') }}</button>
+        <button type="button" class="btn primary" data-testid="confirm-install" @click="store.confirmInstall()">{{ tr('添加') }}</button>
       </template>
     </Modal>
 
@@ -1266,3 +1465,27 @@ defineExpose({ store })
     </div>
   </div>
 </template>
+
+<style scoped>
+.add-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.add-qr-file-btn {
+  cursor: pointer;
+}
+
+.add-qr-file-btn.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.add-qr-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+</style>

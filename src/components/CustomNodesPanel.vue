@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { delayTone } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
-import type { CustomNode, DialerTarget, LandingRule } from '../lib/types'
+import type { CustomNode, CustomNodeDelayResult, DialerTarget, LandingRule } from '../lib/types'
 import Icon from './Icon.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
+import NodeShareModal from './NodeShareModal.vue'
 import Toggle from './Toggle.vue'
 
 defineProps<{ compact?: boolean }>()
@@ -34,10 +36,57 @@ const overlayPaused = computed(() => hasSubscription.value && !customNodes.value
 
 const deleting = ref<CustomNode | null>(null)
 const disabling = ref<CustomNode | null>(null)
+const sharingNode = ref<CustomNode | null>(null)
 const moreOpen = ref(false)
 const query = ref('')
 type RouteFilter = 'all' | 'chain' | 'direct' | 'disabled'
 const routeFilter = ref<RouteFilter>('all')
+
+const kernelConnected = computed(() => store.connected.value && store.snapshot.value.kernel_running)
+
+function nodeDelay(nodeId: string): CustomNodeDelayResult | null {
+  return store.customNodeDelays.value[nodeId] ?? null
+}
+
+function isTestingNode(nodeId: string): boolean {
+  if (store.busy[`customNodes:test:${nodeId}`]) return true
+  return Boolean(store.busy['customNodes:testAll'] && nodes.value.find((item) => item.id === nodeId)?.enabled)
+}
+
+function nodeDelayTone(result: CustomNodeDelayResult | null): string {
+  return result ? delayTone(result.delay_ms, result.failed) : 'none'
+}
+
+function nodeDelayLabel(result: CustomNodeDelayResult | null): string {
+  if (!result) return ''
+  if (result.error) return tr('当前不可用')
+  if (result.failed) return t('customNodes.timeout')
+  return result.delay_ms != null ? `${result.delay_ms} ms` : ''
+}
+
+async function testSingleNode(node: CustomNode) {
+  if (!kernelConnected.value) {
+    store.toast(t('customNodes.connectFirst'), 'info')
+    return
+  }
+  if (!node.enabled) {
+    store.toast(tr('节点已停用，启用后才能测速'), 'info')
+    return
+  }
+  await store.testCustomNode(node.id)
+}
+
+async function testAllNodes() {
+  if (!kernelConnected.value) {
+    store.toast(t('customNodes.connectFirst'), 'info')
+    return
+  }
+  if (enabledCount.value === 0) {
+    store.toast(tr('还没有启用的自建节点，请先导入或启用至少一个节点'), 'info')
+    return
+  }
+  await store.testAllCustomNodes()
+}
 
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
@@ -246,7 +295,7 @@ async function confirmDelete() {
 <template>
   <section
     class="custom-nodes-workspace"
-    :class="{ 'standalone-active': store.customProfileActive.value }"
+    :class="{ 'is-compact': compact, 'standalone-active': store.customProfileActive.value }"
     data-testid="custom-nodes-panel"
   >
     <div class="custom-workspace-bar">
@@ -287,6 +336,19 @@ async function confirmDelete() {
       </div>
 
       <div class="custom-hero-actions">
+        <button
+          type="button"
+          class="btn sm custom-secondary-btn"
+          :disabled="Boolean(store.busy['customNodes:testAll'])"
+          :aria-busy="Boolean(store.busy['customNodes:testAll']) || undefined"
+          :title="kernelConnected ? t('customNodes.testAll') : t('customNodes.connectFirst')"
+          data-testid="test-all-custom-nodes"
+          @click="testAllNodes"
+        >
+          <span v-if="store.busy['customNodes:testAll']" class="spinner xs" aria-hidden="true" />
+          <Icon v-else name="zap" :size="14" />
+          <span>{{ store.busy['customNodes:testAll'] ? t('customNodes.testing') : t('customNodes.testAll') }}</span>
+        </button>
         <button
           type="button"
           class="btn sm custom-secondary-btn custom-rules-btn"
@@ -424,6 +486,20 @@ async function confirmDelete() {
                 {{ node.protocol.toUpperCase() }}
               </span>
               <strong class="custom-node-name ellipsis" :title="node.name">{{ node.name }}</strong>
+              <span
+                v-if="isTestingNode(node.id)"
+                class="custom-node-delay mono muted"
+                :data-testid="`custom-node-delay-${node.id}`"
+              >{{ t('customNodes.testing') }}</span>
+              <span
+                v-else-if="nodeDelay(node.id)"
+                class="custom-node-delay mono"
+                :class="nodeDelayTone(nodeDelay(node.id))"
+                :title="nodeDelay(node.id)?.error ? tr(nodeDelay(node.id)!.error!) : undefined"
+                :data-testid="`custom-node-delay-${node.id}`"
+              >
+                {{ nodeDelayLabel(nodeDelay(node.id)) }}
+              </span>
               <span v-if="!node.enabled" class="custom-node-note-tag">{{ tr('已停用') }}</span>
               <span v-else-if="node.note" class="custom-node-note-tag ellipsis" :title="node.note">{{ node.note }}</span>
             </div>
@@ -443,6 +519,29 @@ async function confirmDelete() {
               :data-testid="`toggle-custom-node-${node.id}`"
               @update:model-value="(value) => toggleNode(node, value)"
             />
+            <button
+              type="button"
+              class="icon-btn sm custom-node-tool"
+              :disabled="isTestingNode(node.id)"
+              :aria-busy="isTestingNode(node.id) || undefined"
+              :title="kernelConnected ? t('customNodes.test') : t('customNodes.connectFirst')"
+              :aria-label="t('customNodes.test')"
+              :data-testid="`test-custom-node-${node.id}`"
+              @click="testSingleNode(node)"
+            >
+              <span v-if="isTestingNode(node.id)" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="zap" :size="15" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm custom-node-tool"
+              :title="t('customNodes.share')"
+              :aria-label="t('customNodes.share')"
+              :data-testid="`share-custom-node-${node.id}`"
+              @click="sharingNode = node"
+            >
+              <Icon name="external" :size="15" />
+            </button>
             <button
               type="button"
               class="icon-btn sm custom-node-tool"
@@ -590,5 +689,65 @@ async function confirmDelete() {
         </button>
       </template>
     </Modal>
+
+    <NodeShareModal
+      :open="Boolean(sharingNode)"
+      :node="sharingNode"
+      @close="sharingNode = null"
+    />
   </section>
 </template>
+
+<style scoped>
+.custom-node-delay {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  line-height: 1.3;
+  background: var(--sunken);
+  color: var(--text-2);
+}
+
+.custom-node-delay.good {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+
+.custom-node-delay.fair {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+
+.custom-node-delay.poor,
+.custom-node-delay.fail {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
+}
+
+:global(.compact .custom-nodes-workspace .custom-hero-actions),
+.custom-nodes-workspace.is-compact .custom-hero-actions {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-hero-actions > .btn.sm),
+.custom-nodes-workspace.is-compact .custom-hero-actions > .btn.sm {
+  flex: 1 1 auto;
+}
+
+:global(.compact .custom-nodes-workspace .custom-hero-actions > .menu-anchor),
+.custom-nodes-workspace.is-compact .custom-hero-actions > .menu-anchor {
+  margin-left: auto;
+  flex: none;
+}
+
+:global(.compact .custom-nodes-workspace .custom-node-card-top),
+.custom-nodes-workspace.is-compact .custom-node-card-top {
+  flex-wrap: wrap;
+}
+</style>

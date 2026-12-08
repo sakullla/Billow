@@ -14,8 +14,8 @@ export async function openExternal(url: string): Promise<void> {
   window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-const NODE_SCHEME_RE = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|anytls|socks5|socks):\/\//i
-const HTTP_PROXY_CRED_RE = /^https?:\/\/[^/\s@]+@[^/\s]+$/i
+export const NODE_SCHEME_RE = /^(vless|vmess|trojan|ss|hysteria|hysteria2|hy2|tuic|anytls|socks5|socks5h|socks):\/\//i
+export const HTTP_PROXY_CRED_RE = /^https?:\/\/[^/\s@]+@[^/\s]+$/i
 
 /**
  * Heuristic check for whether user input looks like one or more custom proxy

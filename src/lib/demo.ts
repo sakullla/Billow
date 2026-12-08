@@ -6,6 +6,7 @@ import {
   DEFAULT_LANDING_PRESETS,
   DNS_QUERY_TYPES,
   LANDING_GROUP_NAME,
+  RUNTIME_LOG_LEVELS,
   defaultLandingPresets,
   emptyConfigValues,
   emptyCustomNodesState,
@@ -20,6 +21,8 @@ import {
   shiftDateKey,
   type AppInfo,
   type CustomNode,
+  type CustomNodeDelayResult,
+  type CustomNodeShare,
   type CustomNodeWarning,
   type DialerTarget,
   type KernelSettings,
@@ -33,6 +36,7 @@ import {
   type KernelStatus,
   type LandingRule,
   type LanguagePreference,
+  type LinuxTunStatus,
   type Locale,
   type LogLine,
   type NodeGroup,
@@ -42,12 +46,14 @@ import {
   type ParsedCustomNode,
   type ProviderRow,
   type ProfileItem,
+  type RemoteBackupDetail,
   type RuleMatchCandidate,
   type RuleMatchHit,
   type RuleMatchInput,
   type RuleMatchResult,
   type RuleMatchUncertain,
   type RuleRow,
+  type RuntimeLogLevel,
   type SaveCustomNodeInput,
   type SimpleProxyForm,
   type Snapshot,
@@ -133,6 +139,10 @@ interface DemoOptions {
    * never churn or refill, so close-by-filter can be checked row for row (R30).
    */
   stableConnections?: number
+  /** Initial Linux TUN capability state when `os === 'linux'` (R4). */
+  linuxTunReady?: boolean
+  /** Whether `pkexec` is reported available on Linux demo (R4). */
+  linuxPkexecAvailable?: boolean
 }
 
 /** Fixed `/dns/query` answers the demo returns per record type (R31). */
@@ -309,8 +319,11 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     release_ui_on_close: false,
     auto_exit_ip: false,
     traffic_history: false,
+    show_tray_speed: false,
     data_dir: null,
   }
+  let linuxTunReady = Boolean(options.linuxTunReady)
+  const linuxPkexecAvailable = options.linuxPkexecAvailable !== false
   /** Desktop global shortcuts (R39): nothing is bound until the user records one. */
   const hotkeys = new Map<HotkeyAction, string>()
   const HOTKEY_LABELS: Record<HotkeyAction, string> = {
@@ -1087,9 +1100,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   }
   const profile = (id: string) => state.profiles.find((item) => item.id === id)
 
-  // ── 备份与恢复 (R38): the same versioned shape and refusal reasons as Rust ──
+  // ── 备份与恢复 (R38, R9): plaintext v1 + passphrase-encrypted v2 envelope ──
   const UNKNOWN_BACKUP = '无法识别这个备份文件，请选择 Billow 导出的备份文件'
   const DAMAGED_BACKUP = '备份文件已损坏，无法恢复'
+  const EMPTY_PASSPHRASE = '请输入备份口令后再加密'
+  const PASSPHRASE_REQUIRED = '这份备份已加密，请输入备份口令'
+  const WRONG_PASSPHRASE = '备份口令不正确，无法解密，请重新输入'
 
   /** `<server>/billow/`, as `WebDavAccount::directory` builds it. */
   function webdavFolder(url: string): string | null {
@@ -1100,8 +1116,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     return `${base}/`
   }
 
-  function backupText(): string {
-    return JSON.stringify(
+  function backupText(passphrase?: string | null): string {
+    const plain = JSON.stringify(
       {
         format: 'billow-backup',
         version: 1,
@@ -1140,15 +1156,32 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           palette,
           close_to_tray: app.close_to_tray,
           silent_start: app.silent_start,
+          release_ui_on_close: app.release_ui_on_close,
+          show_tray_speed: app.show_tray_speed,
           language,
         },
       },
       null,
       2,
     )
+    if (passphrase === undefined || passphrase === null || passphrase === '') {
+      return plain
+    }
+    return encryptDemoBackupText(plain, passphrase)
   }
 
-  function readBackup(text: string) {
+  function parsePlainBackupFile(file: Record<string, unknown>) {
+    const part = file.profiles
+    if (!part || typeof part !== 'object' || Array.isArray(part)) throw new Error(DAMAGED_BACKUP)
+    const profiles = part as Record<string, unknown>
+    if (!Array.isArray(profiles.profiles) || !profiles.settings || typeof profiles.settings !== 'object') {
+      throw new Error(DAMAGED_BACKUP)
+    }
+    const shell = file.shell && typeof file.shell === 'object' ? (file.shell as Record<string, unknown>) : {}
+    return { profiles, shell, file }
+  }
+
+  function readBackupEnvelope(text: string) {
     let raw: unknown
     try {
       raw = JSON.parse(text)
@@ -1159,19 +1192,104 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const file = raw as Record<string, unknown>
     if (file.format !== 'billow-backup') throw new Error(UNKNOWN_BACKUP)
     const version = typeof file.version === 'number' ? file.version : 0
-    const versionText = typeof file.app_version === 'string' ? file.app_version : String(version)
-    if (version > 1) {
+    const versionText = typeof file.app_version === 'string' && file.app_version ? file.app_version : String(version)
+    if (version > 2) {
       throw new Error(`备份来自更新的版本（${versionText}），请先更新 Billow`)
     }
-    if (version !== 1) throw new Error(DAMAGED_BACKUP)
-    const part = file.profiles
-    if (!part || typeof part !== 'object' || Array.isArray(part)) throw new Error(DAMAGED_BACKUP)
-    const profiles = part as Record<string, unknown>
-    if (!Array.isArray(profiles.profiles) || !profiles.settings || typeof profiles.settings !== 'object') {
+    if (version === 1) {
+      return { kind: 'plain' as const, ...parsePlainBackupFile(file) }
+    }
+    if (version === 2) {
+      if (file.encrypted === undefined && 'profiles' in file) {
+        throw new Error(`备份来自更新的版本（${versionText}），请先更新 Billow`)
+      }
+      if (file.encrypted !== true || file.cipher !== DEMO_ENCRYPTED_CIPHER || typeof file.payload !== 'string') {
+        throw new Error(DAMAGED_BACKUP)
+      }
+      validateDemoArmoredPayload(file.payload)
+      return { kind: 'encrypted' as const, file }
+    }
+    throw new Error(DAMAGED_BACKUP)
+  }
+
+  function readBackup(text: string, passphrase?: string | null) {
+    const parsed = readBackupEnvelope(text)
+    if (parsed.kind === 'plain') {
+      return { profiles: parsed.profiles, shell: parsed.shell, file: parsed.file, encrypted: false }
+    }
+    if (!passphrase) throw new Error(PASSPHRASE_REQUIRED)
+    const plainJson = decryptDemoPayload(parsed.file.payload as string, passphrase, WRONG_PASSPHRASE, DAMAGED_BACKUP)
+    let inner: unknown
+    try {
+      inner = JSON.parse(plainJson)
+    } catch {
       throw new Error(DAMAGED_BACKUP)
     }
-    const shell = file.shell && typeof file.shell === 'object' ? (file.shell as Record<string, unknown>) : {}
-    return { profiles, shell }
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) throw new Error(DAMAGED_BACKUP)
+    const innerFile = inner as Record<string, unknown>
+    if (innerFile.format !== 'billow-backup' || innerFile.version !== 1) throw new Error(DAMAGED_BACKUP)
+    return { ...parsePlainBackupFile(innerFile), encrypted: true }
+  }
+
+  function describeBackup(name: string, text: string, passphrase?: string | null): RemoteBackupDetail {
+    const envelope = readBackupEnvelope(text)
+    const strField = (field: unknown) => (typeof field === 'string' ? field : '')
+    const numField = (field: unknown) => (typeof field === 'number' && Number.isFinite(field) ? field : 0)
+    if (envelope.kind === 'encrypted' && !passphrase) {
+      return {
+        name,
+        encrypted: true,
+        app_version: strField(envelope.file.app_version),
+        platform: strField(envelope.file.platform),
+        device: strField(envelope.file.device),
+        created_ms: numField(envelope.file.created_ms),
+        size: text.length,
+        profiles: [],
+      }
+    }
+    const { profiles, file, encrypted } = readBackup(text, passphrase)
+    const entries = profiles.profiles as Record<string, unknown>[]
+    return {
+      name,
+      encrypted,
+      app_version: strField(file.app_version),
+      platform: strField(file.platform),
+      device: strField(file.device),
+      created_ms: numField(file.created_ms),
+      size: text.length,
+      profiles: entries.map((entry) => ({
+        name: strField(entry.name),
+        kind: entry.kind === 'subscription' ? ('subscription' as const) : ('local' as const),
+        active: entry.id === profiles.active_id,
+      })),
+    }
+  }
+
+  function currentLinuxTunStatus(): LinuxTunStatus {
+    if (app.platform !== 'linux') {
+      return {
+        supported: false,
+        tun_device_accessible: false,
+        kernel_path: null,
+        has_capabilities: false,
+        ready: false,
+        pkexec_available: false,
+        sudo_command: null,
+        message: null,
+      }
+    }
+    const kernelPath = state.engine === 'rust' ? '/usr/local/bin/billow-rust' : '/usr/local/bin/billow-mihomo'
+    const sudoCommand = `sudo setcap cap_net_admin,cap_net_bind_service=+ep '${kernelPath}'`
+    return {
+      supported: true,
+      tun_device_accessible: true,
+      kernel_path: kernelPath,
+      has_capabilities: linuxTunReady,
+      ready: linuxTunReady,
+      pkexec_available: linuxPkexecAvailable,
+      sudo_command: sudoCommand,
+      message: linuxTunReady ? null : '当前内核缺少网络权限，请授权后再启用 TUN',
+    }
   }
 
   function applyBackup(profiles: Record<string, unknown>, shell: Record<string, unknown>) {
@@ -1224,11 +1342,20 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     if (shell.theme === 'light' || shell.theme === 'dark' || shell.theme === 'system') theme = shell.theme
     if (shell.palette !== undefined) palette = normalizePalette(shell.palette)
     if (shell.language === 'en' || shell.language === 'zh-CN') language = shell.language
-    if (typeof shell.close_to_tray === 'boolean' || typeof shell.silent_start === 'boolean') {
+    if (
+      typeof shell.close_to_tray === 'boolean' ||
+      typeof shell.silent_start === 'boolean' ||
+      typeof shell.release_ui_on_close === 'boolean' ||
+      typeof shell.show_tray_speed === 'boolean'
+    ) {
       app = {
         ...app,
         close_to_tray: typeof shell.close_to_tray === 'boolean' ? shell.close_to_tray : app.close_to_tray,
         silent_start: typeof shell.silent_start === 'boolean' ? shell.silent_start : app.silent_start,
+        release_ui_on_close:
+          typeof shell.release_ui_on_close === 'boolean' ? shell.release_ui_on_close : app.release_ui_on_close,
+        show_tray_speed:
+          typeof shell.show_tray_speed === 'boolean' ? shell.show_tray_speed : app.show_tray_speed,
       }
     }
   }
@@ -1340,12 +1467,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       app = { ...app, autostart: enabled }
       return app
     },
-    async setAppBehavior(closeToTray, silentStart, releaseUiOnClose) {
+    async setAppBehavior(closeToTray, silentStart, releaseUiOnClose, showTraySpeed) {
       app = {
         ...app,
         close_to_tray: closeToTray,
         silent_start: silentStart,
         release_ui_on_close: releaseUiOnClose,
+        show_tray_speed: typeof showTraySpeed === 'boolean' ? showTraySpeed : app.show_tray_speed,
       }
       return app
     },
@@ -1389,6 +1517,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       // A running poll would otherwise count every open connection's totals
       // again; the next poll only seeds the id table.
       trafficSeed = trafficRecording
+    },
+    async exportTrafficStats() {
+      return null
     },
     async hotkeySettings() {
       return hotkeySettings()
@@ -1566,6 +1697,17 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       return done()
     },
+    async stageInstallLink(link) {
+      const parsed = parseDemoInstallLink(link)
+      if (!parsed.ok) {
+        state.input_error = parsed.error
+        return done(40)
+      }
+      state.pending_url = parsed.url
+      state.pending_name = parsed.name
+      state.input_error = null
+      return done(40)
+    },
     async confirmInstall() {
       const pending = state.pending_url
       if (!pending) return done()
@@ -1573,13 +1715,17 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         state.input_error = DUPLICATE_ERROR
         return done()
       }
+      const pendingName = state.pending_name?.trim() || new URL(pending).host
       state.pending_url = null
+      state.pending_name = null
       state.input_error = null
-      addProfile({ name: new URL(pending).host, source: pending })
+      addProfile({ name: pendingName, source: pending })
       return done()
     },
     async cancelInstall() {
       state.pending_url = null
+      state.pending_name = null
+      state.input_error = null
       return done()
     },
     async enable(id) {
@@ -1929,6 +2075,84 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.active_id = CUSTOM_PROFILE_ID
       return done(60)
     },
+    async testCustomNode(id) {
+      const cleanId = id.trim()
+      const idx = state.custom_nodes.nodes.findIndex((item) => item.id === cleanId)
+      if (idx < 0) throw new Error('未找到该自建节点')
+      const node = state.custom_nodes.nodes[idx]!
+      if (!state.kernel_running || !state.connected) {
+        throw new Error('请先连接代理后再测速')
+      }
+      if (!node.enabled) {
+        return {
+          id: node.id,
+          name: node.name,
+          runtime_name: null,
+          delay_ms: null,
+          failed: true,
+          error: '节点已停用，启用后才能测速',
+        } satisfies CustomNodeDelayResult
+      }
+      const injected = state.active_id === CUSTOM_PROFILE_ID || state.custom_nodes.overlay_enabled
+      if (!injected) {
+        return {
+          id: node.id,
+          name: node.name,
+          runtime_name: null,
+          delay_ms: null,
+          failed: true,
+          error: '节点未注入当前运行配置，请检查叠加开关或前置节点配置',
+        } satisfies CustomNodeDelayResult
+      }
+      await wait(120)
+      const delayMs = 58 + ((idx * 37) % 190)
+      delays.set(node.name, delayMs)
+      return {
+        id: node.id,
+        name: node.name,
+        runtime_name: node.name,
+        delay_ms: delayMs,
+        failed: false,
+        error: null,
+      } satisfies CustomNodeDelayResult
+    },
+    async testAllCustomNodes() {
+      if (!state.kernel_running || !state.connected) {
+        throw new Error('请先连接代理后再测速')
+      }
+      const enabled = enabledCustomNodes()
+      if (enabled.length === 0) return []
+      const injected = state.active_id === CUSTOM_PROFILE_ID || state.custom_nodes.overlay_enabled
+      await wait(160)
+      return enabled.map((node, index): CustomNodeDelayResult => {
+        if (!injected) {
+          return {
+            id: node.id,
+            name: node.name,
+            runtime_name: null,
+            delay_ms: null,
+            failed: true,
+            error: '节点未注入当前运行配置，请检查叠加开关或前置节点配置',
+          }
+        }
+        const delayMs = 58 + ((index * 37) % 190)
+        delays.set(node.name, delayMs)
+        return {
+          id: node.id,
+          name: node.name,
+          runtime_name: node.name,
+          delay_ms: delayMs,
+          failed: false,
+          error: null,
+        }
+      })
+    },
+    async exportNodeShare(id) {
+      const cleanId = id.trim()
+      const node = state.custom_nodes.nodes.find((item) => item.id === cleanId)
+      if (!node) throw new Error('未找到该自建节点')
+      return serializeDemoCustomNodeShare(node)
+    },
 
     async connect() {
       await wait(600)
@@ -2167,6 +2391,21 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       log('info', `已保存 UWP 回环豁免：${demoUwpApps.filter((a) => a.exempted).length} 个应用`)
       return demoUwpApps.map((item) => ({ ...item }))
     },
+    async linuxTunStatus() {
+      return currentLinuxTunStatus()
+    },
+    async authorizeLinuxTun() {
+      if (app.platform !== 'linux') {
+        throw new Error('当前平台不需要 Linux TUN 权限授权')
+      }
+      if (!linuxPkexecAvailable) {
+        throw new Error('未找到 pkexec，请复制下方命令在终端中执行授权')
+      }
+      await wait(120)
+      linuxTunReady = true
+      log('info', 'TUN 权限授权成功')
+      return currentLinuxTunStatus()
+    },
     async providerDetail(kind, name, query) {
       await wait(200)
       if (options.latin) name = delatinName(name)
@@ -2238,6 +2477,17 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.logs = []
       return done(0)
     },
+    async setRuntimeLogLevel(level) {
+      const normalized = level.trim().toLowerCase() as RuntimeLogLevel
+      if (!(RUNTIME_LOG_LEVELS as readonly string[]).includes(normalized)) {
+        throw new Error('不支持的日志级别')
+      }
+      state.settings.log_level = normalized
+      const applied_live = Boolean(state.kernel_running)
+      if (applied_live) log('info', `内核日志级别已切换为 ${normalized}`)
+      const snap = await done(60)
+      return { level: normalized, applied_live, snapshot: snap }
+    },
     async exportLogs() {
       await wait(80)
       const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15)
@@ -2251,17 +2501,26 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.notice = null
       return done(0)
     },
-    async exportBackup() {
+    async exportBackup(passphrase) {
+      if (passphrase !== undefined && passphrase !== null && passphrase === '') {
+        throw new Error(EMPTY_PASSPHRASE)
+      }
       await wait(120)
+      // Exercise encryption validation so demo catches empty/invalid states identically.
+      backupText(passphrase)
       const directory =
         state.platform === 'android'
           ? '/storage/emulated/0/Android/data/app.billow/files/Documents'
           : 'C:\\Users\\demo\\Downloads'
       return `${directory}/billow-backup-${backupStamp()}.json`
     },
-    async restoreBackup(text) {
+    async inspectBackupText(text, passphrase) {
+      await wait(60)
+      return describeBackup('local', text, passphrase)
+    },
+    async restoreBackup(text, passphrase) {
       await wait(150)
-      const { profiles, shell } = readBackup(text)
+      const { profiles, shell } = readBackup(text, passphrase)
       applyBackup(profiles, shell)
       log('info', `已从备份恢复 ${state.profiles.length} 份配置`)
       return done(0)
@@ -2294,10 +2553,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       webdavVerified = true
       return { available: true, error: null }
     },
-    async uploadBackup() {
+    async uploadBackup(passphrase) {
       if (!webdavVerified) throw new Error('请先测试连接，WebDAV 还不可用')
+      if (passphrase !== undefined && passphrase !== null && passphrase === '') {
+        throw new Error(EMPTY_PASSPHRASE)
+      }
       await wait(200)
-      const text = backupText()
+      const text = backupText(passphrase)
       const name = `billow-backup-demo-${backupStamp()}.json`
       remoteBackups = [
         { name, device: 'demo', modified: new Date().toUTCString(), size: text.length, text },
@@ -2314,36 +2576,20 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         size: item.size,
       }))
     },
-    async restoreRemoteBackup(name) {
+    async restoreRemoteBackup(name, passphrase) {
       await wait(150)
       const item = remoteBackups.find((entry) => entry.name === name)
       if (!item) throw new Error('云端没有这份备份，请刷新列表')
-      const { profiles, shell } = readBackup(item.text)
+      const { profiles, shell } = readBackup(item.text, passphrase)
       applyBackup(profiles, shell)
       log('info', `已从云端备份恢复 ${state.profiles.length} 份配置`)
       return done(0)
     },
-    async inspectRemoteBackup(name) {
+    async inspectRemoteBackup(name, passphrase) {
       await wait(120)
       const item = remoteBackups.find((entry) => entry.name === name)
       if (!item) throw new Error('云端没有这份备份，请刷新列表')
-      const { profiles } = readBackup(item.text)
-      const file = JSON.parse(item.text) as Record<string, unknown>
-      const text = (field: unknown) => (typeof field === 'string' ? field : '')
-      const entries = profiles.profiles as Record<string, unknown>[]
-      return {
-        name,
-        app_version: text(file.app_version),
-        platform: text(file.platform),
-        device: text(file.device),
-        created_ms: typeof file.created_ms === 'number' ? file.created_ms : 0,
-        size: item.text.length,
-        profiles: entries.map((entry) => ({
-          name: text(entry.name),
-          kind: entry.kind === 'subscription' ? ('subscription' as const) : ('local' as const),
-          active: entry.id === profiles.active_id,
-        })),
-      }
+      return describeBackup(name, item.text, passphrase)
     },
     async deleteRemoteBackup(name) {
       await wait(120)
@@ -3355,5 +3601,371 @@ function evaluateDemoRuleMatch(
     matched,
     skipped_disabled,
     preceding_uncertain,
+  }
+}
+
+const DEMO_ENCRYPTED_CIPHER = 'age-scrypt-v1'
+const DEMO_AGE_HEADER = '-----BEGIN AGE ENCRYPTED FILE-----'
+const DEMO_AGE_FOOTER = '-----END AGE ENCRYPTED FILE-----'
+const DEMO_ENVELOPE_MAGIC = new Uint8Array([0x42, 0x4c, 0x57, 0x32]) // "BLW2"
+
+function fnv1a32(bytes: Uint8Array, seed = 0x811c9dc5): number {
+  let hash = seed >>> 0
+  for (let i = 0; i < bytes.length; i += 1) {
+    hash ^= bytes[i]!
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash >>> 0
+}
+
+function writeU32(target: Uint8Array, offset: number, value: number) {
+  target[offset] = (value >>> 24) & 0xff
+  target[offset + 1] = (value >>> 16) & 0xff
+  target[offset + 2] = (value >>> 8) & 0xff
+  target[offset + 3] = value & 0xff
+}
+
+function readU32(source: Uint8Array, offset: number): number {
+  return (
+    ((source[offset]! << 24) |
+      (source[offset + 1]! << 16) |
+      (source[offset + 2]! << 8) |
+      source[offset + 3]!) >>>
+    0
+  )
+}
+
+function demoXorBytes(bytes: Uint8Array, passphrase: string): Uint8Array {
+  const keyBytes = new TextEncoder().encode(passphrase)
+  let state = fnv1a32(keyBytes, 0x9e3779b9) || 0x13579bdf
+  const out = new Uint8Array(bytes.length)
+  for (let i = 0; i < bytes.length; i += 1) {
+    state ^= state << 13
+    state ^= state >>> 17
+    state ^= state << 5
+    state >>>= 0
+    out[i] = bytes[i]! ^ ((state + keyBytes[i % keyBytes.length]!) & 0xff)
+  }
+  return out
+}
+
+function demoAuthTag(masked: Uint8Array, passphrase: string): number {
+  const passBytes = new TextEncoder().encode(passphrase)
+  const seed = fnv1a32(passBytes, 0x243f6a88)
+  return fnv1a32(masked, seed ^ 0x85a308d3)
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!)
+  }
+  return btoa(binary)
+}
+
+function base64ToBytes(encoded: string): Uint8Array | null {
+  const compact = encoded.replace(/\s+/g, '')
+  if (!compact || !/^[A-Za-z0-9+/=]+$/.test(compact)) return null
+  try {
+    const binary = atob(compact)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    return bytes
+  } catch {
+    return null
+  }
+}
+
+function parseDemoArmoredBytes(payload: string): Uint8Array | null {
+  const trimmed = payload.trim()
+  if (!trimmed.startsWith(DEMO_AGE_HEADER) || !trimmed.endsWith(DEMO_AGE_FOOTER)) return null
+  const body = trimmed.slice(DEMO_AGE_HEADER.length, trimmed.length - DEMO_AGE_FOOTER.length).trim()
+  const bytes = base64ToBytes(body)
+  if (!bytes || bytes.length < 12) return null
+  for (let i = 0; i < 4; i += 1) {
+    if (bytes[i] !== DEMO_ENVELOPE_MAGIC[i]) return null
+  }
+  const storedBodyHash = readU32(bytes, 4)
+  const masked = bytes.subarray(12)
+  if (fnv1a32(masked) !== storedBodyHash) return null
+  return bytes
+}
+
+function validateDemoArmoredPayload(payload: string): void {
+  if (!parseDemoArmoredBytes(payload)) {
+    throw new Error('备份文件已损坏，无法恢复')
+  }
+}
+
+function decryptDemoPayload(
+  payload: string,
+  passphrase: string,
+  wrongPassError: string,
+  damagedError: string,
+): string {
+  const bytes = parseDemoArmoredBytes(payload)
+  if (!bytes) throw new Error(damagedError)
+  const storedAuthTag = readU32(bytes, 8)
+  const masked = bytes.subarray(12)
+  if (demoAuthTag(masked, passphrase) !== storedAuthTag) {
+    throw new Error(wrongPassError)
+  }
+  const plainBytes = demoXorBytes(masked, passphrase)
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(plainBytes)
+  } catch {
+    throw new Error(damagedError)
+  }
+}
+
+/**
+ * Wrap a v1 plaintext backup JSON string into a v2 encrypted demo envelope
+ * mirroring `src-tauri/src/backup.rs` (zero plaintext leakage, outer metadata
+ * intact, distinct wrong-passphrase vs tampered-payload rejection).
+ */
+export function encryptDemoBackupText(plainJson: string, passphrase: string): string {
+  if (!passphrase) throw new Error('请输入备份口令后再加密')
+  let meta: Record<string, unknown> = {}
+  try {
+    const parsed = JSON.parse(plainJson)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      meta = parsed as Record<string, unknown>
+    }
+  } catch {
+    throw new Error('备份文件已损坏，无法恢复')
+  }
+  const plainBytes = new TextEncoder().encode(plainJson)
+  const masked = demoXorBytes(plainBytes, passphrase)
+  const packed = new Uint8Array(12 + masked.length)
+  packed.set(DEMO_ENVELOPE_MAGIC, 0)
+  writeU32(packed, 4, fnv1a32(masked))
+  writeU32(packed, 8, demoAuthTag(masked, passphrase))
+  packed.set(masked, 12)
+  const b64 = bytesToBase64(packed)
+  const wrapped = b64.match(/.{1,64}/g)?.join('\n') ?? b64
+  const payload = `${DEMO_AGE_HEADER}\n${wrapped}\n${DEMO_AGE_FOOTER}\n`
+  return JSON.stringify(
+    {
+      format: 'billow-backup',
+      version: 2,
+      encrypted: true,
+      cipher: DEMO_ENCRYPTED_CIPHER,
+      app_version: typeof meta.app_version === 'string' ? meta.app_version : '0.2.0',
+      platform: typeof meta.platform === 'string' ? meta.platform : 'desktop',
+      device: typeof meta.device === 'string' ? meta.device : 'demo',
+      created_ms: typeof meta.created_ms === 'number' ? meta.created_ms : Date.now(),
+      payload,
+    },
+    null,
+    2,
+  )
+}
+
+function parseDemoInstallLink(
+  raw: string,
+): { ok: true; url: string; name: string | null } | { ok: false; error: string } {
+  const trimmed = raw.trim()
+  const match = trimmed.match(/^(billow|clash):\/\//i)
+  if (!match) return { ok: false, error: '导入链接格式无效' }
+  const rest = trimmed.slice(match[0].length)
+  const qIndex = rest.indexOf('?')
+  if (qIndex < 0) return { ok: false, error: '导入链接缺少订阅地址' }
+  const host = rest.slice(0, qIndex).replace(/\/+$/, '').toLowerCase()
+  if (host !== 'install-config') return { ok: false, error: '不支持的导入链接类型' }
+  const query = rest.slice(qIndex + 1).split('#', 1)[0] ?? ''
+  const urls: string[] = []
+  let name: string | null = null
+  const decode = (value: string, plusAsSpace: boolean) => {
+    const input = plusAsSpace ? value.replace(/\+/g, ' ') : value
+    try {
+      return decodeURIComponent(input)
+    } catch {
+      return input
+    }
+  }
+  for (const pair of query.split('&')) {
+    if (!pair) continue
+    const eq = pair.indexOf('=')
+    const key = (eq >= 0 ? pair.slice(0, eq) : pair).toLowerCase()
+    const rawVal = eq >= 0 ? pair.slice(eq + 1) : ''
+    if (key === 'url') {
+      urls.push(decode(rawVal, false).trim())
+    } else if (key === 'name' && name === null) {
+      const cleaned = decode(rawVal, true).trim().replace(/[/\\\r\n]/g, '').slice(0, 80)
+      if (cleaned) name = cleaned
+    }
+  }
+  if (urls.length !== 1) return { ok: false, error: '导入链接必须包含唯一的订阅地址' }
+  const targetUrl = urls[0]!
+  try {
+    const parsed = new URL(targetUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: '订阅地址必须以 http:// 或 https:// 开头' }
+    }
+    if (!parsed.hostname) return { ok: false, error: '订阅链接不可用' }
+  } catch {
+    return { ok: false, error: '订阅链接不可用' }
+  }
+  return { ok: true, url: targetUrl, name }
+}
+
+function formatDemoHost(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
+function serializeDemoCustomNodeShare(node: CustomNode): CustomNodeShare {
+  const fields = parseSimpleYamlMap(node.raw_yaml) ?? {}
+  const protocol = (node.protocol || fields.type || '').trim().toLowerCase()
+  const server = (fields.server ?? '').trim()
+  const port = Number.parseInt(fields.port ?? '', 10)
+  const fallback = (reason: string): CustomNodeShare => ({
+    id: node.id,
+    name: node.name,
+    protocol,
+    uri: null,
+    reason,
+    yaml: node.raw_yaml,
+  })
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return fallback('节点缺少有效的服务器或端口，请改为复制节点 YAML')
+  }
+  const host = formatDemoHost(server)
+  const tag = encodeURIComponent(node.name)
+  const params = new URLSearchParams()
+  const addSniAndInsecure = () => {
+    const sni = fields.sni || fields.servername
+    if (sni) params.set('sni', sni)
+    if (fields['skip-cert-verify'] === 'true') params.set('insecure', '1')
+  }
+  const suffix = () => {
+    const qs = params.toString()
+    return `${qs ? `?${qs}` : ''}#${tag}`
+  }
+
+  switch (protocol) {
+    case 'ss': {
+      const cipher = fields.cipher || 'aes-256-gcm'
+      const password = fields.password || ''
+      const userInfo = bytesToBase64(new TextEncoder().encode(`${cipher}:${password}`))
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `ss://${userInfo}@${host}:${port}#${tag}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'vmess': {
+      const payload = {
+        v: '2',
+        ps: node.name,
+        add: server,
+        port: String(port),
+        id: fields.uuid || '',
+        aid: fields.alterId || '0',
+        scy: fields.cipher || 'auto',
+        net: fields.network || 'tcp',
+        tls: fields.tls === 'true' ? 'tls' : '',
+        sni: fields.servername || fields.sni || '',
+      }
+      const b64 = bytesToBase64(new TextEncoder().encode(JSON.stringify(payload)))
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `vmess://${b64}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'vless': {
+      const uuid = encodeURIComponent(fields.uuid || '')
+      if (fields.flow) params.set('flow', fields.flow)
+      if (fields.network) params.set('type', fields.network)
+      if (fields.tls === 'true') params.set('security', 'tls')
+      addSniAndInsecure()
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `vless://${uuid}@${host}:${port}${suffix()}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'trojan': {
+      const password = encodeURIComponent(fields.password || '')
+      addSniAndInsecure()
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `trojan://${password}@${host}:${port}${suffix()}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'hysteria':
+    case 'hysteria2':
+    case 'hy2': {
+      const scheme = protocol === 'hysteria' ? 'hysteria' : 'hysteria2'
+      const auth = encodeURIComponent(fields.password || fields['auth-str'] || '')
+      addSniAndInsecure()
+      const userPart = auth ? `${auth}@` : ''
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `${scheme}://${userPart}${host}:${port}${suffix()}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'tuic': {
+      const uuid = encodeURIComponent(fields.uuid || '')
+      const password = encodeURIComponent(fields.password || '')
+      addSniAndInsecure()
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `tuic://${uuid}:${password}@${host}:${port}${suffix()}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'anytls': {
+      const password = encodeURIComponent(fields.password || '')
+      addSniAndInsecure()
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `anytls://${password}@${host}:${port}${suffix()}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    case 'socks5':
+    case 'http':
+    case 'https': {
+      const scheme = protocol === 'http' && fields.tls === 'true' ? 'https' : protocol
+      const user = fields.username ? encodeURIComponent(fields.username) : ''
+      const pass = fields.password ? encodeURIComponent(fields.password) : ''
+      const auth = user || pass ? `${user}:${pass}@` : ''
+      return {
+        id: node.id,
+        name: node.name,
+        protocol,
+        uri: `${scheme}://${auth}${host}:${port}#${tag}`,
+        reason: null,
+        yaml: node.raw_yaml,
+      }
+    }
+    default:
+      return fallback(`当前协议（${protocol || 'unknown'}）暂不支持导出为标准 URI，请改为复制节点 YAML`)
   }
 }

@@ -4,6 +4,14 @@ import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
 import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
+import {
+  getGroupFavorites,
+  isFavoriteNode as isFavoriteNodeInMap,
+  loadFavoriteNodes,
+  saveFavoriteNodes,
+  toggleFavoriteNode as toggleFavoriteNodeInMap,
+  type FavoriteNodesMap,
+} from './proxyFilters'
 import { haptic } from './ui/haptics'
 import {
   emptySnapshot,
@@ -12,6 +20,8 @@ import {
   type AppInfo,
   type ClosedConnectionRow,
   type ConnectionRow,
+  type CustomNodeDelayResult,
+  type CustomNodeShare,
   type CustomNodesImportResult,
   type DialerTarget,
   type DnsQueryType,
@@ -24,11 +34,14 @@ import {
   type KernelSettings,
   type KernelStatus,
   type LandingRule,
+  type LinuxTunStatus,
   type Mode,
   type NodeGroup,
   type PalettePreference,
   type RuleMatchInput,
   type RuleMatchResult,
+  type RuntimeLogLevel,
+  type RuntimeLogLevelResult,
   type SaveCustomNodeInput,
   type Snapshot,
   type ThemePreference,
@@ -211,8 +224,22 @@ export type DiagnosticTarget =
       query: string
     }
 
+/** One bounded in-memory DNS query history record for the current session (R8, R10). */
+export interface DnsHistoryItem {
+  name: string
+  qtype: DnsQueryType
+  time_ms: number
+}
+
+/** Options for triggering an exit IP query (R5). */
+export interface ExitIpQueryOptions {
+  manual?: boolean
+  again?: boolean
+}
+
 const HISTORY = 60
 const MAX_CLOSED_CONNECTIONS = 200
+const MAX_DNS_HISTORY = 20
 
 // OS night mode reported by a native shell whose WebView cannot track it through
 // `prefers-color-scheme` (Android keeps the scheme it started with). Null = trust CSS.
@@ -287,7 +314,13 @@ export function createStore(backend: Backend) {
   const customNodeImportRequest = ref<string | null>(null)
   /** The DNS query dialog, opened from the DNS settings tab or the palette (R31). */
   const dnsQueryOpen = ref(false)
-  /** Exit IP lookup result, stale mark, in-flight flag and last failure (R40). */
+  /** Bounded session-only DNS query history (R8, R10); never persisted to disk. */
+  const dnsQueryHistory = ref<DnsHistoryItem[]>([])
+  /** Per-group favorited node names synchronized across ProxiesView and NodePickerModal (R6). */
+  const favoriteNodes = ref<FavoriteNodesMap>(loadFavoriteNodes())
+  /** Latest direct latency test result per custom node id (R7). */
+  const customNodeDelays = ref<Record<string, CustomNodeDelayResult>>({})
+  /** Exit IP lookup result, stale mark, in-flight flag and last failure (R40, R5). */
   const exitIp = shallowRef<ExitIpInfo | null>(null)
   const exitIpStale = ref(false)
   const exitIpBusy = ref(false)
@@ -393,11 +426,13 @@ export function createStore(backend: Backend) {
   /** True while 重启内核 runs; the home status reads 重启中 instead of 断开中. */
   const restarting = ref(false)
   const appUpdate = createAppUpdater(nativeUpdateDriver(() => isAndroid.value ? 'android' : isIos.value ? 'ios' : null))
-  /** Automatic exit IP queries, off by default (R40); the home card reads it too. */
+  /** Automatic exit IP queries, off by default (R40, R5); manual queries always work while connected. */
   const autoExitIp = computed(() => app.value?.auto_exit_ip ?? false)
-  /** Which exit the proxy currently uses: profile, outbound mode and node choices (R40). */
+  /** macOS menu bar live speed switch, off by default (R3). */
+  const showTraySpeed = computed(() => app.value?.show_tray_speed ?? false)
+  /** Which exit the proxy currently uses: profile, outbound mode and node choices (R40, R5). */
   const exitIpSignature = computed(() => {
-    if (!autoExitIp.value) return ''
+    if (!snapshot.value.connected) return ''
     const groups = snapshot.value.node_catalog
     if (groups.length === 0) return ''
     return (
@@ -405,6 +440,38 @@ export function createStore(backend: Backend) {
       groups.map((group) => `${group.name}=${group.now}|${group.fixed ?? ''}`).join(';')
     )
   })
+
+  function isFavoriteNode(groupName: string, nodeName: string): boolean {
+    return isFavoriteNodeInMap(favoriteNodes.value, groupName, nodeName)
+  }
+
+  function groupFavorites(groupName: string): ReadonlySet<string> {
+    return getGroupFavorites(favoriteNodes.value, groupName)
+  }
+
+  function toggleFavoriteNode(groupName: string, nodeName: string): boolean {
+    const next = toggleFavoriteNodeInMap(favoriteNodes.value, groupName, nodeName)
+    favoriteNodes.value = next
+    saveFavoriteNodes(next)
+    return isFavoriteNodeInMap(next, groupName, nodeName)
+  }
+
+  function recordDnsHistory(name: string, qtype: DnsQueryType) {
+    const cleaned = name.trim().replace(/\.$/, '')
+    if (!cleaned) return
+    const key = `${cleaned.toLowerCase()}|${qtype}`
+    const filtered = dnsQueryHistory.value.filter(
+      (item) => `${item.name.toLowerCase()}|${item.qtype}` !== key,
+    )
+    dnsQueryHistory.value = [{ name: cleaned, qtype, time_ms: Date.now() }, ...filtered].slice(
+      0,
+      MAX_DNS_HISTORY,
+    )
+  }
+
+  function clearDnsHistory() {
+    dnsQueryHistory.value = []
+  }
 
   function dismissToast(id: number) {
     const timer = toastTimers.get(id)
@@ -526,38 +593,41 @@ export function createStore(backend: Backend) {
   }
 
   /**
-   * Ask the backend for the exit IP through the local mixed port (R40). It must
-   * only run from a click or from the automatic-query watchers below; a
-   * disconnected snapshot or an off switch never sends a request. A failed
-   * lookup keeps the previous result and only reports the reason.
+   * Ask the backend for the exit IP through the local mixed port (R40, R5).
+   * Manual clicks (`{ manual: true }`) always work while connected even when
+   * `auto_exit_ip` is off; automatic watchers stay gated on `autoExitIp`.
+   * A failed lookup keeps the previous result and only reports the reason.
    */
-  async function queryExitIp(again = false) {
-    // The card is the only manual entry point and it exists only while on (R40).
-    if (stopped || !autoExitIp.value || exitIpBusy.value || !snapshot.value.connected) return undefined
+  async function queryExitIp(options?: boolean | ExitIpQueryOptions) {
+    const manual = typeof options === 'object' && options !== null ? Boolean(options.manual) : false
+    const again = typeof options === 'boolean' ? options : Boolean(options?.again)
+    if (stopped || exitIpBusy.value || !snapshot.value.connected) return undefined
+    if (!manual && !autoExitIp.value) return undefined
     const session = generation
     const signature = exitIpSignature.value
     exitIpBusy.value = true
     exitIpError.value = null
     try {
       const result = await backend.exitIp()
-      // Turning the option off while the request was in flight hides the card and
+      if (!isCurrent(session) || !snapshot.value.connected) return result
+      // Turning the automatic option off while an automatic request was in flight
       // drops the answer instead of keeping a result nobody asked for (R40).
-      if (!isCurrent(session) || !autoExitIp.value) return result
+      if (!manual && !autoExitIp.value) return result
       exitIp.value = result
       // A switch while the request was in flight already makes this answer old.
       exitIpStale.value = signature !== exitIpSignature.value
       return result
     } catch (error) {
-      if (isCurrent(session) && autoExitIp.value) {
+      if (isCurrent(session) && snapshot.value.connected && (manual || autoExitIp.value)) {
         exitIpError.value = error instanceof Error ? error.message : String(error)
       }
       return undefined
     } finally {
       exitIpBusy.value = false
       // One follow-up at most: a switch that arrived during the request needs a
-      // fresh answer, but a service that keeps changing must not loop.
+      // fresh answer when automatic mode is on, without looping.
       if (!again && isCurrent(session) && autoExitIp.value && snapshot.value.connected && exitIp.value && signature !== exitIpSignature.value) {
-        void queryExitIp(true)
+        void queryExitIp({ again: true })
       }
     }
   }
@@ -651,6 +721,10 @@ export function createStore(backend: Backend) {
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), 'error')
     }
+  }
+
+  function exportTrafficStats(filename: string, content: string): Promise<string | null> {
+    return backend.exportTrafficStats(filename, content)
   }
 
   function shareCatalog(previous: NodeGroup[], incoming: NodeGroup[]) {
@@ -1081,28 +1155,34 @@ export function createStore(backend: Backend) {
     },
   )
 
-  // A different config or a stopped kernel invalidates the per-node test results (R26).
+  // A different config or a stopped kernel invalidates the per-node test results (R26, R7).
   watch(
     () => [snapshot.value.active_id, snapshot.value.kernel_running] as const,
     ([id, running], [prevId, prevRunning]) => {
-      if (id !== prevId || (prevRunning && !running)) clearTestProgress()
+      if (id !== prevId || (prevRunning && !running)) {
+        clearTestProgress()
+        customNodeDelays.value = {}
+      }
     },
   )
 
-  // Reconnecting gets a fresh automatic lookup when the option is on (R40).
+  // Reconnecting gets a fresh automatic lookup when the option is on (R40, R5).
   watch(
     () => snapshot.value.connected,
     (connected, was) => {
       if (connected && !was && autoExitIp.value) void queryExitIp()
+      if (!connected && was) {
+        exitIp.value = null
+        exitIpStale.value = false
+        exitIpError.value = null
+      }
     },
   )
 
   // App settings can arrive after the first snapshot, e.g. a released window
   // reopening on a live connection or a launch auto-connect that finished first
-  // (R44). The connected watcher above already missed that transition while
-  // `auto_exit_ip` was still unknown, so evaluate once the option becomes known.
-  // The card exists only while the option is on, so disabling it clears the old
-  // answer and any error; enabling again queries the current connection (R40).
+  // (R44). Disabling automatic lookup clears any previously auto-fetched result;
+  // enabling again queries the current connection (R40, R5).
   watch(autoExitIp, (enabled) => {
     if (!enabled) {
       exitIp.value = null
@@ -1113,10 +1193,10 @@ export function createStore(backend: Backend) {
     if (snapshot.value.connected && exitIp.value === null) void queryExitIp()
   })
 
-  // A node, outbound-mode or profile switch may change the exit (R40). Leaving
-  // the connection (empty catalog) does not mark the last answer.
+  // A node, outbound-mode or profile switch may change the exit (R40, R5).
+  // Marks any displayed result as stale even when automatic lookup is off.
   watch(exitIpSignature, (next, prev) => {
-    if (!prev || next === prev) return
+    if (!prev || !next || next === prev) return
     if (!snapshot.value.connected || snapshot.value.node_catalog.length === 0) return
     if (exitIp.value) exitIpStale.value = true
     if (autoExitIp.value) void queryExitIp()
@@ -1307,6 +1387,8 @@ export function createStore(backend: Backend) {
   function stop() {
     activeTest.value = null
     pendingTests.value = new Set()
+    customNodeDelays.value = {}
+    dnsQueryHistory.value = []
     appUpdate.stop()
     releaseTrafficStats()
     stopped = true
@@ -1479,23 +1561,38 @@ export function createStore(backend: Backend) {
     }
   }
 
-  /** Write a backup file; the returned path is shown to the user. */
-  function exportBackup() {
-    return run('backup', () => backend.exportBackup())
+  /** Write a backup file (optionally encrypted); the returned path is shown to the user (R38, R9). */
+  function exportBackup(passphrase?: string | null) {
+    return run('backup', () => backend.exportBackup(passphrase))
   }
 
-  /** Restore the whole state from a file. The confirmation happens in the UI. */
-  async function restoreBackup(text: string) {
-    const result = await run('backup', () => backend.restoreBackup(text))
+  /** Inspect a local backup text without mutating state (R9). */
+  function inspectBackupText(text: string, passphrase?: string | null) {
+    return backend.inspectBackupText(text, passphrase)
+  }
+
+  /** Restore the whole state from a file. The confirmation happens in the UI (R38, R9). */
+  async function restoreBackup(text: string, passphrase?: string | null) {
+    const result = await run('backup', () => backend.restoreBackup(text, passphrase))
     if (!result) return undefined
     await refreshShell()
     toast(t('backup.restored'), 'success')
     return result
   }
 
-  /** Restore a cloud backup; the upload/restore choice is always the user's (R45). */
-  async function restoreRemoteBackup(name: string) {
-    const result = await run('backup', () => backend.restoreRemoteBackup(name))
+  /** Upload a backup to WebDAV (optionally encrypted); always user-initiated (R45, R9). */
+  function uploadBackup(passphrase?: string | null) {
+    return run('backup', () => backend.uploadBackup(passphrase))
+  }
+
+  /** Inspect a cloud backup without restoring; reads outer metadata without passphrase (R9). */
+  function inspectRemoteBackup(name: string, passphrase?: string | null) {
+    return backend.inspectRemoteBackup(name, passphrase)
+  }
+
+  /** Restore a cloud backup; the upload/restore choice is always the user's (R45, R9). */
+  async function restoreRemoteBackup(name: string, passphrase?: string | null) {
+    const result = await run('backup', () => backend.restoreRemoteBackup(name, passphrase))
     if (!result) return undefined
     await refreshShell()
     toast(t('backup.restored'), 'success')
@@ -1667,6 +1764,14 @@ export function createStore(backend: Backend) {
     overrideRequest,
     customNodeImportRequest,
     dnsQueryOpen,
+    dnsQueryHistory,
+    recordDnsHistory,
+    clearDnsHistory,
+    favoriteNodes,
+    isFavoriteNode,
+    groupFavorites,
+    toggleFavoriteNode,
+    customNodeDelays,
     openSettings,
     loaded,
     busy,
@@ -1729,7 +1834,10 @@ export function createStore(backend: Backend) {
     setLanguage,
     refreshShell,
     exportBackup,
+    inspectBackupText,
     restoreBackup,
+    uploadBackup,
+    inspectRemoteBackup,
     restoreRemoteBackup,
     connect,
     disconnect,
@@ -1762,6 +1870,7 @@ export function createStore(backend: Backend) {
 
     addSubscription: (url: string) => act('add', () => backend.addSubscription(url)),
     addLocal: (name: string, content: string) => act('add', () => backend.addLocal(name, content)),
+    stageInstallLink: (link: string) => act('add', () => backend.stageInstallLink(link)),
     confirmInstall: () => act(null, () => backend.confirmInstall(), tr('已添加订阅')),
     cancelInstall: () => act(null, () => backend.cancelInstall()),
     async enable(id: string) {
@@ -1841,6 +1950,74 @@ export function createStore(backend: Backend) {
       act('customNodes:rules', () => backend.saveLandingRules(rulesEnabled, rules), tr('已保存落地分流规则')),
     useCustomProfile: () =>
       act('customNodes:useProfile', () => backend.useCustomProfile(), tr('已切换到纯自建节点')),
+    async testCustomNode(id: string): Promise<CustomNodeDelayResult | undefined> {
+      const key = `customNodes:test:${id}`
+      if (busy[key]) return undefined
+      busy[key] = true
+      lastRunError.value = null
+      try {
+        const result = await backend.testCustomNode(id)
+        customNodeDelays.value = { ...customNodeDelays.value, [result.id]: result }
+        if (result.error) toast(result.error, 'info')
+        return result
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy[key]
+      }
+    },
+    async testAllCustomNodes(): Promise<CustomNodeDelayResult[] | undefined> {
+      const key = 'customNodes:testAll'
+      if (busy[key]) return undefined
+      busy[key] = true
+      lastRunError.value = null
+      try {
+        const results = await backend.testAllCustomNodes()
+        const next = { ...customNodeDelays.value }
+        for (const item of results) next[item.id] = item
+        customNodeDelays.value = next
+        if (results.length > 0) {
+          const ok = results.filter((item) => !item.failed && item.delay_ms != null).length
+          const failed = results.length - ok
+          const explicitError =
+            ok === 0 && results.every((item) => Boolean(item.error))
+              ? results.find((item) => item.error)?.error ?? null
+              : null
+          if (explicitError) {
+            toast(explicitError, 'info')
+          } else {
+            toast(
+              failed
+                ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed })
+                : tr('测速完成：{0} 个节点全部可用', { 0: ok }),
+              'success',
+            )
+          }
+        }
+        return results
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy[key]
+      }
+    },
+    async exportNodeShare(id: string): Promise<CustomNodeShare | undefined> {
+      lastRunError.value = null
+      try {
+        return await backend.exportNodeShare(id)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      }
+    },
     async setCustomNodesFeatureEnabled(enabled: boolean, options?: { silent?: boolean }) {
       customNodesFeatureEnabled.value = enabled
       rememberCustomNodesEnabled(enabled)
@@ -1923,6 +2100,7 @@ export function createStore(backend: Backend) {
     exitIpBusy,
     exitIpError,
     autoExitIp,
+    showTraySpeed,
     queryExitIp,
     setAutoExitIp,
     /** Traffic stats dialog, recording switch and clear-all (R43). */
@@ -1936,7 +2114,44 @@ export function createStore(backend: Backend) {
     openTrafficStats,
     setTrafficRecording,
     clearTrafficHistory,
+    exportTrafficStats,
     clearLogs: () => act(null, () => backend.clearLogs()),
+    async setRuntimeLogLevel(level: RuntimeLogLevel): Promise<RuntimeLogLevelResult | undefined> {
+      lastRunError.value = null
+      const result = await run('logLevel', async () => {
+        const res = await backend.setRuntimeLogLevel(level)
+        apply(res.snapshot)
+        return res
+      })
+      if (!result) return undefined
+      if (result.applied_live) {
+        toast(tr('内核日志级别已切换为 {0}', { 0: result.level }), 'success')
+      } else if (snapshot.value.connected || snapshot.value.kernel_running) {
+        toast(tr('已保存日志级别为 {0}，当前内核不支持热切换，将在下次重载或重启生效', { 0: result.level }), 'info')
+      } else {
+        toast(tr('已保存日志级别为 {0}，连接后生效', { 0: result.level }), 'success')
+      }
+      if (backend.live) void backend.syncTray()
+      return result
+    },
+    linuxTunStatus: (): Promise<LinuxTunStatus> => backend.linuxTunStatus(),
+    async authorizeLinuxTun(): Promise<LinuxTunStatus | undefined> {
+      if (busy.linuxTun) return undefined
+      busy.linuxTun = true
+      lastRunError.value = null
+      try {
+        const status = await backend.authorizeLinuxTun()
+        if (status.ready) toast(tr('TUN 权限授权成功'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.linuxTun
+      }
+    },
     async clearSmartHistory() {
       const profileId = snapshot.value.active_id
       if (!profileId || busy['flush:smart']) return
@@ -2082,8 +2297,13 @@ export function createStore(backend: Backend) {
         busy.autostart = false
       }
     },
-    async setBehavior(closeToTray: boolean, silentStart: boolean, releaseUiOnClose: boolean) {
-      app.value = await backend.setAppBehavior(closeToTray, silentStart, releaseUiOnClose)
+    async setBehavior(
+      closeToTray: boolean,
+      silentStart: boolean,
+      releaseUiOnClose: boolean,
+      showTraySpeed?: boolean,
+    ) {
+      app.value = await backend.setAppBehavior(closeToTray, silentStart, releaseUiOnClose, showTraySpeed)
     },
   }
 }

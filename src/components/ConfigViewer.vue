@@ -117,6 +117,11 @@ async function copyYaml() {
 }
 
 const yamlLines = computed(() => (yamlText.value ? yamlText.value.split('\n').length : 0))
+const yamlFindHint = computed(() => {
+  if (!yamlLines.value) return ''
+  const base = tr('{0} 行 · Ctrl+F 查找', { 0: yamlLines.value })
+  return store.isMac.value ? base.replace('Ctrl+F', '⌘F') : base
+})
 </script>
 
 <template>
@@ -206,8 +211,8 @@ const yamlLines = computed(() => (yamlText.value ? yamlText.value.split('\n').le
     </template>
 
     <template #footer>
-      <span class="muted small grow">
-        <template v-if="tab === 'yaml'">{{ yamlLines ? tr('{0} 行 · Ctrl+F 查找', { 0: yamlLines }) : '' }}</template>
+      <span class="muted small grow" data-testid="config-footer-hint">
+        <template v-if="tab === 'yaml'">{{ yamlFindHint }}</template>
         <template v-else-if="overview">{{ tr('密码与密钥已隐藏；节点与规则见对应页面') }}</template>
       </span>
       <button type="button" class="btn ghost" data-testid="copy-effective" @click="copyYaml"><Icon name="copy" :size="15" />{{ tr('复制 YAML') }}</button>

@@ -1,20 +1,26 @@
 import {
   normalizeConfigOverview,
+  normalizeCustomNodeDelayResult,
+  normalizeCustomNodeShare,
   normalizeCustomNodesImportResult,
   normalizeDnsQueryResult,
   normalizeEngines,
   normalizeExitIp,
   normalizeKernel,
   normalizeIosEngines,
+  normalizeLinuxTunStatus,
   normalizePalette,
   normalizeParseNodesResult,
   normalizeRuleMatchResult,
   normalizeRuleRow,
+  normalizeRuntimeLogLevelResult,
   normalizeSnapshot,
   normalizeTrafficHistory,
   HOTKEY_ACTIONS,
   type AppInfo,
   type ConfigOverview,
+  type CustomNodeDelayResult,
+  type CustomNodeShare,
   type CustomNodesImportResult,
   type DialerTarget,
   type DnsQueryResult,
@@ -28,6 +34,7 @@ import {
   type HotkeyBinding,
   type HotkeySettings,
   type LandingRule,
+  type LinuxTunStatus,
   type OverridePreview,
   type PalettePreference,
   type ParseNodesResult,
@@ -46,6 +53,8 @@ import {
   type RuleMatchInput,
   type RuleMatchResult,
   type RulesResult,
+  type RuntimeLogLevel,
+  type RuntimeLogLevelResult,
   type SaveCustomNodeInput,
   type ShellState,
   type Snapshot,
@@ -84,7 +93,12 @@ export interface Backend {
   setEntry(entry: string): Promise<void>
   appInfo(): Promise<AppInfo>
   setAutostart(enabled: boolean): Promise<AppInfo>
-  setAppBehavior(closeToTray: boolean, silentStart: boolean, releaseUiOnClose: boolean): Promise<AppInfo>
+  setAppBehavior(
+    closeToTray: boolean,
+    silentStart: boolean,
+    releaseUiOnClose: boolean,
+    showTraySpeed?: boolean,
+  ): Promise<AppInfo>
   /** Desktop global shortcuts and whether this platform supports them (R39). */
   hotkeySettings(): Promise<HotkeySettings>
   /** Bind one action; an empty combo clears it. A rejection names the conflict. */
@@ -117,6 +131,8 @@ export interface Backend {
   state(connectionDetails?: boolean, previousCatalog?: Pick<Snapshot, 'node_catalog' | 'node_catalog_revision'>): Promise<Snapshot>
   addSubscription(url: string): Promise<Snapshot>
   addLocal(name: string, content: string): Promise<Snapshot>
+  /** Stage a `billow://` or `clash://` install-config deep link for confirmation (R1, R2). */
+  stageInstallLink(link: string): Promise<Snapshot>
   confirmInstall(): Promise<Snapshot>
   cancelInstall(): Promise<Snapshot>
   enable(id: string): Promise<Snapshot>
@@ -158,6 +174,12 @@ export interface Backend {
   saveLandingRules(rulesEnabled: boolean, rules: LandingRule[]): Promise<Snapshot>
   /** Activate managed zero-YAML pure custom-node profile (R5). */
   useCustomProfile(): Promise<Snapshot>
+  /** Probe latency of one custom node directly through the running kernel (R7). */
+  testCustomNode(id: string): Promise<CustomNodeDelayResult>
+  /** Probe latency of all enabled custom nodes through the running kernel (R7). */
+  testAllCustomNodes(): Promise<CustomNodeDelayResult[]>
+  /** Export a standard share URI and raw YAML for one custom node (R7). */
+  exportNodeShare(id: string): Promise<CustomNodeShare>
 
   connect(): Promise<Snapshot>
   disconnect(): Promise<Snapshot>
@@ -193,6 +215,8 @@ export interface Backend {
   setTrafficRecording(enabled: boolean): Promise<AppInfo>
   /** Delete every recorded row; recording may continue afterwards. */
   clearTrafficHistory(): Promise<void>
+  /** Export traffic stats CSV/JSON to a native file (returns saved path) or null in browser/demo mode (R8). */
+  exportTrafficStats(filename: string, content: string): Promise<string | null>
   rules(): Promise<RulesSnapshot>
   setRuleDisabled(key: string, disabled: boolean): Promise<RulesSnapshot>
   /** Read-only static rule match evaluation against live rules and cached rule-sets. */
@@ -206,6 +230,10 @@ export interface Backend {
   listUwpApps(): Promise<UwpApp[]>
   /** Saves the desired exempted Windows UWP PackageFamilyNames. */
   saveUwpExemptions(familyNames: string[]): Promise<UwpApp[]>
+  /** Check Linux `/dev/net/tun` accessibility and kernel network capabilities (R4). */
+  linuxTunStatus(): Promise<LinuxTunStatus>
+  /** Attempt graphical `pkexec setcap` elevation for Linux TUN and recheck status (R4). */
+  authorizeLinuxTun(): Promise<LinuxTunStatus>
   /** Nodes of a proxy provider or rules of a rule provider. */
   /** A query filters a rule set's full content, beyond the rows a plain preview carries. */
   providerDetail(kind: 'proxy' | 'rule', name: string, query?: string): Promise<ProviderDetail>
@@ -217,27 +245,31 @@ export interface Backend {
   /** `PUT /debug/gc`; the kernel serves it only at log level debug (R35). */
   gcKernel(): Promise<void>
   clearLogs(): Promise<Snapshot>
+  /** Persist and hot-switch the kernel log level without a full reload when supported (R8). */
+  setRuntimeLogLevel(level: RuntimeLogLevel): Promise<RuntimeLogLevelResult>
   exportLogs(content: string): Promise<string>
   clearNotice(): Promise<Snapshot>
   saveSettings(settings: KernelSettings): Promise<Snapshot>
   syncTray(): Promise<void>
 
-  /** Write a versioned backup file and return its full path (R38). */
-  exportBackup(): Promise<string>
-  /** Replace the whole state from backup text; rejects with the reason (R38). */
-  restoreBackup(text: string): Promise<Snapshot>
+  /** Write a versioned backup file (plaintext v1 or encrypted v2) and return its full path (R38, R9). */
+  exportBackup(passphrase?: string | null): Promise<string>
+  /** Inspect a local backup text without restoring; reads outer metadata without passphrase (R9). */
+  inspectBackupText(text: string, passphrase?: string | null): Promise<RemoteBackupDetail>
+  /** Replace the whole state from backup text; rejects with the reason (R38, R9). */
+  restoreBackup(text: string, passphrase?: string | null): Promise<Snapshot>
   webdavSettings(): Promise<WebdavSettings>
   setWebdav(url: string, username: string, password: string): Promise<WebdavSettings>
   /** Forget the WebDAV account on this device; cloud files stay. */
   clearWebdav(): Promise<WebdavSettings>
   /** Test the WebDAV folder; only a success marks it usable. */
   testWebdav(): Promise<WebdavTestResult>
-  /** Upload the current state by hand; returns the remote file name. */
-  uploadBackup(): Promise<string>
+  /** Upload the current state by hand (optionally encrypted); returns the remote file name (R45, R9). */
+  uploadBackup(passphrase?: string | null): Promise<string>
   listRemoteBackups(): Promise<RemoteBackup[]>
-  restoreRemoteBackup(name: string): Promise<Snapshot>
-  /** Read what a cloud backup holds without restoring it. */
-  inspectRemoteBackup(name: string): Promise<RemoteBackupDetail>
+  restoreRemoteBackup(name: string, passphrase?: string | null): Promise<Snapshot>
+  /** Read what a cloud backup holds without restoring it; decrypts when passphrase is supplied (R9). */
+  inspectRemoteBackup(name: string, passphrase?: string | null): Promise<RemoteBackupDetail>
   /** Delete one cloud backup; only a user action calls this (R45). */
   deleteRemoteBackup(name: string): Promise<void>
   /** Delete every Billow backup in the cloud folder; resolves to how many went. */
@@ -265,6 +297,17 @@ export function inTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+/**
+ * Normalize an optional backup write passphrase fail-closed (R9):
+ * `undefined`/`null` means plaintext v1, non-empty string means encrypted v2,
+ * and an explicit empty string `''` is rejected instead of silently downgrading to plaintext.
+ */
+export function normalizeBackupWritePassphrase(passphrase?: string | null): string | null {
+  if (passphrase === undefined || passphrase === null) return null
+  if (passphrase === '') throw new Error('请输入备份口令后再加密')
+  return passphrase
+}
+
 export function normalizeWebdav(raw: unknown): WebdavSettings {
   const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
   return {
@@ -283,6 +326,7 @@ export function normalizeRemoteBackupDetail(raw: unknown): RemoteBackupDetail {
   const profiles = Array.isArray(value.profiles) ? value.profiles : []
   return {
     name: text(value.name),
+    encrypted: Boolean(value.encrypted),
     app_version: text(value.app_version),
     platform: text(value.platform),
     device: text(value.device),
@@ -387,8 +431,13 @@ function createTauriBackend(): Backend {
     },
     appInfo: () => call<AppInfo>('app_info'),
     setAutostart: (enabled) => call<AppInfo>('set_autostart', { enabled }),
-    setAppBehavior: (closeToTray, silentStart, releaseUiOnClose) =>
-      call<AppInfo>('set_app_behavior', { closeToTray, silentStart, releaseUiOnClose }),
+    setAppBehavior: (closeToTray, silentStart, releaseUiOnClose, showTraySpeed) =>
+      call<AppInfo>('set_app_behavior', {
+        closeToTray,
+        silentStart,
+        releaseUiOnClose,
+        showTraySpeed: typeof showTraySpeed === 'boolean' ? showTraySpeed : null,
+      }),
     hotkeySettings: async () => normalizeHotkeys(await call<unknown>('hotkey_settings')),
     setHotkey: async (action, combo) =>
       normalizeHotkeys(await call<unknown>('set_hotkey', { action, combo })),
@@ -435,6 +484,7 @@ function createTauriBackend(): Backend {
     },
     addSubscription: (url) => snap('add_subscription_profile', { url }),
     addLocal: (name, content) => snap('add_local_profile', { name, content }),
+    stageInstallLink: (link) => snap('stage_install_link', { link }),
     confirmInstall: () => snap('confirm_install_link'),
     cancelInstall: () => snap('cancel_install_link'),
     enable: (id) => snap('enable_profile', { id }),
@@ -467,6 +517,14 @@ function createTauriBackend(): Backend {
     setCustomNodesOverlay: (enabled) => snap('set_custom_nodes_overlay', { enabled }),
     saveLandingRules: (rulesEnabled, rules) => snap('save_landing_rules', { rulesEnabled, rules }),
     useCustomProfile: () => snap('use_custom_profile'),
+    testCustomNode: async (id) =>
+      normalizeCustomNodeDelayResult(await call<unknown>('test_custom_node', { id })),
+    testAllCustomNodes: async () => {
+      const raw = await call<unknown>('test_all_custom_nodes')
+      return Array.isArray(raw) ? raw.map(normalizeCustomNodeDelayResult) : []
+    },
+    exportNodeShare: async (id) =>
+      normalizeCustomNodeShare(await call<unknown>('export_node_share', { id })),
 
     connect: () => snap('connect_session'),
     disconnect: () => snap('disconnect_session'),
@@ -502,6 +560,8 @@ function createTauriBackend(): Backend {
       ),
     setTrafficRecording: (enabled) => call<AppInfo>('set_traffic_history', { enabled }),
     clearTrafficHistory: () => call<void>('clear_traffic_history'),
+    exportTrafficStats: (filename, content) =>
+      call<string>('export_traffic_stats', { filename, content }),
     rules: () => rules('kernel_rules'),
     setRuleDisabled: (key, disabled) =>
       rules('set_rule_disabled', { command: { key, disabled } }),
@@ -524,12 +584,16 @@ function createTauriBackend(): Backend {
     openUwpTool: () => call<void>('open_uwp_tool'),
     listUwpApps: () => call<UwpApp[]>('list_uwp_apps'),
     saveUwpExemptions: (familyNames) => call<UwpApp[]>('save_uwp_exemptions', { familyNames }),
+    linuxTunStatus: async () => normalizeLinuxTunStatus(await call<unknown>('linux_tun_status')),
+    authorizeLinuxTun: async () => normalizeLinuxTunStatus(await call<unknown>('authorize_linux_tun')),
     providerDetail: (kind, name, query) => call<ProviderDetail>('provider_detail', { kind, name, query: query ?? null }),
     geoFiles: () => call<GeoFile[]>('geo_files'),
     flushCache: (which, profileId) => snap('flush_cache', { which, profileId }),
     restartKernel: () => snap('restart_kernel'),
     gcKernel: () => call<void>('kernel_gc'),
     clearLogs: () => snap('clear_logs'),
+    setRuntimeLogLevel: async (level) =>
+      normalizeRuntimeLogLevelResult(await call<unknown>('set_runtime_log_level', { level })),
     exportLogs: (content) => call<string>('export_logs', { content }),
     clearNotice: () => snap('clear_notice'),
     saveSettings: (settings) => snap('save_kernel_settings', { settings }),
@@ -537,8 +601,14 @@ function createTauriBackend(): Backend {
       await call('sync_tray').catch(() => undefined)
     },
 
-    exportBackup: () => call<string>('export_backup'),
-    restoreBackup: (text) => snap('restore_backup_text', { text }),
+    exportBackup: async (passphrase) =>
+      call<string>('export_backup', { passphrase: normalizeBackupWritePassphrase(passphrase) }),
+    inspectBackupText: async (text, passphrase) =>
+      normalizeRemoteBackupDetail(
+        await call<unknown>('inspect_backup_text', { text, passphrase: passphrase || null }),
+      ),
+    restoreBackup: (text, passphrase) =>
+      snap('restore_backup_text', { text, passphrase: passphrase || null }),
     webdavSettings: async () => normalizeWebdav(await call<unknown>('webdav_settings')),
     setWebdav: async (url, username, password) =>
       normalizeWebdav(await call<unknown>('set_webdav_settings', { url, username, password })),
@@ -550,14 +620,18 @@ function createTauriBackend(): Backend {
         error: typeof raw?.error === 'string' ? raw.error : null,
       }
     },
-    uploadBackup: () => call<string>('upload_backup'),
+    uploadBackup: async (passphrase) =>
+      call<string>('upload_backup', { passphrase: normalizeBackupWritePassphrase(passphrase) }),
     listRemoteBackups: async () => {
       const raw = await call<unknown>('list_remote_backups')
       return Array.isArray(raw) ? raw.map(normalizeRemoteBackup) : []
     },
-    restoreRemoteBackup: (name) => snap('restore_remote_backup', { name }),
-    inspectRemoteBackup: async (name) =>
-      normalizeRemoteBackupDetail(await call<unknown>('inspect_remote_backup', { name })),
+    restoreRemoteBackup: (name, passphrase) =>
+      snap('restore_remote_backup', { name, passphrase: passphrase || null }),
+    inspectRemoteBackup: async (name, passphrase) =>
+      normalizeRemoteBackupDetail(
+        await call<unknown>('inspect_remote_backup', { name, passphrase: passphrase || null }),
+      ),
     deleteRemoteBackup: async (name) => {
       await call<unknown>('delete_remote_backup', { name })
     },

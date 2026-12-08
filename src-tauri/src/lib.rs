@@ -295,6 +295,11 @@ fn prepare_shell(app: &tauri::App) {
     let state = load_state(app.handle());
     // The tray, the guardian and background actions read the process locale.
     i18n::apply_preference(&state.language);
+    #[cfg(desktop)]
+    {
+        TRAFFIC_HISTORY_ENABLED.store(state.traffic_history, Ordering::Relaxed);
+        SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
+    }
     restore_window(app.handle(), &state);
     app.manage(Store {
         state: Mutex::new(state),
@@ -403,9 +408,13 @@ fn prepare_runtime_paths(
         sync_packet_session(session, true);
         return;
     }
-    session.runtime.set_kernel_path(mihomo.clone());
+    let active_tun_kernel = match session.book.engine() {
+        Engine::Rust => rust.clone().or_else(|| mihomo.clone()),
+        Engine::Mihomo => mihomo.clone().or_else(|| rust.clone()),
+    };
+    session.runtime.set_kernel_path(mihomo);
     session.runtime.set_rust_kernel_path(rust);
-    session.tun.set_kernel_path(mihomo);
+    session.tun.set_kernel_path(active_tun_kernel);
     session.runtime.set_engine(session.book.engine());
 }
 
@@ -690,6 +699,7 @@ fn bind_install_links(app: &AppHandle) {
     #[cfg(any(target_os = "linux", windows))]
     {
         let _ = app.deep_link().register("billow");
+        let _ = app.deep_link().register("clash");
     }
 }
 
@@ -1219,6 +1229,27 @@ fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
 }
 
 #[tauri::command(async)]
+fn test_custom_node(app: AppHandle, id: String) -> Result<profile::CustomNodeDelayResult, String> {
+    with_session_raw(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.test_custom_node(&id, runtime)
+    })
+}
+
+#[tauri::command(async)]
+fn test_all_custom_nodes(app: AppHandle) -> Result<Vec<profile::CustomNodeDelayResult>, String> {
+    with_session_raw(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.test_all_custom_nodes(runtime)
+    })
+}
+
+#[tauri::command(async)]
+fn export_node_share(app: AppHandle, id: String) -> Result<custom_nodes::CustomNodeShare, String> {
+    with_profile(&app, |session| session.book.export_custom_node_share(&id))
+}
+
+#[tauri::command(async)]
 fn connect_session(app: AppHandle) -> Result<ProfileSnapshot, String> {
     let snapshot = with_session(&app, |session| {
         let ProfileSession {
@@ -1419,6 +1450,19 @@ fn set_log_filter(app: AppHandle, level: String) -> ProfileSnapshot {
         let ProfileSession { book, runtime, .. } = session;
         book.set_log_filter(&level, runtime)
     })
+}
+
+#[tauri::command(async)]
+fn set_runtime_log_level(
+    app: AppHandle,
+    level: String,
+) -> Result<profile::RuntimeLogLevelResult, String> {
+    let result = with_session_raw(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.set_runtime_log_level(&level, runtime)
+    })?;
+    refresh_tray(&app, &result.snapshot);
+    Ok(result)
 }
 
 #[tauri::command(async)]
@@ -2170,6 +2214,29 @@ fn save_uwp_exemptions(family_names: Vec<String>) -> Result<Vec<takeover::UwpApp
     takeover::save_uwp_exemptions(family_names)
 }
 
+fn active_kernel_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let (mihomo, rust) = engine_paths(app);
+    let selected = with_profile(app, |session| session.book.engine());
+    match selected {
+        Engine::Rust => rust.or(mihomo),
+        Engine::Mihomo => mihomo.or(rust),
+    }
+}
+
+#[tauri::command(async)]
+fn linux_tun_status(app: AppHandle) -> takeover::LinuxTunStatus {
+    let path = active_kernel_path(&app);
+    takeover::linux_tun_status(path.as_deref())
+}
+
+#[tauri::command(async)]
+fn authorize_linux_tun(app: AppHandle) -> Result<takeover::LinuxTunStatus, String> {
+    let Some(path) = active_kernel_path(&app) else {
+        return Err("还没有可用内核，请先等待内核准备完成".to_string());
+    };
+    takeover::authorize_linux_tun(&path)
+}
+
 /// 重启内核 (R35): Billow stops and respawns the process; mihomo's `/restart` is not used.
 #[tauri::command(async)]
 fn restart_kernel(app: AppHandle) -> Result<ProfileSnapshot, String> {
@@ -2278,20 +2345,39 @@ fn backup_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 /// settings. WebDAV credentials, window size, traffic history and kernel/GEO
 /// files are deliberately left out.
 #[tauri::command(async)]
-fn export_backup(app: AppHandle) -> Result<String, String> {
+fn export_backup(app: AppHandle, passphrase: Option<String>) -> Result<String, String> {
     let directory = backup_directory(&app)?;
     let file = current_backup(&app)?;
-    backup::export(&directory, &file, diagnostics::now_ms())
-        .map(|path| path.display().to_string())
+    backup::export_with_passphrase(
+        &directory,
+        &file,
+        diagnostics::now_ms(),
+        passphrase.as_deref(),
+    )
+    .map(|path| path.display().to_string())
+}
+
+/// Inspect a local backup text without restoring anything; returns outer
+/// metadata for encrypted v2 backups when no passphrase is supplied (R9).
+#[tauri::command(async)]
+fn inspect_backup_text(
+    text: String,
+    passphrase: Option<String>,
+) -> Result<backup::BackupDetail, String> {
+    backup::describe_with_passphrase("local", &text, passphrase.as_deref())
 }
 
 /// Restore a whole backup. Validation happens first; a failure partway restores
 /// the state captured before the attempt, so nothing is half applied. After a
 /// success the restored shortcut bindings are registered and the recorder
-/// follows the restored switch (R38, R39, R43).
+/// follows the restored switch (R38, R39, R43, R9).
 #[tauri::command(async)]
-fn restore_backup_text(app: AppHandle, text: String) -> Result<ProfileSnapshot, String> {
-    let mut file = backup::parse(&text)?;
+fn restore_backup_text(
+    app: AppHandle,
+    text: String,
+    passphrase: Option<String>,
+) -> Result<ProfileSnapshot, String> {
+    let mut file = backup::parse_with_passphrase(&text, passphrase.as_deref())?;
     let shell_before = {
         let store = app.state::<Store>();
         lock(&store.state).clone()
@@ -2349,7 +2435,14 @@ fn restore_backup_text(app: AppHandle, text: String) -> Result<ProfileSnapshot, 
         if let Some(traffic) = app.try_state::<TrafficStore>() {
             traffic.set_enabled(state.traffic_history);
         }
+        #[cfg(desktop)]
+        {
+            TRAFFIC_HISTORY_ENABLED.store(state.traffic_history, Ordering::Relaxed);
+            SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
+        }
     }
+    #[cfg(desktop)]
+    sync_desktop_controller_metrics(&app);
     // Restored bindings have to work at once instead of waiting for the next
     // launch, and the recorder mirrors the restored switch immediately. The file
     // carries the switch only, never traffic history rows (R39, R43).
@@ -2469,14 +2562,14 @@ fn test_webdav(app: AppHandle) -> WebdavTest {
 }
 
 /// Upload the current state. Only a user action starts an upload; nothing is
-/// uploaded automatically (R45).
+/// uploaded automatically (R45, R9).
 #[tauri::command(async)]
-fn upload_backup(app: AppHandle) -> Result<String, String> {
+fn upload_backup(app: AppHandle, passphrase: Option<String>) -> Result<String, String> {
     if !app.state::<Store>().webdav_ok.load(Ordering::SeqCst) {
         return Err(i18n::tr(i18n::Key::WebdavNotTested).to_string());
     }
     let file = current_backup(&app)?;
-    let text = backup::to_text(&file)?;
+    let text = backup::to_text_with_passphrase(&file, passphrase.as_deref())?;
     backup::upload(&webdav_account(&app), &text, diagnostics::now_ms())
 }
 
@@ -2487,8 +2580,12 @@ fn list_remote_backups(app: AppHandle) -> Result<Vec<backup::RemoteBackup>, Stri
 
 /// Read what a cloud backup holds without restoring it.
 #[tauri::command(async)]
-fn inspect_remote_backup(app: AppHandle, name: String) -> Result<backup::BackupDetail, String> {
-    backup::inspect(&webdav_account(&app), &name)
+fn inspect_remote_backup(
+    app: AppHandle,
+    name: String,
+    passphrase: Option<String>,
+) -> Result<backup::BackupDetail, String> {
+    backup::inspect_with_passphrase(&webdav_account(&app), &name, passphrase.as_deref())
 }
 
 /// Delete one cloud backup; only ever started by the user (R45).
@@ -2504,9 +2601,13 @@ fn delete_all_remote_backups(app: AppHandle) -> Result<usize, String> {
 }
 
 #[tauri::command(async)]
-fn restore_remote_backup(app: AppHandle, name: String) -> Result<ProfileSnapshot, String> {
+fn restore_remote_backup(
+    app: AppHandle,
+    name: String,
+    passphrase: Option<String>,
+) -> Result<ProfileSnapshot, String> {
     let text = backup::download(&webdav_account(&app), &name)?;
-    restore_backup_text(app, text)
+    restore_backup_text(app, text, passphrase)
 }
 
 #[derive(serde::Serialize)]
@@ -2523,12 +2624,21 @@ struct AppInfo {
     auto_exit_ip: bool,
     /// Keep a traffic history; off by default (R43).
     traffic_history: bool,
+    /// macOS menu bar live speed display; off by default (R3).
+    show_tray_speed: bool,
     data_dir: Option<String>,
 }
 
 #[tauri::command]
 fn app_info(app: AppHandle) -> AppInfo {
-    let (close_to_tray, silent_start, release_ui_on_close, auto_exit_ip, traffic_history) = {
+    let (
+        close_to_tray,
+        silent_start,
+        release_ui_on_close,
+        auto_exit_ip,
+        traffic_history,
+        show_tray_speed,
+    ) = {
         let store = app.state::<Store>();
         let state = lock(&store.state);
         (
@@ -2537,6 +2647,7 @@ fn app_info(app: AppHandle) -> AppInfo {
             state.release_ui_on_close,
             state.auto_exit_ip,
             state.traffic_history,
+            state.show_tray_speed,
         )
     };
     AppInfo {
@@ -2549,6 +2660,7 @@ fn app_info(app: AppHandle) -> AppInfo {
         release_ui_on_close,
         auto_exit_ip,
         traffic_history,
+        show_tray_speed,
         data_dir: app
             .path()
             .app_config_dir()
@@ -2614,15 +2726,36 @@ fn set_app_behavior(
     close_to_tray: bool,
     silent_start: bool,
     release_ui_on_close: bool,
+    show_tray_speed: Option<bool>,
 ) -> AppInfo {
-    {
+    let speed_changed = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
         state.close_to_tray = close_to_tray;
         state.silent_start = silent_start;
         state.release_ui_on_close = release_ui_on_close;
+        let speed_changed = if let Some(enabled) = show_tray_speed {
+            let changed = state.show_tray_speed != enabled;
+            state.show_tray_speed = enabled;
+            #[cfg(desktop)]
+            SHOW_TRAY_SPEED.store(enabled, Ordering::Relaxed);
+            changed
+        } else {
+            false
+        };
         persist(&app, &state);
+        speed_changed
+    };
+    #[cfg(desktop)]
+    if speed_changed {
+        sync_desktop_controller_metrics(&app);
+        #[cfg(target_os = "macos")]
+        if !SHOW_TRAY_SPEED.load(Ordering::Relaxed) {
+            clear_macos_tray_title(&app);
+        }
     }
+    #[cfg(not(desktop))]
+    let _ = speed_changed;
     app_info(app)
 }
 
@@ -2692,15 +2825,26 @@ fn traffic_history(
 /// Turn recording on or off (R43). Off keeps the recorded rows on disk.
 #[tauri::command(async)]
 fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
-    {
+    let changed = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
         if state.traffic_history != enabled {
             state.traffic_history = enabled;
             persist(&app, &state);
             app.state::<TrafficStore>().set_enabled(enabled);
+            #[cfg(desktop)]
+            TRAFFIC_HISTORY_ENABLED.store(enabled, Ordering::Relaxed);
+            true
+        } else {
+            false
         }
+    };
+    #[cfg(desktop)]
+    if changed {
+        sync_desktop_controller_metrics(&app);
     }
+    #[cfg(not(desktop))]
+    let _ = changed;
     app_info(app)
 }
 
@@ -2708,6 +2852,63 @@ fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
 fn clear_traffic_history(app: AppHandle) {
     let store = app.state::<TrafficStore>();
     store.lock().history.clear();
+}
+
+const MAX_TRAFFIC_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRAFFIC_EXPORT_NAME_LEN: usize = 128;
+
+fn validate_traffic_export_filename(filename: &str) -> Result<&str, String> {
+    let name = filename.trim();
+    if name.len() > MAX_TRAFFIC_EXPORT_NAME_LEN
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err("导出文件名无效".to_string());
+    }
+    let Some(rest) = name.strip_prefix("billow-traffic-") else {
+        return Err("导出文件名无效".to_string());
+    };
+    let stem = rest
+        .strip_suffix(".csv")
+        .or_else(|| rest.strip_suffix(".json"))
+        .ok_or_else(|| "导出文件名无效".to_string())?;
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("导出文件名无效".to_string());
+    }
+    Ok(name)
+}
+
+fn write_traffic_stats_export(
+    directory: &std::path::Path,
+    filename: &str,
+    content: &str,
+) -> Result<std::path::PathBuf, String> {
+    let safe_name = validate_traffic_export_filename(filename)?;
+    if content.len() > MAX_TRAFFIC_EXPORT_BYTES {
+        return Err("导出内容过大".to_string());
+    }
+    std::fs::create_dir_all(directory).map_err(|_| "流量统计没有导出".to_string())?;
+    let path = directory.join(safe_name);
+    std::fs::write(&path, content).map_err(|_| "流量统计没有导出".to_string())?;
+    Ok(path)
+}
+
+/// Writes exported CSV/JSON traffic stats to Downloads (desktop) or Documents (mobile).
+#[tauri::command(async)]
+fn export_traffic_stats(
+    app: AppHandle,
+    filename: String,
+    content: String,
+) -> Result<String, String> {
+    let directory = export_directory(&app).map_err(|_| "流量统计没有导出".to_string())?;
+    write_traffic_stats_export(&directory, &filename, &content)
+        .map(|path| path.display().to_string())
 }
 
 fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> T) -> T {
@@ -2761,9 +2962,146 @@ fn ios_startup_snapshot(
     ProfileSnapshot { ios_engines: rows, ..book.snapshot() }
 }
 
+/// Detects desktop sleep/wake cycles by comparing wall-clock (`SystemTime`)
+/// progress against monotonic (`Instant`) elapsed time (R4).
+#[cfg(any(all(desktop, not(target_os = "android"), not(target_os = "ios")), test))]
+struct DesktopWakeDetector {
+    last_wall: std::time::SystemTime,
+    last_mono: std::time::Instant,
+}
+
+#[cfg(any(all(desktop, not(target_os = "android"), not(target_os = "ios")), test))]
+impl DesktopWakeDetector {
+    const WAKE_GAP: std::time::Duration = std::time::Duration::from_secs(15);
+
+    fn new(now_wall: std::time::SystemTime, now_mono: std::time::Instant) -> Self {
+        Self {
+            last_wall: now_wall,
+            last_mono: now_mono,
+        }
+    }
+
+    fn reset(&mut self, now_wall: std::time::SystemTime, now_mono: std::time::Instant) {
+        self.last_wall = now_wall;
+        self.last_mono = now_mono;
+    }
+
+    fn check(&mut self, now_wall: std::time::SystemTime, now_mono: std::time::Instant) -> bool {
+        let wall_delta = now_wall
+            .duration_since(self.last_wall)
+            .unwrap_or(std::time::Duration::ZERO);
+        let mono_delta = now_mono.saturating_duration_since(self.last_mono);
+        self.last_wall = now_wall;
+        self.last_mono = now_mono;
+        wall_delta.saturating_sub(mono_delta) > Self::WAKE_GAP
+    }
+}
+
+/// Debounces desktop active network signature changes so brief interface flaps
+/// do not trigger repeated kernel recoveries (R4).
+#[cfg(any(all(desktop, not(target_os = "android"), not(target_os = "ios")), test))]
+struct NetworkChangeDebouncer {
+    baseline: Option<String>,
+    pending: Option<(String, std::time::Instant)>,
+    debounce: std::time::Duration,
+}
+
+#[cfg(any(all(desktop, not(target_os = "android"), not(target_os = "ios")), test))]
+impl NetworkChangeDebouncer {
+    fn new(debounce: std::time::Duration) -> Self {
+        Self {
+            baseline: None,
+            pending: None,
+            debounce,
+        }
+    }
+
+    fn reset(&mut self, signature: Option<String>) {
+        self.baseline = signature;
+        self.pending = None;
+    }
+
+    /// Returns `true` when a changed network signature has stayed different for
+    /// at least `debounce`, and advances the baseline.
+    fn poll(&mut self, current: Option<String>, now: std::time::Instant) -> bool {
+        let Some(sig) = current else {
+            self.pending = None;
+            return false;
+        };
+        let Some(ref base) = self.baseline else {
+            self.baseline = Some(sig);
+            self.pending = None;
+            return false;
+        };
+        if base == &sig {
+            self.pending = None;
+            return false;
+        }
+        match &mut self.pending {
+            Some((pending_sig, since)) if pending_sig == &sig => {
+                if now.saturating_duration_since(*since) >= self.debounce {
+                    self.baseline = Some(sig);
+                    self.pending = None;
+                    return true;
+                }
+                false
+            }
+            _ => {
+                self.pending = Some((sig, now));
+                false
+            }
+        }
+    }
+}
+
+/// Captures a lightweight signature of the desktop host's active outbound route /
+/// non-loopback local IP using kernel routing-table lookups (no packets sent)
+/// plus `/proc/net/route` on Linux (R4).
+#[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+fn desktop_network_signature() -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for target in ["1.1.1.1:80", "223.5.5.5:80"] {
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(target).is_ok() {
+                if let Ok(addr) = socket.local_addr() {
+                    let ip = addr.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        parts.push(format!("v4:{ip}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(socket) = std::net::UdpSocket::bind("[::]:0") {
+        if socket.connect("[2606:4700:4700::1111]:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    parts.push(format!("v6:{ip}"));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(route) = std::fs::read_to_string("/proc/net/route") {
+        for line in route.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[1] == "00000000" {
+                parts.push(format!("rt:{}:{}", cols[0], cols[2]));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("|"))
+    }
+}
+
 /// Runs optional launch auto-connect off the UI setup thread, clears the startup
-/// crash guard once the kernel has stayed up, and watches for unexpected exits
-/// even while the window is hidden in the system tray.
+/// crash guard once the kernel has stayed up, watches for unexpected exits,
+/// and on desktop Sidecar also runs the optional system proxy guard and
+/// sleep-wake / network-change recovery (R4, R10).
 fn spawn_kernel_guardian(app: &AppHandle) {
     let handle = app.clone();
     #[cfg(target_os = "ios")]
@@ -2825,6 +3163,12 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             return;
         }
         let mut next_sleep = std::time::Duration::from_secs(3);
+        #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+        let mut wake_detector =
+            DesktopWakeDetector::new(std::time::SystemTime::now(), std::time::Instant::now());
+        #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+        let mut net_debouncer =
+            NetworkChangeDebouncer::new(std::time::Duration::from_secs(3));
         loop {
             std::thread::sleep(next_sleep);
             if shutdown::is_system_shutting_down() {
@@ -2833,8 +3177,22 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             if shutdown::suppress_background_work() {
                 continue;
             }
+            #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+            let mut proxy_restored_snapshot: Option<ProfileSnapshot> = None;
+            #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+            let mut desktop_recovery_target: Option<(
+                nodes::ControllerEndpoint,
+                bool,
+                Option<String>,
+            )> = None;
+
             let (exited, connected, guard_pending) = with_profile(&handle, |session| {
-                let ProfileSession { book, runtime, .. } = session;
+                let ProfileSession {
+                    book,
+                    runtime,
+                    proxy,
+                    ..
+                } = session;
                 let connected = book.is_connected();
                 let guard_pending = book.startup_guard_pending();
                 if !(connected || guard_pending) {
@@ -2846,9 +3204,67 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 if guard_pending {
                     book.check_startup_uptime(runtime.kernel_uptime_secs());
                 }
+                #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+                if connected {
+                    if book.check_system_proxy_guard(proxy) {
+                        proxy_restored_snapshot = Some(book.snapshot());
+                    }
+                    if let Some(endpoint) = ProfileBook::controller_of(runtime) {
+                        let instance = runtime.identity().and_then(|identity| identity.instance);
+                        desktop_recovery_target =
+                            Some((endpoint, book.is_rust_engine_active(), instance));
+                    }
+                }
+                #[cfg(not(all(desktop, not(target_os = "android"), not(target_os = "ios"))))]
+                let _ = proxy;
                 (false, connected, guard_pending)
             });
             next_sleep = kernel_guardian_interval(connected, guard_pending);
+
+            #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+            {
+                if let Some(snapshot) = proxy_restored_snapshot {
+                    if !shutdown::suppress_background_work() {
+                        refresh_tray(&handle, &snapshot);
+                        let _ = handle.emit("profile-changed", snapshot);
+                    }
+                }
+                let now_wall = std::time::SystemTime::now();
+                let now_mono = std::time::Instant::now();
+                if connected && !exited && !shutdown::suppress_background_work() {
+                    let event = if wake_detector.check(now_wall, now_mono) {
+                        net_debouncer.reset(desktop_network_signature());
+                        Some(diagnostics::NetworkRecoveryEvent::Resume)
+                    } else if net_debouncer.poll(desktop_network_signature(), now_mono) {
+                        Some(diagnostics::NetworkRecoveryEvent::Changed)
+                    } else {
+                        None
+                    };
+                    if let (Some(event), Some((endpoint, is_rust, instance))) =
+                        (event, desktop_recovery_target)
+                    {
+                        if diagnostics::dispatch_network_recovery(
+                            &endpoint,
+                            event,
+                            is_rust,
+                            None,
+                            instance.as_deref(),
+                        ) {
+                            let message = i18n::tr_args(
+                                i18n::Key::DesktopNetworkRecovery,
+                                &[("event", event.as_str())],
+                            );
+                            with_profile(&handle, |session| {
+                                session.book.record_info_log(&message);
+                            });
+                        }
+                    }
+                } else {
+                    wake_detector.reset(now_wall, now_mono);
+                    net_debouncer.reset(None);
+                }
+            }
+
             if !exited || shutdown::suppress_background_work() {
                 continue;
             }
@@ -2987,6 +3403,7 @@ fn show_main(app: &AppHandle) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+    set_desktop_window_visible(app, true);
 }
 
 /// Show the window and ask the page to open a view ("settings", "profiles", "add-profile", …).
@@ -3025,6 +3442,9 @@ enum BackendAction {
     Engine(String),
     Profile(String),
     Node { group: String, node: String },
+    TestAll,
+    RefreshAllProfiles,
+    CopyProxyEnv,
 }
 
 #[cfg(desktop)]
@@ -3041,6 +3461,9 @@ impl BackendAction {
             TrayCommand::Engine(id) => Self::Engine(id),
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
+            TrayCommand::TestAll => Self::TestAll,
+            TrayCommand::RefreshAllProfiles => Self::RefreshAllProfiles,
+            TrayCommand::CopyProxyEnv => Self::CopyProxyEnv,
             TrayCommand::Quit => Self::Quit,
         }
     }
@@ -3069,6 +3492,7 @@ fn toggle_main_window(app: &AppHandle) {
     let minimized = window.is_minimized().unwrap_or(false);
     if visible && !minimized {
         let _ = window.hide();
+        set_desktop_window_visible(app, false);
     } else {
         show_main(app);
     }
@@ -3098,6 +3522,164 @@ fn shortcut_failure(
     Some(current.to_string())
 }
 
+#[cfg(desktop)]
+fn notify_tray(app: &AppHandle, message: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app
+        .notification()
+        .builder()
+        .title(i18n::tr(i18n::Key::TrayNotifyTitle))
+        .body(message)
+        .show();
+}
+
+#[cfg(desktop)]
+fn write_system_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let try_cmd = |program: &str, args: &[&str]| -> Result<(), String> {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|err| err.to_string())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|err| err.to_string())?;
+        }
+        let status = child.wait().map_err(|err| err.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} exited with {status}"))
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        return try_cmd("pbcopy", &[]);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return try_cmd("clip", &[]);
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            candidates.push(("wl-copy", &[]));
+        }
+        candidates.push(("xclip", &["-selection", "clipboard"]));
+        candidates.push(("xsel", &["--clipboard", "--input"]));
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            candidates.push(("wl-copy", &[]));
+        }
+        let mut last_err = "未找到可用的剪贴板工具（wl-copy / xclip / xsel）".to_string();
+        for (prog, args) in candidates {
+            match try_cmd(prog, args) {
+                Ok(()) => return Ok(()),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+}
+
+#[cfg(desktop)]
+fn run_tray_quick_action(app: &AppHandle, action: BackendAction) {
+    match action {
+        BackendAction::TestAll => {
+            if !with_profile(app, |session| session.book.is_connected()) {
+                notify_tray(app, i18n::tr(i18n::Key::TrayNeedConnect));
+                return;
+            }
+            let snapshot = test_all_nodes(app.clone());
+            let mut seen = std::collections::HashSet::new();
+            let mut ok = 0usize;
+            for group in &snapshot.node_catalog {
+                for node in &group.nodes {
+                    if seen.insert(node.name.as_str()) && node.delay_ms.is_some() && !node.failed {
+                        ok += 1;
+                    }
+                }
+            }
+            let total = seen.len();
+            refresh_tray(app, &snapshot);
+            let _ = app.emit("profile-changed", snapshot);
+            notify_tray(
+                app,
+                &i18n::tr_args(
+                    i18n::Key::TrayTestAllDone,
+                    &[("ok", &ok.to_string()), ("total", &total.to_string())],
+                ),
+            );
+        }
+        BackendAction::RefreshAllProfiles => {
+            let ids = with_profile(app, |session| session.book.subscription_ids());
+            if ids.is_empty() {
+                notify_tray(app, i18n::tr(i18n::Key::TrayNoSubscriptions));
+                return;
+            }
+            let snapshot = refresh_ids(app, &ids);
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            for id in &ids {
+                if let Some(profile) = snapshot.profiles.iter().find(|p| &p.id == id) {
+                    if profile.failure.is_none() {
+                        ok += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+            let total = ids.len();
+            refresh_tray(app, &snapshot);
+            let _ = app.emit("profile-changed", snapshot);
+            let message = if failed == 0 {
+                i18n::tr_args(
+                    i18n::Key::TrayRefreshDone,
+                    &[("ok", &ok.to_string()), ("total", &total.to_string())],
+                )
+            } else {
+                i18n::tr_args(
+                    i18n::Key::TrayRefreshPartial,
+                    &[
+                        ("ok", &ok.to_string()),
+                        ("total", &total.to_string()),
+                        ("failed", &failed.to_string()),
+                    ],
+                )
+            };
+            notify_tray(app, &message);
+        }
+        BackendAction::CopyProxyEnv => {
+            let endpoint = with_profile(app, |session| session.book.active_proxy_endpoint());
+            let Some((host, port)) = endpoint else {
+                notify_tray(app, i18n::tr(i18n::Key::TrayNeedConnect));
+                return;
+            };
+            let snippet = tray::proxy_env_command(&host, port, cfg!(windows));
+            match write_system_clipboard(&snippet) {
+                Ok(()) => notify_tray(app, i18n::tr(i18n::Key::TrayCopyProxyEnvOk)),
+                Err(reason) => notify_tray(
+                    app,
+                    &i18n::tr_args(i18n::Key::TrayCopyProxyEnvFailed, &[("reason", &reason)]),
+                ),
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// The one place a tray click and a global shortcut meet (R39): run the action,
 /// refresh the tray, then tell the window what changed.
 #[cfg(desktop)]
@@ -3109,6 +3691,14 @@ fn dispatch(app: &AppHandle, action: BackendAction, notify_failure: bool) {
         BackendAction::Quit => {
             release_proxy_on_exit(app);
             app.exit(0);
+        }
+        action @ (BackendAction::TestAll
+        | BackendAction::RefreshAllProfiles
+        | BackendAction::CopyProxyEnv) => {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                run_tray_quick_action(&app, action);
+            });
         }
         action => {
             // Connecting, switching profiles (which may download) and node
@@ -3170,6 +3760,9 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
         BackendAction::Show
         | BackendAction::Navigate(_)
         | BackendAction::ToggleWindow
+        | BackendAction::TestAll
+        | BackendAction::RefreshAllProfiles
+        | BackendAction::CopyProxyEnv
         | BackendAction::Quit => unreachable!("handled synchronously"),
     }
 }
@@ -3226,7 +3819,99 @@ fn tray_menu(app: &AppHandle, snapshot: &ProfileSnapshot) -> tauri::Result<tauri
 }
 
 #[cfg(desktop)]
+static LAST_TRAY_STATE: Mutex<Option<tray::TrayVisualState>> = Mutex::new(None);
+
+#[cfg(desktop)]
+static TRAY_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// macOS menu bar live speed text is only shown while the setting is enabled AND
+/// Billow is actively connected (R3, R10).
+#[cfg(any(desktop, test))]
+fn macos_tray_speed_active(show_tray_speed: bool, connected: bool) -> bool {
+    show_tray_speed && connected
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_TRAY_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static LAST_TRAY_TITLE: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+static LAST_TRAY_SPEED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn clear_macos_tray_title(app: &AppHandle) {
+    let mut guard = LAST_TRAY_TITLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.take().is_some() {
+        if let Some(tray) = app.tray_by_id("billow") {
+            let _ = tray.set_title(None::<&str>);
+        }
+    }
+    if let Ok(mut ts) = LAST_TRAY_SPEED_AT.lock() {
+        *ts = None;
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
+    let app = MACOS_TRAY_APP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(app) = app else {
+        return;
+    };
+    if !macos_tray_speed_active(
+        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+        TRAY_CONNECTED.load(Ordering::Relaxed),
+    ) {
+        clear_macos_tray_title(&app);
+        return;
+    }
+    let now = std::time::Instant::now();
+    {
+        let mut ts = LAST_TRAY_SPEED_AT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ts.is_some_and(|prev| now.saturating_duration_since(prev) < std::time::Duration::from_millis(900)) {
+            return;
+        }
+        *ts = Some(now);
+    }
+    let formatted = tray::format_tray_speed(up, down);
+    let mut guard = LAST_TRAY_TITLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Re-check under the title lock so a concurrent disconnect/clear cannot be overwritten.
+    if !macos_tray_speed_active(
+        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+        TRAY_CONNECTED.load(Ordering::Relaxed),
+    ) {
+        if guard.take().is_some() {
+            if let Some(tray) = app.tray_by_id("billow") {
+                let _ = tray.set_title(None::<&str>);
+            }
+        }
+        return;
+    }
+    if guard.as_deref() == Some(formatted.as_str()) {
+        return;
+    }
+    if let Some(tray) = app.tray_by_id("billow") {
+        let _ = tray.set_title(Some(&formatted));
+        *guard = Some(formatted);
+    }
+}
+
+#[cfg(desktop)]
 fn refresh_tray(app: &AppHandle, snapshot: &ProfileSnapshot) {
+    let prev_connected = TRAY_CONNECTED.swap(snapshot.connected, Ordering::Relaxed);
+    if prev_connected != snapshot.connected {
+        sync_desktop_controller_metrics(app);
+    }
     let Some(tray) = app.tray_by_id("billow") else {
         return;
     };
@@ -3234,6 +3919,28 @@ fn refresh_tray(app: &AppHandle, snapshot: &ProfileSnapshot) {
         let _ = tray.set_menu(Some(menu));
     }
     let _ = tray.set_tooltip(Some(tray::tooltip(snapshot, i18n::locale())));
+    let next_state = tray::TrayVisualState::from_snapshot(snapshot);
+    let mut last = LAST_TRAY_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *last != Some(next_state) {
+        if let Some(icon) = tray::tray_icon_for_state(next_state) {
+            let _ = tray.set_icon(Some(icon));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(cached) = tray::cached_tray_icon(next_state) {
+            let _ = tray.set_icon_as_template(cached.as_template);
+        }
+        *last = Some(next_state);
+    }
+    drop(last);
+    #[cfg(target_os = "macos")]
+    if !macos_tray_speed_active(
+        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+        snapshot.connected,
+    ) {
+        clear_macos_tray_title(app);
+    }
 }
 
 #[cfg(not(desktop))]
@@ -3266,6 +3973,7 @@ fn prepare_tray(app: &tauri::App) {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let handle = app.handle().clone();
     let snapshot = with_profile(&handle, |session| session.book.snapshot());
+    TRAY_CONNECTED.store(snapshot.connected, Ordering::Relaxed);
     let Ok(menu) = tray_menu(&handle, &snapshot) else {
         return;
     };
@@ -3289,15 +3997,26 @@ fn prepare_tray(app: &tauri::App) {
                 show_main(tray.app_handle());
             }
         });
-    if let Some(icon) = tray_icon(app) {
+    let initial_state = tray::TrayVisualState::from_snapshot(&snapshot);
+    if let Some(icon) = tray::tray_icon_for_state(initial_state).or_else(|| tray_icon(app)) {
         builder = builder.icon(icon);
     }
     #[cfg(target_os = "macos")]
     {
-        builder = builder.icon_as_template(true);
+        builder = builder.icon_as_template(initial_state.as_template_on_macos());
     }
     if let Err(err) = builder.build(app) {
         eprintln!("Billow tray was not created: {err}");
+    } else {
+        *LAST_TRAY_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(initial_state);
+        #[cfg(target_os = "macos")]
+        {
+            *MACOS_TRAY_APP
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        }
     }
 }
 
@@ -3356,6 +4075,14 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
             remember_window_size(app);
         }
         tauri::WindowEvent::ScaleFactorChanged { .. } => remember_window_size(app),
+        tauri::WindowEvent::Focused(true) => {
+            #[cfg(desktop)]
+            set_desktop_window_visible(app, true);
+        }
+        tauri::WindowEvent::Destroyed => {
+            #[cfg(desktop)]
+            set_desktop_window_visible(app, false);
+        }
         tauri::WindowEvent::CloseRequested { api, .. } => {
             remember_window_size(app);
             let (to_tray, release_ui) = {
@@ -3373,6 +4100,8 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
                     // back, and leave the tray, shortcuts, the kernel and
                     // background tasks running (R44).
                     RELEASING_UI.store(true, Ordering::SeqCst);
+                    #[cfg(desktop)]
+                    set_desktop_window_visible(app, false);
                     if let Err(err) = window.destroy() {
                         RELEASING_UI.store(false, Ordering::SeqCst);
                         eprintln!("Billow window was not released: {err}");
@@ -3380,6 +4109,8 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
                     return;
                 }
                 let _ = window.hide();
+                #[cfg(desktop)]
+                set_desktop_window_visible(app, false);
                 return;
             }
             release_proxy_on_exit(app);
@@ -3515,13 +4246,71 @@ fn current_android_metric_demand() -> AndroidMetricDemand {
     )
 }
 
+#[cfg(desktop)]
+static DESKTOP_WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
+#[cfg(desktop)]
+static TRAFFIC_HISTORY_ENABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(desktop)]
+static SHOW_TRAY_SPEED: AtomicBool = AtomicBool::new(false);
+
+/// On-demand desktop controller stream policy (R10):
+/// - Visible main window: live traffic + memory watch.
+/// - Hidden or released (`release_ui_on_close`) window: stop memory watch and
+///   keep traffic watch only when traffic history is enabled, or on macOS when
+///   menu bar live speed is enabled and Billow is actively connected.
+#[cfg(any(desktop, test))]
+fn desktop_metric_demand(
+    window_visible: bool,
+    traffic_history: bool,
+    show_tray_speed: bool,
+    connected: bool,
+    is_macos: bool,
+) -> (Option<diagnostics::TrafficCadence>, bool) {
+    if window_visible {
+        (Some(diagnostics::TrafficCadence::Live), true)
+    } else {
+        let traffic = (traffic_history
+            || (is_macos && macos_tray_speed_active(show_tray_speed, connected)))
+            .then_some(diagnostics::TrafficCadence::Live);
+        (traffic, false)
+    }
+}
+
+#[cfg(desktop)]
+fn sync_desktop_controller_metrics(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (traffic, memory) = controller_metrics_requested();
+        with_profile(&app, |session| {
+            session.runtime.set_controller_metrics(traffic, memory);
+        });
+    });
+}
+
+#[cfg(desktop)]
+fn set_desktop_window_visible(app: &AppHandle, visible: bool) {
+    if DESKTOP_WINDOW_VISIBLE.swap(visible, Ordering::SeqCst) != visible {
+        sync_desktop_controller_metrics(app);
+    }
+}
+
 fn controller_metrics_requested() -> (Option<diagnostics::TrafficCadence>, bool) {
     #[cfg(target_os = "android")]
     {
         let demand = current_android_metric_demand();
         (demand.traffic, demand.memory)
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(desktop)]
+    {
+        desktop_metric_demand(
+            DESKTOP_WINDOW_VISIBLE.load(Ordering::Relaxed),
+            TRAFFIC_HISTORY_ENABLED.load(Ordering::Relaxed),
+            SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+            TRAY_CONNECTED.load(Ordering::Relaxed),
+            cfg!(target_os = "macos"),
+        )
+    }
+    #[cfg(target_os = "ios")]
     {
         (Some(diagnostics::TrafficCadence::Live), true)
     }
@@ -4049,6 +4838,9 @@ pub fn run() {
             set_custom_nodes_overlay,
             save_landing_rules,
             use_custom_profile,
+            test_custom_node,
+            test_all_custom_nodes,
+            export_node_share,
             connect_session,
             disconnect_session,
             set_system_proxy,
@@ -4063,6 +4855,7 @@ pub fn run() {
             set_node_sort,
             set_connection_query,
             set_log_filter,
+            set_runtime_log_level,
             set_outbound_mode,
             delete_profile,
             rename_profile,
@@ -4090,6 +4883,7 @@ pub fn run() {
             clear_logs,
             export_logs,
             export_backup,
+            inspect_backup_text,
             restore_backup_text,
             webdav_settings,
             set_webdav_settings,
@@ -4110,6 +4904,7 @@ pub fn run() {
             traffic_history,
             set_traffic_history,
             clear_traffic_history,
+            export_traffic_stats,
             sync_tray,
             hotkey_settings,
             set_hotkey,
@@ -4122,6 +4917,8 @@ pub fn run() {
             open_uwp_tool,
             list_uwp_apps,
             save_uwp_exemptions,
+            linux_tun_status,
+            authorize_linux_tun,
             provider_detail,
             geo_files
         ])
@@ -4167,6 +4964,7 @@ pub fn run() {
                 if silent && autostarted {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.hide();
+                        set_desktop_window_visible(app.handle(), false);
                     }
                 }
             }
@@ -4556,8 +5354,8 @@ mod tests {
         let launch_mark = include_str!("../gen/apple/Assets.xcassets/LaunchMark.imageset/Contents.json");
 
         assert!(info_plist.contains("<string>billow</string>"));
+        assert!(info_plist.contains("<string>clash</string>"));
         assert!(info_plist.contains("<string>public.yaml</string>"));
-        assert!(!info_plist.to_ascii_lowercase().contains("clash"));
         assert!(project_yml.contains("CFBundleURLSchemes:"));
         assert!(project_yml.contains("CFBundleDocumentTypes:"));
         assert!(project_yml.contains("UTImportedTypeDeclarations:"));
@@ -4565,5 +5363,132 @@ mod tests {
         assert!(launch_storyboard.contains("LaunchMark"));
         assert!(serde_json::from_str::<serde_json::Value>(launch_bg).is_ok());
         assert!(serde_json::from_str::<serde_json::Value>(launch_mark).is_ok());
+    }
+
+    #[test]
+    fn desktop_metric_demand_stops_streams_when_window_released_without_background_need() {
+        use diagnostics::TrafficCadence;
+        // Guard helper: macOS tray speed requires BOTH setting enabled AND active connection.
+        assert!(!macos_tray_speed_active(false, false));
+        assert!(!macos_tray_speed_active(false, true));
+        assert!(!macos_tray_speed_active(true, false));
+        assert!(macos_tray_speed_active(true, true));
+
+        // Visible window always requests live traffic + memory.
+        assert_eq!(
+            desktop_metric_demand(true, false, false, false, false),
+            (Some(TrafficCadence::Live), true)
+        );
+        // Hidden or destroyed (release_ui_on_close) with no history and no tray speed -> stops both.
+        assert_eq!(desktop_metric_demand(false, false, false, true, true), (None, false));
+        assert_eq!(desktop_metric_demand(false, false, false, true, false), (None, false));
+        // Traffic history enabled -> keeps traffic stream, pauses memory watch.
+        assert_eq!(
+            desktop_metric_demand(false, true, false, true, false),
+            (Some(TrafficCadence::Live), false)
+        );
+        // macOS show_tray_speed enabled -> keeps traffic stream ONLY while connected on macOS.
+        assert_eq!(
+            desktop_metric_demand(false, false, true, true, true),
+            (Some(TrafficCadence::Live), false)
+        );
+        assert_eq!(
+            desktop_metric_demand(false, false, true, false, true),
+            (None, false)
+        );
+        assert_eq!(
+            desktop_metric_demand(false, false, true, true, false),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn desktop_wake_detector_and_network_debouncer_filter_jitter() {
+        use std::time::{Duration, Instant, SystemTime};
+
+        let wall0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mono0 = Instant::now();
+        let mut wake = DesktopWakeDetector::new(wall0, mono0);
+        // Normal 5s tick: not a wake event.
+        assert!(!wake.check(wall0 + Duration::from_secs(5), mono0 + Duration::from_secs(5)));
+        // Wall clock jumped +60s while monotonic advanced only +5s -> system slept & woke.
+        assert!(wake.check(wall0 + Duration::from_secs(65), mono0 + Duration::from_secs(10)));
+        // Immediately following normal tick does not re-trigger.
+        assert!(!wake.check(wall0 + Duration::from_secs(70), mono0 + Duration::from_secs(15)));
+
+        let mut debouncer = NetworkChangeDebouncer::new(Duration::from_secs(3));
+        let t0 = Instant::now();
+        // First observation establishes baseline without triggering.
+        assert!(!debouncer.poll(Some("v4:192.168.1.10".into()), t0));
+        // Unchanged signature never triggers.
+        assert!(!debouncer.poll(Some("v4:192.168.1.10".into()), t0 + Duration::from_secs(5)));
+        // Changed signature starts debounce window.
+        assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(10)));
+        // Still within 3s debounce -> does not fire yet.
+        assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(12)));
+        // After >= 3s stable -> fires once and updates baseline.
+        assert!(debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(13)));
+        assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn export_traffic_stats_validates_filename_size_and_writes_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Valid CSV and JSON filenames succeed and write exact content.
+        let csv_path = write_traffic_stats_export(
+            dir.path(),
+            "billow-traffic-2026-11-20.csv",
+            "date,total\r\n2026-11-20,100\r\n",
+        )
+        .expect("csv export");
+        assert_eq!(csv_path, dir.path().join("billow-traffic-2026-11-20.csv"));
+        assert_eq!(
+            std::fs::read_to_string(&csv_path).expect("read csv"),
+            "date,total\r\n2026-11-20,100\r\n"
+        );
+
+        let json_path = write_traffic_stats_export(
+            dir.path(),
+            "billow-traffic-2026-11-14_2026-11-20.json",
+            "{\"ok\":true}",
+        )
+        .expect("json export");
+        assert_eq!(
+            json_path,
+            dir.path().join("billow-traffic-2026-11-14_2026-11-20.json")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&json_path).expect("read json"),
+            "{\"ok\":true}"
+        );
+
+        // Unsafe / invalid filenames are rejected.
+        for bad in [
+            "../billow-traffic-2026.csv",
+            "billow-traffic-../evil.csv",
+            "billow-traffic-a/b.csv",
+            "billow-traffic-a\\b.json",
+            "other-2026.csv",
+            "billow-traffic-2026.txt",
+            "billow-traffic-.csv",
+            "billow-traffic-2026;rm.csv",
+            "billow-traffic-2026\0.csv",
+        ] {
+            assert!(
+                write_traffic_stats_export(dir.path(), bad, "data").is_err(),
+                "expected invalid filename to be rejected: {bad}"
+            );
+        }
+
+        // Oversize payloads (> 16 MiB) are rejected without creating a file.
+        let oversize = "a".repeat(MAX_TRAFFIC_EXPORT_BYTES + 1);
+        assert!(write_traffic_stats_export(
+            dir.path(),
+            "billow-traffic-oversize.csv",
+            &oversize
+        )
+        .is_err());
+        assert!(!dir.path().join("billow-traffic-oversize.csv").exists());
     }
 }

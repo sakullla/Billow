@@ -6,7 +6,7 @@ import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import { formatBytes } from '../lib/format'
-import { t } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { useVirtualList } from '../lib/ui/virtual'
 import { localDateKey, shiftDateKey, type TrafficGrouping, type TrafficRange } from '../lib/types'
@@ -207,10 +207,135 @@ async function clearAll() {
   await store.clearTrafficHistory()
 }
 
+function escapeCsvCell(value: string | number | boolean): string {
+  let text = String(value)
+  // Guard against spreadsheet formula injection (=, +, -, @, tab, CR) even after leading whitespace.
+  if (/^[\t\r ]*[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  return text
+}
+
+function exportFilename(ext: 'csv' | 'json'): string {
+  const current = view.value
+  const span = current ? (current.from === current.to ? current.from : `${current.from}_${current.to}`) : today.value
+  return `billow-traffic-${span}.${ext}`
+}
+
+const pendingRevokes = new Map<ReturnType<typeof setTimeout>, string>()
+const REVOKE_DELAY_MS = 1000
+
+function flushPendingRevokes() {
+  for (const [timer, url] of pendingRevokes) {
+    clearTimeout(timer)
+    URL.revokeObjectURL(url)
+  }
+  pendingRevokes.clear()
+}
+
+function triggerBrowserDownload(content: string, mime: string, filename: string) {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  let clicked = false
+  try {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    clicked = true
+  } finally {
+    if (clicked) {
+      const timer = setTimeout(() => {
+        pendingRevokes.delete(timer)
+        URL.revokeObjectURL(url)
+      }, REVOKE_DELAY_MS)
+      pendingRevokes.set(timer, url)
+    } else {
+      URL.revokeObjectURL(url)
+    }
+  }
+}
+
+async function exportFile(content: string, mime: string, filename: string) {
+  try {
+    const savedPath = await store.exportTrafficStats(filename, content)
+    if (savedPath) {
+      store.toast(tr('已导出到 {0}', { 0: savedPath }), 'success')
+      return
+    }
+    triggerBrowserDownload(content, mime, filename)
+    store.toast(t('traffic.exported'), 'success')
+  } catch (error) {
+    store.toast(
+      tr('导出失败：{0}', { 0: error instanceof Error ? error.message : String(error) }),
+      'error',
+    )
+  }
+}
+
+async function exportCsv() {
+  const current = view.value
+  if (!current || !current.entries.length) return
+  const header = ['date', 'profile', 'group', 'node', 'direct', 'download', 'upload', 'total']
+  const lines = [
+    header.join(','),
+    ...current.entries.map((entry) =>
+      [
+        entry.date,
+        entry.profile,
+        entry.group,
+        entry.node,
+        entry.direct ? 'true' : 'false',
+        entry.download,
+        entry.upload,
+        entry.download + entry.upload,
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    ),
+  ]
+  await exportFile(`\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8', exportFilename('csv'))
+}
+
+async function exportJson() {
+  const current = view.value
+  if (!current || !current.entries.length) return
+  const payload = {
+    exported_at: new Date().toISOString(),
+    range: range.value,
+    from: current.from,
+    to: current.to,
+    grouping: grouping.value,
+    totals: {
+      download: totals.value.download,
+      upload: totals.value.upload,
+      total: totals.value.download + totals.value.upload,
+    },
+    grouped: rows.value.map((row) => ({
+      label: row.label,
+      download: row.download,
+      upload: row.upload,
+      total: row.download + row.upload,
+    })),
+    daily: days.value,
+    entries: current.entries,
+  }
+  await exportFile(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', exportFilename('json'))
+}
+
 onMounted(() => {
   void load()
 })
-onBeforeUnmount(store.releaseTrafficStats)
+onBeforeUnmount(() => {
+  flushPendingRevokes()
+  store.releaseTrafficStats()
+})
 </script>
 
 
@@ -358,16 +483,35 @@ onBeforeUnmount(store.releaseTrafficStats)
     <template v-if="view && (enabled || view.entries.length)" #footer>
       <div v-if="!confirmingClear" class="traffic-foot">
         <span class="muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</span>
-        <button
-          v-if="view.entries.length"
-          type="button"
-          class="btn ghost sm danger-text"
-          :disabled="busy"
-          data-testid="traffic-clear"
-          @click="confirmingClear = true"
-        >
-          <Icon name="trash" :size="14" />{{ t('traffic.clear') }}
-        </button>
+        <span v-if="view.entries.length" class="traffic-foot-actions">
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            data-testid="traffic-export-csv"
+            @click="exportCsv"
+          >
+            <Icon name="download" :size="14" />{{ t('traffic.exportCsv') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            data-testid="traffic-export-json"
+            @click="exportJson"
+          >
+            <Icon name="download" :size="14" />{{ t('traffic.exportJson') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm danger-text"
+            :disabled="busy"
+            data-testid="traffic-clear"
+            @click="confirmingClear = true"
+          >
+            <Icon name="trash" :size="14" />{{ t('traffic.clear') }}
+          </button>
+        </span>
       </div>
       <div v-else class="traffic-foot" role="alertdialog" data-testid="traffic-clear-confirm-box">
         <span class="small">{{ t('traffic.clearConfirm') }}</span>

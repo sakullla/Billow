@@ -4,6 +4,8 @@
 //! be tested without a running Tauri app; `lib.rs` turns the entries into native
 //! menu items and routes clicks back through [`parse`].
 
+use std::sync::OnceLock;
+
 use crate::i18n::{self, Key, Locale};
 use crate::profile::ProfileSnapshot;
 
@@ -14,6 +16,282 @@ const SEP: char = '\u{1f}';
 /// Manual groups and nodes listed in the tray before the rest is left to the window.
 pub const MAX_GROUPS: usize = 12;
 pub const MAX_NODES: usize = 40;
+
+/// Four-state desktop tray visual state (R3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrayVisualState {
+    Disconnected,
+    ConnectedBare,
+    SystemProxy,
+    Tun,
+}
+
+impl TrayVisualState {
+    pub fn from_snapshot(snapshot: &ProfileSnapshot) -> Self {
+        if !snapshot.connected {
+            Self::Disconnected
+        } else if snapshot.tun || snapshot.vpn || snapshot.packet_tunnel {
+            Self::Tun
+        } else if snapshot.system_proxy {
+            Self::SystemProxy
+        } else {
+            Self::ConnectedBare
+        }
+    }
+
+    /// On macOS, only the disconnected icon stays a monochrome template; active
+    /// states disable template rendering so the colored status badge remains clear.
+    pub fn as_template_on_macos(self) -> bool {
+        self == Self::Disconnected
+    }
+
+    /// RGBA badge color drawn in the bottom-right corner for connected states.
+    pub fn badge_rgba(self) -> Option<[u8; 4]> {
+        match self {
+            Self::Disconnected => None,
+            // Kernel running without system takeover: clear blue dot.
+            Self::ConnectedBare => Some([59, 130, 246, 255]),
+            // System proxy active: emerald green dot.
+            Self::SystemProxy => Some([16, 185, 129, 255]),
+            // TUN / Packet Tunnel active: violet dot.
+            Self::Tun => Some([139, 92, 246, 255]),
+        }
+    }
+}
+
+/// Pre-rendered RGBA tray icon cached once per visual state to avoid per-refresh
+/// PNG decoding or pixel allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedTrayIcon {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub as_template: bool,
+}
+
+struct TrayIconSet {
+    disconnected: CachedTrayIcon,
+    connected_bare: CachedTrayIcon,
+    system_proxy: CachedTrayIcon,
+    tun: CachedTrayIcon,
+}
+
+impl TrayIconSet {
+    fn get(&self, state: TrayVisualState) -> &CachedTrayIcon {
+        match state {
+            TrayVisualState::Disconnected => &self.disconnected,
+            TrayVisualState::ConnectedBare => &self.connected_bare,
+            TrayVisualState::SystemProxy => &self.system_proxy,
+            TrayVisualState::Tun => &self.tun,
+        }
+    }
+}
+
+/// Renders one visual state variant from a decoded RGBA base icon without extra
+/// image-processing crates.
+pub fn render_tray_rgba(
+    base_rgba: &[u8],
+    width: u32,
+    height: u32,
+    state: TrayVisualState,
+    is_template_base: bool,
+) -> Vec<u8> {
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let mut out = base_rgba.to_vec();
+    if width == 0 || height == 0 || out.len() < expected {
+        return out;
+    }
+
+    match state {
+        TrayVisualState::Disconnected => {
+            if !is_template_base {
+                // Softly desaturate and dim the colored desktop icon so disconnected
+                // stands out immediately from active states.
+                for px in out[..expected].chunks_exact_mut(4) {
+                    let a = px[3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let luma = (0.299 * f32::from(px[0])
+                        + 0.587 * f32::from(px[1])
+                        + 0.114 * f32::from(px[2]))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                    px[0] = ((u16::from(px[0]) + u16::from(luma) * 3) / 4) as u8;
+                    px[1] = ((u16::from(px[1]) + u16::from(luma) * 3) / 4) as u8;
+                    px[2] = ((u16::from(px[2]) + u16::from(luma) * 3) / 4) as u8;
+                    px[3] = ((u16::from(a) * 190) / 255) as u8;
+                }
+            }
+            return out;
+        }
+        _ => {
+            if is_template_base {
+                // Non-template macOS icons need a mid-contrast base glyph visible
+                // on both light and dark menu bars.
+                for px in out[..expected].chunks_exact_mut(4) {
+                    if px[3] > 0 {
+                        px[0] = 15;
+                        px[1] = 148;
+                        px[2] = 136;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(badge) = state.badge_rgba() else {
+        return out;
+    };
+
+    let min_dim = width.min(height) as f32;
+    let radius = (min_dim * 0.22).max(3.0);
+    let ring_radius = radius + (min_dim * 0.055).max(1.25);
+    let cx = (width as f32) - ring_radius - 0.5;
+    let cy = (height as f32) - ring_radius - 0.5;
+    let ring_color = [255u8, 255u8, 255u8, 235u8];
+
+    let blend = |dst: &mut [u8], src: [u8; 4], coverage: f32| {
+        let sa = (f32::from(src[3]) / 255.0) * coverage.clamp(0.0, 1.0);
+        if sa <= 0.0 {
+            return;
+        }
+        let da = f32::from(dst[3]) / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 0.0 {
+            return;
+        }
+        for c in 0..3 {
+            let sc = f32::from(src[c]) / 255.0;
+            let dc = f32::from(dst[c]) / 255.0;
+            let oc = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+            dst[c] = (oc * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    };
+
+    for y in 0..height {
+        for x in 0..width {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > ring_radius + 1.0 {
+                continue;
+            }
+            let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            let px = &mut out[idx..idx + 4];
+            if dist <= ring_radius + 0.75 {
+                let ring_cov = (ring_radius + 0.75 - dist).clamp(0.0, 1.0);
+                blend(px, ring_color, ring_cov);
+            }
+            if dist <= radius + 0.75 {
+                let dot_cov = (radius + 0.75 - dist).clamp(0.0, 1.0);
+                blend(px, badge, dot_cov);
+            }
+        }
+    }
+
+    out
+}
+
+fn build_tray_icon_set() -> Option<TrayIconSet> {
+    let is_macos = cfg!(target_os = "macos");
+    let png_bytes: &[u8] = if is_macos {
+        include_bytes!("../icons/tray-template.png")
+    } else {
+        include_bytes!("../icons/32x32.png")
+    };
+    let decoded = tauri::image::Image::from_bytes(png_bytes).ok()?;
+    let width = decoded.width();
+    let height = decoded.height();
+    let base = decoded.rgba();
+    let make = |state: TrayVisualState| CachedTrayIcon {
+        rgba: render_tray_rgba(base, width, height, state, is_macos),
+        width,
+        height,
+        as_template: is_macos && state.as_template_on_macos(),
+    };
+    Some(TrayIconSet {
+        disconnected: make(TrayVisualState::Disconnected),
+        connected_bare: make(TrayVisualState::ConnectedBare),
+        system_proxy: make(TrayVisualState::SystemProxy),
+        tun: make(TrayVisualState::Tun),
+    })
+}
+
+/// Returns the cached RGBA icon metadata for `state`, generating all 4 states at
+/// most once per process.
+pub fn cached_tray_icon(state: TrayVisualState) -> Option<&'static CachedTrayIcon> {
+    static CACHE: OnceLock<Option<TrayIconSet>> = OnceLock::new();
+    CACHE.get_or_init(build_tray_icon_set).as_ref().map(|set| set.get(state))
+}
+
+/// Returns a borrowed `tauri::image::Image<'static>` for `state` backed by the
+/// once-generated RGBA cache (zero per-call allocation).
+pub fn tray_icon_for_state(state: TrayVisualState) -> Option<tauri::image::Image<'static>> {
+    let cached = cached_tray_icon(state)?;
+    Some(tauri::image::Image::new(
+        &cached.rgba,
+        cached.width,
+        cached.height,
+    ))
+}
+
+/// Formats a byte-per-second rate into a compact menu bar token (`0B`, `86K`, `1.2M`, `1.5G`).
+pub fn format_speed_compact(bytes_per_sec: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+
+    if bytes_per_sec < KB {
+        format!("{bytes_per_sec}B")
+    } else if bytes_per_sec < MB {
+        let kb = bytes_per_sec as f64 / KB as f64;
+        if kb >= 10.0 {
+            format!("{}K", kb.round() as u64)
+        } else {
+            format!("{kb:.1}K")
+        }
+    } else if bytes_per_sec < GB {
+        let mb = bytes_per_sec as f64 / MB as f64;
+        if mb >= 100.0 {
+            format!("{}M", mb.round() as u64)
+        } else {
+            format!("{mb:.1}M")
+        }
+    } else {
+        let gb = bytes_per_sec as f64 / GB as f64;
+        format!("{gb:.1}G")
+    }
+}
+
+/// Formats compact upload/download speeds for the macOS menu bar title (`↓1.2M ↑86K`).
+pub fn format_tray_speed(upload_bps: u64, download_bps: u64) -> String {
+    format!(
+        "↓{} ↑{}",
+        format_speed_compact(download_bps),
+        format_speed_compact(upload_bps)
+    )
+}
+
+/// Builds a shell snippet exporting the active local proxy endpoint for terminal sessions.
+pub fn proxy_env_command(host: &str, port: u16, windows: bool) -> String {
+    let raw_host = if host.trim().is_empty() { "127.0.0.1" } else { host.trim() };
+    let host = if raw_host.contains(':') && !raw_host.starts_with('[') {
+        format!("[{raw_host}]")
+    } else {
+        raw_host.to_string()
+    };
+    if windows {
+        format!(
+            "$env:HTTP_PROXY=\"http://{host}:{port}\"; $env:HTTPS_PROXY=\"http://{host}:{port}\"; $env:ALL_PROXY=\"socks5://{host}:{port}\""
+        )
+    } else {
+        format!(
+            "export http_proxy=http://{host}:{port} https_proxy=http://{host}:{port} all_proxy=socks5://{host}:{port}"
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayEntry {
@@ -38,6 +316,9 @@ pub enum TrayCommand {
     Mode(String),
     Profile(String),
     Node { group: String, node: String },
+    TestAll,
+    RefreshAllProfiles,
+    CopyProxyEnv,
     Quit,
 }
 
@@ -77,7 +358,21 @@ pub fn status_line(snapshot: &ProfileSnapshot, locale: Locale) -> String {
     message(locale, key, &[("profile", profile)])
 }
 
-/// Hover text: state, profile and mode, kept short for the Windows 127-char limit.
+fn takeover_label(snapshot: &ProfileSnapshot, locale: Locale) -> &'static str {
+    let has_tun = snapshot.tun || snapshot.vpn || snapshot.packet_tunnel;
+    match (snapshot.system_proxy, has_tun, locale) {
+        (true, true, Locale::ZhCn) => "系统代理 + TUN",
+        (true, true, Locale::En) => "System proxy + TUN",
+        (false, true, Locale::ZhCn) => "TUN",
+        (false, true, Locale::En) => "TUN",
+        (true, false, Locale::ZhCn) => "系统代理",
+        (true, false, Locale::En) => "System proxy",
+        (false, false, Locale::ZhCn) => "未接管",
+        (false, false, Locale::En) => "No takeover",
+    }
+}
+
+/// Hover text: state, profile, takeover mode and outbound mode, kept short for the Windows 127-char limit.
 pub fn tooltip(snapshot: &ProfileSnapshot, locale: Locale) -> String {
     let mut parts = vec!["Billow".to_string()];
     parts.push(
@@ -92,6 +387,7 @@ pub fn tooltip(snapshot: &ProfileSnapshot, locale: Locale) -> String {
         parts.push(profile.to_string());
     }
     if snapshot.connected {
+        parts.push(takeover_label(snapshot, locale).to_string());
         if let Some(mode) = snapshot.mode.as_deref().and_then(|mode| mode_label(mode, locale)) {
             parts.push(message(locale, Key::TrayModeSuffix, &[("mode", mode)]));
         }
@@ -214,8 +510,27 @@ fn profiles_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry
     Some(TrayEntry::Submenu { text, enabled: true, items })
 }
 
+fn quick_action_label(id: &str, locale: Locale) -> &'static str {
+    match (id, locale) {
+        ("test-all", Locale::ZhCn) => "全部测速",
+        ("test-all", Locale::En) => "Test all delays",
+        ("refresh-profiles", Locale::ZhCn) => "更新全部订阅",
+        ("refresh-profiles", Locale::En) => "Update all subscriptions",
+        ("copy-proxy-env", Locale::ZhCn) => "复制终端代理命令",
+        ("copy-proxy-env", Locale::En) => "Copy proxy env command",
+        _ => "",
+    }
+}
+
+fn has_remote_subscription(snapshot: &ProfileSnapshot) -> bool {
+    snapshot
+        .profiles
+        .iter()
+        .any(|profile| profile.kind == "subscription")
+}
+
 /// The whole tray menu, top to bottom: state, the one primary action, quick
-/// switches (mode, nodes, profile), traffic takeover, then window and quit.
+/// switches (mode, nodes, profile), quick utilities, traffic takeover, then window and quit.
 pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
     let mut entries = vec![
         TrayEntry::Label(status_line(snapshot, locale)),
@@ -223,7 +538,9 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
         TrayEntry::Separator,
     ];
 
-    if snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected {
+    let empty_install =
+        snapshot.profiles.is_empty() && snapshot.active_id.is_none() && !snapshot.connected;
+    if empty_install {
         entries.push(action(format!("nav{SEP}add-profile"), i18n::tr_at(locale, Key::TrayAddProfile), true));
     } else {
         let label = if snapshot.connected { Key::TrayDisconnect } else { Key::TrayConnect };
@@ -253,6 +570,24 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
     if let Some(profiles) = profiles_menu(snapshot, locale) {
         entries.push(profiles);
     }
+    if !empty_install {
+        entries.push(TrayEntry::Separator);
+        entries.push(action(
+            "test-all",
+            quick_action_label("test-all", locale),
+            snapshot.connected,
+        ));
+        entries.push(action(
+            "refresh-profiles",
+            quick_action_label("refresh-profiles", locale),
+            has_remote_subscription(snapshot),
+        ));
+        entries.push(action(
+            "copy-proxy-env",
+            quick_action_label("copy-proxy-env", locale),
+            snapshot.connected,
+        ));
+    }
     if !snapshot.packet_tunnel && !snapshot.profiles.is_empty() {
         entries.push(TrayEntry::Separator);
         entries.push(check("proxy", i18n::tr_at(locale, Key::TraySystemProxy), snapshot.system_proxy, true));
@@ -272,6 +607,9 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
         "connect" => return Some(TrayCommand::ToggleConnection),
         "proxy" => return Some(TrayCommand::SystemProxy),
         "tun" => return Some(TrayCommand::Tun),
+        "test-all" => return Some(TrayCommand::TestAll),
+        "refresh-profiles" => return Some(TrayCommand::RefreshAllProfiles),
+        "copy-proxy-env" => return Some(TrayCommand::CopyProxyEnv),
         _ => {}
     }
     let mut parts = id.split(SEP);
@@ -386,7 +724,7 @@ mod tests {
         assert_eq!(text, "配置  ·  星河云");
         assert!(matches!(&items[1], TrayEntry::Check { checked: false, text, .. } if text == "备用"));
         assert!(matches!(find(&entries, "系统代理"), Some(TrayEntry::Check { checked: true, .. })));
-        assert_eq!(tooltip(&snapshot, Locale::ZhCn), "Billow · 已连接 · 星河云 · 规则模式");
+        assert_eq!(tooltip(&snapshot, Locale::ZhCn), "Billow · 已连接 · 星河云 · 系统代理 · 规则模式");
     }
 
     #[test]
@@ -412,7 +750,7 @@ mod tests {
         assert!(matches!(find(&entries, "TUN mode"), Some(TrayEntry::Check { .. })));
         assert!(matches!(find(&entries, "Settings"), Some(TrayEntry::Action { .. })));
         assert!(matches!(find(&entries, "Quit Billow"), Some(TrayEntry::Action { .. })));
-        assert_eq!(tooltip(&snapshot, Locale::En), "Billow · Connected · 星河云 · Rule mode");
+        assert_eq!(tooltip(&snapshot, Locale::En), "Billow · Connected · 星河云 · System proxy · Rule mode");
 
         // No Chinese-only interface string is left in the English menu.
         let english = format!("{entries:?}");
@@ -476,5 +814,146 @@ mod tests {
         assert_eq!(parse(&format!("nav{SEP}settings")), Some(TrayCommand::Navigate("settings".to_string())));
         assert_eq!(parse("connect"), Some(TrayCommand::ToggleConnection));
         assert_eq!(parse("status"), None);
+    }
+
+    #[test]
+    fn visual_state_and_tooltip_reflect_all_four_takeover_states() {
+        let disconnected = ProfileSnapshot::default();
+        assert_eq!(TrayVisualState::from_snapshot(&disconnected), TrayVisualState::Disconnected);
+        assert!(TrayVisualState::Disconnected.as_template_on_macos());
+        assert_eq!(TrayVisualState::Disconnected.badge_rgba(), None);
+
+        let bare = ProfileSnapshot {
+            connected: true,
+            system_proxy: false,
+            tun: false,
+            ..connected()
+        };
+        assert_eq!(TrayVisualState::from_snapshot(&bare), TrayVisualState::ConnectedBare);
+        assert!(!TrayVisualState::ConnectedBare.as_template_on_macos());
+        assert!(tooltip(&bare, Locale::ZhCn).contains("未接管"));
+        assert!(tooltip(&bare, Locale::En).contains("No takeover"));
+
+        let sys_proxy = connected();
+        assert_eq!(TrayVisualState::from_snapshot(&sys_proxy), TrayVisualState::SystemProxy);
+        assert!(tooltip(&sys_proxy, Locale::ZhCn).contains("系统代理"));
+        assert!(tooltip(&sys_proxy, Locale::En).contains("System proxy"));
+
+        let tun_only = ProfileSnapshot {
+            system_proxy: false,
+            tun: true,
+            ..connected()
+        };
+        assert_eq!(TrayVisualState::from_snapshot(&tun_only), TrayVisualState::Tun);
+        assert!(tooltip(&tun_only, Locale::ZhCn).contains(" · TUN · "));
+        assert!(tooltip(&tun_only, Locale::En).contains(" · TUN · "));
+
+        let both = ProfileSnapshot {
+            system_proxy: true,
+            tun: true,
+            ..connected()
+        };
+        assert_eq!(TrayVisualState::from_snapshot(&both), TrayVisualState::Tun);
+        assert!(tooltip(&both, Locale::ZhCn).contains("系统代理 + TUN"));
+        assert!(tooltip(&both, Locale::En).contains("System proxy + TUN"));
+    }
+
+    #[test]
+    fn cached_tray_icons_render_distinct_rgba_buffers_and_reuse_cache() {
+        let d1 = cached_tray_icon(TrayVisualState::Disconnected).expect("disconnected icon");
+        let d2 = cached_tray_icon(TrayVisualState::Disconnected).expect("cached icon");
+        assert!(std::ptr::eq(d1, d2), "tray icon set must be generated once and cached");
+
+        let bare = cached_tray_icon(TrayVisualState::ConnectedBare).expect("bare icon");
+        let proxy = cached_tray_icon(TrayVisualState::SystemProxy).expect("proxy icon");
+        let tun = cached_tray_icon(TrayVisualState::Tun).expect("tun icon");
+        for icon in [d1, bare, proxy, tun] {
+            assert!(icon.width > 0 && icon.height > 0);
+            assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        }
+        assert_ne!(d1.rgba, bare.rgba);
+        assert_ne!(bare.rgba, proxy.rgba);
+        assert_ne!(proxy.rgba, tun.rgba);
+        assert!(tray_icon_for_state(TrayVisualState::SystemProxy).is_some());
+
+        // Template mode rendering leaves disconnected template untouched and tints active states.
+        let sample = vec![0u8, 0, 0, 255].repeat(32 * 32);
+        let mac_disconnected = render_tray_rgba(&sample, 32, 32, TrayVisualState::Disconnected, true);
+        assert_eq!(mac_disconnected, sample);
+        let mac_tun = render_tray_rgba(&sample, 32, 32, TrayVisualState::Tun, true);
+        assert_ne!(mac_tun, sample);
+    }
+
+    #[test]
+    fn compact_tray_speed_and_proxy_env_commands_format_cleanly() {
+        assert_eq!(format_speed_compact(0), "0B");
+        assert_eq!(format_speed_compact(512), "512B");
+        assert_eq!(format_speed_compact(1536), "1.5K");
+        assert_eq!(format_speed_compact(86 * 1024), "86K");
+        assert_eq!(format_speed_compact(1_258_291), "1.2M");
+        assert_eq!(format_speed_compact(120 * 1024 * 1024), "120M");
+        assert_eq!(format_speed_compact(1_610_612_736), "1.5G");
+        assert_eq!(format_tray_speed(86 * 1024, 1_258_291), "↓1.2M ↑86K");
+
+        assert_eq!(
+            proxy_env_command("127.0.0.1", 7890, false),
+            "export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7890"
+        );
+        assert_eq!(
+            proxy_env_command("", 7890, true),
+            "$env:HTTP_PROXY=\"http://127.0.0.1:7890\"; $env:HTTPS_PROXY=\"http://127.0.0.1:7890\"; $env:ALL_PROXY=\"socks5://127.0.0.1:7890\""
+        );
+        // Raw IPv6 literals are bracketed; already-bracketed literals are preserved.
+        assert_eq!(
+            proxy_env_command("::1", 7890, false),
+            "export http_proxy=http://[::1]:7890 https_proxy=http://[::1]:7890 all_proxy=socks5://[::1]:7890"
+        );
+        assert_eq!(
+            proxy_env_command("[::1]", 7890, true),
+            "$env:HTTP_PROXY=\"http://[::1]:7890\"; $env:HTTPS_PROXY=\"http://[::1]:7890\"; $env:ALL_PROXY=\"socks5://[::1]:7890\""
+        );
+    }
+
+    #[test]
+    fn quick_actions_parse_and_follow_connection_and_subscription_state() {
+        assert_eq!(parse("test-all"), Some(TrayCommand::TestAll));
+        assert_eq!(parse("refresh-profiles"), Some(TrayCommand::RefreshAllProfiles));
+        assert_eq!(parse("copy-proxy-env"), Some(TrayCommand::CopyProxyEnv));
+
+        // Connected with local-only profiles: TestAll and CopyProxyEnv enabled, RefreshAllProfiles disabled.
+        let mut local_connected = connected();
+        local_connected.profiles[0].kind = "local".to_string();
+        local_connected.profiles[1].kind = "local".to_string();
+        let zh_entries = model(&local_connected, Locale::ZhCn);
+        assert!(matches!(
+            find(&zh_entries, "全部测速"),
+            Some(TrayEntry::Action { id, enabled: true, .. }) if id == "test-all"
+        ));
+        assert!(matches!(
+            find(&zh_entries, "更新全部订阅"),
+            Some(TrayEntry::Action { id, enabled: false, .. }) if id == "refresh-profiles"
+        ));
+        assert!(matches!(
+            find(&zh_entries, "复制终端代理命令"),
+            Some(TrayEntry::Action { id, enabled: true, .. }) if id == "copy-proxy-env"
+        ));
+
+        // Disconnected with a remote subscription: RefreshAllProfiles enabled, TestAll & CopyProxyEnv disabled.
+        let mut sub_disconnected = connected();
+        sub_disconnected.connected = false;
+        sub_disconnected.profiles[0].kind = "subscription".to_string();
+        let en_entries = model(&sub_disconnected, Locale::En);
+        assert!(matches!(
+            find(&en_entries, "Test all delays"),
+            Some(TrayEntry::Action { id, enabled: false, .. }) if id == "test-all"
+        ));
+        assert!(matches!(
+            find(&en_entries, "Update all subscriptions"),
+            Some(TrayEntry::Action { id, enabled: true, .. }) if id == "refresh-profiles"
+        ));
+        assert!(matches!(
+            find(&en_entries, "Copy proxy env command"),
+            Some(TrayEntry::Action { id, enabled: false, .. }) if id == "copy-proxy-env"
+        ));
     }
 }

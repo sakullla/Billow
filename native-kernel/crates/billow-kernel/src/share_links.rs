@@ -1092,3 +1092,1718 @@ pub(crate) fn try_decode_base64_text(input: &str) -> Option<String> {
     }
     None
 }
+
+#[allow(dead_code)]
+pub(crate) fn serialize_node_to_uri(map: &Mapping) -> Result<String, String> {
+    let protocol = req_trimmed_str(map, "type", "协议类型（type）")?.to_ascii_lowercase();
+    match protocol.as_str() {
+        "ss" => serialize_ss(map),
+        "vmess" => serialize_vmess(map),
+        "vless" => serialize_vless(map),
+        "trojan" => serialize_trojan(map),
+        "hysteria" => serialize_hysteria(map),
+        "hysteria2" | "hy2" => serialize_hysteria2(map),
+        "tuic" => serialize_tuic(map),
+        "anytls" => serialize_anytls(map),
+        "socks5" | "socks5h" | "socks" => serialize_socks5(map),
+        "http" => serialize_http(map, false),
+        "https" => serialize_http(map, true),
+        other => Err(format!("暂不支持将 {other} 协议节点导出为标准 URI 链接")),
+    }
+}
+
+struct QueryBuilder {
+    pairs: Vec<(String, String)>,
+}
+
+impl QueryBuilder {
+    fn new() -> Self {
+        Self { pairs: Vec::new() }
+    }
+
+    fn push(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.pairs.push((key.into(), value.into()));
+    }
+
+    fn encode(&self) -> String {
+        let mut out = String::new();
+        for (idx, (k, v)) in self.pairs.iter().enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            out.push_str(&percent_encode(k));
+            out.push('=');
+            out.push_str(&percent_encode(v));
+        }
+        out
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn format_standard_uri(
+    scheme: &str,
+    userinfo: Option<&str>,
+    server: &str,
+    port: u16,
+    query: &QueryBuilder,
+    name: Option<&str>,
+) -> String {
+    let mut uri = String::new();
+    uri.push_str(scheme);
+    uri.push_str("://");
+    if let Some(info) = userinfo.filter(|s| !s.is_empty()) {
+        uri.push_str(info);
+        uri.push('@');
+    }
+    uri.push_str(&format_host_port(server, port));
+    let encoded_query = query.encode();
+    if !encoded_query.is_empty() {
+        uri.push('?');
+        uri.push_str(&encoded_query);
+    }
+    if let Some(name) = name.filter(|s| !s.is_empty()) {
+        uri.push('#');
+        uri.push_str(&percent_encode(name));
+    }
+    uri
+}
+
+fn map_get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
+    map.get(Value::String(key.to_string()))
+        .filter(|value| !value.is_null())
+}
+
+fn reject_unknown_keys(map: &Mapping, allowed: &[&str], scope: Option<&str>) -> Result<(), String> {
+    let mut unknown = Vec::new();
+    for (key, value) in map {
+        if value.is_null() {
+            continue;
+        }
+        let Some(name) = key.as_str() else {
+            return Err("节点配置包含非字符串字段名，无法无损编码为标准 URI".to_string());
+        };
+        if !allowed.contains(&name) {
+            unknown.push(name.to_string());
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        let prefix = match scope {
+            Some(scope) => format!("{scope} 包含无法无损编码为标准 URI 的扩展字段："),
+            None => "节点包含无法无损编码为标准 URI 的扩展字段：".to_string(),
+        };
+        return Err(format!("{prefix}{}", unknown.join(", ")));
+    }
+    Ok(())
+}
+
+fn req_trimmed_str<'a>(map: &'a Mapping, key: &str, label: &str) -> Result<&'a str, String> {
+    opt_trimmed_str(map, key)?
+        .ok_or_else(|| format!("节点缺少必填字段：{label}"))
+}
+
+fn opt_trimmed_str<'a>(map: &'a Mapping, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(value) = map_get(map, key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("字段 {key} 格式无效，应为字符串"))?
+        .trim();
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+fn req_raw_str<'a>(map: &'a Mapping, key: &str, label: &str) -> Result<&'a str, String> {
+    opt_raw_str(map, key)?
+        .ok_or_else(|| format!("节点缺少必填字段：{label}"))
+}
+
+fn opt_raw_str<'a>(map: &'a Mapping, key: &str) -> Result<Option<&'a str>, String> {
+    let Some(value) = map_get(map, key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("字段 {key} 格式无效，应为字符串"))?;
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text))
+    }
+}
+
+fn req_server(map: &Mapping) -> Result<&str, String> {
+    let raw = req_trimmed_str(map, "server", "服务器地址（server）")?;
+    let host = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+        .trim();
+    if host.is_empty() {
+        return Err("节点缺少必填字段：服务器地址（server）".to_string());
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err(format!("服务器地址包含非法字符，无法编码为 URI：{host}"));
+    }
+    Ok(host)
+}
+
+fn req_port(map: &Mapping) -> Result<u16, String> {
+    let value = map_get(map, "port")
+        .ok_or_else(|| "节点缺少有效端口字段（port）".to_string())?;
+    let port = if let Some(n) = value.as_u64() {
+        u16::try_from(n).ok()
+    } else if let Some(s) = value.as_str() {
+        s.trim().parse::<u16>().ok()
+    } else {
+        None
+    }
+    .filter(|&p| p > 0)
+    .ok_or_else(|| "节点端口字段无效（需为 1~65535）".to_string())?;
+    Ok(port)
+}
+
+fn opt_bool(map: &Mapping, key: &str) -> Result<Option<bool>, String> {
+    let Some(value) = map_get(map, key) else {
+        return Ok(None);
+    };
+    value
+        .as_bool()
+        .map(Some)
+        .ok_or_else(|| format!("字段 {key} 格式无效，应为布尔值"))
+}
+
+fn opt_u64(map: &Mapping, key: &str) -> Result<Option<u64>, String> {
+    let Some(value) = map_get(map, key) else {
+        return Ok(None);
+    };
+    if let Some(n) = value.as_u64() {
+        return Ok(Some(n));
+    }
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return trimmed
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("字段 {key} 格式无效，应为非负整数"));
+    }
+    Err(format!("字段 {key} 格式无效，应为非负整数"))
+}
+
+fn opt_string_or_u64(map: &Mapping, key: &str) -> Result<Option<String>, String> {
+    let Some(value) = map_get(map, key) else {
+        return Ok(None);
+    };
+    if let Some(s) = value.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if let Some(n) = value.as_u64() {
+        return Ok(Some(n.to_string()));
+    }
+    Err(format!("字段 {key} 格式无效，无法编码为 URI"))
+}
+
+fn opt_mapping<'a>(map: &'a Mapping, key: &str) -> Result<Option<&'a Mapping>, String> {
+    let Some(value) = map_get(map, key) else {
+        return Ok(None);
+    };
+    let mapping = value
+        .as_mapping()
+        .ok_or_else(|| format!("字段 {key} 格式无效，应为映射对象"))?;
+    if mapping.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(mapping))
+    }
+}
+
+fn opt_alpn(map: &Mapping) -> Result<Option<String>, String> {
+    let Some(value) = map_get(map, "alpn") else {
+        return Ok(None);
+    };
+    match value {
+        Value::Sequence(seq) => {
+            let mut items = Vec::with_capacity(seq.len());
+            for item in seq {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| "alpn 列表包含非字符串项，无法无损编码为 URI".to_string())?
+                    .trim();
+                if text.is_empty() {
+                    continue;
+                }
+                if text.contains(',') {
+                    return Err("alpn 项包含逗号，无法无损编码为 URI".to_string());
+                }
+                items.push(text.to_string());
+            }
+            if items.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(items.join(",")))
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        _ => Err("alpn 字段格式无效，无法无损编码为 URI".to_string()),
+    }
+}
+
+fn opt_sni<'a>(map: &'a Mapping, primary: &str, alias: &str) -> Result<Option<&'a str>, String> {
+    let first = opt_trimmed_str(map, primary)?;
+    let second = opt_trimmed_str(map, alias)?;
+    match (first, second) {
+        (Some(a), Some(b)) if a != b => Err(format!(
+            "节点同时设置了不同的 {primary} 与 {alias}，无法无损编码为 URI"
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn ensure_absent_transport_opts(map: &Mapping, keys: &[&str]) -> Result<(), String> {
+    for &key in keys {
+        if let Some(value) = map_get(map, key) {
+            let is_empty = value
+                .as_mapping()
+                .is_some_and(Mapping::is_empty);
+            if !is_empty {
+                return Err(format!(
+                    "节点包含与当前传输层不匹配的扩展字段：{key}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_user_pass(username: Option<&str>, password: Option<&str>) -> Option<String> {
+    match (username, password) {
+        (None, None) => None,
+        (Some(user), Some(pass)) => Some(format!("{}:{}", percent_encode(user), percent_encode(pass))),
+        (None, Some(pass)) => Some(format!(":{}", percent_encode(pass))),
+        (Some(user), None) => {
+            let encoded = percent_encode(user);
+            if try_decode_base64_text(&encoded).is_some_and(|decoded| decoded.contains(':')) {
+                Some(format!("{encoded}:"))
+            } else {
+                Some(encoded)
+            }
+        }
+    }
+}
+
+fn encode_reality_opts(opts: &Mapping, query: &mut QueryBuilder) -> Result<(), String> {
+    reject_unknown_keys(
+        opts,
+        &["public-key", "short-id", "support-x25519mlkem768"],
+        Some("reality-opts"),
+    )?;
+    let public_key = req_trimmed_str(opts, "public-key", "reality-opts.public-key")?;
+    query.push("pbk", public_key);
+    if let Some(short_id) = opt_trimmed_str(opts, "short-id")? {
+        query.push("sid", short_id);
+    }
+    if let Some(hybrid) = opt_bool(opts, "support-x25519mlkem768")? {
+        query.push(
+            "support-x25519mlkem768",
+            if hybrid { "true" } else { "false" },
+        );
+    }
+    Ok(())
+}
+
+fn extract_ws_host(ws: &Mapping) -> Result<Option<String>, String> {
+    let Some(headers) = opt_mapping(ws, "headers")? else {
+        return Ok(None);
+    };
+    let mut host: Option<String> = None;
+    let mut extra_headers = Vec::new();
+    for (k, v) in headers {
+        if v.is_null() {
+            continue;
+        }
+        let Some(name) = k.as_str() else {
+            return Err("ws-opts.headers 包含非字符串请求头，无法编码为 URI".to_string());
+        };
+        if name.eq_ignore_ascii_case("host") {
+            let val = v
+                .as_str()
+                .ok_or_else(|| "ws-opts.headers.Host 应为字符串".to_string())?
+                .trim();
+            if !val.is_empty() {
+                if let Some(existing) = &host {
+                    if existing != val {
+                        return Err("ws-opts.headers 包含重复的 Host 请求头".to_string());
+                    }
+                } else {
+                    host = Some(val.to_string());
+                }
+            }
+        } else {
+            extra_headers.push(name.to_string());
+        }
+    }
+    if !extra_headers.is_empty() {
+        extra_headers.sort();
+        return Err(format!(
+            "ws-opts.headers 包含除 Host 外无法无损编码的请求头：{}",
+            extra_headers.join(", ")
+        ));
+    }
+    Ok(host)
+}
+
+fn extract_h2_host(h2: &Mapping) -> Result<Option<String>, String> {
+    let Some(value) = map_get(h2, "host") else {
+        return Ok(None);
+    };
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Value::Sequence(seq) => {
+            let mut hosts = Vec::new();
+            for item in seq {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| "h2-opts.host 包含非字符串项，无法编码为 URI".to_string())?
+                    .trim();
+                if !text.is_empty() {
+                    hosts.push(text.to_string());
+                }
+            }
+            match hosts.len() {
+                0 => Ok(None),
+                1 => Ok(hosts.into_iter().next()),
+                _ => Err("h2-opts.host 包含多个域名，无法无损编码为标准 URI".to_string()),
+            }
+        }
+        _ => Err("h2-opts.host 格式无效，无法编码为 URI".to_string()),
+    }
+}
+
+fn encode_transport_opts(map: &Mapping, query: &mut QueryBuilder) -> Result<(), String> {
+    let network = opt_trimmed_str(map, "network")?
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    match network.as_str() {
+        "tcp" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "grpc-opts", "h2-opts", "xhttp-opts"])?;
+        }
+        "ws" => {
+            ensure_absent_transport_opts(map, &["grpc-opts", "h2-opts", "xhttp-opts"])?;
+            if let Some(ws) = opt_mapping(map, "ws-opts")? {
+                reject_unknown_keys(
+                    ws,
+                    &[
+                        "path",
+                        "headers",
+                        "v2ray-http-upgrade",
+                        "max-early-data",
+                        "early-data-header-name",
+                    ],
+                    Some("ws-opts"),
+                )?;
+                let http_upgrade = opt_bool(ws, "v2ray-http-upgrade")?.unwrap_or(false);
+                let early_data = opt_u64(ws, "max-early-data")?;
+                let early_header = opt_trimmed_str(ws, "early-data-header-name")?;
+                if early_data == Some(0) {
+                    return Err("ws-opts.max-early-data 为 0，无法无损编码为标准 URI".to_string());
+                }
+                if http_upgrade && (early_data.is_some() || early_header.is_some()) {
+                    return Err(
+                        "ws-opts 同时设置 v2ray-http-upgrade 与 early-data，无法无损编码为标准 URI"
+                            .to_string(),
+                    );
+                }
+                if early_header.is_some() && early_data.is_none() {
+                    return Err(
+                        "ws-opts.early-data-header-name 仅在设置 max-early-data 时可无损编码"
+                            .to_string(),
+                    );
+                }
+                query.push("type", if http_upgrade { "httpupgrade" } else { "ws" });
+                if let Some(path) = opt_trimmed_str(ws, "path")? {
+                    if !http_upgrade && split_ws_early_data(path).1.is_some() {
+                        return Err(
+                            "ws-opts.path 包含保留参数 ?ed=，无法无损编码为标准 URI".to_string(),
+                        );
+                    }
+                    query.push("path", path);
+                }
+                if let Some(host) = extract_ws_host(ws)? {
+                    query.push("host", host);
+                }
+                if let Some(ed) = early_data {
+                    query.push("max-early-data", ed.to_string());
+                    if let Some(header_name) = early_header {
+                        query.push("early-data-header-name", header_name);
+                    }
+                }
+            } else {
+                query.push("type", "ws");
+            }
+        }
+        "grpc" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "h2-opts", "xhttp-opts"])?;
+            query.push("type", "grpc");
+            if let Some(grpc) = opt_mapping(map, "grpc-opts")? {
+                reject_unknown_keys(grpc, &["grpc-service-name"], Some("grpc-opts"))?;
+                if let Some(service) = opt_trimmed_str(grpc, "grpc-service-name")? {
+                    query.push("serviceName", service);
+                }
+            }
+        }
+        "h2" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "grpc-opts", "xhttp-opts"])?;
+            query.push("type", "h2");
+            if let Some(h2) = opt_mapping(map, "h2-opts")? {
+                reject_unknown_keys(h2, &["path", "host"], Some("h2-opts"))?;
+                if let Some(path) = opt_trimmed_str(h2, "path")? {
+                    query.push("path", path);
+                }
+                if let Some(host) = extract_h2_host(h2)? {
+                    query.push("host", host);
+                }
+            }
+        }
+        "xhttp" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "grpc-opts", "h2-opts"])?;
+            query.push("type", "xhttp");
+            if let Some(xhttp_opts) = opt_mapping(map, "xhttp-opts")? {
+                let extra_val = map_get(xhttp_opts, "extra");
+                let mut derived = Mapping::new();
+                if let Some(fields) = extra_val.and_then(Value::as_mapping) {
+                    xhttp::apply_extra(fields, &mut derived);
+                }
+                let mut unsupported = Vec::new();
+                for (k, v) in xhttp_opts {
+                    if v.is_null() {
+                        continue;
+                    }
+                    let Some(name) = k.as_str() else {
+                        return Err("xhttp-opts 包含非字符串字段名，无法编码为 URI".to_string());
+                    };
+                    if matches!(name, "path" | "host" | "mode" | "extra") {
+                        continue;
+                    }
+                    if derived.get(k) != Some(v) {
+                        unsupported.push(name.to_string());
+                    }
+                }
+                if !unsupported.is_empty() {
+                    unsupported.sort();
+                    return Err(format!(
+                        "xhttp-opts 包含无法无损编码为标准 URI 的扩展字段：{}",
+                        unsupported.join(", ")
+                    ));
+                }
+                if let Some(path) = opt_trimmed_str(xhttp_opts, "path")? {
+                    query.push("path", path);
+                }
+                if let Some(host) = opt_trimmed_str(xhttp_opts, "host")? {
+                    query.push("host", host);
+                }
+                if let Some(mode) = opt_trimmed_str(xhttp_opts, "mode")? {
+                    query.push("mode", mode);
+                }
+                if let Some(extra) = extra_val {
+                    let encoded_extra = serde_json::to_string(extra)
+                        .map_err(|err| format!("xhttp-opts.extra 序列化失败：{err}"))?;
+                    query.push("extra", encoded_extra);
+                }
+            }
+        }
+        other => {
+            return Err(format!("暂不支持将传输层 network={other} 编码为标准 URI"));
+        }
+    }
+    Ok(())
+}
+
+fn serialize_ss(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "cipher",
+            "password",
+            "udp",
+            "udp-over-tcp",
+            "udp-over-tcp-version",
+            "plugin",
+            "plugin-opts",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let cipher = req_trimmed_str(map, "cipher", "加密方式（cipher）")?;
+    if cipher.contains(':') {
+        return Err("Shadowsocks 加密方式包含冒号，无法无损编码为 URI".to_string());
+    }
+    let password = req_raw_str(map, "password", "密码（password）")?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    if opt_bool(map, "udp")? == Some(false) {
+        return Err("Shadowsocks 标准 URI 无法无损表达 udp: false".to_string());
+    }
+
+    let mut query = QueryBuilder::new();
+    let uot = opt_bool(map, "udp-over-tcp")?.unwrap_or(false);
+    let uot_version = opt_string_or_u64(map, "udp-over-tcp-version")?;
+    if uot {
+        query.push("udp-over-tcp", "true");
+        if let Some(version) = uot_version {
+            query.push("udp-over-tcp-version", version);
+        }
+    } else if uot_version.is_some() {
+        return Err(
+            "Shadowsocks 未启用 udp-over-tcp 时无法无损编码 udp-over-tcp-version".to_string(),
+        );
+    }
+
+    let plugin = opt_trimmed_str(map, "plugin")?;
+    let plugin_opts = opt_mapping(map, "plugin-opts")?;
+    if let Some(plugin_name) = plugin {
+        if plugin_name.contains(';') || plugin_name.contains('=') {
+            return Err("Shadowsocks plugin 名称包含分隔符，无法编码为 URI".to_string());
+        }
+        let normalized = match plugin_name {
+            "obfs-local" | "simple-obfs" => "obfs",
+            other => other,
+        };
+        let wire_plugin = if normalized == "obfs" {
+            "obfs-local"
+        } else {
+            plugin_name
+        };
+        let mut segments = vec![wire_plugin.to_string()];
+        if let Some(opts) = plugin_opts {
+            for (k, v) in opts {
+                if v.is_null() {
+                    continue;
+                }
+                let Some(key) = k.as_str() else {
+                    return Err("Shadowsocks plugin-opts 包含非字符串字段名".to_string());
+                };
+                if key.contains(';') || key.contains('=') {
+                    return Err(format!(
+                        "Shadowsocks plugin-opts 字段名包含分隔符，无法编码：{key}"
+                    ));
+                }
+                if normalized != "obfs" && matches!(key, "obfs" | "obfs-host") {
+                    return Err(format!(
+                        "Shadowsocks plugin-opts 字段 {key} 在非 obfs 插件中无法无损往返"
+                    ));
+                }
+                let wire_key = if normalized == "obfs" {
+                    match key {
+                        "mode" => "obfs",
+                        "host" => "obfs-host",
+                        other => other,
+                    }
+                } else {
+                    key
+                };
+                let is_bool_key = matches!(
+                    key,
+                    "tls"
+                        | "mux"
+                        | "skip-cert-verify"
+                        | "v2ray-http-upgrade"
+                        | "v2ray-http-upgrade-fast-open"
+                ) || (normalized == "restls" && key == "force-tls12");
+                let wire_val = match v {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.contains(';') || trimmed.contains('=') {
+                            return Err(format!(
+                                "Shadowsocks plugin-opts.{key} 包含分隔符，无法无损编码为 URI"
+                            ));
+                        }
+                        if is_bool_key
+                            && matches!(
+                                trimmed.to_ascii_lowercase().as_str(),
+                                "1" | "true" | "yes" | "0" | "false" | "no"
+                            )
+                        {
+                            return Err(format!(
+                                "Shadowsocks plugin-opts.{key} 字符串值会被解析为布尔值，无法无损往返"
+                            ));
+                        }
+                        if key == "version" && trimmed.parse::<u64>().is_ok() {
+                            return Err(
+                                "Shadowsocks plugin-opts.version 字符串数字会被解析为整数，无法无损往返"
+                                    .to_string(),
+                            );
+                        }
+                        trimmed.to_string()
+                    }
+                    Value::Bool(b) => {
+                        if !is_bool_key {
+                            return Err(format!(
+                                "Shadowsocks plugin-opts.{key} 布尔值无法无损编码为 URI"
+                            ));
+                        }
+                        if *b { "true" } else { "false" }.to_string()
+                    }
+                    Value::Number(n) => {
+                        let Some(u) = n.as_u64() else {
+                            return Err(format!(
+                                "Shadowsocks plugin-opts.{key} 数值格式无法无损编码为 URI"
+                            ));
+                        };
+                        if key != "version" {
+                            return Err(format!(
+                                "Shadowsocks plugin-opts.{key} 数值类型无法无损编码为 URI"
+                            ));
+                        }
+                        u.to_string()
+                    }
+                    Value::Mapping(_) | Value::Sequence(_) => {
+                        return Err(format!(
+                            "Shadowsocks plugin-opts 包含无法无损编码的复杂字段：{key}"
+                        ));
+                    }
+                    Value::Null | Value::Tagged(_) => {
+                        return Err(format!(
+                            "Shadowsocks plugin-opts.{key} 格式无法无损编码为 URI"
+                        ));
+                    }
+                };
+                segments.push(format!("{wire_key}={wire_val}"));
+            }
+        }
+        query.push("plugin", segments.join(";"));
+    } else if plugin_opts.is_some() {
+        return Err("Shadowsocks 未指定 plugin 时无法编码 plugin-opts".to_string());
+    }
+
+    let raw_cred = format!("{cipher}:{password}");
+    let encoded_cred = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_cred);
+    let userinfo = if encoded_cred.len() >= 8 {
+        encoded_cred
+    } else {
+        format!("{}:{}", percent_encode(cipher), percent_encode(password))
+    };
+    Ok(format_standard_uri(
+        "ss",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_vless(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "uuid",
+            "udp",
+            "flow",
+            "encryption",
+            "packet-encoding",
+            "tls",
+            "servername",
+            "sni",
+            "client-fingerprint",
+            "fingerprint",
+            "skip-cert-verify",
+            "alpn",
+            "reality-opts",
+            "network",
+            "ws-opts",
+            "grpc-opts",
+            "h2-opts",
+            "xhttp-opts",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let uuid = req_raw_str(map, "uuid", "UUID（uuid）")?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    let mut query = QueryBuilder::new();
+    let encryption = opt_trimmed_str(map, "encryption")?.unwrap_or("none");
+    query.push("encryption", encryption);
+    if let Some(flow) = opt_trimmed_str(map, "flow")? {
+        query.push("flow", flow);
+    }
+    if let Some(packet_encoding) = opt_trimmed_str(map, "packet-encoding")? {
+        query.push("packetEncoding", packet_encoding);
+    }
+    if opt_bool(map, "udp")? == Some(false) {
+        query.push("udp", "0");
+    }
+
+    let reality = opt_mapping(map, "reality-opts")?;
+    let tls = opt_bool(map, "tls")?;
+    if let Some(reality_opts) = reality {
+        if tls == Some(false) {
+            return Err("VLESS 节点启用 reality-opts 时不能设置 tls: false".to_string());
+        }
+        query.push("security", "reality");
+        encode_reality_opts(reality_opts, &mut query)?;
+    } else if tls == Some(true) {
+        query.push("security", "tls");
+    } else {
+        query.push("security", "none");
+    }
+
+    if let Some(sni) = opt_sni(map, "servername", "sni")? {
+        query.push("sni", sni);
+    }
+    if let Some(fp) = opt_trimmed_str(map, "client-fingerprint")? {
+        query.push("fp", fp);
+    }
+    if let Some(pin) = opt_trimmed_str(map, "fingerprint")? {
+        query.push("pcs", pin);
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("allowInsecure", "1");
+    }
+    if let Some(alpn) = opt_alpn(map)? {
+        query.push("alpn", alpn);
+    }
+
+    encode_transport_opts(map, &mut query)?;
+
+    let userinfo = percent_encode(uuid);
+    Ok(format_standard_uri(
+        "vless",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_vmess(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "uuid",
+            "alterId",
+            "cipher",
+            "udp",
+            "tls",
+            "servername",
+            "sni",
+            "client-fingerprint",
+            "fingerprint",
+            "skip-cert-verify",
+            "alpn",
+            "reality-opts",
+            "xudp",
+            "packet-addr",
+            "packet-encoding",
+            "network",
+            "ws-opts",
+            "grpc-opts",
+            "h2-opts",
+            "xhttp-opts",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let uuid = req_raw_str(map, "uuid", "UUID（uuid）")?;
+    let name = opt_trimmed_str(map, "name")?;
+    let alter_id = opt_u64(map, "alterId")?.unwrap_or(0);
+    let cipher = opt_trimmed_str(map, "cipher")?.unwrap_or("auto");
+    let udp = opt_bool(map, "udp")?;
+    let tls = opt_bool(map, "tls")?;
+    let sni = opt_sni(map, "servername", "sni")?;
+    let client_fp = opt_trimmed_str(map, "client-fingerprint")?;
+    let cert_pin = opt_trimmed_str(map, "fingerprint")?;
+    let skip_cert = opt_bool(map, "skip-cert-verify")?.unwrap_or(false);
+    let alpn = opt_alpn(map)?;
+    let reality = opt_mapping(map, "reality-opts")?;
+    let xudp = opt_bool(map, "xudp")?;
+    let packet_addr = opt_bool(map, "packet-addr")?;
+    let packet_encoding = opt_trimmed_str(map, "packet-encoding")?;
+    let network = opt_trimmed_str(map, "network")?
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+
+    if xudp == Some(true) && packet_addr == Some(true) {
+        return Err("VMess 节点不能同时设置 xudp 与 packet-addr".to_string());
+    }
+    if reality.is_some() && tls == Some(false) {
+        return Err("VMess 节点启用 reality-opts 时不能设置 tls: false".to_string());
+    }
+
+    let mut json_transport_host: Option<String> = None;
+    let mut json_transport_path: Option<String> = None;
+    let mut json_net = "tcp";
+    let mut requires_aead_uri = udp == Some(false)
+        || reality.is_some()
+        || cert_pin.is_some()
+        || xudp == Some(true)
+        || packet_addr == Some(true)
+        || packet_encoding.is_some();
+
+    match network.as_str() {
+        "tcp" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "grpc-opts", "h2-opts", "xhttp-opts"])?;
+        }
+        "ws" => {
+            ensure_absent_transport_opts(map, &["grpc-opts", "h2-opts", "xhttp-opts"])?;
+            json_net = "ws";
+            if let Some(ws) = opt_mapping(map, "ws-opts")? {
+                reject_unknown_keys(
+                    ws,
+                    &[
+                        "path",
+                        "headers",
+                        "v2ray-http-upgrade",
+                        "max-early-data",
+                        "early-data-header-name",
+                    ],
+                    Some("ws-opts"),
+                )?;
+                let http_upgrade = opt_bool(ws, "v2ray-http-upgrade")?.unwrap_or(false);
+                let early_data = opt_u64(ws, "max-early-data")?;
+                let early_header = opt_trimmed_str(ws, "early-data-header-name")?;
+                if early_data == Some(0) {
+                    return Err("ws-opts.max-early-data 为 0，无法无损编码为标准 URI".to_string());
+                }
+                if http_upgrade && (early_data.is_some() || early_header.is_some()) {
+                    return Err(
+                        "ws-opts 同时设置 v2ray-http-upgrade 与 early-data，无法无损编码为标准 URI"
+                            .to_string(),
+                    );
+                }
+                if early_header.is_some() && early_data.is_none() {
+                    return Err(
+                        "ws-opts.early-data-header-name 仅在设置 max-early-data 时可无损编码"
+                            .to_string(),
+                    );
+                }
+                if http_upgrade {
+                    json_net = "httpupgrade";
+                }
+                json_transport_host = extract_ws_host(ws)?;
+                json_transport_path = opt_trimmed_str(ws, "path")?.map(str::to_string);
+                if let Some(ed) = early_data {
+                    if early_header
+                        .is_some_and(|header| header != "Sec-WebSocket-Protocol")
+                    {
+                        requires_aead_uri = true;
+                    } else {
+                        let base_path = json_transport_path.as_deref().unwrap_or("/");
+                        if split_ws_early_data(base_path).1.is_some() {
+                            return Err(
+                                "ws-opts.path 包含保留参数 ?ed=，无法无损编码为标准 URI"
+                                    .to_string(),
+                            );
+                        }
+                        let sep = if base_path.contains('?') { '&' } else { '?' };
+                        json_transport_path = Some(format!("{base_path}{sep}ed={ed}"));
+                    }
+                } else if !http_upgrade
+                    && json_transport_path
+                        .as_deref()
+                        .is_some_and(|p| split_ws_early_data(p).1.is_some())
+                {
+                    return Err(
+                        "ws-opts.path 包含保留参数 ?ed=，无法无损编码为标准 URI".to_string(),
+                    );
+                }
+            }
+        }
+        "grpc" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "h2-opts", "xhttp-opts"])?;
+            json_net = "grpc";
+            if let Some(grpc) = opt_mapping(map, "grpc-opts")? {
+                reject_unknown_keys(grpc, &["grpc-service-name"], Some("grpc-opts"))?;
+                json_transport_path =
+                    opt_trimmed_str(grpc, "grpc-service-name")?.map(str::to_string);
+            }
+        }
+        "h2" => {
+            ensure_absent_transport_opts(map, &["ws-opts", "grpc-opts", "xhttp-opts"])?;
+            json_net = "h2";
+            if let Some(h2) = opt_mapping(map, "h2-opts")? {
+                reject_unknown_keys(h2, &["path", "host"], Some("h2-opts"))?;
+                json_transport_path = opt_trimmed_str(h2, "path")?.map(str::to_string);
+                json_transport_host = extract_h2_host(h2)?;
+            }
+        }
+        "xhttp" => {
+            requires_aead_uri = true;
+        }
+        other => {
+            return Err(format!("暂不支持将传输层 network={other} 编码为标准 URI"));
+        }
+    }
+
+    let tls_enabled = tls == Some(true) || reality.is_some();
+    if !tls_enabled && sni.is_some() {
+        requires_aead_uri = true;
+    }
+    if tls_enabled && json_transport_host.is_some() && sni.is_none() {
+        requires_aead_uri = true;
+    }
+
+    if !requires_aead_uri {
+        let mut obj = serde_json::Map::new();
+        obj.insert("v".into(), serde_json::Value::String("2".into()));
+        obj.insert(
+            "ps".into(),
+            serde_json::Value::String(
+                name.map(str::to_string)
+                    .unwrap_or_else(|| format!("{server}:{port}")),
+            ),
+        );
+        obj.insert("add".into(), serde_json::Value::String(server.into()));
+        obj.insert("port".into(), serde_json::Value::String(port.to_string()));
+        obj.insert("id".into(), serde_json::Value::String(uuid.into()));
+        obj.insert(
+            "aid".into(),
+            serde_json::Value::String(alter_id.to_string()),
+        );
+        obj.insert("scy".into(), serde_json::Value::String(cipher.into()));
+        obj.insert("net".into(), serde_json::Value::String(json_net.into()));
+        obj.insert("type".into(), serde_json::Value::String("none".into()));
+        obj.insert(
+            "host".into(),
+            serde_json::Value::String(json_transport_host.unwrap_or_default()),
+        );
+        obj.insert(
+            "path".into(),
+            serde_json::Value::String(json_transport_path.unwrap_or_default()),
+        );
+        obj.insert(
+            "tls".into(),
+            serde_json::Value::String(if tls_enabled { "tls" } else { "" }.into()),
+        );
+        if let Some(sni) = sni {
+            obj.insert("sni".into(), serde_json::Value::String(sni.into()));
+        }
+        if let Some(fp) = client_fp {
+            obj.insert("fp".into(), serde_json::Value::String(fp.into()));
+        }
+        if let Some(alpn) = alpn {
+            obj.insert("alpn".into(), serde_json::Value::String(alpn));
+        }
+        if skip_cert {
+            obj.insert("allowInsecure".into(), serde_json::Value::String("1".into()));
+        }
+        let encoded_json = serde_json::to_string(&serde_json::Value::Object(obj))
+            .map_err(|err| format!("VMess JSON 序列化失败：{err}"))?;
+        let payload = base64::engine::general_purpose::STANDARD.encode(encoded_json);
+        return Ok(format!("vmess://{payload}"));
+    }
+
+    if alter_id != 0 {
+        return Err(
+            "VMess 节点同时包含非零 alterId 与标准 JSON URI 不支持的扩展字段，无法无损编码"
+                .to_string(),
+        );
+    }
+
+    let mut query = QueryBuilder::new();
+    query.push("encryption", cipher);
+    if udp == Some(false) {
+        query.push("udp", "0");
+    }
+    if let Some(pe) = packet_encoding {
+        query.push("packetEncoding", pe);
+    } else if packet_addr == Some(true) {
+        query.push("packetEncoding", "packet");
+    } else if xudp == Some(true) {
+        query.push("packetEncoding", "xudp");
+    } else {
+        query.push("packetEncoding", "none");
+    }
+
+    if let Some(reality_opts) = reality {
+        query.push("security", "reality");
+        encode_reality_opts(reality_opts, &mut query)?;
+    } else if tls_enabled {
+        query.push("security", "tls");
+    } else {
+        query.push("security", "none");
+    }
+    if let Some(sni) = sni {
+        query.push("sni", sni);
+    }
+    if let Some(fp) = client_fp {
+        query.push("fp", fp);
+    }
+    if let Some(pin) = cert_pin {
+        query.push("pcs", pin);
+    }
+    if skip_cert {
+        query.push("allowInsecure", "1");
+    }
+    if let Some(alpn) = alpn {
+        query.push("alpn", alpn);
+    }
+
+    encode_transport_opts(map, &mut query)?;
+
+    let userinfo = percent_encode(uuid);
+    Ok(format_standard_uri(
+        "vmess",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_trojan(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "password",
+            "udp",
+            "tls",
+            "sni",
+            "servername",
+            "client-fingerprint",
+            "fingerprint",
+            "skip-cert-verify",
+            "alpn",
+            "reality-opts",
+            "network",
+            "ws-opts",
+            "grpc-opts",
+            "h2-opts",
+            "xhttp-opts",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let password = req_raw_str(map, "password", "密码（password）")?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    if opt_bool(map, "tls")? == Some(false) {
+        return Err("Trojan 标准 URI 不支持表达 tls: false".to_string());
+    }
+
+    let mut query = QueryBuilder::new();
+    if opt_bool(map, "udp")? == Some(false) {
+        query.push("udp", "0");
+    }
+    if let Some(reality_opts) = opt_mapping(map, "reality-opts")? {
+        query.push("security", "reality");
+        encode_reality_opts(reality_opts, &mut query)?;
+    }
+    if let Some(sni) = opt_sni(map, "sni", "servername")? {
+        query.push("sni", sni);
+    }
+    if let Some(fp) = opt_trimmed_str(map, "client-fingerprint")? {
+        query.push("fp", fp);
+    }
+    if let Some(pin) = opt_trimmed_str(map, "fingerprint")? {
+        query.push("fingerprint", pin);
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("allowInsecure", "1");
+    }
+    if let Some(alpn) = opt_alpn(map)? {
+        query.push("alpn", alpn);
+    }
+
+    encode_transport_opts(map, &mut query)?;
+
+    let userinfo = percent_encode(password);
+    Ok(format_standard_uri(
+        "trojan",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_hysteria(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "up",
+            "down",
+            "auth-str",
+            "sni",
+            "obfs",
+            "protocol",
+            "alpn",
+            "skip-cert-verify",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    let mut query = QueryBuilder::new();
+    if let Some(protocol) = opt_trimmed_str(map, "protocol")? {
+        query.push("protocol", protocol);
+    }
+    if let Some(auth) = opt_raw_str(map, "auth-str")? {
+        query.push("auth", auth);
+    }
+    if let Some(sni) = opt_trimmed_str(map, "sni")? {
+        query.push("peer", sni);
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("insecure", "1");
+    }
+    if let Some(up) = opt_string_or_u64(map, "up")? {
+        query.push("upmbps", up);
+    }
+    if let Some(down) = opt_string_or_u64(map, "down")? {
+        query.push("downmbps", down);
+    }
+    if let Some(alpn) = opt_alpn(map)? {
+        query.push("alpn", alpn);
+    }
+    if let Some(obfs) = opt_trimmed_str(map, "obfs")? {
+        query.push("obfs", obfs);
+    }
+
+    Ok(format_standard_uri(
+        "hysteria",
+        None,
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_hysteria2(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "password",
+            "sni",
+            "skip-cert-verify",
+            "obfs",
+            "obfs-password",
+            "alpn",
+            "ports",
+            "hop-interval",
+            "fingerprint",
+            "up",
+            "down",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let password = req_raw_str(map, "password", "密码（password）")?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    let mut query = QueryBuilder::new();
+    if let Some(sni) = opt_trimmed_str(map, "sni")? {
+        query.push("sni", sni);
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("insecure", "1");
+    }
+    let obfs = opt_trimmed_str(map, "obfs")?;
+    let obfs_password = opt_raw_str(map, "obfs-password")?;
+    if let Some(obfs_mode) = obfs.filter(|mode| !mode.eq_ignore_ascii_case("none")) {
+        query.push("obfs", obfs_mode);
+        if let Some(obfs_pw) = obfs_password {
+            query.push("obfs-password", obfs_pw);
+        }
+    } else if obfs_password.is_some() {
+        return Err("Hysteria2 未启用 obfs 时无法无损编码 obfs-password".to_string());
+    }
+    if let Some(alpn) = opt_alpn(map)? {
+        query.push("alpn", alpn);
+    }
+    if let Some(ports) = opt_string_or_u64(map, "ports")? {
+        query.push("mport", ports);
+    }
+    if let Some(hop_interval) = opt_string_or_u64(map, "hop-interval")? {
+        query.push("hop-interval", hop_interval);
+    }
+    if let Some(pin) = opt_trimmed_str(map, "fingerprint")? {
+        query.push("pinSHA256", pin);
+    }
+    if let Some(up) = opt_string_or_u64(map, "up")? {
+        query.push("up", up);
+    }
+    if let Some(down) = opt_string_or_u64(map, "down")? {
+        query.push("down", down);
+    }
+
+    let userinfo = percent_encode(password);
+    Ok(format_standard_uri(
+        "hysteria2",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_tuic(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "uuid",
+            "password",
+            "token",
+            "sni",
+            "congestion-controller",
+            "udp-relay-mode",
+            "alpn",
+            "disable-sni",
+            "reduce-rtt",
+            "skip-cert-verify",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    let token = opt_raw_str(map, "token")?;
+    let uuid = opt_raw_str(map, "uuid")?;
+    let password = opt_raw_str(map, "password")?;
+    let userinfo = match (token, uuid, password) {
+        (Some(tok), None, None) => percent_encode(tok),
+        (None, Some(u), Some(p)) => format!("{}:{}", percent_encode(u), percent_encode(p)),
+        (Some(_), _, _) => {
+            return Err("TUIC 节点不能同时设置 token 与 uuid/password".to_string());
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            return Err("TUIC v5 节点必须同时包含 uuid 与 password".to_string());
+        }
+        (None, None, None) => {
+            return Err("TUIC 节点缺少认证信息（token 或 uuid/password）".to_string());
+        }
+    };
+
+    let mut query = QueryBuilder::new();
+    if let Some(sni) = opt_trimmed_str(map, "sni")? {
+        query.push("sni", sni);
+    }
+    if let Some(cc) = opt_trimmed_str(map, "congestion-controller")? {
+        query.push("congestion_control", cc);
+    }
+    if let Some(mode) = opt_trimmed_str(map, "udp-relay-mode")? {
+        query.push("udp_relay_mode", mode);
+    }
+    if let Some(alpn) = opt_alpn(map)? {
+        query.push("alpn", alpn);
+    }
+    if opt_bool(map, "disable-sni")? == Some(true) {
+        query.push("disable_sni", "1");
+    }
+    if opt_bool(map, "reduce-rtt")? == Some(true) {
+        query.push("reduce_rtt", "1");
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("allow_insecure", "1");
+    }
+
+    Ok(format_standard_uri(
+        "tuic",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_anytls(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "password",
+            "udp",
+            "sni",
+            "client-fingerprint",
+            "fingerprint",
+            "skip-cert-verify",
+            "alpn",
+            "idle-session-check-interval",
+            "idle-session-timeout",
+            "min-idle-session",
+            "disable-reuse",
+            "client-metadata",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let password = req_raw_str(map, "password", "密码（password）")?;
+    let name = opt_trimmed_str(map, "name")?;
+
+    let mut query = QueryBuilder::new();
+    if opt_bool(map, "udp")? == Some(false) {
+        query.push("udp", "0");
+    }
+    if let Some(sni) = opt_trimmed_str(map, "sni")? {
+        query.push("sni", sni);
+    }
+    if let Some(fp) = opt_trimmed_str(map, "client-fingerprint")? {
+        query.push("fp", fp);
+    }
+    if let Some(pin) = opt_trimmed_str(map, "fingerprint")? {
+        query.push("hpkp", pin);
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("insecure", "1");
+    }
+    if let Some(alpn) = opt_alpn(map)? {
+        query.push("alpn", alpn);
+    }
+    for key in [
+        "idle-session-check-interval",
+        "idle-session-timeout",
+        "min-idle-session",
+    ] {
+        if let Some(num) = opt_u64(map, key)? {
+            query.push(key, num.to_string());
+        }
+    }
+    if let Some(disable_reuse) = opt_bool(map, "disable-reuse")? {
+        query.push("disable-reuse", if disable_reuse { "1" } else { "0" });
+    }
+    if let Some(metadata) = opt_trimmed_str(map, "client-metadata")? {
+        query.push("client-metadata", metadata);
+    }
+
+    let userinfo = percent_encode(password);
+    Ok(format_standard_uri(
+        "anytls",
+        Some(&userinfo),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_socks5(map: &Mapping) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "username",
+            "password",
+            "udp",
+            "tls",
+            "skip-cert-verify",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let name = opt_trimmed_str(map, "name")?;
+    let username = opt_raw_str(map, "username")?;
+    let password = opt_raw_str(map, "password")?;
+    let userinfo = encode_user_pass(username, password);
+
+    let mut query = QueryBuilder::new();
+    if opt_bool(map, "udp")? == Some(false) {
+        query.push("udp", "0");
+    }
+    if opt_bool(map, "tls")? == Some(true) {
+        query.push("tls", "1");
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("insecure", "1");
+    }
+
+    Ok(format_standard_uri(
+        "socks5",
+        userinfo.as_deref(),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+fn serialize_http(map: &Mapping, force_https: bool) -> Result<String, String> {
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "type",
+            "server",
+            "port",
+            "username",
+            "password",
+            "tls",
+            "sni",
+            "skip-cert-verify",
+        ],
+        None,
+    )?;
+    let server = req_server(map)?;
+    let port = req_port(map)?;
+    let name = opt_trimmed_str(map, "name")?;
+    let username = opt_raw_str(map, "username")?;
+    let password = opt_raw_str(map, "password")?;
+    let userinfo = encode_user_pass(username, password);
+
+    let tls = opt_bool(map, "tls")?;
+    if force_https && tls == Some(false) {
+        return Err("HTTPS 节点不能同时设置 tls: false".to_string());
+    }
+    let is_https = force_https || tls == Some(true);
+
+    let mut query = QueryBuilder::new();
+    if let Some(sni) = opt_trimmed_str(map, "sni")? {
+        query.push("sni", sni);
+    }
+    if opt_bool(map, "skip-cert-verify")? == Some(true) {
+        query.push("insecure", "1");
+    }
+
+    Ok(format_standard_uri(
+        if is_https { "https" } else { "http" },
+        userinfo.as_deref(),
+        server,
+        port,
+        &query,
+        name,
+    ))
+}
+
+#[cfg(test)]
+mod serialize_tests {
+    use super::*;
+
+    fn yaml_mapping(raw: &str) -> Mapping {
+        serde_yaml::from_str::<Mapping>(raw).expect("valid yaml mapping")
+    }
+
+    fn assert_roundtrip(uri: &str) {
+        let parsed = parse_uri(uri).unwrap_or_else(|e| panic!("parse failed for {uri}: {e}"));
+        let serialized = serialize_node_to_uri(&parsed)
+            .unwrap_or_else(|e| panic!("serialize failed for {uri}: {e}"));
+        let reparsed = parse_uri(&serialized)
+            .unwrap_or_else(|e| panic!("reparse failed for {serialized} (from {uri}): {e}"));
+        assert_eq!(parsed, reparsed, "roundtrip mismatch: {uri} -> {serialized}");
+    }
+
+    #[test]
+    fn roundtrips_all_supported_protocols() {
+        let cases = [
+            // ss (basic, special chars in password, plugin obfs, v2ray-plugin, shadow-tls, uot)
+            "ss://YWVzLTI1Ni1nY206cGFzcyFAIz8lOkA@ss.example.com:8388#SS%20%E9%A6%99%E6%B8%AF",
+            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwYXNz@[2001:db8::1]:8388?udp-over-tcp=true&udp-over-tcp-version=2&plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dbing.com#SS-IPv6",
+            "ss://YWVzLTEyOC1nY206c2VjcmV0@ss2.example.com:443?plugin=v2ray-plugin%3Bmode%3Dwebsocket%3Btls%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fws%3Bskip-cert-verify%3Dtrue#SS-V2Ray",
+            "ss://YWVzLTI1Ni1nY206c2VjcmV0@ss3.example.com:443?plugin=shadow-tls%3Bhost%3Dtls.example.com%3Bpassword%3Dstls-pass%3Bversion%3D3#SS-ShadowTLS",
+            // vmess (standard JSON base64 + AEAD URI)
+            "vmess://eyJ2IjoiMiIsInBzIjoiVk1lc3Mg5pel5pysIiwiYWRkIjoidm1lc3MuZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0xMTExLTExMTEtMTExMS0xMTExMTExMTExMTEiLCJhaWQiOiIwIiwic2N5IjoiYXV0byIsIm5ldCI6IndzIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiY2RuLmV4YW1wbGUuY29tIiwicGF0aCI6Ii93cz9lZD0yMDQ4IiwidGxzIjoidGxzIiwic25pIjoidm1lc3MuZXhhbXBsZS5jb20iLCJmcCI6ImNocm9tZSIsImFscG4iOiJoMixodHRwLzEuMSIsImFsbG93SW5zZWN1cmUiOiIxIn0=",
+            "vmess://22222222-2222-2222-2222-222222222222@vmess-aead.example.com:443?encryption=aes-128-gcm&udp=0&packetEncoding=packet&security=tls&sni=vmess.example.com&fp=firefox&pcs=deadbeef&type=grpc&serviceName=vmess-grpc#VMess-AEAD",
+            // vless (reality + vision, ws + early data, httpupgrade, h2, xhttp + extra)
+            "vless://33333333-3333-3333-3333-333333333333@vless.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=pubKey123&sid=01ab&support-x25519mlkem768=true&alpn=h2,http/1.1#VLESS-Reality",
+            "vless://44444444-4444-4444-4444-444444444444@ws.example.com:443?encryption=none&udp=0&security=tls&sni=ws.example.com&allowInsecure=1&type=ws&path=%2Fchat&host=cdn.example.com&max-early-data=2048&early-data-header-name=X-ED#VLESS-WS",
+            "vless://55555555-5555-5555-5555-555555555555@hu.example.com:443?encryption=none&security=tls&type=httpupgrade&path=%2Fup&host=hu.example.com#VLESS-HU",
+            "vless://55555555-5555-5555-5555-555555555556@h2.example.com:443?encryption=none&security=tls&sni=h2.example.com&type=h2&path=%2Fh2&host=cdn-h2.example.com#VLESS-H2",
+            "vless://66666666-6666-6666-6666-666666666666@xhttp.example.com:443?encryption=none&security=tls&sni=xhttp.example.com&type=xhttp&path=%2Fxh&host=xhttp.example.com&mode=auto&extra=%7B%22noGRPCHeader%22%3Atrue%2C%22xPaddingBytes%22%3A%22100-200%22%7D#VLESS-XHTTP",
+            // trojan (basic + special password + grpc + reality)
+            "trojan://p%40ss%3Aw%2Frd%3F%23%26%3D@trojan.example.com:443?sni=trojan.example.com&fp=safari&fingerprint=cafebabe&allowInsecure=1&alpn=h2&type=grpc&serviceName=tr-grpc#Trojan%20Special",
+            "trojan://secret@trojan-r.example.com:443?udp=0&security=reality&pbk=pk456&sid=abcd&sni=example.org&fp=chrome#Trojan-Reality",
+            // hysteria (v1)
+            "hysteria://hy1.example.com:36712?protocol=udp&auth=hy1-auth%3A123&peer=hy1.example.com&insecure=1&upmbps=50&downmbps=200&alpn=h3&obfs=xplus#Hysteria-v1",
+            // hysteria2
+            "hysteria2://hy2%3Apass%40word@hy2.example.com:443?sni=hy2.example.com&insecure=1&obfs=salamander&obfs-password=obfs%3Apw&alpn=h3&mport=20000-30000&hop-interval=30&pinSHA256=sha256pin&up=100%20Mbps&down=500%20Mbps#Hysteria2",
+            // tuic (v5 uuid:password + v4 token with colon)
+            "tuic://77777777-7777-7777-7777-777777777777:tuic%3Apass@tuic5.example.com:443?sni=tuic5.example.com&congestion_control=bbr&udp_relay_mode=native&alpn=h3&disable_sni=1&reduce_rtt=1&allow_insecure=1#TUIC-v5",
+            "tuic://tok%3Aen%40v4@tuic4.example.com:443?sni=tuic4.example.com#TUIC-v4",
+            // anytls
+            "anytls://any%3Apass%40123@anytls.example.com:443?udp=0&sni=anytls.example.com&fp=chrome&hpkp=pin123&insecure=1&alpn=h2,http/1.1&idle-session-check-interval=30&idle-session-timeout=60&min-idle-session=2&disable-reuse=1&client-metadata=billow#AnyTLS",
+            // socks5 (with auth, ipv6, tls)
+            "socks5://user%3A1:p%40ss%232@[::1]:1080?udp=0&tls=1&insecure=1#SOCKS5-IPv6",
+            "socks5://socks.example.com:1080#SOCKS5-NoAuth",
+            // http & https
+            "http://u%401:p%3A2@http.example.com:8080#HTTP-Proxy",
+            "https://user:pass@https.example.com:8443?sni=https.example.com&insecure=1#HTTPS-Proxy",
+        ];
+
+        for uri in cases {
+            assert_roundtrip(uri);
+        }
+    }
+
+    #[test]
+    fn http_with_tls_serializes_as_https_and_accepts_https_type() {
+        let http_tls = yaml_mapping(
+            "name: Secure HTTP\ntype: http\nserver: proxy.example.com\nport: 8443\ntls: true\nsni: proxy.example.com\n",
+        );
+        let uri = serialize_node_to_uri(&http_tls).expect("http+tls serializes");
+        assert!(uri.starts_with("https://"), "expected https://, got {uri}");
+        assert_eq!(parse_uri(&uri).unwrap(), http_tls);
+
+        let https_type = yaml_mapping(
+            "name: Explicit HTTPS\ntype: https\nserver: proxy.example.com\nport: 8443\n",
+        );
+        let uri2 = serialize_node_to_uri(&https_type).expect("https serializes");
+        assert!(uri2.starts_with("https://"), "expected https://, got {uri2}");
+        let parsed = parse_uri(&uri2).unwrap();
+        assert_eq!(parsed.get("type").and_then(Value::as_str), Some("http"));
+        assert_eq!(parsed.get("tls").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn standard_vmess_node_serializes_to_base64_json() {
+        let vmess = yaml_mapping(
+            "name: VMess HK\ntype: vmess\nserver: hk.example.com\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\nalterId: 0\ncipher: auto\nudp: true\ntls: true\nservername: hk.example.com\nnetwork: ws\nws-opts:\n  path: /ws\n  headers:\n    Host: hk.example.com\n",
+        );
+        let uri = serialize_node_to_uri(&vmess).expect("vmess serializes");
+        assert!(uri.starts_with("vmess://"));
+        assert!(!uri.contains('@'), "expected base64 JSON VMess URI, got {uri}");
+        assert_eq!(parse_uri(&uri).unwrap(), vmess);
+    }
+
+    #[test]
+    fn rejects_unsupported_protocols_with_clear_reason() {
+        let wg = yaml_mapping(
+            "name: WG\ntype: wireguard\nserver: wg.example.com\nport: 51820\nip: 10.0.0.2\nprivate-key: priv\npublic-key: pub\n",
+        );
+        let err = serialize_node_to_uri(&wg).expect_err("wireguard should be rejected");
+        assert!(
+            err.contains("wireguard"),
+            "expected protocol name in error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_lossy_extension_fields_with_clear_reason() {
+        let with_dialer = yaml_mapping(
+            "name: Chained\ntype: socks5\nserver: 1.2.3.4\nport: 1080\ndialer-proxy: Relay\n",
+        );
+        let err = serialize_node_to_uri(&with_dialer).expect_err("dialer-proxy should be rejected");
+        assert!(err.contains("dialer-proxy"), "unexpected err: {err}");
+
+        let with_smux = yaml_mapping(
+            "name: Smux\ntype: trojan\nserver: 1.2.3.4\nport: 443\npassword: pw\nsmux:\n  enabled: true\n",
+        );
+        let err = serialize_node_to_uri(&with_smux).expect_err("smux should be rejected");
+        assert!(err.contains("smux"), "unexpected err: {err}");
+
+        let with_extra_ws_header = yaml_mapping(
+            "name: WS\ntype: vless\nserver: 1.2.3.4\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\nnetwork: ws\nws-opts:\n  path: /ws\n  headers:\n    Host: a.example.com\n    X-Custom: secret\n",
+        );
+        let err = serialize_node_to_uri(&with_extra_ws_header)
+            .expect_err("extra ws headers should be rejected");
+        assert!(err.contains("X-Custom"), "unexpected err: {err}");
+
+        let ss_udp_false = yaml_mapping(
+            "name: SS\ntype: ss\nserver: 1.2.3.4\nport: 8388\ncipher: aes-256-gcm\npassword: pw\nudp: false\n",
+        );
+        let err = serialize_node_to_uri(&ss_udp_false).expect_err("ss udp:false should be rejected");
+        assert!(err.contains("udp"), "unexpected err: {err}");
+
+        let multi_h2_host = yaml_mapping(
+            "name: H2\ntype: vless\nserver: 1.2.3.4\nport: 443\nuuid: 11111111-1111-1111-1111-111111111111\nnetwork: h2\nh2-opts:\n  host:\n    - a.example.com\n    - b.example.com\n",
+        );
+        let err = serialize_node_to_uri(&multi_h2_host)
+            .expect_err("multiple h2 hosts should be rejected");
+        assert!(err.contains("h2-opts.host"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn encodes_username_resembling_base64_user_pass_safely() {
+        // Base64 of "foo:bar" is "Zm9vOmJhcg==" (len >= 8).
+        let node = yaml_mapping(
+            "name: Socks\ntype: socks5\nserver: 1.2.3.4\nport: 1080\nusername: Zm9vOmJhcg==\nudp: true\n",
+        );
+        let uri = serialize_node_to_uri(&node).expect("socks5 serializes");
+        let reparsed = parse_uri(&uri).expect("socks5 reparses");
+        assert_eq!(reparsed, node);
+    }
+}

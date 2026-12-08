@@ -106,6 +106,22 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'backup.confirm.cancel': 'Cancel',
   'backup.confirm.restore': 'Replace and restore',
   'backup.restored': 'Backup restored',
+  'backup.encrypt.toggle': 'Encrypt backup with passphrase',
+  'backup.encrypt.hint': 'Encrypted with age scrypt; your passphrase is never saved on disk',
+  'backup.encrypt.passphrase': 'Backup passphrase',
+  'backup.encrypt.passphrasePlaceholder': 'Enter a passphrase',
+  'backup.encrypt.confirm': 'Confirm passphrase',
+  'backup.encrypt.confirmPlaceholder': 'Re-enter the passphrase',
+  'backup.encrypt.mismatch': 'Passphrases do not match',
+  'backup.encrypt.required': 'Enter a backup passphrase',
+  'backup.encrypt.badge': 'Encrypted',
+  'backup.encrypt.plainWarning': 'Encryption is off: subscription links, configs, and age private keys will be uploaded in plain text. Consider encrypting before uploading.',
+  'backup.encrypt.decryptTitle': 'Enter backup passphrase',
+  'backup.encrypt.decryptBody': 'This backup is encrypted. Enter the passphrase used during export or upload to decrypt and restore.',
+  'backup.encrypt.decryptAction': 'Decrypt and continue',
+  'backup.encrypt.decrypting': 'Decrypting…',
+  'backup.encrypt.lockedDetail': 'Encrypted backup: profile list stays hidden until unlocked with the passphrase',
+  'backup.encrypt.unlock': 'Unlock to view profiles',
 
   // Global shortcuts (R39)
   'settings.hotkey.title': 'Global shortcuts',
@@ -130,15 +146,20 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'hotkey.inWindow.save': 'Save settings',
   'hotkey.inactive': 'Not active: {reason}',
 
-  // Lightweight mode (R44)
+  // Lightweight mode & tray (R44, R3)
   'settings.behavior.releaseUi': 'Release the window on close',
   'settings.behavior.releaseUiDetail': 'Frees the interface memory on close; the tray and background tasks keep running',
+  'settings.behavior.traySpeed': 'Show live speed in menu bar',
+  'settings.behavior.traySpeedDetail': 'Show compact live download and upload speed in the macOS menu bar while connected; throttles when idle or disconnected',
 
-  // Exit IP (R40; streaming unlock checks are out of scope, R47)
+  // Exit IP (R40, R5; streaming unlock checks are out of scope, R47)
   'settings.exitIp.auto': 'Query the exit IP automatically',
-  'settings.exitIp.detail': 'Shown on Home after connecting or switching; queries ip.sb (fallback ipinfo.io) through the proxy',
+  'settings.exitIp.detail': 'Automatically queries ip.sb (fallback ipinfo.io) on connect or switch; manual checks remain available on Home when off',
   'exitIp.title': 'Exit IP',
   'exitIp.query': 'Query exit IP',
+  'exitIp.detect': 'Detect exit IP',
+  'exitIp.onDemandHint': 'Check the current proxy exit IP, region, and ISP on demand with no background requests',
+  'exitIp.retry': 'Retry',
   'exitIp.querying': 'Querying…',
   'exitIp.refresh': 'Refresh',
   'exitIp.changed': 'May have changed',
@@ -155,6 +176,7 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'settings.traffic.detail': 'Usage per day, profile, proxy group and node, kept for {days} days',
   'settings.traffic.record': 'Record traffic history',
   'settings.traffic.open': 'View stats',
+  'settings.traffic.viewButton': 'View traffic stats',
   'settings.traffic.retention': 'Only the last {days} days are kept',
   'traffic.title': 'Traffic stats',
   'traffic.subtitle':
@@ -192,6 +214,10 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'traffic.cleared': 'Traffic stats cleared',
   'traffic.recordStarted': 'Traffic history recording started',
   'traffic.recordStopped': 'Recording stopped; existing rows are kept',
+  'traffic.exportCsv': 'Export CSV',
+  'traffic.exportJson': 'Export JSON',
+  'traffic.exported': 'Traffic stats exported',
+  'traffic.viewStats': 'Traffic stats',
 
   // Custom nodes & chain proxy (R1–R7, R9)
   'customNodes.title': 'Custom Nodes & Landing',
@@ -241,4 +267,20 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'customNodes.rules.addDomain': 'Add domain',
   'customNodes.rules.targetGroup': 'Custom Landing (default)',
   'customNodes.rules.save': 'Save rules',
+  'customNodes.test': 'Test',
+  'customNodes.testAll': 'Test all',
+  'customNodes.testing': 'Testing…',
+  'customNodes.timeout': 'Timeout',
+  'customNodes.connectFirst': 'Connect first before testing latency',
+  'customNodes.share': 'Share / Export',
+  'customNodes.share.title': 'Share custom node',
+  'customNodes.share.uri': 'Share link (URI)',
+  'customNodes.share.copyUri': 'Copy URI',
+  'customNodes.share.uriCopied': 'Node share link copied',
+  'customNodes.share.copyYaml': 'Copy YAML',
+  'customNodes.share.yamlCopied': 'Node YAML copied',
+  'customNodes.share.qrHint': 'Scan with Billow on another device to import this node',
+  'customNodes.share.qrFailed': 'Could not generate QR code',
+  'customNodes.share.fallbackTitle': 'Standard URI export unavailable',
+  'customNodes.share.fallbackHint': 'Copy the full YAML snippet below for backup or manual import',
 }

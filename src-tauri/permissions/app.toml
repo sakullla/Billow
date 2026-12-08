@@ -212,3 +212,18 @@ commands.allow = ["kernel_gc"]
 identifier = "allow-match-rule"
 description = "Enables the match_rule command without any pre-configured scope."
 commands.allow = ["match_rule"]
+
+[[permission]]
+identifier = "allow-set-runtime-log-level"
+description = "Enables the set_runtime_log_level command without any pre-configured scope."
+commands.allow = ["set_runtime_log_level"]
+
+[[permission]]
+identifier = "allow-linux-tun-status"
+description = "Enables the linux_tun_status command without any pre-configured scope."
+commands.allow = ["linux_tun_status"]
+
+[[permission]]
+identifier = "allow-authorize-linux-tun"
+description = "Enables the authorize_linux_tun command without any pre-configured scope."
+commands.allow = ["authorize_linux_tun"]

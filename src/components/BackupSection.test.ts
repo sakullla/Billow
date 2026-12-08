@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
-import { createDemoBackend } from '../lib/demo'
+import { createDemoBackend, encryptDemoBackupText } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import BackupSection from './BackupSection.vue'
 
@@ -399,5 +399,155 @@ describe('BackupSection', () => {
     expect(item.textContent).toContain('demo')
     expect(item.textContent).toContain('最新')
     expect(item.querySelector('[title*="billow-backup-demo-"]')).not.toBeNull()
+  })
+
+  it('validates encryption passphrase and supports encrypted local export without persisting the passphrase', async () => {
+    localStorage.clear()
+    const { backend } = await setup()
+    const exportSpy = vi.spyOn(backend, 'exportBackup')
+
+    await click('backup-encrypt-toggle')
+    expect(document.querySelector('[data-testid="backup-encrypt-fields"]')).not.toBeNull()
+
+    // Empty passphrase blocks export.
+    await click('backup-export')
+    expect(find('[data-testid="backup-encrypt-error"]').textContent).toContain('口令')
+    expect(exportSpy).not.toHaveBeenCalled()
+
+    // Mismatched confirmation blocks export.
+    await type('backup-passphrase', 'my-secret-pass')
+    await type('backup-passphrase-confirm', 'different-pass')
+    expect(find('[data-testid="backup-encrypt-error"]').textContent).toContain('不一致')
+    await click('backup-export')
+    expect(exportSpy).not.toHaveBeenCalled()
+
+    // Matching passphrase succeeds and never persists passphrase to localStorage.
+    await type('backup-passphrase-confirm', 'my-secret-pass')
+    await click('backup-export')
+    await vi.waitFor(() => {
+      expect(exportSpy).toHaveBeenCalledWith('my-secret-pass')
+    })
+    expect(JSON.stringify(localStorage)).not.toContain('my-secret-pass')
+  })
+
+  it('warns on plaintext WebDAV uploads, badges encrypted remote backups, and protects local config on wrong passphrase', async () => {
+    const { backend, store } = await setup()
+    const originalNames = (await backend.state()).profiles.map((p) => p.name)
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+
+    // Plaintext warning appears when encryption toggle is off.
+    expect(find('[data-testid="webdav-plain-warning"]').textContent).toContain('明文')
+
+    // Turn on encryption: plaintext warning disappears.
+    await click('backup-encrypt-toggle')
+    expect(document.querySelector('[data-testid="webdav-plain-warning"]')).toBeNull()
+    await type('backup-passphrase', 'cloud-secret-42')
+    await type('backup-passphrase-confirm', 'cloud-secret-42')
+
+    // Upload encrypted backup; list item shows encrypted badge.
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+    expect(find('[data-testid="webdav-item-encrypted"]').textContent).toContain('已加密')
+
+    // Inspecting remote details shows encrypted metadata without leaking profiles until unlocked.
+    await click('webdav-item-details')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-detail-locked"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="webdav-detail-encrypted"]').textContent).toContain('已加密')
+    expect(document.querySelector('[data-testid="webdav-detail-profiles"]')).toBeNull()
+
+    // Wrong passphrase fails unlock cleanly.
+    await type('webdav-detail-passphrase', 'wrong-pass')
+    await click('webdav-detail-unlock')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-detail-unlock-error"]')).not.toBeNull()
+    })
+    expect(document.querySelector('[data-testid="webdav-detail-profiles"]')).toBeNull()
+
+    // Correct passphrase unlocks details and reveals profiles.
+    await type('webdav-detail-passphrase', 'cloud-secret-42')
+    await click('webdav-detail-unlock')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-detail-profiles"]')).not.toBeNull()
+    })
+    // Close details modal.
+    find('[data-testid="webdav-backup-details"]').closest('.modal')?.querySelector<HTMLButtonElement>('.modal-foot .btn.ghost:not(.danger-text)')?.click()
+    await flushPromises()
+
+    // Modify local state so we can verify wrong passphrase does not mutate it and right passphrase restores it.
+    const addPromise = store.addLocal('临时本机配置', 'proxies: []\n')
+    await vi.advanceTimersByTimeAsync(350)
+    await addPromise
+    await flushPromises()
+    const mutatedNames = store.snapshot.value.profiles.map((p) => p.name)
+    expect(mutatedNames).toContain('临时本机配置')
+
+    // Clicking restore on an encrypted remote backup opens the passphrase modal first.
+    await click('webdav-restore')
+    expect(document.querySelector('[data-testid="backup-decrypt-modal"]')).not.toBeNull()
+
+    // Wrong passphrase shows inline error and leaves local profiles intact.
+    await type('backup-decrypt-passphrase', 'not-the-pass')
+    await click('backup-decrypt-submit')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-decrypt-error"]')).not.toBeNull()
+    })
+    expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(mutatedNames)
+
+    // Correct passphrase decrypts and moves to confirmation modal, then restores.
+    await type('backup-decrypt-passphrase', 'cloud-secret-42')
+    await click('backup-decrypt-submit')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-confirm-restore"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="backup-confirm-encrypted"]').textContent).toContain('已加密')
+    expect(find('[data-testid="backup-confirm-profiles"]').textContent).toContain('配置')
+
+    await click('backup-confirm-restore')
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(originalNames)
+    })
+  })
+
+  it('probes an encrypted local backup file, retries wrong passphrases safely, and restores after decrypt confirmation', async () => {
+    const { store } = await setup()
+    const plainPayload = backupText({ names: ['本地加密配置'] })
+    const encryptedEnvelope = encryptDemoBackupText(plainPayload, 'local-pass-99')
+
+    const before = store.snapshot.value.profiles.map((p) => p.name)
+    await chooseFile(encryptedEnvelope, 'billow-encrypted.json')
+    await click('backup-confirm-restore')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-decrypt-modal"]')).not.toBeNull()
+    })
+
+    // Wrong passphrase rejects without changing local profiles.
+    await type('backup-decrypt-passphrase', 'wrong-local-pass')
+    await click('backup-decrypt-submit')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-decrypt-error"]')).not.toBeNull()
+    })
+    expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(before)
+
+    // Right passphrase decrypts and confirms, then restores the encrypted profile.
+    await type('backup-decrypt-passphrase', 'local-pass-99')
+    await click('backup-decrypt-submit')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-confirm-restore"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="backup-confirm-profiles"]').textContent).toContain('本地加密配置')
+    await click('backup-confirm-restore')
+    await vi.waitFor(() => {
+      expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(['本地加密配置'])
+    })
   })
 })

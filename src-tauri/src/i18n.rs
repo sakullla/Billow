@@ -191,6 +191,16 @@ pub enum Key {
     KernelCrashedSuffix,
     KernelCrashDetail,
     NodeSwitchPartial,
+    TrayNotifyTitle,
+    TrayNeedConnect,
+    TrayNoSubscriptions,
+    TrayTestAllDone,
+    TrayRefreshDone,
+    TrayRefreshPartial,
+    TrayCopyProxyEnvOk,
+    TrayCopyProxyEnvFailed,
+    ProxyGuardRestored,
+    DesktopNetworkRecovery,
 }
 
 impl Key {
@@ -419,6 +429,43 @@ impl Key {
                 Some("{base}; check the config or view the logs"),
             ),
             Self::KernelCrashDetail => ("{base}：{reason}", Some("{base}: {reason}")),
+            Self::TrayNotifyTitle => ("Billow", Some("Billow")),
+            Self::TrayNeedConnect => (
+                "请先连接代理后再执行此操作",
+                Some("Connect first before running this action"),
+            ),
+            Self::TrayNoSubscriptions => (
+                "还没有可更新的远程订阅",
+                Some("No remote subscriptions to update"),
+            ),
+            Self::TrayTestAllDone => (
+                "全部测速完成：{ok}/{total} 个节点可用",
+                Some("Delay test finished: {ok}/{total} nodes reachable"),
+            ),
+            Self::TrayRefreshDone => (
+                "全部订阅更新完成：{ok}/{total} 个成功",
+                Some("Subscriptions updated: {ok}/{total} succeeded"),
+            ),
+            Self::TrayRefreshPartial => (
+                "订阅更新完成：{ok}/{total} 个成功，{failed} 个失败",
+                Some("Subscriptions updated: {ok}/{total} succeeded, {failed} failed"),
+            ),
+            Self::TrayCopyProxyEnvOk => (
+                "已复制终端代理命令",
+                Some("Proxy environment command copied"),
+            ),
+            Self::TrayCopyProxyEnvFailed => (
+                "复制终端代理命令失败：{reason}",
+                Some("Failed to copy proxy command: {reason}"),
+            ),
+            Self::ProxyGuardRestored => (
+                "系统代理守卫检测到外部变更，已自动恢复 Billow 系统代理",
+                Some("System proxy guard detected external changes and restored Billow proxy settings"),
+            ),
+            Self::DesktopNetworkRecovery => (
+                "检测到系统唤醒或网络变更（{event}），已通知内核恢复连接与 DNS",
+                Some("Detected system wake or network change ({event}); notified kernel to recover connections and DNS"),
+            ),
         }
     }
 }
@@ -579,6 +626,16 @@ mod tests {
             Key::KernelCrashedSuffix,
             Key::KernelCrashDetail,
             Key::NodeSwitchPartial,
+            Key::TrayNotifyTitle,
+            Key::TrayNeedConnect,
+            Key::TrayNoSubscriptions,
+            Key::TrayTestAllDone,
+            Key::TrayRefreshDone,
+            Key::TrayRefreshPartial,
+            Key::TrayCopyProxyEnvOk,
+            Key::TrayCopyProxyEnvFailed,
+            Key::ProxyGuardRestored,
+            Key::DesktopNetworkRecovery,
         ] {
             assert!(!tr_at(Locale::ZhCn, key).trim().is_empty(), "{key:?} has no Chinese text");
             assert!(!tr_at(Locale::En, key).trim().is_empty(), "{key:?} has no English text");

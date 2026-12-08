@@ -19,6 +19,15 @@ import SelectField from '../components/SelectField.vue'
 import YamlEditor from '../components/YamlEditor.vue'
 import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent } from '../lib/format'
 import { looksLikeCustomNodeInput } from '../lib/links'
+import {
+  canScanNativeQr,
+  extractImageFromClipboardData,
+  importQrFromCamera,
+  importQrFromClipboard,
+  importQrFromClipboardEvent,
+  importQrFromImage,
+  type QrImportOutcome,
+} from '../lib/qrImport'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { subscriptionUserAgent } from '../lib/subscription'
@@ -54,6 +63,25 @@ const quickUrl = ref('')
 const quickError = ref<string | null>(null)
 const quickInputEl = ref<HTMLInputElement | null>(null)
 const pageDragging = ref(false)
+const qrMenuOpen = ref(false)
+const qrBusy = ref(false)
+const qrFileInput = ref<HTMLInputElement | null>(null)
+const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
+function buildQrMenuItems(): MenuItem[] {
+  const items: MenuItem[] = []
+  if (canScanNativeQr() || store.isAndroid.value || store.isIos.value) {
+    items.push({ id: 'camera', label: tr('相机扫码'), icon: 'locate' })
+  }
+  items.push({ id: 'image', label: tr('从图片识别'), icon: 'grid' })
+  if (showClipboardScan.value) {
+    items.push({ id: 'clipboard', label: tr('从剪贴板识别二维码'), icon: 'clipboard' })
+  }
+  return items
+}
+const qrMenuItems = computed<MenuItem[]>(() => {
+  void qrMenuOpen.value
+  return buildQrMenuItems()
+})
 
 const customImportOpen = ref(false)
 const customImportInitial = ref('')
@@ -163,7 +191,128 @@ function onPageDragLeave(event: DragEvent) {
 
 function onPageDrop(event: DragEvent) {
   pageDragging.value = false
-  void importLocalFile(event.dataTransfer?.files?.[0])
+  const file = event.dataTransfer?.files?.[0]
+  if (!file) return
+  if (file.type.startsWith('image/')) {
+    void scanQrImageFile(file)
+    return
+  }
+  void importLocalFile(file)
+}
+
+function formatQrOutcomeError(outcome: Exclude<QrImportOutcome, { status: 'ok' }>): string | null {
+  switch (outcome.status) {
+    case 'cancelled':
+      return null
+    case 'denied':
+      return outcome.source === 'camera'
+        ? tr('未获得相机权限，请在系统设置中允许访问相机，或改为从图片识别')
+        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+    case 'unavailable':
+      return outcome.source === 'camera'
+        ? tr('当前设备不支持相机扫码，请改为从图片识别')
+        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
+    case 'not_found':
+      if (outcome.source === 'clipboard') {
+        return store.isMac.value
+          ? tr('剪贴板中没有图片，也可直接按 ⌘V 粘贴截图')
+          : tr('剪贴板中没有图片，也可直接按 Ctrl+V 粘贴截图')
+      }
+      return tr('图片中未识别到二维码')
+    case 'too_large':
+      return tr('图片体积超过限制，请选择更小的二维码图片')
+    case 'unsupported':
+      return outcome.reason === 'invalid_install_link'
+        ? tr('二维码中的导入链接格式无效')
+        : tr('二维码内容不是受支持的订阅链接或节点分享链接')
+    case 'error':
+      return tr('二维码识别失败：{0}', { 0: outcome.message || tr('操作没有完成') })
+  }
+}
+
+async function handleQrOutcome(outcome: QrImportOutcome) {
+  if (outcome.status !== 'ok') {
+    const message = formatQrOutcomeError(outcome)
+    if (message) {
+      quickError.value = message
+      store.toast(message, 'error')
+    }
+    return
+  }
+  quickError.value = null
+  if (outcome.route.kind === 'nodes') {
+    openCustomImport(outcome.route.raw)
+    return
+  }
+  const installLink =
+    outcome.route.kind === 'install-link'
+      ? outcome.route.raw
+      : `billow://install-config?url=${encodeURIComponent(outcome.route.url)}`
+  const res = await store.stageInstallLink(installLink)
+  if (!res?.pending_url && res?.input_error) {
+    quickError.value = tr(res.input_error)
+  }
+}
+
+async function scanQrCamera() {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  quickError.value = null
+  try {
+    await handleQrOutcome(await importQrFromCamera())
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+async function scanQrImageFile(file: File) {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  quickError.value = null
+  try {
+    await handleQrOutcome(await importQrFromImage(file))
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+function onQrFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) void scanQrImageFile(file)
+}
+
+async function scanQrClipboard() {
+  if (qrBusy.value) return
+  qrBusy.value = true
+  quickError.value = null
+  try {
+    await handleQrOutcome(await importQrFromClipboard())
+  } finally {
+    qrBusy.value = false
+  }
+}
+
+function onQrMenuSelect(item: MenuItem) {
+  qrMenuOpen.value = false
+  if (item.id === 'camera') void scanQrCamera()
+  else if (item.id === 'image') qrFileInput.value?.click()
+  else if (item.id === 'clipboard') void scanQrClipboard()
+}
+
+async function onQuickPaste(event: ClipboardEvent) {
+  if (qrBusy.value) return
+  if (!extractImageFromClipboardData(event.clipboardData)) return
+  event.preventDefault()
+  qrBusy.value = true
+  quickError.value = null
+  try {
+    const outcome = await importQrFromClipboardEvent(event)
+    if (outcome) await handleQrOutcome(outcome)
+  } finally {
+    qrBusy.value = false
+  }
 }
 
 async function pasteQuickUrl() {
@@ -195,6 +344,15 @@ async function quickImport() {
   const value = quickUrl.value.trim()
   if (!value) return
   quickError.value = null
+  if (/^(billow|clash):\/\//i.test(value)) {
+    const res = await store.stageInstallLink(value)
+    if (res?.pending_url) {
+      quickUrl.value = ''
+    } else {
+      quickError.value = res?.input_error ? tr(res.input_error) : tr('导入链接格式无效')
+    }
+    return
+  }
   if (looksLikeCustomNodeInput(value)) {
     quickUrl.value = ''
     openCustomImport(value)
@@ -1011,6 +1169,37 @@ const showRefreshBanner = computed(() => {
           <Icon v-else name="refresh" :size="15" />
           {{ updateAllLabel }}
         </button>
+        <div class="menu-anchor" @keydown.esc.stop.prevent="qrMenuOpen = false">
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="qrBusy"
+            :aria-busy="qrBusy || undefined"
+            aria-haspopup="menu"
+            :aria-expanded="qrMenuOpen"
+            data-testid="profiles-qr-trigger"
+            @click="qrMenuOpen = !qrMenuOpen"
+          >
+            <span v-if="qrBusy" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="locate" :size="15" />
+            {{ qrBusy ? tr('正在识别二维码…') : tr('扫码导入') }}
+          </button>
+          <Menu
+            :open="qrMenuOpen"
+            :items="qrMenuItems"
+            :label="tr('扫码导入')"
+            @select="onQrMenuSelect"
+            @close="qrMenuOpen = false"
+          />
+          <input
+            ref="qrFileInput"
+            type="file"
+            accept="image/*"
+            hidden
+            data-testid="profiles-qr-file"
+            @change="onQrFileChange"
+          />
+        </div>
         <button type="button" class="btn primary sm" data-testid="add-profile" @click="store.adding.value = true">
           <Icon name="plus" :size="15" /> {{ tr('添加') }} </button>
       </div>
@@ -1167,7 +1356,7 @@ const showRefreshBanner = computed(() => {
       </div>
     </div>
 
-    <form class="quick-import" :class="{ 'is-node-input': quickLooksLikeNode }" novalidate @submit.prevent="quickImport">
+    <form class="quick-import" :class="{ 'is-node-input': quickLooksLikeNode }" novalidate @submit.prevent="quickImport" @paste="onQuickPaste">
       <Icon :name="quickLooksLikeNode ? 'layers' : 'link'" :size="16" :class="quickLooksLikeNode ? 'text-accent' : 'muted'" />
       <input
         ref="quickInputEl"

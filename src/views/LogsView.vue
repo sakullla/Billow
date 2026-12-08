@@ -6,11 +6,12 @@ import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
+import SelectField from '../components/SelectField.vue'
 import Toggle from '../components/Toggle.vue'
 import { formatClock } from '../lib/format'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
-import type { LogLevel, LogLine } from '../lib/types'
+import { RUNTIME_LOG_LEVELS, type LogLevel, type LogLine, type RuntimeLogLevel } from '../lib/types'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
 
 const props = defineProps<{ compact?: boolean }>()
@@ -36,6 +37,29 @@ const FILTERS: { id: Filter; label: string; shortLabel: string }[] = [
   { id: 'error', get label() { return tr('错误') }, get shortLabel() { return 'ERR' } },
 ]
 const LABEL: Record<LogLevel, string> = { debug: 'DBG', info: 'INF', warning: 'WRN', error: 'ERR' }
+const RUNTIME_LEVEL_LABELS: Record<RuntimeLogLevel, () => string> = {
+  debug: () => tr('调试'),
+  info: () => tr('信息'),
+  warning: () => tr('警告'),
+  error: () => tr('错误'),
+  silent: () => tr('静默'),
+}
+const kernelLogLevel = computed<RuntimeLogLevel>(() => {
+  const raw = (snap.value.settings.log_level || snap.value.config_values.log_level || 'info').trim().toLowerCase()
+  return (RUNTIME_LOG_LEVELS as readonly string[]).includes(raw) ? (raw as RuntimeLogLevel) : 'info'
+})
+const runtimeLevelOptions = computed(() =>
+  RUNTIME_LOG_LEVELS.map((level) => ({
+    value: level,
+    label: RUNTIME_LEVEL_LABELS[level](),
+    hint: level,
+  })),
+)
+async function onRuntimeLogLevelChange(value: string | number) {
+  const next = String(value) as RuntimeLogLevel
+  if (next === kernelLogLevel.value || store.busy.logLevel) return
+  await store.setRuntimeLogLevel(next)
+}
 
 const FILE_EXT_RE = /\.(?:ya?ml|json|mrs|dat|mmdb|metadb|txt|log|exe|dll|so|dylib|js|mjs|cjs|ts|css|html?|pem|key|crt|db|sqlite|zip|gz|tar|apk)$/i
 const BRACKET_IPV6_RE = /\[([0-9a-fA-F:]*:[0-9a-fA-F:]+)\](?::(\d{1,5}))?/
@@ -630,6 +654,19 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         </button>
       </div>
       <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :label="tr('日志级别')" />
+      <div class="log-runtime-level" :title="tr('内核日志级别')">
+        <span v-if="!compact" class="small muted log-runtime-label">{{ tr('内核日志级别') }}</span>
+        <SelectField
+          :model-value="kernelLogLevel"
+          :options="runtimeLevelOptions"
+          :sheet="compact"
+          size="sm"
+          :label="tr('内核日志级别')"
+          :disabled="Boolean(store.busy.logLevel)"
+          data-testid="runtime-log-level-select"
+          @update:model-value="onRuntimeLogLevelChange"
+        />
+      </div>
       <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-log-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
     </div>
 
@@ -758,3 +795,15 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
     </Modal>
   </div>
 </template>
+
+<style scoped>
+.log-runtime-level {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.log-runtime-label {
+  white-space: nowrap;
+}
+</style>

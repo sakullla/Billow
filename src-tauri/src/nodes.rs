@@ -663,7 +663,53 @@ pub fn controller_from_yaml(yaml: &str) -> Option<ControllerEndpoint> {
 }
 
 const MODE_FAILED: &str = "模式没有切换";
+const LOG_LEVEL_FAILED: &str = "日志级别没有切换";
 const MODE_READ_TIMEOUT: Duration = Duration::from_millis(5000);
+
+pub fn patch_log_level(endpoint: &ControllerEndpoint, level: &str) -> Result<(), String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err(LOG_LEVEL_FAILED.to_string());
+    }
+    let normalized = level.trim().to_ascii_lowercase();
+    let level = match normalized.as_str() {
+        "debug" | "info" | "warning" | "error" | "silent" => normalized.as_str(),
+        _ => return Err(LOG_LEVEL_FAILED.to_string()),
+    };
+    let url = format!("http://{}:{}/configs", endpoint.host, endpoint.port);
+    let body = format!("{{\"log-level\":\"{level}\"}}");
+    let agent = agent(MODE_READ_TIMEOUT);
+    let request = agent
+        .patch(&url)
+        .set("Content-Type", "application/json")
+        .set("User-Agent", "Billow");
+    let request = if endpoint.secret.is_empty() {
+        request
+    } else {
+        request.set("Authorization", &format!("Bearer {}", endpoint.secret))
+    };
+    match request.send_string(&body) {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(code, response)) => {
+            let reason = with_reason(LOG_LEVEL_FAILED, response);
+            if reason == LOG_LEVEL_FAILED {
+                Err(format!("{LOG_LEVEL_FAILED}（HTTP {code}）"))
+            } else {
+                Err(reason)
+            }
+        }
+        Err(ureq::Error::Transport(error)) => {
+            let detail = error
+                .message()
+                .map(str::trim)
+                .filter(|msg| !msg.is_empty())
+                .map(|msg| msg.chars().take(160).collect::<String>());
+            match detail {
+                Some(detail) => Err(format!("{LOG_LEVEL_FAILED}：{detail}")),
+                None => Err(format!("{LOG_LEVEL_FAILED}：{:?}", error.kind())),
+            }
+        }
+    }
+}
 
 pub fn patch_mode(endpoint: &ControllerEndpoint, mode: &str) -> Result<(), String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
@@ -1795,6 +1841,30 @@ proxy-groups:
         let seen = handle.join().unwrap();
         assert!(seen[0].starts_with("PATCH /configs HTTP/1.1"));
         assert!(seen[0].contains(r#"{"mode":"global"}"#));
+    }
+
+    #[test]
+    fn patch_log_level_sends_json_validates_level_and_surfaces_errors() {
+        let (port, handle) = serve(vec![
+            http_response("204 No Content", ""),
+            http_response("400 Bad Request", r#"{"message":"unsupported log-level"}"#),
+            http_response("500 Internal Server Error", ""),
+        ]);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            secret: CONTROLLER_SECRET.to_string(),
+        };
+        assert!(patch_log_level(&endpoint, "verbose").is_err());
+        patch_log_level(&endpoint, "DEBUG").unwrap();
+        let err_json = patch_log_level(&endpoint, "warning").unwrap_err();
+        assert_eq!(err_json, "日志级别没有切换：unsupported log-level");
+        let err_status = patch_log_level(&endpoint, "silent").unwrap_err();
+        assert_eq!(err_status, "日志级别没有切换（HTTP 500）");
+        let seen = handle.join().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].starts_with("PATCH /configs HTTP/1.1"));
+        assert!(seen[0].contains(r#"{"log-level":"debug"}"#));
     }
 
     #[test]

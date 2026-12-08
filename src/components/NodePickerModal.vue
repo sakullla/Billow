@@ -9,6 +9,7 @@ import Segmented from './Segmented.vue'
 import {
   autoTypeLabel,
   canPickNode,
+  compareText,
   delayText,
   delayTone,
   effectiveGroupDelay,
@@ -20,18 +21,45 @@ import {
   splitNodePrefix,
 } from '../lib/format'
 import { tr } from '../lib/i18n'
+import {
+  collectNodeRegions,
+  matchesNodeRegion,
+  nodeRegionLabel,
+  sortProxyNodes,
+  type NodeRegionCount,
+  type NodeRegionId,
+  type ProxyNodeSort,
+} from '../lib/proxyFilters'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import type { NodeGroup, NodeItem } from '../lib/types'
 
 const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
+const NON_PROTOCOL_TYPES = new Set([
+  'direct',
+  'reject',
+  'reject-drop',
+  'pass',
+  'passrule',
+  'selector',
+  'url-test',
+  'urltest',
+  'fallback',
+  'load-balance',
+  'loadbalance',
+  'smart',
+  'relay',
+  'compatible',
+])
+const MAX_PROTOCOL_FILTERS = 6
 const PICKER_SORT_KEY = 'billow:node-picker-sort'
 const PICKER_HIDE_FAILED_KEY = 'billow:node-picker-hide-failed'
 
-type PickerSort = 'default' | 'delay'
+type PickerSort = ProxyNodeSort
 const SORT_OPTIONS: { id: PickerSort; label: string }[] = [
   { id: 'default', get label() { return tr('默认') } },
   { id: 'delay', get label() { return tr('延迟') } },
+  { id: 'name', get label() { return tr('名称') } },
 ]
 
 function readSortPref(): PickerSort {
@@ -39,7 +67,8 @@ function readSortPref(): PickerSort {
     const raw = localStorage.getItem(PICKER_SORT_KEY)
     if (!raw) return 'default'
     const parsed = JSON.parse(raw)
-    return parsed === 'delay' ? 'delay' : 'default'
+    if (parsed === 'delay' || parsed === 'name') return parsed
+    return 'default'
   } catch {
     return 'default'
   }
@@ -87,6 +116,9 @@ const snap = computed(() => store.snapshot.value)
 const modalOpen = computed(() => props.open && Boolean(props.group))
 
 const query = ref('')
+const activeProtocol = ref<string | null>(null)
+const activeRegion = ref<NodeRegionId | null>(null)
+const favoritesOnly = ref(false)
 const sortMode = ref<PickerSort>(readSortPref())
 const hideFailed = ref<boolean>(readBoolPref(PICKER_HIDE_FAILED_KEY, false))
 const switchingNode = ref<string | null>(null)
@@ -101,6 +133,9 @@ watch(
   ([isOpen], prev) => {
     if (isOpen || (prev && prev[1] !== props.group?.name)) {
       query.value = ''
+      activeProtocol.value = null
+      activeRegion.value = null
+      favoritesOnly.value = false
       switchingNode.value = null
       unfixing.value = false
       failedNode.value = null
@@ -219,12 +254,107 @@ const failedNodeCount = computed(() => {
   return count
 })
 
+const groupFavorites = computed<ReadonlySet<string>>(() =>
+  props.group ? store.groupFavorites(props.group.name) : new Set(),
+)
+
+const favoriteCount = computed(() => {
+  const group = props.group
+  if (!group || groupFavorites.value.size === 0) return 0
+  let count = 0
+  for (const node of group.nodes) {
+    if (!node.selected && isInfoNode(node.name)) continue
+    if (groupFavorites.value.has(node.name)) count += 1
+  }
+  return count
+})
+
+function isFilterableProxyNode(node: NodeItem): boolean {
+  return (
+    !nestedGroupOf(node) &&
+    !BUILTIN_POLICIES.has(node.name.toUpperCase()) &&
+    !isInfoNode(node.name)
+  )
+}
+
+const protocolFilters = computed<{ label: string; count: number }[]>(() => {
+  const group = props.group
+  if (!group) return []
+  const counts = new Map<string, number>()
+  for (const node of group.nodes) {
+    if (!isFilterableProxyNode(node)) continue
+    const rawType = node.node_type.trim().toLowerCase()
+    if (!rawType || NON_PROTOCOL_TYPES.has(rawType)) continue
+    const label = protocolLabel(node.node_type).trim()
+    if (label) counts.set(label, (counts.get(label) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
+    .slice(0, MAX_PROTOCOL_FILTERS)
+    .map(([label, count]) => ({ label, count }))
+})
+
+const regionFilters = computed<NodeRegionCount[]>(() => {
+  const group = props.group
+  if (!group) return []
+  const names: string[] = []
+  for (const node of group.nodes) {
+    if (!isFilterableProxyNode(node)) continue
+    names.push(node.name)
+  }
+  return collectNodeRegions(names)
+})
+
+watch(protocolFilters, (items) => {
+  if (activeProtocol.value && !items.some((item) => item.label === activeProtocol.value)) {
+    activeProtocol.value = null
+  }
+})
+
+watch(regionFilters, (items) => {
+  if (activeRegion.value && !items.some((item) => item.id === activeRegion.value)) {
+    activeRegion.value = null
+  }
+})
+
+watch(favoriteCount, (count) => {
+  if (count === 0 && favoritesOnly.value) {
+    favoritesOnly.value = false
+  }
+})
+
+function toggleProtocolFilter(label: string) {
+  activeProtocol.value = activeProtocol.value === label ? null : label
+}
+
+function toggleRegionFilter(id: NodeRegionId) {
+  activeRegion.value = activeRegion.value === id ? null : id
+}
+
+function isFavorited(node: NodeItem): boolean {
+  return groupFavorites.value.has(node.name)
+}
+
+function toggleFavorite(node: NodeItem) {
+  const group = props.group
+  if (!group || isSwitching.value) return
+  store.toggleFavoriteNode(group.name, node.name)
+}
+
 const hasActiveFilter = computed(
-  () => queryTokens.value.length > 0 || (hideFailed.value && failedNodeCount.value > 0),
+  () =>
+    queryTokens.value.length > 0 ||
+    Boolean(activeProtocol.value) ||
+    Boolean(activeRegion.value) ||
+    (favoritesOnly.value && favoriteCount.value > 0) ||
+    (hideFailed.value && failedNodeCount.value > 0),
 )
 
 function resetFilters() {
   query.value = ''
+  activeProtocol.value = null
+  activeRegion.value = null
+  favoritesOnly.value = false
   hideFailed.value = false
 }
 
@@ -242,9 +372,23 @@ const filteredNodes = computed(() => {
   const group = props.group
   if (!group) return []
   const tokens = queryTokens.value
+  const favs = groupFavorites.value
   const matched = group.nodes.filter((node) => {
     if (!tokens.length && !node.selected && isInfoNode(node.name)) return false
     if (hideFailed.value && failedNodeCount.value > 0 && !node.selected && nodeState(node).failed) {
+      return false
+    }
+    if (activeProtocol.value) {
+      if (!isFilterableProxyNode(node) || protocolLabel(node.node_type).trim() !== activeProtocol.value) {
+        return false
+      }
+    }
+    if (activeRegion.value) {
+      if (!isFilterableProxyNode(node) || !matchesNodeRegion(node.name, activeRegion.value)) {
+        return false
+      }
+    }
+    if (favoritesOnly.value && favoriteCount.value > 0 && !favs.has(node.name)) {
       return false
     }
     if (!tokens.length) return true
@@ -259,16 +403,14 @@ const filteredNodes = computed(() => {
     ].join(' ')
     return matchesTokens(haystack, tokens)
   })
-  if (sortMode.value !== 'delay') return matched
-  const indexed = matched.map((node, index) => ({ node, index }))
-  const rank = (node: NodeItem): number => {
-    const state = nodeState(node)
-    if (state.failed) return Number.MAX_SAFE_INTEGER - 1
-    if (state.delay != null && state.delay > 0) return state.delay
-    return Number.MAX_SAFE_INTEGER - 2
-  }
-  indexed.sort((a, b) => rank(a.node) - rank(b.node) || a.index - b.index)
-  return indexed.map((entry) => entry.node)
+  return sortProxyNodes(matched, {
+    sort: sortMode.value,
+    favorites: favs,
+    getDelayState: (node) => {
+      const state = nodeState(node)
+      return { delay_ms: state.delay, failed: state.failed }
+    },
+  })
 })
 
 const fastestCandidate = computed<{ node: NodeItem; delay: number } | null>(() => {
@@ -551,6 +693,22 @@ function onSearchKeydown(event: KeyboardEvent) {
             data-testid="node-picker-sort"
           />
           <button
+            v-if="favoriteCount > 0"
+            type="button"
+            class="chip sm node-picker-hide-failed node-picker-fav-only"
+            :class="{ active: favoritesOnly }"
+            :aria-pressed="favoritesOnly"
+            :disabled="isSwitching"
+            data-testid="node-picker-favorites-only"
+            @click="favoritesOnly = !favoritesOnly"
+          >
+            <svg class="icon star-icon" width="12" height="12" viewBox="0 0 24 24" :fill="favoritesOnly ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
+            </svg>
+            <span>{{ tr('仅看收藏') }}</span>
+            <span class="mono">{{ favoriteCount }}</span>
+          </button>
+          <button
             v-if="failedNodeCount > 0 || hideFailed"
             type="button"
             class="chip sm node-picker-hide-failed"
@@ -566,6 +724,80 @@ function onSearchKeydown(event: KeyboardEvent) {
           </button>
         </div>
 
+        <div
+          v-if="protocolFilters.length || regionFilters.length"
+          class="node-picker-filters"
+          data-testid="node-picker-filters"
+        >
+          <div
+            v-if="regionFilters.length"
+            class="node-picker-chip-row"
+            role="group"
+            :aria-label="tr('按地区筛选')"
+            data-testid="node-picker-region-filters"
+          >
+            <button
+              v-for="region in regionFilters"
+              :key="region.id"
+              type="button"
+              class="chip-btn node-picker-chip"
+              :class="{ active: activeRegion === region.id }"
+              :aria-pressed="activeRegion === region.id"
+              :disabled="isSwitching"
+              :data-testid="`picker-region-${region.id}`"
+              @click="toggleRegionFilter(region.id)"
+            >
+              <span class="region-flag" aria-hidden="true">{{ region.flag }}</span>
+              <span>{{ nodeRegionLabel(region.id) }}</span>
+              <span class="node-picker-chip-count mono">{{ region.count }}</span>
+            </button>
+            <button
+              v-if="hasActiveFilter && !protocolFilters.length"
+              type="button"
+              class="btn ghost sm node-picker-chip-reset"
+              :disabled="isSwitching"
+              data-testid="node-picker-reset-chips"
+              @click="resetFilters"
+            >
+              <Icon name="x" :size="12" />
+              {{ tr('重置筛选') }}
+            </button>
+          </div>
+          <div
+            v-if="protocolFilters.length"
+            class="node-picker-chip-row"
+            role="group"
+            :aria-label="tr('筛选')"
+            data-testid="node-picker-protocol-filters"
+          >
+            <button
+              v-for="proto in protocolFilters"
+              :key="proto.label"
+              type="button"
+              class="chip-btn node-picker-chip"
+              :class="{ active: activeProtocol === proto.label }"
+              :aria-pressed="activeProtocol === proto.label"
+              :disabled="isSwitching"
+              :data-testid="`picker-protocol-${proto.label}`"
+              @click="toggleProtocolFilter(proto.label)"
+            >
+              <span>{{ proto.label }}</span>
+              <span class="node-picker-chip-count mono">{{ proto.count }}</span>
+            </button>
+            <button
+              v-if="hasActiveFilter"
+              type="button"
+              class="btn ghost sm node-picker-chip-reset"
+              :disabled="isSwitching"
+              data-testid="node-picker-reset-chips"
+              @click="resetFilters"
+            >
+              <Icon name="x" :size="12" />
+              {{ tr('重置筛选') }}
+            </button>
+          </div>
+        </div>
+
         <p v-if="!snap.kernel_running" class="muted small node-picker-offline" data-testid="node-picker-offline-hint">
           {{ offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点、测速或恢复自动。') : tr('未连接时无法测速或恢复自动，连接后可用。') }}
         </p>
@@ -579,7 +811,7 @@ function onSearchKeydown(event: KeyboardEvent) {
       >
         <template #action>
           <button type="button" class="btn ghost sm" data-testid="node-picker-clear-filter" @click="resetFilters">
-            {{ hideFailed && !queryTokens.length ? tr('重置筛选') : tr('清空筛选') }}
+            {{ !queryTokens.length ? tr('重置筛选') : tr('清空筛选') }}
           </button>
         </template>
       </EmptyState>
@@ -598,6 +830,7 @@ function onSearchKeydown(event: KeyboardEvent) {
           class="node-picker-item"
           :class="{
             active: isSelected(node),
+            favorited: isFavorited(node),
             switching: switchingNode === node.name,
             failed: failedNode?.name === node.name,
           }"
@@ -659,6 +892,34 @@ function onSearchKeydown(event: KeyboardEvent) {
                 <span class="spinner xs" aria-hidden="true" />
                 <span>{{ tr('切换中') }}</span>
               </span>
+            </button>
+
+            <button
+              v-if="switchingNode !== node.name"
+              type="button"
+              class="icon-btn xs node-picker-fav"
+              :class="{ active: isFavorited(node) }"
+              :disabled="isSwitching"
+              :aria-pressed="isFavorited(node)"
+              :aria-label="isFavorited(node) ? tr('取消收藏') : tr('收藏节点')"
+              :title="isFavorited(node) ? tr('取消收藏') : tr('收藏节点')"
+              :data-testid="`picker-fav-node-${node.name}`"
+              @click.stop="toggleFavorite(node)"
+            >
+              <svg
+                class="icon star-icon"
+                width="13"
+                height="13"
+                viewBox="0 0 24 24"
+                :fill="isFavorited(node) ? 'currentColor' : 'none'"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
+              </svg>
             </button>
 
             <button
@@ -751,9 +1012,90 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 .node-picker-hide-failed:focus-visible,
+.node-picker-chip:focus-visible,
+.node-picker-fav:focus-visible,
 .node-picker-node-test:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.node-picker-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.node-picker-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  scrollbar-width: none;
+  padding: 1px 0;
+}
+
+.node-picker-chip-row::-webkit-scrollbar {
+  display: none;
+}
+
+.node-picker-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  font-size: var(--text-xs);
+}
+
+.node-picker-chip-count {
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.node-picker-chip-reset {
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
+
+.region-flag {
+  font-size: 13px;
+  line-height: 1;
+}
+
+.node-picker-fav-only.active .star-icon {
+  color: var(--fair-ink);
+}
+
+.node-picker-fav {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+  opacity: 0.45;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+
+.node-picker-item:hover .node-picker-fav,
+.node-picker-item:focus-within .node-picker-fav,
+.node-picker-fav.active {
+  opacity: 1;
+}
+
+.node-picker-fav:hover:not(:disabled) {
+  color: var(--fair-ink);
+  background: var(--hover);
+}
+
+.node-picker-fav.active {
+  color: var(--fair-ink);
 }
 
 .node-picker-line {

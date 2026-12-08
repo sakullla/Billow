@@ -14,6 +14,7 @@ import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
 import Toggle from './Toggle.vue'
+import YamlEditor from './YamlEditor.vue'
 
 const props = defineProps<{
   open: boolean
@@ -52,6 +53,13 @@ const yamlText = ref('')
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
 const isChainedMode = computed(() => dialerChoice.value !== 'direct')
+const knownNames = computed(() => {
+  const catalog = store.snapshot.value.node_catalog
+  return {
+    groups: catalog.map((group) => group.name),
+    proxies: [...new Set(catalog.flatMap((group) => group.nodes.map((node) => node.name)))],
+  }
+})
 
 const modalSubtitle = computed(() => {
   if (!props.node) return tr('填写节点参数或直接粘贴单节点 YAML')
@@ -492,19 +500,21 @@ async function submit() {
                 data-testid="custom-node-yaml-name"
               />
             </label>
-            <label class="field">
+            <div class="field">
               <span>{{ t('customNodes.yamlEdit') }}</span>
-              <textarea
-                v-model="yamlText"
-                class="mono custom-yaml-textarea"
-                rows="6"
-                spellcheck="false"
-                :placeholder="tr('name: 我的节点\ntype: anytls\nserver: example.com\nport: 443\npassword: secret')"
-                data-testid="custom-node-yaml-input"
-                @keydown.meta.enter.prevent="submit"
-                @keydown.ctrl.enter.prevent="submit"
-              />
-            </label>
+              <div class="custom-yaml-editor-wrap" data-testid="custom-node-yaml-input">
+                <YamlEditor
+                  class="editor custom-yaml-editor"
+                  :model-value="yamlText"
+                  :names="knownNames"
+                  language="yaml"
+                  :label="t('customNodes.yamlEdit')"
+                  :placeholder="tr('name: 我的节点\ntype: anytls\nserver: example.com\nport: 443\npassword: secret')"
+                  @update:model-value="(value) => { yamlText = value; error = null }"
+                  @save="submit"
+                />
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -631,3 +641,14 @@ async function submit() {
     </template>
   </Modal>
 </template>
+
+<style scoped>
+.custom-yaml-editor-wrap {
+  min-width: 0;
+}
+
+.custom-yaml-editor {
+  height: min(32vh, 240px);
+  min-height: 168px;
+}
+</style>
