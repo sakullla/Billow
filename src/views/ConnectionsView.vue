@@ -818,6 +818,8 @@ function onAggPointerLeave() {
 }
 
 function selectAggregate(item: AggregatedConnectionRow) {
+  aggHoverHold.value = false
+  aggHoverOrder.value = []
   const mode = viewMode.value
   viewMode.value = 'details'
   if (mode === 'app') {
@@ -1173,9 +1175,21 @@ watch(
 
 // Empty/error states unmount the list, so a remount must not reuse the old offset
 // or window index; a filter, sort or tab change returns to the first row (R31).
-watch(tableScroll, (el) => table.measure(el))
+watch(tableScroll, (el) => {
+  if (!el) {
+    hoverHold.value = false
+    hoverOrder.value = []
+  }
+  table.measure(el)
+})
 watch(cardScroll, (el) => cards.measure(el))
-watch(aggTableScroll, (el) => aggTable.measure(el))
+watch(aggTableScroll, (el) => {
+  if (!el) {
+    aggHoverHold.value = false
+    aggHoverOrder.value = []
+  }
+  aggTable.measure(el)
+})
 watch(aggCardScroll, (el) => aggCards.measure(el))
 watch(
   [query, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, sortKey, sortDir, aggSortKey, aggSortDir, tab, viewMode],
