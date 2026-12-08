@@ -1,6 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import App from '../App.vue'
+import { createDemoBackend } from '../lib/demo'
 import { getShortcut, shortcutKeyLabel } from '../lib/ui/shortcuts'
 import CommandPalette from './CommandPalette.vue'
 
@@ -114,6 +116,7 @@ describe('CommandPalette', () => {
     press(input, 'Enter')
     expect(wrapper.emitted('navigate')).toEqual([['proxies']])
     expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
   })
 
   it('shows why an action cannot run and does not execute it', async () => {
@@ -455,5 +458,30 @@ describe('CommandPalette', () => {
     expect(endEvent.defaultPrevented).toBe(false)
     expect(input.getAttribute('aria-activedescendant')).toBe('page:proxies')
     wrapper.unmount()
+  })
+})
+
+describe('App command palette Ctrl+K toggle', () => {
+  it('opens on Ctrl+K and closes on a second Ctrl+K while focused in the palette input', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const wrapper = mount(App, { props: { backend }, attachTo: document.body })
+    try {
+      await vi.advanceTimersByTimeAsync(50)
+      await settle()
+
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+      await settle()
+      const input = document.body.querySelector<HTMLInputElement>('.palette-search input')
+      expect(input).not.toBeNull()
+      expect(document.activeElement).toBe(input)
+
+      input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+      await settle()
+      expect(document.body.querySelector('.palette')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 })

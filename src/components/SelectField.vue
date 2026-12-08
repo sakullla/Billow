@@ -128,6 +128,24 @@ function scrollActiveIntoView() {
   el?.scrollIntoView?.({ block: 'nearest' })
 }
 
+function sheetOptionElement(index = activeIndex.value): HTMLElement | null {
+  const list = sheetListRef.value
+  if (!list) return null
+  const buttons = list.querySelectorAll<HTMLElement>('[role="option"]')
+  return buttons[index] ?? buttons[0] ?? null
+}
+
+function resolveSheetInitialFocus(): HTMLElement | null | undefined {
+  if (searchable.value && sheetSearchRef.value) return sheetSearchRef.value
+  return sheetOptionElement(activeIndex.value) ?? undefined
+}
+
+function focusSheetOption() {
+  const el = sheetOptionElement(activeIndex.value)
+  el?.scrollIntoView?.({ block: 'nearest' })
+  el?.focus({ preventScroll: true })
+}
+
 function openPopover() {
   if (open.value) return
   filterQuery.value = ''
@@ -205,21 +223,24 @@ function onPopoverKeydown(event: KeyboardEvent) {
 function onSheetKeydown(event: KeyboardEvent) {
   const count = visibleOptions.value.length
   if (!count) return
+  const inSearch = event.target === sheetSearchRef.value
   if (event.key === 'ArrowDown') {
     event.preventDefault()
     moveActive(1)
+    if (!inSearch) void nextTick(focusSheetOption)
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     moveActive(-1)
-  } else if (event.key === 'Home' && event.target !== sheetSearchRef.value) {
+    if (!inSearch) void nextTick(focusSheetOption)
+  } else if (event.key === 'Home' && !inSearch) {
     event.preventDefault()
     activeIndex.value = 0
-    void nextTick(scrollActiveIntoView)
-  } else if (event.key === 'End' && event.target !== sheetSearchRef.value) {
+    void nextTick(focusSheetOption)
+  } else if (event.key === 'End' && !inSearch) {
     event.preventDefault()
     activeIndex.value = Math.max(0, count - 1)
-    void nextTick(scrollActiveIntoView)
-  } else if (event.key === 'Enter' && event.target === sheetSearchRef.value) {
+    void nextTick(focusSheetOption)
+  } else if (event.key === 'Enter') {
     event.preventDefault()
     const picked = visibleOptions.value[activeIndex.value]
     if (picked) choose(picked)
@@ -322,7 +343,7 @@ onBeforeUnmount(detachDesktopListeners)
       <span v-if="current?.hint" class="select-trigger-hint mono">{{ current.hint }}</span>
       <Icon name="chevron-down" :size="14" class="select-chevron" />
     </button>
-    <Modal :open="open" :title="label" @close="closePopover(false)">
+    <Modal :open="open" :title="label" :initial-focus="resolveSheetInitialFocus" @close="closePopover(false)">
       <div class="select-sheet-body" @keydown="onSheetKeydown">
         <div v-if="searchable" class="search">
           <Icon name="search" :size="15" />

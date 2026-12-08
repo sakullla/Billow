@@ -693,6 +693,7 @@ useHotkeys(
     )
     .map((binding) => ({
       ...binding,
+      allowInOverlay: binding.combo === paletteCombo,
       when:
         binding.combo === paletteCombo
           ? () => !layerOpen() || (paletteOpen.value && layerDepth() === 1)

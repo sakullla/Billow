@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { registerLayer } from '../lib/ui/focus'
 import Icon from './Icon.vue'
 
@@ -23,7 +23,7 @@ const props = withDefaults(
     /** Optional anchor to treat as part of the menu for outside clicks. */
     anchor?: HTMLElement | null
   }>(),
-  { open: true, get label() { return tr('操作') }, align: 'end', anchor: null },
+  { open: true, align: 'end', anchor: null },
 )
 const emit = defineEmits<{ select: [item: MenuItem]; close: [] }>()
 
@@ -33,6 +33,7 @@ const above = ref(false)
 const effectiveAlign = ref<'start' | 'end'>(props.align)
 const menuStyle = ref<Record<string, string>>({})
 const idPrefix = useId()
+const resolvedLabel = computed(() => props.label ?? tr('操作'))
 let trigger: HTMLElement | null = null
 let releaseLayer: (() => void) | null = null
 let mounted = false
@@ -228,7 +229,7 @@ onBeforeUnmount(() => {
       :class="[effectiveAlign, { above }]"
       :style="menuStyle"
       role="menu"
-      :aria-label="label"
+      :aria-label="resolvedLabel"
       @keydown="onKeydown"
     >
       <button

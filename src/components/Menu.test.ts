@@ -194,4 +194,32 @@ describe('ContextMenu', () => {
     expect(document.activeElement).toBe(trigger)
     wrapper.unmount()
   })
+
+  it('reactively updates default aria-label on hot locale switch for both Menu and ContextMenu', async () => {
+    applyLocale('zh-CN')
+    const menuWrapper = mount(Menu, { attachTo: document.body, props: { items } })
+    const ctxWrapper = mount(ContextMenu, {
+      attachTo: document.body,
+      props: { x: 20, y: 30, items },
+    })
+    await settle()
+
+    const menuEl = document.body.querySelector<HTMLElement>('.menu:not(.context-menu)')
+    const ctxEl = document.body.querySelector<HTMLElement>('[data-testid="context-menu"]')
+    expect(menuEl?.getAttribute('aria-label')).toBe('操作')
+    expect(ctxEl?.getAttribute('aria-label')).toBe('快捷操作')
+
+    applyLocale('en')
+    await nextTick()
+    expect(menuEl?.getAttribute('aria-label')).not.toBe('操作')
+    expect(ctxEl?.getAttribute('aria-label')).not.toBe('快捷操作')
+
+    applyLocale('zh-CN')
+    await nextTick()
+    expect(menuEl?.getAttribute('aria-label')).toBe('操作')
+    expect(ctxEl?.getAttribute('aria-label')).toBe('快捷操作')
+
+    ctxWrapper.unmount()
+    menuWrapper.unmount()
+  })
 })

@@ -57,8 +57,11 @@ describe('focus utilities', () => {
     const toastLayer = document.createElement('div')
     toastLayer.className = 'toasts'
     toastLayer.setAttribute('data-toast-layer', '')
+    const toastAction = document.createElement('button')
+    toastAction.id = 'toast-action'
     const toastBtn = document.createElement('button')
     toastBtn.id = 'toast-close'
+    toastLayer.appendChild(toastAction)
     toastLayer.appendChild(toastBtn)
     app.appendChild(shell)
     app.appendChild(toastLayer)
@@ -70,7 +73,10 @@ describe('focus utilities', () => {
         useFocusTrap(() => panel.value)
         return () =>
           h('div', { class: 'overlay' }, [
-            h('section', { ref: panel, role: 'dialog' }, [h('button', { id: 'dialog-btn' }, 'ok')]),
+            h('section', { ref: panel, role: 'dialog' }, [
+              h('button', { id: 'dialog-first' }, 'first'),
+              h('button', { id: 'dialog-last' }, 'last'),
+            ]),
           ])
       },
     })
@@ -82,9 +88,25 @@ describe('focus utilities', () => {
     expect(shell.hasAttribute('inert')).toBe(true)
     expect(toastLayer.hasAttribute('inert')).toBe(false)
 
-    // Focus inside the toast layer is allowed and not stolen back to the dialog.
-    toastBtn.focus()
+    // Focus inside the toast layer is allowed and Tab cycles across toast controls before trapping back to dialog.
+    toastAction.focus()
+    expect(document.activeElement).toBe(toastAction)
+
+    toastAction.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
     expect(document.activeElement).toBe(toastBtn)
+
+    toastBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(toastAction)
+
+    // Tabbing past the last toast control traps back to the dialog's first focusable control.
+    toastBtn.focus()
+    toastBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    expect(document.activeElement?.id).toBe('dialog-first')
+
+    // Shift+Tabbing before the first toast control traps back to the dialog's last focusable control.
+    toastAction.focus()
+    toastAction.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement?.id).toBe('dialog-last')
 
     // Nested dialog preserves shell inertness until both close.
     const second = mount(DialogHost, { attachTo: document.body })

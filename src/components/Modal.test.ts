@@ -221,4 +221,45 @@ describe('SelectField accessibility and viewport dismissal', () => {
       HTMLElement.prototype.scrollIntoView = original
     }
   })
+
+  it('focuses the active option and supports Arrow/Home/End/Enter in a non-searchable sheet', async () => {
+    const smallOptions = [
+      { value: 'time', label: '按时间' },
+      { value: 'download', label: '按下载' },
+      { value: 'upload', label: '按上传' },
+      { value: 'host', label: '按域名' },
+    ]
+    const wrapper = mount(SelectField, {
+      attachTo: document.body,
+      props: { modelValue: 'download', options: smallOptions, label: '排序方式', sheet: true },
+    })
+    await wrapper.get('button.select-trigger').trigger('click')
+    await settle()
+
+    // Initial focus lands on the currently selected option row (not the modal close button).
+    expect(document.activeElement?.getAttribute('data-option-value')).toBe('download')
+
+    press(document.activeElement!, 'ArrowDown')
+    await settle()
+    expect(document.activeElement?.getAttribute('data-option-value')).toBe('upload')
+
+    press(document.activeElement!, 'End')
+    await settle()
+    expect(document.activeElement?.getAttribute('data-option-value')).toBe('host')
+
+    press(document.activeElement!, 'Home')
+    await settle()
+    expect(document.activeElement?.getAttribute('data-option-value')).toBe('time')
+
+    press(document.activeElement!, 'ArrowDown')
+    await settle()
+    press(document.activeElement!, 'ArrowDown')
+    await settle()
+    expect(document.activeElement?.getAttribute('data-option-value')).toBe('upload')
+
+    press(document.activeElement!, 'Enter')
+    await settle()
+    expect(wrapper.emitted('update:modelValue')).toEqual([['upload']])
+    wrapper.unmount()
+  })
 })

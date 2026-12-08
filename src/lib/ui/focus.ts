@@ -262,6 +262,22 @@ export function useFocusTrap(
       options.onClose?.()
       return
     }
+    if (event.key === 'Tab') {
+      const toastLayer =
+        event.target instanceof Element ? event.target.closest<HTMLElement>(TOAST_LAYER_SELECTOR) : null
+      if (toastLayer) {
+        const toastFocusable = getFocusable(toastLayer)
+        const currentIndex = toastFocusable.indexOf(event.target as HTMLElement)
+        if (currentIndex >= 0) {
+          const nextIndex = currentIndex + (event.shiftKey ? -1 : 1)
+          if (nextIndex >= 0 && nextIndex < toastFocusable.length) {
+            event.preventDefault()
+            toastFocusable[nextIndex]?.focus()
+            return
+          }
+        }
+      }
+    }
     trapTab(event, container)
   }
 

@@ -13,7 +13,7 @@ const props = withDefaults(
     items: readonly MenuItem[]
     label?: string
   }>(),
-  { open: true, get label() { return tr('快捷操作') } },
+  { open: true },
 )
 const emit = defineEmits<{ select: [item: MenuItem]; close: [] }>()
 
@@ -21,6 +21,7 @@ const root = ref<HTMLElement | null>(null)
 const active = ref(0)
 const pos = ref({ left: props.x, top: props.y })
 const idPrefix = useId()
+const resolvedLabel = computed(() => props.label ?? tr('快捷操作'))
 let trigger: HTMLElement | null = null
 let releaseLayer: (() => void) | null = null
 let mounted = false
@@ -204,7 +205,7 @@ onBeforeUnmount(() => {
         class="menu context-menu"
         :style="menuStyle"
         role="menu"
-        :aria-label="label"
+        :aria-label="resolvedLabel"
         data-focus-portal
         data-testid="context-menu"
         @contextmenu.prevent
