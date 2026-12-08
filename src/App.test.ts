@@ -3553,4 +3553,70 @@ describe('App', () => {
     await settle(200)
     expect(wrapper.find('[data-group-card="GLOBAL"]').exists()).toBe(false)
   })
+
+  it('T10: mounts TrafficStatsDialog as a single global instance from Home and Settings and resets reused DnsQueryDialog on reopen', async () => {
+    const { wrapper } = await mountApp({}, 1280)
+    const store = storeOf(wrapper)
+
+    // Enable traffic recording so Home topbar button renders while disconnected.
+    await store.setTrafficRecording(true)
+    await settle(100)
+
+    // Open from Home -> exactly one TrafficStatsDialog instance in body.
+    const homeStatsBtn = wrapper.get('[data-testid="home-traffic-stats"]')
+    ;(homeStatsBtn.element as HTMLButtonElement).focus()
+    await homeStatsBtn.trigger('click')
+    await settle(100)
+    expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(1)
+    expect(document.body.querySelectorAll('.modal')).toHaveLength(1)
+
+    press(document, 'Escape')
+    await settle(50)
+    expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(0)
+    expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
+    expect(document.activeElement).toBe(homeStatsBtn.element)
+
+    // Open from Settings -> still exactly one TrafficStatsDialog instance (no duplicate mount).
+    await openPage(wrapper, 'settings')
+    await settle(50)
+    const settingsStatsBtn = wrapper.get('[data-testid="open-traffic-stats"]')
+    ;(settingsStatsBtn.element as HTMLButtonElement).focus()
+    await settingsStatsBtn.trigger('click')
+    await settle(100)
+    expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(1)
+    expect(document.body.querySelectorAll('.modal')).toHaveLength(1)
+
+    press(document, 'Escape')
+    await settle(50)
+    expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(0)
+    expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
+    expect(document.activeElement).toBe(settingsStatsBtn.element)
+
+    // Connect and exercise DnsQueryDialog close & reopen reset through the persistent App.vue host.
+    await openPage(wrapper, 'home')
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+
+    store.openDnsQuery('api.github.com')
+    await flushPromises()
+    const input = document.body.querySelector<HTMLInputElement>('[data-testid="dns-query-name"]')!
+    expect(input.value).toBe('api.github.com')
+    document.body
+      .querySelector('[data-testid="dns-query-form"]')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await settle(200)
+    expect(document.body.querySelector('[data-testid="dns-query-result"]')).not.toBeNull()
+
+    press(document, 'Escape')
+    await settle(50)
+    expect(store.dnsQueryOpen.value).toBe(false)
+
+    // Reopen without prefill: stale result and previous prefill name are cleared, session history remains.
+    store.openDnsQuery()
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="dns-query-result"]')).toBeNull()
+    expect(document.body.querySelector('[data-testid="dns-query-error"]')).toBeNull()
+    expect(document.body.querySelector<HTMLInputElement>('[data-testid="dns-query-name"]')!.value).toBe('')
+    expect(document.body.querySelector('[data-testid="dns-history"]')?.textContent).toContain('api.github.com')
+  })
 })

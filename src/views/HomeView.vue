@@ -10,7 +10,6 @@ import NodePickerModal from '../components/NodePickerModal.vue'
 import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import TrafficChart from '../components/TrafficChart.vue'
-import TrafficStatsDialog from '../components/TrafficStatsDialog.vue'
 import {
   daysLeft,
   delayText,
@@ -1432,7 +1431,6 @@ onBeforeUnmount(() => {
       :compact="compact"
       @close="closeNodePicker"
     />
-    <TrafficStatsDialog v-if="store.trafficStatsOpen.value" @close="store.trafficStatsOpen.value = false" />
   </div>
 </template>
 

@@ -574,6 +574,11 @@ function rowMenuItems(line: LogLine): MenuItem[] {
       })
     }
   }
+  items.push({
+    id: 'traffic-stats',
+    label: tr('查看流量统计'),
+    icon: 'activity',
+  })
   return items
 }
 
@@ -625,6 +630,10 @@ function onRowAction(item: MenuItem, line: LogLine) {
   }
   if (item.id === 'level') {
     filter.value = filter.value === line.level ? 'all' : line.level
+    return
+  }
+  if (item.id === 'traffic-stats') {
+    store.openTrafficStats()
     return
   }
   const extracted = extractLogTarget(line.message)
@@ -1024,6 +1033,14 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
               <Icon name="locate" :size="13" />{{ tr('DNS 查询') }}
             </button>
           </template>
+          <button
+            type="button"
+            class="chip"
+            data-testid="log-detail-traffic-stats"
+            @click="store.openTrafficStats(); detailLine = null"
+          >
+            <Icon name="activity" :size="13" />{{ tr('查看流量统计') }}
+          </button>
         </div>
       </div>
       <template #footer>

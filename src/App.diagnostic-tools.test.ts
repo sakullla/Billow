@@ -671,4 +671,112 @@ describe('Smart connection diagnostics', () => {
     await settle(200)
     expect(setLogLevelSpy).toHaveBeenCalledWith('debug')
   })
+
+  it('T10: opens single-instance TrafficStatsDialog from Connections & Logs menus and hands off stacked focus from Logs detail', async () => {
+    const { wrapper, backend } = await mountApp({ stableConnections: 1 })
+    const origState = backend.state.bind(backend)
+    const sampleLogs: LogLine[] = [
+      { level: 'info', message: 'kernel started cleanly without host target', time_ms: 1_700_000_000_000 },
+      { level: 'error', message: '[TCP] 127.0.0.1:50000 --> api.openai.com:443 match DOMAIN-SUFFIX', time_ms: 1_700_000_001_000 },
+    ]
+    backend.state = async () => ({
+      ...(await origState()),
+      logs: sampleLogs.map((l) => ({ ...l })),
+    })
+
+    await connect(wrapper)
+    await openPage(wrapper, 'connections')
+    await settle(100)
+
+    // 1. Connections desktop context menu opens a single global TrafficStatsDialog.
+    await wrapper.get('[data-testid="connection-row"]').trigger('contextmenu', { clientX: 120, clientY: 160 })
+    await settle(40)
+    const connTrafficItem = body()
+      .findAll('[role="menuitem"]')
+      .find((item) => item.text().includes('查看流量统计'))
+    expect(connTrafficItem, 'connections context menu should include 查看流量统计').toBeTruthy()
+    await connTrafficItem!.trigger('click')
+    await settle(60)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(1)
+
+    await body().find('.modal-head .icon-btn').trigger('click')
+    await settle(40)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(0)
+
+    // 2. Logs desktop row menu opens TrafficStatsDialog even on lines without an extracted domain/IP.
+    await openPage(wrapper, 'logs')
+    await storeOf(wrapper).refresh()
+    await settle(80)
+
+    const firstMoreBtn = wrapper.findAll('[data-testid="log-line-more"]')[0]!
+    ;(firstMoreBtn.element as HTMLButtonElement).focus()
+    await firstMoreBtn.trigger('click')
+    await settle(40)
+    const logTrafficItem = wrapper
+      .findAll('.log-row-menu [role="menuitem"]')
+      .find((item) => item.text().includes('查看流量统计'))
+    expect(logTrafficItem, 'log row menu should include 查看流量统计').toBeTruthy()
+    await logTrafficItem!.trigger('click')
+    await settle(60)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(1)
+
+    await body().find('.modal-head .icon-btn').trigger('click')
+    await settle(40)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(0)
+
+    // 3. Stacked modal transition: Logs detail modal -> TrafficStatsDialog closes detail, keeps shell inert, then restores focus on close.
+    ;(firstMoreBtn.element as HTMLButtonElement).focus()
+    await firstMoreBtn.trigger('click')
+    await settle(40)
+    const detailItem = wrapper
+      .findAll('.log-row-menu [role="menuitem"]')
+      .find((item) => item.text().includes('查看详情'))
+    expect(detailItem).toBeTruthy()
+    await detailItem!.trigger('click')
+    await settle(40)
+    expect(body().find('[data-testid="log-detail-body"]').exists()).toBe(true)
+
+    const detailTrafficBtn = body().find('[data-testid="log-detail-traffic-stats"]')
+    expect(detailTrafficBtn.exists()).toBe(true)
+    await detailTrafficBtn.trigger('click')
+    await settle(60)
+
+    expect(body().find('[data-testid="log-detail-body"]').exists()).toBe(false)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(1)
+    expect(wrapper.find('.shell').attributes('inert')).toBeDefined()
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await settle(60)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(0)
+    expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
+    expect(document.activeElement).toBe(firstMoreBtn.element)
+  })
+
+  it('T10: opens TrafficStatsDialog from mobile Logs detail sheet cleanly', async () => {
+    const { wrapper, backend } = await mountApp({}, 390)
+    const origState = backend.state.bind(backend)
+    backend.state = async () => ({
+      ...(await origState()),
+      logs: [{ level: 'info', message: 'mobile log entry', time_ms: 1_700_000_002_000 }],
+    })
+
+    await openPage(wrapper, 'logs')
+    await storeOf(wrapper).refresh()
+    await settle(80)
+
+    await wrapper.get('.log-line').trigger('click')
+    await settle(40)
+    expect(body().find('[data-testid="log-detail-body"]').exists()).toBe(true)
+
+    await body().get('[data-testid="log-detail-traffic-stats"]').trigger('click')
+    await settle(60)
+    expect(body().find('[data-testid="log-detail-body"]').exists()).toBe(false)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(1)
+    expect(wrapper.find('.shell').attributes('inert')).toBeDefined()
+
+    await body().find('.modal-head .icon-btn').trigger('click')
+    await settle(40)
+    expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(0)
+    expect(wrapper.find('.shell').attributes('inert')).toBeUndefined()
+  })
 })

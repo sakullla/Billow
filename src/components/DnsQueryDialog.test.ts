@@ -335,4 +335,108 @@ describe('DnsQueryDialog', () => {
     wrapper.unmount()
     store.stop()
   })
+
+  it('resets result, failure, inputError and name when open turns false while preserving history', async () => {
+    let shouldFail = false
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => {
+      if (shouldFail) throw new Error('upstream DNS failed')
+      return {
+        name,
+        qtype,
+        status: 0,
+        answers: [{ type: 'A', value: '93.184.216.34', ttl: 60 }],
+        elapsed_ms: 8,
+        error: null,
+      }
+    })
+    const wrapper = mount(DnsQueryDialog, {
+      attachTo: body(),
+      props: { open: true, running: true, query },
+    })
+    await flushPromises()
+
+    await typeName('example.com')
+    await submit()
+    expect(find('[data-testid="dns-query-result"]')).not.toBeNull()
+    expect(body().querySelectorAll('[data-testid="dns-history-item"]')).toHaveLength(1)
+
+    // Close and reopen: previous query result and input value must be cleared, history retained.
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+
+    expect(find('[data-testid="dns-query-result"]')).toBeNull()
+    expect(find('[data-testid="dns-query-error"]')).toBeNull()
+    expect(find('[data-testid="dns-query-input-error"]')).toBeNull()
+    expect((find('[data-testid="dns-query-name"]') as HTMLInputElement).value).toBe('')
+    expect(body().querySelectorAll('[data-testid="dns-history-item"]')).toHaveLength(1)
+
+    // Trigger both a query failure and an input validation error, then close & reopen.
+    shouldFail = true
+    await typeName('broken.example')
+    await submit()
+    expect(find('[data-testid="dns-query-error"]')!.textContent).toContain('upstream DNS failed')
+
+    await typeName('invalid domain')
+    await submit()
+    expect(find('[data-testid="dns-query-input-error"]')!.textContent).toContain('格式无效')
+
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+
+    expect(find('[data-testid="dns-query-error"]')).toBeNull()
+    expect(find('[data-testid="dns-query-input-error"]')).toBeNull()
+    expect(find('[data-testid="dns-query-result"]')).toBeNull()
+
+    wrapper.unmount()
+  })
+
+  it('clears pending state and discards stale in-flight responses after closing', async () => {
+    let resolveSlow!: (value: DnsQueryResult) => void
+    const query = vi.fn(
+      () =>
+        new Promise<DnsQueryResult>((resolve) => {
+          resolveSlow = resolve
+        }),
+    )
+    const wrapper = mount(DnsQueryDialog, {
+      attachTo: body(),
+      props: { open: true, running: true, query },
+    })
+    await flushPromises()
+
+    await typeName('slow.example.com')
+    await submit()
+    const submitBtn = () => find('[data-testid="dns-query-submit"]') as HTMLButtonElement
+    expect(submitBtn().disabled).toBe(true)
+    expect(submitBtn().textContent).toContain('查询中')
+
+    // Closing resets pending and increments generation.
+    await wrapper.setProps({ open: false })
+    await flushPromises()
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+
+    expect(submitBtn().disabled).toBe(false)
+    expect(submitBtn().textContent).toContain('查询')
+
+    // Late arrival from the pre-close request must not repopulate the reopened dialog.
+    resolveSlow({
+      name: 'slow.example.com',
+      qtype: 'A',
+      status: 0,
+      answers: [{ type: 'A', value: '198.51.100.1', ttl: 30 }],
+      elapsed_ms: 420,
+      error: null,
+    })
+    await flushPromises()
+
+    expect(find('[data-testid="dns-query-result"]')).toBeNull()
+    expect(find('[data-testid="dns-query-error"]')).toBeNull()
+
+    wrapper.unmount()
+  })
 })

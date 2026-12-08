@@ -65,10 +65,29 @@ const prefillSource = computed(() => {
   return raw.trim()
 })
 
+function resetTransientState() {
+  generation += 1
+  pending.value = false
+  inputError.value = null
+  result.value = null
+  failure.value = null
+  copied.value = false
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+}
+
 watch(
   [() => props.open, prefillSource],
-  ([open, prefill]) => {
-    if (!open) return
+  ([open, prefill], prev) => {
+    if (!open) {
+      if (prev?.[0]) {
+        resetTransientState()
+        name.value = ''
+      }
+      return
+    }
     if (prefill) {
       name.value = prefill
       inputError.value = null
@@ -207,6 +226,7 @@ function setType(value: string | number) {
 }
 
 onBeforeUnmount(() => {
+  generation += 1
   if (copyTimer) {
     clearTimeout(copyTimer)
     copyTimer = null

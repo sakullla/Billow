@@ -2,7 +2,6 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
-import TrafficStatsDialog from '../components/TrafficStatsDialog.vue'
 import { highlightTokens } from '../lib/search'
 import {
   categoryOf,
@@ -618,7 +617,6 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         />
       </div>
     </template>
-    <TrafficStatsDialog v-if="store.trafficStatsOpen.value" @close="store.trafficStatsOpen.value = false" />
   </div>
 
   <!-- ───────── Desktop: clean single-column header + sticky top tabs ───────── -->
@@ -747,7 +745,6 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         />
       </template>
     </div>
-    <TrafficStatsDialog v-if="store.trafficStatsOpen.value" @close="store.trafficStatsOpen.value = false" />
   </div>
 </template>
 
