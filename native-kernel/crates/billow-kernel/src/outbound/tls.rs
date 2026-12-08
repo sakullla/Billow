@@ -9,9 +9,14 @@
 //! The anchors are built once per kernel ([`ClientTls`]) and passed to every
 //! outbound dial, so two kernels in one process (tests, a host that switches
 //! configurations) cannot inherit each other's private authorities.
+//!
+//! Reading the platform store is slow (about 50 ms on macOS, which walks the
+//! keychain trust settings). It is read once per process on a background
+//! thread, and a kernel merges it with its own anchors on the first TLS use,
+//! so neither a start nor a reload waits for it before listening.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{EchMode, WebPkiServerVerifier};
@@ -72,18 +77,20 @@ fn provider_for(fingerprint: Option<&str>) -> Arc<CryptoProvider> {
 /// platform store is not re-read on every dial.
 #[derive(Debug, Clone)]
 pub struct ClientTls {
-    roots: Arc<RootCertStore>,
+    /// Platform anchors plus `own`, built on first use and shared by clones.
+    roots: Arc<OnceLock<Arc<RootCertStore>>>,
+    /// The configuration's anchors that parsed as trust anchors.
+    own: Arc<RootCertStore>,
     extra: usize,
     #[cfg(target_os = "ios")]
     extra_der: Vec<CertificateDer<'static>>,
 }
 
-impl ClientTls {
-    pub(super) fn trust_store(&self) -> &Arc<RootCertStore> {
-        &self.roots
-    }
+/// Platform trust anchors, read once per process.
+static PLATFORM_ROOTS: OnceLock<RootCertStore> = OnceLock::new();
 
-    pub fn new(extra: &[rustls_pki_types::CertificateDer<'static>]) -> ClientTls {
+fn platform_roots() -> &'static RootCertStore {
+    PLATFORM_ROOTS.get_or_init(|| {
         let mut store = RootCertStore::empty();
         #[cfg(not(target_os = "ios"))]
         {
@@ -100,12 +107,45 @@ impl ClientTls {
                 }
             }
         }
-        let before = store.len();
-        let _ = store.add_parsable_certificates(extra.to_vec());
-        let extra_count = store.len() - before;
+        store
+    })
+}
+
+/// Start reading the platform store without blocking the caller.
+fn prefetch_platform_roots() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if cfg!(target_os = "ios") {
+        return;
+    }
+    STARTED.call_once(|| {
+        if PLATFORM_ROOTS.get().is_none() {
+            // A failed spawn only means the first TLS use reads the store.
+            let _ = std::thread::Builder::new()
+                .name("billow-tls-roots".into())
+                .spawn(|| {
+                    platform_roots();
+                });
+        }
+    });
+}
+
+impl ClientTls {
+    pub(super) fn trust_store(&self) -> &Arc<RootCertStore> {
+        self.roots.get_or_init(|| {
+            let mut store = platform_roots().clone();
+            store.roots.extend(self.own.roots.iter().cloned());
+            Arc::new(store)
+        })
+    }
+
+    pub fn new(extra: &[rustls_pki_types::CertificateDer<'static>]) -> ClientTls {
+        prefetch_platform_roots();
+        let mut own = RootCertStore::empty();
+        let _ = own.add_parsable_certificates(extra.to_vec());
         ClientTls {
-            roots: Arc::new(store),
-            extra: extra_count,
+            roots: Arc::new(OnceLock::new()),
+            extra: own.len(),
+            own: Arc::new(own),
             #[cfg(target_os = "ios")]
             extra_der: extra.to_vec(),
         }
@@ -123,7 +163,7 @@ impl ClientTls {
         }
         #[cfg(not(target_os = "ios"))]
         {
-            Ok(WebPkiServerVerifier::builder_with_provider(self.roots.clone(), provider)
+            Ok(WebPkiServerVerifier::builder_with_provider(self.trust_store().clone(), provider)
                 .build().map_err(io::Error::other)?)
         }
     }
@@ -134,7 +174,7 @@ impl ClientTls {
     }
 
     pub fn roots(&self) -> &RootCertStore {
-        &self.roots
+        self.trust_store()
     }
 }
 

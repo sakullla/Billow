@@ -1383,6 +1383,14 @@ fn tls_roots_are_loaded_and_unknown_tls_keys_fail() {
     );
     let loaded = load_config(&yaml, "test.yaml").unwrap();
     assert_eq!(loaded.config.tls_roots.len(), 1);
+    // The platform store is merged on first use. The kernel's own anchor is
+    // counted at once and is part of the merged store every clone shares.
+    let tls = billow_kernel::outbound::tls::ClientTls::new(&loaded.config.tls_roots);
+    assert_eq!(tls.extra_roots(), 1);
+    let clone = tls.clone();
+    let plain = billow_kernel::outbound::tls::ClientTls::new(&[]);
+    assert_eq!(tls.roots().len(), plain.roots().len() + 1);
+    assert!(std::ptr::eq(tls.roots(), clone.roots()));
     assert!(loaded.warnings.iter().any(|warning| warning.contains("custom-certifactes[0]")));
     assert!(loaded.warnings.iter().any(|warning| warning.contains("custom-certifactes[1]")));
     assert!(err_tag("tls: {custom-certifactes: [{bad: shape}]}\n").contains("tls.custom-certifactes[0]"));
