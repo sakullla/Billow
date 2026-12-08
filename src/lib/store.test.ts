@@ -1440,10 +1440,11 @@ describe('T2 decoupled node tests, exit IP signature, settings catalog/save, and
     emitNodeTest({ node: '日本 01', delay: 32, failed: false, tested: 1, total: 5, run_id: 2 })
     expect(store.testResults.value['日本 01']).toEqual({ delay: 32, failed: false })
 
-    // Resolving cancelled Run 1 does NOT clobber active Run 2.
+    // Resolving cancelled Run 1 does NOT clobber active Run 2 (including its busy flag).
     run1Gate.resolve({ ...store.snapshot.value, nodes_error: 'stale error from run 1' })
     expect(await run1).toBeUndefined()
     expect(store.testing.value).toBe(true)
+    expect(store.busy.testAll).toBe(true)
     expect(store.snapshot.value.nodes_error).toBeNull()
 
     // Disconnecting mid-test invalidates Run 2, cancels on backend, and discards Run 2's late resolution.
@@ -1456,6 +1457,88 @@ describe('T2 decoupled node tests, exit IP signature, settings catalog/save, and
     run2Gate.resolve({ ...store.snapshot.value, connected: true })
     expect(await run2).toBeUndefined()
     expect(store.connected.value).toBe(false)
+  })
+
+  it('retires late run_id=1 events after cancel-before-first-event and supersedes stale run_id when run_id=2 arrives', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    let emitNodeTest!: (event: NodeTestEvent) => void
+    vi.spyOn(backend, 'onNodeTest').mockImplementation(async (handler) => {
+      emitNodeTest = handler
+      return () => {}
+    })
+    await store.start()
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    // Scenario A: cancel Run 1 before any event arrives, then a late run_id=1 event arrives while idle.
+    const run1Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(run1Gate.promise)
+    vi.spyOn(backend, 'cancelNodeTest').mockResolvedValue(true)
+
+    const run1 = store.testAll()
+    await flushPromises()
+    expect(await store.cancelNodeTest()).toBe(true)
+    expect(store.testing.value).toBe(false)
+
+    // Late run_id=1 event while idle advances retiredRunId and is ignored.
+    emitNodeTest({ node: '香港 01', delay: 888, failed: false, tested: 1, total: 5, run_id: 1 })
+    expect(store.testResults.value).toEqual({})
+
+    // Start Run 2: further late run_id=1 events are rejected immediately, while run_id=2 events apply.
+    const run2Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(run2Gate.promise)
+    const run2 = store.testAll()
+    await flushPromises()
+    emitNodeTest({ node: '香港 02', delay: 777, failed: false, tested: 2, total: 5, run_id: 1 })
+    expect(store.testResults.value['香港 02']).toBeUndefined()
+    emitNodeTest({ node: '日本 01', delay: 28, failed: false, tested: 1, total: 5, run_id: 2 })
+    expect(store.testResults.value['日本 01']).toEqual({ delay: 28, failed: false })
+    expect(store.busy.testAll).toBe(true)
+
+    // Settling cancelled Run 1 leaves Run 2 active and busy.
+    run1Gate.resolve(store.snapshot.value)
+    expect(await run1).toBeUndefined()
+    expect(store.busy.testAll).toBe(true)
+
+    run2Gate.resolve(store.snapshot.value)
+    await run2
+    expect(store.busy.testAll).toBeUndefined()
+
+    // Scenario B: cancel Run 3 before first event, start Run 4 immediately before any idle event,
+    // late run_id=3 arrives first and is superseded & cleared once run_id=4 arrives.
+    const run3Gate = deferred<Snapshot>()
+    const run4Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll')
+      .mockReturnValueOnce(run3Gate.promise)
+      .mockReturnValueOnce(run4Gate.promise)
+
+    const run3 = store.testAll()
+    await flushPromises()
+    expect(await store.cancelNodeTest()).toBe(true)
+
+    const run4 = store.testAll()
+    await flushPromises()
+    emitNodeTest({ node: '美国 01', delay: 666, failed: false, tested: 1, total: 5, run_id: 3 })
+    expect(store.testResults.value['美国 01']).toEqual({ delay: 666, failed: false })
+
+    // Real Run 4 event (run_id=4 > 3) retires run_id=3, clears stale run_id=3 results, and records run_id=4.
+    emitNodeTest({ node: '新加坡 01', delay: 41, failed: false, tested: 1, total: 5, run_id: 4 })
+    expect(store.testResults.value).toEqual({ '新加坡 01': { delay: 41, failed: false } })
+
+    // Any subsequent late run_id=3 event is rejected.
+    emitNodeTest({ node: '美国 02', delay: 555, failed: false, tested: 2, total: 5, run_id: 3 })
+    expect(store.testResults.value['美国 02']).toBeUndefined()
+
+    run3Gate.resolve(store.snapshot.value)
+    expect(await run3).toBeUndefined()
+    expect(store.busy.testAll).toBe(true)
+
+    run4Gate.resolve(store.snapshot.value)
+    await run4
+    expect(store.testing.value).toBe(false)
+    expect(store.busy.testAll).toBeUndefined()
   })
 
   it('retests only failed nodes globally or for one group via demo backend and cancels on profile switch', async () => {

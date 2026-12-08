@@ -1029,11 +1029,23 @@ export function createStore(backend: Backend) {
 
   /** `node-test` progress: every finished node is kept so rows paint 超时/延迟 before the next snapshot. */
   function recordNodeTest(event: NodeTestEvent) {
-    if (!activeTest.value || testProfileId !== snapshot.value.active_id) return
+    if (!activeTest.value || testProfileId !== snapshot.value.active_id) {
+      if (typeof event.run_id === 'number') {
+        retiredRunId = Math.max(retiredRunId, event.run_id)
+      }
+      return
+    }
     if (typeof event.run_id === 'number') {
       if (event.run_id <= retiredRunId) return
-      if (activeTestRunId === null) activeTestRunId = event.run_id
-      else if (event.run_id !== activeTestRunId) return
+      if (activeTestRunId === null) {
+        activeTestRunId = event.run_id
+      } else if (event.run_id < activeTestRunId) {
+        return
+      } else if (event.run_id > activeTestRunId) {
+        retiredRunId = Math.max(retiredRunId, activeTestRunId)
+        activeTestRunId = event.run_id
+        testResults.value = {}
+      }
     }
     if (event.node) {
       pendingTests.value.delete(event.node)
@@ -1140,8 +1152,8 @@ export function createStore(backend: Backend) {
           retiredRunId = Math.max(retiredRunId, activeTestRunId)
           activeTestRunId = null
         }
+        delete busy[key]
       }
-      delete busy[key]
     }
   }
 
