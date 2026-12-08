@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
@@ -36,8 +36,8 @@ const PROXY_MODES = computed<{ id: SystemProxyMode; label: string }[]>(() => [
   { id: 'pac', label: 'PAC' },
 ])
 
-function saveProxy(patch: Partial<SystemProxySettings>) {
-  return save({ system_proxy: { ...proxy.value, ...patch } })
+function saveProxy(patch: Partial<SystemProxySettings>, options?: { quiet?: boolean }) {
+  return save({ system_proxy: { ...proxy.value, ...patch } }, options)
 }
 
 const statusText = computed(() => {
@@ -47,17 +47,34 @@ const statusText = computed(() => {
     : tr('已开启，连接后生效')
 })
 
-// ── 代理主机: a single field, saved when it loses focus or on Enter.
+// ── 代理主机: saved on blur, Enter, or pane unmount with inline validation.
 const host = ref(proxy.value.host)
 const hostFocused = ref(false)
+const hostError = ref<string | null>(null)
+const VALID_PROXY_HOST = /^[A-Za-z0-9._:[\]-]+$/
 watch(() => proxy.value.host, (value) => {
-  if (!hostFocused.value) host.value = value
+  if (!hostFocused.value && !hostError.value) host.value = value
 })
-function commitHost() {
-  const value = host.value.trim()
-  host.value = value
-  if (value !== proxy.value.host) void saveProxy({ host: value })
+const hostDirty = computed(() => host.value.trim() !== proxy.value.host)
+function onHostInput() {
+  if (hostError.value) hostError.value = null
 }
+function commitHost(unmounting = false) {
+  hostFocused.value = false
+  const value = host.value.trim()
+  if (value && (!VALID_PROXY_HOST.test(value) || value.includes('://'))) {
+    const msg = tr('代理主机格式无效，请填写 IP 或主机名，例如 127.0.0.1')
+    hostError.value = msg
+    if (unmounting) store.toast(msg, 'error')
+    return
+  }
+  hostError.value = null
+  host.value = value
+  if (value !== proxy.value.host) void saveProxy({ host: value }, { quiet: false })
+}
+onBeforeUnmount(() => {
+  if (hostDirty.value) commitHost(true)
+})
 
 // ── PAC script editor
 const pacOpen = ref(false)
@@ -239,17 +256,36 @@ const uwpOpen = ref(false)
         @open="openPac"
       />
       <SettingsRow :title="tr('代理主机')" :description="tr('一般无需修改；留空使用 127.0.0.1')" setting="proxy-host">
-        <input
-          v-model="host"
-          class="input sm mono srow-input"
-          placeholder="127.0.0.1"
-          spellcheck="false"
-          :aria-label="tr('代理主机')"
-          data-testid="proxy-host-input"
-          @focus="hostFocused = true"
-          @blur="hostFocused = false; commitHost()"
-          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-        />
+        <template #below>
+          <span v-if="hostError" id="proxy-host-error" class="field-error small" role="alert" data-testid="proxy-host-error">
+            <Icon name="alert" :size="13" /><span>{{ hostError }}</span>
+          </span>
+        </template>
+        <div class="inline-field">
+          <input
+            v-model="host"
+            class="input sm mono srow-input"
+            placeholder="127.0.0.1"
+            spellcheck="false"
+            :aria-label="tr('代理主机')"
+            :aria-invalid="hostError ? 'true' : undefined"
+            :aria-describedby="hostError ? 'proxy-host-error' : undefined"
+            data-testid="proxy-host-input"
+            @focus="hostFocused = true"
+            @input="onHostInput"
+            @blur="commitHost()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+          />
+          <button
+            v-if="hostDirty || hostError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-proxy-host"
+            @mousedown.prevent
+            @click="commitHost()"
+          >{{ tr('保存') }}</button>
+        </div>
       </SettingsRow>
     </SettingsSection>
 
@@ -281,7 +317,7 @@ const uwpOpen = ref(false)
     </div>
 
     <EditorDialog
-      v-if="pacOpen"
+      :open="pacOpen"
       :title="tr('PAC 脚本')"
       wide
       :dirty="pacDraft.trim() !== (proxy.pac_script || DEFAULT_PAC_SCRIPT).trim()"
@@ -305,7 +341,7 @@ const uwpOpen = ref(false)
     </EditorDialog>
 
     <EditorDialog
-      v-if="bypassOpen"
+      :open="bypassOpen"
       :title="tr('代理绕过列表')"
       :subtitle="tr('遵循系统代理的应用访问这些地址时直接连接，不经过内核')"
       :dirty="bypassDirty"
@@ -381,13 +417,13 @@ const uwpOpen = ref(false)
       </div>
     </EditorDialog>
 
-    <Modal v-if="confirmReset" :title="tr('恢复系统代理默认设置')" @close="confirmReset = false">
+    <Modal :open="confirmReset" :title="tr('恢复系统代理默认设置')" @close="confirmReset = false">
       <p class="small">{{ tr('代理主机、代理模式、PAC 脚本和绕过列表都会恢复为默认值。系统代理的开关状态不变。') }}</p>
       <template #footer>
         <button type="button" class="btn ghost" @click="confirmReset = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn primary" data-testid="confirm-reset-proxy" @click="resetProxy">{{ tr('恢复默认') }}</button>
+        <button type="button" class="btn danger" data-testid="confirm-reset-proxy" @click="resetProxy">{{ tr('恢复默认') }}</button>
       </template>
     </Modal>
-    <UwpLoopbackDialog v-if="uwpOpen" @close="uwpOpen = false" />
+    <UwpLoopbackDialog :open="uwpOpen" @close="uwpOpen = false" />
   </div>
 </template>

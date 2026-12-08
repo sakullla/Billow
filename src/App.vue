@@ -9,6 +9,7 @@ import BrandMark from './components/BrandMark.vue'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
+import TrafficStatsDialog from './components/TrafficStatsDialog.vue'
 import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { looksLikeCustomNodeInput } from './lib/links'
@@ -207,14 +208,38 @@ function onNativeScheme(dark: boolean) {
 
 // Add-profile dialog
 const addTab = ref<'url' | 'file'>('url')
+const addTabUrlBtn = ref<HTMLButtonElement | null>(null)
+const addTabFileBtn = ref<HTMLButtonElement | null>(null)
 const addModalSubtitle = computed(() => tr('支持订阅链接（含 billow:// / clash://）、节点分享链接列表与 Clash / Mihomo YAML 文件'))
 const url = ref('')
 const dragging = ref(false)
 const addErrorCleared = ref(true)
 const qrBusy = ref(false)
 const qrError = ref<string | null>(null)
+const installBusy = ref(false)
 const paletteOpen = ref(false)
 const helpOpen = ref(false)
+
+function onAddTabKeydown(event: KeyboardEvent) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+  event.preventDefault()
+  const next: 'url' | 'file' =
+    event.key === 'Home' ? 'url' : event.key === 'End' ? 'file' : addTab.value === 'url' ? 'file' : 'url'
+  addTab.value = next
+  void nextTick(() => {
+    ;(next === 'url' ? addTabUrlBtn.value : addTabFileBtn.value)?.focus({ preventScroll: true })
+  })
+}
+
+async function onConfirmInstall() {
+  if (installBusy.value) return
+  installBusy.value = true
+  try {
+    await store.confirmInstall()
+  } finally {
+    installBusy.value = false
+  }
+}
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const sidebarKey = shortcutKeyLabel(getShortcut('sidebar').combo)
 const nativeQrAvailable = ref(canScanNativeQr())
@@ -489,6 +514,7 @@ const isAndroid = computed(() => store.isAndroid.value)
 watch(
   [compact, store.isIos, store.isAndroid],
   ([small, ios, android]) => {
+    document.documentElement.classList.toggle('compact', small)
     document.documentElement.toggleAttribute('data-ios', ios)
     document.documentElement.toggleAttribute('data-ios-compact', small && ios)
     document.documentElement.toggleAttribute('data-mobile-gestures', small || ios || android)
@@ -603,7 +629,7 @@ function onPaletteAction(id: string) {
     case 'dns-query':
       // Opens after the palette has released focus, like the shortcut sheet.
       void nextTick(() => {
-        store.dnsQueryOpen.value = true
+        store.openDnsQuery()
       })
       break
     case 'open-shortcuts':
@@ -641,11 +667,12 @@ function clearSearch() {
   element.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
+const paletteCombo = getShortcut('palette').combo
 useHotkeys(
   shortcutBindings(
     {
       palette: () => {
-        paletteOpen.value = true
+        paletteOpen.value = !paletteOpen.value
       },
       sidebar: () => {
         if (!compact.value) toggleSidebar()
@@ -665,7 +692,14 @@ useHotkeys(
         return combo ? [{ combo, handler: () => store.go(page.id), allowInInput: true }] : []
       }),
     )
-    .map((binding) => ({ ...binding, when: () => !layerOpen() })),
+    .map((binding) => ({
+      ...binding,
+      allowInOverlay: binding.combo === paletteCombo,
+      when:
+        binding.combo === paletteCombo
+          ? () => !layerOpen() || (paletteOpen.value && layerDepth() === 1)
+          : () => !layerOpen(),
+    })),
 )
 
 // ── Scroll memory (R25) ──
@@ -680,7 +714,9 @@ function onMainScroll() {
 function scrollMainToTop(smooth = true) {
   const main = mainEl.value
   if (!main || main.scrollTop <= 0) return
-  if (smooth && typeof main.scrollTo === 'function') {
+  const reduceMotion =
+    typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+  if (smooth && !reduceMotion && typeof main.scrollTo === 'function') {
     main.scrollTo({ top: 0, behavior: 'smooth' })
   } else {
     main.scrollTop = 0
@@ -723,12 +759,10 @@ let lastWidth = width.value
 function onResize() {
   const nextWidth = props.width ?? window.innerWidth
   if (props.width == null) width.value = nextWidth
-  // Only width changes invalidate saved offsets. Android soft-keyboard resizes
-  // change height alone and must keep the current scroll position (R25).
+  // Width changes invalidate saved offsets of inactive pages while preserving the active scroll position.
   if (nextWidth === lastWidth) return
   lastWidth = nextWidth
   scrollPositions.clear()
-  if (mainEl.value) mainEl.value.scrollTop = 0
 }
 
 // ── Android back bridge (R30) ──
@@ -972,6 +1006,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('billow-ios-back', onIosBack)
   window.removeEventListener('billow-ios-back-progress', onIosBackProgress)
   window.removeEventListener('billow-ios-back-cancel', onIosBackCancel)
+  document.documentElement.classList.remove('compact')
   document.documentElement.removeAttribute('data-mobile-gestures')
   document.documentElement.removeAttribute('data-ios')
   document.documentElement.removeAttribute('data-ios-compact')
@@ -1242,10 +1277,25 @@ defineExpose({ store })
         </span>
         <span class="tab-label">{{ item.label }}</span>
       </button>
+      <button
+        v-if="!isAndroid && !store.isIos.value"
+        type="button"
+        class="tab tab-palette"
+        :aria-label="tr('搜索与命令')"
+        :title="tr('搜索与命令 ({0})', { 0: paletteKey })"
+        data-testid="open-palette"
+        @click="paletteOpen = true"
+      >
+        <span class="tab-icon-wrap">
+          <Icon name="search" :size="20" :stroke="1.9" />
+        </span>
+        <span class="tab-label">{{ tr('命令') }}</span>
+      </button>
     </nav>
 
     <CommandPalette
       :open="paletteOpen"
+      :compact="compact"
       :packet-tunnel="store.snapshot.value.packet_tunnel"
       :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
       :connected="store.connected.value"
@@ -1270,11 +1320,16 @@ defineExpose({ store })
     <ConfigViewer v-if="store.configView.value" />
 
     <DnsQueryDialog
-      v-if="store.dnsQueryOpen.value"
+      :open="store.dnsQueryOpen.value"
       :running="snap.kernel_running"
       :query="store.dnsQuery"
       :compact="compact"
       @close="store.dnsQueryOpen.value = false"
+    />
+
+    <TrafficStatsDialog
+      v-if="store.trafficStatsOpen.value"
+      @close="store.trafficStatsOpen.value = false"
     />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">
@@ -1304,10 +1359,26 @@ defineExpose({ store })
         @drop.prevent="onDrop"
         @paste="onAddPaste"
       >
-        <div class="tabs-inline" role="tablist">
-          <button type="button" role="tab" :class="{ active: addTab === 'url' }" :aria-selected="addTab === 'url'" @click="addTab = 'url'">
+        <div class="tabs-inline" role="tablist" @keydown="onAddTabKeydown">
+          <button
+            ref="addTabUrlBtn"
+            type="button"
+            role="tab"
+            :tabindex="addTab === 'url' ? 0 : -1"
+            :class="{ active: addTab === 'url' }"
+            :aria-selected="addTab === 'url'"
+            @click="addTab = 'url'"
+          >
             <Icon name="link" :size="16" /> {{ tr('订阅链接') }} </button>
-          <button type="button" role="tab" :class="{ active: addTab === 'file' }" :aria-selected="addTab === 'file'" @click="addTab = 'file'">
+          <button
+            ref="addTabFileBtn"
+            type="button"
+            role="tab"
+            :tabindex="addTab === 'file' ? 0 : -1"
+            :class="{ active: addTab === 'file' }"
+            :aria-selected="addTab === 'file'"
+            @click="addTab = 'file'"
+          >
             <Icon name="file" :size="16" /> {{ tr('本地文件') }} </button>
         </div>
         <div class="add-qr-actions" data-testid="add-qr-actions">
@@ -1330,7 +1401,7 @@ defineExpose({ store })
             <input
               type="file"
               accept="image/*"
-              hidden
+              class="sr-only"
               :disabled="qrBusy"
               data-testid="add-qr-file"
               @change="onAddQrFile"
@@ -1412,14 +1483,20 @@ defineExpose({ store })
             <Icon name="download" :size="28" />
             <strong>{{ compact ? tr('选择 YAML 配置文件') : tr('拖入 YAML 配置文件') }}</strong>
             <span class="muted small">{{ compact ? tr('支持 .yaml / .yml / .txt 文件') : tr('或点击选择文件') }}</span>
-            <input type="file" accept=".yaml,.yml,.txt,text/yaml" hidden @change="onFile" />
+            <input type="file" accept=".yaml,.yml,.txt,text/yaml" class="sr-only" @change="onFile" />
           </label>
-          <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ snap.input_error }}</p>
+          <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ tr(snap.input_error) }}</p>
         </div>
       </div>
     </Modal>
 
-    <Modal :open="Boolean(snap.pending_url)" :title="tr('导入订阅')" :subtitle="tr('来自外部链接的订阅，确认后才会添加')" @close="store.cancelInstall()">
+    <Modal
+      :open="Boolean(snap.pending_url)"
+      :title="tr('导入订阅')"
+      :subtitle="tr('来自外部链接的订阅，确认后才会添加')"
+      :before-close="() => !installBusy"
+      @close="store.cancelInstall()"
+    >
       <div class="stack-sm">
         <div v-if="snap.pending_name" class="field" data-testid="pending-install-name">
           <span class="muted small">{{ tr('配置名称') }}</span>
@@ -1429,40 +1506,58 @@ defineExpose({ store })
         <p v-if="snap.input_error" class="field-error small" role="alert" data-testid="pending-install-error">{{ tr(snap.input_error) }}</p>
       </div>
       <template #footer>
-        <button type="button" class="btn ghost" data-testid="cancel-install" @click="store.cancelInstall()">{{ tr('取消') }}</button>
-        <button type="button" class="btn primary" data-testid="confirm-install" @click="store.confirmInstall()">{{ tr('添加') }}</button>
+        <button type="button" class="btn ghost" :disabled="installBusy" data-testid="cancel-install" @click="store.cancelInstall()">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="installBusy"
+          :aria-busy="installBusy || undefined"
+          data-testid="confirm-install"
+          @click="onConfirmInstall"
+        >
+          <span v-if="installBusy" class="spinner sm" aria-hidden="true" /> {{ tr('添加') }}
+        </button>
       </template>
     </Modal>
+  </div>
 
-    <div class="toasts" aria-live="polite">
-      <TransitionGroup name="toast">
-        <div
-          v-for="item in store.toasts.value"
-          :key="item.id"
-          class="toast"
-          :class="[item.tone, { 'has-action': Boolean(item.action) }]"
-          :role="item.tone === 'error' ? 'alert' : 'status'"
-          :title="tr('点击关闭')"
-          @mouseenter="store.pauseToast(item.id)"
-          @mouseleave="onToastMouseLeave(item.id, $event)"
-          @focusin="store.pauseToast(item.id)"
-          @focusout="onToastFocusOut(item.id, $event)"
-          @click="store.dismissToast(item.id)"
+  <div class="toasts" data-toast-layer aria-live="polite">
+    <TransitionGroup name="toast">
+      <div
+        v-for="item in store.toasts.value"
+        :key="item.id"
+        class="toast"
+        :class="[item.tone, { 'has-action': Boolean(item.action) }]"
+        :role="item.tone === 'error' ? 'alert' : 'status'"
+        :title="tr('点击关闭')"
+        @mouseenter="store.pauseToast(item.id)"
+        @mouseleave="onToastMouseLeave(item.id, $event)"
+        @focusin="store.pauseToast(item.id)"
+        @focusout="onToastFocusOut(item.id, $event)"
+        @click="store.dismissToast(item.id)"
+      >
+        <Icon :name="item.tone === 'error' ? 'alert' : item.tone === 'success' ? 'check' : 'info'" :size="16" />
+        <span class="grow">{{ item.text }}</span>
+        <button
+          v-if="item.action"
+          type="button"
+          class="toast-action"
+          data-testid="toast-action"
+          @click.stop="runToastAction(item)"
         >
-          <Icon :name="item.tone === 'error' ? 'alert' : item.tone === 'success' ? 'check' : 'info'" :size="16" />
-          <span class="grow">{{ item.text }}</span>
-          <button
-            v-if="item.action"
-            type="button"
-            class="toast-action"
-            data-testid="toast-action"
-            @click.stop="runToastAction(item)"
-          >
-            {{ item.action.label }}
-          </button>
-        </div>
-      </TransitionGroup>
-    </div>
+          {{ item.action.label }}
+        </button>
+        <button
+          type="button"
+          class="toast-close"
+          :aria-label="tr('关闭')"
+          data-testid="toast-close"
+          @click.stop="store.dismissToast(item.id)"
+        >
+          <Icon name="x" :size="14" />
+        </button>
+      </div>
+    </TransitionGroup>
   </div>
 </template>
 

@@ -5,6 +5,7 @@ import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
 import {
+  collectFailedNodeNames,
   getGroupFavorites,
   isFavoriteNode as isFavoriteNodeInMap,
   loadFavoriteNodes,
@@ -271,6 +272,80 @@ function reuseEqual<T>(previous: T, incoming: T): T {
   return previous === incoming || JSON.stringify(previous) === JSON.stringify(incoming) ? previous : incoming
 }
 
+function normalizeDnsPrefill(raw?: string): string | null {
+  if (typeof raw !== 'string') return null
+  let text = raw.trim()
+  if (!text) return null
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+    try {
+      text = new URL(text).hostname
+    } catch {
+      /* keep raw input if URL parsing fails */
+    }
+  } else if (!text.startsWith('[') && /^[^:\s]+:\d+$/.test(text)) {
+    text = text.slice(0, text.lastIndexOf(':'))
+  }
+  text = text.replace(/\.$/, '').trim()
+  return text || null
+}
+
+/**
+ * Resolve the primary exit group's active forwarding chain (following nested
+ * policy groups and `dialer_proxy` hops with cycle protection) so `exitIpSignature`
+ * ignores unrelated secondary proxy groups (R4).
+ */
+function resolvePrimaryExitChain(groups: readonly NodeGroup[], mode: Mode | null): string {
+  if (groups.length === 0) return ''
+  if (mode === 'direct') return 'DIRECT'
+  const byName = new Map(groups.map((group) => [group.name, group]))
+  let root: NodeGroup | undefined
+  if (mode === 'global') {
+    root = byName.get('GLOBAL')
+  }
+  if (!root) {
+    const visible = groups.filter((group) => !group.hidden && (mode === 'global' || group.name !== 'GLOBAL'))
+    const manual = visible.filter((group) => group.kind === 'manual')
+    root =
+      manual.find((group) => Boolean(group.now)) ??
+      manual[0] ??
+      visible.find((group) => Boolean(group.now)) ??
+      visible[0] ??
+      groups[0]
+  }
+  if (!root) return ''
+
+  const visitedGroups = new Set<string>()
+  const visitedNodes = new Set<string>()
+  const steps: string[] = []
+  let currentGroup: NodeGroup | undefined = root
+  while (currentGroup && !visitedGroups.has(currentGroup.name)) {
+    visitedGroups.add(currentGroup.name)
+    const target = currentGroup.now
+    steps.push(`${currentGroup.name}=${target}|${currentGroup.fixed ?? ''}`)
+    if (!target) break
+    const nextGroup = byName.get(target)
+    if (nextGroup) {
+      currentGroup = nextGroup
+      continue
+    }
+    if (!visitedNodes.has(target)) {
+      visitedNodes.add(target)
+      const leaf = currentGroup.nodes.find((node) => node.name === target)
+      const dialer = leaf?.dialer_proxy?.trim()
+      if (dialer) {
+        steps.push(`via:${dialer}`)
+        const dialerGroup = byName.get(dialer)
+        if (dialerGroup) {
+          currentGroup = dialerGroup
+          continue
+        }
+      }
+    }
+    break
+  }
+  return steps.join('>')
+}
+
 export function createStore(backend: Backend) {
   // Backend snapshots are replaced as a whole; large lists need no deep proxies.
   const nativeSnapshot = shallowRef<Snapshot>(emptySnapshot())
@@ -312,8 +387,10 @@ export function createStore(backend: Backend) {
   const overrideRequest = ref<{ id: string; append: string } | null>(null)
   /** Custom node input handed off from the global add-profile dialog to ProfilesView (R4). */
   const customNodeImportRequest = ref<string | null>(null)
-  /** The DNS query dialog, opened from the DNS settings tab or the palette (R31). */
+  /** The DNS query dialog, opened from settings, palette, connections, or logs (R31, R7). */
   const dnsQueryOpen = ref(false)
+  /** Optional prefilled domain handed to DnsQueryDialog when opened via `openDnsQuery(domain)` (R7). */
+  const dnsQueryPrefill = ref<string | null>(null)
   /** Bounded session-only DNS query history (R8, R10); never persisted to disk. */
   const dnsQueryHistory = ref<DnsHistoryItem[]>([])
   /** Per-group favorited node names synchronized across ProxiesView and NodePickerModal (R6). */
@@ -364,12 +441,16 @@ export function createStore(backend: Backend) {
   const testResults = ref<Record<string, NodeTestResult>>({})
   /** Local completion time per node, so "测速 …" only appears after a real test (R26). */
   const testTimes = ref<Record<string, number>>({})
-  /** `已测/总数` for the running or just-finished test-all; zeroed when the target changes. */
+  /** `已测/总数` for the running or just-finished test; zeroed when the target changes. */
   const testProgress = ref<{ tested: number; total: number }>({ tested: 0, total: 0 })
-  const activeTest = ref<{ kind: 'all' | 'group' | 'node'; group?: string } | null>(null)
+  const activeTest = ref<{ kind: 'all' | 'group' | 'node' | 'failed'; group?: string } | null>(null)
   const testing = computed(() => activeTest.value !== null)
   const pendingTests = ref<Set<string>>(new Set())
   let testProfileId: string | null = null
+  let testEpoch = 0
+  let activeTestRunId: number | null = null
+  let retiredRunId = 0
+  let activeTestKey: string | null = null
 
   /** Card-level update feedback and the batch counters, kept here so a page switch keeps them. */
   const profileUpdates = reactive<Record<string, ProfileUpdateState>>({})
@@ -430,15 +511,14 @@ export function createStore(backend: Backend) {
   const autoExitIp = computed(() => app.value?.auto_exit_ip ?? false)
   /** macOS menu bar live speed switch, off by default (R3). */
   const showTraySpeed = computed(() => app.value?.show_tray_speed ?? false)
-  /** Which exit the proxy currently uses: profile, outbound mode and node choices (R40, R5). */
+  /** Which exit the proxy currently uses: profile, outbound mode and primary exit resolution chain (R40, R5, R4). */
   const exitIpSignature = computed(() => {
     if (!snapshot.value.connected) return ''
     const groups = snapshot.value.node_catalog
     if (groups.length === 0) return ''
-    return (
-      `${snapshot.value.active_id ?? ''}|${snapshot.value.mode ?? ''}|` +
-      groups.map((group) => `${group.name}=${group.now}|${group.fixed ?? ''}`).join(';')
-    )
+    const mode = snapshot.value.mode ?? null
+    const chain = resolvePrimaryExitChain(groups, mode)
+    return `${snapshot.value.active_id ?? ''}|${mode ?? ''}|${chain}`
   })
 
   function isFavoriteNode(groupName: string, nodeName: string): boolean {
@@ -455,6 +535,19 @@ export function createStore(backend: Backend) {
     saveFavoriteNodes(next)
     return isFavoriteNodeInMap(next, groupName, nodeName)
   }
+
+  function openDnsQuery(domain?: string) {
+    dnsQueryPrefill.value = normalizeDnsPrefill(domain)
+    dnsQueryOpen.value = true
+  }
+
+  watch(
+    dnsQueryOpen,
+    (open) => {
+      if (!open) dnsQueryPrefill.value = null
+    },
+    { flush: 'sync' },
+  )
 
   function recordDnsHistory(name: string, qtype: DnsQueryType) {
     const cleaned = name.trim().replace(/\.$/, '')
@@ -821,7 +914,11 @@ export function createStore(backend: Backend) {
     }
     const prevActiveId = snapshot.value.active_id
     const disconnected = wasConnected && !next.connected
+    const kernelStopped = Boolean(snapshot.value.kernel_running) && !next.kernel_running
     const profileSwitched = prevActiveId !== null && next.active_id !== prevActiveId
+    if (disconnected || profileSwitched || kernelStopped) {
+      invalidateNodeTest(true)
+    }
     if (Boolean(next.connected) !== wasConnected || profileSwitched) {
       connectionSessionId.value += 1
     }
@@ -901,9 +998,55 @@ export function createStore(backend: Backend) {
     return null
   }
 
+  function isNodeTestBusyKey(key: string): boolean {
+    return key === 'testAll' || key === 'testFailed' || key.startsWith('test:') || key.startsWith('node:')
+  }
+
+  /** Mutating operations other than lock-free node latency tests still pause full poll overwrites. */
+  function hasBlockingBusy(): boolean {
+    return Object.keys(busy).some((key) => busy[key] && !isNodeTestBusyKey(key))
+  }
+
+  function invalidateNodeTest(notifyBackend: boolean) {
+    const wasActive = activeTest.value !== null
+    testEpoch += 1
+    if (activeTestRunId !== null) {
+      retiredRunId = Math.max(retiredRunId, activeTestRunId)
+      activeTestRunId = null
+    }
+    if (activeTestKey) {
+      delete busy[activeTestKey]
+      activeTestKey = null
+    }
+    activeTest.value = null
+    pendingTests.value = new Set()
+    testResults.value = {}
+    testProgress.value = { tested: 0, total: 0 }
+    if (wasActive && notifyBackend) {
+      void backend.cancelNodeTest().catch(() => undefined)
+    }
+  }
+
   /** `node-test` progress: every finished node is kept so rows paint 超时/延迟 before the next snapshot. */
   function recordNodeTest(event: NodeTestEvent) {
-    if (!activeTest.value || testProfileId !== snapshot.value.active_id) return
+    if (!activeTest.value || testProfileId !== snapshot.value.active_id) {
+      if (typeof event.run_id === 'number') {
+        retiredRunId = Math.max(retiredRunId, event.run_id)
+      }
+      return
+    }
+    if (typeof event.run_id === 'number') {
+      if (event.run_id <= retiredRunId) return
+      if (activeTestRunId === null) {
+        activeTestRunId = event.run_id
+      } else if (event.run_id < activeTestRunId) {
+        return
+      } else if (event.run_id > activeTestRunId) {
+        retiredRunId = Math.max(retiredRunId, activeTestRunId)
+        activeTestRunId = event.run_id
+        testResults.value = {}
+      }
+    }
     if (event.node) {
       pendingTests.value.delete(event.node)
       testResults.value[event.node] = { delay: event.delay, failed: event.failed }
@@ -929,6 +1072,25 @@ export function createStore(backend: Backend) {
     return failed ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed }) : tr('测速完成：{0} 个节点全部可用', { 0: ok })
   }
 
+  /** Summary scoped to a specific subset of retested nodes (e.g. `retestFailedNodes`). */
+  function testSummaryForNodes(result: Snapshot, targetNames: readonly string[]): string | null {
+    const targets = new Set(targetNames)
+    if (!targets.size) return null
+    const groups = new Set(result.node_catalog.map((group) => group.name))
+    const seen = new Map<string, boolean>()
+    result.node_catalog.forEach((group) =>
+      group.nodes.forEach((node) => {
+        if (groups.has(node.name) || !targets.has(node.name) || seen.has(node.name)) return
+        if (node.failed) seen.set(node.name, false)
+        else if (node.delay_ms != null) seen.set(node.name, true)
+      }),
+    )
+    if (!seen.size) return null
+    const ok = [...seen.values()].filter(Boolean).length
+    const failed = seen.size - ok
+    return failed ? tr('测速完成：{0} 个可用，{1} 个超时', { 0: ok, 1: failed }) : tr('测速完成：{0} 个节点全部可用', { 0: ok })
+  }
+
   function clearTestProgress() {
     pendingTests.value = new Set()
     testResults.value = {}
@@ -936,6 +1098,10 @@ export function createStore(backend: Backend) {
     testProgress.value = { tested: 0, total: 0 }
   }
 
+  /**
+   * Runs latency probes outside the global mutation queue so switching nodes,
+   * changing mode, disconnecting, and live traffic polling stay responsive (R3).
+   */
   async function runNodeTest(
     scope: NonNullable<typeof activeTest.value>,
     key: string,
@@ -943,17 +1109,63 @@ export function createStore(backend: Backend) {
     action: () => Promise<Snapshot>,
   ) {
     if (testing.value) return undefined
+    const epoch = ++testEpoch
+    activeTestRunId = null
+    activeTestKey = key
     activeTest.value = scope
     testProfileId = snapshot.value.active_id
     testResults.value = {}
     pendingTests.value = new Set(names)
     testProgress.value = { tested: 0, total: pendingTests.value.size }
+    busy[key] = true
+    const before = snapshot.value
+    lastRunError.value = null
     try {
-      return await act(key, action)
+      const result = await action()
+      if (stopped || epoch !== testEpoch) return undefined
+      if (testProfileId !== null && result.active_id !== testProfileId) return undefined
+      apply(result)
+      const changed = newFailure(before, result)
+      if (changed) {
+        toast(
+          changed,
+          'error',
+          page.value !== 'logs' ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
+        )
+      }
+      if (backend.live) void backend.syncTray()
+      return result
+    } catch (error) {
+      if (stopped || epoch !== testEpoch) return undefined
+      console.error(error)
+      const message = error && typeof error === 'object' && 'message' in error ? error.message : null
+      lastRunError.value = typeof message === 'string' ? message : String(error)
+      toast(lastRunError.value, 'error')
+      return undefined
     } finally {
-      pendingTests.value = new Set()
-      testResults.value = {}
-      activeTest.value = null
+      if (epoch === testEpoch) {
+        pendingTests.value = new Set()
+        testResults.value = {}
+        activeTest.value = null
+        activeTestKey = null
+        if (activeTestRunId !== null) {
+          retiredRunId = Math.max(retiredRunId, activeTestRunId)
+          activeTestRunId = null
+        }
+        delete busy[key]
+      }
+    }
+  }
+
+  /** Cancel any active node latency test immediately and notify the backend (R3). */
+  async function cancelNodeTest(): Promise<boolean> {
+    if (!testing.value) return false
+    invalidateNodeTest(false)
+    try {
+      return await backend.cancelNodeTest()
+    } catch (error) {
+      console.error(error)
+      return false
     }
   }
 
@@ -1155,11 +1367,12 @@ export function createStore(backend: Backend) {
     },
   )
 
-  // A different config or a stopped kernel invalidates the per-node test results (R26, R7).
+  // A different config or a stopped kernel invalidates the per-node test results (R26, R7, R3).
   watch(
     () => [snapshot.value.active_id, snapshot.value.kernel_running] as const,
     ([id, running], [prevId, prevRunning]) => {
       if (id !== prevId || (prevRunning && !running)) {
+        invalidateNodeTest(false)
         clearTestProgress()
         customNodeDelays.value = {}
       }
@@ -1244,7 +1457,7 @@ export function createStore(backend: Backend) {
     if (!isCurrent(session) || !isVisible()) return
     const watchConnections = page.value === 'connections' && snapshot.value.connected
     const connectionSession = connectionSessionId.value
-    if (pollingSession !== session && (watchConnections || Object.keys(busy).length === 0)) {
+    if (pollingSession !== session && (watchConnections || !hasBlockingBusy())) {
       pollingSession = session
       try {
         const current = nativeSnapshot.value
@@ -1258,7 +1471,7 @@ export function createStore(backend: Backend) {
           || (previousEngine?.engineVersion ?? null) !== next.engine_version)
         const iosRows = needsIosRows ? await backend.iosEngines().catch(() => null) : null
         if (!isCurrent(session) || !isVisible() || (pollAgain && source !== 'confirmation')) return
-        if (Object.keys(busy).length === 0) {
+        if (!hasBlockingBusy()) {
           apply(next)
           if (iosRows) iosEngines.value = iosRows
         } else if (watchConnections && connectionSession === connectionSessionId.value) {
@@ -1385,9 +1598,11 @@ export function createStore(backend: Backend) {
   }
 
   function stop() {
-    activeTest.value = null
-    pendingTests.value = new Set()
+    invalidateNodeTest(false)
+    retiredRunId = 0
     customNodeDelays.value = {}
+    dnsQueryOpen.value = false
+    dnsQueryPrefill.value = null
     dnsQueryHistory.value = []
     appUpdate.stop()
     releaseTrafficStats()
@@ -1662,6 +1877,7 @@ export function createStore(backend: Backend) {
 
   function disconnect() {
     if (connecting.value || (!connected.value && !snapshot.value.kernel_running && !lastActionError.value && !snapshot.value.failure)) return Promise.resolve(undefined)
+    if (testing.value) invalidateNodeTest(true)
     const previousFailure = snapshot.value.failure
     return act('connect', async () => {
       if (!isIos.value) return backend.disconnect()
@@ -1680,6 +1896,7 @@ export function createStore(backend: Backend) {
   /** Billow stops and respawns the kernel; it shares the connect slot so other takeover changes wait (R35). */
   async function restartKernel() {
     if (connecting.value || !snapshot.value.connected) return undefined
+    if (testing.value) invalidateNodeTest(true)
     restarting.value = true
     try {
       return await act('connect', async () => {
@@ -1764,6 +1981,8 @@ export function createStore(backend: Backend) {
     overrideRequest,
     customNodeImportRequest,
     dnsQueryOpen,
+    dnsQueryPrefill,
+    openDnsQuery,
     dnsQueryHistory,
     recordDnsHistory,
     clearDnsHistory,
@@ -1874,6 +2093,7 @@ export function createStore(backend: Backend) {
     confirmInstall: () => act(null, () => backend.confirmInstall(), tr('已添加订阅')),
     cancelInstall: () => act(null, () => backend.cancelInstall()),
     async enable(id: string) {
+      if (testing.value) invalidateNodeTest(true)
       const before = snapshot.value
       lastRunError.value = null
       const result = await run(`enable:${id}`, () => backend.enable(id))
@@ -1948,8 +2168,10 @@ export function createStore(backend: Backend) {
       ),
     saveLandingRules: (rulesEnabled: boolean, rules: LandingRule[]) =>
       act('customNodes:rules', () => backend.saveLandingRules(rulesEnabled, rules), tr('已保存落地分流规则')),
-    useCustomProfile: () =>
-      act('customNodes:useProfile', () => backend.useCustomProfile(), tr('已切换到纯自建节点')),
+    useCustomProfile: () => {
+      if (testing.value) invalidateNodeTest(true)
+      return act('customNodes:useProfile', () => backend.useCustomProfile(), tr('已切换到纯自建节点'))
+    },
     async testCustomNode(id: string): Promise<CustomNodeDelayResult | undefined> {
       const key = `customNodes:test:${id}`
       if (busy[key]) return undefined
@@ -2066,10 +2288,11 @@ export function createStore(backend: Backend) {
       const names = [...new Set(snapshot.value.node_catalog.flatMap((group) => group.nodes.map((node) => node.name)))]
       const result = await runNodeTest({ kind: 'all' }, 'testAll', names, () => backend.testAll())
       if (result && !result.nodes_error) {
-        testResults.value = {}
         const summary = testSummary(result)
         if (summary) toast(summary, 'success')
-      } else clearTestProgress()
+      } else if (result?.nodes_error) {
+        clearTestProgress()
+      }
       return result
     },
     async testNode(node: string) {
@@ -2078,6 +2301,24 @@ export function createStore(backend: Backend) {
       if (result && !result.nodes_error) stampTestTimes([node])
       return result
     },
+    /** Retest only currently failed/timed-out nodes globally or inside one group (R3). */
+    async retestFailedNodes(group?: string) {
+      if (testing.value) return undefined
+      const failedNames = collectFailedNodeNames(snapshot.value.node_catalog, { group })
+      if (!failedNames.length) return undefined
+      const scope = group ? ({ kind: 'failed', group } as const) : ({ kind: 'failed' } as const)
+      const key = group ? `test:${group}` : 'testFailed'
+      const result = await runNodeTest(scope, key, failedNames, () => backend.testFailedNodes(group ?? null))
+      if (result && !result.nodes_error) {
+        stampTestTimes(failedNames)
+        const summary = testSummaryForNodes(result, failedNames)
+        if (summary) toast(summary, 'success')
+      } else if (result?.nodes_error) {
+        clearTestProgress()
+      }
+      return result
+    },
+    cancelNodeTest,
 
     closeConnection: (id: string | null) => act(null, () => backend.closeConnection(id)),
     /** `null` closes every connection; a list closes exactly those rows (R30). */
@@ -2094,11 +2335,12 @@ export function createStore(backend: Backend) {
     dnsQuery: (name: string, qtype: DnsQueryType) => backend.dnsQuery(name, qtype),
     /** Read-only static rule match evaluation outside the mutating action queue (R2). */
     matchRule: (input: RuleMatchInput) => backend.matchRule(input),
-    /** Exit IP lookup, its stale mark and last failure (R40). */
+    /** Exit IP lookup, its stale mark, signature and last failure (R40, R4). */
     exitIp,
     exitIpStale,
     exitIpBusy,
     exitIpError,
+    exitIpSignature,
     autoExitIp,
     showTraySpeed,
     queryExitIp,
@@ -2205,6 +2447,7 @@ export function createStore(backend: Backend) {
     /** Serialized engine switch; a rejected target keeps the live session. */
     async setEngine(engine: KernelEngine) {
       if (engine === snapshot.value.engine) return
+      if (testing.value) invalidateNodeTest(true)
       busy.engine = true
       try {
         snapshot.value = await backend.setEngine(engine)

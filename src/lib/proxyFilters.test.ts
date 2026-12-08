@@ -4,7 +4,9 @@ import {
   FAVORITE_NODES_STORAGE_KEY,
   MAX_FAVORITES_PER_GROUP,
   MAX_FAVORITE_GROUPS,
+  buildFrozenNodeOrder,
   classifyNodeRegion,
+  collectFailedNodeNames,
   collectNodeRegions,
   getGroupFavorites,
   isFavoriteNode,
@@ -242,5 +244,82 @@ describe('sortProxyNodes', () => {
       'JP-01', // non-favorite, 45ms (earlier index than SG-01)
       'SG-01', // non-favorite, 45ms
     ])
+  })
+
+  it('freezes delay-sorted order while testing and resumes live delay sorting once released', () => {
+    const frozen = buildFrozenNodeOrder(
+      sortProxyNodes(sampleNodes, { sort: 'delay' }),
+    )
+    expect([...frozen.keys()]).toEqual(['JP-01', 'SG-01', 'US-02', 'HK-02', 'HK-01'])
+
+    // Live stream makes HK-01 fastest (10ms) and JP-01 failed, yet frozen order stays stable.
+    const liveDelay = new Map([
+      ['HK-01', { delay_ms: 10, failed: false }],
+      ['JP-01', { delay_ms: null, failed: true }],
+      ['SG-01', { delay_ms: 300, failed: false }],
+      ['US-02', { delay_ms: 50, failed: false }],
+      ['HK-02', { delay_ms: 25, failed: false }],
+    ])
+
+    const duringTest = sortProxyNodes(sampleNodes, {
+      sort: 'delay',
+      frozenOrder: frozen,
+      getDelayState: (node) => liveDelay.get(node.name) ?? node,
+    })
+    expect(duringTest.map((n) => n.name)).toEqual(['JP-01', 'SG-01', 'US-02', 'HK-02', 'HK-01'])
+
+    // Favorites remain pinned while preserving frozen order within each bucket, and unseen nodes append safely.
+    const withNewAndFav = sortProxyNodes(
+      [...sampleNodes, { name: 'TW-01', delay_ms: 5, failed: false }],
+      {
+        sort: 'delay',
+        favorites: ['US-02'],
+        frozenOrder: ['JP-01', 'SG-01', 'US-02', 'HK-02', 'HK-01'],
+        getDelayState: (node) => liveDelay.get(node.name) ?? node,
+      },
+    )
+    expect(withNewAndFav.map((n) => n.name)).toEqual(['US-02', 'JP-01', 'SG-01', 'HK-02', 'HK-01', 'TW-01'])
+
+    // Once unfrozen, live latencies take effect immediately.
+    const afterTest = sortProxyNodes(sampleNodes, {
+      sort: 'delay',
+      frozenOrder: null,
+      getDelayState: (node) => liveDelay.get(node.name) ?? node,
+    })
+    expect(afterTest.map((n) => n.name)).toEqual(['HK-01', 'HK-02', 'US-02', 'SG-01', 'JP-01'])
+  })
+})
+
+describe('collectFailedNodeNames', () => {
+  const groups = [
+    {
+      name: '节点选择',
+      nodes: [
+        { name: '自动选择', delay_ms: null, failed: true, selected: false, node_type: 'URLTest', tags: [] },
+        { name: 'HK-01', delay_ms: 42, failed: false, selected: true, node_type: 'ss', tags: [] },
+        { name: 'JP-01', delay_ms: null, failed: true, selected: false, node_type: 'vless', tags: [] },
+        { name: 'US-01', delay_ms: null, failed: true, selected: false, node_type: 'trojan', tags: [] },
+      ],
+    },
+    {
+      name: '自动选择',
+      nodes: [
+        { name: 'JP-01', delay_ms: null, failed: true, selected: false, node_type: 'vless', tags: [] },
+        { name: 'SG-01', delay_ms: null, failed: true, selected: false, node_type: 'ss', tags: [] },
+      ],
+    },
+  ]
+
+  it('deduplicates failed leaf nodes, skips nested policy groups, and supports group scope & live overlay', () => {
+    expect(collectFailedNodeNames(groups)).toEqual(['JP-01', 'US-01', 'SG-01'])
+    expect(collectFailedNodeNames(groups, { group: '自动选择' })).toEqual(['JP-01', 'SG-01'])
+    expect(
+      collectFailedNodeNames(groups, {
+        testResults: {
+          'JP-01': { delay: 55, failed: false },
+          'HK-01': { delay: null, failed: true },
+        },
+      }),
+    ).toEqual(['HK-01', 'US-01', 'SG-01'])
   })
 })

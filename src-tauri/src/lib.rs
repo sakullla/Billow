@@ -66,8 +66,153 @@ struct ProfileSession {
     vpn: takeover::HostVpn,
 }
 
+struct ActiveNodeTest {
+    run_id: u64,
+    cancel: std::sync::Arc<AtomicBool>,
+}
+
 struct ProfileStore {
     session: Mutex<ProfileSession>,
+    active_test: Mutex<Option<ActiveNodeTest>>,
+    test_seq: std::sync::atomic::AtomicU64,
+}
+
+impl ProfileStore {
+    fn new(session: ProfileSession) -> Self {
+        Self {
+            session: Mutex::new(session),
+            active_test: Mutex::new(None),
+            test_seq: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn begin_node_test(&self) -> (u64, std::sync::Arc<AtomicBool>) {
+        let run_id = self.test_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let mut active = self
+            .active_test
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = active.replace(ActiveNodeTest {
+            run_id,
+            cancel: std::sync::Arc::clone(&cancel),
+        }) {
+            previous.cancel.store(true, Ordering::Release);
+        }
+        (run_id, cancel)
+    }
+
+    fn cancel_node_test(&self) -> bool {
+        let mut active = self
+            .active_test
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(previous) = active.take() {
+            previous.cancel.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_node_test(&self, run_id: u64) {
+        let mut active = self
+            .active_test
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.as_ref().is_some_and(|current| current.run_id == run_id) {
+            *active = None;
+        }
+    }
+}
+
+struct ActiveNodeTestGuard<'a> {
+    store: &'a ProfileStore,
+    run_id: u64,
+}
+
+impl Drop for ActiveNodeTestGuard<'_> {
+    fn drop(&mut self) {
+        self.store.finish_node_test(self.run_id);
+    }
+}
+
+pub(crate) fn cancel_active_node_test(app: &AppHandle) -> bool {
+    app.try_state::<ProfileStore>()
+        .is_some_and(|store| store.cancel_node_test())
+}
+
+fn run_node_test_inner(
+    store: &ProfileStore,
+    scope: profile::NodeTestScope<'_>,
+    prepare_phase1: impl FnOnce(&mut ProfileSession),
+    mut on_event: impl FnMut(nodes::NodeTestEvent),
+) -> ProfileSnapshot {
+    let (run_id, cancel) = store.begin_node_test();
+    let _guard = ActiveNodeTestGuard { store, run_id };
+
+    // Phase 1: short lock on `session` to validate runtime state and plan targets.
+    let plan = {
+        let mut session = lock_profiles(&store.session);
+        prepare_phase1(&mut session);
+        let ProfileSession { book, runtime, .. } = &mut *session;
+        let kernel_session = runtime.kernel_session();
+        match book.prepare_node_test(scope, runtime, kernel_session) {
+            profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
+            profile::NodeTestPrep::Plan(plan) => plan,
+        }
+    };
+
+    // Phase 2: lock-free concurrent probing with cancellation & streamed progress.
+    let total = plan.nodes.len();
+    let mut tested = 0usize;
+    let emit_progress = plan.emit_progress;
+    let outcome = nodes::fetch_provider_delays_cancellable(
+        &plan.endpoint,
+        &plan.nodes,
+        &plan.catalog,
+        Some(cancel.as_ref()),
+        &mut |node, delay, failed| {
+            if !emit_progress || cancel.load(Ordering::Acquire) {
+                return;
+            }
+            tested += 1;
+            on_event(nodes::NodeTestEvent {
+                node: node.to_string(),
+                delay,
+                failed,
+                tested,
+                total,
+                run_id: Some(run_id),
+            });
+        },
+    );
+
+    // Phase 3: short lock on `session` to commit only if uncancelled & unchanged.
+    let mut session = lock_profiles(&store.session);
+    if cancel.load(Ordering::Acquire) {
+        return session.book.snapshot();
+    }
+    let ProfileSession { book, runtime, .. } = &mut *session;
+    let current_session = runtime.kernel_session();
+    if book.finish_node_test(&plan, outcome, runtime, current_session) {
+        runtime.invalidate_node_catalog();
+    }
+    book.snapshot()
+}
+
+fn run_node_test(app: &AppHandle, scope: profile::NodeTestScope<'_>) -> ProfileSnapshot {
+    let (mihomo, rust) = engine_paths(app);
+    let store = app.state::<ProfileStore>();
+    let events = app.clone();
+    run_node_test_inner(
+        &store,
+        scope,
+        |session| prepare_runtime_paths(session, mihomo, rust),
+        |event| {
+            let _ = events.emit("node-test", event);
+        },
+    )
 }
 
 /// The traffic aggregate and the file it lives in (R43). The recorder thread
@@ -447,15 +592,13 @@ fn prepare_profiles(app: &tauri::App) {
     let mut installed = takeover::HostInstalledApps;
     book.refresh_installed(&mut installed);
     let vpn = takeover::host_vpn();
-    app.manage(ProfileStore {
-        session: Mutex::new(ProfileSession {
-            book,
-            runtime,
-            proxy,
-            tun: takeover::host_tun(),
-            vpn,
-        }),
-    });
+    app.manage(ProfileStore::new(ProfileSession {
+        book,
+        runtime,
+        proxy,
+        tun: takeover::host_tun(),
+        vpn,
+    }));
     bind_install_links(app.handle());
 }
 
@@ -897,6 +1040,7 @@ fn switch_engine_now(app: &AppHandle, target: Engine) -> Result<ProfileSnapshot,
 #[tauri::command]
 async fn set_kernel_engine(app: AppHandle, engine: String) -> Result<ProfileSnapshot, String> {
     let target = Engine::parse(&engine)?;
+    cancel_active_node_test(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let result = switch_engine_now(&app, target);
         // A failed switch can roll back or release takeover; publish the final state either way.
@@ -1032,6 +1176,7 @@ fn subscription_client(app: &AppHandle) -> HttpSubscriptionClient {
 }
 
 fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot {
+    cancel_active_node_test(app);
     let (mihomo, rust) = engine_paths(app);
     let client = subscription_client(&app);
     let store = app.state::<ProfileStore>();
@@ -1220,6 +1365,7 @@ fn save_landing_rules(
 
 #[tauri::command(async)]
 fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
+    cancel_active_node_test(&app);
     let snapshot = with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.use_custom_profile(runtime)
@@ -1267,12 +1413,14 @@ fn connect_session(app: AppHandle) -> Result<ProfileSnapshot, String> {
 
 #[tauri::command(async)]
 fn disconnect_session(app: AppHandle) -> ProfileSnapshot {
+    cancel_active_node_test(&app);
     let snapshot = with_session(&app, |session| disconnect_profile_session(&app, session));
     publish_android(&app);
     snapshot
 }
 
 fn disconnect_profile_session(app: &AppHandle, session: &mut ProfileSession) -> ProfileSnapshot {
+    cancel_active_node_test(app);
     checkpoint_traffic_history(app, session);
     let ProfileSession { book, runtime, proxy, tun, vpn } = session;
     book.disconnect(runtime, proxy, tun, vpn)
@@ -1285,6 +1433,7 @@ fn toggle_connection(app: &AppHandle) -> Result<ProfileSnapshot, String> {
     if ios_vpn::mac_packet_tunnel() {
         return Ok(with_session(app, |session| {
             if session.book.is_connected() {
+                cancel_active_node_test(app);
                 checkpoint_traffic_history(app, session);
             }
             let ProfileSession { book, runtime, proxy, tun, vpn } = session;
@@ -1407,15 +1556,17 @@ fn unfix_profile_group(app: AppHandle, group: String) -> ProfileSnapshot {
 
 #[tauri::command(async)]
 fn test_profile_group(app: AppHandle, group: String) -> ProfileSnapshot {
-    let events = app.clone();
-    with_session(&app, |session| {
-        let ProfileSession { book, runtime, .. } = session;
-        book.test_group_with_progress(&group, runtime, &mut |node, delay, failed, tested, total| {
-            let _ = events.emit("node-test", nodes::NodeTestEvent {
-                node: node.to_string(), delay, failed, tested, total,
-            });
-        })
-    })
+    run_node_test(&app, profile::NodeTestScope::Group(&group))
+}
+
+#[tauri::command(async)]
+fn test_failed_nodes(app: AppHandle, group: Option<String>) -> ProfileSnapshot {
+    run_node_test(&app, profile::NodeTestScope::Failed(group.as_deref()))
+}
+
+#[tauri::command(async)]
+fn cancel_node_test(app: AppHandle) -> bool {
+    cancel_active_node_test(&app)
 }
 
 #[tauri::command(async)]
@@ -1467,6 +1618,7 @@ fn set_runtime_log_level(
 
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, id: String) -> ProfileSnapshot {
+    cancel_active_node_test(&app);
     with_profile(&app, |session| session.book.delete_profile(&id))
 }
 
@@ -1940,30 +2092,12 @@ fn save_kernel_settings(app: AppHandle, settings: KernelSettings) -> ProfileSnap
 
 #[tauri::command(async)]
 fn test_all_nodes(app: AppHandle) -> ProfileSnapshot {
-    let events = app.clone();
-    with_session_raw(&app, |session| {
-        let ProfileSession { book, runtime, .. } = session;
-        book.test_all_with_progress(runtime, &mut |node, delay, failed, tested, total| {
-            let _ = events.emit(
-                "node-test",
-                nodes::NodeTestEvent {
-                    node: node.to_string(),
-                    delay,
-                    failed,
-                    tested,
-                    total,
-                },
-            );
-        })
-    })
+    run_node_test(&app, profile::NodeTestScope::All)
 }
 
 #[tauri::command(async)]
 fn test_node(app: AppHandle, node: String) -> ProfileSnapshot {
-    with_session(&app, |session| {
-        let ProfileSession { book, runtime, .. } = session;
-        book.test_node(&node, runtime)
-    })
+    run_node_test(&app, profile::NodeTestScope::Single(&node))
 }
 
 #[tauri::command(async)]
@@ -2240,6 +2374,7 @@ fn authorize_linux_tun(app: AppHandle) -> Result<takeover::LinuxTunStatus, Strin
 /// 重启内核 (R35): Billow stops and respawns the process; mihomo's `/restart` is not used.
 #[tauri::command(async)]
 fn restart_kernel(app: AppHandle) -> Result<ProfileSnapshot, String> {
+    cancel_active_node_test(&app);
     let result = with_session_raw(&app, |session| {
         checkpoint_traffic_history(&app, session);
         let ProfileSession {
@@ -2388,6 +2523,7 @@ fn restore_backup_text(
 
     let (mihomo, rust) = engine_paths(&app);
     let client = subscription_client(&app);
+    cancel_active_node_test(&app);
     let outcome = {
         let store = app.state::<ProfileStore>();
         let mut session = lock_profiles(&store.session);
@@ -2569,8 +2705,9 @@ fn upload_backup(app: AppHandle, passphrase: Option<String>) -> Result<String, S
         return Err(i18n::tr(i18n::Key::WebdavNotTested).to_string());
     }
     let file = current_backup(&app)?;
+    let encrypted = passphrase.as_deref().is_some_and(|secret| !secret.is_empty());
     let text = backup::to_text_with_passphrase(&file, passphrase.as_deref())?;
-    backup::upload(&webdav_account(&app), &text, diagnostics::now_ms())
+    backup::upload_with_encryption(&webdav_account(&app), &text, diagnostics::now_ms(), encrypted)
 }
 
 #[tauri::command(async)]
@@ -3439,7 +3576,6 @@ enum BackendAction {
     SystemProxy,
     Tun,
     Mode(String),
-    Engine(String),
     Profile(String),
     Node { group: String, node: String },
     TestAll,
@@ -3458,7 +3594,6 @@ impl BackendAction {
             TrayCommand::SystemProxy => Self::SystemProxy,
             TrayCommand::Tun => Self::Tun,
             TrayCommand::Mode(mode) => Self::Mode(mode),
-            TrayCommand::Engine(id) => Self::Engine(id),
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
             TrayCommand::TestAll => Self::TestAll,
@@ -3754,7 +3889,6 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
             set_tun_enabled(app.clone(), !on)
         }
         BackendAction::Mode(mode) => Ok(set_outbound_mode(app.clone(), mode)),
-        BackendAction::Engine(id) => switch_engine_now(app, Engine::parse(&id)?),
         BackendAction::Profile(id) => Ok(enable_profile(app.clone(), id)),
         BackendAction::Node { group, node } => Ok(select_profile_node(app.clone(), group, node)),
         BackendAction::Show
@@ -3832,26 +3966,120 @@ fn macos_tray_speed_active(show_tray_speed: bool, connected: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+const MACOS_TRAY_SPEED_WIDTH: f64 = 124.0;
+
+#[cfg(target_os = "macos")]
+const MACOS_TRAY_SPEED_FONT_SIZE: f64 = 11.5;
+
+#[cfg(target_os = "macos")]
+struct MacosTrayTitleState {
+    title: Option<String>,
+    fixed_layout: bool,
+}
+
+#[cfg(target_os = "macos")]
 static MACOS_TRAY_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
-static LAST_TRAY_TITLE: Mutex<Option<String>> = Mutex::new(None);
+static LAST_TRAY_TITLE: Mutex<MacosTrayTitleState> = Mutex::new(MacosTrayTitleState {
+    title: None,
+    fixed_layout: false,
+});
 
 #[cfg(target_os = "macos")]
 static LAST_TRAY_SPEED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
-fn clear_macos_tray_title(app: &AppHandle) {
-    let mut guard = LAST_TRAY_TITLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if guard.take().is_some() {
-        if let Some(tray) = app.tray_by_id("billow") {
-            let _ = tray.set_title(None::<&str>);
+fn configure_macos_tray_speed_layout(tray: &tauri::tray::TrayIcon, fixed: bool) {
+    let _ = tray.with_inner_tray_icon(move |inner| {
+        if fixed
+            && !macos_tray_speed_active(
+                SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+                TRAY_CONNECTED.load(Ordering::Relaxed),
+            )
+        {
+            return;
         }
+        let Some(status_item) = inner.ns_status_item() else {
+            return;
+        };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        use objc2_app_kit::{
+            NSFont, NSFontWeightMedium, NSLineBreakMode, NSVariableStatusItemLength,
+        };
+        if fixed {
+            status_item.setLength(MACOS_TRAY_SPEED_WIDTH);
+            if let Some(button) = status_item.button(mtm) {
+                // SAFETY: `NSFontWeightMedium` is an AppKit extern constant initialized by the framework.
+                let weight = unsafe { NSFontWeightMedium };
+                let font = NSFont::monospacedSystemFontOfSize_weight(
+                    MACOS_TRAY_SPEED_FONT_SIZE,
+                    weight,
+                );
+                button.setFont(Some(&font));
+                button.setUsesSingleLineMode(true);
+                button.setLineBreakMode(NSLineBreakMode::ByClipping);
+            }
+        } else {
+            if let Some(button) = status_item.button(mtm) {
+                let default_font = NSFont::menuBarFontOfSize(0.0);
+                button.setFont(Some(&default_font));
+                button.setUsesSingleLineMode(false);
+            }
+            status_item.setLength(NSVariableStatusItemLength);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_tray_title_fast(tray: &tauri::tray::TrayIcon, title: &str) {
+    let text = title.to_string();
+    let _ = tray.with_inner_tray_icon(move |inner| {
+        if !macos_tray_speed_active(
+            SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+            TRAY_CONNECTED.load(Ordering::Relaxed),
+        ) {
+            return;
+        }
+        let Some(status_item) = inner.ns_status_item() else {
+            return;
+        };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(button) = status_item.button(mtm) {
+            let ns_title = objc2_foundation::NSString::from_str(&text);
+            button.setTitle(&ns_title);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn reset_macos_tray_ui(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id("billow") {
+        configure_macos_tray_speed_layout(&tray, false);
+        let _ = tray.set_title(None::<&str>);
     }
+}
+
+#[cfg(target_os = "macos")]
+fn clear_macos_tray_title(app: &AppHandle) {
+    let need_clear = {
+        let mut guard = LAST_TRAY_TITLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let had_title = guard.title.take().is_some();
+        let had_layout = guard.fixed_layout;
+        guard.fixed_layout = false;
+        had_title || had_layout
+    };
     if let Ok(mut ts) = LAST_TRAY_SPEED_AT.lock() {
         *ts = None;
+    }
+    if need_clear {
+        reset_macos_tray_ui(app);
     }
 }
 
@@ -3882,27 +4110,54 @@ pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
         *ts = Some(now);
     }
     let formatted = tray::format_tray_speed(up, down);
-    let mut guard = LAST_TRAY_TITLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Re-check under the title lock so a concurrent disconnect/clear cannot be overwritten.
-    if !macos_tray_speed_active(
-        SHOW_TRAY_SPEED.load(Ordering::Relaxed),
-        TRAY_CONNECTED.load(Ordering::Relaxed),
-    ) {
-        if guard.take().is_some() {
-            if let Some(tray) = app.tray_by_id("billow") {
-                let _ = tray.set_title(None::<&str>);
+    let first_activation = {
+        let mut guard = LAST_TRAY_TITLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check under the title lock so a concurrent disconnect/clear cannot be overwritten.
+        if !macos_tray_speed_active(
+            SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+            TRAY_CONNECTED.load(Ordering::Relaxed),
+        ) {
+            let need_clear = guard.title.take().is_some() || guard.fixed_layout;
+            guard.fixed_layout = false;
+            drop(guard);
+            if need_clear {
+                reset_macos_tray_ui(&app);
             }
+            return;
         }
-        return;
-    }
-    if guard.as_deref() == Some(formatted.as_str()) {
-        return;
-    }
+        if guard.fixed_layout && guard.title.as_deref() == Some(formatted.as_str()) {
+            return;
+        }
+        let first_activation = !guard.fixed_layout;
+        guard.fixed_layout = true;
+        guard.title = Some(formatted.clone());
+        first_activation
+    };
     if let Some(tray) = app.tray_by_id("billow") {
-        let _ = tray.set_title(Some(&formatted));
-        *guard = Some(formatted);
+        if first_activation {
+            // Lock fixed width & monospaced font once, then call `tray.set_title` once so
+            // `TaoTrayTarget` syncs its clickable hit area to the fixed width.
+            configure_macos_tray_speed_layout(&tray, true);
+            if macos_tray_speed_active(
+                SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+                TRAY_CONNECTED.load(Ordering::Relaxed),
+            ) {
+                let _ = tray.set_title(Some(&formatted));
+            }
+            if !macos_tray_speed_active(
+                SHOW_TRAY_SPEED.load(Ordering::Relaxed),
+                TRAY_CONNECTED.load(Ordering::Relaxed),
+            ) {
+                clear_macos_tray_title(&app);
+                reset_macos_tray_ui(&app);
+            }
+        } else {
+            // Steady-state updates only mutate `NSStatusBarButton.title`, skipping
+            // `tray_target.update_dimensions()` and width recalculations to eliminate drift/flicker.
+            set_macos_tray_title_fast(&tray, &formatted);
+        }
     }
 }
 
@@ -4045,6 +4300,7 @@ static PACKET_TUNNEL_EXITING: AtomicBool = AtomicBool::new(false);
 static PACKET_TUNNEL_EXIT_READY: AtomicBool = AtomicBool::new(false);
 
 fn release_proxy_on_exit(app: &AppHandle) {
+    cancel_active_node_test(app);
     // The macOS bridge waits for NetworkExtension callbacks on the main run
     // loop. ExitRequested performs this package's cleanup on a worker.
     if ios_vpn::mac_packet_tunnel() { return; }
@@ -4851,6 +5107,8 @@ pub fn run() {
             select_profile_node,
             unfix_profile_group,
             test_profile_group,
+            test_failed_nodes,
+            cancel_node_test,
             set_node_query,
             set_node_sort,
             set_connection_query,
@@ -5490,5 +5748,233 @@ mod tests {
         )
         .is_err());
         assert!(!dir.path().join("billow-traffic-oversize.csv").exists());
+    }
+
+    #[test]
+    fn node_test_releases_session_lock_during_probes_and_honors_cancellation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        let yaml = r#"
+mode: rule
+mixed-port: 7890
+proxies:
+  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443 }
+  - { name: JP-1, type: ss, server: 1.1.1.2, port: 443 }
+  - { name: US-1, type: ss, server: 1.1.1.3, port: 443 }
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies: [HK-1, JP-1, US-1]
+rules:
+  - MATCH,Proxy
+"#;
+        let added = book.add_local("Test", yaml);
+        let profile_id = added.profiles[0].id.clone();
+
+        // Loopback mock controller that blocks on a gate until the test verifies
+        // the profile session lock is NOT held during Phase 2 probing.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let arrived_srv = Arc::clone(&arrived);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_srv = Arc::clone(&gate);
+        let fail_jp = Arc::new(AtomicBool::new(true));
+        let fail_jp_srv = Arc::clone(&fail_jp);
+
+        let server = std::thread::spawn(move || {
+            std::thread::scope(|scope| {
+                while !stop_srv.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let arrived = Arc::clone(&arrived_srv);
+                            let gate = Arc::clone(&gate_srv);
+                            let fail_jp = Arc::clone(&fail_jp_srv);
+                            scope.spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = [0u8; 2048];
+                                let n = stream.read(&mut buf).unwrap_or(0);
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                arrived.fetch_add(1, Ordering::SeqCst);
+                                let (lock, cvar) = &*gate;
+                                let mut open = lock.lock().unwrap();
+                                while !*open {
+                                    let (next, _) =
+                                        cvar.wait_timeout(open, Duration::from_secs(3)).unwrap();
+                                    open = next;
+                                    if !*open {
+                                        break;
+                                    }
+                                }
+                                drop(open);
+                                let resp = if req.contains("/proxies/JP-1/")
+                                    && fail_jp.load(Ordering::Acquire)
+                                {
+                                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                } else {
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"delay\":42}"
+                                };
+                                let _ = stream.write_all(resp.as_bytes());
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        });
+
+        let endpoint = nodes::ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: String::new(),
+        };
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert("Proxy".into(), vec!["HK-1".into(), "JP-1".into(), "US-1".into()]);
+        let mut runtime = ProcessRuntime::new(dir.path());
+        runtime.attach_test_controller(endpoint.clone(), catalog, 100);
+        // Mark the profile active and kernel running via ProfileBook state.
+        let mut fake_kernel = {
+            let mut tmp = ProcessRuntime::new(dir.path());
+            tmp.attach_test_controller(endpoint.clone(), nodes::RuntimeCatalog::default(), 100);
+            tmp
+        };
+        book.enable(&profile_id, &profile::HttpSubscriptionClient::new(), &mut fake_kernel);
+        let store = Arc::new(ProfileStore::new(ProfileSession {
+            book,
+            runtime,
+            proxy: takeover::host_proxy(),
+            tun: takeover::host_tun(),
+            vpn: takeover::host_vpn(),
+        }));
+
+        // 1. Run test_all_nodes concurrently; verify session lock is immediately available during probes.
+        let store_bg = Arc::clone(&store);
+        let events = Arc::new(Mutex::new(Vec::<nodes::NodeTestEvent>::new()));
+        let events_bg = Arc::clone(&events);
+        let handle = std::thread::spawn(move || {
+            run_node_test_inner(
+                &store_bg,
+                profile::NodeTestScope::All,
+                |_| {},
+                |event| events_bg.lock().unwrap().push(event),
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while arrived.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(arrived.load(Ordering::SeqCst) > 0, "probe should have reached mock controller");
+
+        // While probes are blocked in Phase 2, acquiring `store.session` must succeed immediately!
+        let lock_start = Instant::now();
+        {
+            let guard = store.session.try_lock().expect(
+                "ProfileStore.session mutex must NOT be held during Phase 2 network probes",
+            );
+            assert!(guard.book.snapshot().kernel_running);
+        }
+        assert!(lock_start.elapsed() < Duration::from_millis(100));
+
+        // Release probes and verify delays + run_id commit cleanly.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let snapshot = handle.join().unwrap();
+        let proxy_group = snapshot
+            .node_catalog
+            .iter()
+            .find(|g| g.name == "Proxy")
+            .unwrap();
+        assert_eq!(
+            proxy_group.nodes.iter().find(|n| n.name == "HK-1").unwrap().delay_ms,
+            Some(42)
+        );
+        assert!(proxy_group.nodes.iter().find(|n| n.name == "JP-1").unwrap().failed);
+        let emitted = events.lock().unwrap().clone();
+        assert_eq!(emitted.len(), 3);
+        assert!(emitted.iter().all(|e| e.run_id == Some(1)));
+
+        // 2. Retest only failed nodes (JP-1), cancel while in-flight, and confirm stale delay is NOT written.
+        arrived.store(0, Ordering::SeqCst);
+        fail_jp.store(false, Ordering::Release);
+        *gate.0.lock().unwrap() = false;
+        let store_bg = Arc::clone(&store);
+        let cancel_events = Arc::new(Mutex::new(Vec::<nodes::NodeTestEvent>::new()));
+        let cancel_events_bg = Arc::clone(&cancel_events);
+        let handle = std::thread::spawn(move || {
+            run_node_test_inner(
+                &store_bg,
+                profile::NodeTestScope::Failed(Some("Proxy")),
+                |_| {},
+                |event| cancel_events_bg.lock().unwrap().push(event),
+            )
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while arrived.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(arrived.load(Ordering::SeqCst), 1, "only the single failed node JP-1 should be probed");
+        assert!(store.cancel_node_test(), "cancel_node_test should report active test cancelled");
+        assert!(!store.cancel_node_test(), "second cancel should report no active test");
+
+        // Unblock the in-flight HTTP response after cancellation.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let after_cancel = handle.join().unwrap();
+        let proxy_group = after_cancel
+            .node_catalog
+            .iter()
+            .find(|g| g.name == "Proxy")
+            .unwrap();
+        let jp = proxy_group.nodes.iter().find(|n| n.name == "JP-1").unwrap();
+        assert!(
+            jp.failed && jp.delay_ms.is_none(),
+            "cancelled test must not write stale delay back to ProfileBook"
+        );
+        assert!(
+            cancel_events.lock().unwrap().is_empty(),
+            "cancelled test must not emit progress events"
+        );
+
+        // 3. Re-running test_failed_nodes without cancellation succeeds and updates JP-1.
+        let recovered = run_node_test_inner(
+            &store,
+            profile::NodeTestScope::Failed(None),
+            |_| {},
+            |_| {},
+        );
+        let proxy_group = recovered
+            .node_catalog
+            .iter()
+            .find(|g| g.name == "Proxy")
+            .unwrap();
+        let jp = proxy_group.nodes.iter().find(|n| n.name == "JP-1").unwrap();
+        assert_eq!(jp.delay_ms, Some(42));
+        assert!(!jp.failed);
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 }

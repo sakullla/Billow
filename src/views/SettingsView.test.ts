@@ -1,64 +1,487 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { defineComponent, h, provide } from 'vue'
+import UwpLoopbackDialog from '../components/UwpLoopbackDialog.vue'
 import { createDemoBackend } from '../lib/demo'
+import { entryById } from '../lib/settings/catalog'
 import { createStore, STORE } from '../lib/store'
 import SettingsView from './SettingsView.vue'
 
-it('shows the packaged Rust kernel on the mobile settings and about pages', async () => {
-  const backend = createDemoBackend()
-  const app = await backend.appInfo()
-  const engines = await backend.engines()
-  backend.appInfo = async () => ({ ...app, platform: 'android', edition: 'rust', version: '0.1.2' })
-  backend.engines = async () => ({
-    ...engines,
-    mihomo: { ...engines.mihomo, available: false, version: 'v1.19.34' },
-    rust: { ...engines.rust, available: true, version: '0.1.3' },
-  })
-  const store = createStore(backend)
-  const wrapper = mount(SettingsView, { props: { compact: true }, global: { provide: { [STORE]: store } } })
-  try {
-    store.start()
-    await flushPromises()
-    expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.2 · 0.1.3')
-    const kernel = wrapper.get('[data-testid="open-kernel"]')
-    expect(kernel.text()).toContain('0.1.3')
-    expect(kernel.text()).not.toContain('Mihomo')
-
-    await wrapper.get('[data-testid="open-backup"]').trigger('click')
-    const about = wrapper.get('[data-testid="settings-about"]')
-    expect(about.text()).toContain('Billow Rust')
-    expect(about.text()).toContain('0.1.3')
-    expect(about.text()).not.toContain('Mihomo')
-  } finally {
-    wrapper.unmount()
-    store.stop()
-  }
+afterEach(() => {
+  document.body.innerHTML = ''
+  localStorage.clear()
 })
 
-it('does not repeat identical app and kernel versions in the mobile settings header or about hero', async () => {
-  const backend = createDemoBackend({ os: 'ios' })
-  const app = await backend.appInfo()
-  backend.appInfo = async () => ({ ...app, platform: 'ios', edition: 'rust', version: '0.1.5' })
-  backend.iosEngines = async () => [{
-    engine: 'rust',
-    installed: true,
-    connected: true,
-    version: 'active-profile',
-    engineVersion: '0.1.5',
-    lastError: null,
-  }]
-  const store = createStore(backend)
-  const wrapper = mount(SettingsView, { props: { compact: true }, global: { provide: { [STORE]: store } } })
-  try {
-    store.start()
-    await flushPromises()
-    expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.5')
+describe('SettingsView & panes (T7)', () => {
+  it('shows the packaged Rust kernel on the mobile settings and about pages', async () => {
+    const backend = createDemoBackend()
+    const app = await backend.appInfo()
+    const engines = await backend.engines()
+    backend.appInfo = async () => ({ ...app, platform: 'android', edition: 'rust', version: '0.1.2' })
+    backend.engines = async () => ({
+      ...engines,
+      mihomo: { ...engines.mihomo, available: false, version: 'v1.19.34' },
+      rust: { ...engines.rust, available: true, version: '0.1.3' },
+    })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { props: { compact: true }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.2 · 0.1.3')
+      const kernel = wrapper.get('[data-testid="open-kernel"]')
+      expect(kernel.text()).toContain('0.1.3')
+      expect(kernel.text()).not.toContain('Mihomo')
 
-    await wrapper.get('[data-testid="open-backup"]').trigger('click')
-    const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()
-    expect(versions).toBe('v0.1.5')
-  } finally {
-    wrapper.unmount()
-    store.stop()
-  }
+      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      const about = wrapper.get('[data-testid="settings-about"]')
+      expect(about.text()).toContain('Billow Rust')
+      expect(about.text()).toContain('0.1.3')
+      expect(about.text()).not.toContain('Mihomo')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('does not repeat identical app and kernel versions in the mobile settings header or about hero', async () => {
+    const backend = createDemoBackend({ os: 'ios' })
+    const app = await backend.appInfo()
+    backend.appInfo = async () => ({ ...app, platform: 'ios', edition: 'rust', version: '0.1.5' })
+    backend.iosEngines = async () => [{
+      engine: 'rust',
+      installed: true,
+      connected: true,
+      version: 'active-profile',
+      engineVersion: '0.1.5',
+      lastError: null,
+    }]
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { props: { compact: true }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.5')
+
+      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()
+      expect(versions).toBe('v0.1.5')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('filters dead search entries by compact/edition/debug state and guides users to prerequisite toggles', async () => {
+    const backend = createDemoBackend()
+    const app = await backend.appInfo()
+    backend.appInfo = async () => ({ ...app, edition: 'rust', autostart: false })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+
+      // Rust edition hides Mihomo-only channel/update search results; non-debug hides kernel-gc.
+      const search = wrapper.get('[data-testid="settings-search"]')
+      await search.setValue('更新渠道')
+      expect(wrapper.find('[data-result="kernel-channel"]').exists()).toBe(false)
+      await search.setValue('回收内存')
+      expect(wrapper.find('[data-result="kernel-gc"]').exists()).toBe(false)
+
+      // Picking a conditionally hidden row (silent-start while autostart=false) highlights its parent and toasts a hint.
+      await search.setValue('静默启动')
+      const result = wrapper.get('[data-result="silent-start"]')
+      await result.trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+
+      expect(wrapper.get('[data-setting="autostart"]').classes()).toContain('srow-flash')
+      expect(store.toasts.value.some((toast) => toast.text.includes('开机自启'))).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('adds DNS query & traffic stats to mobile tool grid and keeps search accessible on mobile sub-pages', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+
+      // Mobile tool grid exposes DNS query and traffic stats shortcuts.
+      await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
+      expect(store.dnsQueryOpen.value).toBe(true)
+      store.dnsQueryOpen.value = false
+
+      await wrapper.get('[data-testid="tool-traffic-stats"]').trigger('click')
+      expect(store.trafficStatsOpen.value).toBe(true)
+      store.trafficStatsOpen.value = false
+
+      // Drill into a sub-page and search from the sub-page header.
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="mobile-subpage-search-toggle"]').trigger('click')
+      await flushPromises()
+
+      const search = wrapper.get('[data-testid="settings-search"]')
+      // Compact mode filters out desktop-only keyboard shortcuts.
+      await search.setValue('快捷键')
+      expect(wrapper.find('[data-result="shortcuts"]').exists()).toBe(false)
+
+      await search.setValue('DNS 覆写')
+      await wrapper.get('[data-result="dns-override"]').trigger('click')
+      await flushPromises()
+      expect(store.settingsTab.value).toBe('dns')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('places About & Update above Backup, deduplicates AppUpdateCard branding, and renders download progress', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      await flushPromises()
+
+      const panes = wrapper.findAll('.settings-pane-block').map((el) => el.attributes('data-pane'))
+      expect(panes).toEqual(['about', 'backup'])
+
+      const updateCard = wrapper.get('[data-testid="app-update"]')
+      expect(updateCard.classes()).toContain('no-brand')
+      expect(updateCard.find('.nav-row-brand').exists()).toBe(false)
+
+      store.appUpdate.status.value = 'downloading'
+      store.appUpdate.downloaded.value = 5 * 1024 * 1024
+      store.appUpdate.total.value = 10 * 1024 * 1024
+      await flushPromises()
+
+      const progress = wrapper.get('[data-testid="app-update-progress"] [role="progressbar"]')
+      expect(progress.attributes('aria-valuenow')).toBe('50')
+      expect(wrapper.get('[data-testid="app-update-progress"]').text()).toContain('50%')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('unifies KernelPane engine card to SettingsSection, aligns runtime log-level switching, and uses danger reset buttons', async () => {
+    const backend = createDemoBackend()
+    const runtimeLogSpy = vi.spyOn(backend, 'setRuntimeLogLevel')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+
+      const engineCard = wrapper.get('[data-testid="engine-card"]')
+      expect(engineCard.classes()).toContain('sgroup')
+      expect(engineCard.classes()).not.toContain('card')
+      expect(engineCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
+      // T9: independent editions display current kernel read-only without switchers or selected/unselected badges.
+      expect(engineCard.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(engineCard.find('[data-value="rust"]').exists()).toBe(false)
+      expect(engineCard.text()).not.toContain('已选择')
+      expect(engineCard.text()).not.toContain('未选择')
+
+      // Picking a concrete log level uses setRuntimeLogLevel for live hot-switching.
+      await wrapper.get('[data-testid="log-level-select"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-option-value="debug"]')?.click()
+      await vi.waitFor(() => {
+        expect(runtimeLogSpy).toHaveBeenCalledWith('debug')
+        expect(wrapper.get('[data-testid="reset-overrides"]').attributes('disabled')).toBeUndefined()
+      })
+
+      // Reset confirmation button uses danger styling.
+      await wrapper.get('[data-testid="reset-overrides"]').trigger('click')
+      await flushPromises()
+      const confirmBtn = document.body.querySelector('[data-testid="confirm-reset-overrides"]')
+      expect(confirmBtn?.classList.contains('danger')).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('dims dependent DNS rows when override is off, blocks invalid batch saves, and validates Fake-IP/proxy-host inputs', async () => {
+    const backend = createDemoBackend()
+    const saveSpy = vi.spyOn(backend, 'saveSettings')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-dns"]').trigger('click')
+      await flushPromises()
+
+      // Dependent DNS sections are dimmed while DNS override is off.
+      expect(wrapper.get('[data-testid="dns-dependent"]').classes()).toContain('dimmed')
+
+      // Invalid Fake-IP range displays inline error rather than silently reverting.
+      const fakeIp = wrapper.get('[data-testid="dns-fake-ip-range"]')
+      await fakeIp.trigger('focus')
+      await fakeIp.setValue('')
+      await fakeIp.trigger('blur')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="dns-range-error"]').text()).toContain('不能为空')
+
+      // Batch DNS policy save with invalid line is blocked without calling backend.
+      const savesBefore = saveSpy.mock.calls.length
+      await wrapper.get('[data-testid="open-dns-policy"]').trigger('click')
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="toggle-policy-batch"]')?.click()
+      await flushPromises()
+      const area = document.body.querySelector<HTMLTextAreaElement>('[data-testid="policy-batch-textarea"]')!
+      area.value = '+.good.example = 1.1.1.1\ninvalid-line-without-target'
+      area.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="save-dns-policy"]')?.click()
+      await flushPromises()
+      expect(saveSpy.mock.calls.length).toBe(savesBefore)
+      expect(document.body.querySelector('[data-testid="policy-batch-textarea"]')).not.toBeNull()
+
+      // Attempting to cancel a dirty EditorDialog triggers the unsaved leave guard.
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="policy-batch-textarea"]')).toBeNull()
+
+      // Proxy host rejects invalid host inline and auto-commits valid draft on unmount.
+      await wrapper.get('[data-testid="open-proxy"]').trigger('click')
+      await flushPromises()
+      const host = wrapper.get('[data-testid="proxy-host-input"]')
+      await host.trigger('focus')
+      await host.setValue('http://bad host')
+      await host.trigger('blur')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="proxy-host-error"]').text()).toContain('格式无效')
+
+      await host.trigger('focus')
+      await host.setValue('127.0.0.9')
+      // Unmount directly without blurring; valid dirty value commits automatically.
+      wrapper.unmount()
+      await flushPromises()
+      expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({
+        system_proxy: expect.objectContaining({ host: '127.0.0.9' }),
+      }))
+    } finally {
+      store.stop()
+    }
+  })
+
+  it('virtualizes large UWP app lists, keeps toggled rows visible under filters, and guards unsaved leave', async () => {
+    const backend = createDemoBackend()
+    const manyApps = Array.from({ length: 120 }, (_, index) => ({
+      name: `app-${index}`,
+      display_name: `Store App ${index}`,
+      family_name: `Vendor.App${index}_abc123`,
+      sid: `S-1-15-2-${index}`,
+      exempted: index % 2 === 0,
+    }))
+    backend.listUwpApps = async () => manyApps
+    const store = createStore(backend)
+    const onClose = vi.fn()
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(UwpLoopbackDialog, { open: true, onClose })
+      },
+    })
+    const wrapper = mount(Harness, { attachTo: document.body })
+    try {
+      await flushPromises()
+      // Virtualized: mounts a viewport window rather than all 120 rows.
+      const mountedRows = document.body.querySelectorAll('[data-testid="uwp-row"]')
+      expect(mountedRows.length).toBeGreaterThan(0)
+      expect(mountedRows.length).toBeLessThan(40)
+
+      // Switch to "未豁免" filter and toggle the first unexempted app: it must stay visible with a pending badge.
+      document.body.querySelector<HTMLElement>('[data-testid="uwp-filter"] [data-value="unexempted"]')?.click()
+      await flushPromises()
+      const targetFamily = 'Vendor.App1_abc123'
+      const row = document.body.querySelector<HTMLElement>(`[data-uwp-family="${targetFamily}"]`)!
+      expect(row).not.toBeNull()
+      row.click()
+      await flushPromises()
+      const afterToggle = document.body.querySelector<HTMLElement>(`[data-uwp-family="${targetFamily}"]`)
+      expect(afterToggle).not.toBeNull()
+      expect(afterToggle!.textContent).toContain('待添加')
+
+      // Closing while dirty prompts unsaved confirmation; confirming emits close.
+      document.body.querySelector<HTMLElement>('[data-testid="uwp-close"]')?.click()
+      await flushPromises()
+      expect(onClose).not.toHaveBeenCalled()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).not.toBeNull()
+
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+      expect(onClose).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('preserves dirty ListEditorDialog input across background snapshot polls and marks partial/invalid DNS KV input dirty', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-dns"]').trigger('click')
+      await flushPromises()
+
+      // Open DNS nameserver list editor and type an unsaved draft.
+      await wrapper.get('[data-testid="open-dns-nameserver"]').trigger('click')
+      await flushPromises()
+      const textarea = document.body.querySelector<HTMLTextAreaElement>('[data-testid="dns-nameserver-input"]')!
+      expect(textarea).not.toBeNull()
+      textarea.value = 'https://dns.quad9.net/dns-query\n1.1.1.1'
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+
+      // Simulate a background store poll delivering a fresh snapshot object with cloned settings/dns arrays.
+      const prev = store.snapshot.value
+      store.snapshot.value = {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          dns: {
+            ...prev.settings.dns,
+            nameserver: [...prev.settings.dns.nameserver],
+          },
+        },
+      }
+      await flushPromises()
+      expect(textarea.value).toBe('https://dns.quad9.net/dns-query\n1.1.1.1')
+
+      // Discard edits and verify dialog closes cleanly.
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')?.click()
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="dns-nameserver-input"]')).toBeNull()
+
+      // Partial un-added key in DNS policy editor counts as dirty and triggers discard confirmation on cancel.
+      await wrapper.get('[data-testid="open-dns-policy"]').trigger('click')
+      await flushPromises()
+      const patternInput = document.body.querySelector<HTMLInputElement>('[data-testid="policy-pattern-input"]')!
+      patternInput.value = '+.partial-only.example'
+      patternInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="discard-edits"]')).not.toBeNull()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="policy-pattern-input"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('renders KernelPane read-only for both Rust desktop and iOS editions and removes switch wording from catalog (T9)', async () => {
+    const kernelEntry = entryById('kernel-engine')
+    expect(kernelEntry).toBeDefined()
+    expect(kernelEntry?.description?.()).not.toContain('切换')
+    expect(kernelEntry?.keywords).not.toContain('切换')
+
+    const exitIpEntry = entryById('exit-ip')
+    expect(exitIpEntry?.description?.()).toContain('隐藏')
+
+    // Rust desktop edition shows only Rust kernel read-only without switcher or selection tags.
+    const rustBackend = createDemoBackend()
+    const baseApp = await rustBackend.appInfo()
+    rustBackend.appInfo = async () => ({ ...baseApp, edition: 'rust' })
+    const rustStore = createStore(rustBackend)
+    const rustWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: rustStore } },
+    })
+    try {
+      rustStore.start()
+      await flushPromises()
+      await rustWrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      const card = rustWrapper.get('[data-testid="engine-card"]')
+      expect(card.text()).toContain('Rust 内核')
+      expect(card.text()).not.toContain('Mihomo')
+      expect(card.text()).not.toContain('已选择')
+      expect(card.text()).not.toContain('未选择')
+      expect(card.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(card.find('[data-setting="kernel-engine"]').exists()).toBe(true)
+    } finally {
+      rustWrapper.unmount()
+      rustStore.stop()
+    }
+
+    // iOS edition shows current extension read-only with no switcher Segmented control.
+    const iosBackend = createDemoBackend({ os: 'ios' })
+    const iosApp = await iosBackend.appInfo()
+    iosBackend.appInfo = async () => ({ ...iosApp, platform: 'ios', edition: null })
+    iosBackend.iosEngines = async () => [
+      { engine: 'mihomo', installed: true, connected: false, version: 'v1', engineVersion: null, lastError: null },
+      { engine: 'rust', installed: true, connected: false, version: 'v1', engineVersion: null, lastError: null },
+    ]
+    const iosStore = createStore(iosBackend)
+    const iosWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: iosStore } },
+    })
+    try {
+      iosStore.start()
+      await flushPromises()
+      await iosWrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      const iosCard = iosWrapper.get('[data-testid="ios-vpn-card"]')
+      expect(iosCard.find('[role="radiogroup"]').exists()).toBe(false)
+      expect(iosCard.find('[data-setting="kernel-engine"]').exists()).toBe(true)
+      expect(iosCard.findAll('.srow-title').map((el) => el.text())).toContain('Mihomo')
+      expect(iosCard.findAll('.srow-title').map((el) => el.text())).not.toContain('Rust')
+    } finally {
+      iosWrapper.unmount()
+      iosStore.stop()
+    }
+  })
 })

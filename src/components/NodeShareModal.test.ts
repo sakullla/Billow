@@ -173,4 +173,75 @@ describe('NodeShareModal (R7, R10)', () => {
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith(find('[data-testid="node-share-uri"]').textContent?.trim())
   })
+
+  it('supports QR image save/copy, on-demand YAML toggle, chained proxy note, and error retry (T6)', async () => {
+    const write = vi.fn().mockResolvedValue(undefined)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { write, writeText },
+    })
+    class MockClipboardItem {
+      items: Record<string, Blob>
+      constructor(items: Record<string, Blob>) {
+        this.items = items
+      }
+    }
+    vi.stubGlobal('ClipboardItem', MockClipboardItem)
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:qr-test')
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    const { store, open, node } = await setupShareModal()
+    await store.importCustomNodes(
+      'anytls://secret@chain.example.com:443?sni=chain.example.com#Chain-Node',
+      { kind: 'profile_group', group: null },
+    )
+    const target = store.customNodes.value.nodes[0]!
+
+    // First export attempt fails -> retry button recovers cleanly
+    const origExport = store.backend.exportNodeShare.bind(store.backend)
+    let shouldFail = true
+    vi.spyOn(store.backend, 'exportNodeShare').mockImplementation(async (id) => {
+      if (shouldFail) {
+        shouldFail = false
+        throw new Error('temporary export error')
+      }
+      return origExport(id)
+    })
+
+    node.value = target
+    open.value = true
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="node-share-error"]')).not.toBeNull()
+    })
+    find<HTMLButtonElement>('[data-testid="node-share-retry"]').click()
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="node-share-qr-svg"]')).not.toBeNull()
+    })
+
+    // Chained node shows omission note
+    expect(find('[data-testid="node-share-chain-note"]').textContent).toContain('链式代理')
+
+    // On-demand YAML preview toggles open & closed
+    expect(document.querySelector('[data-testid="node-share-yaml"]')).toBeNull()
+    find<HTMLButtonElement>('[data-testid="node-share-toggle-yaml"]').click()
+    await flushPromises()
+    expect(find('[data-testid="node-share-yaml"]').textContent).toContain('type: anytls')
+    find<HTMLButtonElement>('[data-testid="node-share-toggle-yaml"]').click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="node-share-yaml"]')).toBeNull()
+
+    // Save QR triggers download and toast
+    find<HTMLButtonElement>('[data-testid="node-share-save-qr"]').click()
+    await flushPromises()
+    expect(store.toasts.value.some((toast) => toast.text.includes('已保存二维码图片'))).toBe(true)
+
+    // Copy QR button is available and handles canvas/clipboard gracefully
+    find<HTMLButtonElement>('[data-testid="node-share-copy-qr"]').click()
+    await flushPromises()
+    expect(store.toasts.value.some((toast) => toast.text.includes('二维码'))).toBe(true)
+
+    vi.unstubAllGlobals()
+  })
 })

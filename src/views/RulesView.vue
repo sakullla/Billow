@@ -12,7 +12,7 @@ import { compareText, formatRelative } from '../lib/format'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
-import { useVirtualList } from '../lib/ui/virtual'
+import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
 import type { RuleMatchResult, RuleRow } from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
@@ -21,8 +21,7 @@ const snap = computed(() => store.snapshot.value)
 
 type SortKey = 'order' | 'hits'
 
-const ROW_HEIGHT = computed(() => (props.compact ? 88 : 52))
-const PAGE = 300
+const ROW_HEIGHT = computed(() => (props.compact ? 92 : 52))
 
 const ruleCols = useColumnResize('rules', [
   { id: 'kind', defaultWidth: 124, minWidth: 80, maxWidth: 260 },
@@ -52,8 +51,8 @@ const query = ref('')
 const kind = ref<string | number>('all')
 const proxy = ref<string | number>('all')
 const sort = ref<SortKey>('order')
-const limit = ref(PAGE)
 const toggling = reactive<Record<string, boolean>>({})
+const restoringAll = ref(false)
 let loadId = 0
 
 async function load(quiet = false) {
@@ -152,16 +151,81 @@ const filtered = computed(() => {
   return list
 })
 
-/** The manual cap keeps a 300-row page fast; "显示更多" raises it a page at a time. */
-const capped = computed(() => filtered.value.slice(0, limit.value))
-
 const scroller = ref<HTMLElement | null>(null)
-const virtual = useVirtualList(
-  computed(() => capped.value.length),
-  () => ROW_HEIGHT.value,
-  8,
+const virtual = useDynamicVirtualList(
+  computed(() => filtered.value.length),
+  {
+    estimateHeight: () => ROW_HEIGHT.value,
+    overscan: 8,
+    keyOf: (i) => {
+      const entry = filtered.value[i]
+      return entry ? (entry.rule.key ?? `i${entry.index}`) : i
+    },
+  },
 )
-const visible = computed(() => capped.value.slice(virtual.window.value.start, virtual.window.value.end))
+const visible = computed(() => filtered.value.slice(virtual.window.value.start, virtual.window.value.end))
+
+const observedRows = new Map<HTMLElement, number>()
+const observedByKey = new Map<string, HTMLElement>()
+let rowObserver: ResizeObserver | null = null
+if (typeof ResizeObserver !== 'undefined') {
+  rowObserver = new ResizeObserver((entries) => {
+    if (!props.compact) return
+    for (const entry of entries) {
+      const el = entry.target as HTMLElement
+      if (!el.isConnected) {
+        rowObserver?.unobserve(el)
+        observedRows.delete(el)
+        continue
+      }
+      const idx = observedRows.get(el)
+      if (idx == null) continue
+      const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height
+      if (h > 0) virtual.setItemHeight(idx, h, scroller.value)
+    }
+  })
+}
+
+function clearObservedRows() {
+  rowObserver?.disconnect()
+  observedRows.clear()
+  observedByKey.clear()
+}
+
+function bindRuleRow(el: unknown, rowKey: string, rowIndex: number) {
+  const prev = observedByKey.get(rowKey)
+  if (!(el instanceof HTMLElement)) {
+    if (prev) {
+      rowObserver?.unobserve(prev)
+      observedRows.delete(prev)
+      observedByKey.delete(rowKey)
+    }
+    return
+  }
+  if (prev && prev !== el) {
+    rowObserver?.unobserve(prev)
+    observedRows.delete(prev)
+  }
+  if (!props.compact) {
+    observedByKey.delete(rowKey)
+    observedRows.delete(el)
+    rowObserver?.unobserve(el)
+    return
+  }
+  observedByKey.set(rowKey, el)
+  observedRows.set(el, rowIndex)
+  rowObserver?.observe(el)
+  const h = el.getBoundingClientRect?.().height ?? 0
+  if (h > 0) virtual.setItemHeight(rowIndex, h, scroller.value)
+}
+
+watch(
+  () => props.compact,
+  (isCompact) => {
+    if (!isCompact) clearObservedRows()
+    virtual.invalidate(scroller.value, { keepScroll: true })
+  },
+)
 
 let suppressFilterReset = false
 let pendingRestoreScrollTop: number | null = null
@@ -171,7 +235,6 @@ let pendingRestoreScrollTop: number | null = null
 watch(scroller, (el) => virtual.measure(el))
 watch([query, kind, proxy, sort, onlyDisabled], () => {
   if (suppressFilterReset) return
-  limit.value = PAGE
   virtual.reset(scroller.value)
 })
 
@@ -302,16 +365,12 @@ async function locateRuleRow(rowIndex: number, ruleKey?: string | null) {
     store.toast(tr('未在当前规则列表中找到该行'), 'info')
     return
   }
-  if (pos >= limit.value) {
-    limit.value = Math.ceil((pos + 1) / PAGE) * PAGE
-  }
   await nextTick()
-  const targetTop = Math.max(0, pos * ROW_HEIGHT.value - ROW_HEIGHT.value * 2)
   if (scroller.value) {
-    scroller.value.scrollTop = targetTop
+    virtual.scrollToIndex(pos, scroller.value, 'center')
     virtual.measure(scroller.value)
   } else {
-    virtual.scrollTop.value = targetTop
+    virtual.scrollToIndex(pos, null, 'center')
   }
   clearHighlight()
   const resolvedIndex = filtered.value[pos]?.index ?? rowIndex
@@ -332,7 +391,7 @@ function saveRuleReturn(targetPage: 'resources' | 'proxies') {
     proxyFilter: String(proxy.value),
     disabledOnly: onlyDisabled.value,
     listScrollTop: scroller.value?.scrollTop ?? virtual.scrollTop.value,
-    limit: limit.value,
+    limit: filtered.value.length,
     matcherOpen: matcherOpen.value,
     matchTarget: matchTarget.value,
     matchPort: matchPort.value,
@@ -385,6 +444,18 @@ function openHeadMenu(event: MouseEvent) {
   }
 }
 
+function dnsTargetForRule(rule: RuleRow): string | null {
+  const k = rule.kind.toUpperCase()
+  if (k !== 'DOMAIN' && k !== 'DOMAIN-SUFFIX') return null
+  const host = rule.payload.trim().replace(/^\.+/, '')
+  return host && !/\s/.test(host) ? host : null
+}
+
+function openDnsFromMatcher() {
+  const host = matchResult.value?.normalized_host || matchTarget.value.trim().replace(/:\d+$/, '')
+  store.openDnsQuery(host || undefined)
+}
+
 function buildRowMenuItems(rule: RuleRow): MenuItem[] {
   const items: MenuItem[] = [
     { id: 'copy', get label() { return tr('复制规则') }, icon: 'copy' },
@@ -399,6 +470,9 @@ function buildRowMenuItems(rule: RuleRow): MenuItem[] {
       icon: 'filter',
     },
   ]
+  if (dnsTargetForRule(rule)) {
+    items.push({ id: 'dns-query', get label() { return tr('DNS 查询') }, icon: 'search' })
+  }
   if (isRuleSet(rule)) {
     items.push({ id: 'open-ruleset', label: tr('查看规则集「{0}」', { 0: rule.payload }), icon: 'database' })
   }
@@ -442,6 +516,7 @@ function onContextSelect(item: MenuItem) {
   if (item.id === 'copy') void copyRuleRow(target)
   else if (item.id === 'filter-kind') kind.value = kind.value === target.kind ? 'all' : target.kind
   else if (item.id === 'filter-proxy') proxy.value = proxy.value === target.proxy ? 'all' : target.proxy
+  else if (item.id === 'dns-query') store.openDnsQuery(dnsTargetForRule(target) ?? undefined)
   else if (item.id === 'open-ruleset') openRuleSet(target.payload)
   else if (item.id === 'open-group') openProxyGroup(target.proxy)
   else if (item.id === 'toggle') void toggle(target)
@@ -490,6 +565,49 @@ async function toggle(rule: RuleRow) {
   }
 }
 
+async function restoreAllDisabled() {
+  if (restoringAll.value) return
+  const targets = rules.value.filter((rule) => rule.disabled && rule.key)
+  if (!targets.length) return
+  restoringAll.value = true
+  const context = loadId
+  let restored = 0
+  let failed = 0
+  try {
+    for (const rule of targets) {
+      if (context !== loadId || !rule.key) break
+      toggling[rule.key] = true
+      try {
+        const result = await store.backend.setRuleDisabled(rule.key, false)
+        if (context !== loadId) return
+        if (result.error) {
+          failed++
+        } else {
+          rules.value = result.rules
+          restored++
+        }
+      } catch {
+        failed++
+      } finally {
+        delete toggling[rule.key]
+      }
+    }
+    if (context !== loadId) return
+    if (restored > 0 && failed === 0) {
+      store.toast(tr('已恢复全部 {0} 条已禁用规则', { 0: restored }), 'success')
+    } else if (restored > 0) {
+      store.toast(tr('已恢复 {0} 条规则，{1} 条恢复失败', { 0: restored, 1: failed }), 'error')
+    } else if (failed > 0) {
+      store.toast(tr('恢复已禁用规则失败'), 'error')
+    }
+    if (restored > 0 && matcherOpen.value && matchResult.value && matchTarget.value.trim()) {
+      void runMatch()
+    }
+  } finally {
+    restoringAll.value = false
+  }
+}
+
 function consumeDiagnosticTarget(): boolean {
   const target = store.diagnosticTarget.value
   if (!target || target.kind !== 'rule-match') return false
@@ -524,7 +642,6 @@ function restoreRuleReturn(): boolean {
   kind.value = saved.kindFilter
   proxy.value = saved.proxyFilter
   onlyDisabled.value = saved.disabledOnly
-  limit.value = Math.max(PAGE, saved.limit)
   matcherOpen.value = saved.matcherOpen
   matchTarget.value = saved.matchTarget
   matchPort.value = saved.matchPort
@@ -549,10 +666,25 @@ watch(
   },
 )
 
-// A stopped kernel drops every row instead of keeping the previous session (R31).
+// A stopped kernel or profile switch drops rows (R31), while a background refresh
+// of the same active profile reloads quietly while keeping filters and scroll position.
 watch(
   [() => snap.value.kernel_running, () => snap.value.active_id, () => store.current.value?.updated_ms, () => snap.value.packet_controller_ready],
-  ([running]) => {
+  ([running, activeId, updatedMs, ready], [prevRunning, prevActiveId, prevUpdatedMs, prevReady]) => {
+    const sameActiveSession =
+      running && prevRunning && activeId === prevActiveId && ready === prevReady
+    if (sameActiveSession) {
+      if (updatedMs === prevUpdatedMs) return
+      const savedScrollTop = scroller.value?.scrollTop ?? virtual.scrollTop.value
+      void load(true).then(async () => {
+        await nextTick()
+        if (scroller.value) {
+          scroller.value.scrollTop = savedScrollTop
+          virtual.measure(scroller.value)
+        }
+      })
+      return
+    }
     ++loadId
     ++matchGen
     clearHighlight()
@@ -561,7 +693,6 @@ watch(
     matchPending.value = false
     pendingRestoreScrollTop = null
     rules.value = []
-    limit.value = PAGE
     resetFilters()
     if (running) {
       void load()
@@ -570,7 +701,6 @@ watch(
     rules.value = []
     error.value = null
     loading.value = false
-    limit.value = PAGE
     resetFilters()
   },
 )
@@ -593,6 +723,7 @@ onBeforeUnmount(() => {
   ++loadId
   ++matchGen
   clearHighlight()
+  clearObservedRows()
 })
 </script>
 
@@ -704,6 +835,19 @@ onBeforeUnmount(() => {
         data-testid="rule-disabled-filter"
         @click="onlyDisabled = !onlyDisabled"
       > {{ tr('已禁用') }} {{ disabledCount }}
+      </button>
+      <button
+        v-if="disabledCount > 0"
+        type="button"
+        class="btn ghost sm"
+        :disabled="restoringAll"
+        :aria-busy="restoringAll || undefined"
+        data-testid="rule-restore-all-disabled"
+        @click="restoreAllDisabled"
+      >
+        <span v-if="restoringAll" class="spinner xs" aria-hidden="true" />
+        <Icon v-else name="play" :size="13" />
+        {{ restoringAll ? tr('恢复中') : tr('恢复全部') }}
       </button>
       <Segmented v-if="hasHits" v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
       <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-rule-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
@@ -944,7 +1088,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="btn ghost sm"
                   data-testid="rule-match-uncertain-dns"
-                  @click="store.dnsQueryOpen.value = true"
+                  @click="openDnsFromMatcher()"
                 >
                   <Icon name="search" :size="13" />
                   {{ tr('DNS 查询') }}
@@ -1084,8 +1228,9 @@ onBeforeUnmount(() => {
       <div
         v-for="({ rule, index }, position) in visible"
         :key="rule.key ?? `i${index}`"
+        :ref="(el) => bindRuleRow(el, rule.key ?? `i${index}`, virtual.window.value.start + position)"
         class="rule-row"
-        :class="{ disabled: rule.disabled, highlighted: highlightedRowIndex === index }"
+        :class="{ 'is-compact': compact, disabled: rule.disabled, highlighted: highlightedRowIndex === index }"
         :data-row-index="virtual.window.value.start + position"
         :data-rule-index="index"
         :data-rule-key="rule.key ?? undefined"
@@ -1206,13 +1351,6 @@ onBeforeUnmount(() => {
         </span>
       </div>
       <div v-if="virtual.tail.value" class="rule-spacer" aria-hidden="true" :style="{ height: `${virtual.tail.value}px` }" />
-      <button
-        v-if="filtered.length > limit"
-        type="button"
-        class="btn ghost block"
-        data-testid="show-more-rules"
-        @click="limit += PAGE"
-      > {{ tr('显示更多（还有') }} {{ filtered.length - limit }} {{ tr('条）') }} </button>
     </div>
 
     <ContextMenu
@@ -1405,5 +1543,25 @@ onBeforeUnmount(() => {
 .rule-row.highlighted {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.rule-row.is-compact {
+  height: auto;
+  min-height: 76px;
+  align-content: flex-start;
+  overflow: visible;
+}
+
+.rule-row.is-compact .rule-payload {
+  white-space: normal;
+  word-break: break-word;
+  overflow: visible;
+}
+
+.rule-row.is-compact .rule-payload-text {
+  white-space: normal;
+  word-break: break-word;
+  overflow: visible;
+  text-overflow: clip;
 }
 </style>

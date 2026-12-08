@@ -104,7 +104,13 @@ export interface FocusTrapHandle {
   readonly active: boolean
 }
 
-const traps: number[] = []
+interface TrapEntry {
+  id: number
+  getTrigger: () => HTMLElement | null
+  setTrigger: (next: HTMLElement | null) => void
+}
+
+const traps: TrapEntry[] = []
 let nextTrapId = 0
 let scrollLocks = 0
 let scrollTarget: HTMLElement | null = null
@@ -191,17 +197,31 @@ function unlockBackgroundScroll(): void {
 }
 
 const inertCounts = new Map<HTMLElement, number>()
+const TOAST_LAYER_SELECTOR = '[data-toast-layer]'
 
-function inertBackground(root: HTMLElement): HTMLElement[] {
-  const inerted: HTMLElement[] = []
-  for (const child of Array.from(document.body.children)) {
-    if (!(child instanceof HTMLElement) || child === root) continue
+function containsToastLayer(element: HTMLElement): boolean {
+  return element.matches(TOAST_LAYER_SELECTOR) || Boolean(element.querySelector(TOAST_LAYER_SELECTOR))
+}
+
+function inertSiblings(parent: HTMLElement, skip: HTMLElement, inerted: HTMLElement[]): void {
+  for (const child of Array.from(parent.children)) {
+    if (!(child instanceof HTMLElement) || child === skip) continue
+    if (child.matches(TOAST_LAYER_SELECTOR)) continue
+    if (containsToastLayer(child)) {
+      inertSiblings(child, skip, inerted)
+      continue
+    }
     if (child.hasAttribute('inert') && !inertCounts.has(child)) continue
     const count = inertCounts.get(child) ?? 0
     if (count === 0) child.setAttribute('inert', '')
     inertCounts.set(child, count + 1)
     inerted.push(child)
   }
+}
+
+function inertBackground(root: HTMLElement): HTMLElement[] {
+  const inerted: HTMLElement[] = []
+  inertSiblings(document.body, root, inerted)
   return inerted
 }
 
@@ -218,7 +238,7 @@ function releaseInert(inerted: readonly HTMLElement[]): void {
 }
 
 function isTopmost(id: number): boolean {
-  return traps[traps.length - 1] === id
+  return traps[traps.length - 1]?.id === id
 }
 
 /**
@@ -232,6 +252,7 @@ export function useFocusTrap(
   let id = 0
   let active = false
   let trigger: HTMLElement | null = null
+  let activeContainer: HTMLElement | null = null
   let inerted: HTMLElement[] = []
   let scrollLocked = false
   let releaseLayer: (() => void) | null = null
@@ -248,6 +269,22 @@ export function useFocusTrap(
       options.onClose?.()
       return
     }
+    if (event.key === 'Tab') {
+      const toastLayer =
+        event.target instanceof Element ? event.target.closest<HTMLElement>(TOAST_LAYER_SELECTOR) : null
+      if (toastLayer) {
+        const toastFocusable = getFocusable(toastLayer)
+        const currentIndex = toastFocusable.indexOf(event.target as HTMLElement)
+        if (currentIndex >= 0) {
+          const nextIndex = currentIndex + (event.shiftKey ? -1 : 1)
+          if (nextIndex >= 0 && nextIndex < toastFocusable.length) {
+            event.preventDefault()
+            toastFocusable[nextIndex]?.focus()
+            return
+          }
+        }
+      }
+    }
     trapTab(event, container)
   }
 
@@ -255,7 +292,7 @@ export function useFocusTrap(
     if (!active || !isTopmost(id)) return
     const container = getContainer()
     const target = event.target
-    if (target instanceof Element && target.closest('[data-focus-portal]')) return
+    if (target instanceof Element && target.closest('[data-focus-portal], [data-toast-layer]')) return
     if (container && target instanceof Node && !container.contains(target)) {
       focusInitial(container, options.initialFocus)
     }
@@ -264,10 +301,17 @@ export function useFocusTrap(
   function activate(): void {
     if (active) return
     const container = getContainer()
+    activeContainer = container ?? null
     const focused = document.activeElement
     trigger = focused instanceof HTMLElement && focused !== document.body ? focused : null
     id = ++nextTrapId
-    traps.push(id)
+    traps.push({
+      id,
+      getTrigger: () => trigger,
+      setTrigger: (next) => {
+        trigger = next
+      },
+    })
     active = true
     releaseLayer = registerLayer(() => options.onClose?.())
     if (container) {
@@ -288,7 +332,8 @@ export function useFocusTrap(
     document.removeEventListener('keydown', onKeydown)
     document.removeEventListener('focusin', onFocusIn)
     const wasTopmost = isTopmost(id)
-    const index = traps.lastIndexOf(id)
+    const index = traps.findIndex((entry) => entry.id === id)
+    const above = index >= 0 && index + 1 < traps.length ? traps[index + 1] : null
     if (index >= 0) traps.splice(index, 1)
     releaseLayer?.()
     releaseLayer = null
@@ -298,10 +343,20 @@ export function useFocusTrap(
       unlockBackgroundScroll()
       scrollLocked = false
     }
-    if (options.restoreFocus !== false && wasTopmost && trigger?.isConnected) {
-      trigger.focus({ preventScroll: true })
+    const container = getContainer() ?? activeContainer
+    if (options.restoreFocus !== false) {
+      if (wasTopmost) {
+        if (trigger?.isConnected) trigger.focus({ preventScroll: true })
+      } else if (above && trigger) {
+        const aboveTrigger = above.getTrigger()
+        const insideClosing = Boolean(container && aboveTrigger && container.contains(aboveTrigger))
+        if (!aboveTrigger || !aboveTrigger.isConnected || insideClosing) {
+          above.setTrigger(trigger)
+        }
+      }
     }
     trigger = null
+    activeContainer = null
   }
 
   onMounted(activate)

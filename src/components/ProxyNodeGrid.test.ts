@@ -104,7 +104,7 @@ describe('proxy grid windowing', () => {
 })
 
 describe('phone row height', () => {
-  it('windows phone list rows at the one-line row height', async () => {
+  it('windows phone list rows at the one-line row height and keeps --node-height aligned across the 80-node threshold', async () => {
     const { wrapper } = setup(120)
     await wrapper.setProps({ compact: true })
     await nextTick()
@@ -112,6 +112,14 @@ describe('phone row height', () => {
     await wrapper.setProps({ dense: true })
     await nextTick()
     expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe('56px')
+
+    // Below vs above 80-node virtualization threshold share the exact same desktop card height.
+    const small = setup(40)
+    const large = setup(120)
+    await nextTick()
+    expect((small.wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe(
+      (large.wrapper.element as HTMLElement).style.getPropertyValue('--node-height'),
+    )
   })
 })
 
@@ -315,5 +323,279 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     await flushPromises()
     expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
     expect(groupNodeOrder(wrapper, '节点选择')).toHaveLength(4)
+  })
+
+  it('freezes delay sort and hide-failed during active latency tests, exposes cancel & retest-failed, and shows node switching state', async () => {
+    const { wrapper, store } = await mountProxies()
+
+    // Switch to delay sort and hide failed -> SG (already failed) is hidden.
+    await wrapper.find('[data-value="delay"]').trigger('click')
+    await wrapper.find('[data-testid="hide-failed-nodes"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01', '🇺🇸 美国 01'])
+
+    // Retest-failed button is available when failed nodes exist.
+    const retestBtn = wrapper.find('[data-testid="retest-failed"]')
+    expect(retestBtn.exists()).toBe(true)
+    const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
+    await retestBtn.trigger('click')
+    expect(retestSpy).toHaveBeenCalledTimes(1)
+
+    // Simulate active test -> order & hide-failed stay frozen even when streamed delays arrive or a node newly fails.
+    store.activeTest.value = { kind: 'all' }
+    await flushPromises()
+    store.testResults.value = {
+      '🇺🇸 美国 01': { delay: 12, failed: false },
+      '🇯🇵 日本 01': { delay: null, failed: true },
+    }
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01', '🇺🇸 美国 01'])
+
+    // Cancel button appears during testing and calls store.cancelNodeTest().
+    const cancelBtn = wrapper.find('[data-testid="cancel-node-test"]')
+    expect(cancelBtn.exists()).toBe(true)
+    const cancelSpy = vi.spyOn(store, 'cancelNodeTest').mockImplementation(async () => {
+      store.activeTest.value = null
+      return true
+    })
+    await cancelBtn.trigger('click')
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+
+    // After testing ends, the list re-sorts and applies hideFailed cleanly.
+    expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇺🇸 美国 01', '🇭🇰 香港 01'])
+
+    // Clicking a node shows switching state and guards against double clicks while in-flight.
+    let resolveSelect!: () => void
+    const selectSpy = vi.spyOn(store, 'selectNode').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveSelect = () => resolve(store.snapshot.value)
+        }),
+    )
+    const selectBtn = wrapper.find('[data-group-card="节点选择"] [data-testid="node-select-🇺🇸 美国 01"]')
+    await selectBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-group-card="节点选择"] [data-node="🇺🇸 美国 01"] [data-testid="node-switching"]').exists()).toBe(true)
+    await selectBtn.trigger('click')
+    expect(selectSpy).toHaveBeenCalledTimes(1)
+    resolveSelect()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="node-switching"]').exists()).toBe(false)
+  })
+
+  it('shows standalone group jump bar on 3+ groups even while filtering, supports mobile/custom mode switcher, dialer fallback, all-auto default open, hide-failed empty guidance, quota dedupe, and ChainPath touch detail', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      active_id: null,
+      custom_profile_active: true,
+      connected: true,
+      kernel_running: true,
+      node_catalog: [
+        {
+          name: '自动选择',
+          kind: 'auto',
+          group_type: 'url-test',
+          now: '🇭🇰 落地 01',
+          sort: 'default',
+          pinnable: true,
+          fixed: '🇭🇰 落地 01',
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 落地 01', node_type: '', tags: [], dialer_proxy: '🇸🇬 中转 01', selected: true, delay_ms: 88, failed: false },
+            { name: '🇸🇬 中转 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: null, failed: true },
+            { name: '剩余流量：50 GB', node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false },
+          ],
+        },
+        {
+          name: '故障转移',
+          kind: 'auto',
+          group_type: 'fallback',
+          now: '🇭🇰 落地 01',
+          sort: 'default',
+          pinnable: true,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 落地 01', node_type: '', tags: [], dialer_proxy: '🇸🇬 中转 01', selected: true, delay_ms: 88, failed: false },
+            { name: '剩余流量：50 GB', node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false },
+          ],
+        },
+        {
+          name: '负载均衡',
+          kind: 'auto',
+          group_type: 'load-balance',
+          now: '🇭🇰 落地 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 落地 01', node_type: '', tags: [], dialer_proxy: '🇸🇬 中转 01', selected: true, delay_ms: 88, failed: false },
+          ],
+        },
+      ],
+    }
+
+    const wrapper = mount(ProxiesView, {
+      props: { compact: true },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // All-auto config opens the first group by default.
+    expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
+
+    // Mobile & custom-profile mode switcher is rendered.
+    expect(wrapper.find('[data-testid="proxies-mobile-mode"]').exists()).toBe(true)
+
+    // Standalone group jump bar is visible even without opening filter drawer.
+    expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+
+    // dialer_proxy fallback renders chained tag and empty node_type renders no empty .node-type.
+    const nodeCard = wrapper.find('[data-group-card="自动选择"] [data-node="🇭🇰 落地 01"]')
+    expect(nodeCard.find('[data-testid="node-dialer-fallback"]').text()).toContain('链式 · 🇸🇬 中转 01')
+    expect(nodeCard.find('.node-type').exists()).toBe(false)
+
+    // Touch ChainPath expansion reveals full chain detail without toggling group collapse.
+    const relayBadge = wrapper.find('[data-group-card="自动选择"] [data-testid="chain-relay-badge"]')
+    expect(relayBadge.exists()).toBe(true)
+    await relayBadge.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-group-card="自动选择"] [data-testid="chain-detail"]').text()).toContain('🇸🇬 中转 01')
+    expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
+
+    // Expand second group -> identical info-node quota banner is deduplicated (shown only once).
+    await wrapper.find('[data-testid="group-toggle-故障转移"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="group-info"]')).toHaveLength(1)
+
+    // Filtering to a failed-only node while hideFailed is active shows explicit hide-failed empty guidance.
+    await wrapper.find('[data-testid="toggle-options"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="hide-failed-nodes"]').trigger('click')
+    await wrapper.find('[data-testid="region-filter-SG"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="no-match"]').text()).toContain('超时')
+    expect(wrapper.find('[data-testid="show-failed-nodes-empty"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="show-failed-nodes-empty"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
+    expect(wrapper.find('[data-node="🇸🇬 中转 01"]').exists()).toBe(true)
+  })
+
+  it('preserves active search/region filters when jumping via group-jump-bar on desktop and captures frozen state when mounted or switched to delay mid-test', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    localStorage.setItem('billow:proxy-sort', JSON.stringify('delay'))
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      node_catalog: [
+        {
+          name: '主力组',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 150, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 80, failed: false },
+          ],
+        },
+        {
+          name: '流媒体',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 150, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 80, failed: false },
+          ],
+        },
+        {
+          name: 'AI 服务',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 150, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 80, failed: false },
+          ],
+        },
+      ],
+    }
+    // Start a latency test BEFORE ProxiesView mounts to verify immediate freeze capture.
+    store.activeTest.value = { kind: 'all' }
+
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Order is frozen immediately upon mount mid-test (JP 80ms ahead of HK 150ms).
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
+    store.testResults.value = { '🇭🇰 香港 01': { delay: 15, failed: false } }
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
+
+    // Switching sort to default then back to delay mid-test captures the current delay order and keeps it frozen.
+    await wrapper.find('[data-value="default"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
+    await wrapper.find('[data-value="delay"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
+    store.testResults.value = { '🇭🇰 香港 01': { delay: 15, failed: false }, '🇯🇵 日本 01': { delay: 5, failed: false } }
+    await flushPromises()
+    // Still frozen at HK first until test finishes!
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
+    store.activeTest.value = null
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
+
+    // Apply a region filter and jump to AI 服务 via standalone group-jump-bar -> filter MUST stay active!
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="region-filter-HK"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="jump-group-AI 服务"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="region-filter-HK"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-group-card="AI 服务"]').classes()).toContain('open')
+    expect(groupNodeOrder(wrapper, 'AI 服务')).toEqual(['🇭🇰 香港 01'])
   })
 })

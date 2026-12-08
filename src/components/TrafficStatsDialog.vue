@@ -432,7 +432,7 @@ onBeforeUnmount(() => {
               </tr>
             </thead>
             <tbody ref="tableBody">
-              <tr v-if="windowed && list.offset.value" aria-hidden="true">
+              <tr v-if="windowed && list.offset.value" class="traffic-spacer-row" aria-hidden="true">
                 <td class="traffic-spacer" colspan="4" :style="{ height: list.offset.value + 'px' }" />
               </tr>
               <tr v-for="(row, index) in visibleRows" :key="row.key" data-testid="traffic-row" :data-key="row.key"
@@ -441,11 +441,11 @@ onBeforeUnmount(() => {
                   <span class="traffic-label-text" :class="{ muted: row.key === 'direct' }" :title="row.label">{{ row.label }}</span>
                   <span class="traffic-share" aria-hidden="true"><span :style="{ width: rowShare(row) }" /></span>
                 </td>
-                <td class="num mono">{{ formatBytes(row.download) }}</td>
-                <td class="num mono">{{ formatBytes(row.upload) }}</td>
-                <td class="num mono strong">{{ formatBytes(row.upload + row.download) }}</td>
+                <td class="num mono" :data-label="t('traffic.download')">{{ formatBytes(row.download) }}</td>
+                <td class="num mono" :data-label="t('traffic.upload')">{{ formatBytes(row.upload) }}</td>
+                <td class="num mono strong" :data-label="t('traffic.total')">{{ formatBytes(row.upload + row.download) }}</td>
               </tr>
-              <tr v-if="windowed && list.tail.value" aria-hidden="true">
+              <tr v-if="windowed && list.tail.value" class="traffic-spacer-row" aria-hidden="true">
                 <td class="traffic-spacer" colspan="4" :style="{ height: list.tail.value + 'px' }" />
               </tr>
             </tbody>
@@ -557,6 +557,7 @@ onBeforeUnmount(() => {
 
 .traffic-dates {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-top: -6px;
@@ -564,8 +565,8 @@ onBeforeUnmount(() => {
 
 .traffic-dates .input {
   width: auto;
-  min-width: 0;
-  flex: 0 1 170px;
+  min-width: 120px;
+  flex: 1 1 140px;
 }
 
 .traffic-summary {
@@ -592,8 +593,9 @@ onBeforeUnmount(() => {
 
 .traffic-summary-split {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   padding-bottom: 3px;
 }
 
@@ -711,6 +713,7 @@ onBeforeUnmount(() => {
 
 .traffic-foot-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-left: auto;
 }
@@ -718,5 +721,132 @@ onBeforeUnmount(() => {
 /* Phone sheets stretch footer buttons; this footer keeps its quiet, compact actions. */
 .traffic-foot .btn {
   flex: none;
+}
+
+/* Below 560px (and compact sheets), stack each table row into a 2-row compact grid so 375px never clips figures. */
+@media (max-width: 560px) {
+  .traffic-table {
+    display: block;
+    table-layout: auto;
+  }
+  .traffic-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .traffic-table tbody {
+    display: block;
+    width: 100%;
+  }
+  .traffic-table tbody tr[data-key] {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px 8px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .traffic-table tbody tr[data-key]:last-child {
+    border-bottom: 0;
+  }
+  .traffic-table tbody tr[data-key] td {
+    padding: 0;
+    border: 0;
+  }
+  .traffic-table tbody tr[data-key] td.traffic-label {
+    grid-column: 1 / -1;
+  }
+  .traffic-table tbody tr[data-key] td.num {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    text-align: left;
+    font-size: var(--text-xs);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .traffic-table tbody tr[data-key] td.num::before {
+    content: attr(data-label);
+    font-family: var(--font);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-3);
+  }
+  .traffic-table tbody tr.traffic-spacer-row {
+    display: block;
+  }
+  .traffic-table td.traffic-spacer {
+    display: block;
+    width: 100%;
+  }
+}
+
+:global(.compact .traffic-table) {
+  display: block;
+  table-layout: auto;
+}
+:global(.compact .traffic-table thead) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+:global(.compact .traffic-table tbody) {
+  display: block;
+  width: 100%;
+}
+:global(.compact .traffic-table tbody tr[data-key]) {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+:global(.compact .traffic-table tbody tr[data-key]:last-child) {
+  border-bottom: 0;
+}
+:global(.compact .traffic-table tbody tr[data-key] td) {
+  padding: 0;
+  border: 0;
+}
+:global(.compact .traffic-table tbody tr[data-key] td.traffic-label) {
+  grid-column: 1 / -1;
+}
+:global(.compact .traffic-table tbody tr[data-key] td.num) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+:global(.compact .traffic-table tbody tr[data-key] td.num::before) {
+  content: attr(data-label);
+  font-family: var(--font);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+:global(.compact .traffic-table tbody tr.traffic-spacer-row) {
+  display: block;
+}
+:global(.compact .traffic-table td.traffic-spacer) {
+  display: block;
+  width: 100%;
 }
 </style>

@@ -575,12 +575,29 @@ pub async fn ios_vpn_connect(engine: String, version: String) -> Result<(), IosV
     .await
 }
 
+fn disconnect_with<T: HostTransport>(
+    transport: &T,
+    cancel_node_test: impl FnOnce(),
+    checkpoint: impl FnOnce(),
+) -> Result<(), IosVpnError> {
+    cancel_node_test();
+    checkpoint();
+    dispatch(transport, &HostRequest::new("disconnect"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn ios_vpn_disconnect(app: tauri::AppHandle) -> Result<(), IosVpnError> {
     run(move || {
-        crate::with_profile(&app, |session| crate::checkpoint_traffic_history(&app, session));
-        dispatch(&PlatformTransport, &HostRequest::new("disconnect"))?;
-        Ok(())
+        disconnect_with(
+            &PlatformTransport,
+            || {
+                crate::cancel_active_node_test(&app);
+            },
+            || {
+                crate::with_profile(&app, |session| crate::checkpoint_traffic_history(&app, session));
+            },
+        )
     })
     .await
 }
@@ -958,5 +975,85 @@ mod tests {
             .request(r#"{"command":"engines"}"#)
             .unwrap_err();
         assert_eq!(error.code, CODE_NOT_IOS);
+    }
+
+    #[test]
+    fn ios_vpn_disconnect_cancels_active_node_test_before_dispatching() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::ProfileStore::new(crate::ProfileSession {
+            book: crate::profile::ProfileBook::open(dir.path()),
+            runtime: crate::profile::ProcessRuntime::new(dir.path()),
+            proxy: crate::takeover::host_proxy(),
+            tun: crate::takeover::host_tun(),
+            vpn: crate::takeover::host_vpn(),
+        });
+        let (_run_id, cancel) = store.begin_node_test();
+        assert!(!cancel.load(Ordering::Acquire));
+
+        struct OrderedTransport<'a> {
+            steps: &'a RefCell<Vec<&'static str>>,
+            cancel: &'a std::sync::atomic::AtomicBool,
+            fail: bool,
+        }
+        impl HostTransport for OrderedTransport<'_> {
+            fn request(&self, payload: &str) -> Result<String, IosVpnError> {
+                let req: HostRequest = serde_json::from_str(payload).unwrap();
+                assert_eq!(req.command, "disconnect");
+                assert!(
+                    self.cancel.load(Ordering::Acquire),
+                    "active node test must be cancelled before disconnect is dispatched"
+                );
+                self.steps.borrow_mut().push("disconnect");
+                if self.fail {
+                    Err(IosVpnError::host("bridge failure"))
+                } else {
+                    Ok(r#"{"ok":true,"data":null}"#.to_string())
+                }
+            }
+        }
+
+        let steps = RefCell::new(Vec::new());
+        let transport = OrderedTransport {
+            steps: &steps,
+            cancel: cancel.as_ref(),
+            fail: false,
+        };
+        disconnect_with(
+            &transport,
+            || {
+                assert!(store.cancel_node_test());
+                steps.borrow_mut().push("cancel");
+            },
+            || {
+                assert!(cancel.load(Ordering::Acquire));
+                steps.borrow_mut().push("checkpoint");
+            },
+        )
+        .unwrap();
+        assert_eq!(*steps.borrow(), ["cancel", "checkpoint", "disconnect"]);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!store.cancel_node_test());
+
+        // Even when the host bridge fails to disconnect, cancellation already took effect.
+        let (_run_id2, cancel2) = store.begin_node_test();
+        let fail_steps = RefCell::new(Vec::new());
+        let fail_transport = OrderedTransport {
+            steps: &fail_steps,
+            cancel: cancel2.as_ref(),
+            fail: true,
+        };
+        assert!(disconnect_with(
+            &fail_transport,
+            || {
+                store.cancel_node_test();
+                fail_steps.borrow_mut().push("cancel");
+            },
+            || fail_steps.borrow_mut().push("checkpoint"),
+        )
+        .is_err());
+        assert_eq!(*fail_steps.borrow(), ["cancel", "checkpoint", "disconnect"]);
+        assert!(cancel2.load(Ordering::Acquire));
     }
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import type { LandingRule, LandingRuleTarget } from '../lib/types'
@@ -35,6 +35,51 @@ const editingIndex = ref<number | null>(null)
 const editPattern = ref('')
 const editTarget = ref('custom_group')
 const error = ref<string | null>(null)
+const discardOpen = ref(false)
+const initialSnapshot = ref('')
+
+function serializeDraft(): string {
+  const presets = Object.keys(presetDrafts.value)
+    .sort()
+    .map((id) => {
+      const p = presetDrafts.value[id]!
+      return [id, p.enabled, p.target]
+    })
+  const domains = domainRules.value.map((d) => [d.enabled, d.pattern, d.target])
+  return JSON.stringify({ rulesEnabled: rulesEnabled.value, presets, domains })
+}
+
+const isDirty = computed(
+  () =>
+    props.open &&
+    (serializeDraft() !== initialSnapshot.value ||
+      Boolean(newDomain.value.trim()) ||
+      editingIndex.value !== null),
+)
+
+function beforeClose(): boolean {
+  if (store.busy['customNodes:rules']) return false
+  if (isDirty.value) {
+    discardOpen.value = true
+    return false
+  }
+  return true
+}
+
+function requestClose() {
+  if (store.busy['customNodes:rules']) return
+  if (isDirty.value) {
+    discardOpen.value = true
+    return
+  }
+  emit('close')
+}
+
+async function confirmDiscard() {
+  discardOpen.value = false
+  await nextTick()
+  emit('close')
+}
 
 const enabledSummaryCount = computed(() => {
   const presets = Object.values(presetDrafts.value).filter((item) => item.enabled).length
@@ -110,8 +155,12 @@ function targetOptionsFor(currentValue: string) {
 watch(
   () => props.open,
   (open) => {
-    if (!open) return
+    if (!open) {
+      discardOpen.value = false
+      return
+    }
     error.value = null
+    discardOpen.value = false
     newDomain.value = ''
     newDomainTarget.value = 'custom_group'
     editingIndex.value = null
@@ -141,6 +190,7 @@ watch(
         pattern: rule.rule.pattern,
         target: encodeTarget(rule.target),
       }))
+    initialSnapshot.value = serializeDraft()
   },
   { immediate: true },
 )
@@ -260,6 +310,7 @@ async function submit() {
     wide
     :title="t('customNodes.rules.title')"
     :subtitle="t('customNodes.landingRulesHint')"
+    :before-close="beforeClose"
     @close="emit('close')"
   >
     <div class="stack">
@@ -483,7 +534,7 @@ async function submit() {
     </div>
 
     <template #footer>
-      <button type="button" class="btn ghost" @click="emit('close')">{{ tr('取消') }}</button>
+      <button type="button" class="btn ghost" @click="requestClose">{{ tr('取消') }}</button>
       <button
         type="button"
         class="btn primary"
@@ -494,6 +545,14 @@ async function submit() {
         <span v-if="store.busy['customNodes:rules']" class="spinner xs" aria-hidden="true" />
         {{ t('customNodes.rules.save') }}
       </button>
+    </template>
+  </Modal>
+
+  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="discardOpen = false">
+    <p>{{ tr('关闭后，这次对落地分流规则的修改不会保存。') }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn danger" data-testid="discard-landing-rules" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
     </template>
   </Modal>
 </template>

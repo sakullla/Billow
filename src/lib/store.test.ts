@@ -1,14 +1,21 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { effectScope } from 'vue'
+import { defineComponent, effectScope, provide } from 'vue'
 import App from '../App.vue'
-import { createBackend, normalizeBackupWritePassphrase } from './backend'
+import {
+  createBackend,
+  normalizeBackupWritePassphrase,
+  normalizeNodeTest,
+  normalizeRemoteBackup,
+  type NodeTestEvent,
+} from './backend'
 import { createDemoBackend, encryptDemoBackupText } from './demo'
 import { applyLocale, t, tr } from './i18n'
 import { looksLikeCustomNodeInput } from './links'
 import { FAVORITE_NODES_STORAGE_KEY } from './proxyFilters'
-import { searchSettings } from './settings/catalog'
-import { createStore, type Store } from './store'
+import { entryById, searchSettings } from './settings/catalog'
+import { classifySettingsEffect, settingsEffectMessage, useSettingsSave } from './settings/save'
+import { STORE, createStore, type Store } from './store'
 import {
   CUSTOM_PROFILE_ID,
   LANDING_GROUP_NAME,
@@ -1273,5 +1280,487 @@ describe('UX parity & polish store + demo contract (T7)', () => {
     expect(tr('系统代理守卫')).toBe('System proxy guard')
     expect(tr('状态栏显示实时速率')).toBe('Show live speed in menu bar')
     expect(tr('Linux TUN 权限授权')).toBe('Linux TUN permissions')
+  })
+})
+
+describe('T2 decoupled node tests, exit IP signature, settings catalog/save, and DNS prefill', () => {
+  it('normalizes NodeTestEvent.run_id and RemoteBackup.encrypted across Tauri & demo contracts', async () => {
+    expect(
+      normalizeNodeTest({ node: 'HK-01', delay: 42, failed: false, tested: 1, total: 5, run_id: 9 }),
+    ).toEqual({ node: 'HK-01', delay: 42, failed: false, tested: 1, total: 5, run_id: 9 })
+    expect(
+      normalizeNodeTest({ node: 'HK-01', delay: null, failed: true, tested: 1, total: 5 }),
+    ).toEqual({ node: 'HK-01', delay: null, failed: true, tested: 1, total: 5, run_id: null })
+
+    expect(
+      normalizeRemoteBackup({
+        name: 'billow-backup-enc-mac-20261208-120000.json',
+        device: 'mac',
+        modified: null,
+        size: 1024,
+        encrypted: true,
+      }),
+    ).toMatchObject({ name: 'billow-backup-enc-mac-20261208-120000.json', encrypted: true })
+    expect(
+      normalizeRemoteBackup({
+        name: 'billow-backup-enc-mac-20261208-120000.json',
+        device: 'mac',
+        modified: null,
+        size: 1024,
+      }),
+    ).toMatchObject({ encrypted: true })
+    expect(
+      normalizeRemoteBackup({
+        name: 'billow-backup-mac-20261208-120000.json',
+        device: 'mac',
+        modified: null,
+        size: 512,
+      }),
+    ).toMatchObject({ encrypted: false })
+
+    // Demo WebDAV marks encrypted uploads with billow-backup-enc- prefix and encrypted=true.
+    const backend = createDemoBackend()
+    await backend.setWebdav('https://dav.example.com/billow', 'u', 'p')
+    const testP = backend.testWebdav()
+    await vi.advanceTimersByTimeAsync(200)
+    expect((await testP).available).toBe(true)
+
+    const encUpload = backend.uploadBackup('pass123')
+    await vi.advanceTimersByTimeAsync(250)
+    const encName = await encUpload
+    expect(encName).toMatch(/^billow-backup-enc-/)
+
+    const plainUpload = backend.uploadBackup()
+    await vi.advanceTimersByTimeAsync(250)
+    const plainName = await plainUpload
+    expect(plainName).toMatch(/^billow-backup-demo-/)
+
+    const listP = backend.listRemoteBackups()
+    await vi.advanceTimersByTimeAsync(150)
+    const listed = await listP
+    expect(listed.find((b) => b.name === encName)?.encrypted).toBe(true)
+    expect(listed.find((b) => b.name === plainName)?.encrypted).toBe(false)
+  })
+
+  it('decouples runNodeTest from the global mutation queue and keeps live poll() traffic flowing', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    await store.start()
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    const testGate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(testGate.promise)
+    const stateSpy = vi.spyOn(backend, 'state')
+    let tick = 0
+    stateSpy.mockImplementation(async () => ({
+      ...store.snapshot.value,
+      upload: 100 + tick * 50,
+      download: 500 + ++tick * 100,
+    }))
+
+    const runningTest = store.testAll()
+    await flushPromises()
+    expect(store.testing.value).toBe(true)
+    expect(store.busy.testAll).toBe(true)
+
+    // Mutating operations (selectNode, setMode) complete immediately without waiting on testAll.
+    const switchP = store.selectNode('节点选择', '日本 01')
+    await vi.advanceTimersByTimeAsync(120)
+    await switchP
+    expect(store.snapshot.value.node_catalog.find((g) => g.name === '节点选择')?.now).toBe('日本 01')
+
+    const modeP = store.setMode('global')
+    await vi.advanceTimersByTimeAsync(120)
+    await modeP
+    expect(store.snapshot.value.mode).toBe('global')
+    expect(store.testing.value).toBe(true)
+
+    // Live polling continues updating traffic samples while testing is active.
+    const samplesBefore = store.trafficSamples.value
+    stateSpy.mockClear()
+    await vi.advanceTimersByTimeAsync(2000)
+    await flushPromises()
+    expect(stateSpy).toHaveBeenCalled()
+    expect(store.trafficSamples.value).toBeGreaterThan(samplesBefore)
+    expect(store.traffic.value.down.at(-1)).toBeGreaterThanOrEqual(600)
+
+    testGate.resolve(store.snapshot.value)
+    await runningTest
+    expect(store.testing.value).toBe(false)
+    expect(store.busy.testAll).toBeUndefined()
+  })
+
+  it('supports cancelNodeTest(), retestFailedNodes(), and discards late node-test events across epochs/run_id', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    let emitNodeTest!: (event: NodeTestEvent) => void
+    vi.spyOn(backend, 'onNodeTest').mockImplementation(async (handler) => {
+      emitNodeTest = handler
+      return () => {}
+    })
+    await store.start()
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    // Idle cancel is a clean false no-op.
+    expect(await store.cancelNodeTest()).toBe(false)
+
+    // Run 1: receives run_id=1 event, then user cancels.
+    const run1Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(run1Gate.promise)
+    const cancelSpy = vi.spyOn(backend, 'cancelNodeTest').mockResolvedValueOnce(true)
+
+    const run1 = store.testAll()
+    await flushPromises()
+    emitNodeTest({ node: '香港 01', delay: 45, failed: false, tested: 1, total: 5, run_id: 1 })
+    expect(store.testResults.value['香港 01']).toEqual({ delay: 45, failed: false })
+
+    expect(await store.cancelNodeTest()).toBe(true)
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    expect(store.testing.value).toBe(false)
+    expect(store.activeTest.value).toBeNull()
+    expect(store.busy.testAll).toBeUndefined()
+    expect(store.testResults.value).toEqual({})
+
+    // Late event from cancelled run_id=1 while idle is ignored.
+    emitNodeTest({ node: '香港 02', delay: 80, failed: false, tested: 2, total: 5, run_id: 1 })
+    expect(store.testResults.value).toEqual({})
+
+    // Start Run 2 immediately; stale event from run_id=1 must STILL be dropped even while Run 2 is active.
+    const run2Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(run2Gate.promise)
+    const run2 = store.testAll()
+    await flushPromises()
+    emitNodeTest({ node: '日本 01', delay: 999, failed: false, tested: 3, total: 5, run_id: 1 })
+    expect(store.testResults.value['日本 01']).toBeUndefined()
+
+    emitNodeTest({ node: '日本 01', delay: 32, failed: false, tested: 1, total: 5, run_id: 2 })
+    expect(store.testResults.value['日本 01']).toEqual({ delay: 32, failed: false })
+
+    // Resolving cancelled Run 1 does NOT clobber active Run 2 (including its busy flag).
+    run1Gate.resolve({ ...store.snapshot.value, nodes_error: 'stale error from run 1' })
+    expect(await run1).toBeUndefined()
+    expect(store.testing.value).toBe(true)
+    expect(store.busy.testAll).toBe(true)
+    expect(store.snapshot.value.nodes_error).toBeNull()
+
+    // Disconnecting mid-test invalidates Run 2, cancels on backend, and discards Run 2's late resolution.
+    cancelSpy.mockResolvedValueOnce(true)
+    const disc = store.disconnect()
+    await vi.advanceTimersByTimeAsync(350)
+    await disc
+    expect(store.testing.value).toBe(false)
+    expect(cancelSpy).toHaveBeenCalledTimes(2)
+    run2Gate.resolve({ ...store.snapshot.value, connected: true })
+    expect(await run2).toBeUndefined()
+    expect(store.connected.value).toBe(false)
+  })
+
+  it('retires late run_id=1 events after cancel-before-first-event and supersedes stale run_id when run_id=2 arrives', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    let emitNodeTest!: (event: NodeTestEvent) => void
+    vi.spyOn(backend, 'onNodeTest').mockImplementation(async (handler) => {
+      emitNodeTest = handler
+      return () => {}
+    })
+    await store.start()
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    // Scenario A: cancel Run 1 before any event arrives, then a late run_id=1 event arrives while idle.
+    const run1Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(run1Gate.promise)
+    vi.spyOn(backend, 'cancelNodeTest').mockResolvedValue(true)
+
+    const run1 = store.testAll()
+    await flushPromises()
+    expect(await store.cancelNodeTest()).toBe(true)
+    expect(store.testing.value).toBe(false)
+
+    // Late run_id=1 event while idle advances retiredRunId and is ignored.
+    emitNodeTest({ node: '香港 01', delay: 888, failed: false, tested: 1, total: 5, run_id: 1 })
+    expect(store.testResults.value).toEqual({})
+
+    // Start Run 2: further late run_id=1 events are rejected immediately, while run_id=2 events apply.
+    const run2Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll').mockReturnValueOnce(run2Gate.promise)
+    const run2 = store.testAll()
+    await flushPromises()
+    emitNodeTest({ node: '香港 02', delay: 777, failed: false, tested: 2, total: 5, run_id: 1 })
+    expect(store.testResults.value['香港 02']).toBeUndefined()
+    emitNodeTest({ node: '日本 01', delay: 28, failed: false, tested: 1, total: 5, run_id: 2 })
+    expect(store.testResults.value['日本 01']).toEqual({ delay: 28, failed: false })
+    expect(store.busy.testAll).toBe(true)
+
+    // Settling cancelled Run 1 leaves Run 2 active and busy.
+    run1Gate.resolve(store.snapshot.value)
+    expect(await run1).toBeUndefined()
+    expect(store.busy.testAll).toBe(true)
+
+    run2Gate.resolve(store.snapshot.value)
+    await run2
+    expect(store.busy.testAll).toBeUndefined()
+
+    // Scenario B: cancel Run 3 before first event, start Run 4 immediately before any idle event,
+    // late run_id=3 arrives first and is superseded & cleared once run_id=4 arrives.
+    const run3Gate = deferred<Snapshot>()
+    const run4Gate = deferred<Snapshot>()
+    vi.spyOn(backend, 'testAll')
+      .mockReturnValueOnce(run3Gate.promise)
+      .mockReturnValueOnce(run4Gate.promise)
+
+    const run3 = store.testAll()
+    await flushPromises()
+    expect(await store.cancelNodeTest()).toBe(true)
+
+    const run4 = store.testAll()
+    await flushPromises()
+    emitNodeTest({ node: '美国 01', delay: 666, failed: false, tested: 1, total: 5, run_id: 3 })
+    expect(store.testResults.value['美国 01']).toEqual({ delay: 666, failed: false })
+
+    // Real Run 4 event (run_id=4 > 3) retires run_id=3, clears stale run_id=3 results, and records run_id=4.
+    emitNodeTest({ node: '新加坡 01', delay: 41, failed: false, tested: 1, total: 5, run_id: 4 })
+    expect(store.testResults.value).toEqual({ '新加坡 01': { delay: 41, failed: false } })
+
+    // Any subsequent late run_id=3 event is rejected.
+    emitNodeTest({ node: '美国 02', delay: 555, failed: false, tested: 2, total: 5, run_id: 3 })
+    expect(store.testResults.value['美国 02']).toBeUndefined()
+
+    run3Gate.resolve(store.snapshot.value)
+    expect(await run3).toBeUndefined()
+    expect(store.busy.testAll).toBe(true)
+
+    run4Gate.resolve(store.snapshot.value)
+    await run4
+    expect(store.testing.value).toBe(false)
+    expect(store.busy.testAll).toBeUndefined()
+  })
+
+  it('retests only failed nodes globally or for one group via demo backend and cancels on profile switch', async () => {
+    const { backend, store } = setupLiveDemo(true)
+    await store.start()
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    // No failed nodes yet -> retestFailedNodes returns undefined without calling backend.
+    const failedSpy = vi.spyOn(backend, 'testFailedNodes')
+    expect(await store.retestFailedNodes()).toBeUndefined()
+    expect(failedSpy).not.toHaveBeenCalled()
+
+    // Run real demo testAll -> produces failed nodes (e.g. 新加坡 01).
+    const allP = store.testAll()
+    await vi.advanceTimersByTimeAsync(2500)
+    await allP
+    await flushPromises()
+    const failedBefore = store.snapshot.value.node_catalog
+      .find((g) => g.name === '节点选择')!
+      .nodes.filter((n) => n.failed)
+    expect(failedBefore.length).toBeGreaterThan(0)
+
+    // Retest failed nodes for 节点选择 only.
+    const retestP = store.retestFailedNodes('节点选择')
+    expect(store.activeTest.value).toEqual({ kind: 'failed', group: '节点选择' })
+    await vi.advanceTimersByTimeAsync(500)
+    const retested = await retestP
+    expect(retested).toBeDefined()
+    expect(failedSpy).toHaveBeenCalledWith('节点选择')
+    const failedAfter = store.snapshot.value.node_catalog
+      .find((g) => g.name === '节点选择')!
+      .nodes.filter((n) => n.failed)
+    expect(failedAfter).toHaveLength(0)
+
+    // Profile switch cancels an in-flight demo test cleanly.
+    const cancelSpy = vi.spyOn(backend, 'cancelNodeTest')
+    const inFlight = store.testAll()
+    await vi.advanceTimersByTimeAsync(150)
+    expect(store.testing.value).toBe(true)
+    const switchP = store.enable('p2')
+    await vi.advanceTimersByTimeAsync(800)
+    await switchP
+    expect(await inFlight).toBeUndefined()
+    expect(cancelSpy).toHaveBeenCalled()
+    expect(store.testing.value).toBe(false)
+    expect(store.snapshot.value.active_id).toBe('p2')
+  })
+
+  it('converges exitIpSignature to mode, profile, and primary exit resolution chain only', async () => {
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    const lookup = store.queryExitIp({ manual: true })
+    await vi.advanceTimersByTimeAsync(400)
+    await lookup
+    expect(store.exitIpStale.value).toBe(false)
+
+    const initialSig = store.exitIpSignature.value
+    expect(initialSig).toContain('节点选择=香港 01')
+    expect(initialSig).not.toContain('OpenAI=')
+    expect(initialSig).not.toContain('流媒体=')
+
+    // Switching an unrelated secondary group MUST NOT change exitIpSignature or mark stale.
+    const secondarySwitch = store.selectNode('OpenAI', '日本 01')
+    await vi.advanceTimersByTimeAsync(200)
+    await secondarySwitch
+    await flushPromises()
+    expect(store.exitIpSignature.value).toBe(initialSig)
+    expect(store.exitIpStale.value).toBe(false)
+
+    // Switching primary group to nested auto group tracks the nested chain.
+    const toAuto = store.selectNode('节点选择', '自动选择')
+    await vi.advanceTimersByTimeAsync(200)
+    await toAuto
+    await flushPromises()
+    expect(store.exitIpSignature.value).toContain('节点选择=自动选择|>自动选择=')
+    expect(store.exitIpStale.value).toBe(true)
+
+    // Refresh clears stale; now changing the nested 自动选择 group DOES mark stale.
+    const refresh = store.queryExitIp({ manual: true })
+    await vi.advanceTimersByTimeAsync(400)
+    await refresh
+    expect(store.exitIpStale.value).toBe(false)
+    const pinAuto = store.selectNode('自动选择', '新加坡 01')
+    await vi.advanceTimersByTimeAsync(200)
+    await pinAuto
+    await flushPromises()
+    expect(store.exitIpSignature.value).toContain('自动选择=新加坡 01|新加坡 01')
+    expect(store.exitIpStale.value).toBe(true)
+
+    // Direct mode resolves to DIRECT regardless of proxy group selections.
+    const toDirect = store.setMode('direct')
+    await vi.advanceTimersByTimeAsync(200)
+    await toDirect
+    await flushPromises()
+    expect(store.exitIpSignature.value).toBe('p1|direct|DIRECT')
+  })
+
+  it('opens DNS query dialog with normalized prefill and resets prefill on close', () => {
+    const { store } = setup()
+    expect(store.dnsQueryOpen.value).toBe(false)
+    expect(store.dnsQueryPrefill.value).toBeNull()
+
+    store.openDnsQuery('  api.openai.com.  ')
+    expect(store.dnsQueryOpen.value).toBe(true)
+    expect(store.dnsQueryPrefill.value).toBe('api.openai.com')
+
+    store.openDnsQuery('https://www.google.com/search?q=1')
+    expect(store.dnsQueryPrefill.value).toBe('www.google.com')
+
+    store.openDnsQuery('github.com:443')
+    expect(store.dnsQueryPrefill.value).toBe('github.com')
+
+    store.dnsQueryOpen.value = false
+    // Flush watcher
+    return flushPromises().then(() => {
+      expect(store.dnsQueryPrefill.value).toBeNull()
+      store.openDnsQuery()
+      expect(store.dnsQueryOpen.value).toBe(true)
+      expect(store.dnsQueryPrefill.value).toBeNull()
+    })
+  })
+
+  it('filters settings catalog by platform, compact mode, edition, and exposes engine entry & prerequisites', () => {
+    const desktopCtx = { android: false, ios: false, windows: true, linux: false, mac: false }
+    const mobileCompactCtx = { android: true, ios: false, windows: false, linux: false, mac: false, compact: true }
+    const iosCtx = { android: false, ios: true, windows: false, linux: false, mac: false, compact: true }
+
+    // Kernel engine entry is indexed and searchable across platforms.
+    expect(searchSettings('引擎', desktopCtx).map((e) => e.id)).toContain('kernel-engine')
+    expect(searchSettings('engine', iosCtx).map((e) => e.id)).toContain('kernel-engine')
+
+    // Compact viewport hides keyboard shortcuts; mobile platforms hide extra-ports.
+    expect(searchSettings('快捷键', desktopCtx).map((e) => e.id)).toContain('shortcuts')
+    expect(searchSettings('快捷键', { ...desktopCtx, compact: true })).toEqual([])
+    expect(searchSettings('socks-port', desktopCtx).map((e) => e.id)).toContain('extra-ports')
+    expect(searchSettings('socks-port', mobileCompactCtx)).toEqual([])
+    expect(searchSettings('socks-port', iosCtx)).toEqual([])
+
+    // Rust single-engine edition and iOS hide Mihomo channel/update entries.
+    expect(searchSettings('更新渠道', { ...desktopCtx, edition: 'mihomo' }).map((e) => e.id)).toContain('kernel-channel')
+    expect(searchSettings('更新渠道', { ...desktopCtx, edition: 'rust' })).toEqual([])
+    expect(searchSettings('更新渠道', iosCtx)).toEqual([])
+    expect(searchSettings('检查更新', { ...desktopCtx, edition: 'rust' })).toEqual([])
+
+    // Unavailable autostart and non-debug log level filter cleanly when passed in context.
+    expect(searchSettings('开机自启', { ...desktopCtx, autostartAvailable: false })).toEqual([])
+    expect(searchSettings('回收内存', { ...desktopCtx, debugLogging: false })).toEqual([])
+    expect(entryById('kernel-gc')?.requires?.setting).toBe('log-level')
+    expect(entryById('pac-script')?.requires?.setting).toBe('proxy-mode')
+    expect(entryById('sniffer-options')?.requires?.setting).toBe('sniffer')
+  })
+
+  it('classifies immediate, hot-reload, and next-connect effects in useSettingsSave', async () => {
+    const base = emptySnapshot()
+    expect(classifySettingsEffect({ close_connections_on_switch: false }, base)).toBe('immediate')
+    expect(classifySettingsEffect({ test_url: 'https://cp.cloudflare.com/generate_204' }, base)).toBe('immediate')
+    expect(classifySettingsEffect({ system_proxy: defaultSystemProxy() }, { ...base, system_proxy: true })).toBe('immediate')
+    expect(classifySettingsEffect({ system_proxy: defaultSystemProxy() }, { ...base, system_proxy: false })).toBe('next-connect')
+    expect(classifySettingsEffect({ mixed_port: 7891 }, { ...base, kernel_running: false, connected: false })).toBe('next-connect')
+    expect(classifySettingsEffect({ mixed_port: 7891 }, { ...base, kernel_running: true, connected: true })).toBe('hot-reload')
+    expect(classifySettingsEffect({ dns: base.settings.dns }, { ...base, kernel_running: true, connected: true })).toBe('next-connect')
+
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    let api!: ReturnType<typeof useSettingsSave>
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => null
+      },
+    })
+    const Child = defineComponent({
+      setup() {
+        api = useSettingsSave()
+        return () => null
+      },
+    })
+    const wrapper = mount(
+      defineComponent({
+        components: { Harness, Child },
+        setup() {
+          provide(STORE, store)
+          return {}
+        },
+        template: '<Child />',
+      }),
+    )
+    cleanup.push(() => wrapper.unmount())
+
+    // Disconnected kernel setting -> next-connect toast & lastFeedback.
+    store.toasts.value = []
+    const p1 = api.save({ mixed_port: 7891 })
+    await vi.advanceTimersByTimeAsync(350)
+    await p1
+    expect(api.lastFeedback.value?.effect).toBe('next-connect')
+    expect(store.toasts.value.some((toast) => toast.text === settingsEffectMessage('next-connect'))).toBe(true)
+
+    // Immediate setting stays quiet by default, while recording lastFeedback.
+    store.toasts.value = []
+    const p2 = api.save({ close_connections_on_switch: false })
+    await vi.advanceTimersByTimeAsync(350)
+    await p2
+    expect(api.lastFeedback.value?.effect).toBe('immediate')
+    expect(store.toasts.value).toHaveLength(0)
+
+    // Connected kernel setting -> hot-reload toast & lastFeedback.
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    store.toasts.value = []
+    const p3 = api.save({ allow_lan: true })
+    await vi.advanceTimersByTimeAsync(350)
+    await p3
+    expect(api.lastFeedback.value?.effect).toBe('hot-reload')
+    expect(store.toasts.value.some((toast) => toast.text === settingsEffectMessage('hot-reload'))).toBe(true)
   })
 })

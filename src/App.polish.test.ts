@@ -1520,12 +1520,12 @@ describe('UI/UX polish', () => {
       expect(body().find('[data-uwp-family="Microsoft.WindowsTerminal_8wekyb3d8bbwe"]').attributes('aria-pressed')).toBe('true')
     })
 
-    it('supports collapsible filter/group drawer with persisted preference and drag/wheel scroll on proxy group pills', async () => {
+    it('keeps group jump bar directly visible and supports collapsible filter drawer with persisted preference and drag/wheel scroll', async () => {
       const { wrapper } = await mountApp()
       await openPage(wrapper, 'proxies')
 
-      // Default desktop toolbar stays a single uncluttered row with the drawer collapsed
-      expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(false)
+      // Multi-group jump bar is directly visible outside the filter drawer; quick filter drawer starts collapsed.
+      expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
 
       const toggleBtn = wrapper.find('[data-testid="toggle-proxy-filters"]')
@@ -1536,6 +1536,7 @@ describe('UI/UX polish', () => {
       await flushPromises()
       expect(toggleBtn.attributes('aria-expanded')).toBe('true')
       expect(localStorage.getItem('billow:proxy-filters-open')).toBe('true')
+      expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(true)
 
       const bar = wrapper.find('[data-testid="group-jump-bar"]')
       expect(bar.exists()).toBe(true)
@@ -1562,10 +1563,11 @@ describe('UI/UX polish', () => {
       expect(wheelEv.defaultPrevented).toBe(true)
       expect(el.scrollLeft).toBe(180)
 
-      // Explicit close button inside the drawer collapses both rows cleanly
+      // Explicit close button inside the drawer collapses quick filters while keeping group jump visible
       await wrapper.find('[data-testid="close-proxy-filters"]').trigger('click')
       await flushPromises()
-      expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
       expect(localStorage.getItem('billow:proxy-filters-open')).toBe('false')
     })
 

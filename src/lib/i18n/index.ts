@@ -101,6 +101,9 @@ const UI_PATTERNS: { pattern: RegExp; render: (match: RegExpMatchArray) => strin
   { pattern: /^复合规则（(.+)）需内核运行时评估$/, render: (m) => `Logical rule (${m[1]}) requires kernel runtime evaluation` },
   { pattern: /^规则 (.+) 需内核运行时评估$/, render: (m) => `Rule ${m[1]} requires kernel runtime evaluation` },
   { pattern: /^规则 (.+) 依赖运行时连接上下文，无法静态排除$/, render: (m) => `Rule ${m[1]} depends on runtime connection context and cannot be statically ruled out` },
+  { pattern: /^读取 iOS 扩展失败：(.*)$/, render: (m) => `Could not read iOS extension state: ${m[1]}` },
+  { pattern: /^已准备资源 ([^（]+)（(.*)）$/, render: (m) => `Prepared resources ${m[1]} (${m[2]})` },
+  { pattern: /^准备资源失败：(.*)$/, render: (m) => `Could not prepare resources: ${m[1]}` },
 ]
 
 /**

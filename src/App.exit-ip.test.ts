@@ -43,7 +43,7 @@ afterEach(() => {
 })
 
 describe('Exit IP lookup (R40)', () => {
-  it('shows the on-demand card without automatic requests while auto-query is off, and checks cleanly on manual click', async () => {
+  it('hides the exit IP card without automatic requests while auto-query is off, and queries once turned on', async () => {
     const { wrapper, backend } = await mountApp()
     const store = storeOf(wrapper)
     const exitSpy = vi.spyOn(backend, 'exitIp')
@@ -53,21 +53,21 @@ describe('Exit IP lookup (R40)', () => {
 
     await connect(wrapper)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="exit-ip-query"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
 
-    // An off switch also means switches must not sneak in an automatic request.
+    // An off switch keeps the Home card hidden and never sneaks in automatic requests.
     void store.selectNode('节点选择', '日本 01')
     await settle(800)
     void store.setMode('global')
     await settle(500)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
 
-    // Clicking the manual trigger checks once and displays the exit IP result.
-    await wrapper.find('[data-testid="exit-ip-query"]').trigger('click')
+    // Enabling auto_exit_ip shows the Home card and queries cleanly.
+    await store.setAutoExitIp(true)
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
   })
 
@@ -171,7 +171,7 @@ describe('Exit IP lookup (R40)', () => {
     await switchAndFail(() => void store.enable('p2'))
   })
 
-  it('switches to the on-demand card and stops automatic requests once the option is turned off', async () => {
+  it('hides the exit IP card and stops automatic requests once the option is turned off', async () => {
     const { wrapper, backend } = await mountApp()
     const store = storeOf(wrapper)
     await store.setAutoExitIp(true)
@@ -184,8 +184,7 @@ describe('Exit IP lookup (R40)', () => {
 
     await store.setAutoExitIp(false)
     await flushPromises()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="exit-ip-query"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
     expect(store.exitIp.value).toBeNull()
 
     exitSpy.mockClear()
@@ -199,13 +198,13 @@ describe('Exit IP lookup (R40)', () => {
     await connect(wrapper)
     await settle(800)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="exit-ip-query"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
 
-    // Manual lookup remains available after turning automatic lookup off.
-    await wrapper.find('[data-testid="exit-ip-query"]').trigger('click')
+    // Re-enabling restores the card and triggers lookup again.
+    await store.setAutoExitIp(true)
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
   })
 

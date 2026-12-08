@@ -1,8 +1,10 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
+import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import { useStore } from '../lib/store'
 import type { AppMode, InstalledApp } from '../lib/types'
@@ -49,7 +51,20 @@ function commit() {
   saves = saves.then(async () => {
     try {
       const result = await store.setAppRules(savedMode, packages)
-      if (version === revision) saving.value = result ? 'saved' : 'idle'
+      if (version === revision) {
+        if (result) {
+          saving.value = 'saved'
+        } else {
+          // Roll back unsaved draft to the authoritative snapshot so UI never drifts from kernel state.
+          mode.value = snap.value.app_mode
+          drafts.value = {
+            exclude: new Set(snap.value.excluded),
+            include: new Set(snap.value.included),
+          }
+          reorder()
+          saving.value = 'idle'
+        }
+      }
     } finally {
       pending--
     }
@@ -76,6 +91,7 @@ function toggle(app: InstalledApp) {
 // ── Filtering and a stable order ──
 const query = ref('')
 const showSystem = ref(false)
+const onlySelected = ref(false)
 const needle = computed(() => query.value.trim().toLowerCase())
 
 /**
@@ -86,11 +102,12 @@ const pinned = ref<Set<string>>(new Set(selected.value))
 function reorder() {
   pinned.value = new Set(drafts.value[mode.value])
 }
-watch([needle, showSystem], reorder)
+watch([needle, showSystem, onlySelected], reorder)
 
 const visible = computed(() => {
   const term = needle.value
   return snap.value.installed
+    .filter((app) => !onlySelected.value || selected.value.has(app.package_name))
     .filter((app) => showSystem.value || !app.system || selected.value.has(app.package_name))
     .filter((app) => !term || app.name.toLowerCase().includes(term) || app.package_name.toLowerCase().includes(term))
     .sort((a, b) => Number(pinned.value.has(b.package_name)) - Number(pinned.value.has(a.package_name)))
@@ -121,35 +138,66 @@ watch(listElement, (element) => {
   pageScroller?.addEventListener('scroll', pageScroll, { passive: true })
   measurePage()
 })
-watch([needle, showSystem, mode], () => {
+watch([needle, showSystem, onlySelected, mode], () => {
   pageOffset.value = 0
   if (pageScroller) pageScroller.scrollTop = 0
 })
 const systemCount = computed(() => snap.value.installed.filter((app) => app.system).length)
 
 // ── Bulk actions ──
+type BulkKind = 'all' | 'invert' | 'clear'
 const menuOpen = ref(false)
+const bulkConfirm = ref<BulkKind | null>(null)
 const menuItems = computed<MenuItem[]>(() => [
   { id: 'all', label: needle.value ? tr('全选搜索结果') : tr('全选'), icon: 'check', disabled: !visible.value.length },
   { id: 'invert', get label() { return tr('反选') }, icon: 'refresh', disabled: !visible.value.length },
-  { id: 'clear', get label() { return tr('清空选择') }, icon: 'x', disabled: !selected.value.size },
+  { id: 'clear', get label() { return tr('清空选择') }, icon: 'x', disabled: !selected.value.size, danger: true },
   { id: 'import', get label() { return tr('从剪贴板导入') }, icon: 'clipboard' },
   { id: 'export', get label() { return tr('复制包名列表') }, icon: 'copy', disabled: !selected.value.size },
 ])
 
+const bulkConfirmTitle = computed(() => {
+  if (bulkConfirm.value === 'clear') return tr('清空已选应用？')
+  if (bulkConfirm.value === 'all') return needle.value ? tr('全选当前搜索结果？') : tr('全选当前列表？')
+  if (bulkConfirm.value === 'invert') return tr('反选当前列表？')
+  return ''
+})
+
+const bulkConfirmDescription = computed(() => {
+  const vpnNote = snap.value.vpn ? tr('确认后 VPN 会短暂重连以应用新规则。') : ''
+  if (bulkConfirm.value === 'clear') {
+    return `${tr('这会清除当前模式下已选的 {0} 个应用。', { 0: selected.value.size })}${vpnNote ? ` ${vpnNote}` : ''}`
+  }
+  if (bulkConfirm.value === 'all') {
+    return `${tr('这会选中当前可见的 {0} 个应用。', { 0: visible.value.length })}${vpnNote ? ` ${vpnNote}` : ''}`
+  }
+  if (bulkConfirm.value === 'invert') {
+    return `${tr('这会切换当前可见 {0} 个应用的选中状态。', { 0: visible.value.length })}${vpnNote ? ` ${vpnNote}` : ''}`
+  }
+  return ''
+})
+
+function applyBulkAction(kind: BulkKind) {
+  bulkConfirm.value = null
+  const next = new Set(selected.value)
+  if (kind === 'all') visible.value.forEach((app) => next.add(app.package_name))
+  else if (kind === 'invert') visible.value.forEach((app) => (next.has(app.package_name) ? next.delete(app.package_name) : next.add(app.package_name)))
+  else if (kind === 'clear') next.clear()
+  drafts.value = { ...drafts.value, [mode.value]: next }
+  if (next.size === 0) onlySelected.value = false
+  reorder()
+  scheduleCommit(0)
+}
+
 async function onMenu(item: MenuItem) {
   menuOpen.value = false
+  if (item.id === 'all' || item.id === 'invert' || item.id === 'clear') {
+    bulkConfirm.value = item.id
+    return
+  }
   const next = new Set(selected.value)
-  if (item.id === 'all') visible.value.forEach((app) => next.add(app.package_name))
-  else if (item.id === 'invert') visible.value.forEach((app) => (next.has(app.package_name) ? next.delete(app.package_name) : next.add(app.package_name)))
-  else if (item.id === 'clear') next.clear()
-  else if (item.id === 'export') {
-    try {
-      await navigator.clipboard.writeText([...selected.value].join('\n'))
-      store.toast(tr('已复制 {0} 个包名', { 0: selected.value.size }), 'success')
-    } catch {
-      store.toast(tr('无法写入剪贴板'), 'error')
-    }
+  if (item.id === 'export') {
+    await store.copyText([...selected.value].join('\n'), tr('已复制 {0} 个包名', { 0: selected.value.size }))
     return
   } else if (item.id === 'import') {
     try {
@@ -170,6 +218,11 @@ async function onMenu(item: MenuItem) {
   drafts.value = { ...drafts.value, [mode.value]: next }
   reorder()
   scheduleCommit(0)
+}
+
+function resetAppFilters() {
+  query.value = ''
+  onlySelected.value = false
 }
 
 // ── Summary ──
@@ -289,6 +342,15 @@ watch(
         <button v-if="query" type="button" class="icon-btn sm" :aria-label="tr('清空搜索')" @click="query = ''"><Icon name="x" :size="14" /></button>
       </div>
       <button
+        v-if="selected.size > 0 || onlySelected"
+        type="button"
+        class="chip-btn"
+        :class="{ active: onlySelected }"
+        :aria-pressed="onlySelected"
+        data-testid="apps-selected-filter"
+        @click="onlySelected = !onlySelected"
+      > {{ tr('已选') }} {{ selected.size }} </button>
+      <button
         v-if="systemCount"
         type="button"
         class="chip-btn"
@@ -301,19 +363,29 @@ watch(
         <button type="button" class="icon-btn options-btn" :aria-label="tr('批量操作')" aria-haspopup="menu" :aria-expanded="menuOpen" data-testid="apps-menu" @click="menuOpen = !menuOpen">
           <Icon name="more" />
         </button>
-        <Menu v-if="menuOpen" :items="menuItems" :label="tr('批量操作')" @select="onMenu" @close="menuOpen = false" />
+        <Menu :open="menuOpen" :items="menuItems" :label="tr('批量操作')" @select="onMenu" @close="menuOpen = false" />
       </div>
     </div>
 
-    <div v-if="!snap.installed.length" class="empty">
-      <Icon name="apps" :size="40" :stroke="1.4" />
-      <h3>{{ tr('没有读取到已安装的应用') }}</h3>
-      <p class="muted">{{ tr('请在系统设置中允许 Billow 读取应用列表，然后重新打开此页。') }}</p>
-    </div>
-    <div v-else-if="!visible.length" class="empty small">
-      <h3>{{ tr('没有匹配的应用') }}</h3>
-      <button v-if="!showSystem && systemCount" type="button" class="btn ghost" @click="showSystem = true">{{ tr('包含系统应用') }}</button>
-    </div>
+    <EmptyState
+      v-if="!snap.installed.length"
+      variant="no-data"
+      icon="apps"
+      :title="tr('没有读取到已安装的应用')"
+      :description="tr('请在系统设置中允许 Billow 读取应用列表，然后重新打开此页。')"
+    />
+    <EmptyState
+      v-else-if="!visible.length"
+      compact
+      variant="no-match"
+      :title="tr('没有匹配的应用')"
+      :description="onlySelected && !selected.size ? tr('当前模式下还没有选中的应用。') : tr('换一个关键词或筛选条件试试。')"
+    >
+      <template #action>
+        <button v-if="onlySelected || query" type="button" class="btn ghost sm" data-testid="apps-reset-filters" @click="resetAppFilters">{{ tr('重置筛选') }}</button>
+        <button v-if="!showSystem && systemCount && !onlySelected" type="button" class="btn ghost sm" @click="showSystem = true">{{ tr('包含系统应用') }}</button>
+      </template>
+    </EmptyState>
 
     <ul v-else ref="listElement" class="card list-card app-list" data-testid="app-list">
       <li v-if="rowStart" aria-hidden="true" :style="{ height: `${rowStart * APP_ROW}px` }" />
@@ -330,7 +402,10 @@ watch(
           <img v-if="icons[app.package_name]" class="app-icon" :src="icons[app.package_name]" alt="" />
           <span v-else class="app-icon letter" :style="{ '--hue': avatarHue(app.name) }" aria-hidden="true">{{ app.name.slice(0, 1).toUpperCase() }}</span>
           <span class="app-text">
-            <strong class="ellipsis">{{ app.name }}<span v-if="app.system" class="tag sm">{{ tr('系统') }}</span></strong>
+            <span class="app-name-row">
+              <strong class="ellipsis">{{ app.name }}</strong>
+              <span v-if="app.system" class="tag sm app-sys-tag">{{ tr('系统') }}</span>
+            </span>
             <span class="muted small mono ellipsis">{{ app.package_name }}</span>
           </span>
           <span class="check-box" aria-hidden="true"><Icon v-if="selected.has(app.package_name)" name="check" :size="14" :stroke="2.6" /></span>
@@ -338,5 +413,38 @@ watch(
       </li>
       <li v-if="rowEnd < visible.length" aria-hidden="true" :style="{ height: `${(visible.length - rowEnd) * APP_ROW}px` }" />
     </ul>
+
+    <Modal :open="Boolean(bulkConfirm)" :title="bulkConfirmTitle" @close="bulkConfirm = null">
+      <p>{{ bulkConfirmDescription }}</p>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="bulkConfirm = null">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn"
+          :class="bulkConfirm === 'clear' ? 'danger' : 'primary'"
+          data-testid="confirm-apps-bulk"
+          @click="bulkConfirm && applyBulkAction(bulkConfirm)"
+        >
+          {{ bulkConfirm === 'clear' ? tr('确认清空') : tr('确认执行') }}
+        </button>
+      </template>
+    </Modal>
   </div>
 </template>
+
+<style scoped>
+.app-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.app-name-row > strong {
+  min-width: 0;
+}
+
+.app-sys-tag {
+  flex: none;
+}
+</style>

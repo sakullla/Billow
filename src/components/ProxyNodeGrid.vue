@@ -9,8 +9,8 @@ const columns = ref(1)
 const top = ref(0)
 const viewport = ref(600)
 const gap = computed(() => props.compact ? (props.dense ? 7 : 0) : props.list ? 0 : props.dense ? 6 : 9)
-// Phone list rows hold one name line plus the meta line (56px); 双列 keeps its two-line names.
-const height = computed(() => props.compact ? 56 : props.list ? 46 : props.dense ? 42 : 68)
+// Phone list rows hold one name line plus the meta line (56px); desktop cards align inside/outside the 80-node threshold.
+const height = computed(() => props.compact ? 56 : props.list ? 46 : props.dense ? 42 : 62)
 const stride = computed(() => height.value + gap.value)
 // Small groups retain their natural wrapping and keyboard order.
 const virtual = computed(() => props.nodes.length > 80)
@@ -171,7 +171,7 @@ defineExpose({ reveal })
 </script>
 
 <template>
-  <div ref="root" class="nodes" :class="{ dense, list, 'windowed-nodes': virtual }" :style="virtual ? { '--node-height': `${height}px` } : undefined" @keydown="onKeydown">
+  <div ref="root" class="nodes" :class="{ dense, list, 'windowed-nodes': virtual }" :style="{ '--node-height': `${height}px` }" @keydown="onKeydown">
     <div v-if="$slots.header" ref="header" class="node-grid-header"><slot name="header" /></div>
     <div v-if="parked" class="node-spacer" :style="{ height: `${parkedHeight}px` }" aria-hidden="true" data-testid="node-grid-parked" />
     <template v-else>
@@ -185,5 +185,6 @@ defineExpose({ reveal })
 <style scoped>
 .node-grid-header { grid-column: 1 / -1; display: grid; gap: inherit; }
 .node-spacer { grid-column: 1 / -1; pointer-events: none; }
-.windowed-nodes :deep(.node) { height: var(--node-height); min-height: var(--node-height); }
+.nodes :deep(.node) { min-height: var(--node-height); }
+.windowed-nodes :deep(.node) { height: var(--node-height); }
 </style>

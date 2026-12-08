@@ -189,3 +189,176 @@ describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites
     expect(pickerNodeOrder()).toHaveLength(6)
   })
 })
+
+describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact head (R3, R4)', () => {
+  function makeLargeGroup(count = 200): NodeGroup {
+    return {
+      name: '大分组',
+      kind: 'manual',
+      group_type: 'select',
+      now: '🇭🇰 香港 000',
+      sort: 'default',
+      pinnable: false,
+      fixed: null,
+      hidden: false,
+      icon: null,
+      nodes: Array.from({ length: count }, (_, i) => ({
+        name: `🇭🇰 香港 ${String(i).padStart(3, '0')}`,
+        node_type: i % 2 === 0 ? 'vless' : 'trojan',
+        tags: i % 3 === 0 ? ['UDP'] : [],
+        selected: i === 0,
+        delay_ms: i === 5 ? null : 50 + i,
+        failed: i === 5,
+      })),
+    }
+  }
+
+  it('virtualizes large groups via .modal-body without putting max-height/overflow on .node-picker-list', async () => {
+    await mountPicker(makeLargeGroup(200))
+    const rendered = pickerNodeOrder()
+    expect(rendered.length).toBeLessThan(50)
+    expect(rendered[0]).toBe('🇭🇰 香港 000')
+
+    const list = findEl('[data-testid="node-picker-list"]')
+    expect(list.style.maxHeight).toBe('')
+    expect(list.style.overflow).toBe('')
+
+    // Scrolling outer .modal-body advances the virtual window to distant nodes.
+    const scroller = list.closest<HTMLElement>('.modal-body')!
+    Object.defineProperty(scroller, 'clientHeight', { value: 560, configurable: true })
+    scroller.scrollTop = 190 * 56
+    scroller.dispatchEvent(new Event('scroll'))
+    await flushPromises()
+    expect(pickerNodeOrder()).toContain('🇭🇰 香港 199')
+  })
+
+  it('supports ArrowDown/ArrowUp/Home/End keyboard navigation across rows and Enter selection', async () => {
+    const { store } = await mountPicker(makeLargeGroup(80))
+    const selectSpy = vi.spyOn(store, 'selectNode')
+
+    const search = findEl('[data-testid="node-picker-search"]')
+    search.focus()
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect((document.activeElement as HTMLElement)?.dataset.pickerNode).toBe('🇭🇰 香港 000')
+
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect((document.activeElement as HTMLElement)?.dataset.pickerNode).toBe('🇭🇰 香港 001')
+
+    // End jumps to the last row across the virtual window.
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect((document.activeElement as HTMLElement)?.dataset.pickerNode).toBe('🇭🇰 香港 079')
+
+    // Home returns to row 0, and ArrowUp on row 0 returns focus to search.
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect((document.activeElement as HTMLElement)?.dataset.pickerNode).toBe('🇭🇰 香港 000')
+
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(document.activeElement).toBe(search)
+
+    // Move to row 1 and trigger click (Enter activates button) to select it.
+    search.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await flushPromises()
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await flushPromises()
+    ;(document.activeElement as HTMLButtonElement).click()
+    await flushPromises()
+    expect(selectSpy).toHaveBeenCalledWith('大分组', '🇭🇰 香港 001')
+  })
+
+  it('slims compact mobile sticky head by keeping summary scrollable and folding secondary filter chips', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const group = makeGroup()
+    store.snapshot.value = { ...store.snapshot.value, connected: true, kernel_running: true, node_catalog: [group] }
+    const wrapper = mount(NodePickerModal, {
+      props: { open: true, group, compact: true },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Summary sits outside sticky .node-picker-head so it scrolls away naturally.
+    const head = findEl('[data-testid="node-picker-head"]')
+    expect(head.querySelector('[data-testid="node-picker-summary"]')).toBeNull()
+    expect(document.querySelector('[data-testid="node-picker-summary"]')).not.toBeNull()
+
+    // Secondary filters are folded behind a toggle on compact viewports.
+    expect(document.querySelector('[data-testid="node-picker-filters"]')).toBeNull()
+    findEl('[data-testid="node-picker-filter-toggle"]').click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="node-picker-filters"]')).not.toBeNull()
+  })
+
+  it('freezes delay sort while testing and offers cancel & retest-failed controls', async () => {
+    const { store } = await mountPicker()
+    findEl('[data-testid="node-picker-sort"] [data-value="delay"]').click()
+    await flushPromises()
+
+    const beforeOrder = pickerNodeOrder()
+    const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
+    findEl('[data-testid="node-picker-retest-failed"]').click()
+    expect(retestSpy).toHaveBeenCalledWith('节点选择')
+
+    store.activeTest.value = { kind: 'group', group: '节点选择' }
+    await flushPromises()
+    store.testResults.value = { '🇺🇸 洛杉矶 01': { delay: 10, failed: false } }
+    await flushPromises()
+    // Order stays frozen while testing is in-flight.
+    expect(pickerNodeOrder()).toEqual(beforeOrder)
+
+    const cancelSpy = vi.spyOn(store, 'cancelNodeTest').mockImplementation(async () => {
+      store.activeTest.value = null
+      return true
+    })
+    findEl('[data-testid="node-picker-cancel-test"]').click()
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    // After testing ends, the faster node rises to the top.
+    expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
+  })
+
+  it('captures frozen delay order immediately when opened while a latency test is already running', async () => {
+    localStorage.setItem('billow:node-picker-sort', JSON.stringify('delay'))
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const group = makeGroup()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      node_catalog: [group],
+    }
+    // Latency test is ALREADY running before modal opens.
+    store.activeTest.value = { kind: 'all' }
+
+    const wrapper = mount(NodePickerModal, {
+      props: { open: true, group },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    const initialOrder = pickerNodeOrder()
+    store.testResults.value = { '🇺🇸 洛杉矶 01': { delay: 5, failed: false } }
+    await flushPromises()
+    // Remains frozen while the in-flight test runs.
+    expect(pickerNodeOrder()).toEqual(initialOrder)
+
+    store.activeTest.value = null
+    await flushPromises()
+    expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
+  })
+})

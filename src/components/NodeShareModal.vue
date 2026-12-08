@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { encodeQrMatrix } from '../lib/qrEncode'
 import { useStore } from '../lib/store'
@@ -22,7 +22,10 @@ const share = ref<CustomNodeShare | null>(null)
 const loadError = ref<string | null>(null)
 const qrSize = ref(0)
 const qrPath = ref('')
+const qrMatrix = shallowRef<boolean[][] | null>(null)
 const qrError = ref<string | null>(null)
+const yamlExpanded = ref(false)
+const qrActionBusy = ref(false)
 let requestSeq = 0
 
 function matrixToSvgPath(matrix: boolean[][]): string {
@@ -50,7 +53,10 @@ function resetState() {
   loadError.value = null
   qrSize.value = 0
   qrPath.value = ''
+  qrMatrix.value = null
   qrError.value = null
+  yamlExpanded.value = false
+  qrActionBusy.value = false
 }
 
 const modalSubtitle = computed(() => {
@@ -58,47 +64,147 @@ const modalSubtitle = computed(() => {
   return `${props.node.name} · ${props.node.protocol.toUpperCase()}`
 })
 
+const isChainedNode = computed(() => Boolean(props.node && props.node.dialer.kind !== 'direct'))
+
+async function loadShare(nodeId: string) {
+  const seq = ++requestSeq
+  loading.value = true
+  share.value = null
+  loadError.value = null
+  qrSize.value = 0
+  qrPath.value = ''
+  qrMatrix.value = null
+  qrError.value = null
+  yamlExpanded.value = false
+
+  const result = await store.exportNodeShare(nodeId)
+  if (seq !== requestSeq) return
+  if (!result) {
+    loadError.value = store.lastRunError.value ?? tr('操作没有完成')
+    loading.value = false
+    return
+  }
+  share.value = result
+
+  if (result.uri) {
+    try {
+      const matrix = await encodeQrMatrix(result.uri, { border: 2 })
+      if (seq !== requestSeq) return
+      qrSize.value = matrix.size
+      qrPath.value = matrixToSvgPath(matrix.data)
+      qrMatrix.value = matrix.data
+    } catch {
+      if (seq !== requestSeq) return
+      qrError.value = t('customNodes.share.qrFailed')
+    }
+  }
+  if (seq === requestSeq) {
+    loading.value = false
+  }
+}
+
 watch(
   () => [props.open, props.node?.id ?? null] as const,
-  async ([open, nodeId]) => {
+  ([open, nodeId]) => {
     if (!open || !nodeId) {
       resetState()
       return
     }
-    const seq = ++requestSeq
-    loading.value = true
-    share.value = null
-    loadError.value = null
-    qrSize.value = 0
-    qrPath.value = ''
-    qrError.value = null
-
-    const result = await store.exportNodeShare(nodeId)
-    if (seq !== requestSeq) return
-    if (!result) {
-      loadError.value = store.lastRunError.value ?? tr('操作没有完成')
-      loading.value = false
-      return
-    }
-    share.value = result
-
-    if (result.uri) {
-      try {
-        const matrix = await encodeQrMatrix(result.uri, { border: 2 })
-        if (seq !== requestSeq) return
-        qrSize.value = matrix.size
-        qrPath.value = matrixToSvgPath(matrix.data)
-      } catch {
-        if (seq !== requestSeq) return
-        qrError.value = t('customNodes.share.qrFailed')
-      }
-    }
-    if (seq === requestSeq) {
-      loading.value = false
-    }
+    void loadShare(nodeId)
   },
   { immediate: true },
 )
+
+function retryLoad() {
+  if (!props.node?.id || loading.value) return
+  void loadShare(props.node.id)
+}
+
+function buildQrSvgText(): string | null {
+  if (!qrPath.value || qrSize.value <= 0) return null
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${qrSize.value} ${qrSize.value}" width="512" height="512" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path d="${qrPath.value}" fill="#000000"/></svg>`
+}
+
+async function renderQrPngBlob(): Promise<Blob | null> {
+  const matrix = qrMatrix.value
+  const size = qrSize.value
+  if (!matrix || size <= 0 || typeof document === 'undefined') return null
+  const canvas = document.createElement('canvas')
+  const scale = Math.max(4, Math.floor(512 / size))
+  const px = size * scale
+  canvas.width = px
+  canvas.height = px
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, px, px)
+  ctx.fillStyle = '#000000'
+  for (let y = 0; y < matrix.length; y += 1) {
+    const row = matrix[y]!
+    for (let x = 0; x < row.length; x += 1) {
+      if (row[x]) ctx.fillRect(x * scale, y * scale, scale, scale)
+    }
+  }
+  return await new Promise<Blob | null>((resolve) => {
+    if (typeof canvas.toBlob !== 'function') {
+      resolve(null)
+      return
+    }
+    canvas.toBlob((blob) => resolve(blob), 'image/png')
+  })
+}
+
+async function saveQrImage() {
+  if (qrActionBusy.value) return
+  qrActionBusy.value = true
+  try {
+    const pngBlob = await renderQrPngBlob()
+    const svgText = !pngBlob ? buildQrSvgText() : null
+    const blob = pngBlob ?? (svgText ? new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' }) : null)
+    if (!blob) {
+      store.toast(tr('二维码尚未就绪'), 'error')
+      return
+    }
+    const ext = pngBlob ? 'png' : 'svg'
+    const safeName = (share.value?.name || props.node?.name || 'node').replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 48) || 'node'
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${safeName}-qr.${ext}`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    store.toast(tr('已保存二维码图片'), 'success')
+  } catch {
+    store.toast(tr('保存二维码图片失败'), 'error')
+  } finally {
+    qrActionBusy.value = false
+  }
+}
+
+async function copyQrImage() {
+  if (qrActionBusy.value) return
+  qrActionBusy.value = true
+  try {
+    const ClipboardItemCtor = (globalThis as unknown as { ClipboardItem?: new (items: Record<string, Blob>) => ClipboardItem }).ClipboardItem
+    if (!navigator.clipboard?.write || !ClipboardItemCtor) {
+      store.toast(tr('当前环境不支持复制图片，请改为保存二维码'), 'info')
+      return
+    }
+    const blob = await renderQrPngBlob()
+    if (!blob) {
+      store.toast(tr('当前环境不支持复制图片，请改为保存二维码'), 'info')
+      return
+    }
+    await navigator.clipboard.write([new ClipboardItemCtor({ 'image/png': blob })])
+    store.toast(tr('已复制二维码图片'), 'success')
+  } catch {
+    store.toast(tr('无法复制二维码图片，请改为保存二维码'), 'error')
+  } finally {
+    qrActionBusy.value = false
+  }
+}
 
 onBeforeUnmount(() => {
   resetState()
@@ -127,9 +233,12 @@ async function copyYaml() {
       <span>{{ tr('正在加载') }}</span>
     </div>
 
-    <div v-else-if="loadError" class="banner danger small" role="alert" data-testid="node-share-error">
+    <div v-else-if="loadError" class="banner danger small node-share-error-row" role="alert" data-testid="node-share-error">
       <Icon name="alert" :size="15" />
-      <span>{{ tr(loadError) }}</span>
+      <span class="grow">{{ tr(loadError) }}</span>
+      <button type="button" class="btn ghost sm" data-testid="node-share-retry" @click="retryLoad">
+        <Icon name="refresh" :size="13" />{{ tr('重试') }}
+      </button>
     </div>
 
     <div v-else-if="share" class="stack node-share-body">
@@ -152,12 +261,54 @@ async function copyYaml() {
             <Icon name="alert" :size="14" />
             <span>{{ qrError }}</span>
           </p>
+          <div v-if="qrPath && qrSize > 0" class="node-share-qr-actions">
+            <button
+              type="button"
+              class="btn ghost sm"
+              :disabled="qrActionBusy"
+              data-testid="node-share-save-qr"
+              @click="saveQrImage"
+            >
+              <Icon name="download" :size="13" />{{ tr('保存二维码') }}
+            </button>
+            <button
+              type="button"
+              class="btn ghost sm"
+              :disabled="qrActionBusy"
+              data-testid="node-share-copy-qr"
+              @click="copyQrImage"
+            >
+              <Icon name="copy" :size="13" />{{ tr('复制二维码') }}
+            </button>
+          </div>
           <p class="muted small node-share-hint">{{ t('customNodes.share.qrHint') }}</p>
         </div>
 
+        <div v-if="isChainedNode" class="banner info small" role="status" data-testid="node-share-chain-note">
+          <Icon name="info" :size="15" />
+          <span>{{ tr('标准分享链接与二维码仅包含节点本身参数，不含前置链式代理设置。') }}</span>
+        </div>
+
         <div class="field">
-          <span>{{ t('customNodes.share.uri') }}</span>
+          <div class="field-label-row">
+            <span>{{ t('customNodes.share.uri') }}</span>
+            <button
+              v-if="share.yaml"
+              type="button"
+              class="link-btn small"
+              :aria-expanded="yamlExpanded"
+              data-testid="node-share-toggle-yaml"
+              @click="yamlExpanded = !yamlExpanded"
+            >
+              {{ yamlExpanded ? tr('收起 YAML') : tr('查看 YAML') }}
+            </button>
+          </div>
           <p class="url-box mono node-share-code" data-testid="node-share-uri">{{ share.uri }}</p>
+        </div>
+
+        <div v-if="yamlExpanded && share.yaml" class="field">
+          <span>{{ t('customNodes.yamlEdit') }}</span>
+          <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ share.yaml }}</pre>
         </div>
       </template>
 
@@ -245,6 +396,17 @@ async function copyYaml() {
 
 .node-share-hint {
   text-align: center;
+}
+
+.node-share-qr-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.node-share-error-row {
+  align-items: center;
 }
 
 .node-share-code {

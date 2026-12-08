@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { delayTone } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
@@ -36,11 +36,31 @@ const overlayPaused = computed(() => hasSubscription.value && !customNodes.value
 
 const deleting = ref<CustomNode | null>(null)
 const disabling = ref<CustomNode | null>(null)
+const directConfirming = ref<CustomNode | null>(null)
+const disableFeatureConfirm = ref(false)
 const sharingNode = ref<CustomNode | null>(null)
 const moreOpen = ref(false)
 const query = ref('')
 type RouteFilter = 'all' | 'chain' | 'direct' | 'disabled'
 const routeFilter = ref<RouteFilter>('all')
+const sortBy = ref<'default' | 'delay'>('default')
+const batchMode = ref(false)
+const selectedIds = ref<Set<string>>(new Set())
+const batchBusy = ref(false)
+const batchDeleteConfirm = ref(false)
+
+watch([disabledCount, totalChainedCount, totalDirectCount], ([dis, ch, dir]) => {
+  if (routeFilter.value === 'disabled' && dis === 0) routeFilter.value = 'all'
+  else if (routeFilter.value === 'chain' && ch === 0) routeFilter.value = 'all'
+  else if (routeFilter.value === 'direct' && dir === 0) routeFilter.value = 'all'
+})
+
+watch(nodes, (list) => {
+  const valid = new Set(list.map((n) => n.id))
+  const next = new Set([...selectedIds.value].filter((id) => valid.has(id)))
+  if (next.size !== selectedIds.value.size) selectedIds.value = next
+  if (list.length === 0) batchMode.value = false
+})
 
 const kernelConnected = computed(() => store.connected.value && store.snapshot.value.kernel_running)
 
@@ -90,6 +110,13 @@ async function testAllNodes() {
 
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
+  if (nodes.value.length >= 2) {
+    items.push({
+      id: 'batch',
+      label: batchMode.value ? tr('退出批量管理') : tr('批量管理'),
+      icon: 'list',
+    })
+  }
   if (store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value) {
     items.push({
       id: 'standalone',
@@ -109,10 +136,103 @@ const moreItems = computed<MenuItem[]>(() => {
 
 function onMoreSelect(item: MenuItem) {
   moreOpen.value = false
-  if (item.id === 'standalone') {
+  if (item.id === 'batch') {
+    toggleBatchMode()
+  } else if (item.id === 'standalone') {
     void activateCustomProfile()
   } else if (item.id === 'disable-feature') {
-    void store.setCustomNodesFeatureEnabled(false)
+    disableFeatureConfirm.value = true
+  }
+}
+
+function confirmDisableFeature() {
+  disableFeatureConfirm.value = false
+  void store.setCustomNodesFeatureEnabled(false)
+}
+
+function toggleBatchMode() {
+  batchMode.value = !batchMode.value
+  if (!batchMode.value) selectedIds.value = new Set()
+}
+
+function toggleSelectNode(id: string) {
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
+
+const allVisibleSelected = computed(
+  () => filteredNodes.value.length > 0 && filteredNodes.value.every((n) => selectedIds.value.has(n.id)),
+)
+
+function toggleSelectAllVisible() {
+  const next = new Set(selectedIds.value)
+  if (allVisibleSelected.value) {
+    filteredNodes.value.forEach((n) => next.delete(n.id))
+  } else {
+    filteredNodes.value.forEach((n) => next.add(n.id))
+  }
+  selectedIds.value = next
+}
+
+const selectedNodes = computed(() => nodes.value.filter((n) => selectedIds.value.has(n.id)))
+
+async function runBatchEnable(enable: boolean) {
+  if (batchBusy.value) return
+  const targets = selectedNodes.value.filter((n) => n.enabled !== enable)
+  if (!targets.length) return
+  batchBusy.value = true
+  let ok = 0
+  try {
+    for (const node of targets) {
+      const res = await store.setCustomNodeEnabled(node.id, enable)
+      if (res) ok++
+    }
+    if (ok > 0) {
+      store.toast(
+        enable ? tr('已启用 {0} 个自建节点', { 0: ok }) : tr('已停用 {0} 个自建节点', { 0: ok }),
+        'success',
+      )
+    }
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+const batchDeleteImpact = computed(() => {
+  const deletingSet = selectedIds.value
+  const chainedNodes = nodes.value.filter(
+    (item) => !deletingSet.has(item.id) && item.dialer.kind === 'custom_node' && deletingSet.has(item.dialer.id),
+  )
+  const landingRules = customNodes.value.rules
+    .filter((rule) => rule.target.kind === 'custom_node' && deletingSet.has(rule.target.id))
+    .map(describeRule)
+  return { chainedNodes, landingRules }
+})
+
+async function confirmBatchDelete() {
+  if (batchBusy.value) return
+  const targets = [...selectedNodes.value]
+  if (!targets.length) {
+    batchDeleteConfirm.value = false
+    return
+  }
+  batchBusy.value = true
+  let deleted = 0
+  try {
+    for (const node of targets) {
+      const res = await store.deleteCustomNode(node.id)
+      if (res) deleted++
+    }
+    batchDeleteConfirm.value = false
+    selectedIds.value = new Set()
+    if (nodes.value.length < 2) batchMode.value = false
+    if (deleted > 0) {
+      store.toast(tr('已删除 {0} 个自建节点', { 0: deleted }), 'success')
+    }
+  } finally {
+    batchBusy.value = false
   }
 }
 
@@ -123,9 +243,16 @@ function rulesForNode(nodeId: string): string[] {
     .map(describeRule)
 }
 
+function delaySortRank(nodeId: string): [number, number] {
+  const result = nodeDelay(nodeId)
+  if (!result) return [1, Number.MAX_SAFE_INTEGER]
+  if (result.error || result.failed || result.delay_ms == null) return [2, Number.MAX_SAFE_INTEGER]
+  return [0, result.delay_ms]
+}
+
 const filteredNodes = computed(() => {
   const needle = query.value.trim().toLowerCase()
-  return nodes.value.filter((node) => {
+  const list = nodes.value.filter((node) => {
     if (routeFilter.value === 'chain' && node.dialer.kind === 'direct') return false
     if (routeFilter.value === 'direct' && node.dialer.kind !== 'direct') return false
     if (routeFilter.value === 'disabled' && node.enabled) return false
@@ -137,6 +264,12 @@ const filteredNodes = computed(() => {
       node.note.toLowerCase().includes(needle) ||
       (endpoint && endpoint.toLowerCase().includes(needle))
     )
+  })
+  if (sortBy.value !== 'delay') return list
+  return [...list].sort((a, b) => {
+    const [rankA, msA] = delaySortRank(a.id)
+    const [rankB, msB] = delaySortRank(b.id)
+    return rankA - rankB || msA - msB
   })
 })
 
@@ -242,12 +375,8 @@ function dialerMeta(dialer: DialerTarget): {
   }
 }
 
-async function quickToggleChain(node: CustomNode) {
+async function applyQuickToggleChain(node: CustomNode, nextDialer: DialerTarget) {
   if (store.busy['customNodes:save']) return
-  const nextDialer: DialerTarget =
-    node.dialer.kind === 'direct'
-      ? { kind: 'profile_group', group: null }
-      : { kind: 'direct' }
   await store.saveCustomNode({
     id: node.id,
     name: node.name,
@@ -256,6 +385,22 @@ async function quickToggleChain(node: CustomNode) {
     dialer: nextDialer,
     raw_yaml: node.raw_yaml,
   })
+}
+
+async function quickToggleChain(node: CustomNode) {
+  if (store.busy['customNodes:save']) return
+  if (node.dialer.kind !== 'direct') {
+    directConfirming.value = node
+    return
+  }
+  await applyQuickToggleChain(node, { kind: 'profile_group', group: null })
+}
+
+async function confirmQuickDirect() {
+  const target = directConfirming.value
+  if (!target) return
+  directConfirming.value = null
+  await applyQuickToggleChain(target, { kind: 'direct' })
 }
 
 async function toggleOverlay(enabled: boolean) {
@@ -408,7 +553,7 @@ async function confirmDelete() {
       </ul>
     </div>
 
-    <div v-if="nodes.length >= 3 || query || routeFilter !== 'all'" class="custom-filter-bar" data-testid="custom-filter-bar">
+    <div v-if="nodes.length >= 2 || query || routeFilter !== 'all'" class="custom-filter-bar" data-testid="custom-filter-bar">
       <div class="search custom-node-search grow">
         <Icon name="search" :size="15" />
         <input
@@ -459,7 +604,79 @@ async function confirmDelete() {
           data-testid="custom-filter-disabled"
           @click="routeFilter = 'disabled'"
         >{{ tr('已停用') }} <span class="mono">{{ disabledCount }}</span></button>
+        <button
+          type="button"
+          class="custom-filter-chip"
+          :class="{ active: sortBy === 'delay' }"
+          :aria-pressed="sortBy === 'delay'"
+          :title="tr('按测速延迟升序排列')"
+          data-testid="custom-nodes-sort"
+          @click="sortBy = sortBy === 'delay' ? 'default' : 'delay'"
+        >
+          <Icon name="sort" :size="12" />
+          {{ tr('按延迟') }}
+        </button>
+        <button
+          type="button"
+          class="custom-filter-chip"
+          :class="{ active: batchMode }"
+          :aria-pressed="batchMode"
+          data-testid="custom-batch-toggle"
+          @click="toggleBatchMode"
+        >
+          <Icon name="check" :size="12" />
+          {{ tr('批量') }}
+        </button>
       </div>
+    </div>
+
+    <div v-if="batchMode" class="custom-batch-bar" role="region" :aria-label="tr('批量操作')" data-testid="custom-batch-bar">
+      <button
+        type="button"
+        class="btn ghost sm"
+        data-testid="custom-batch-select-all"
+        @click="toggleSelectAllVisible"
+      >
+        {{ allVisibleSelected ? tr('取消全选') : tr('全选当前') }}
+      </button>
+      <span class="muted small mono">{{ tr('已选 {0}', { 0: selectedIds.size }) }}</span>
+      <span class="grow" />
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="batchBusy || selectedIds.size === 0"
+        data-testid="custom-batch-enable"
+        @click="runBatchEnable(true)"
+      >
+        {{ tr('批量启用') }}
+      </button>
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="batchBusy || selectedIds.size === 0"
+        data-testid="custom-batch-disable"
+        @click="runBatchEnable(false)"
+      >
+        {{ tr('批量停用') }}
+      </button>
+      <button
+        type="button"
+        class="btn ghost sm danger-text"
+        :disabled="batchBusy || selectedIds.size === 0"
+        data-testid="custom-batch-delete"
+        @click="batchDeleteConfirm = true"
+      >
+        <Icon name="trash" :size="13" />
+        {{ tr('批量删除') }}
+      </button>
+      <button
+        type="button"
+        class="btn ghost sm"
+        data-testid="custom-batch-done"
+        @click="toggleBatchMode"
+      >
+        {{ tr('完成') }}
+      </button>
     </div>
 
     <!-- Clean Node Cards -->
@@ -480,6 +697,19 @@ async function confirmDelete() {
         :data-custom-node="node.id"
       >
         <div class="custom-node-card-top">
+          <button
+            v-if="batchMode"
+            type="button"
+            role="checkbox"
+            class="custom-batch-check"
+            :class="{ checked: selectedIds.has(node.id) }"
+            :aria-checked="selectedIds.has(node.id)"
+            :aria-label="tr('选择 {0}', { 0: node.name })"
+            :data-testid="`select-custom-node-${node.id}`"
+            @click="toggleSelectNode(node.id)"
+          >
+            <Icon v-if="selectedIds.has(node.id)" name="check" :size="12" :stroke="2.6" />
+          </button>
           <div class="custom-node-identity grow min0">
             <div class="custom-node-title-wrap min0">
               <span class="custom-proto-chip mono" :class="protocolTone(node.protocol)">
@@ -610,9 +840,10 @@ async function confirmDelete() {
         </div>
       </li>
     </ul>
-    <p v-else-if="nodes.length > 0 && query" class="muted small custom-node-empty-filter">
-      {{ tr('没有匹配的自建节点') }}
-    </p>
+    <div v-else-if="nodes.length > 0" class="muted small custom-node-empty-filter">
+      <span>{{ tr('没有匹配的自建节点') }}</span>
+      <button type="button" class="btn ghost sm" @click="query = ''; routeFilter = 'all'">{{ tr('重置筛选') }}</button>
+    </div>
 
     <Modal
       :open="Boolean(deleting)"
@@ -690,6 +921,87 @@ async function confirmDelete() {
       </template>
     </Modal>
 
+    <Modal
+      :open="Boolean(directConfirming)"
+      :title="tr('切换为直连出口？')"
+      @close="directConfirming = null"
+    >
+      <p v-if="directConfirming">
+        {{ tr('将「{0}」改为直连出口后，本机将直接连接该落地服务器，不再经过前置中转节点，落地服务端会看到你的真实网络 IP。', { 0: directConfirming.name }) }}
+      </p>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="directConfirming = null">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          data-testid="confirm-quick-direct"
+          @click="confirmQuickDirect"
+        >
+          {{ tr('确认改直连') }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      :open="disableFeatureConfirm"
+      :title="tr('关闭自建节点功能？')"
+      @close="disableFeatureConfirm = false"
+    >
+      <p>{{ tr('关闭后会隐藏自建节点面板并停止将自建节点叠加到订阅中；已保存的节点与落地规则仍会保留，可在设置中重新开启。') }}</p>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="disableFeatureConfirm = false">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn danger"
+          data-testid="confirm-disable-custom-feature"
+          @click="confirmDisableFeature"
+        >
+          {{ tr('确认关闭') }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
+      :open="batchDeleteConfirm"
+      :title="tr('批量删除自建节点')"
+      @close="batchDeleteConfirm = false"
+    >
+      <div class="stack-sm">
+        <p>{{ tr('确定删除选中的 {0} 个自建节点？此操作无法撤销。', { 0: selectedIds.size }) }}</p>
+        <div
+          v-if="batchDeleteImpact.chainedNodes.length > 0 || batchDeleteImpact.landingRules.length > 0"
+          class="banner warn small"
+          role="alert"
+        >
+          <Icon name="alert" :size="15" />
+          <div class="grow stack-xs">
+            <strong>{{ tr('删除后以下引用将失效，需重新指定目标：') }}</strong>
+            <ul class="custom-error-list">
+              <li v-if="batchDeleteImpact.chainedNodes.length > 0">
+                {{ tr('链式代理节点：') }}{{ batchDeleteImpact.chainedNodes.map((n) => n.name).join('、') }}
+              </li>
+              <li v-if="batchDeleteImpact.landingRules.length > 0">
+                {{ tr('指定流量走落地规则：') }}{{ batchDeleteImpact.landingRules.join('、') }}
+              </li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" :disabled="batchBusy" @click="batchDeleteConfirm = false">{{ tr('取消') }}</button>
+        <button
+          type="button"
+          class="btn danger"
+          :disabled="batchBusy"
+          data-testid="confirm-batch-delete-custom-nodes"
+          @click="confirmBatchDelete"
+        >
+          <span v-if="batchBusy" class="spinner xs" aria-hidden="true" />
+          {{ tr('确认删除') }}
+        </button>
+      </template>
+    </Modal>
+
     <NodeShareModal
       :open="Boolean(sharingNode)"
       :node="sharingNode"
@@ -749,5 +1061,36 @@ async function confirmDelete() {
 :global(.compact .custom-nodes-workspace .custom-node-card-top),
 .custom-nodes-workspace.is-compact .custom-node-card-top {
   flex-wrap: wrap;
+}
+
+.custom-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.custom-batch-check {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--sunken);
+  color: var(--on-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.custom-batch-check.checked {
+  background: var(--accent);
+  border-color: var(--accent);
 }
 </style>

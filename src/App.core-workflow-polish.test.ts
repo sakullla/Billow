@@ -337,11 +337,11 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(current.find('.option-check').exists()).toBe(false)
       expect(current.find('.node-picker-name').attributes('style') ?? '').not.toContain('line-clamp')
 
-      // Search, test and open-proxies live in the sticky head; the sheet has no footer bar.
+      // Search & test live in the slim sticky head; open-proxies sits in the scrollable summary above it; no footer bar.
       const head = body().find('[data-testid="node-picker-head"]')
       expect(head.find('.node-picker-toolbar [data-testid="node-picker-search"]').exists()).toBe(true)
       expect(head.find('.node-picker-toolbar [data-testid="node-picker-test"]').exists()).toBe(true)
-      expect(head.find('.node-picker-summary [data-testid="node-picker-open-proxies"]').exists()).toBe(true)
+      expect(body().find('.node-picker-summary [data-testid="node-picker-open-proxies"]').exists()).toBe(true)
       expect(body().find('.modal-foot').exists()).toBe(false)
 
       // Protocol and capability tags use the proxy page's row vocabulary.
@@ -1021,8 +1021,9 @@ describe('Core workflow polish (R5–R6)', () => {
 })
 
 describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodePickerModal enhancements (R1–R2)', () => {
-  it('R1: exposes direct proxy/TUN (desktop) and VPN (Android) takeover actions in Hero bare state', async () => {
-    // Desktop: kernel running, no takeover -> shows enable proxy & enable TUN
+  it('R1: avoids duplicate desktop proxy/TUN buttons in Hero bare state and exposes VPN takeover on Android', async () => {
+    // Desktop: kernel running, no takeover -> takeover card already has proxy/TUN toggles,
+    // so Hero bare bar shows only Stop (no duplicate enable buttons) and reports status as 仅内核运行.
     const { wrapper, backend } = await mountApp()
     const store = storeOf(wrapper)
     await connect(wrapper)
@@ -1032,37 +1033,39 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     expect(store.snapshot.value.kernel_running).toBe(true)
     expect(store.snapshot.value.system_proxy).toBe(false)
     expect(store.snapshot.value.tun).toBe(false)
+    expect(wrapper.find('[data-testid="status"]').text()).toBe('仅内核运行')
 
     const bareActions = () => wrapper.find('[data-testid="hero-bare-actions"]')
     expect(bareActions().exists()).toBe(true)
-    expect(wrapper.find('[data-testid="hero-enable-proxy"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="hero-enable-tun"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="stop-bare-kernel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="hero-enable-proxy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="hero-enable-tun"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="hero-enable-vpn"]').exists()).toBe(false)
 
-    // Failing setSystemProxy keeps bare actions visible and reports via home-failure
+    // Failing setSystemProxy via desktop takeover card reports via home-failure
     const origProxy = backend.setSystemProxy.bind(backend)
     const proxySpy = vi
       .spyOn(backend, 'setSystemProxy')
       .mockRejectedValueOnce(new Error('system proxy denied'))
       .mockImplementationOnce((enabled) => origProxy(enabled))
 
-    await wrapper.find('[data-testid="hero-enable-proxy"]').trigger('click')
+    await wrapper.find('[data-testid="toggle-proxy"]').trigger('click')
     await settle(300)
     expect(proxySpy).toHaveBeenCalledWith(true)
-    expect(bareActions().exists()).toBe(true)
     expect(wrapper.find('[data-testid="home-failure"]').text()).toContain('system proxy denied')
 
     // Succeeding setSystemProxy(true) hides bare actions
-    await wrapper.find('[data-testid="hero-enable-proxy"]').trigger('click')
+    await wrapper.find('[data-testid="toggle-proxy"]').trigger('click')
     await settle(400)
     expect(store.snapshot.value.system_proxy).toBe(true)
     expect(bareActions().exists()).toBe(false)
 
-    // Turn off proxy again and trigger TUN directly from Hero
+    // Turn off proxy again and trigger TUN from the desktop takeover card
     void store.setSystemProxy(false)
     await settle(400)
+    expect(bareActions().exists()).toBe(true)
     const tunSpy = vi.spyOn(backend, 'setTun')
-    await wrapper.find('[data-testid="hero-enable-tun"]').trigger('click')
+    await wrapper.find('[data-testid="toggle-tun"]').trigger('click')
     await settle(400)
     expect(tunSpy).toHaveBeenCalledWith(true)
     expect(store.snapshot.value.tun).toBe(true)
@@ -1271,5 +1274,63 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     await offlineTestBtn.trigger('click')
     await flushPromises()
     expect(testNodeSpy).not.toHaveBeenCalled()
+  })
+
+  it('R3/R4: supports cancelling in-flight latency test, retesting timed-out nodes, and gating Home traffic stats entry', async () => {
+    const { wrapper, backend } = await mountApp()
+    const store = storeOf(wrapper)
+
+    // Traffic stats entry stays hidden on Home while traffic_history is off (disconnected and connected).
+    expect(store.app.value?.traffic_history).toBe(false)
+    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
+    await connect(wrapper)
+    expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(false)
+
+    // Turning traffic_history on reveals exactly one traffic stats entry on Home (no duplicate).
+    await store.setTrafficRecording(true)
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="open-traffic-stats"]')).toHaveLength(1)
+
+    // Proxies page: in-flight node test exposes cancel button without blocking interaction,
+    // and timed-out nodes expose retest-failed calling backend.testFailedNodes().
+    store.go('proxies')
+    await settle(60)
+
+    let resolveTest!: (v: typeof store.snapshot.value) => void
+    const testAllSpy = vi.spyOn(backend, 'testAll').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveTest = resolve
+        }),
+    )
+    const cancelSpy = vi.spyOn(backend, 'cancelNodeTest').mockResolvedValue(true)
+    const retestFailedSpy = vi.spyOn(backend, 'testFailedNodes')
+
+    await wrapper.get('[data-testid="test-all"]').trigger('click')
+    await flushPromises()
+    expect(testAllSpy).toHaveBeenCalledTimes(1)
+    const cancelBtn = wrapper.find('[data-testid="cancel-node-test"]')
+    expect(cancelBtn.exists()).toBe(true)
+
+    await cancelBtn.trigger('click')
+    await flushPromises()
+    expect(cancelSpy).toHaveBeenCalledTimes(1)
+    resolveTest(store.snapshot.value)
+    await settle(60)
+
+    // Inject a timed-out leaf node delay and verify retest-failed button calls testFailedNodes.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: store.snapshot.value.node_catalog.map((g) => ({
+        ...g,
+        nodes: g.nodes.map((n) => (n.name === '新加坡 01' ? { ...n, failed: true, delay_ms: null } : n)),
+      })),
+    }
+    await flushPromises()
+    const retestBtn = wrapper.find('[data-testid="retest-failed"]')
+    expect(retestBtn.exists()).toBe(true)
+    await retestBtn.trigger('click')
+    await settle(800)
+    expect(retestFailedSpy).toHaveBeenCalledTimes(1)
   })
 })

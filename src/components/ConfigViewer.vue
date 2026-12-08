@@ -117,8 +117,10 @@ async function copyYaml() {
 }
 
 const yamlLines = computed(() => (yamlText.value ? yamlText.value.split('\n').length : 0))
+const isCompact = computed(() => store.isAndroid.value || store.isIos.value || (typeof document !== 'undefined' && document.documentElement.classList.contains('compact')))
 const yamlFindHint = computed(() => {
   if (!yamlLines.value) return ''
+  if (isCompact.value) return tr('{0} 行', { 0: yamlLines.value })
   const base = tr('{0} 行 · Ctrl+F 查找', { 0: yamlLines.value })
   return store.isMac.value ? base.replace('Ctrl+F', '⌘F') : base
 })

@@ -1652,6 +1652,27 @@ pub(crate) enum KernelSession {
     PacketTunnel(u64),
 }
 
+pub(crate) enum NodeTestScope<'a> {
+    All,
+    Group(&'a str),
+    Single(&'a str),
+    Failed(Option<&'a str>),
+}
+
+pub(crate) struct NodeTestPlan {
+    pub(crate) endpoint: ControllerEndpoint,
+    pub(crate) catalog: Arc<nodes::RuntimeCatalog>,
+    pub(crate) profile_id: String,
+    pub(crate) session: Option<KernelSession>,
+    pub(crate) nodes: Vec<String>,
+    pub(crate) emit_progress: bool,
+}
+
+pub(crate) enum NodeTestPrep {
+    Immediate(ProfileSnapshot),
+    Plan(NodeTestPlan),
+}
+
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 impl PacketTraffic {
     fn sample(&mut self, now: Instant, start: Option<u64>, source: PacketTrafficSource, totals: TrafficTotals) {
@@ -2165,6 +2186,21 @@ impl ProcessRuntime {
             });
         }
         self.started.map(KernelSession::Process)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_controller(
+        &mut self,
+        endpoint: ControllerEndpoint,
+        catalog: nodes::RuntimeCatalog,
+        session_id: u64,
+    ) {
+        self.packet_tunnel_attached = true;
+        self.packet_session = Some((PathBuf::new(), Some(session_id)));
+        self.launched_engine = Some(Engine::Rust);
+        self.controller = Some(endpoint);
+        self.cached_catalog = Arc::new(catalog);
+        self.catalog_updated = Some(Instant::now());
     }
 
     fn live_traffic_sample(&self) -> Option<TrafficRate> {
@@ -6188,10 +6224,12 @@ impl ProfileBook {
         self.snapshot()
     }
 
+    #[allow(dead_code)]
     pub fn test_group(&mut self, group: &str, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
         self.test_group_with_progress(group, kernel, &mut |_, _, _, _, _| {})
     }
 
+    #[allow(dead_code)]
     pub fn test_group_with_progress(
         &mut self,
         group: &str,
@@ -8152,6 +8190,7 @@ impl ProfileBook {
     /// Tests every distinct node once and writes the result into every group that lists it.
     /// Each finished node is reported with its `tested`/`total` counters for the
     /// `node-test` progress event.
+    #[allow(dead_code)]
     pub fn test_all_with_progress(
         &mut self,
         kernel: &mut dyn KernelLaunch,
@@ -8198,6 +8237,7 @@ impl ProfileBook {
         self.snapshot()
     }
 
+    #[allow(dead_code)]
     pub fn test_node(&mut self, node: &str, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
         self.sync_nodes(kernel);
         if !self.kernel_running {
@@ -8224,6 +8264,195 @@ impl ProfileBook {
             }
         }
         self.snapshot()
+    }
+
+    fn failed_nodes_for(&self, target: NodesTarget, group: Option<&str>) -> Result<Vec<String>, String> {
+        let profile_id = self.target_id(target);
+        let profile_delays = self.delays.get(&profile_id);
+        match group.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(group_name) => {
+                let Some(document) = self.nodes_document(target) else {
+                    return Err(NO_NODES.to_string());
+                };
+                let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
+                let Some(found) = parsed.iter().find(|item| item.name == group_name) else {
+                    return Err("没有这个代理组".to_string());
+                };
+                let mut members = found.proxies.clone();
+                if !found.manual {
+                    if let Some(now) = self.auto_now.get(&found.name).cloned() {
+                        if !members.iter().any(|item| item == &now) {
+                            members.push(now);
+                        }
+                    }
+                }
+                let group_delays = profile_delays.and_then(|groups| groups.get(&found.name));
+                let mut unique = Vec::new();
+                let mut seen = BTreeSet::new();
+                for name in members {
+                    let failed = group_delays
+                        .and_then(|marks| marks.get(&name))
+                        .is_some_and(|mark| mark.failed);
+                    if failed && seen.insert(name.clone()) {
+                        unique.push(name);
+                    }
+                }
+                Ok(unique)
+            }
+            None => {
+                let Some(groups) = self.tested_groups(target) else {
+                    return Err(NO_NODES.to_string());
+                };
+                let mut unique = Vec::new();
+                let mut seen = BTreeSet::new();
+                for (group_name, members) in &groups {
+                    let group_delays = profile_delays.and_then(|map| map.get(group_name));
+                    for name in members {
+                        let failed = group_delays
+                            .and_then(|marks| marks.get(name))
+                            .is_some_and(|mark| mark.failed);
+                        if failed && seen.insert(name.as_str()) {
+                            unique.push(name.clone());
+                        }
+                    }
+                }
+                Ok(unique)
+            }
+        }
+    }
+
+    /// Phase 1 of a lock-free node latency test: validates runtime state under a
+    /// short lock and returns the controller/catalog/targets needed to probe
+    /// without holding the profile session mutex.
+    pub(crate) fn prepare_node_test(
+        &mut self,
+        scope: NodeTestScope<'_>,
+        kernel: &mut dyn KernelLaunch,
+        session: Option<KernelSession>,
+    ) -> NodeTestPrep {
+        self.sync_nodes(kernel);
+        if !self.kernel_running {
+            self.nodes_error = Some(KERNEL_DOWN.to_string());
+            return NodeTestPrep::Immediate(self.snapshot());
+        }
+        let Some(endpoint) = kernel.controller() else {
+            self.nodes_error = Some(KERNEL_DOWN.to_string());
+            return NodeTestPrep::Immediate(self.snapshot());
+        };
+        let Some(target) = self.nodes_target() else {
+            self.nodes_error = Some(NEED_PROFILE.to_string());
+            return NodeTestPrep::Immediate(self.snapshot());
+        };
+        let profile_id = self.target_id(target);
+        let (nodes, emit_progress) = match scope {
+            NodeTestScope::All => {
+                let Some(groups) = self.tested_groups(target) else {
+                    self.nodes_error = Some(NO_NODES.to_string());
+                    return NodeTestPrep::Immediate(self.snapshot());
+                };
+                let mut unique = Vec::new();
+                let mut seen = BTreeSet::new();
+                for (_, members) in &groups {
+                    for name in members {
+                        if seen.insert(name.as_str()) {
+                            unique.push(name.clone());
+                        }
+                    }
+                }
+                (unique, true)
+            }
+            NodeTestScope::Group(group) => {
+                let Some(document) = self.nodes_document(target) else {
+                    self.nodes_error = Some(NO_NODES.to_string());
+                    return NodeTestPrep::Immediate(self.snapshot());
+                };
+                let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
+                let Some(found) = parsed.iter().find(|item| item.name == group.trim()) else {
+                    self.nodes_error = Some("没有这个代理组".to_string());
+                    return NodeTestPrep::Immediate(self.snapshot());
+                };
+                let mut members = found.proxies.clone();
+                if !found.manual {
+                    if let Some(now) = self.auto_now.get(&found.name).cloned() {
+                        if !members.iter().any(|item| item == &now) {
+                            members.push(now);
+                        }
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                members.retain(|name| seen.insert(name.clone()));
+                (members, true)
+            }
+            NodeTestScope::Single(node) => {
+                if self.delay_target_groups(target).is_none() {
+                    self.nodes_error = Some(NO_NODES.to_string());
+                    return NodeTestPrep::Immediate(self.snapshot());
+                }
+                let trimmed = node.trim();
+                if trimmed.is_empty() {
+                    self.nodes_error = None;
+                    return NodeTestPrep::Immediate(self.snapshot());
+                }
+                (vec![trimmed.to_string()], false)
+            }
+            NodeTestScope::Failed(group) => match self.failed_nodes_for(target, group) {
+                Ok(nodes) => (nodes, true),
+                Err(message) => {
+                    self.nodes_error = Some(message);
+                    return NodeTestPrep::Immediate(self.snapshot());
+                }
+            },
+        };
+        if nodes.is_empty() {
+            self.nodes_error = None;
+            return NodeTestPrep::Immediate(self.snapshot());
+        }
+        NodeTestPrep::Plan(NodeTestPlan {
+            endpoint,
+            catalog: Arc::clone(&self.runtime_catalog),
+            profile_id,
+            session,
+            nodes,
+            emit_progress,
+        })
+    }
+
+    /// Phase 3 of a lock-free node latency test: commits probe results only if
+    /// the active profile, running kernel session, and controller still match
+    /// Phase 1 so cancelled or stale runs never overwrite fresh state.
+    pub(crate) fn finish_node_test(
+        &mut self,
+        plan: &NodeTestPlan,
+        outcome: Result<Vec<NodeDelay>, String>,
+        kernel: &mut dyn KernelLaunch,
+        current_session: Option<KernelSession>,
+    ) -> bool {
+        let current_target = self.nodes_target().map(|target| self.target_id(target));
+        let still_valid = self.kernel_running
+            && kernel.running()
+            && current_target.as_deref() == Some(plan.profile_id.as_str())
+            && current_session == plan.session
+            && kernel.controller().as_ref() == Some(&plan.endpoint);
+        if !still_valid {
+            return false;
+        }
+        match outcome {
+            Ok(results) => {
+                if let Some(target) = self.nodes_target() {
+                    let groups = self.delay_target_groups(target).unwrap_or_default();
+                    self.record_delays(&plan.profile_id, &groups, results);
+                }
+                self.nodes_error = None;
+            }
+            Err(message) => {
+                self.nodes_error = Some(if message.is_empty() {
+                    KERNEL_DOWN.to_string()
+                } else {
+                    message
+                });
+            }
+        }
+        true
     }
 
     pub fn close_connections(&mut self, id: Option<&str>, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
@@ -13435,6 +13664,8 @@ proxy-groups:
             "allow-select-profile-node",
             "allow-unfix-profile-group",
             "allow-test-profile-group",
+            "allow-test-failed-nodes",
+            "allow-cancel-node-test",
             "allow-set-node-query",
             "allow-set-node-sort",
         ] {
@@ -17670,5 +17901,129 @@ rules:
         book.set_system_proxy(false, &mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(!book.check_system_proxy_guard(&mut proxy));
         assert!(proxy.http.is_none());
+    }
+
+    #[test]
+    fn node_test_plan_filters_failed_nodes_and_rejects_stale_session_commits() {
+        let dir = temp_dir("node-test-plan-and-stale-commit");
+        let mut book = ProfileBook::open(&dir.0);
+        let yaml_a = r#"
+mode: rule
+mixed-port: 7890
+proxies:
+  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443 }
+  - { name: JP-1, type: ss, server: 1.1.1.2, port: 443 }
+  - { name: US-1, type: ss, server: 1.1.1.3, port: 443 }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [HK-1, JP-1]
+  - name: Backup
+    type: select
+    proxies: [JP-1, US-1]
+rules:
+  - MATCH,Main
+"#;
+        let yaml_b = r#"
+mode: rule
+mixed-port: 7890
+proxies:
+  - { name: SG-1, type: ss, server: 1.1.1.4, port: 443 }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [SG-1]
+rules:
+  - MATCH,Main
+"#;
+        let snap_a = book.add_local("A", yaml_a);
+        let id_a = snap_a.profiles[0].id.clone();
+        let snap_b = book.add_local("B", yaml_b);
+        let id_b = snap_b.profiles[1].id.clone();
+
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 17690,
+            secret: String::new(),
+        };
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["HK-1".into(), "JP-1".into()]);
+        catalog.members.insert("Backup".into(), vec!["JP-1".into(), "US-1".into()]);
+        runtime.attach_test_controller(endpoint.clone(), catalog.clone(), 1);
+        book.active_id = Some(id_a.clone());
+        book.kernel_running = true;
+
+        // Plan all nodes and commit a mix of healthy + timed-out results.
+        let sess1 = runtime.kernel_session();
+        let plan_all = match book.prepare_node_test(NodeTestScope::All, &mut runtime, sess1) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(_) => panic!("expected plan for all nodes"),
+        };
+        assert_eq!(plan_all.nodes, ["HK-1", "JP-1", "US-1"]);
+        assert!(plan_all.emit_progress);
+        assert!(book.finish_node_test(
+            &plan_all,
+            Ok(vec![
+                NodeDelay { name: "HK-1".into(), delay_ms: Some(45) },
+                NodeDelay { name: "JP-1".into(), delay_ms: None },
+                NodeDelay { name: "US-1".into(), delay_ms: None },
+            ]),
+            &mut runtime,
+            sess1,
+        ));
+
+        // Retesting failed nodes globally selects only JP-1 and US-1 (deduped).
+        let plan_failed_all = match book.prepare_node_test(NodeTestScope::Failed(None), &mut runtime, sess1) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(_) => panic!("expected plan for failed nodes"),
+        };
+        assert_eq!(plan_failed_all.nodes, ["JP-1", "US-1"]);
+
+        // Retesting failed nodes for Main selects only JP-1.
+        let plan_failed_main = match book.prepare_node_test(NodeTestScope::Failed(Some("Main")), &mut runtime, sess1) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(_) => panic!("expected plan for failed nodes in Main"),
+        };
+        assert_eq!(plan_failed_main.nodes, ["JP-1"]);
+
+        // Stale kernel session (restarted kernel) must not commit delays.
+        runtime.attach_test_controller(endpoint.clone(), catalog.clone(), 2);
+        let sess2 = runtime.kernel_session();
+        assert!(!book.finish_node_test(
+            &plan_failed_main,
+            Ok(vec![NodeDelay { name: "JP-1".into(), delay_ms: Some(88) }]),
+            &mut runtime,
+            sess2,
+        ));
+        let main_group = book.snapshot().node_catalog.into_iter().find(|g| g.name == "Main").unwrap();
+        let jp = main_group.nodes.into_iter().find(|n| n.name == "JP-1").unwrap();
+        assert!(jp.failed && jp.delay_ms.is_none(), "stale session must not overwrite JP-1");
+
+        // Stale active profile (switched to B) must not commit delays.
+        runtime.attach_test_controller(endpoint.clone(), catalog.clone(), 1);
+        book.active_id = Some(id_b);
+        assert!(!book.finish_node_test(
+            &plan_failed_main,
+            Ok(vec![NodeDelay { name: "JP-1".into(), delay_ms: Some(88) }]),
+            &mut runtime,
+            sess1,
+        ));
+
+        // Back on A with matching session, committing clears failures and a follow-up failed retest is Immediate.
+        book.active_id = Some(id_a);
+        assert!(book.finish_node_test(
+            &plan_failed_all,
+            Ok(vec![
+                NodeDelay { name: "JP-1".into(), delay_ms: Some(72) },
+                NodeDelay { name: "US-1".into(), delay_ms: Some(150) },
+            ]),
+            &mut runtime,
+            sess1,
+        ));
+        assert!(matches!(
+            book.prepare_node_test(NodeTestScope::Failed(None), &mut runtime, sess1),
+            NodeTestPrep::Immediate(snapshot) if snapshot.nodes_error.is_none()
+        ));
     }
 }

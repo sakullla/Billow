@@ -177,4 +177,100 @@ describe('useDynamicVirtualList', () => {
     expect(list.scrollTop.value).toBe(0)
     expect(list.window.value.start).toBe(0)
   })
+
+  it('batches multiple row measurements in setItemHeights and preserves scroll anchor', () => {
+    const count = ref(60)
+    const list = useDynamicVirtualList(count, { estimateHeight: 32, overscan: 2 })
+    const el = makeContainer(320, 640, 1920)
+    list.measure(el)
+
+    // Row 2 (64px) and row 10 (320px) are above scrollTop=640; row 30 (960px) is below.
+    const totalDelta = list.setItemHeights(
+      [
+        { index: 2, height: 80 }, // +48 above
+        { index: 10, height: 64 }, // +32 above
+        { index: 30, height: 96 }, // +64 below
+        { index: -1, height: 50 }, // ignored
+        { index: 99, height: 50 }, // ignored
+      ],
+      el,
+      { follow: false },
+    )
+
+    expect(totalDelta).toBe(48 + 32 + 64)
+    expect(list.heightOf(2)).toBe(80)
+    expect(list.heightOf(10)).toBe(64)
+    expect(list.heightOf(30)).toBe(96)
+    // Only rows strictly above scrollTop shift the reading position (+48 + +32 = +80)
+    expect(list.scrollTop.value).toBe(720)
+    expect(el.scrollTop).toBe(720)
+    expect(list.totalHeight.value).toBe(60 * 32 + 144)
+  })
+
+  it('compensates scroll position on front-trim using exact measured heights when reading history', () => {
+    const items = ref(Array.from({ length: 100 }, (_, i) => ({ id: `k-${i}` })))
+    const count = ref(items.value.length)
+    const list = useDynamicVirtualList(count, {
+      estimateHeight: 32,
+      overscan: 2,
+      keyOf: (index) => items.value[index]?.id ?? index,
+    })
+    const el = makeContainer(320, 1200, 3200)
+    list.measure(el)
+
+    // Measure k-0 as a wrapped 96px line; k-1 stays unmeasured (32px estimate)
+    list.setItemHeight(0, 96)
+    expect(list.heightOf(0)).toBe(96)
+
+    // Simulate ring-buffer trimming k-0 and k-1 from the front while reading history
+    const removed = ['k-0', 'k-1']
+    items.value = [...items.value.slice(2), { id: 'k-100' }, { id: 'k-101' }]
+    const trimmedHeight = list.compensateFrontTrim(removed, el, { follow: false })
+
+    expect(trimmedHeight).toBe(96 + 32)
+    expect(list.scrollTop.value).toBe(1200 - 128)
+    expect(el.scrollTop).toBe(1200 - 128)
+    // Clamps cleanly to 0 if trimmed height exceeds current scrollTop
+    el.scrollTop = 20
+    list.measure(el)
+    list.compensateFrontTrim(['k-2', 'k-3'], el, { follow: false })
+    expect(list.scrollTop.value).toBe(0)
+    expect(el.scrollTop).toBe(0)
+  })
+
+  it('distinguishes programmatic follow scroll echoes from genuine user upward scrolls', () => {
+    const count = ref(100)
+    const list = useDynamicVirtualList(count, { estimateHeight: 32, overscan: 2 })
+    let scrollH = 3200
+    const el = document.createElement('div')
+    Object.defineProperty(el, 'clientHeight', { value: 320, configurable: true })
+    Object.defineProperty(el, 'scrollHeight', { get: () => scrollH, configurable: true })
+    el.scrollTop = 0
+
+    list.measure(el)
+    list.scrollToBottom(el)
+    expect(el.scrollTop).toBe(2880)
+
+    // A newly mounted wrapped row expands scrollHeight before the scroll event fires:
+    // remaining > 24, yet scrollTop is still at the programmatic target -> programmatic: true!
+    scrollH = 3360
+    const echo = list.onScroll({ currentTarget: el } as unknown as Event)
+    expect(echo.programmatic).toBe(true)
+    expect(echo.nearBottom).toBe(false)
+
+    // Re-pin to bottom, then simulate user scrolling up
+    list.scrollToBottom(el)
+    expect(el.scrollTop).toBe(3040)
+    el.scrollTop = 1200
+    const userUp = list.onScroll({ currentTarget: el } as unknown as Event)
+    expect(userUp.programmatic).toBe(false)
+    expect(userUp.nearBottom).toBe(false)
+
+    // Explicit user interaction clears programmatic guard immediately
+    list.scrollToBottom(el)
+    list.clearProgrammaticScroll()
+    scrollH = 3500
+    const afterInput = list.onScroll({ currentTarget: el } as unknown as Event)
+    expect(afterInput.programmatic).toBe(false)
+  })
 })

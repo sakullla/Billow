@@ -4,7 +4,7 @@ const refreshResultWindow = new WeakMap<object, number>()
 
 <script setup lang="ts">import { t, tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import CustomNodeEditModal from '../components/CustomNodeEditModal.vue'
 import CustomNodeImportModal from '../components/CustomNodeImportModal.vue'
@@ -455,6 +455,8 @@ const ageFocus = ref(false)
 /** age key and User-Agent are rarely touched; they fold away unless set or needed right now. */
 const advancedOpen = ref(false)
 const savingEdit = ref(false)
+const editDiscardOpen = ref(false)
+const dismissCustomNodesOpen = ref(false)
 const saveAttemptFailed = ref(false)
 const fieldErrors = reactive<Partial<Record<EditFieldKey, string>>>({})
 const savedFields = reactive<Partial<Record<EditFieldKey, boolean>>>({})
@@ -555,6 +557,15 @@ function isFieldDirty(key: EditFieldKey, base: ProfileItem | null = editing.valu
   return false
 }
 
+const editDirty = computed(() =>
+  Boolean(editing.value) && EDIT_FIELD_ORDER.some((key) => isFieldDirty(key)),
+)
+const showSaveAndUpdate = computed(
+  () =>
+    editing.value?.kind === 'subscription' &&
+    (isFieldDirty('url') || isFieldDirty('userAgent') || isFieldDirty('age')),
+)
+
 function editFieldStatus(key: EditFieldKey): 'saved' | 'failed' | 'pending' | null {
   if (!saveAttemptFailed.value) return null
   if (fieldErrors[key]) return 'failed'
@@ -616,9 +627,40 @@ function openEdit(profile: ProfileItem, focusAge = false) {
 
 function closeEdit() {
   if (savingEdit.value) return
+  editDiscardOpen.value = false
   editingId.value = null
   editingFallback.value = null
   clearEditTracking()
+}
+
+async function discardEditChanges() {
+  if (savingEdit.value) return
+  editDiscardOpen.value = false
+  await nextTick()
+  closeEdit()
+}
+
+function beforeEditClose(): boolean {
+  if (savingEdit.value) return false
+  if (editDirty.value) {
+    editDiscardOpen.value = true
+    return false
+  }
+  return true
+}
+
+function requestEditClose() {
+  if (savingEdit.value) return
+  if (editDirty.value) {
+    editDiscardOpen.value = true
+    return
+  }
+  closeEdit()
+}
+
+function confirmDismissCustomNodes() {
+  dismissCustomNodesOpen.value = false
+  void store.setCustomNodesFeatureEnabled(false)
 }
 
 function changeAgeKey() {
@@ -628,7 +670,7 @@ function changeAgeKey() {
   void nextTick(() => ageInput.value?.focus())
 }
 
-async function saveEdit() {
+async function saveEdit(updateAfter = false) {
   if (savingEdit.value) return
   const profile = editing.value
   if (!profile) return
@@ -742,12 +784,18 @@ async function saveEdit() {
     }
 
     const needAgeRefresh = sessionAgeSecretSaved.value && initialNeedsAgeRefresh.value
+    editDiscardOpen.value = false
     editingId.value = null
     editingFallback.value = null
     clearEditTracking()
-    // A new key is only useful once the subscription is fetched again with it.
+    // A new key or explicit save-and-update triggers an immediate subscription refresh.
     if (needAgeRefresh) {
       store.toast(tr('已保存，正在用新私钥更新订阅'), 'success')
+      void store.update(id)
+      return
+    }
+    if (updateAfter && profile.kind === 'subscription') {
+      store.toast(tr('已保存，正在更新订阅'), 'success')
       void store.update(id)
       return
     }
@@ -785,14 +833,156 @@ const TEMPLATES = computed<Record<OverrideLanguage, string>>(() => ({
   javascript: scriptTemplate(),
 }))
 
+interface DiffLine {
+  kind: 'context' | 'add' | 'remove' | 'hunk'
+  text: string
+  oldLine?: number
+  newLine?: number
+}
+
+function computeLineDiff(beforeText: string, afterText: string): { lines: DiffLine[]; added: number; removed: number; truncated: boolean } {
+  if (beforeText === afterText) return { lines: [], added: 0, removed: 0, truncated: false }
+  const a = beforeText.split('\n')
+  const b = afterText.split('\n')
+
+  let prefix = 0
+  const minLen = Math.min(a.length, b.length)
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++
+
+  let suffix = 0
+  while (
+    suffix < minLen - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix++
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix)
+  const bMid = b.slice(prefix, b.length - suffix)
+  const ops: DiffLine[] = []
+  let added = 0
+  let removed = 0
+
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ kind: 'context', text: a[i]!, oldLine: i + 1, newLine: i + 1 })
+  }
+
+  if (aMid.length * bMid.length <= 250_000) {
+    const m = aMid.length
+    const n = bMid.length
+    const dp = new Uint32Array((m + 1) * (n + 1))
+    const stride = n + 1
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        if (aMid[i] === bMid[j]) {
+          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)]! + 1
+        } else {
+          const down = dp[(i + 1) * stride + j]!
+          const right = dp[i * stride + (j + 1)]!
+          dp[i * stride + j] = down >= right ? down : right
+        }
+      }
+    }
+    let i = 0
+    let j = 0
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        ops.push({ kind: 'context', text: aMid[i]!, oldLine: prefix + i + 1, newLine: prefix + j + 1 })
+        i++
+        j++
+      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
+        ops.push({ kind: 'remove', text: aMid[i]!, oldLine: prefix + i + 1 })
+        removed++
+        i++
+      } else {
+        ops.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
+        added++
+        j++
+      }
+    }
+    while (i < m) {
+      ops.push({ kind: 'remove', text: aMid[i]!, oldLine: prefix + i + 1 })
+      removed++
+      i++
+    }
+    while (j < n) {
+      ops.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
+      added++
+      j++
+    }
+  } else {
+    for (let i = 0; i < aMid.length; i++) {
+      ops.push({ kind: 'remove', text: aMid[i]!, oldLine: prefix + i + 1 })
+      removed++
+    }
+    for (let j = 0; j < bMid.length; j++) {
+      ops.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
+      added++
+    }
+  }
+
+  for (let i = 0; i < suffix; i++) {
+    const oldIdx = a.length - suffix + i
+    const newIdx = b.length - suffix + i
+    ops.push({ kind: 'context', text: a[oldIdx]!, oldLine: oldIdx + 1, newLine: newIdx + 1 })
+  }
+
+  const CONTEXT = 2
+  const keep = new Uint8Array(ops.length)
+  for (let idx = 0; idx < ops.length; idx++) {
+    if (ops[idx]!.kind !== 'context') {
+      const lo = Math.max(0, idx - CONTEXT)
+      const hi = Math.min(ops.length - 1, idx + CONTEXT)
+      for (let k = lo; k <= hi; k++) keep[k] = 1
+    }
+  }
+
+  const MAX_LINES = 400
+  const lines: DiffLine[] = []
+  let truncated = false
+  let prevKept = -1
+  for (let idx = 0; idx < ops.length; idx++) {
+    if (!keep[idx]) continue
+    if (prevKept >= 0 && idx > prevKept + 1) {
+      lines.push({ kind: 'hunk', text: `…` })
+    }
+    if (lines.length >= MAX_LINES) {
+      truncated = true
+      break
+    }
+    lines.push(ops[idx]!)
+    prevKept = idx
+  }
+  return { lines, added, removed, truncated }
+}
+
 const yaml = ref<YamlDraft | null>(null)
 const syntaxOpen = ref(false)
 const languageSwitch = ref<OverrideLanguage | null>(null)
 const preview = ref<(OverridePreview & { error: string | null }) | null>(null)
+const previewBaseYaml = ref<string | null>(null)
+const previewForText = ref<string | null>(null)
+const previewMode = ref<'diff' | 'full'>('diff')
 const previewing = ref(false)
+const savingYaml = ref(false)
 const yamlError = ref<string | null>(null)
+const editorErrorRef = ref<HTMLElement | null>(null)
 const discardOpen = ref(false)
 const editorRef = ref<InstanceType<typeof YamlEditor> | null>(null)
+
+const PREVIEW_MODES: { id: 'diff' | 'full'; label: string }[] = [
+  { id: 'diff', get label() { return tr('差异') } },
+  { id: 'full', get label() { return tr('完整 YAML') } },
+]
+
+const previewStale = computed(() =>
+  Boolean(preview.value && yaml.value && previewForText.value !== null && previewForText.value !== yaml.value.text),
+)
+
+const previewDiff = computed(() => {
+  if (!preview.value || preview.value.error || previewBaseYaml.value == null) return null
+  return computeLineDiff(previewBaseYaml.value, preview.value.yaml)
+})
 
 async function openYaml(profile: ProfileItem, mode: 'content' | 'override') {
   menuFor.value = null
@@ -800,16 +990,19 @@ async function openYaml(profile: ProfileItem, mode: 'content' | 'override') {
   discardOpen.value = false
   const text = mode === 'content' ? await store.backend.content(profile.id) : profile.override_text
   preview.value = null
+  previewBaseYaml.value = null
+  previewForText.value = null
+  previewMode.value = 'diff'
   syntaxOpen.value = false
   yaml.value = { profile, mode, text, dirty: false, language: overrideLanguage(text) }
 }
 
 /** Another page (system proxy bypass or Home error banner) opens or appends to the 覆写 editor. */
-onMounted(async () => {
-  const request = store.overrideRequest.value
+async function consumeOverrideRequest(request: { id: string; append: string } | null) {
+  if (!request) return
   store.overrideRequest.value = null
-  const profile = request ? snap.value.profiles.find((item) => item.id === request.id) : undefined
-  if (!request || !profile) return
+  const profile = snap.value.profiles.find((item) => item.id === request.id)
+  if (!profile) return
   await openYaml(profile, 'override')
   if (!request.append) return
   const draft = yaml.value
@@ -825,7 +1018,15 @@ onMounted(async () => {
   }
   draft.text = merged.text
   draft.dirty = true
-})
+}
+
+watch(
+  () => store.overrideRequest.value,
+  (request) => {
+    if (request) void consumeOverrideRequest(request)
+  },
+  { immediate: true },
+)
 
 /** Switching form keeps work: an empty or untouched template is swapped silently, anything else asks first. */
 function chooseLanguage(next: OverrideLanguage) {
@@ -862,16 +1063,35 @@ function insertTemplate() {
 async function runPreview() {
   const draft = yaml.value
   if (!draft || previewing.value) return
+  const submittedText = draft.text
   previewing.value = true
   try {
-    const result = await store.backend.previewOverride(draft.profile.id, draft.text)
-    if (yaml.value === draft) preview.value = { ...result, error: null }
+    const [result, baseContent] = await Promise.all([
+      store.backend.previewOverride(draft.profile.id, submittedText),
+      previewBaseYaml.value != null
+        ? Promise.resolve(previewBaseYaml.value)
+        : store.backend.content(draft.profile.id).catch(() => null),
+    ])
+    if (yaml.value === draft) {
+      previewBaseYaml.value = baseContent
+      previewForText.value = submittedText
+      preview.value = { ...result, error: null }
+      if (baseContent == null) previewMode.value = 'full'
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    if (yaml.value === draft) preview.value = { yaml: '', logs: [], error: message }
+    if (yaml.value === draft) {
+      previewForText.value = submittedText
+      preview.value = { yaml: '', logs: [], error: message }
+    }
   } finally {
     previewing.value = false
   }
+}
+
+async function copyPreviewYaml() {
+  if (!preview.value?.yaml) return
+  await store.copyText(preview.value.yaml, tr('已复制预览结果'))
 }
 
 const yamlLines = computed(() => (yaml.value ? yaml.value.text.split('\n').length : 0))
@@ -929,37 +1149,54 @@ function openEffective(tab?: 'overview' | 'yaml') {
 }
 
 async function saveYaml() {
-  if (!yaml.value) return
+  if (!yaml.value || savingYaml.value) return
   const { profile, mode, text } = yaml.value
   yamlError.value = null
-  if (mode === 'content') {
-    const result = await store.saveContent(profile.id, text)
-    const reason = result ? result.input_error : store.lastRunError.value ?? tr('配置没有保存')
+  savingYaml.value = true
+  try {
+    if (mode === 'content') {
+      const result = await store.saveContent(profile.id, text)
+      const reason = result ? result.input_error : store.lastRunError.value ?? tr('配置没有保存')
+      if (reason) {
+        yamlError.value = reason
+        await nextTick()
+        editorErrorRef.value?.scrollIntoView?.({ block: 'nearest' })
+        return
+      }
+      yaml.value = null
+      return
+    }
+    const result = await store.saveOverride(profile.id, text)
+    const after = result?.profiles.find((item) => item.id === profile.id)
+    const reason = result ? after?.override_error ?? null : store.lastRunError.value ?? tr('覆写没有保存')
     if (reason) {
       yamlError.value = reason
+      await nextTick()
+      editorErrorRef.value?.scrollIntoView?.({ block: 'nearest' })
+      return
+    }
+    if (!after?.current) {
+      yaml.value = null
+      store.toast(tr('覆写已保存，启用该配置时生效'), 'success')
+      return
+    }
+    // Keep the editor open (and its undo stack intact) until applying the override succeeds.
+    const applied = await store.applyOverride(profile.id)
+    const failure = applied?.profiles.find((item) => item.id === profile.id)
+    const applyErr = !applied
+      ? store.lastRunError.value ?? tr('覆写应用失败')
+      : failure?.override_error || failure?.failure || null
+    if (applyErr) {
+      yamlError.value = applyErr
+      await nextTick()
+      editorErrorRef.value?.scrollIntoView?.({ block: 'nearest' })
       return
     }
     yaml.value = null
-    return
+    store.toast(tr('覆写已保存并生效'), 'success')
+  } finally {
+    savingYaml.value = false
   }
-  const result = await store.saveOverride(profile.id, text)
-  const after = result?.profiles.find((item) => item.id === profile.id)
-  const reason = result ? after?.override_error ?? null : store.lastRunError.value ?? tr('覆写没有保存')
-  if (reason) {
-    yamlError.value = reason
-    return
-  }
-  yaml.value = null
-  if (!after?.current) {
-    store.toast(tr('覆写已保存，启用该配置时生效'), 'success')
-    return
-  }
-  // The active profile picks the override up right away (hot reload, connections stay).
-  const applied = await store.applyOverride(profile.id)
-  const failure = applied?.profiles.find((item) => item.id === profile.id)
-  if (!applied) return
-  if (failure?.override_error) store.toast(failure.override_error, 'error')
-  else if (!failure?.failure) store.toast(tr('覆写已保存并生效'), 'success')
 }
 
 // Delete
@@ -973,17 +1210,17 @@ async function confirmRemove() {
 
 async function copyLink(profile: ProfileItem) {
   menuFor.value = null
-  try {
-    await navigator.clipboard.writeText(profile.source)
-    store.toast(tr('订阅链接已复制'), 'success')
-  } catch {
-    store.toast(tr('无法写入剪贴板'), 'error')
-  }
+  await store.copyText(profile.source, tr('订阅链接已复制'))
 }
 
 function activate(profile: ProfileItem) {
   if (profile.current || store.busy[`enable:${profile.id}`]) return
   void store.enable(profile.id)
+}
+
+function onCardClick(profile: ProfileItem) {
+  if (typeof window !== 'undefined' && window.getSelection?.()?.toString().trim()) return
+  activate(profile)
 }
 
 function onCardKeydown(event: KeyboardEvent, profile: ProfileItem) {
@@ -1438,7 +1675,7 @@ const showRefreshBanner = computed(() => {
         :data-profile="profile.id"
         tabindex="0"
         :aria-current="profile.current ? 'true' : undefined"
-        @click="activate(profile)"
+        @click="onCardClick(profile)"
         @keydown="onCardKeydown($event, profile)"
         @contextmenu="openProfileContextMenu($event, profile)"
       >
@@ -1638,7 +1875,7 @@ const showRefreshBanner = computed(() => {
             :title="tr('关闭自建节点')"
             :aria-label="tr('关闭自建节点')"
             data-testid="dismiss-custom-nodes"
-            @click="store.setCustomNodesFeatureEnabled(false)"
+            @click="dismissCustomNodesOpen = true"
           >
             <Icon name="x" :size="14" />
           </button>
@@ -1658,11 +1895,11 @@ const showRefreshBanner = computed(() => {
     <Modal
       :open="Boolean(editing)"
       :title="tr('编辑配置信息')"
-      :before-close="() => !savingEdit"
+      :before-close="beforeEditClose"
       :initial-focus="ageFocus ? () => ageInput : undefined"
       @close="closeEdit"
     >
-      <form v-if="editing" class="stack" novalidate @submit.prevent="saveEdit">
+      <form v-if="editing" id="profile-edit-form" class="stack" novalidate @submit.prevent="saveEdit()">
         <div
           v-if="saveAttemptFailed && (partialSaveGroups.saved.length || partialSaveGroups.pending.length)"
           class="banner warn small edit-save-summary"
@@ -1835,16 +2072,29 @@ const showRefreshBanner = computed(() => {
             </label>
           </details>
         </template>
+        <button type="submit" hidden aria-hidden="true" tabindex="-1" />
       </form>
       <template #footer>
-        <button type="button" class="btn ghost" :disabled="savingEdit" @click="closeEdit">{{ tr('取消') }}</button>
+        <button type="button" class="btn ghost" :disabled="savingEdit" @click="requestEditClose">{{ tr('取消') }}</button>
         <button
+          v-if="showSaveAndUpdate"
           type="button"
+          class="btn ghost"
+          :disabled="savingEdit"
+          data-testid="save-and-update-profile"
+          @click="saveEdit(true)"
+        >
+          <Icon name="refresh" :size="14" />
+          {{ tr('保存并更新') }}
+        </button>
+        <button
+          type="submit"
+          form="profile-edit-form"
           class="btn primary"
           :aria-disabled="savingEdit || undefined"
           :aria-busy="savingEdit || undefined"
           data-testid="save-profile-edit"
-          @click="saveEdit"
+          @click.prevent="saveEdit(false)"
         >
           <span v-if="savingEdit" class="spinner xs" aria-hidden="true" />
           {{ savingEdit ? tr('保存中') : tr('保存') }}
@@ -1933,8 +2183,36 @@ const showRefreshBanner = computed(() => {
       <section v-if="preview" class="override-preview" data-testid="override-preview-panel" aria-live="polite">
         <header>
           <strong class="small">{{ preview.error ? tr('无法应用') : tr('合并结果') }}</strong>
-          <span v-if="!preview.error" class="muted small">{{ tr('保存前的预览，不影响当前连接') }}</span>
+          <span v-if="previewStale" class="tag warn sm" data-testid="override-preview-stale">{{ tr('预览已过期') }}</span>
+          <span v-else-if="!preview.error" class="muted small">{{ tr('保存前的预览，不影响当前连接') }}</span>
           <span class="grow" />
+          <button
+            v-if="previewStale"
+            type="button"
+            class="btn ghost xs"
+            :disabled="previewing"
+            data-testid="override-preview-refresh"
+            @click="runPreview"
+          >
+            <Icon name="refresh" :size="13" />{{ tr('刷新') }}
+          </button>
+          <Segmented
+            v-if="!preview.error && previewBaseYaml != null"
+            v-model="previewMode"
+            :options="PREVIEW_MODES"
+            size="sm"
+            :label="tr('预览视图')"
+            data-testid="override-preview-mode"
+          />
+          <button
+            v-if="!preview.error && preview.yaml"
+            type="button"
+            class="btn ghost xs"
+            data-testid="override-preview-copy"
+            @click="copyPreviewYaml"
+          >
+            <Icon name="copy" :size="13" />{{ tr('复制') }}
+          </button>
           <button type="button" class="icon-btn sm" :title="tr('关闭预览')" :aria-label="tr('关闭预览')" @click="preview = null">
             <Icon name="x" :size="14" />
           </button>
@@ -1943,9 +2221,31 @@ const showRefreshBanner = computed(() => {
         <ol v-if="preview.logs.length" class="override-logs mono small" :aria-label="tr('脚本输出')">
           <li v-for="(line, index) in preview.logs" :key="index">{{ line }}</li>
         </ol>
-        <YamlEditor v-if="!preview.error" class="editor preview-editor readonly" :model-value="preview.yaml" readonly :label="tr('合并结果')" />
+        <template v-if="!preview.error">
+          <div v-if="previewMode === 'diff' && previewDiff" class="override-diff" data-testid="override-preview-diff">
+            <div v-if="!previewDiff.lines.length" class="override-diff-empty muted small">
+              {{ tr('合并结果与原配置一致，没有行级变更。') }}
+            </div>
+            <template v-else>
+              <div class="override-diff-stats small mono">
+                <span class="diff-stat-add">+{{ previewDiff.added }}</span>
+                <span class="diff-stat-del">-{{ previewDiff.removed }}</span>
+              </div>
+              <pre class="override-diff-lines mono small"><div
+                v-for="(line, idx) in previewDiff.lines"
+                :key="idx"
+                class="diff-line"
+                :class="line.kind"
+              ><span class="diff-sign" aria-hidden="true">{{ line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'hunk' ? '⋮' : ' ' }}</span><span class="diff-text">{{ line.text }}</span></div></pre>
+              <p v-if="previewDiff.truncated" class="muted small override-diff-truncated">
+                {{ tr('差异较长，已截断显示；可切换至「完整 YAML」查看全部内容。') }}
+              </p>
+            </template>
+          </div>
+          <YamlEditor v-else class="editor preview-editor readonly" :model-value="preview.yaml" readonly :label="tr('合并结果')" />
+        </template>
       </section>
-        <p v-if="yamlError" class="field-error editor-error" role="alert">{{ tr(yamlError) }}</p>
+        <p v-if="yamlError" ref="editorErrorRef" class="field-error editor-error" role="alert">{{ tr(yamlError) }}</p>
       </template>
       <template #footer>
         <template v-if="yaml">
@@ -1963,7 +2263,8 @@ const showRefreshBanner = computed(() => {
             </template>
           </span>
           <button type="button" class="btn ghost" data-testid="cancel-editor" @click="requestYamlClose">{{ tr('取消') }}</button>
-          <button type="button" class="btn primary" :disabled="store.busy.content || store.busy.override" @click="saveYaml">
+          <button type="button" class="btn primary" :disabled="savingYaml || store.busy.content || store.busy.override" :aria-busy="savingYaml || undefined" @click="saveYaml">
+            <span v-if="savingYaml" class="spinner xs" aria-hidden="true" />
             {{ yaml.mode === 'override' && yaml.profile.current ? tr('保存并生效') : tr('保存') }}
           </button>
         </template>
@@ -1990,11 +2291,41 @@ const showRefreshBanner = computed(() => {
       </template>
     </Modal>
 
+    <Modal :open="editDiscardOpen" :title="tr('放弃未保存的修改？')" @close="editDiscardOpen = false">
+      <p>{{ tr('关闭后，这次对「{0}」的信息修改不会保存。', { 0: editing?.name ?? '' }) }}</p>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="editDiscardOpen = false">{{ tr('继续编辑') }}</button>
+        <button type="button" class="btn danger" data-testid="discard-profile-edit" @click="discardEditChanges">{{ tr('放弃修改') }}</button>
+      </template>
+    </Modal>
+
+    <Modal :open="dismissCustomNodesOpen" :title="tr('关闭自建节点功能？')" @close="dismissCustomNodesOpen = false">
+      <p>{{ tr('关闭后会隐藏自建节点入口并停止叠加自建节点，已保存的节点数据会保留，随时可在设置中重新开启。') }}</p>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="dismissCustomNodesOpen = false">{{ tr('取消') }}</button>
+        <button type="button" class="btn danger" data-testid="confirm-dismiss-custom-nodes" @click="confirmDismissCustomNodes">{{ tr('确认关闭') }}</button>
+      </template>
+    </Modal>
+
     <Modal :open="Boolean(removing)" :title="tr('删除配置')" @close="removing = null">
-      <p>{{ tr('确定删除「') }}{{ removing?.name }}{{ tr('」？此操作无法撤销。') }}</p>
+      <div v-if="removing" class="stack-sm">
+        <p>{{ tr('确定删除「') }}{{ removing.name }}{{ tr('」？此操作无法撤销。') }}</p>
+        <div
+          v-if="removing.current || removing.override_text.trim()"
+          class="banner warn small"
+          role="alert"
+          data-testid="remove-profile-impact"
+        >
+          <Icon name="alert" :size="15" />
+          <div class="grow stack-xs">
+            <span v-if="removing.current">{{ tr('此配置正在使用中，删除后会停止当前配置并断开现有连接。') }}</span>
+            <span v-if="removing.override_text.trim()">{{ tr('此配置包含自定义覆写内容，删除后覆写规则也会一并清除。') }}</span>
+          </div>
+        </div>
+      </div>
       <template #footer>
         <button type="button" class="btn ghost" @click="removing = null">{{ tr('取消') }}</button>
-        <button type="button" class="btn danger" @click="confirmRemove">{{ tr('删除') }}</button>
+        <button type="button" class="btn danger" data-testid="confirm-remove-profile" @click="confirmRemove">{{ tr('删除') }}</button>
       </template>
     </Modal>
 
@@ -2109,5 +2440,77 @@ const showRefreshBanner = computed(() => {
   .profiles-refresh-fill {
     transition: none;
   }
+}
+
+.override-diff {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.override-diff-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.diff-stat-add {
+  color: var(--good-ink);
+  font-weight: 600;
+}
+
+.diff-stat-del {
+  color: var(--poor-ink);
+  font-weight: 600;
+}
+
+.override-diff-lines {
+  margin: 0;
+  padding: 6px 0;
+  max-height: min(36vh, 300px);
+  overflow: auto;
+  line-height: 1.55;
+}
+
+.diff-line {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.diff-line.add {
+  background: color-mix(in srgb, var(--good) 14%, transparent);
+  color: var(--good-ink);
+}
+
+.diff-line.remove {
+  background: color-mix(in srgb, var(--poor) 14%, transparent);
+  color: var(--poor-ink);
+}
+
+.diff-line.hunk {
+  color: var(--text-3);
+  justify-content: center;
+  padding: 2px 10px;
+}
+
+.diff-sign {
+  flex: none;
+  width: 12px;
+  user-select: none;
+  opacity: 0.78;
+}
+
+.override-diff-empty,
+.override-diff-truncated {
+  padding: 10px 12px;
+  margin: 0;
+  text-align: center;
 }
 </style>

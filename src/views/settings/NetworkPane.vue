@@ -82,7 +82,13 @@ async function commitPort(silentInvalid = false, focusOnInvalid = false) {
 }
 
 onBeforeUnmount(() => {
-  if (portDirty.value && !portError.value) void commitPort(true)
+  if (!portDirty.value) return
+  const text = port.value.trim()
+  if (text && (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text)) || Number(text) < 1 || Number(text) > 65535)) {
+    store.toast(PORT_RANGE_ERROR.value, 'error')
+    return
+  }
+  void commitPort(true)
 })
 
 // ── LAN sharing (R23): where to point other devices, and who may connect.
@@ -495,7 +501,7 @@ void props
   </SettingsSection>
 
   <EditorDialog
-    v-if="lanOpen"
+    :open="lanOpen"
     :title="tr('局域网访问控制')"
     :subtitle="tr('本机访问始终免认证')"
     :dirty="lanDirty"
@@ -560,7 +566,7 @@ void props
   </EditorDialog>
 
   <EditorDialog
-    v-if="netOpen"
+    :open="netOpen"
     :title="tr('更多端口与出口')"
     :subtitle="tr('留空跟随配置；端口填 0 表示关闭')"
     :dirty="netDirty"

@@ -1,6 +1,6 @@
 [package]
 name = "billow"
-version = "0.1.71"
+version = "0.1.72"
 description = "Billow"
 license = "GPL-3.0-only"
 edition = "2024"
@@ -59,6 +59,25 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libloading = "0.8"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSButton",
+    "NSControl",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSParagraphStyle",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSString",
+] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # rquickjs 0.14 ships no iOS bindings either. The host target (T7) must compile

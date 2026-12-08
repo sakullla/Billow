@@ -2096,4 +2096,282 @@ export const UI_EN: Record<string, string> = {
   '请输入备份口令后再加密': 'Enter a passphrase before encrypting the backup',
   '这份备份已加密，请输入备份口令': 'This backup is encrypted; enter the backup passphrase',
   '备份口令不正确，无法解密，请重新输入': 'Incorrect backup passphrase; check it and try again',
+
+  // UI/UX Polish & Efficiency (2026-12-08)
+  // App updates
+  '正在安装…': 'Installing…',
+  '正在连接下载…': 'Connecting to download…',
+  '更新已就绪': 'Update ready',
+  '正在下载更新': 'Downloading update',
+  '正在安装更新': 'Installing update',
+  '已是最新版本': 'Up to date',
+  '更新下载进度': 'Update download progress',
+
+  // Backup & WebDAV
+  '账号已修改，点击「测试连接」验证并保存，或取消修改':
+    'Account changed; click “Test connection” to verify and save, or cancel changes',
+  '取消修改': 'Cancel changes',
+  '填写口令': 'Enter passphrase',
+  '已开启备份加密，上传时将使用上方口令加密':
+    'Backup encryption is on; uploads will be encrypted with the passphrase above',
+  '已开启备份加密，请先在上方填写并确认口令':
+    'Backup encryption is on; enter and confirm the passphrase above first',
+
+  // Home, Proxies & NodePicker
+  '仅内核运行': 'Kernel only',
+  '选择本地文件': 'Choose local file',
+  '支持订阅链接与 Clash / Mihomo YAML 文件。': 'Supports subscription links and Clash / Mihomo YAML files.',
+  '独立使用 {0} 个已启用的自建节点': 'Using {0} enabled custom nodes standalone',
+  '未依赖远程订阅，可在配置页增删节点或配置落地分流规则':
+    'No remote subscription required; manage nodes or landing rules on the Profiles page',
+  '当前有 {0} 个自建节点，点击连接即可启用纯自建模式':
+    '{0} custom nodes available; click Connect to start in custom-nodes-only mode',
+  '关闭自动查询出口 IP': 'Turn off automatic exit IP lookup',
+  '开启连接或切节点后自动查询出口 IP': 'Query exit IP automatically on connect or node switch',
+  '自动查询': 'Auto',
+  '点击查看完整链路': 'Click to view full route chain',
+  '取消测速': 'Cancel test',
+  '取消当前测速': 'Cancel current latency test',
+  '重测超时': 'Retest timed out',
+  '重测超时 ({0})': 'Retest timed out ({0})',
+  '仅重测当前超时的 {0} 个节点': 'Retest only the {0} timed-out nodes',
+  '收起筛选': 'Hide filters',
+  '匹配的 {0} 个节点均已超时': 'All {0} matching nodes timed out',
+  '当前开启了「隐藏超时」，可先显示超时节点或仅重测超时节点。':
+    '“Hide timed out” is on; show timed-out nodes or retest only timed-out nodes.',
+  '当前开启了「隐藏超时」，因此隐藏了全部匹配节点。你可以先显示超时节点，或仅重测超时节点。':
+    '“Hide timed out” is on, hiding all matching nodes. Show timed-out nodes or retest only timed-out ones.',
+  '没有这个代理组': 'Proxy group not found',
+
+  // Connections & Logs
+  '上一条连接': 'Previous connection',
+  '上一条连接 (↑)': 'Previous connection (↑)',
+  '下一条连接': 'Next connection',
+  '下一条连接 (↓)': 'Next connection (↓)',
+  '关闭 (Esc)': 'Close (Esc)',
+  'DNS 查询「{0}」': 'DNS lookup “{0}”',
+  '查看流量统计': 'View traffic stats',
+  '查看明细': 'View details',
+  '断开该组 {0} 条连接': 'Close {0} connections in this group',
+  '当前聚合基于内核返回的前 {0} 条活动连接（共 {1} 条），未返回部分不计入统计。':
+    'Aggregated from the first {0} of {1} active connections returned by the kernel; remaining ones are excluded.',
+  '断开「{0}」的 {1} 条连接': 'Close {1} connections for “{0}”',
+  '断开该组连接': 'Close group connections',
+  '再次点击确认断开 {0}': 'Click again to close {0}',
+  '再次点击确认断开': 'Click again to confirm close',
+  '断开连接（需二次确认）': 'Close connection (click twice to confirm)',
+  '断开「{0}」的连接': 'Close connections for “{0}”',
+  '关闭「{0}」下的 {1} 条连接，已建立的连接会立即中断。':
+    'Close {1} connections under “{0}”. Established connections will terminate immediately.',
+  '清空已关闭记录': 'Clear closed records',
+  '将清空已记录的 {0} 条已关闭连接，操作无法撤销。':
+    'Clear {0} recorded closed connections? This cannot be undone.',
+  '查看详情': 'View details',
+  '未连接且暂无日志': 'Disconnected with no logs yet',
+  '内核级别': 'Kernel level',
+  '当前内核日志级别为「{0}」，新的 DBG 日志不会被记录。':
+    'Kernel log level is “{0}”; new DBG logs will not be recorded.',
+  '切换为调试': 'Switch to debug',
+  '当前未开启调试日志': 'Debug logging is off',
+  '当前内核日志级别为「{0}」，不会输出 DBG 日志。切换到调试级别后可实时查看。':
+    'Kernel log level is “{0}”, so DBG logs are not emitted. Switch to debug to view them live.',
+  '切换内核到调试级别': 'Switch kernel to debug',
+  '内核输出会实时出现在这里。': 'Kernel output appears here in real time.',
+  '日志详情': 'Log details',
+  '日志内筛选': 'Filter in Logs',
+  '在连接页搜索': 'Search in Connections',
+
+  // Profiles, YAML editor & Config viewer
+  '{0} 行': '{0} lines',
+  '编辑器工具栏': 'Editor toolbar',
+  '查找': 'Find',
+  '重做': 'Redo',
+  '换行': 'Wrap',
+  '已保存，正在更新订阅': 'Saved; updating subscription',
+  '差异': 'Diff',
+  '完整 YAML': 'Full YAML',
+  '已复制预览结果': 'Preview copied',
+  '覆写应用失败': 'Failed to apply override',
+  '保存并更新': 'Save and update',
+  '预览已过期': 'Preview outdated',
+  '预览视图': 'Preview mode',
+  '合并结果与原配置一致，没有行级变更。': 'Merged output matches the original profile with no line changes.',
+  '差异较长，已截断显示；可切换至「完整 YAML」查看全部内容。':
+    'Diff is long and truncated; switch to “Full YAML” to view everything.',
+  '关闭后，这次对「{0}」的信息修改不会保存。': 'Changes to “{0}” will not be saved if you close.',
+  '关闭后会隐藏自建节点入口并停止叠加自建节点，已保存的节点数据会保留，随时可在设置中重新开启。':
+    'Hides the custom nodes entry and stops overlaying custom nodes. Saved nodes are kept and can be re-enabled in Settings.',
+  '此配置正在使用中，删除后会停止当前配置并断开现有连接。':
+    'This profile is currently active. Deleting it will stop the profile and disconnect.',
+  '此配置包含自定义覆写内容，删除后覆写规则也会一并清除。':
+    'This profile includes a custom override, which will also be removed.',
+
+  // Custom nodes, Landing rules & Share
+  '当前值': 'Current value',
+  '手动输入名称…': 'Enter name manually…',
+  '已停用': 'Disabled',
+  '经自建节点「{0}」中转（已删除）': 'Relay via custom node “{0}” (deleted)',
+  '通过订阅组「{0}」中转（当前订阅不存在）': 'Relay via subscription group “{0}” (not in active profile)',
+  '当前前置自建节点已删除，请重新选择中转方式':
+    'The upstream custom node was deleted; choose another transit route',
+  '当前前置自建节点「{0}」已停用，链路暂不可用':
+    'Upstream custom node “{0}” is disabled; this chain is temporarily unavailable',
+  '当前订阅中未找到代理组「{0}」，请确认或重新选择':
+    'Proxy group “{0}” was not found in the active subscription; verify or pick another',
+  '当前 YAML 不是 SOCKS5/HTTP 节点或缺少有效服务器与端口，请继续使用 YAML 编辑':
+    'This YAML is not a SOCKS5/HTTP node or lacks a valid server and port; keep editing in YAML mode',
+  '请填写中转节点或代理组名称': 'Enter a transit node or proxy group name',
+  '请填写服务器地址': 'Enter a server address',
+  '端口需在 1 到 65535 之间': 'Port must be between 1 and 65535',
+  '请填写单节点 YAML 片段': 'Enter a single-node YAML snippet',
+  '保存自建节点失败': 'Could not save custom node',
+  '已保留 {0} 项扩展 YAML 字段，保存时不会丢失':
+    'Preserved {0} extra YAML fields; they will be kept on save',
+  'name: 我的节点\ntype: anytls\nserver: example.com\nport: 443\npassword: secret':
+    'name: My Node\ntype: anytls\nserver: example.com\nport: 443\npassword: secret',
+  '从列表选择': 'Pick from list',
+  '关闭后，这次对自建节点的编辑不会保存。': 'Edits to this custom node will not be saved if you close.',
+  '导入失败': 'Import failed',
+  '正在识别节点…': 'Parsing nodes…',
+  '放弃待导入的节点？': 'Discard pending nodes?',
+  '关闭后，当前已输入但尚未导入的节点链接会丢失。':
+    'Entered node links that have not been imported will be lost if you close.',
+  '放弃内容': 'Discard',
+  '退出批量管理': 'Exit batch edit',
+  '批量管理': 'Batch manage',
+  '已启用 {0} 个自建节点': 'Enabled {0} custom nodes',
+  '已停用 {0} 个自建节点': 'Disabled {0} custom nodes',
+  '已删除 {0} 个自建节点': 'Deleted {0} custom nodes',
+  '按测速延迟升序排列': 'Sort by latency ascending',
+  '批量': 'Batch',
+  '已选 {0}': '{0} selected',
+  '批量启用': 'Enable selected',
+  '批量停用': 'Disable selected',
+  '批量删除': 'Delete selected',
+  '完成': 'Done',
+  '选择 {0}': 'Select {0}',
+  '编辑': 'Edit',
+  '删除自建节点': 'Delete custom node',
+  '删除后以下引用将失效，需重新指定目标：': 'The following references will break and need a new target:',
+  '链式代理节点：': 'Chained nodes:',
+  '指定流量走落地规则：': 'Landing routing rules:',
+  '停用自建节点': 'Disable custom node',
+  '停用「{0}」会影响以下引用它的配置：': 'Disabling “{0}” affects the following references:',
+  '仍要停用': 'Disable anyway',
+  '切换为直连出口？': 'Switch to direct exit?',
+  '将「{0}」改为直连出口后，本机将直接连接该落地服务器，不再经过前置中转节点，落地服务端会看到你的真实网络 IP。':
+    'Switching “{0}” to direct exit connects directly from this device without a transit node; the landing server will see your real IP.',
+  '确认改直连': 'Switch to direct',
+  '关闭自建节点功能？': 'Turn off custom nodes?',
+  '关闭后会隐藏自建节点面板并停止将自建节点叠加到订阅中；已保存的节点与落地规则仍会保留，可在设置中重新开启。':
+    'Hides the custom nodes panel and stops overlaying custom nodes onto subscriptions. Saved nodes and landing rules are kept and can be re-enabled in Settings.',
+  '确认关闭': 'Turn off',
+  '批量删除自建节点': 'Delete selected custom nodes',
+  '确定删除选中的 {0} 个自建节点？此操作无法撤销。':
+    'Delete the {0} selected custom nodes? This cannot be undone.',
+  '确认删除': 'Delete',
+  '目标节点已删除（{0}）': 'Target node deleted ({0})',
+  '目标节点已删除，请重新选择落地目标': 'Target node was deleted; choose a new landing target',
+  '目标节点「{0}」已停用，此规则暂不生效':
+    'Target node “{0}” is disabled; this rule is currently inactive',
+  '该域名规则已存在': 'This domain rule already exists',
+  '请填写域名规则': 'Enter a domain rule',
+  '保存落地分流规则失败': 'Could not save landing rules',
+  '关闭后，这次对落地分流规则的修改不会保存。': 'Changes to landing rules will not be saved if you close.',
+  '二维码尚未就绪': 'QR code is not ready yet',
+  '已保存二维码图片': 'QR code image saved',
+  '保存二维码图片失败': 'Could not save QR code image',
+  '当前环境不支持复制图片，请改为保存二维码':
+    'Image clipboard copy is unsupported here; save the QR code instead',
+  '已复制二维码图片': 'QR code image copied',
+  '无法复制二维码图片，请改为保存二维码':
+    'Could not copy QR code image; save the QR code instead',
+  '保存二维码': 'Save QR code',
+  '复制二维码': 'Copy QR code',
+  '标准分享链接与二维码仅包含节点本身参数，不含前置链式代理设置。':
+    'Standard share links and QR codes include only the node itself, not upstream transit settings.',
+  '收起 YAML': 'Hide YAML',
+  '查看 YAML': 'View YAML',
+
+  // Rules, Resources & Apps
+  '没有名称匹配「{0}」的资源': 'No resources match “{0}”',
+  '换一个关键词，或重置当前筛选条件。': 'Try another keyword or reset the current filters.',
+  '恢复默认 GEO 下载地址？': 'Reset GEO download URLs to defaults?',
+  '这会清空全部自定义 GeoIP、MMDB、GeoSite 与 ASN 下载地址，并改用上方所选的下载源。':
+    'Clears all custom GeoIP, MMDB, GeoSite, and ASN URLs and uses the selected download source above.',
+  '换一个关键词或清空搜索条件。': 'Try another keyword or clear the search.',
+  '可以尝试更新代理集或检查配置中的来源地址。':
+    'Try updating the proxy provider or check its source URL in the profile.',
+  '共 {0} 条，当前已载入前 {1} 条预览；输入关键词可搜索整份规则集':
+    '{0} total rules; showing the first {1} in preview. Enter a keyword to search the entire rule set.',
+  '这个规则集还没有规则': 'This rule set has no rules yet',
+  '可以尝试更新规则集，或检查配置中的来源地址。':
+    'Try updating the rule set or check its source URL in the profile.',
+  '更新代理集': 'Update provider',
+  '已恢复全部 {0} 条已禁用规则': 'Restored all {0} disabled rules',
+  '已恢复 {0} 条规则，{1} 条恢复失败': 'Restored {0} rules; {1} failed',
+  '恢复已禁用规则失败': 'Could not restore disabled rules',
+  '恢复全部': 'Restore all',
+  '清空已选应用？': 'Clear selected apps?',
+  '全选当前搜索结果？': 'Select all search results?',
+  '全选当前列表？': 'Select all visible apps?',
+  '反选当前列表？': 'Invert visible app selection?',
+  '确认后 VPN 会短暂重连以应用新规则。': 'VPN will briefly reconnect to apply the updated rules.',
+  '这会清除当前模式下已选的 {0} 个应用。': 'This clears {0} selected apps in the current mode.',
+  '这会选中当前可见的 {0} 个应用。': 'This selects all {0} currently visible apps.',
+  '这会切换当前可见 {0} 个应用的选中状态。': 'This toggles selection for all {0} currently visible apps.',
+  '当前模式下还没有选中的应用。': 'No apps are selected in the current mode.',
+  '换一个关键词或筛选条件试试。': 'Try another keyword or filter.',
+  '确认清空': 'Clear',
+  '确认执行': 'Confirm',
+
+  // Settings, DNS Query & UWP
+  '查询成功（NOERROR），但没有返回 {0} 记录。': 'Query succeeded (NOERROR), but returned no {0} records.',
+  '未返回记录（{0}）。': 'No records returned ({0}).',
+  '当前有 {0} 项 UWP 豁免修改尚未保存，关闭后不会生效。':
+    '{0} unsaved UWP loopback changes will be discarded if you close.',
+  '关闭后，当前对「{0}」的修改不会保存。': 'Changes to “{0}” will not be saved if you close.',
+  '请先开启「开机自启」': 'Turn on “Launch at login” first',
+  '请先开启「关闭时最小化到托盘」': 'Turn on “Minimize to tray on close” first',
+  '请先将代理模式切换为 PAC': 'Switch proxy mode to PAC first',
+  '请先开启「局域网连接」': 'Turn on “Allow LAN” first',
+  '请先开启「域名嗅探」': 'Turn on “Domain sniffing” first',
+  '请先将域名映射模式切换为 Fake-IP': 'Switch DNS mapping mode to Fake-IP first',
+  '查看当前发行版内核与运行状态': 'View the bundled kernel and runtime status',
+  '请先将日志级别切换为调试（debug）': 'Switch log level to debug first',
+  '开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏':
+    'Shows the exit IP card on Home with automatic lookup when on; hides it when off',
+  '已保存并热重载生效': 'Saved and hot-reloaded',
+  '已保存，下次连接生效': 'Saved; applies on next connect',
+  '已保存并立即生效': 'Saved and applied immediately',
+  '解析域名与记录': 'Resolve domains & records',
+  '历史用量与趋势': 'Usage history & trends',
+  '搜索全部设置项': 'Search all settings',
+  '测速地址必须是有效的 http:// 或 https:// 网址': 'Test URL must be a valid http:// or https:// address',
+  'Fake-IP 地址段不能为空，例如 198.18.0.1/16': 'Fake-IP range cannot be empty, e.g. 198.18.0.1/16',
+  'Fake-IP 地址段格式无效，例如 198.18.0.1/16': 'Invalid Fake-IP range format, e.g. 198.18.0.1/16',
+  '监听地址格式无效，请使用 主机:端口，例如 127.0.0.1:1053':
+    'Invalid listen address; use host:port, e.g. 127.0.0.1:1053',
+  '第 {0} 行格式不对，请修正或删除后再保存': 'Line {0} is malformed; fix or remove it before saving',
+  '第 {0} 条填写不完整，请补全或删除后再保存': 'Item {0} is incomplete; complete or remove it before saving',
+  '待添加的条目填写不完整，请补全或清空后再保存':
+    'The pending entry is incomplete; complete or clear it before saving',
+  'DNS 覆写当前已关闭：下方设置仅作预存，在开启「DNS 覆写」或 TUN 兜底时生效。':
+    'DNS override is off: settings below are saved for later and apply when DNS override or TUN fallback is enabled.',
+  '第 {0} 行缺少“=”或 DNS 服务器，请修正或删除后再保存':
+    'Line {0} is missing “=” or a DNS server; fix or remove it before saving',
+  '第 {0} 行缺少目标地址，请修正或删除后再保存':
+    'Line {0} is missing a target address; fix or remove it before saving',
+  '关闭自建节点与落地？': 'Turn off Custom Nodes & Landing?',
+  '当前正在使用「纯自建节点」模式；关闭后会停止注入并隐藏自建节点入口，已有节点数据会保留在本地。':
+    'Currently using “Custom nodes only” mode. Turning this off stops injection and hides the entry; saved nodes stay on disk.',
+  '关闭后会停止向运行配置注入自建节点与落地规则，并隐藏入口；已有节点数据会保留在本地，随时可重新开启。':
+    'Stops injecting custom nodes and landing rules and hides the entry; saved nodes stay on disk and can be re-enabled anytime.',
+  '指定级别运行时热切换生效': 'Explicit levels hot-reload while running',
+  '代理主机格式无效，请填写 IP 或主机名，例如 127.0.0.1':
+    'Invalid proxy host; enter an IP or hostname, e.g. 127.0.0.1',
+  '网卡名称不能包含空格': 'Interface name cannot contain spaces',
+  'macOS 下网卡名称需要以 utun 开头（例如 utun8），或留空自动分配':
+    'On macOS, interface name must start with utun (e.g. utun8) or be left empty for automatic assignment',
+  'iOS 扩展已重载配置': 'iOS extension reloaded config',
 }

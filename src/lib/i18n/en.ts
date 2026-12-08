@@ -154,7 +154,7 @@ export const EN: Partial<Record<MessageKey, string>> = {
 
   // Exit IP (R40, R5; streaming unlock checks are out of scope, R47)
   'settings.exitIp.auto': 'Query the exit IP automatically',
-  'settings.exitIp.detail': 'Automatically queries ip.sb (fallback ipinfo.io) on connect or switch; manual checks remain available on Home when off',
+  'settings.exitIp.detail': 'Shows the exit IP card on Home and queries ip.sb (fallback ipinfo.io) on connect or switch; hides the card when off',
   'exitIp.title': 'Exit IP',
   'exitIp.query': 'Query exit IP',
   'exitIp.detect': 'Detect exit IP',

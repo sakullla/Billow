@@ -305,7 +305,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   /** WebDAV account, the last connection test and the backups in the cloud (R38). */
   let webdav = { url: '', username: '', password: '' }
   let webdavVerified = false
-  let remoteBackups: { name: string; device: string; modified: string | null; size: number | null; text: string }[] = []
+  let remoteBackups: { name: string; device: string; modified: string | null; size: number | null; encrypted: boolean; text: string }[] = []
   /** Pretend the OS reports this language; tests pin the default to Chinese. */
   const systemLocale: Locale = options.systemLocale ?? 'zh-CN'
   let kernel: KernelStatus = { channel: 'stable', failure: null, ready: true, version: 'v1.19.17' }
@@ -630,6 +630,26 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   }))
   const disabledRules = new Set<string>()
   const nodeTestListeners = new Set<(event: NodeTestEvent) => void>()
+  let nodeTestSeq = 0
+  let activeNodeTest: {
+    runId: number
+    cancelled: boolean
+    timer: ReturnType<typeof setTimeout> | null
+    finish: () => void
+  } | null = null
+
+  function cancelActiveNodeTest(): boolean {
+    if (!activeNodeTest || activeNodeTest.cancelled) return false
+    const current = activeNodeTest
+    current.cancelled = true
+    if (current.timer !== null) {
+      clearTimeout(current.timer)
+      current.timer = null
+    }
+    activeNodeTest = null
+    current.finish()
+    return true
+  }
 
   const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString()
   const providerRows: ProviderRow[] = [
@@ -1397,7 +1417,24 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   }
 
   async function probe(list: string[]) {
-    await wait(700)
+    cancelActiveNodeTest()
+    const runId = ++nodeTestSeq
+    const session = {
+      runId,
+      cancelled: false,
+      timer: null as ReturnType<typeof setTimeout> | null,
+      finish: () => {},
+    }
+    activeNodeTest = session
+    await new Promise<void>((resolve) => {
+      session.finish = resolve
+      session.timer = setTimeout(() => {
+        session.timer = null
+        if (activeNodeTest === session) activeNodeTest = null
+        resolve()
+      }, 700)
+    })
+    if (session.cancelled) return
     for (const name of list) {
       if (name === 'DIRECT') delays.set(name, 2 + Math.floor(Math.random() * 6))
       else if (Math.random() < 0.08) delays.set(name, null)
@@ -1415,28 +1452,45 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
-  /** Emits one `node-test` event per node on a timer so progress is visible. */
+  /** Emits one `node-test` event per node on a timer so progress is visible and cancellable. */
   function simulateTestAll(members = groupsDef().flatMap((group) => group.proxies), interval = 70): Promise<void> {
+    cancelActiveNodeTest()
     const list = [...new Set(members)]
     const total = list.length
+    if (total === 0) return Promise.resolve()
+    const runId = ++nodeTestSeq
     return new Promise((resolve) => {
       let index = 0
       let tested = 0
+      const session = {
+        runId,
+        cancelled: false,
+        timer: null as ReturnType<typeof setTimeout> | null,
+        finish: resolve,
+      }
+      activeNodeTest = session
+      const complete = () => {
+        if (activeNodeTest === session) activeNodeTest = null
+        resolve()
+      }
       const step = () => {
+        session.timer = null
+        if (session.cancelled) return
         if (index >= list.length) {
-          resolve()
+          complete()
           return
         }
-        const name = list[index]
+        const name = list[index]!
         const delay =
           name === 'DIRECT' ? 2 + (index % 6) : index % 9 === 8 ? null : 40 + ((index * 37) % 520)
         delays.set(name, delay)
         tested += 1
-        const event: NodeTestEvent = { node: name, delay, failed: delay === null, tested, total }
+        const event: NodeTestEvent = { node: name, delay, failed: delay === null, tested, total, run_id: runId }
         nodeTestListeners.forEach((handler) => handler(event))
         index += 1
-        if (index < list.length) setTimeout(step, interval)
-        else resolve()
+        if (session.cancelled) return
+        if (index < list.length) session.timer = setTimeout(step, interval)
+        else complete()
       }
       step()
     })
@@ -1574,6 +1628,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       } satisfies EnginesState
     },
     async setEngine(engine) {
+      cancelActiveNodeTest()
       await wait(400)
       if (engine === state.engine) return snapshot()
       const reconnect = state.kernel_running
@@ -1731,6 +1786,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async enable(id) {
       const item = profile(id)
       if (item) {
+        cancelActiveNodeTest()
         await wait(500)
         if (/^\s*-/.test(item.override_text)) {
           item.override_error = '覆写无法应用'
@@ -2071,6 +2127,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (enabledCustomNodes().length === 0) {
         throw new Error('还没有启用的自建节点，请先导入或启用至少一个节点')
       }
+      cancelActiveNodeTest()
       if (state.active_id !== CUSTOM_PROFILE_ID) disabledRules.clear()
       state.active_id = CUSTOM_PROFILE_ID
       return done(60)
@@ -2166,6 +2223,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return done(0)
     },
     async disconnect() {
+      cancelActiveNodeTest()
       await wait(300)
       state.connected = false
       state.kernel_running = false
@@ -2279,6 +2337,29 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!state.kernel_running) state.nodes_error = '内核没有运行'
       else await probe([node])
       return done(0)
+    },
+    async testFailedNodes(group) {
+      if (!state.kernel_running) {
+        state.nodes_error = '内核没有运行'
+        return done(0)
+      }
+      const groupName = group ? (options.latin ? delatinName(group) : group) : null
+      const defs = catalogGroupsDef()
+      const groupNames = new Set(defs.map((item) => item.name))
+      const candidates = groupName
+        ? (defs.find((item) => item.name === groupName)?.proxies ?? [])
+        : defs.flatMap((item) => item.proxies)
+      const failedMembers = [...new Set(candidates)].filter(
+        (name) => !groupNames.has(name) && delays.get(name) === null,
+      )
+      state.nodes_error = null
+      if (failedMembers.length > 0) {
+        await simulateTestAll(failedMembers, 25)
+      }
+      return done(0)
+    },
+    async cancelNodeTest() {
+      return cancelActiveNodeTest()
     },
     async onNodeTest(handler) {
       nodeTestListeners.add(handler)
@@ -2460,6 +2541,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     },
     async restartKernel() {
       if (!state.kernel_running || !(state.system_proxy || state.tun || state.vpn)) throw new Error('请先连接，再重启内核')
+      cancelActiveNodeTest()
       await wait(600)
       // Billow respawns the process: uptime restarts, takeover and mode stay as they were.
       startedAt = Date.now()
@@ -2559,10 +2641,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         throw new Error(EMPTY_PASSPHRASE)
       }
       await wait(200)
+      const encrypted = typeof passphrase === 'string' && passphrase.length > 0
       const text = backupText(passphrase)
-      const name = `billow-backup-demo-${backupStamp()}.json`
+      const name = encrypted
+        ? `billow-backup-enc-demo-${backupStamp()}.json`
+        : `billow-backup-demo-${backupStamp()}.json`
       remoteBackups = [
-        { name, device: 'demo', modified: new Date().toUTCString(), size: text.length, text },
+        { name, device: 'demo', modified: new Date().toUTCString(), size: text.length, encrypted, text },
         ...remoteBackups,
       ]
       return name
@@ -2574,6 +2659,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         device: item.device,
         modified: item.modified,
         size: item.size,
+        encrypted: item.encrypted,
       }))
     },
     async restoreRemoteBackup(name, passphrase) {

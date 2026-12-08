@@ -10,7 +10,6 @@ import NodePickerModal from '../components/NodePickerModal.vue'
 import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import TrafficChart from '../components/TrafficChart.vue'
-import TrafficStatsDialog from '../components/TrafficStatsDialog.vue'
 import {
   daysLeft,
   delayText,
@@ -23,22 +22,29 @@ import {
   formatSpeed,
   canPickNode,
   autoTypeLabel,
+  isInfoNode,
+  parseSubscriptionInfo,
   resolveChain,
   usagePercent,
+  type SubscriptionInfo,
 } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
 import type { Mode, NodeGroup, ProfileItem } from '../lib/types'
 
-defineProps<{ compact?: boolean }>()
+const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const connected = store.connected
+const trafficHistoryEnabled = computed(() => Boolean(store.app.value?.traffic_history))
 const desktop = computed(() => !store.isAndroid.value && !store.isIos.value)
 const profile = computed(() => store.current.value)
 const activeProfileLabel = computed(
   () => profile.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
+)
+const enabledCustomNodeCount = computed(
+  () => snap.value.custom_nodes.nodes.filter((item) => item.enabled).length,
 )
 
 const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
@@ -51,10 +57,13 @@ const MIN_CHART_SAMPLES = 5
 const MODE_OPTIONS = MODES.map(({ id, label, icon }) => ({ id, label, icon }))
 
 const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
+const takeoverOn = computed(() => store.isIos.value || snap.value.packet_tunnel ? connected.value
+  : store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun)
 const status = computed(() => {
   if (store.restarting.value) return { word: tr('重启中'), tone: 'pending' }
   if (store.connecting.value) return { word: connected.value ? tr('断开中') : tr('连接中'), tone: 'pending' }
   if (checkingVpn.value) return { word: tr('正在确认 VPN 状态'), tone: 'pending' }
+  if (snap.value.kernel_running && !takeoverOn.value) return { word: tr('仅内核运行'), tone: 'on' }
   if (connected.value) return { word: tr('已连接'), tone: 'on' }
   return { word: tr('未连接'), tone: 'off' }
 })
@@ -138,13 +147,7 @@ function onGroupCardKeydown(event: KeyboardEvent, groupName: string) {
 }
 
 const showAllGroups = ref(false)
-/** Config `hidden: true` groups stay out of the picker; chains below still pass through them (R29). */
-const allManualGroups = computed(() =>
-  snap.value.node_catalog.filter(
-    (group) => group.kind === 'manual' && !group.hidden && (snap.value.mode === 'global' || group.name !== 'GLOBAL'),
-  ),
-)
-/** The groups card also lists url-test / fallback groups, which can be pinned like select groups (R28). */
+/** Config `hidden: true` groups stay out of the picker; chains below still pass through them (R29). The groups card also lists url-test / fallback groups, which can be pinned like select groups (R28). */
 const allPickableGroups = computed(() => {
   const list = snap.value.node_catalog.filter(
     (group) => canPickNode(group) && !group.hidden && (snap.value.mode === 'global' || group.name !== 'GLOBAL'),
@@ -171,10 +174,15 @@ const allPickableGroups = computed(() => {
 const manualGroups = computed(() => (showAllGroups.value ? allPickableGroups.value : allPickableGroups.value.slice(0, 8)))
 const hiddenGroupCount = computed(() => Math.max(0, allPickableGroups.value.length - 8))
 const primaryGroup = computed(() => {
+  const groups = allPickableGroups.value
+  if (!groups.length) return null
   if (snap.value.mode === 'global') {
-    return snap.value.node_catalog.find((group) => group.name === 'GLOBAL') ?? allManualGroups.value[0] ?? null
+    return groups.find((group) => group.name === 'GLOBAL') ?? groups[0]!
   }
-  return allManualGroups.value.find((group) => Boolean(group.now)) ?? allManualGroups.value[0] ?? null
+  if (isGroupPinned(groups[0]!.name)) {
+    return groups[0]!
+  }
+  return groups.find((group) => Boolean(group.now)) ?? groups[0]!
 })
 const primaryDelay = computed(() => (primaryGroup.value ? groupDelay(primaryGroup.value) : { text: '—', tone: 'none' }))
 
@@ -342,8 +350,23 @@ function manageFromSheet() {
   store.go('profiles')
 }
 
+const allowWelcomeDrag = computed(() => desktop.value && !props.compact)
+
+function onWelcomeDragOver() {
+  if (!allowWelcomeDrag.value) return
+  welcomeDragging.value = true
+}
+
+function onWelcomeDragLeave(event: DragEvent) {
+  const current = event.currentTarget as HTMLElement | null
+  const next = event.relatedTarget as Node | null
+  if (current && next && current.contains(next)) return
+  welcomeDragging.value = false
+}
+
 async function onWelcomeDrop(event: DragEvent) {
   welcomeDragging.value = false
+  if (!allowWelcomeDrag.value) return
   const file = event.dataTransfer?.files?.[0]
   if (!file) return
   const before = snap.value.profiles.length
@@ -361,6 +384,37 @@ const remainingBytes = computed(() => {
   return p && p.total != null && p.used != null && p.total > 0 ? Math.max(0, p.total - p.used) : null
 })
 const expireDays = computed(() => (profile.value?.expire ? daysLeft(profile.value.expire) : null))
+
+function stripInfoPrefix(name: string): string {
+  return name.replace(/^\s*[【\[][^】\]]*[】\]]\s*/, '').trim() || name
+}
+
+function resetDaysText(days: number): string {
+  if (days <= 0) return tr('今天重置')
+  if (days === 1) return tr('明天重置')
+  return tr('{0} 天后重置', { 0: days })
+}
+
+/** Fallback quota parsed from subscription info pseudo-nodes when HTTP subscription-userinfo header is absent (R4). */
+const infoNodeQuota = computed<SubscriptionInfo | null>(() => {
+  if (!profile.value || usage.value != null || profile.value.expire) return null
+  const seen = new Set<string>()
+  const texts: string[] = []
+  for (const group of snap.value.node_catalog) {
+    for (const node of group.nodes) {
+      if (!isInfoNode(node.name)) continue
+      const text = stripInfoPrefix(node.name)
+      if (!seen.has(text)) {
+        seen.add(text)
+        texts.push(text)
+      }
+    }
+  }
+  if (!texts.length) return null
+  const parsed = parseSubscriptionInfo(texts)
+  if (!parsed.usage && !parsed.remaining && !parsed.expire && !parsed.resetDays) return null
+  return parsed
+})
 
 /** Home failure banner: the store owns it so a retry clears it even when the backend keeps the reason. */
 const failureText = computed(() => store.lastActionError.value)
@@ -397,9 +451,14 @@ const takeoverSummary = computed(() => {
   return on.length ? tr('{0} 已开启', { 0: on.join(' · ') }) : tr('未接管系统流量')
 })
 
-const takeoverOn = computed(() => store.isIos.value || snap.value.packet_tunnel ? connected.value
-  : store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun)
-const showBareTakeoverActions = computed(() => snap.value.kernel_running && !takeoverOn.value && !store.connecting.value)
+const showDesktopTakeoverCard = computed(() => desktop.value && !snap.value.packet_tunnel)
+const showBareTakeoverActions = computed(
+  () =>
+    snap.value.kernel_running &&
+    !takeoverOn.value &&
+    !store.connecting.value &&
+    (!showDesktopTakeoverCard.value || (!failureText.value && !connected.value)),
+)
 
 const proxySubtitle = computed(() => {
   const sp = snap.value.settings.system_proxy
@@ -551,17 +610,17 @@ onBeforeUnmount(() => {
         data-testid="retry"
         @click="store.retryLastAction()"
       > {{ tr('重试') }} </button>
-      <button v-if="!connected" type="button" class="btn ghost sm" data-testid="stop-failed-session" :disabled="store.connecting.value" @click="store.disconnect()">{{ tr('停止') }}</button>
+      <button v-if="!connected && snap.kernel_running" type="button" class="btn ghost sm" data-testid="stop-failed-session" :disabled="store.connecting.value" @click="store.disconnect()">{{ tr('停止') }}</button>
       <button type="button" class="btn ghost sm" @click="store.go('logs')">{{ tr('查看日志') }}</button>
     </div>
 
     <section
       v-if="!store.hasProfiles.value"
       class="card welcome"
-      :class="{ over: welcomeDragging }"
+      :class="{ over: welcomeDragging && allowWelcomeDrag }"
       data-testid="welcome"
-      @dragover.prevent="welcomeDragging = true"
-      @dragleave="welcomeDragging = false"
+      @dragover.prevent="onWelcomeDragOver"
+      @dragleave="onWelcomeDragLeave"
       @drop.prevent="onWelcomeDrop"
     >
       <div class="welcome-emblem">
@@ -575,10 +634,12 @@ onBeforeUnmount(() => {
       </button>
       <div class="welcome-steps" aria-hidden="true">
         <span><Icon name="link" :size="13" />{{ tr('粘贴订阅链接') }}</span>
-        <span><Icon name="file" :size="13" />{{ tr('拖入本地文件') }}</span>
+        <span><Icon name="file" :size="13" />{{ allowWelcomeDrag ? tr('拖入本地文件') : tr('选择本地文件') }}</span>
         <span><Icon name="zap" :size="13" />{{ tr('一键开启分流') }}</span>
       </div>
-      <p class="muted small welcome-hint" data-testid="import-hint">{{ tr('支持订阅链接与 Clash / Mihomo YAML 文件；也可直接将配置文件拖入此处。') }}</p>
+      <p class="muted small welcome-hint" data-testid="import-hint">
+        {{ allowWelcomeDrag ? tr('支持订阅链接与 Clash / Mihomo YAML 文件；也可直接将配置文件拖入此处。') : tr('支持订阅链接与 Clash / Mihomo YAML 文件。') }}
+      </p>
     </section>
 
     <div v-else class="home-layout">
@@ -586,13 +647,14 @@ onBeforeUnmount(() => {
       <section class="card hero" :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]" data-testid="home-status">
         <div class="hero-topbar">
           <span class="hero-status-pill">
-            <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value" name="alert" :size="13" aria-hidden="true" />
-            <Icon v-else-if="takeoverOn && !store.connecting.value" name="check" :size="13" aria-hidden="true" />
-            <span v-else-if="store.connecting.value" class="spinner xs" aria-hidden="true" />
+            <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" aria-hidden="true" />
+            <Icon v-else-if="takeoverOn && !store.connecting.value && !checkingVpn" name="check" :size="13" aria-hidden="true" />
+            <span v-else-if="store.connecting.value || checkingVpn" class="spinner xs" aria-hidden="true" />
             <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
           </span>
           <div class="hero-pills-right">
             <button
+              v-if="trafficHistoryEnabled && !snap.connected"
               type="button"
               class="hero-stats-btn"
               :title="t('settings.traffic.viewButton')"
@@ -690,7 +752,7 @@ onBeforeUnmount(() => {
               @click="onPrimary"
             >
               <span class="connect-glyph">
-                <span v-if="store.connecting.value" class="spinner sm" />
+                <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
                 <Icon v-else :name="connectIcon" :size="compact ? 30 : 21" :stroke="2.3" />
               </span>
               <span class="connect-label">{{ connectLabel }}</span>
@@ -712,7 +774,7 @@ onBeforeUnmount(() => {
               <span>{{ tr('启用') }} VPN</span>
             </button>
           </template>
-          <template v-else>
+          <template v-else-if="!showDesktopTakeoverCard">
             <button
               type="button"
               class="btn primary sm"
@@ -764,8 +826,8 @@ onBeforeUnmount(() => {
                 :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
                 hide-legend
               >
-                <!-- History lives one click away from the live chart, even before recording is turned on (R43, R8). -->
-                <template #head-end>
+                <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
+                <template v-if="trafficHistoryEnabled" #head-end>
                   <button type="button" class="chart-link" data-testid="open-traffic-stats" @click="store.openTrafficStats()">
                     {{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="12" />
                   </button>
@@ -944,6 +1006,26 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
               </div>
+              <div v-else-if="infoNodeQuota" class="usage" data-testid="home-info-quota">
+                <div v-if="infoNodeQuota.usage" class="usage-bar">
+                  <span
+                    :style="{ width: `${infoNodeQuota.usage.percent > 0 ? Math.max(infoNodeQuota.usage.percent, 1.5) : 0}%` }"
+                    :class="{
+                      danger: infoNodeQuota.usage.percent >= 98,
+                      warn: infoNodeQuota.usage.percent > 85 && infoNodeQuota.usage.percent < 98,
+                    }"
+                  />
+                </div>
+                <div class="usage-text small">
+                  <span v-if="infoNodeQuota.usage" class="mono">
+                    {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
+                    <span v-if="infoNodeQuota.remaining" class="muted">{{ tr('· 剩 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
+                  </span>
+                  <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
+                  <span v-if="infoNodeQuota.expire">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
+                  <span v-else-if="infoNodeQuota.resetDays" class="muted">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
+                </div>
+              </div>
               <p v-else class="muted small">{{ tr('本地或无流量统计信息') }}</p>
               <p v-if="profile.failure" class="field-error home-profile-failure" role="alert">
                 <Icon name="alert" :size="13" />
@@ -966,17 +1048,29 @@ onBeforeUnmount(() => {
                 <button type="button" class="btn ghost sm" data-testid="home-override-fix" @click="openProfileOverride(profile.id)">{{ tr('修改覆写') }}</button>
               </p>
             </template>
+            <template v-else-if="snap.custom_profile_active">
+              <div class="sub-head" data-testid="home-custom-profile-summary">
+                <span class="sub-icon"><Icon name="layers" /></span>
+                <div class="grow min0">
+                  <strong class="ellipsis">{{ t('customNodes.standaloneActive') }}</strong>
+                  <p class="muted small">
+                    {{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}
+                  </p>
+                </div>
+              </div>
+              <p class="muted small">{{ tr('未依赖远程订阅，可在配置页增删节点或配置落地分流规则') }}</p>
+            </template>
+            <p v-else-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="empty-line muted" data-testid="home-custom-only-hint">
+              {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
+            </p>
             <p v-else class="empty-line muted">{{ tr('还没有启用配置，去配置页选择一份') }}</p>
           </section>
 
-          <!-- Exit IP (R40, R5): always shown while connected (on-demand when auto-query is off), or when auto-query is enabled. -->
+          <!-- Exit IP (R40, R4): only shown on Home when auto exit IP lookup is enabled. -->
           <section
-            v-if="snap.connected || store.autoExitIp.value"
+            v-if="store.autoExitIp.value"
             class="card exit-ip-card"
-            :class="{
-              stale: store.exitIpStale.value,
-              'on-demand': snap.connected && !store.autoExitIp.value && !store.exitIp.value,
-            }"
+            :class="{ stale: store.exitIpStale.value }"
             data-testid="exit-ip-card"
           >
             <header class="card-head">
@@ -984,20 +1078,33 @@ onBeforeUnmount(() => {
                 {{ t('exitIp.title') }}
                 <span v-if="store.exitIpStale.value" class="tag sm warn" data-testid="exit-ip-stale">{{ t('exitIp.changed') }}</span>
               </h2>
-              <button
-                v-if="store.exitIp.value"
-                type="button"
-                class="btn ghost sm"
-                :class="{ 'accent-text': store.exitIpStale.value }"
-                :disabled="!snap.connected || store.exitIpBusy.value"
-                :aria-busy="store.exitIpBusy.value || undefined"
-                data-testid="exit-ip-refresh"
-                @click="store.queryExitIp({ manual: true })"
-              >
-                <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="refresh" :size="14" />
-                {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.refresh') }}
-              </button>
+              <div class="card-head-actions">
+                <button
+                  type="button"
+                  class="chip-btn exit-ip-auto-chip"
+                  :class="{ active: store.autoExitIp.value }"
+                  :aria-pressed="store.autoExitIp.value"
+                  :title="store.autoExitIp.value ? tr('关闭自动查询出口 IP') : tr('开启连接或切节点后自动查询出口 IP')"
+                  data-testid="exit-ip-auto-toggle"
+                  @click="store.setAutoExitIp(!store.autoExitIp.value)"
+                >
+                  {{ tr('自动查询') }}
+                </button>
+                <button
+                  v-if="store.exitIp.value"
+                  type="button"
+                  class="btn ghost sm"
+                  :class="{ 'accent-text': store.exitIpStale.value }"
+                  :disabled="!snap.connected || store.exitIpBusy.value"
+                  :aria-busy="store.exitIpBusy.value || undefined"
+                  data-testid="exit-ip-refresh"
+                  @click="store.queryExitIp({ manual: true })"
+                >
+                  <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="refresh" :size="14" />
+                  {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.refresh') }}
+                </button>
+              </div>
             </header>
             <div v-if="store.exitIp.value" class="sub-head exit-ip-result" data-testid="exit-ip-result">
               <span class="sub-icon"><Icon name="globe" /></span>
@@ -1022,13 +1129,6 @@ onBeforeUnmount(() => {
             <p v-if="store.exitIp.value" class="muted small exit-ip-meta" data-testid="exit-ip-meta">
               {{ t('exitIp.meta', { service: store.exitIp.value.service, time: formatClock(store.exitIp.value.time_ms) }) }}
             </p>
-            <p
-              v-if="snap.connected && !store.exitIp.value && !store.autoExitIp.value"
-              class="muted small exit-ip-on-demand-hint"
-              data-testid="exit-ip-on-demand-hint"
-            >
-              {{ t('exitIp.onDemandHint') }}
-            </p>
             <p v-if="store.exitIpError.value" class="field-error small exit-ip-note" role="alert" data-testid="exit-ip-error">
               <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
             </p>
@@ -1051,9 +1151,7 @@ onBeforeUnmount(() => {
                   ? t('exitIp.querying')
                   : store.exitIpError.value
                     ? t('exitIp.retry')
-                    : !store.autoExitIp.value
-                      ? t('exitIp.detect')
-                      : t('exitIp.query')
+                    : t('exitIp.query')
               }}
             </button>
           </section>
@@ -1067,6 +1165,16 @@ onBeforeUnmount(() => {
               </h2>
               <div class="card-head-actions">
                 <!-- Fills the delay slots below without a detour through the proxy page. -->
+                <button
+                  v-if="snap.connected && manualGroups.length && testBusy"
+                  type="button"
+                  class="btn ghost sm"
+                  data-testid="home-cancel-test"
+                  @click="store.cancelNodeTest()"
+                >
+                  <Icon name="x" :size="13" />
+                  {{ tr('取消') }}
+                </button>
                 <button
                   v-if="snap.connected && manualGroups.length"
                   type="button"
@@ -1126,7 +1234,7 @@ onBeforeUnmount(() => {
                     @click.stop="togglePinGroup(group.name)"
                     @keydown.stop
                   >
-                    <Icon name="up" :size="12" />
+                    <Icon name="pin" :size="12" />
                   </button>
                   <span
                     class="delay home-group-delay mono"
@@ -1323,7 +1431,6 @@ onBeforeUnmount(() => {
       :compact="compact"
       @close="closeNodePicker"
     />
-    <TrafficStatsDialog v-if="store.trafficStatsOpen.value" @close="store.trafficStatsOpen.value = false" />
   </div>
 </template>
 
@@ -1365,13 +1472,11 @@ onBeforeUnmount(() => {
   padding: 0 8px;
 }
 
-.exit-ip-card.on-demand .card-head {
-  margin-bottom: 6px;
-}
-
-.exit-ip-on-demand-hint {
-  margin: 0;
-  line-height: 1.45;
+.exit-ip-auto-chip {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: var(--radius-pill);
 }
 
 .exit-ip-result {
@@ -1405,7 +1510,7 @@ onBeforeUnmount(() => {
 .exit-ip-copy-icon {
   flex: none;
   color: var(--muted);
-  opacity: 0;
+  opacity: 0.55;
   transition: opacity var(--dur-fast) var(--ease);
 }
 

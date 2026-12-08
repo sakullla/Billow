@@ -150,7 +150,7 @@ export const ZH_CN = {
 
   // 出口 IP (R40, R5；不检测流媒体解锁 R47)
   'settings.exitIp.auto': '自动查询出口 IP',
-  'settings.exitIp.detail': '连接或切换节点后自动在首页查询 ip.sb（备用 ipinfo.io）；关闭时仍可手动点击检测',
+  'settings.exitIp.detail': '开启后在首页显示出口 IP 卡片，连接或切换节点时自动查询 ip.sb（备用 ipinfo.io）；关闭时隐藏卡片且不自动请求',
   'exitIp.title': '出口 IP',
   'exitIp.query': '查询出口 IP',
   'exitIp.detect': '检测出口 IP',

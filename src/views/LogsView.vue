@@ -1,6 +1,7 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
@@ -12,7 +13,7 @@ import { formatClock } from '../lib/format'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { RUNTIME_LOG_LEVELS, type LogLevel, type LogLine, type RuntimeLogLevel } from '../lib/types'
-import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
+import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -135,6 +136,13 @@ function extractLogTarget(message: string): ExtractedLogTarget | null {
   return extractFromSegment(message)
 }
 
+function isDomainTarget(target: string): boolean {
+  const cleaned = target.trim()
+  if (!cleaned || cleaned.includes(':')) return false
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned)) return false
+  return cleaned.includes('.')
+}
+
 const filter = ref<Filter>('all')
 const query = ref('')
 const paused = ref(false)
@@ -145,6 +153,17 @@ const follow = ref(true)
 const confirmClear = ref(false)
 const scroller = ref<HTMLElement | null>(null)
 const rowMenuKey = ref<string | null>(null)
+const detailLine = ref<LogLine | null>(null)
+const ctxMenu = ref<{
+  x: number
+  y: number
+  line: LogLine
+  items: MenuItem[]
+} | null>(null)
+
+const detailExtracted = computed(() => (detailLine.value ? extractLogTarget(detailLine.value.message) : null))
+const canPause = computed(() => paused.value || snap.value.connected || snap.value.logs.length > 0)
+const debugFilterMuted = computed(() => filter.value === 'debug' && kernelLogLevel.value !== 'debug')
 
 const lineKey = (line: LogLine) => `${line.time_ms}|${line.level}|${line.message}`
 
@@ -214,11 +233,16 @@ let lastScrollerWidth = 0
 if (typeof ResizeObserver !== 'undefined') {
   rowObserver = new ResizeObserver((observed) => {
     const el = scroller.value
+    const updates: DynamicHeightUpdate[] = []
     for (const item of observed) {
       const idx = rowIndexByEl.get(item.target)
       if (idx === undefined) continue
       const h = item.borderBoxSize?.[0]?.blockSize || item.contentRect.height || (item.target as HTMLElement).offsetHeight
-      if (h > 0) virtual.setItemHeight(idx, h, el, { follow: follow.value })
+      if (h > 0) updates.push({ index: idx, height: h })
+    }
+    if (updates.length) {
+      const delta = virtual.setItemHeights(updates, el, { follow: follow.value })
+      if (delta !== 0 && follow.value) void toBottom()
     }
   })
 }
@@ -360,11 +384,19 @@ function togglePause() {
   else pause()
 }
 
+function onUserScrollIntent() {
+  virtual.clearProgrammaticScroll()
+}
+
 function onScroll(event: Event) {
   const el = scroller.value
   if (!el) return
-  virtual.onScroll(event)
-  follow.value = virtual.isNearBottom(el, 24)
+  const { programmatic, nearBottom } = virtual.onScroll(event, 24)
+  if (programmatic && follow.value) {
+    if (!nearBottom) void toBottom()
+    return
+  }
+  follow.value = nearBottom
 }
 
 async function toBottom(force = false) {
@@ -381,18 +413,48 @@ async function toBottom(force = false) {
   if (force) follow.value = true
 }
 
+let lastEntryKeys: string[] = []
+let lastFilterSig = ''
+
+function currentFilterSig(): string {
+  return `${filter.value}|${query.value}|${paused.value ? 1 : 0}`
+}
+
 // The count stays pinned at the 1000-line cap, so a length watcher goes silent
 // there. Watching the row list itself re-pins follow-tail after every append or
-// trim, while a user-scrolled view is left exactly where it is (R3, R31).
-watch(entries, () => {
-  if (follow.value) void toBottom()
-})
+// trim, and compensates scrollTop on front-trim while reading history (R3, R31, R5).
+watch(
+  entries,
+  (nextEntries) => {
+    const sig = currentFilterSig()
+    const nextKeys = nextEntries.map((entry) => entry.key)
+    if (
+      sig === lastFilterSig &&
+      lastEntryKeys.length > 0 &&
+      nextKeys.length > 0 &&
+      lastEntryKeys[0] !== nextKeys[0]
+    ) {
+      const trimIndex = lastEntryKeys.indexOf(nextKeys[0]!)
+      if (trimIndex > 0) {
+        virtual.compensateFrontTrim(lastEntryKeys.slice(0, trimIndex), scroller.value, {
+          follow: follow.value,
+        })
+      }
+    }
+    lastEntryKeys = nextKeys
+    lastFilterSig = sig
+    if (follow.value) void toBottom()
+  },
+  { immediate: true },
+)
 watch(paused, (on) => {
   rowMenuKey.value = null
+  ctxMenu.value = null
   if (!on && follow.value) void toBottom()
 })
 watch([filter, query], () => {
   rowMenuKey.value = null
+  ctxMenu.value = null
 })
 watch(wrap, () => {
   virtual.invalidate(scroller.value, { keepScroll: true })
@@ -462,6 +524,8 @@ async function exportLogs() {
 async function clear() {
   confirmClear.value = false
   rowMenuKey.value = null
+  ctxMenu.value = null
+  detailLine.value = null
   const result = await store.clearLogs()
   frozen.value = []
   pausedAt.value = paused.value ? Date.now() : null
@@ -476,6 +540,7 @@ function resetFilters() {
 function rowMenuItems(line: LogLine): MenuItem[] {
   const extracted = extractLogTarget(line.message)
   const items: MenuItem[] = [
+    { id: 'detail', label: tr('查看详情'), icon: 'info' },
     { id: 'copy', label: tr('复制这行'), icon: 'copy' },
     {
       id: 'level',
@@ -501,22 +566,74 @@ function rowMenuItems(line: LogLine): MenuItem[] {
         icon: 'route',
       },
     )
+    if (isDomainTarget(extracted.target)) {
+      items.push({
+        id: 'open-dns-query',
+        label: tr('DNS 查询「{0}」', { 0: extracted.target }),
+        icon: 'locate',
+      })
+    }
   }
+  items.push({
+    id: 'traffic-stats',
+    label: tr('查看流量统计'),
+    icon: 'activity',
+  })
   return items
 }
 
 function toggleRowMenu(key: string) {
+  ctxMenu.value = null
   rowMenuKey.value = rowMenuKey.value === key ? null : key
+}
+
+function openRowContextMenu(line: LogLine, event: MouseEvent) {
+  rowMenuKey.value = null
+  if (props.compact) {
+    detailLine.value = line
+    return
+  }
+  ctxMenu.value = {
+    x: event.clientX,
+    y: event.clientY,
+    line,
+    items: rowMenuItems(line),
+  }
+}
+
+function onContextSelect(item: MenuItem) {
+  const line = ctxMenu.value?.line
+  ctxMenu.value = null
+  if (!line) return
+  onRowAction(item, line)
+}
+
+function onRowClick(line: LogLine, event: MouseEvent) {
+  if (!props.compact) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, a, [role="menu"]')) return
+  const selection = typeof window !== 'undefined' ? window.getSelection()?.toString() : ''
+  if (selection && selection.trim()) return
+  detailLine.value = line
 }
 
 function onRowAction(item: MenuItem, line: LogLine) {
   rowMenuKey.value = null
+  ctxMenu.value = null
+  if (item.id === 'detail') {
+    detailLine.value = line
+    return
+  }
   if (item.id === 'copy') {
     void copyLine(line)
     return
   }
   if (item.id === 'level') {
     filter.value = filter.value === line.level ? 'all' : line.level
+    return
+  }
+  if (item.id === 'traffic-stats') {
+    store.openTrafficStats()
     return
   }
   const extracted = extractLogTarget(line.message)
@@ -527,6 +644,8 @@ function onRowAction(item: MenuItem, line: LogLine) {
     store.openConnectionSearch(extracted.target)
   } else if (item.id === 'open-rule-match') {
     store.openRuleMatch({ target: extracted.target, dstPort: extracted.port })
+  } else if (item.id === 'open-dns-query') {
+    store.openDnsQuery(extracted.target)
   }
 }
 
@@ -580,6 +699,8 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           type="button"
           class="btn ghost sm"
           :class="{ active: paused }"
+          :disabled="!canPause"
+          :title="!canPause ? tr('未连接且暂无日志') : undefined"
           :aria-pressed="paused"
           data-testid="pause-logs"
           @click="togglePause"
@@ -654,8 +775,8 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         </button>
       </div>
       <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :label="tr('日志级别')" />
-      <div class="log-runtime-level" :title="tr('内核日志级别')">
-        <span v-if="!compact" class="small muted log-runtime-label">{{ tr('内核日志级别') }}</span>
+      <div class="log-runtime-level" :class="{ 'is-compact': compact }" :title="tr('内核日志级别')">
+        <span class="small muted log-runtime-label" data-testid="runtime-log-level-label">{{ compact ? tr('内核级别') : tr('内核日志级别') }}</span>
         <SelectField
           :model-value="kernelLogLevel"
           :options="runtimeLevelOptions"
@@ -683,6 +804,20 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       </button>
     </div>
 
+    <div v-if="debugFilterMuted && lines.length" class="banner info small log-debug-hint" role="status" data-testid="logs-debug-hint">
+      <Icon name="info" :size="15" />
+      <span class="grow">{{ tr('当前内核日志级别为「{0}」，新的 DBG 日志不会被记录。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() }) }}</span>
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="Boolean(store.busy.logLevel)"
+        data-testid="logs-enable-debug"
+        @click="onRuntimeLogLevelChange('debug')"
+      >
+        {{ tr('切换为调试') }}
+      </button>
+    </div>
+
     <div class="card log-card" :class="{ paused }">
       <div
         ref="scroller"
@@ -693,14 +828,72 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         :aria-label="tr('日志内容')"
         tabindex="0"
         @scroll="onScroll"
+        @wheel.passive="onUserScrollIntent"
+        @touchstart.passive="onUserScrollIntent"
+        @pointerdown.passive="onUserScrollIntent"
       >
         <EmptyState
-          v-if="!lines.length"
+          v-if="!lines.length && debugFilterMuted"
+          compact
+          variant="no-match"
+          icon="terminal"
+          :title="tr('当前未开启调试日志')"
+          :description="tr('当前内核日志级别为「{0}」，不会输出 DBG 日志。切换到调试级别后可实时查看。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() })"
+          data-testid="logs-debug-empty"
+        >
+          <template #action>
+            <div class="log-empty-actions">
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="Boolean(store.busy.logLevel)"
+                data-testid="logs-enable-debug"
+                @click="onRuntimeLogLevelChange('debug')"
+              >
+                {{ tr('切换内核到调试级别') }}
+              </button>
+              <button
+                v-if="source.length"
+                type="button"
+                class="btn ghost sm"
+                data-testid="clear-log-filter"
+                @click="resetFilters"
+              >
+                {{ tr('清空筛选') }}
+              </button>
+            </div>
+          </template>
+        </EmptyState>
+        <EmptyState
+          v-else-if="!lines.length && !source.length && !snap.connected"
+          compact
+          variant="unavailable"
+          icon="terminal"
+          :title="tr('暂无日志')"
+          :description="tr('连接后内核输出会出现在这里。')"
+        >
+          <template #action>
+            <button
+              type="button"
+              class="btn primary sm"
+              :disabled="store.connecting.value"
+              :aria-busy="store.connecting.value || undefined"
+              data-testid="logs-empty-connect"
+              @click="store.connect()"
+            >
+              <span v-if="store.connecting.value" class="spinner xs" aria-hidden="true" />
+              <Icon v-else :name="store.hasProfiles.value ? 'power' : 'plus'" :size="14" />
+              {{ store.hasProfiles.value ? (store.connecting.value ? tr('连接中') : tr('立即连接')) : tr('添加配置') }}
+            </button>
+          </template>
+        </EmptyState>
+        <EmptyState
+          v-else-if="!lines.length"
           compact
           :variant="source.length ? 'no-match' : 'no-data'"
           :icon="source.length ? undefined : 'terminal'"
           :title="source.length ? tr('没有匹配的日志') : tr('暂无日志')"
-          :description="source.length ? tr('换一个关键词或级别，或清空当前筛选。') : tr('连接后内核输出会出现在这里。')"
+          :description="source.length ? tr('换一个关键词或级别，或清空当前筛选。') : tr('内核输出会实时出现在这里。')"
         >
           <template v-if="source.length" #action>
             <button type="button" class="btn ghost sm" data-testid="clear-log-filter" @click="resetFilters">{{ tr('清空筛选') }}</button>
@@ -718,11 +911,12 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
             :key="item.entry.key"
             :ref="(el) => bindRow(item.entry.key, item.index, el)"
             class="log-line"
-            :class="[item.entry.line.level, { 'menu-open': rowMenuKey === item.entry.key }]"
+            :class="[item.entry.line.level, { 'menu-open': rowMenuKey === item.entry.key, 'is-compact-row': compact }]"
             :data-log-index="item.index"
             :data-log-line="lineKey(item.entry.line)"
             :data-log-key="item.entry.key"
-            @contextmenu.prevent="toggleRowMenu(item.entry.key)"
+            @click="onRowClick(item.entry.line, $event)"
+            @contextmenu.prevent="openRowContextMenu(item.entry.line, $event)"
           >
             <span class="log-time mono">{{ formatClock(item.entry.line.time_ms) }}</span>
             <button
@@ -786,6 +980,83 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       </Transition>
     </div>
 
+    <Modal
+      :open="detailLine !== null"
+      :title="tr('日志详情')"
+      :subtitle="detailLine ? formatClock(detailLine.time_ms) : undefined"
+      @close="detailLine = null"
+    >
+      <div v-if="detailLine" class="log-detail-body" data-testid="log-detail-body">
+        <div class="log-detail-meta">
+          <span class="log-level mono" :class="detailLine.level">{{ LABEL[detailLine.level] }}</span>
+          <span class="mono small muted">{{ formatClock(detailLine.time_ms) }}</span>
+          <span v-if="detailExtracted" class="tag sm mono">{{ detailExtracted.target }}{{ detailExtracted.port ? `:${detailExtracted.port}` : '' }}</span>
+        </div>
+        <pre class="log-detail-message mono" data-selectable>{{ detailLine.message }}</pre>
+        <div class="chips log-detail-chips">
+          <button
+            type="button"
+            class="chip"
+            @click="filter = filter === detailLine.level ? 'all' : detailLine.level; detailLine = null"
+          >
+            <Icon name="filter" :size="13" />{{ filter === detailLine.level ? tr('恢复全部级别') : tr('仅看 {0} 级别', { 0: LABEL[detailLine.level] }) }}
+          </button>
+          <template v-if="detailExtracted">
+            <button
+              type="button"
+              class="chip"
+              @click="query = detailExtracted.target; detailLine = null"
+            >
+              <Icon name="search" :size="13" />{{ tr('日志内筛选') }}
+            </button>
+            <button
+              type="button"
+              class="chip"
+              @click="store.openConnectionSearch(detailExtracted.target); detailLine = null"
+            >
+              <Icon name="activity" :size="13" />{{ tr('在连接页搜索') }}
+            </button>
+            <button
+              type="button"
+              class="chip"
+              @click="store.openRuleMatch({ target: detailExtracted.target, dstPort: detailExtracted.port }); detailLine = null"
+            >
+              <Icon name="route" :size="13" />{{ tr('规则匹配测试') }}
+            </button>
+            <button
+              v-if="isDomainTarget(detailExtracted.target)"
+              type="button"
+              class="chip"
+              data-testid="log-detail-dns-query"
+              @click="store.openDnsQuery(detailExtracted.target); detailLine = null"
+            >
+              <Icon name="locate" :size="13" />{{ tr('DNS 查询') }}
+            </button>
+          </template>
+          <button
+            type="button"
+            class="chip"
+            data-testid="log-detail-traffic-stats"
+            @click="store.openTrafficStats(); detailLine = null"
+          >
+            <Icon name="activity" :size="13" />{{ tr('查看流量统计') }}
+          </button>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="detailLine = null">{{ tr('关闭') }}</button>
+        <button
+          v-if="detailLine"
+          type="button"
+          class="btn primary"
+          data-testid="log-detail-copy"
+          @click="copyLine(detailLine)"
+        >
+          <Icon name="copy" :size="15" />{{ tr('复制这行') }}
+        </button>
+      </template>
+    </Modal>
+
     <Modal :open="confirmClear" :title="tr('清空日志')" @close="confirmClear = false">
       <p class="small">{{ tr('将清空当前') }} {{ snap.logs.length }} {{ tr('条日志，操作无法撤销。') }}</p>
       <template #footer>
@@ -793,6 +1064,16 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         <button type="button" class="btn danger" data-testid="confirm-clear-logs" @click="clear">{{ tr('清空日志') }}</button>
       </template>
     </Modal>
+
+    <ContextMenu
+      :open="Boolean(ctxMenu)"
+      :x="ctxMenu?.x ?? 0"
+      :y="ctxMenu?.y ?? 0"
+      :items="ctxMenu?.items ?? []"
+      :label="tr('日志行操作')"
+      @select="onContextSelect"
+      @close="ctxMenu = null"
+    />
   </div>
 </template>
 
@@ -803,7 +1084,63 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
   gap: 6px;
   flex: none;
 }
+.log-runtime-level.is-compact {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-end;
+}
 .log-runtime-label {
   white-space: nowrap;
+}
+.log-empty-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+.log-line.is-compact-row {
+  cursor: pointer;
+}
+.log-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.log-detail-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.log-detail-meta .log-level.info {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.log-detail-meta .log-level.warning {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+.log-detail-meta .log-level.error {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
+}
+.log-detail-message {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  border: 1px solid var(--border);
+  font-size: var(--text-sm);
+  line-height: var(--leading-relaxed);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  max-height: 44vh;
+  overflow-y: auto;
+}
+.log-detail-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 </style>

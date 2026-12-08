@@ -237,38 +237,51 @@ pub fn tray_icon_for_state(state: TrayVisualState) -> Option<tauri::image::Image
     ))
 }
 
-/// Formats a byte-per-second rate into a compact menu bar token (`0B`, `86K`, `1.2M`, `1.5G`).
+/// Formats a byte-per-second rate into a fixed-cap <=4-char menu bar token
+/// (`0B`..`999B`, `1.0K`..`999K`, `1.0M`..`999M`, `1.0G`..`999G`, `1.0T`..`999T`).
 pub fn format_speed_compact(bytes_per_sec: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * 1024;
-    const GB: u64 = 1024 * 1024 * 1024;
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
 
-    if bytes_per_sec < KB {
-        format!("{bytes_per_sec}B")
-    } else if bytes_per_sec < MB {
-        let kb = bytes_per_sec as f64 / KB as f64;
-        if kb >= 10.0 {
-            format!("{}K", kb.round() as u64)
+    if bytes_per_sec < 1000 {
+        return format!("{bytes_per_sec}B");
+    }
+
+    let format_unit = |val: f64, unit: char| -> Option<String> {
+        if val >= 999.5 {
+            None
+        } else if val >= 9.95 {
+            Some(format!("{}{unit}", val.round() as u64))
         } else {
-            format!("{kb:.1}K")
+            Some(format!("{val:.1}{unit}"))
         }
-    } else if bytes_per_sec < GB {
-        let mb = bytes_per_sec as f64 / MB as f64;
-        if mb >= 100.0 {
-            format!("{}M", mb.round() as u64)
-        } else {
-            format!("{mb:.1}M")
-        }
+    };
+
+    let bytes = bytes_per_sec as f64;
+    if let Some(s) = format_unit(bytes / KB, 'K') {
+        return s;
+    }
+    if let Some(s) = format_unit(bytes / MB, 'M') {
+        return s;
+    }
+    if let Some(s) = format_unit(bytes / GB, 'G') {
+        return s;
+    }
+    let tb = bytes / TB;
+    if tb >= 9.95 {
+        format!("{}T", (tb.round() as u64).min(999))
     } else {
-        let gb = bytes_per_sec as f64 / GB as f64;
-        format!("{gb:.1}G")
+        format!("{tb:.1}T")
     }
 }
 
-/// Formats compact upload/download speeds for the macOS menu bar title (`↓1.2M ↑86K`).
+/// Formats compact upload/download speeds into a fixed 11-character monospaced slot
+/// (`↓  0B ↑  0B`, `↓1.2M ↑ 86K`) so macOS menu bar updates never shift width.
 pub fn format_tray_speed(upload_bps: u64, download_bps: u64) -> String {
     format!(
-        "↓{} ↑{}",
+        "↓{:>4} ↑{:>4}",
         format_speed_compact(download_bps),
         format_speed_compact(upload_bps)
     )
@@ -311,8 +324,6 @@ pub enum TrayCommand {
     ToggleConnection,
     SystemProxy,
     Tun,
-    /// Select the engine that carries traffic (`mihomo` / `rust`).
-    Engine(String),
     Mode(String),
     Profile(String),
     Node { group: String, node: String },
@@ -405,34 +416,6 @@ fn engine_label(id: &str) -> Option<&'static str> {
         "mihomo" => Some("Mihomo"),
         "rust" => Some("Rust"),
         _ => None,
-    }
-}
-
-fn engine_menu(snapshot: &ProfileSnapshot, locale: Locale) -> TrayEntry {
-    let label = i18n::tr_at(locale, Key::TrayEngine);
-    let running = snapshot.running_engine.as_deref();
-    let text = match (engine_label(&snapshot.engine), running.and_then(engine_label)) {
-        (Some(selected), Some(actual)) if selected != actual => {
-            let status = message(locale, Key::TrayEngineRunning, &[("selected", selected), ("actual", actual)]);
-            format!("{label}  ·  {status}")
-        }
-        (Some(selected), _) => format!("{label}  ·  {selected}"),
-        _ => label.to_string(),
-    };
-    TrayEntry::Submenu {
-        text,
-        enabled: true,
-        items: ["mihomo", "rust"]
-            .iter()
-            .map(|id| {
-                check(
-                    format!("engine{SEP}{id}"),
-                    engine_label(id).unwrap_or(id),
-                    snapshot.engine == *id,
-                    true,
-                )
-            })
-            .collect(),
     }
 }
 
@@ -562,7 +545,6 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
                 .map(|id| check(format!("mode{SEP}{id}"), mode_label(id, locale).unwrap_or(id), mode == *id, true))
                 .collect(),
         });
-        entries.push(engine_menu(snapshot, locale));
         if let Some(groups) = groups_menu(snapshot, locale) {
             entries.push(groups);
         }
@@ -617,7 +599,6 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
     let first = parts.next()?.to_string();
     match kind {
         "mode" if matches!(first.as_str(), "rule" | "global" | "direct") => Some(TrayCommand::Mode(first)),
-        "engine" if engine_label(&first).is_some() => Some(TrayCommand::Engine(first)),
         "profile" => Some(TrayCommand::Profile(first)),
         "nav" => Some(TrayCommand::Navigate(first)),
         "node" => Some(TrayCommand::Node { group: first, node: parts.next()?.to_string() }),
@@ -781,21 +762,23 @@ mod tests {
     }
 
     #[test]
-    fn tray_shows_and_selects_the_running_engine() {
+    fn tray_omits_engine_submenu_but_keeps_running_engine_in_tooltip() {
         let mut snapshot = connected();
         snapshot.engine = "rust".to_string();
+        snapshot.running_engine = Some("rust".to_string());
+        let zh_entries = model(&snapshot, Locale::ZhCn);
+        assert!(find(&zh_entries, "内核引擎").is_none());
+        let en_entries = model(&snapshot, Locale::En);
+        assert!(find(&en_entries, "Kernel engine").is_none());
+
+        assert_eq!(parse(&format!("engine{SEP}mihomo")), None);
+        assert_eq!(parse(&format!("engine{SEP}rust")), None);
+        assert_eq!(parse(&format!("engine{SEP}bogus")), None);
+
+        assert!(tooltip(&snapshot, Locale::ZhCn).contains("Rust"));
+        assert!(tooltip(&snapshot, Locale::En).contains("Rust"));
         snapshot.running_engine = Some("mihomo".to_string());
-        let entries = model(&snapshot, Locale::ZhCn);
-        let Some(TrayEntry::Submenu { text, items, .. }) = find(&entries, "内核引擎") else { panic!("engine menu") };
-        assert_eq!(text, "内核引擎  ·  Rust（运行中 Mihomo）");
-        let TrayEntry::Check { id, checked, .. } = &items[0] else { panic!("mihomo entry") };
-        assert!(!checked);
-        assert_eq!(parse(id), Some(TrayCommand::Engine("mihomo".to_string())));
-        let TrayEntry::Check { id, checked, .. } = &items[1] else { panic!("rust entry") };
-        assert!(checked);
-        assert_eq!(parse(id), Some(TrayCommand::Engine("rust".to_string())));
         assert!(tooltip(&snapshot, Locale::ZhCn).contains("Mihomo"));
-        assert_eq!(parse("engine\u{1f}bogus"), None);
     }
 
     #[test]
@@ -888,12 +871,57 @@ mod tests {
     fn compact_tray_speed_and_proxy_env_commands_format_cleanly() {
         assert_eq!(format_speed_compact(0), "0B");
         assert_eq!(format_speed_compact(512), "512B");
+        assert_eq!(format_speed_compact(999), "999B");
+        assert_eq!(format_speed_compact(1000), "1.0K");
+        assert_eq!(format_speed_compact(1024), "1.0K");
         assert_eq!(format_speed_compact(1536), "1.5K");
+        assert_eq!(format_speed_compact(10_188), "9.9K");
+        assert_eq!(format_speed_compact(10_189), "10K");
         assert_eq!(format_speed_compact(86 * 1024), "86K");
+        assert_eq!(format_speed_compact(999 * 1024), "999K");
+        assert_eq!(format_speed_compact(1023 * 1024), "1.0M");
         assert_eq!(format_speed_compact(1_258_291), "1.2M");
+        assert_eq!(format_speed_compact(10 * 1024 * 1024), "10M");
         assert_eq!(format_speed_compact(120 * 1024 * 1024), "120M");
+        assert_eq!(format_speed_compact(1000 * 1024 * 1024), "1.0G");
         assert_eq!(format_speed_compact(1_610_612_736), "1.5G");
-        assert_eq!(format_tray_speed(86 * 1024, 1_258_291), "↓1.2M ↑86K");
+        assert_eq!(format_speed_compact(12 * 1024 * 1024 * 1024), "12G");
+        assert_eq!(format_speed_compact(u64::MAX), "999T");
+
+        assert_eq!(format_tray_speed(0, 0), "↓  0B ↑  0B");
+        assert_eq!(format_tray_speed(86 * 1024, 1_258_291), "↓1.2M ↑ 86K");
+        assert_eq!(format_tray_speed(1023 * 1024, 999), "↓999B ↑1.0M");
+
+        // Every speed combination stays strictly 11 chars so macOS menu bar never shifts.
+        let samples = [
+            0u64,
+            1,
+            999,
+            1000,
+            1024,
+            10_188,
+            10_189,
+            86 * 1024,
+            999 * 1024,
+            1_023_488,
+            1_258_291,
+            10 * 1024 * 1024,
+            999 * 1024 * 1024,
+            1000 * 1024 * 1024,
+            12 * 1024 * 1024 * 1024,
+            u64::MAX,
+        ];
+        for &down in &samples {
+            assert!(
+                format_speed_compact(down).chars().count() <= 4,
+                "token for {down} exceeded 4 chars: {}",
+                format_speed_compact(down)
+            );
+            for &up in &samples {
+                let text = format_tray_speed(up, down);
+                assert_eq!(text.chars().count(), 11, "unexpected width for ({up}, {down}): {text:?}");
+            }
+        }
 
         assert_eq!(
             proxy_env_command("127.0.0.1", 7890, false),

@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, inject, onBeforeUnmount, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { STORE, type DnsHistoryItem } from '../lib/store'
 import { DNS_QUERY_TYPES, isValidDnsName, type DnsQueryResult, type DnsQueryType } from '../lib/types'
 import Icon from './Icon.vue'
@@ -8,18 +8,43 @@ import Modal from './Modal.vue'
 import SelectField from './SelectField.vue'
 
 /**
- * Resolves one name through the kernel's live DNS config (R31, R8). The dialog
- * opens while the kernel is down so the reason is visible; only the query
- * button is disabled then.
+ * Resolves one name through the kernel's live DNS config (R31, R7, R8). The
+ * dialog opens while the kernel is down so the reason is visible; only the
+ * query button is disabled then.
  */
-const props = defineProps<{
-  running: boolean
-  query: (name: string, qtype: DnsQueryType) => Promise<DnsQueryResult>
-  /** Phones pick the record type from a bottom sheet. */
-  compact?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    running: boolean
+    query: (name: string, qtype: DnsQueryType) => Promise<DnsQueryResult>
+    open?: boolean
+    /** Optional prefilled domain (also reads `store.dnsQueryPrefill` when opened cross-page). */
+    initialName?: string | null
+    /** Phones pick the record type from a bottom sheet and wrap controls cleanly. */
+    compact?: boolean
+  }>(),
+  { open: true },
+)
 const emit = defineEmits<{ close: []; testRule: [target: string] }>()
 const store = inject(STORE, null)
+
+const DNS_RCODES: Record<number, string> = {
+  0: 'NOERROR',
+  1: 'FORMERR',
+  2: 'SERVFAIL',
+  3: 'NXDOMAIN',
+  4: 'NOTIMP',
+  5: 'REFUSED',
+}
+
+function rcodeName(status: number | null): string | null {
+  if (status === null) return null
+  return DNS_RCODES[status] ?? null
+}
+
+function formatStatusMeta(status: number): string {
+  const label = rcodeName(status)
+  return label ? `${status} (${label})` : String(status)
+}
 
 const MAX_LOCAL_HISTORY = 20
 const localHistory = ref<DnsHistoryItem[]>([])
@@ -30,9 +55,46 @@ const inputError = ref<string | null>(null)
 const result = ref<DnsQueryResult | null>(null)
 const failure = ref<string | null>(null)
 const copied = ref(false)
+const historyOpen = ref(!props.compact)
 const input = ref<HTMLInputElement | null>(null)
 let generation = 0
 let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+const prefillSource = computed(() => {
+  const raw = props.initialName ?? store?.dnsQueryPrefill.value ?? ''
+  return raw.trim()
+})
+
+function resetTransientState() {
+  generation += 1
+  pending.value = false
+  inputError.value = null
+  result.value = null
+  failure.value = null
+  copied.value = false
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+}
+
+watch(
+  [() => props.open, prefillSource],
+  ([open, prefill], prev) => {
+    if (!open) {
+      if (prev?.[0]) {
+        resetTransientState()
+        name.value = ''
+      }
+      return
+    }
+    if (prefill) {
+      name.value = prefill
+      inputError.value = null
+    }
+  },
+  { immediate: true },
+)
 
 const typeOptions = DNS_QUERY_TYPES.map((type) => ({ value: type, label: type }))
 const blockedReason = computed(() => (props.running ? null : tr('内核没有运行，连接后才能查询')))
@@ -80,7 +142,7 @@ const ruleTestTarget = computed(() => {
 function formatResultText(res: DnsQueryResult): string {
   const target = res.name || name.value.trim()
   const type = res.qtype || qtype.value
-  const statusPart = res.status !== null && res.status !== 0 ? ` · RCODE ${res.status}` : ''
+  const statusPart = res.status !== null && res.status !== 0 ? ` · RCODE ${formatStatusMeta(res.status)}` : ''
   const lines = [`${target} (${type}) · ${res.elapsed_ms} ms${statusPart}`]
   if (res.answers.length) {
     for (const answer of res.answers) {
@@ -88,6 +150,8 @@ function formatResultText(res: DnsQueryResult): string {
     }
   } else if (res.error) {
     lines.push(res.error)
+  } else if (res.status === null || res.status === 0) {
+    lines.push(tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: type }))
   }
   return lines.join('\n')
 }
@@ -162,6 +226,7 @@ function setType(value: string | number) {
 }
 
 onBeforeUnmount(() => {
+  generation += 1
   if (copyTimer) {
     clearTimeout(copyTimer)
     copyTimer = null
@@ -170,13 +235,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :title="tr('DNS 查询')" :subtitle="tr('使用内核当前生效的 DNS 配置解析')" :initial-focus="() => input" @close="emit('close')">
+  <Modal :open="open" :title="tr('DNS 查询')" :subtitle="tr('使用内核当前生效的 DNS 配置解析')" :initial-focus="() => input" @close="emit('close')">
     <form class="dns-query" data-testid="dns-query-form" @submit.prevent="submit">
-      <div class="dns-query-row">
+      <div class="dns-query-row" :class="{ compact }">
         <input
           ref="input"
           v-model="name"
-          class="input mono grow"
+          class="input mono grow dns-query-input"
           type="text"
           placeholder="example.com"
           spellcheck="false"
@@ -188,18 +253,20 @@ onBeforeUnmount(() => {
           data-testid="dns-query-name"
           @input="onInput"
         />
-        <SelectField
-          :model-value="qtype"
-          :options="typeOptions"
-          :sheet="compact"
-          size="sm"
-          :label="tr('记录类型')"
-          data-testid="dns-query-type"
-          @update:model-value="setType"
-        />
-        <button type="submit" class="btn primary sm" :disabled="!canQuery" data-testid="dns-query-submit">
-          <Icon name="search" :size="14" />{{ pending ? tr('查询中') : tr('查询') }}
-        </button>
+        <div class="dns-query-controls">
+          <SelectField
+            :model-value="qtype"
+            :options="typeOptions"
+            :sheet="compact"
+            size="sm"
+            :label="tr('记录类型')"
+            data-testid="dns-query-type"
+            @update:model-value="setType"
+          />
+          <button type="submit" class="btn primary sm" :disabled="!canQuery" data-testid="dns-query-submit">
+            <Icon name="search" :size="14" />{{ pending ? tr('查询中') : tr('查询') }}
+          </button>
+        </div>
       </div>
       <p v-if="blockedReason" class="muted small" role="status" data-testid="dns-query-blocked">
         <Icon name="info" :size="13" /> {{ blockedReason }}
@@ -211,12 +278,22 @@ onBeforeUnmount(() => {
 
     <section v-if="history.length" class="dns-history" data-testid="dns-history">
       <div class="dns-history-head">
-        <span class="muted small">{{ tr('最近查询') }}</span>
+        <button
+          type="button"
+          class="dns-history-toggle muted small"
+          :aria-expanded="historyOpen"
+          data-testid="dns-history-toggle"
+          @click="historyOpen = !historyOpen"
+        >
+          <Icon :name="historyOpen ? 'chevron-down' : 'chevron-right'" :size="13" />
+          <span>{{ tr('最近查询') }}</span>
+          <span class="dns-history-count mono">{{ history.length }}</span>
+        </button>
         <button type="button" class="link-btn small" data-testid="dns-history-clear" @click="clearHistory">
           {{ tr('清空历史') }}
         </button>
       </div>
-      <div class="dns-history-list" data-testid="dns-history-list">
+      <div v-if="historyOpen" class="dns-history-list" data-testid="dns-history-list">
         <button
           v-for="item in history"
           :key="`${item.name}|${item.qtype}`"
@@ -237,7 +314,7 @@ onBeforeUnmount(() => {
     <section v-else-if="result" class="dns-query-result" aria-live="polite" data-testid="dns-query-result">
       <div class="dns-result-bar">
         <p class="muted small mono grow" data-testid="dns-query-meta">
-          {{ result.name || name.trim() }} · {{ result.qtype || qtype }} {{ tr('· 耗时') }} {{ result.elapsed_ms }} ms<template v-if="result.status !== null && result.status !== 0"> {{ tr('· 状态码') }} {{ result.status }}</template>
+          {{ result.name || name.trim() }} · {{ result.qtype || qtype }} {{ tr('· 耗时') }} {{ result.elapsed_ms }} ms<template v-if="result.status !== null && result.status !== 0"> {{ tr('· 状态码') }} {{ formatStatusMeta(result.status) }}</template>
         </p>
         <div class="dns-result-actions">
           <button
@@ -278,6 +355,16 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
+      <p v-else-if="!result.error" class="dns-query-empty muted small" data-testid="dns-query-empty">
+        <Icon name="info" :size="14" />
+        <span>
+          {{
+            result.status === null || result.status === 0
+              ? tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: result.qtype || qtype })
+              : tr('未返回记录（{0}）。', { 0: formatStatusMeta(result.status) })
+          }}
+        </span>
+      </p>
     </section>
   </Modal>
 </template>
@@ -293,6 +380,41 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.dns-query-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.dns-query-row.compact {
+  flex-wrap: wrap;
+}
+
+.dns-query-row.compact .dns-query-input {
+  flex: 1 1 100%;
+  width: 100%;
+}
+
+.dns-query-row.compact .dns-query-controls {
+  width: 100%;
+  justify-content: flex-end;
+}
+
+@media (max-width: 560px) {
+  .dns-query-row {
+    flex-wrap: wrap;
+  }
+  .dns-query-row .dns-query-input {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+  .dns-query-row .dns-query-controls {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 .dns-query-row .input {
@@ -313,10 +435,36 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.dns-history-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border-radius: 6px;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+
+.dns-history-toggle:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.dns-history-count {
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--sunken);
+  color: var(--text-3);
+  font-size: 11px;
+}
+
 .dns-history-list {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .dns-history-chip {
@@ -348,6 +496,17 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.dns-query-empty {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  border: 1px solid var(--border);
 }
 
 .dns-query-table {

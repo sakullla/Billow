@@ -10,7 +10,7 @@ import { tr } from '../../lib/i18n'
 import { formatKernelVersion } from '../../lib/format'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
-import { emptySniffPorts, type KernelChannel, type KernelEngine } from '../../lib/types'
+import { emptySniffPorts, RUNTIME_LOG_LEVELS, type KernelChannel, type KernelEngine, type RuntimeLogLevel } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -19,10 +19,13 @@ const snap = computed(() => store.snapshot.value)
 const kernel = computed(() => store.kernel.value)
 const edition = computed(() => store.app.value?.edition ?? null)
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
+const activeEngine = computed<KernelEngine>(() => edition.value ?? snap.value.engine)
 const iosAnyConnected = computed(() => store.iosEngines.value.some((row) => row.connected))
-const visibleIosEngines = computed(() =>
-  store.iosEngines.value.filter((row) => !edition.value || row.engine === edition.value),
-)
+const visibleIosEngines = computed(() => {
+  const target = edition.value ?? store.iosSelected.value ?? snap.value.engine
+  const matched = store.iosEngines.value.filter((row) => row.engine === target)
+  return matched.length ? matched : store.iosEngines.value.slice(0, 1)
+})
 
 const engines = computed(() => store.engines.value)
 const engineName = (id: string | null) => (id === 'rust' ? 'Rust' : id === 'mihomo' ? 'Mihomo' : '—')
@@ -37,10 +40,6 @@ function bundledEngine(engine: KernelEngine) {
   if (!info.available) return engine === 'mihomo' ? tr('当前安装包未找到 Mihomo') : tr('当前安装包未找到 Rust 内核')
   return info.version ? tr('已随包分发 · {0}', { 0: info.version }) : tr('已随包分发')
 }
-const ENGINES: { id: KernelEngine; label: string }[] = [
-  { id: 'mihomo', label: 'Mihomo' },
-  { id: 'rust', label: 'Rust' },
-]
 onMounted(() => {
   void store.refreshEngines()
 })
@@ -60,6 +59,19 @@ const LOG_LEVELS = computed(() => [
   { value: 'error', label: tr('错误') },
   { value: 'silent', label: tr('静默') },
 ])
+
+async function onLogLevelChange(raw: string | number) {
+  const value = String(raw)
+  if (!value) {
+    await save({ log_level: null })
+    return
+  }
+  if ((RUNTIME_LOG_LEVELS as readonly string[]).includes(value)) {
+    await store.setRuntimeLogLevel(value as RuntimeLogLevel)
+    return
+  }
+  await save({ log_level: value })
+}
 
 const updateBusy = computed(() => (store.isAndroid.value ? store.appUpdate.busy.value : Boolean(store.busy.kernel)))
 const updateSubtitle = computed(() => {
@@ -166,22 +178,12 @@ function resetOverrides() {
         {{ iosAnyConnected ? tr('已连接') : tr('未连接') }}
       </span>
     </template>
-    <SettingsRow
-      v-if="!edition"
-      :title="tr('实际转发扩展')"
-      :description="tr('两个网络扩展随应用安装。选择后首次连接会启动对应扩展；启动失败时错误码与最后错误会显示在下方。')"
-      :stacked="compact"
+    <div
+      v-for="(row, index) in visibleIosEngines"
+      :key="row.engine"
+      class="srow"
+      :data-setting="index === 0 ? 'kernel-engine' : undefined"
     >
-      <Segmented
-        :model-value="store.iosSelected.value"
-        :options="ENGINES"
-        size="sm"
-        :label="tr('iOS 扩展')"
-        :disabled="Boolean(store.busy.engine)"
-        @update:model-value="store.selectIosEngine"
-      />
-    </SettingsRow>
-    <div v-for="row in visibleIosEngines" :key="row.engine" class="srow">
       <div class="srow-main">
         <span class="srow-title">{{ engineName(row.engine) }}</span>
         <span class="srow-desc">
@@ -201,7 +203,7 @@ function resetOverrides() {
         <span class="tag" :class="row.connected ? 'ok' : ''">{{ row.connected ? tr('已连接') : tr('未连接') }}</span>
       </div>
     </div>
-    <div v-if="!store.iosEngines.value.length" class="srow srow-info" data-testid="ios-vpn-empty">
+    <div v-if="!visibleIosEngines.length" class="srow srow-info" data-setting="kernel-engine" data-testid="ios-vpn-empty">
       <div class="srow-main">
         <span class="srow-desc">{{ tr('未读取到扩展状态。请确认 App Group 与 Network Extension 权限已配置。') }}</span>
       </div>
@@ -220,50 +222,24 @@ function resetOverrides() {
     </SettingsRow>
   </SettingsSection>
 
-  <section v-if="!store.isIos.value" class="card" data-testid="engine-card">
-    <header class="card-head">
-      <h2>{{ tr('内核引擎') }}</h2>
+  <SettingsSection v-if="!store.isIos.value" :title="tr('内核引擎')" data-testid="engine-card">
+    <template #action>
       <span class="tag" :class="snap.kernel_running ? 'ok' : 'warn'">{{ runningEngineText }}</span>
-    </header>
-    <div v-if="!edition" class="setting-row">
-      <div class="grow">
-        <strong>{{ tr('实际转发内核') }}</strong>
-        <p class="muted small">
-          {{ tr('两个内核随安装包分发，使用同一份配置。切换会串行停止当前引擎并启动目标；目标失败时恢复原引擎或断开接管。') }}
-        </p>
-      </div>
-      <Segmented
-        :model-value="snap.engine"
-        :options="ENGINES"
-        size="sm"
-        :label="tr('内核引擎')"
-        :disabled="Boolean(store.busy.engine)"
-        @update:model-value="store.setEngine"
-      />
-    </div>
-    <div v-if="edition !== 'rust'" class="setting-row">
-      <div class="grow">
-        <strong>Mihomo</strong>
-        <p class="muted small">
-          {{ bundledEngine('mihomo') }}
-          <template v-if="snap.running_engine === 'mihomo'"> · {{ tr('正在承载流量') }}</template>
-        </p>
-      </div>
-      <span class="tag" :class="snap.engine === 'mihomo' ? 'accent' : ''">{{ snap.engine === 'mihomo' ? tr('已选择') : tr('未选择') }}</span>
-    </div>
-    <div v-if="edition !== 'mihomo'" class="setting-row">
-      <div class="grow">
-        <strong>{{ tr('Rust 内核') }}</strong>
-        <p class="muted small">
-          {{ bundledEngine('rust') }}
-          <template v-if="snap.running_engine === 'rust'"> · {{ tr('正在承载流量') }}</template>
-        </p>
-      </div>
-      <span class="tag" :class="snap.engine === 'rust' ? 'accent' : ''">{{ snap.engine === 'rust' ? tr('已选择') : tr('未选择') }}</span>
-    </div>
-    <p v-if="!edition && snap.engine_identity" class="muted small card-note mono" data-testid="engine-identity">{{ snap.engine_identity }}</p>
-    <p v-else-if="snap.failure" class="muted small card-note">{{ tr(snap.failure) }}</p>
-  </section>
+    </template>
+    <SettingsRow
+      :title="activeEngine === 'rust' ? tr('Rust 内核') : 'Mihomo'"
+      setting="kernel-engine"
+    >
+      <template #description>
+        {{ bundledEngine(activeEngine) }}
+        <template v-if="snap.running_engine === activeEngine"> · {{ tr('正在承载流量') }}</template>
+      </template>
+    </SettingsRow>
+    <template v-if="(!edition && snap.engine_identity) || snap.failure" #footnote>
+      <span v-if="!edition && snap.engine_identity" class="mono" data-testid="engine-identity">{{ snap.engine_identity }}</span>
+      <span v-else-if="snap.failure">{{ tr(snap.failure) }}</span>
+    </template>
+  </SettingsSection>
 
   <SettingsSection v-if="!store.isIos.value && edition !== 'rust'" :title="tr('Mihomo 内核')">
     <div class="srow kernel-hero" data-setting="kernel-version">
@@ -301,15 +277,18 @@ function resetOverrides() {
 
   <SettingsSection :title="tr('运行与诊断')">
     <SettingsRow :title="tr('日志级别')" :badge="snap.settings.log_level ? tr('已覆盖') : undefined" setting="log-level">
-      <template #description>{{ tr('配置中为') }} {{ snap.config_values.log_level ?? 'info' }}</template>
+      <template #description>
+        {{ tr('配置中为') }} {{ snap.config_values.log_level ?? 'info' }} · {{ tr('指定级别运行时热切换生效') }}
+      </template>
       <SelectField
         :model-value="snap.settings.log_level ?? ''"
         :options="LOG_LEVELS"
         :sheet="compact"
         size="sm"
+        :disabled="Boolean(store.busy.logLevel) || Boolean(store.busy.settings)"
         :label="tr('日志级别')"
         data-testid="log-level-select"
-        @update:model-value="(value) => save({ log_level: String(value) || null })"
+        @update:model-value="onLogLevelChange"
       />
     </SettingsRow>
     <SettingsRow
@@ -368,18 +347,18 @@ function resetOverrides() {
     </SettingsRow>
   </SettingsSection>
 
-  <Modal v-if="confirmRestart" :title="tr('重启内核')" @close="confirmRestart = false">
+  <Modal :open="confirmRestart" :title="tr('重启内核')" @close="confirmRestart = false">
     <p class="small" data-testid="restart-kernel-note">{{ isMobile ? tr('内核会以当前生效配置重新启动，已建立的连接会中断；VPN 与出站模式保持不变。') : tr('内核会以当前生效配置重新启动，已建立的连接会中断；代理、TUN 与出站模式保持不变。') }}</p>
     <template #footer>
       <button type="button" class="btn ghost" data-testid="cancel-restart-kernel" @click="confirmRestart = false">{{ tr('取消') }}</button>
       <button type="button" class="btn danger" data-testid="confirm-restart-kernel" @click="restartConfirmed">{{ tr('重启') }}</button>
     </template>
   </Modal>
-  <Modal v-if="confirmReset" :title="tr('全部跟随配置')" @close="confirmReset = false">
+  <Modal :open="confirmReset" :title="tr('全部跟随配置')" @close="confirmReset = false">
     <p class="small">{{ tr('端口、局域网、嗅探、测速、日志等 {0} 项覆盖会被清除，改为使用每份配置自己的值。运行中的内核会自动重启。', { 0: overrideCount }) }}</p>
     <template #footer>
       <button type="button" class="btn ghost" @click="confirmReset = false">{{ tr('取消') }}</button>
-      <button type="button" class="btn primary" data-testid="confirm-reset-overrides" @click="resetOverrides">{{ tr('全部恢复') }}</button>
+      <button type="button" class="btn danger" data-testid="confirm-reset-overrides" @click="resetOverrides">{{ tr('全部恢复') }}</button>
     </template>
   </Modal>
 </template>
