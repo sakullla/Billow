@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
@@ -391,13 +391,12 @@ function switchEditMode(next: 'simple' | 'yaml') {
     mode.value = 'yaml'
     return
   }
-  const trimmed = yamlText.value.trim()
-  if (!trimmed) {
+  if (!yamlText.value.trim()) {
     preservedExtraLines.value = []
     mode.value = 'simple'
     return
   }
-  const parsed = parseSimpleFromYaml(trimmed, yamlName.value)
+  const parsed = parseSimpleFromYaml(yamlText.value, yamlName.value)
   if (!parsed.form) {
     error.value = tr('当前 YAML 不是 SOCKS5/HTTP 节点或缺少有效服务器与端口，请继续使用 YAML 编辑')
     return
@@ -440,8 +439,9 @@ function requestClose() {
   emit('close')
 }
 
-function confirmDiscard() {
+async function confirmDiscard() {
   discardOpen.value = false
+  await nextTick()
   emit('close')
 }
 

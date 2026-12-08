@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import {
   canScanNativeQr,
@@ -78,8 +78,9 @@ function requestClose() {
   emit('close')
 }
 
-function confirmDiscard() {
+async function confirmDiscard() {
   discardOpen.value = false
+  await nextTick()
   emit('close')
 }
 

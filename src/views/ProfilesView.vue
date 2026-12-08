@@ -633,6 +633,13 @@ function closeEdit() {
   clearEditTracking()
 }
 
+async function discardEditChanges() {
+  if (savingEdit.value) return
+  editDiscardOpen.value = false
+  await nextTick()
+  closeEdit()
+}
+
 function beforeEditClose(): boolean {
   if (savingEdit.value) return false
   if (editDirty.value) {
@@ -2288,7 +2295,7 @@ const showRefreshBanner = computed(() => {
       <p>{{ tr('关闭后，这次对「{0}」的信息修改不会保存。', { 0: editing?.name ?? '' }) }}</p>
       <template #footer>
         <button type="button" class="btn ghost" @click="editDiscardOpen = false">{{ tr('继续编辑') }}</button>
-        <button type="button" class="btn danger" data-testid="discard-profile-edit" @click="closeEdit">{{ tr('放弃修改') }}</button>
+        <button type="button" class="btn danger" data-testid="discard-profile-edit" @click="discardEditChanges">{{ tr('放弃修改') }}</button>
       </template>
     </Modal>
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import type { LandingRule, LandingRuleTarget } from '../lib/types'
@@ -75,8 +75,9 @@ function requestClose() {
   emit('close')
 }
 
-function confirmDiscard() {
+async function confirmDiscard() {
   discardOpen.value = false
+  await nextTick()
   emit('close')
 }
 

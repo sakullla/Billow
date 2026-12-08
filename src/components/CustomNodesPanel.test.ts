@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h, provide } from 'vue'
+import { defineComponent, h, nextTick, provide } from 'vue'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import { CUSTOM_PROFILE_ID } from '../lib/types'
@@ -10,6 +10,7 @@ import ProfilesView from '../views/ProfilesView.vue'
 import ResourcesView from '../views/ResourcesView.vue'
 import RulesView from '../views/RulesView.vue'
 import ConfigViewer from './ConfigViewer.vue'
+import YamlEditor from './YamlEditor.vue'
 
 const cleanups: (() => void)[] = []
 beforeEach(() => {
@@ -1164,5 +1165,124 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="yaml-toolbar-undo"]')).toBeNull()
     await click('[data-testid="yaml-toolbar-wrap"]')
     expect(find('[data-testid="yaml-toolbar-wrap"]').getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('T6: restores focus to trigger element in LIFO order after confirming discard in stacked modals (CustomNodeEdit, CustomNodeImport, LandingRules, ProfilesView edit)', async () => {
+    const { store } = await setupProfiles()
+    const active = store.current.value!
+
+    // 1. CustomNodeEditModal: discard closes child modal before parent modal and restores focus to trigger
+    const manualTrigger = find<HTMLButtonElement>('[data-testid="add-custom-node-manual"]')
+    manualTrigger.focus()
+    expect(document.activeElement).toBe(manualTrigger)
+    manualTrigger.click()
+    await flushPromises()
+    await setInput('[data-testid="custom-node-name"]', 'Unsaved Node')
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    const discardEditBtn = find<HTMLButtonElement>('[data-testid="discard-custom-node-edit"]')
+    discardEditBtn.click()
+    await nextTick()
+    expect(document.querySelector('[data-testid="discard-custom-node-edit"]')).toBeNull()
+    expect(document.querySelector('[data-testid="custom-node-save"]')).not.toBeNull()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="custom-node-save"]')).toBeNull()
+    expect(document.activeElement).toBe(manualTrigger)
+
+    // 2. CustomNodeImportModal: discard closes child modal before parent modal and restores focus to trigger
+    const importTrigger = find<HTMLButtonElement>('[data-testid="add-custom-node-entry"]')
+    importTrigger.focus()
+    expect(document.activeElement).toBe(importTrigger)
+    importTrigger.click()
+    await flushPromises()
+    await setInput('[data-testid="custom-node-import-input"]', 'socks5://1.1.1.1:1080#Temp')
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    const discardImportBtn = find<HTMLButtonElement>('[data-testid="discard-custom-import"]')
+    discardImportBtn.click()
+    await nextTick()
+    expect(document.querySelector('[data-testid="discard-custom-import"]')).toBeNull()
+    expect(document.querySelector('[data-testid="custom-node-import-confirm"]')).not.toBeNull()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="custom-node-import-confirm"]')).toBeNull()
+    expect(document.activeElement).toBe(importTrigger)
+
+    // 3. ProfilesView profile-info edit modal: discard closes child modal before parent modal and restores focus to menu trigger
+    const menuTrigger = find<HTMLButtonElement>(`[data-menu-trigger="${active.id}"]`)
+    menuTrigger.focus()
+    expect(document.activeElement).toBe(menuTrigger)
+    menuTrigger.click()
+    await flushPromises()
+    const editItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes('编辑信息'),
+    )!
+    editItem.click()
+    await flushPromises()
+    await setInput('[data-testid="profile-edit-url"]', 'https://unsaved-change.example.com/sub.yaml')
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    const discardProfileEditBtn = find<HTMLButtonElement>('[data-testid="discard-profile-edit"]')
+    discardProfileEditBtn.click()
+    await nextTick()
+    expect(document.querySelector('[data-testid="discard-profile-edit"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profile-edit-url"]')).not.toBeNull()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="profile-edit-url"]')).toBeNull()
+    expect(document.activeElement).toBe(menuTrigger)
+
+    // 4. LandingRulesModal: add a custom node so the panel & rules button render, then verify discard focus return
+    await finishDemo(store.importCustomNodes('socks5://1.1.1.1:1080#Rule-Node', { kind: 'direct' }))
+    await flushPromises()
+    const rulesTrigger = find<HTMLButtonElement>('[data-testid="open-landing-rules"]')
+    rulesTrigger.focus()
+    expect(document.activeElement).toBe(rulesTrigger)
+    rulesTrigger.click()
+    await flushPromises()
+    await click('[data-testid="landing-preset-ai"]')
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    const discardRulesBtn = find<HTMLButtonElement>('[data-testid="discard-landing-rules"]')
+    discardRulesBtn.click()
+    await nextTick()
+    expect(document.querySelector('[data-testid="discard-landing-rules"]')).toBeNull()
+    expect(document.querySelector('[data-testid="landing-rules-save"]')).not.toBeNull()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="landing-rules-save"]')).toBeNull()
+    expect(document.activeElement).toBe(rulesTrigger)
+  })
+
+  it('T6: preserves clean root indentation when switching a 2-space-indented Clash list snippet from YAML to Quick Form and back', async () => {
+    const { store, wrapper } = await setupProfiles()
+    await click('[data-testid="add-custom-node-manual"]')
+    await click('[data-testid="custom-node-edit-mode"] [data-value="yaml"]')
+    await waitDemo(120)
+
+    const indentedSnippet = [
+      '  - name: Indented-Socks',
+      '    type: socks5',
+      '    server: 198.51.100.40',
+      '    port: 1080',
+      '    ip-version: ipv4',
+      '    ws-opts:',
+      '      path: /ws',
+    ].join('\n')
+
+    const editor = wrapper.findComponent(YamlEditor)
+    expect(editor.exists()).toBe(true)
+    editor.vm.$emit('update:modelValue', indentedSnippet)
+    await flushPromises()
+
+    const saveSpy = vi.spyOn(store, 'saveCustomNode')
+    await click('[data-testid="custom-node-edit-mode"] [data-value="simple"]')
+    expect(find<HTMLInputElement>('[data-testid="custom-node-server"]').value).toBe('198.51.100.40')
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+    const submittedYaml = saveSpy.mock.calls.at(-1)?.[0]?.raw_yaml ?? ''
+    const submittedLines = submittedYaml.split('\n')
+    expect(submittedLines).toContain('ip-version: ipv4')
+    expect(submittedLines).toContain('ws-opts:')
+    expect(submittedLines).toContain('  path: /ws')
+    expect(submittedLines.some((line) => line.startsWith('  ip-version:'))).toBe(false)
+    saveSpy.mockRestore()
   })
 })
