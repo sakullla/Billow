@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, Teleport, Transition, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -25,6 +25,8 @@ import {
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
+import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
+import { registerLayer } from '../lib/ui/focus'
 import { useVirtualList } from '../lib/ui/virtual'
 import type { ClosedConnectionRow, ConnectionRow } from '../lib/types'
 
@@ -66,8 +68,124 @@ const AGG_CLOSED_SORTS: { id: AggregateSortKey; label: string }[] = [
 ]
 
 const TABLE_ROW = 40
-const CARD_ROW = 124
+const CARD_ROW = 132
+const CARD_GAP = 8
+const AGG_CARD_ROW = 88
 const CONN_FILTERS_OPEN_KEY = 'billow:conn-filters-open'
+
+const ConnectionDetailShell = defineComponent({
+  name: 'ConnectionDetailShell',
+  props: {
+    open: { type: Boolean, required: true },
+    compact: { type: Boolean, default: false },
+    title: { type: String, required: true },
+    subtitle: { type: String, default: '' },
+    canPrev: { type: Boolean, default: false },
+    canNext: { type: Boolean, default: false },
+    positionLabel: { type: String, default: '' },
+  },
+  emits: ['close', 'prev', 'next', 'keydown'],
+  setup(shellProps, { emit, slots }) {
+    return () => {
+      if (shellProps.compact) {
+        return h(
+          Modal,
+          {
+            open: shellProps.open,
+            title: shellProps.title,
+            subtitle: shellProps.subtitle || undefined,
+            onClose: () => emit('close'),
+          },
+          slots,
+        )
+      }
+      return h(Teleport, { to: 'body' }, [
+        h(Transition, { name: 'conn-inspector-slide', appear: true }, () =>
+          shellProps.open
+            ? h(
+                'div',
+                {
+                  class: 'conn-inspector-layer',
+                  'data-testid': 'connection-inspector',
+                },
+                [
+                  h(
+                    'aside',
+                    {
+                      class: 'modal conn-inspector-panel',
+                      role: 'complementary',
+                      'aria-label': shellProps.title,
+                      tabindex: '-1',
+                      onKeydown: (event: KeyboardEvent) => emit('keydown', event),
+                    },
+                    [
+                      h('header', { class: 'modal-head conn-inspector-head' }, [
+                        h('div', { class: 'conn-inspector-title' }, [
+                          h('h2', null, shellProps.title),
+                          shellProps.subtitle
+                            ? h('p', { class: 'muted small ellipsis', title: shellProps.subtitle }, shellProps.subtitle)
+                            : null,
+                        ]),
+                        h('div', { class: 'conn-inspector-nav' }, [
+                          shellProps.positionLabel
+                            ? h(
+                                'span',
+                                { class: 'muted small mono conn-inspector-pos', 'data-testid': 'inspector-position' },
+                                shellProps.positionLabel,
+                              )
+                            : null,
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              class: 'icon-btn sm',
+                              disabled: !shellProps.canPrev,
+                              'aria-label': tr('上一条连接'),
+                              title: tr('上一条连接 (↑)'),
+                              'data-testid': 'inspector-prev',
+                              onClick: () => emit('prev'),
+                            },
+                            [h(Icon, { name: 'up', size: 14 })],
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              class: 'icon-btn sm',
+                              disabled: !shellProps.canNext,
+                              'aria-label': tr('下一条连接'),
+                              title: tr('下一条连接 (↓)'),
+                              'data-testid': 'inspector-next',
+                              onClick: () => emit('next'),
+                            },
+                            [h(Icon, { name: 'down', size: 14 })],
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              class: 'icon-btn sm',
+                              'aria-label': tr('关闭'),
+                              title: tr('关闭 (Esc)'),
+                              'data-testid': 'inspector-close',
+                              onClick: () => emit('close'),
+                            },
+                            [h(Icon, { name: 'x', size: 16 })],
+                          ),
+                        ]),
+                      ]),
+                      h('div', { class: 'modal-body' }, slots.default ? slots.default() : []),
+                      slots.footer ? h('footer', { class: 'modal-foot' }, slots.footer()) : null,
+                    ],
+                  ),
+                ],
+              )
+            : null,
+        ),
+      ])
+    }
+  },
+})
 
 function readConnFiltersOpen(): boolean {
   try {
@@ -90,7 +208,7 @@ const connCols = useColumnResize('connections', [
   { id: 'process', defaultWidth: 96, minWidth: 68, maxWidth: 360 },
   { id: 'rule', defaultWidth: 142, minWidth: 84, maxWidth: 480 },
   { id: 'chain', defaultWidth: 192, minWidth: 110, maxWidth: 640 },
-  { id: 'speed', defaultWidth: 88, minWidth: 70, maxWidth: 200 },
+  { id: 'speed', defaultWidth: 104, minWidth: 76, maxWidth: 220 },
   { id: 'download', defaultWidth: 74, minWidth: 60, maxWidth: 180 },
   { id: 'upload', defaultWidth: 74, minWidth: 60, maxWidth: 180 },
   { id: 'time', defaultWidth: 64, minWidth: 54, maxWidth: 180 },
@@ -213,6 +331,7 @@ const paused = ref(false)
 const pausedAt = ref<number | null>(null)
 const frozenRows = shallowRef<ConnectionRow[]>([])
 const frozenIds = shallowRef(new Set<string>())
+const frozenRates = shallowRef(new Map<string, { up: number; down: number }>())
 const frozenTotal = ref(0)
 const frozenUp = ref<number | null>(null)
 const frozenDown = ref<number | null>(null)
@@ -223,13 +342,21 @@ const selectedAt = ref(Date.now())
 const detailFromClosed = ref(false)
 const rulePolicy = ref('DIRECT')
 const confirmAll = ref(false)
+const confirmClearClosed = ref(false)
 /** Rows chosen when the close confirmation opened: `null` means every active connection (R30). */
 const confirmIds = ref<string[] | null>(null)
 const confirmCount = ref(0)
+const confirmGroupLabel = ref<string | null>(null)
 const returnNotice = ref<string | null>(null)
 let restoringContext = false
 const rates = shallowRef(new Map<string, { up: number; down: number }>())
 let previous = new Map<string, { upload: number; download: number; at: number }>()
+const hoverHold = ref(false)
+const hoverOrder = shallowRef<string[]>([])
+const aggHoverHold = ref(false)
+const aggHoverOrder = shallowRef<string[]>([])
+const armedCloseId = ref<string | null>(null)
+let armedCloseTimer: ReturnType<typeof setTimeout> | null = null
 
 const idOf = (row: ConnectionRow) => row.id || `${row.host}|${row.source}|${row.start}`
 const closedRows = computed(() => store.closedConnections.value)
@@ -293,11 +420,27 @@ watch(
   { immediate: true },
 )
 
-const rateOf = (row: ConnectionRow) => rates.value.get(idOf(row)) ?? { up: 0, down: 0 }
+const rateOf = (row: ConnectionRow) =>
+  (paused.value && tab.value === 'active' ? frozenRates.value : rates.value).get(idOf(row)) ?? { up: 0, down: 0 }
+
+function clearArmedClose() {
+  if (armedCloseTimer !== null) {
+    clearTimeout(armedCloseTimer)
+    armedCloseTimer = null
+  }
+  armedCloseId.value = null
+  if (!hoverHold.value) hoverOrder.value = []
+}
 
 function pause() {
+  clearArmedClose()
+  hoverHold.value = false
+  hoverOrder.value = []
+  aggHoverHold.value = false
+  aggHoverOrder.value = []
   frozenRows.value = snap.value.connections
   frozenIds.value = new Set(snap.value.connections.map(idOf))
+  frozenRates.value = new Map(rates.value)
   frozenTotal.value = snap.value.connection_total || snap.value.connections.length
   frozenUp.value = snap.value.upload_total
   frozenDown.value = snap.value.download_total
@@ -306,10 +449,16 @@ function pause() {
 }
 
 function resume() {
+  clearArmedClose()
+  hoverHold.value = false
+  hoverOrder.value = []
+  aggHoverHold.value = false
+  aggHoverOrder.value = []
   paused.value = false
   pausedAt.value = null
   frozenRows.value = []
   frozenIds.value = new Set()
+  frozenRates.value = new Map()
 }
 
 function togglePause() {
@@ -453,7 +602,7 @@ const isFiltered = computed(
   () => Boolean(query.value.trim()) || routeFilter.value !== 'all' || hasQuickFilter.value,
 )
 
-const rows = computed(() => {
+const sortedRows = computed(() => {
   const tokens = queryTokens.value
   const route = routeFilter.value
   const protocol = protocolFilter.value
@@ -510,12 +659,43 @@ const rows = computed(() => {
   return list
 })
 
+/** Freeze row order while hovering on desktop or while a close button is armed so rows never jump under the pointer. */
+const rows = computed(() => {
+  const list = sortedRows.value
+  if (tab.value !== 'active' || paused.value) return list
+  if (!hoverHold.value && armedCloseId.value === null) return list
+  const held = hoverOrder.value
+  if (!held.length) return list
+  const rank = new Map<string, number>()
+  for (let i = 0; i < held.length; i += 1) rank.set(held[i]!, i)
+  return [...list].sort((a, b) => {
+    const ra = rank.get(idOf(a))
+    const rb = rank.get(idOf(b))
+    if (ra !== undefined && rb !== undefined) return ra - rb
+    if (ra !== undefined) return -1
+    if (rb !== undefined) return 1
+    return 0
+  })
+})
+
+function onTablePointerEnter(event: PointerEvent) {
+  if (event.pointerType === 'touch' || coarsePointer() || tab.value !== 'active' || paused.value) return
+  if (!hoverHold.value) hoverOrder.value = sortedRows.value.map(idOf)
+  hoverHold.value = true
+}
+
+function onTablePointerLeave() {
+  hoverHold.value = false
+  if (armedCloseId.value === null) hoverOrder.value = []
+}
+
 interface AggregatedConnectionRow {
   key: string
   label: string
   filterValue: string
   unknown: boolean
   hasHost: boolean
+  rowIds: string[]
   count: number
   speedDown: number
   speedUp: number
@@ -525,12 +705,12 @@ interface AggregatedConnectionRow {
   total: number
 }
 
-const aggregatedRows = computed<AggregatedConnectionRow[]>(() => {
+const sortedAggregatedRows = computed<AggregatedConnectionRow[]>(() => {
   const mode = viewMode.value
   if (mode === 'details') return []
   const buckets = new Map<string, AggregatedConnectionRow>()
   const isActive = tab.value === 'active'
-  for (const row of rows.value) {
+  for (const row of sortedRows.value) {
     let key: string
     let label: string
     let filterValue: string
@@ -559,6 +739,7 @@ const aggregatedRows = computed<AggregatedConnectionRow[]>(() => {
         filterValue,
         unknown,
         hasHost,
+        rowIds: [],
         count: 0,
         speedDown: 0,
         speedUp: 0,
@@ -570,6 +751,7 @@ const aggregatedRows = computed<AggregatedConnectionRow[]>(() => {
       buckets.set(key, bucket)
     }
     bucket.count += 1
+    if (isActive && row.id) bucket.rowIds.push(row.id)
     bucket.download += row.download
     bucket.upload += row.upload
     bucket.total += row.download + row.upload
@@ -607,6 +789,34 @@ const aggregatedRows = computed<AggregatedConnectionRow[]>(() => {
   return list
 })
 
+const aggregatedRows = computed<AggregatedConnectionRow[]>(() => {
+  const list = sortedAggregatedRows.value
+  if (tab.value !== 'active' || paused.value || !aggHoverHold.value) return list
+  const held = aggHoverOrder.value
+  if (!held.length) return list
+  const rank = new Map<string, number>()
+  for (let i = 0; i < held.length; i += 1) rank.set(held[i]!, i)
+  return [...list].sort((a, b) => {
+    const ra = rank.get(a.key)
+    const rb = rank.get(b.key)
+    if (ra !== undefined && rb !== undefined) return ra - rb
+    if (ra !== undefined) return -1
+    if (rb !== undefined) return 1
+    return 0
+  })
+})
+
+function onAggPointerEnter(event: PointerEvent) {
+  if (event.pointerType === 'touch' || coarsePointer() || tab.value !== 'active' || paused.value) return
+  if (!aggHoverHold.value) aggHoverOrder.value = sortedAggregatedRows.value.map((item) => item.key)
+  aggHoverHold.value = true
+}
+
+function onAggPointerLeave() {
+  aggHoverHold.value = false
+  aggHoverOrder.value = []
+}
+
 function selectAggregate(item: AggregatedConnectionRow) {
   const mode = viewMode.value
   viewMode.value = 'details'
@@ -627,32 +837,102 @@ function selectAggregate(item: AggregatedConnectionRow) {
   }
 }
 
-function aggSpeedDisplay(item: AggregatedConnectionRow): { text: string; idle: boolean; upOnly: boolean; title: string } {
-  if (item.speedTotal < 1) {
-    return { text: '—', idle: true, upOnly: false, title: tr('当前无活动传输') }
+interface SpeedPresentation {
+  idle: boolean
+  hasDown: boolean
+  hasUp: boolean
+  downText: string
+  upText: string
+  title: string
+}
+
+function formatBidirectionalSpeed(down: number, up: number): SpeedPresentation {
+  const hasDown = down >= 1
+  const hasUp = up >= 1
+  if (!hasDown && !hasUp) {
+    return { idle: true, hasDown: false, hasUp: false, downText: '', upText: '', title: tr('当前无活动传输') }
   }
-  if (item.speedDown < 1 && item.speedUp >= 1) {
-    return {
-      text: `↑ ${formatSpeed(item.speedUp)}`,
-      idle: false,
-      upOnly: true,
-      title: tr('上传 {0} · 下载 {1}', { 0: formatSpeed(item.speedUp), 1: formatSpeed(item.speedDown) }),
-    }
-  }
-  return {
-    text: formatSpeed(item.speedDown),
-    idle: false,
-    upOnly: false,
-    title: item.speedUp >= 1 ? tr('下载 {0} · 上传 {1}', { 0: formatSpeed(item.speedDown), 1: formatSpeed(item.speedUp) }) : tr('下载 {0}', { 0: formatSpeed(item.speedDown) }),
-  }
+  const downText = hasDown ? formatSpeed(down) : ''
+  const upText = hasUp ? formatSpeed(up) : ''
+  const title =
+    hasDown && hasUp
+      ? tr('下载 {0} · 上传 {1}', { 0: downText, 1: upText })
+      : hasDown
+        ? tr('下载 {0}', { 0: downText })
+        : tr('上传 {0}', { 0: upText })
+  return { idle: false, hasDown, hasUp, downText, upText, title }
+}
+
+function aggSpeedDisplay(item: AggregatedConnectionRow): SpeedPresentation {
+  return formatBidirectionalSpeed(item.speedDown, item.speedUp)
 }
 
 const tableScroll = ref<HTMLElement | null>(null)
 const cardScroll = ref<HTMLElement | null>(null)
+const aggTableScroll = ref<HTMLElement | null>(null)
+const aggCardScroll = ref<HTMLElement | null>(null)
 const table = useVirtualList(computed(() => rows.value.length), TABLE_ROW, 6)
-const cards = useVirtualList(computed(() => rows.value.length), CARD_ROW, 4)
+const cards = useDynamicVirtualList(
+  computed(() => rows.value.length),
+  {
+    estimateHeight: CARD_ROW,
+    overscan: 4,
+    keyOf: (index) => {
+      const row = rows.value[index]
+      return row ? `${idOf(row)}:${row.closed_at_ms ?? ''}` : index
+    },
+  },
+)
+const aggTable = useVirtualList(computed(() => aggregatedRows.value.length), TABLE_ROW, 6)
+const aggCards = useVirtualList(computed(() => aggregatedRows.value.length), AGG_CARD_ROW, 4)
 const tableRows = computed(() => rows.value.slice(table.window.value.start, table.window.value.end))
 const cardRows = computed(() => rows.value.slice(cards.window.value.start, cards.window.value.end))
+const visibleAggTableRows = computed(() =>
+  aggregatedRows.value.slice(aggTable.window.value.start, aggTable.window.value.end),
+)
+const visibleAggCardRows = computed(() =>
+  aggregatedRows.value.slice(aggCards.window.value.start, aggCards.window.value.end),
+)
+
+const cardElByKey = new Map<string, HTMLElement>()
+const cardIndexByEl = new WeakMap<Element, number>()
+let cardObserver: ResizeObserver | null = null
+
+if (typeof ResizeObserver !== 'undefined') {
+  cardObserver = new ResizeObserver((observed) => {
+    const el = cardScroll.value
+    const updates: DynamicHeightUpdate[] = []
+    for (const item of observed) {
+      const idx = cardIndexByEl.get(item.target)
+      if (idx === undefined) continue
+      const h = item.borderBoxSize?.[0]?.blockSize || item.contentRect.height || (item.target as HTMLElement).offsetHeight
+      if (h > 0) updates.push({ index: idx, height: h + CARD_GAP })
+    }
+    if (updates.length) cards.setItemHeights(updates, el, { follow: false })
+  })
+}
+
+function bindCardRow(key: string, index: number, el: unknown) {
+  if (el instanceof HTMLElement) {
+    const prev = cardElByKey.get(key)
+    if (prev && prev !== el) {
+      cardObserver?.unobserve(prev)
+      cardIndexByEl.delete(prev)
+    }
+    cardElByKey.set(key, el)
+    cardIndexByEl.set(el, index)
+    cardObserver?.observe(el)
+    const measured = el.getBoundingClientRect().height || el.offsetHeight
+    if (measured > 0) cards.setItemHeight(index, measured + CARD_GAP, cardScroll.value, { follow: false })
+  } else {
+    const prev = cardElByKey.get(key)
+    if (prev) {
+      cardObserver?.unobserve(prev)
+      cardIndexByEl.delete(prev)
+      cardElByKey.delete(key)
+    }
+  }
+}
 
 function coarsePointer(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true
@@ -823,8 +1103,64 @@ async function restoreReturnContext() {
   }
 }
 
+let releaseInspectorLayer: (() => void) | null = null
+
+function onInspectorGlobalKeydown(event: KeyboardEvent) {
+  if (props.compact || selecting.value === null) return
+  if (confirmAll.value || confirmClearClosed.value || ctxMenu.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeDetail()
+    return
+  }
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="menuitem"]')) {
+    return
+  }
+  event.preventDefault()
+  stepSelection(event.key === 'ArrowDown' ? 1 : -1)
+}
+
+function syncInspectorLayer() {
+  const active = !props.compact && selecting.value !== null
+  if (active && !releaseInspectorLayer) {
+    releaseInspectorLayer = registerLayer(() => closeDetail())
+    document.addEventListener('keydown', onInspectorGlobalKeydown)
+    if (!coarsePointer()) {
+      void nextTick(() => {
+        if (props.compact || selecting.value === null) return
+        const panel = document.querySelector<HTMLElement>('.conn-inspector-panel')
+        if (panel && !panel.contains(document.activeElement)) {
+          panel.focus({ preventScroll: true })
+        }
+      })
+    }
+  } else if (!active && releaseInspectorLayer) {
+    releaseInspectorLayer()
+    releaseInspectorLayer = null
+    document.removeEventListener('keydown', onInspectorGlobalKeydown)
+  }
+}
+
+watch([() => props.compact, selecting], syncInspectorLayer, { flush: 'post' })
+
 onMounted(() => {
   void nextTick(() => restoreReturnContext())
+  syncInspectorLayer()
+})
+
+onBeforeUnmount(() => {
+  clearArmedClose()
+  cardObserver?.disconnect()
+  cardObserver = null
+  cardElByKey.clear()
+  if (releaseInspectorLayer) {
+    releaseInspectorLayer()
+    releaseInspectorLayer = null
+  }
+  document.removeEventListener('keydown', onInspectorGlobalKeydown)
 })
 
 watch(
@@ -838,12 +1174,22 @@ watch(
 // or window index; a filter, sort or tab change returns to the first row (R31).
 watch(tableScroll, (el) => table.measure(el))
 watch(cardScroll, (el) => cards.measure(el))
-watch([query, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, sortKey, sortDir, tab], () => {
-  if (restoringContext) return
-  returnNotice.value = null
-  table.reset(tableScroll.value)
-  cards.reset(cardScroll.value)
-})
+watch(aggTableScroll, (el) => aggTable.measure(el))
+watch(aggCardScroll, (el) => aggCards.measure(el))
+watch(
+  [query, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, sortKey, sortDir, aggSortKey, aggSortDir, tab, viewMode],
+  () => {
+    clearArmedClose()
+    hoverOrder.value = []
+    aggHoverOrder.value = []
+    if (restoringContext) return
+    returnNotice.value = null
+    table.reset(tableScroll.value)
+    cards.reset(cardScroll.value)
+    aggTable.reset(aggTableScroll.value)
+    aggCards.reset(aggCardScroll.value)
+  },
+)
 
 // Totals and the count stay frozen with the list; only the live source moves.
 const displayTotal = computed(() =>
@@ -919,6 +1265,7 @@ const ctxMenu = ref<{
   y: number
   items: MenuItem[]
   row?: ConnectionRow & { closed_at_ms?: number }
+  agg?: AggregatedConnectionRow
   trigger?: HTMLElement | null
 } | null>(null)
 
@@ -992,11 +1339,63 @@ const generatedRules = computed(() =>
   detailSource.value ? connectionRules(detailSource.value, rulePolicy.value) : [],
 )
 
-const detailDestIp = computed(() => {
-  const dest = detailSource.value?.destination ?? ''
-  const info = extractEndpointIp(dest)
-  return info && !isFakeIp(info.ip) ? info.ip : ''
+function isDomainHost(raw: string): boolean {
+  const cleaned = raw.trim().replace(/:\d+$/, '')
+  if (!cleaned || cleaned.includes(':')) return false
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned)) return false
+  return cleaned.includes('.')
+}
+
+function dnsDomainOf(row: ConnectionRow): string | null {
+  const host = (row.host || '').trim().replace(/:\d+$/, '')
+  return isDomainHost(host) ? host : null
+}
+
+const detailDnsDomain = computed(() => (detailSource.value ? dnsDomainOf(detailSource.value) : null))
+
+const selectedIndex = computed(() => {
+  if (selecting.value === null) return -1
+  return rows.value.findIndex((row) => idOf(row) === selecting.value)
 })
+
+const inspectorCanPrev = computed(() => selectedIndex.value > 0)
+const inspectorCanNext = computed(() => selectedIndex.value >= 0 && selectedIndex.value < rows.value.length - 1)
+const inspectorPositionLabel = computed(() =>
+  selectedIndex.value >= 0 && rows.value.length > 0 ? `${selectedIndex.value + 1} / ${rows.value.length}` : '',
+)
+
+function stepSelection(delta: -1 | 1) {
+  const list = rows.value
+  if (!list.length) return
+  const current = selectedIndex.value
+  const nextIndex =
+    current < 0 ? (delta > 0 ? 0 : list.length - 1) : Math.max(0, Math.min(list.length - 1, current + delta))
+  if (nextIndex === current && current >= 0) return
+  const target = list[nextIndex]
+  if (!target) return
+  openDetail(target)
+  const scroller = tableScroll.value
+  if (scroller && !props.compact) {
+    const rowTop = nextIndex * TABLE_ROW
+    const rowBottom = rowTop + TABLE_ROW
+    const vp = scroller.clientHeight || 600
+    if (rowTop < scroller.scrollTop) {
+      scroller.scrollTop = rowTop
+      table.measure(scroller)
+    } else if (rowBottom > scroller.scrollTop + vp) {
+      scroller.scrollTop = Math.max(0, rowBottom - vp)
+      table.measure(scroller)
+    }
+  }
+}
+
+function onInspectorKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeDetail()
+  }
+}
 
 const detailIsFakeIp = computed(() => {
   const dest = detailSource.value?.destination ?? ''
@@ -1047,7 +1446,9 @@ interface DetailStat {
 const detailStats = computed<DetailStat[]>(() => {
   const row = detailSource.value
   if (!row) return []
-  const endAt = detailRow.value ? Date.now() : (selectedLast.value?.closed_at_ms ?? selectedAt.value)
+  const endAt = detailRow.value
+    ? (paused.value && pausedAt.value && tab.value === 'active' ? pausedAt.value : Date.now())
+    : (selectedLast.value?.closed_at_ms ?? selectedAt.value)
   const liveRate = detailRow.value ? rateOf(detailRow.value) : null
   return [
     {
@@ -1134,7 +1535,9 @@ function closeDetail(restoreFocus = true) {
 async function copySummary() {
   const row = detailSource.value
   if (!row) return
-  const at = detailRow.value ? Date.now() : (selectedLast.value?.closed_at_ms ?? selectedAt.value)
+  const at = detailRow.value
+    ? (paused.value && pausedAt.value && tab.value === 'active' ? pausedAt.value : Date.now())
+    : (selectedLast.value?.closed_at_ms ?? selectedAt.value)
   const text = [
     tr('主机: {0}', { 0: row.host }),
     row.destination ? tr('目标地址: {0}', { 0: row.destination }) : '',
@@ -1164,7 +1567,43 @@ function writeRuleToOverride(rule: string) {
 }
 
 async function closeOne(row: ConnectionRow) {
-  await store.closeConnection(row.id)
+  clearArmedClose()
+  const result = await store.closeConnection(row.id)
+  if (result && paused.value) {
+    const key = idOf(row)
+    const stillLive = result.connections.some((item) => idOf(item) === key || (row.id && item.id === row.id))
+    if (!stillLive) {
+      const before = frozenRows.value.length
+      frozenRows.value = frozenRows.value.filter((item) => idOf(item) !== key && (!row.id || item.id !== row.id))
+      const nextIds = new Set(frozenIds.value)
+      nextIds.delete(key)
+      frozenIds.value = nextIds
+      if (frozenRows.value.length < before && frozenTotal.value > 0) {
+        frozenTotal.value = Math.max(frozenRows.value.length, frozenTotal.value - 1)
+      }
+      const nextRates = new Map(frozenRates.value)
+      nextRates.delete(key)
+      frozenRates.value = nextRates
+    }
+  }
+}
+
+function onInlineCloseClick(row: ConnectionRow) {
+  const key = idOf(row)
+  if (armedCloseId.value === key) {
+    void closeOne(row)
+    return
+  }
+  if (!hoverHold.value && tab.value === 'active' && !paused.value) {
+    hoverOrder.value = rows.value.map(idOf)
+  }
+  armedCloseId.value = key
+  if (armedCloseTimer !== null) clearTimeout(armedCloseTimer)
+  armedCloseTimer = setTimeout(() => {
+    armedCloseTimer = null
+    armedCloseId.value = null
+    if (!hoverHold.value) hoverOrder.value = []
+  }, 3000)
 }
 
 /** Without a search or route filter this closes everything; otherwise only the listed rows. */
@@ -1175,19 +1614,50 @@ function askCloseAll() {
   if (ids && !ids.length) return
   confirmIds.value = ids
   confirmCount.value = ids ? ids.length : Math.max(displayTotal.value, rows.value.length)
+  confirmGroupLabel.value = null
+  confirmAll.value = true
+}
+
+function askCloseAggregate(item: AggregatedConnectionRow) {
+  if (tab.value !== 'active' || !item.rowIds.length) return
+  confirmIds.value = [...item.rowIds]
+  confirmCount.value = item.rowIds.length
+  confirmGroupLabel.value = item.label
   confirmAll.value = true
 }
 
 async function disconnectAll() {
   confirmAll.value = false
+  confirmGroupLabel.value = null
+  clearArmedClose()
   const ids = confirmIds.value
   const result = await store.closeConnections(ids)
   if (result && paused.value) {
     // A paused list keeps its frozen rows; drop the ones the kernel was asked to close.
     const closed = ids ? new Set(ids) : null
     const live = new Set(result.connections.map((row) => idOf(row)))
-    frozenRows.value = frozenRows.value.filter((row) => (closed ? !closed.has(row.id) || live.has(idOf(row)) : live.has(idOf(row))))
+    const before = frozenRows.value.length
+    const nextRows = frozenRows.value.filter((row) =>
+      closed ? !closed.has(row.id) || live.has(idOf(row)) : live.has(idOf(row)),
+    )
+    const removed = before - nextRows.length
+    frozenRows.value = nextRows
+    frozenIds.value = new Set(nextRows.map(idOf))
+    if (removed > 0) {
+      frozenTotal.value = Math.max(nextRows.length, frozenTotal.value - removed)
+      const nextRates = new Map<string, { up: number; down: number }>()
+      for (const row of nextRows) {
+        const rate = frozenRates.value.get(idOf(row))
+        if (rate) nextRates.set(idOf(row), rate)
+      }
+      frozenRates.value = nextRates
+    }
   }
+}
+
+function confirmClearClosedAction() {
+  confirmClearClosed.value = false
+  store.clearClosedConnections()
 }
 
 function resetFilters() {
@@ -1219,6 +1689,7 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
   const entry = entryGroupOf(row)
   const rset = ruleSetOf(row)
   const directRule = connectionRules(row, 'DIRECT')[0]
+  const dnsDomain = dnsDomainOf(row)
   const items: MenuItem[] = [
     { id: 'detail', get label() { return tr('查看连接详情') }, icon: 'info' },
     { id: 'copy-host', get label() { return tr('复制目标主机') }, icon: 'copy' },
@@ -1234,6 +1705,10 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
   if (row.host || row.destination) {
     items.push({ id: 'match-rule', get label() { return tr('前往规则页匹配核验') }, icon: 'route' })
   }
+  if (dnsDomain) {
+    items.push({ id: 'dns-query', label: tr('DNS 查询「{0}」', { 0: dnsDomain }), icon: 'locate' })
+  }
+  items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity' })
   if (entry) items.push({ id: 'open-group', label: tr('前往「{0}」', { 0: entry }), icon: 'globe' })
   if (rset) items.push({ id: 'open-ruleset', label: tr('查看规则集「{0}」', { 0: rset }), icon: 'database' })
   if (directRule) {
@@ -1248,10 +1723,35 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
   return items
 }
 
+function buildAggActions(item: AggregatedConnectionRow): MenuItem[] {
+  const items: MenuItem[] = [
+    { id: 'agg-detail', get label() { return tr('查看明细') }, icon: 'list' },
+  ]
+  if (viewMode.value === 'domain' && item.hasHost && isDomainHost(item.label)) {
+    items.push({ id: 'agg-dns', label: tr('DNS 查询「{0}」', { 0: item.label }), icon: 'locate' })
+  }
+  items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity' })
+  if (tab.value === 'active' && item.rowIds.length) {
+    items.push({
+      id: 'agg-close',
+      label: tr('断开该组 {0} 条连接', { 0: item.rowIds.length }),
+      icon: 'x',
+      danger: true,
+    })
+  }
+  return items
+}
+
 function openRowMenu(row: ConnectionRow & { closed_at_ms?: number }, event: MouseEvent) {
   if (props.compact) return
   event.preventDefault()
   ctxMenu.value = { x: event.clientX, y: event.clientY, items: buildRowActions(row), row }
+}
+
+function openAggMenu(item: AggregatedConnectionRow, event: MouseEvent) {
+  if (props.compact) return
+  event.preventDefault()
+  ctxMenu.value = { x: event.clientX, y: event.clientY, items: buildAggActions(item), agg: item }
 }
 
 function openCardMenu(row: ConnectionRow & { closed_at_ms?: number }, event: MouseEvent) {
@@ -1274,9 +1774,20 @@ function closeContextMenu(restoreFocus = true) {
 
 function onContextSelect(item: MenuItem) {
   const row = ctxMenu.value?.row
+  const agg = ctxMenu.value?.agg
   ctxMenu.value = null
   if (item.id === 'reset-cols') {
     connCols.resetAll()
+    return
+  }
+  if (item.id === 'traffic-stats') {
+    store.openTrafficStats()
+    return
+  }
+  if (agg) {
+    if (item.id === 'agg-detail') selectAggregate(agg)
+    else if (item.id === 'agg-dns') store.openDnsQuery(agg.label)
+    else if (item.id === 'agg-close') askCloseAggregate(agg)
     return
   }
   if (!row) return
@@ -1286,6 +1797,7 @@ function onContextSelect(item: MenuItem) {
   else if (item.id === 'filter-host') filterBy(row.host)
   else if (item.id === 'filter-process') filterBy(row.process)
   else if (item.id === 'match-rule') openConnectionRuleMatch(row, false)
+  else if (item.id === 'dns-query') store.openDnsQuery(dnsDomainOf(row) ?? undefined)
   else if (item.id === 'open-group') {
     const entry = entryGroupOf(row)
     if (entry) {
@@ -1304,33 +1816,20 @@ function onContextSelect(item: MenuItem) {
 }
 
 function rowDuration(row: ConnectionRow & { closed_at_ms?: number }): string {
-  return row.closed_at_ms ? formatDuration(row.start, row.closed_at_ms) : formatDuration(row.start)
+  if (row.closed_at_ms) return formatDuration(row.start, row.closed_at_ms)
+  if (paused.value && pausedAt.value && tab.value === 'active') {
+    return formatDuration(row.start, pausedAt.value)
+  }
+  return formatDuration(row.start)
 }
 
 function closedTimeText(row: ConnectionRow & { closed_at_ms?: number }): string {
   return row.closed_at_ms ? formatClock((row as ClosedConnectionRow).closed_at_ms) : '—'
 }
 
-function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly: boolean; title: string } {
+function speedDisplay(row: ConnectionRow): SpeedPresentation {
   const r = rateOf(row)
-  const total = r.down + r.up
-  if (total < 1) {
-    return { text: '—', idle: true, upOnly: false, title: tr('当前无活动传输') }
-  }
-  if (r.down < 1 && r.up >= 1) {
-    return {
-      text: `↑ ${formatSpeed(r.up)}`,
-      idle: false,
-      upOnly: true,
-      title: tr('上传 {0} · 下载 {1}', { 0: formatSpeed(r.up), 1: formatSpeed(r.down) }),
-    }
-  }
-  return {
-    text: formatSpeed(r.down),
-    idle: false,
-    upOnly: false,
-    title: r.up >= 1 ? tr('下载 {0} · 上传 {1}', { 0: formatSpeed(r.down), 1: formatSpeed(r.up) }) : tr('下载 {0}', { 0: formatSpeed(r.down) }),
-  }
+  return formatBidirectionalSpeed(r.down, r.up)
 }
 </script>
 
@@ -1373,7 +1872,7 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
             class="btn ghost sm"
             :disabled="!closedRows.length"
             data-testid="clear-closed-connections"
-            @click="store.clearClosedConnections()"
+            @click="confirmClearClosed = true"
           >
             <Icon name="trash" :size="14" />{{ tr('清空记录') }} </button>
         </template>
@@ -1402,18 +1901,23 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
       </div>
     </header>
 
-    <details v-if="snap.smart_events.length" class="small" data-testid="smart-route-events">
-      <summary>{{ tr('近期 Smart 诊断') }} ({{ snap.smart_events.length }})</summary>
-      <ul>
-        <li v-for="(event, index) in snap.smart_events" :key="index">
-          <time>{{ formatClock(event.time_ms) }}</time>
-          {{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}
-          <span v-if="event.count > 1">× {{ event.count }}</span>
+    <details v-if="snap.smart_events.length" class="card smart-events-card small" data-testid="smart-route-events">
+      <summary class="smart-events-summary">
+        <Icon name="sparkles" :size="14" class="smart-events-icon" />
+        <span class="smart-events-title">{{ tr('近期 Smart 诊断') }}</span>
+        <span class="tag sm mono">{{ snap.smart_events.length }}</span>
+        <Icon name="chevron-right" :size="14" class="smart-events-chevron muted" />
+      </summary>
+      <ul class="smart-events-list">
+        <li v-for="(event, index) in snap.smart_events" :key="index" class="smart-event-item">
+          <time class="smart-event-time mono">{{ formatClock(event.time_ms) }}</time>
+          <span class="smart-event-text grow">{{ [event.group, event.member, smartDecisionLabel(event.reason, 'reason'), smartDecisionLabel(event.phase, 'phase')].filter(Boolean).join(' · ') }}</span>
+          <span v-if="event.count > 1" class="tag sm mono smart-event-count">× {{ event.count }}</span>
         </li>
       </ul>
     </details>
 
-    <div v-if="showToolbar" class="toolbar conn-toolbar" data-testid="connection-toolbar">
+    <div v-if="showToolbar" class="toolbar conn-toolbar" :class="{ 'is-compact': compact }" data-testid="connection-toolbar">
       <Segmented
         :model-value="tab"
         :options="tabOptions"
@@ -1452,6 +1956,7 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
       </div>
       <Segmented
         v-model="routeFilter"
+        class="conn-route-filter"
         :options="routeOptions"
         size="sm"
         :label="tr('出站分流筛选')"
@@ -1692,13 +2197,28 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
       </template>
     </EmptyState>
 
-    <div
-      v-else-if="viewMode !== 'details' && !compact"
-      class="card table-card conn-table conn-agg-table"
-      :class="{ paused: paused && tab === 'active' }"
-      data-testid="connection-aggregate-table"
-    >
-      <table class="table">
+    <template v-else>
+      <div
+        v-if="viewMode !== 'details' && hiddenRows > 0"
+        class="banner info small conn-agg-slice-notice"
+        role="status"
+        data-testid="aggregate-slice-notice"
+      >
+        <Icon name="info" :size="14" />
+        <span class="grow">{{ tr('当前聚合基于内核返回的前 {0} 条活动连接（共 {1} 条），未返回部分不计入统计。', { 0: activeSourceRows.length, 1: displayTotal }) }}</span>
+      </div>
+
+      <div
+        v-if="viewMode !== 'details' && !compact"
+        ref="aggTableScroll"
+        class="card table-card conn-table conn-agg-table"
+        :class="{ paused: paused && tab === 'active' }"
+        data-testid="connection-aggregate-table"
+        @scroll="aggTable.onScroll"
+        @pointerenter="onAggPointerEnter"
+        @pointerleave="onAggPointerLeave"
+      >
+      <table class="table virtual">
         <thead>
           <tr>
             <th>{{ viewMode === 'app' ? tr('进程') : tr('域名') }}</th>
@@ -1732,20 +2252,26 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
                 <Icon v-if="aggSortKey === 'total'" :name="aggSortDir === 'asc' ? 'up' : 'down'" :size="11" />
               </button>
             </th>
+            <th v-if="tab === 'active'" style="width: 40px" />
           </tr>
         </thead>
         <tbody>
+          <tr v-if="aggTable.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggTable.offset.value}px` }">
+            <td :colspan="tab === 'active' ? 7 : 5" />
+          </tr>
           <tr
-            v-for="item in aggregatedRows"
+            v-for="(item, index) in visibleAggTableRows"
             :key="item.key"
             class="conn-agg-row"
+            :data-row-index="aggTable.window.value.start + index"
             tabindex="0"
             :title="tr('点击切回明细并按此筛选')"
             :data-aggregate-key="item.key"
             data-testid="connection-aggregate-row"
             @click="selectAggregate(item)"
-            @keydown.enter.prevent="selectAggregate(item)"
-            @keydown.space.prevent="selectAggregate(item)"
+            @contextmenu="openAggMenu(item, $event)"
+            @keydown.self.enter.prevent="selectAggregate(item)"
+            @keydown.self.space.prevent="selectAggregate(item)"
           >
             <td>
               <div class="cell-host">
@@ -1756,51 +2282,90 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
             <td
               v-if="tab === 'active'"
               class="num mono"
-              :class="{
-                muted: aggSpeedDisplay(item).idle,
-                'conn-rate-up': aggSpeedDisplay(item).upOnly,
-                'conn-rate-down': !aggSpeedDisplay(item).idle && !aggSpeedDisplay(item).upOnly,
-              }"
               :title="aggSpeedDisplay(item).title"
             >
-              {{ aggSpeedDisplay(item).text }}
+              <span v-if="aggSpeedDisplay(item).idle" class="muted">—</span>
+              <span v-else-if="aggSpeedDisplay(item).hasDown && aggSpeedDisplay(item).hasUp" class="conn-speed-dual" data-testid="conn-speed-dual">
+                <span class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
+                <span class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
+              </span>
+              <span v-else-if="aggSpeedDisplay(item).hasDown" class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
+              <span v-else class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
             </td>
             <td class="num mono">{{ formatBytes(item.download) }}</td>
             <td class="num mono muted">{{ formatBytes(item.upload) }}</td>
             <td class="num mono strong">{{ formatBytes(item.total) }}</td>
+            <td v-if="tab === 'active'" class="num">
+              <button
+                type="button"
+                class="icon-btn sm conn-close"
+                :disabled="!item.rowIds.length"
+                :aria-label="tr('断开「{0}」的 {1} 条连接', { 0: item.label, 1: item.rowIds.length })"
+                :title="tr('断开该组连接')"
+                data-testid="agg-disconnect-group"
+                @click.stop="askCloseAggregate(item)"
+              >
+                <Icon name="x" :size="14" />
+              </button>
+            </td>
+          </tr>
+          <tr v-if="aggTable.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggTable.tail.value}px` }">
+            <td :colspan="tab === 'active' ? 7 : 5" />
           </tr>
         </tbody>
       </table>
     </div>
 
-    <div v-else-if="viewMode !== 'details'" class="conn-list-scroll" data-testid="connection-aggregate-list">
+    <div
+      v-else-if="viewMode !== 'details'"
+      ref="aggCardScroll"
+      class="conn-list-scroll"
+      data-testid="connection-aggregate-list"
+      @scroll="aggCards.onScroll"
+    >
       <ul class="conn-list">
+        <li v-if="aggCards.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggCards.offset.value}px` }" />
         <li
-          v-for="item in aggregatedRows"
+          v-for="(item, index) in visibleAggCardRows"
           :key="item.key"
           class="card conn conn-agg-card"
+          :data-row-index="aggCards.window.value.start + index"
           tabindex="0"
           :title="tr('点击切回明细并按此筛选')"
           :data-aggregate-key="item.key"
           data-testid="connection-aggregate-row"
           @click="selectAggregate(item)"
-          @keydown.enter.prevent="selectAggregate(item)"
-          @keydown.space.prevent="selectAggregate(item)"
+          @keydown.self.enter.prevent="selectAggregate(item)"
+          @keydown.self.space.prevent="selectAggregate(item)"
         >
           <div class="conn-top">
             <strong class="ellipsis grow" :class="{ muted: item.unknown }">{{ item.label }}</strong>
             <span class="tag sm mono">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
             <span
               v-if="tab === 'active'"
-              class="mono small"
-              :class="{
-                muted: aggSpeedDisplay(item).idle,
-                'conn-rate-up': aggSpeedDisplay(item).upOnly,
-                'conn-rate-down': !aggSpeedDisplay(item).idle && !aggSpeedDisplay(item).upOnly,
-              }"
+              class="mono small conn-speed-inline"
+              :title="aggSpeedDisplay(item).title"
             >
-              {{ aggSpeedDisplay(item).text }}
+              <span v-if="aggSpeedDisplay(item).idle" class="muted">—</span>
+              <span v-else-if="aggSpeedDisplay(item).hasDown && aggSpeedDisplay(item).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
+                <span class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
+                <span class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
+              </span>
+              <span v-else-if="aggSpeedDisplay(item).hasDown" class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
+              <span v-else class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
             </span>
+            <button
+              v-if="tab === 'active'"
+              type="button"
+              class="icon-btn sm conn-close"
+              :disabled="!item.rowIds.length"
+              :aria-label="tr('断开「{0}」的 {1} 条连接', { 0: item.label, 1: item.rowIds.length })"
+              :title="tr('断开该组连接')"
+              data-testid="agg-disconnect-group"
+              @click.stop="askCloseAggregate(item)"
+            >
+              <Icon name="x" :size="14" />
+            </button>
           </div>
           <div class="conn-meta small muted">
             <span class="mono">↓{{ formatBytes(item.download) }}</span>
@@ -1809,10 +2374,20 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
             <strong class="mono conn-agg-total">{{ tr('总流量') }} {{ formatBytes(item.total) }}</strong>
           </div>
         </li>
+        <li v-if="aggCards.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggCards.tail.value}px` }" />
       </ul>
     </div>
 
-    <div v-else-if="!compact" ref="tableScroll" class="card table-card conn-table" :class="{ paused: paused && tab === 'active' }" data-testid="connection-scroll" @scroll="table.onScroll">
+    <div
+      v-else-if="!compact"
+      ref="tableScroll"
+      class="card table-card conn-table"
+      :class="{ paused: paused && tab === 'active', 'hover-held': hoverHold && !paused && tab === 'active' }"
+      data-testid="connection-scroll"
+      @scroll="table.onScroll"
+      @pointerenter="onTablePointerEnter"
+      @pointerleave="onTablePointerLeave"
+    >
       <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value }" :style="connTableStyle">
         <colgroup>
           <col :style="connColStyle('host')" />
@@ -1956,6 +2531,8 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
           <tr
             v-for="(row, index) in tableRows"
             :key="`${idOf(row)}:${row.closed_at_ms ?? ''}`"
+            :class="{ selected: selecting === idOf(row) }"
+            :aria-selected="selecting === idOf(row) ? 'true' : undefined"
             :data-row-index="table.window.value.start + index"
             :data-connection-id="idOf(row)"
             tabindex="0"
@@ -1995,14 +2572,15 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
             <td
               v-else
               class="num mono"
-              :class="{
-                muted: speedDisplay(row).idle,
-                'conn-rate-up': speedDisplay(row).upOnly,
-                'conn-rate-down': !speedDisplay(row).idle && !speedDisplay(row).upOnly,
-              }"
               :title="speedDisplay(row).title"
             >
-              {{ speedDisplay(row).text }}
+              <span v-if="speedDisplay(row).idle" class="muted">—</span>
+              <span v-else-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual" data-testid="conn-speed-dual">
+                <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+                <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+              </span>
+              <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+              <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
             </td>
             <td class="num mono col-down">{{ formatBytes(row.download) }}</td>
             <td class="num mono muted col-up">{{ formatBytes(row.upload) }}</td>
@@ -2012,11 +2590,13 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
                 v-if="tab === 'active'"
                 type="button"
                 class="icon-btn sm conn-close"
-                :aria-label="tr('断开 {0}', { 0: row.host })"
-                :title="tr('断开')"
-                @click.stop="closeOne(row)"
+                :class="{ armed: armedCloseId === idOf(row) }"
+                :data-armed="armedCloseId === idOf(row) ? 'true' : undefined"
+                :aria-label="armedCloseId === idOf(row) ? tr('再次点击确认断开 {0}', { 0: row.host || row.destination }) : tr('断开 {0}', { 0: row.host || row.destination })"
+                :title="armedCloseId === idOf(row) ? tr('再次点击确认断开') : tr('断开连接（需二次确认）')"
+                @click.stop="onInlineCloseClick(row)"
               >
-                <Icon name="x" :size="14" />
+                <Icon :name="armedCloseId === idOf(row) ? 'check' : 'x'" :size="14" />
               </button>
             </td>
           </tr>
@@ -2033,6 +2613,7 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
         <li
           v-for="(row, index) in cardRows"
           :key="`${idOf(row)}:${row.closed_at_ms ?? ''}`"
+          :ref="(el) => bindCardRow(`${idOf(row)}:${row.closed_at_ms ?? ''}`, cards.window.value.start + index, el)"
           :data-row-index="cards.window.value.start + index"
           :data-connection-id="idOf(row)"
           class="card conn"
@@ -2051,18 +2632,25 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
             </strong>
             <span v-if="tab === 'closed'" class="mono small muted">{{ closedTimeText(row) }}</span>
             <template v-else>
-              <span
-                class="mono small"
-                :class="{
-                  muted: speedDisplay(row).idle,
-                  'conn-rate-up': speedDisplay(row).upOnly,
-                  'conn-rate-down': !speedDisplay(row).idle && !speedDisplay(row).upOnly,
-                }"
-              >
-                {{ speedDisplay(row).text }}
+              <span class="mono small conn-speed-inline" :title="speedDisplay(row).title">
+                <span v-if="speedDisplay(row).idle" class="muted">—</span>
+                <span v-else-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
+                  <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+                  <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+                </span>
+                <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+                <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
               </span>
-              <button type="button" class="icon-btn sm" :aria-label="tr('断开 {0}', { 0: row.host })" :title="tr('断开')" @click.stop="closeOne(row)">
-                <Icon name="x" :size="14" />
+              <button
+                type="button"
+                class="icon-btn sm conn-close"
+                :class="{ armed: armedCloseId === idOf(row) }"
+                :data-armed="armedCloseId === idOf(row) ? 'true' : undefined"
+                :aria-label="armedCloseId === idOf(row) ? tr('再次点击确认断开 {0}', { 0: row.host || row.destination }) : tr('断开 {0}', { 0: row.host || row.destination })"
+                :title="armedCloseId === idOf(row) ? tr('再次点击确认断开') : tr('断开连接（需二次确认）')"
+                @click.stop="onInlineCloseClick(row)"
+              >
+                <Icon :name="armedCloseId === idOf(row) ? 'check' : 'x'" :size="14" />
               </button>
             </template>
             <button
@@ -2102,8 +2690,21 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
         <li v-if="cards.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${cards.tail.value}px` }" />
       </ul>
     </div>
+    </template>
 
-    <Modal :open="selecting !== null" :title="tr('连接详情')" :subtitle="selectedHost" @close="closeDetail()">
+    <ConnectionDetailShell
+      :open="selecting !== null"
+      :compact="Boolean(compact)"
+      :title="tr('连接详情')"
+      :subtitle="selectedHost"
+      :can-prev="inspectorCanPrev"
+      :can-next="inspectorCanNext"
+      :position-label="inspectorPositionLabel"
+      @close="closeDetail()"
+      @prev="stepSelection(-1)"
+      @next="stepSelection(1)"
+      @keydown="onInspectorKeydown"
+    >
       <p
         v-if="detailGone"
         class="detail-status"
@@ -2177,20 +2778,14 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
           <Icon name="route" :size="13" />{{ tr('匹配规则核验') }}
         </button>
         <button
+          v-if="detailDnsDomain"
           type="button"
           class="chip"
-          data-testid="copy-conn-host"
-          @click="store.copyText(detailSource.host || detailSource.destination, tr('已复制目标主机'))"
+          data-testid="dns-query-conn"
+          @click="store.openDnsQuery(detailDnsDomain)"
         >
-          <Icon name="copy" :size="13" />{{ tr('复制主机') }} </button>
-        <button
-          v-if="detailDestIp"
-          type="button"
-          class="chip"
-          data-testid="copy-conn-ip"
-          @click="store.copyText(detailDestIp, tr('已复制目标 IP'))"
-        >
-          <Icon name="copy" :size="13" />{{ tr('复制 IP') }} </button>
+          <Icon name="locate" :size="13" />{{ tr('DNS 查询') }}
+        </button>
         <button
           v-if="detailSource.host"
           type="button"
@@ -2265,13 +2860,34 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
           @click="detailRow && closeOne(detailRow)"
         > {{ tr('断开连接') }} </button>
       </template>
+    </ConnectionDetailShell>
+
+    <Modal
+      :open="confirmAll"
+      :title="confirmGroupLabel ? tr('断开「{0}」的连接', { 0: confirmGroupLabel }) : confirmIds ? tr('关闭筛选结果') : tr('全部关闭')"
+      @close="confirmAll = false; confirmGroupLabel = null"
+    >
+      <p class="small" data-testid="close-connections-count">
+        <template v-if="confirmGroupLabel">
+          {{ tr('关闭「{0}」下的 {1} 条连接，已建立的连接会立即中断。', { 0: confirmGroupLabel, 1: confirmCount }) }}
+        </template>
+        <template v-else>
+          {{ tr('关闭') }} {{ confirmCount }} {{ tr('条连接') }}<template v-if="confirmIds">{{ tr('（仅当前筛选结果）') }}</template>{{ tr('，已建立的连接会立即中断。') }}
+        </template>
+      </p>
+      <template #footer>
+        <button type="button" class="btn ghost" data-testid="cancel-disconnect-all" @click="confirmAll = false; confirmGroupLabel = null">{{ tr('取消') }}</button>
+        <button type="button" class="btn danger" data-testid="confirm-disconnect-all" @click="disconnectAll">{{ tr('关闭') }} {{ confirmCount }} {{ tr('条') }}</button>
+      </template>
     </Modal>
 
-    <Modal :open="confirmAll" :title="confirmIds ? tr('关闭筛选结果') : tr('全部关闭')" @close="confirmAll = false">
-      <p class="small" data-testid="close-connections-count"> {{ tr('关闭') }} {{ confirmCount }} {{ tr('条连接') }}<template v-if="confirmIds">{{ tr('（仅当前筛选结果）') }}</template>{{ tr('，已建立的连接会立即中断。') }} </p>
+    <Modal :open="confirmClearClosed" :title="tr('清空已关闭记录')" @close="confirmClearClosed = false">
+      <p class="small" data-testid="clear-closed-count">
+        {{ tr('将清空已记录的 {0} 条已关闭连接，操作无法撤销。', { 0: closedRows.length }) }}
+      </p>
       <template #footer>
-        <button type="button" class="btn ghost" data-testid="cancel-disconnect-all" @click="confirmAll = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn danger" data-testid="confirm-disconnect-all" @click="disconnectAll">{{ tr('关闭') }} {{ confirmCount }} {{ tr('条') }}</button>
+        <button type="button" class="btn ghost" data-testid="cancel-clear-closed" @click="confirmClearClosed = false">{{ tr('取消') }}</button>
+        <button type="button" class="btn danger" data-testid="confirm-clear-closed" @click="confirmClearClosedAction">{{ tr('清空记录') }}</button>
       </template>
     </Modal>
 
@@ -2288,6 +2904,26 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
 </template>
 
 <style scoped>
+.conn-toolbar > * {
+  min-width: 0;
+  max-width: 100%;
+}
+.conn-toolbar.is-compact .conn-route-filter {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.conn-toolbar.is-compact :deep(.segmented) {
+  min-width: 0;
+  max-width: 100%;
+}
+.conn-toolbar.is-compact :deep(.segmented .segment) {
+  min-width: 0;
+  padding-inline: 6px;
+}
+.conn-list .conn {
+  min-height: 112px;
+  height: auto;
+  overflow: visible;
+}
 .conn-agg-row {
   cursor: pointer;
 }
@@ -2297,8 +2933,161 @@ function speedDisplay(row: ConnectionRow): { text: string; idle: boolean; upOnly
 }
 .conn-agg-card {
   cursor: pointer;
+  min-height: 76px;
 }
 .conn-agg-total {
   color: var(--text);
+}
+.conn-agg-slice-notice {
+  margin-bottom: var(--space-2);
+}
+.conn-speed-dual {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-end;
+  line-height: 1.2;
+  font-size: 11px;
+}
+.conn-speed-inline {
+  flex: none;
+  white-space: nowrap;
+}
+.conn-speed-dual-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.conn-table tbody tr.selected {
+  background: color-mix(in srgb, var(--accent-soft) 58%, transparent);
+}
+.conn-close.armed {
+  background: var(--poor);
+  color: var(--on-poor, #fff);
+  opacity: 1;
+}
+.conn-close.armed:hover {
+  background: var(--poor);
+  color: var(--on-poor, #fff);
+}
+.smart-events-card {
+  padding: 0;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+}
+.smart-events-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 10px var(--space-3);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-weight: 580;
+  color: var(--text);
+}
+.smart-events-summary::-webkit-details-marker {
+  display: none;
+}
+.smart-events-icon {
+  color: var(--accent-ink);
+  flex: none;
+}
+.smart-events-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.smart-events-chevron {
+  flex: none;
+  transition: transform var(--dur-fast) var(--ease);
+}
+.smart-events-card[open] .smart-events-chevron {
+  transform: rotate(90deg);
+}
+.smart-events-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--space-3) var(--space-2);
+  border-top: 1px solid var(--border);
+  max-height: 180px;
+  overflow-y: auto;
+}
+.smart-event-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 7px 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+  color: var(--text-2);
+}
+.smart-event-item:last-child {
+  border-bottom: 0;
+}
+.smart-event-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.smart-event-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.smart-event-count {
+  flex: none;
+}
+
+:global(.conn-inspector-layer) {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+:global(.conn-inspector-panel) {
+  pointer-events: auto;
+  width: min(440px, 44vw);
+  max-width: 100vw;
+  height: 100%;
+  max-height: 100%;
+  margin: 0;
+  border-radius: var(--radius-card) 0 0 var(--radius-card);
+  border-right: 0;
+  border-top: 0;
+  border-bottom: 0;
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.16);
+}
+:global(.conn-inspector-head) {
+  gap: var(--space-2);
+}
+:global(.conn-inspector-title) {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+:global(.conn-inspector-nav) {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+:global(.conn-inspector-pos) {
+  margin-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+:global(.conn-inspector-slide-enter-active),
+:global(.conn-inspector-slide-leave-active) {
+  transition: opacity var(--dur-base) var(--ease);
+}
+:global(.conn-inspector-slide-enter-active .conn-inspector-panel),
+:global(.conn-inspector-slide-leave-active .conn-inspector-panel) {
+  transition: transform var(--dur-base) var(--ease);
+}
+:global(.conn-inspector-slide-enter-from),
+:global(.conn-inspector-slide-leave-to) {
+  opacity: 0;
+}
+:global(.conn-inspector-slide-enter-from .conn-inspector-panel),
+:global(.conn-inspector-slide-leave-to .conn-inspector-panel) {
+  transform: translateX(28px);
 }
 </style>
