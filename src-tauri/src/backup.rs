@@ -34,6 +34,7 @@ pub const REMOTE_DIR: &str = "billow";
 /// Refuse a listing or download larger than this; a real backup stays far below.
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 const NAME_PREFIX: &str = "billow-backup-";
+const ENCRYPTED_NAME_PREFIX: &str = "billow-backup-enc-";
 
 /// The whole backup document. Missing required fields make `serde` fail, which
 /// the restore path reports as a damaged file instead of a partial restore.
@@ -370,8 +371,20 @@ pub fn local_file_name(now_ms: u64) -> String {
 
 /// `billow-backup-<device>-20261120-153000.json`, so the cloud list can name the
 /// device that uploaded each file.
+#[allow(dead_code)]
 pub fn remote_file_name(device: &str, now_ms: u64) -> String {
-    format!("{NAME_PREFIX}{}-{}.json", sanitize_device(device), stamp(now_ms))
+    remote_file_name_for(device, now_ms, false)
+}
+
+/// `billow-backup-enc-<device>-20261120-153000.json` for encrypted backups, or
+/// `billow-backup-<device>-20261120-153000.json` for plaintext backups.
+pub fn remote_file_name_for(device: &str, now_ms: u64, encrypted: bool) -> String {
+    let prefix = if encrypted {
+        ENCRYPTED_NAME_PREFIX
+    } else {
+        NAME_PREFIX
+    };
+    format!("{prefix}{}-{}.json", sanitize_device(device), stamp(now_ms))
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC.
@@ -519,7 +532,7 @@ impl WebDavAccount {
 }
 
 /// One backup file found in the cloud folder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteBackup {
     /// File name inside the folder, used to fetch it again.
     pub name: String,
@@ -528,6 +541,9 @@ pub struct RemoteBackup {
     /// Server `getlastmodified` text, shown as is.
     pub modified: Option<String>,
     pub size: Option<u64>,
+    /// Whether the remote file name indicates an encrypted v2 backup.
+    #[serde(default)]
+    pub encrypted: bool,
 }
 
 fn agent() -> ureq::Agent {
@@ -607,11 +623,24 @@ pub fn test_connection(account: &WebDavAccount) -> Result<(), String> {
 }
 
 /// Upload one backup file. Returns the file name now in the folder.
+/// Automatically uses the `billow-backup-enc-` prefix for encrypted v2 envelopes.
+#[allow(dead_code)]
 pub fn upload(account: &WebDavAccount, text: &str, now_ms: u64) -> Result<String, String> {
+    let encrypted = is_encrypted(text).unwrap_or(false);
+    upload_with_encryption(account, text, now_ms, encrypted)
+}
+
+/// Upload one backup file with an explicit encryption flag for the remote file name.
+pub fn upload_with_encryption(
+    account: &WebDavAccount,
+    text: &str,
+    now_ms: u64,
+    encrypted: bool,
+) -> Result<String, String> {
     let directory = account.directory()?;
     let agent = agent();
     ensure_directory(&agent, &directory, account)?;
-    let name = remote_file_name(&device_name(), now_ms);
+    let name = remote_file_name_for(&device_name(), now_ms, encrypted);
     let url = format!("{directory}{name}");
     request(&agent, "PUT", &url, account)
         .set("Content-Type", "application/json; charset=utf-8")
@@ -886,11 +915,15 @@ pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
     }
     blocks
         .into_iter()
-        .map(|block| RemoteBackup {
-            device: device_of(&block.href),
-            name: block.href,
-            modified: block.modified,
-            size: block.size,
+        .map(|block| {
+            let (device, encrypted) = parse_remote_name(&block.href);
+            RemoteBackup {
+                device,
+                name: block.href,
+                modified: block.modified,
+                size: block.size,
+                encrypted,
+            }
         })
         .collect()
 }
@@ -907,20 +940,28 @@ fn file_name_of(href: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-fn device_of(name: &str) -> String {
-    let tail = name
+fn parse_remote_name(name: &str) -> (String, bool) {
+    let Some(tail) = name
         .strip_prefix(NAME_PREFIX)
         .and_then(|tail| tail.strip_suffix(".json"))
-        .unwrap_or_default();
-    // `<device>-YYYYMMDD-HHMMSS`: the stamp is always the last 15 characters.
+    else {
+        return (String::new(), false);
+    };
+    // `<device>-YYYYMMDD-HHMMSS` or `enc-<device>-YYYYMMDD-HHMMSS`:
+    // the stamp is always the last 15 ASCII bytes.
     if tail.len() <= 15 {
-        return String::new();
+        return (String::new(), false);
     }
     let cut = tail.len() - 15;
     if !tail.is_char_boundary(cut) {
-        return String::new();
+        return (String::new(), false);
     }
-    tail[..cut].trim_end_matches('-').to_string()
+    let prefix = tail[..cut].trim_end_matches('-');
+    if let Some(device) = prefix.strip_prefix("enc-") {
+        (device.to_string(), true)
+    } else {
+        (prefix.to_string(), false)
+    }
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -1845,5 +1886,92 @@ mod tests {
         assert_eq!(parse(&plain_text).unwrap(), file);
         assert_eq!(parse_with_passphrase(&plain_text, None).unwrap(), file);
         assert_eq!(parse_with_passphrase(&plain_text, Some("unused")).unwrap(), file);
+    }
+
+    #[test]
+    fn webdav_encrypted_filename_prefix_round_trips_and_stays_backward_compatible() {
+        let now = 1_700_000_000_000; // 2023-11-14T22:13:20Z
+        assert_eq!(
+            remote_file_name_for("My PC", now, true),
+            "billow-backup-enc-my-pc-20231114-221320.json"
+        );
+        assert_eq!(
+            remote_file_name_for("My PC", now, false),
+            "billow-backup-my-pc-20231114-221320.json"
+        );
+        assert_eq!(
+            remote_file_name_for("  ", now, true),
+            "billow-backup-enc-billow-20231114-221320.json"
+        );
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/dav/billow/billow-backup-enc-workstation-20261208-120000.json</d:href>
+    <d:propstat><d:prop><d:getcontentlength>4096</d:getcontentlength></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/billow/billow-backup-enc-%E8%AE%BE%E5%A4%87-20261208-110000.json</d:href>
+    <d:propstat><d:prop><d:getcontentlength>3072</d:getcontentlength></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/billow/billow-backup-laptop-20261208-100000.json</d:href>
+    <d:propstat><d:prop><d:getcontentlength>2048</d:getcontentlength></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/billow/billow-backup-enc-20261208-090000.json</d:href>
+    <d:propstat><d:prop><d:getcontentlength>1024</d:getcontentlength></d:prop></d:propstat></d:response>
+  <d:response><d:href>/dav/billow/billow-backup-enc-enc-20261208-080000.json</d:href>
+    <d:propstat><d:prop><d:getcontentlength>1536</d:getcontentlength></d:prop></d:propstat></d:response>
+</d:multistatus>"#;
+        let mut items = parse_listing(xml);
+        items.sort_by(|a, b| stamp_of(&b.name).cmp(stamp_of(&a.name)));
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].device, "workstation");
+        assert!(items[0].encrypted);
+        assert_eq!(items[1].device, "设备");
+        assert!(items[1].encrypted);
+        assert_eq!(items[2].device, "laptop");
+        assert!(!items[2].encrypted);
+        // A device literally named "enc" with plaintext prefix is not misclassified as encrypted.
+        assert_eq!(items[3].device, "enc");
+        assert!(!items[3].encrypted);
+        // An encrypted backup from a device literally named "enc" keeps the clean device name.
+        assert_eq!(items[4].device, "enc");
+        assert!(items[4].encrypted);
+
+        // End-to-end WebDAV upload/list/inspect/restore with new encrypted, plaintext, and legacy encrypted files.
+        let server = MockDav::start();
+        let account = account(&server, "pw");
+        test_connection(&account).unwrap();
+
+        let file = sample_file();
+        let passphrase = "listing-passphrase";
+        let encrypted_text = to_encrypted_text(&file, passphrase).unwrap();
+        let plain_text = to_text(&file).unwrap();
+
+        let enc_name = upload(&account, &encrypted_text, 1_700_000_200_000).unwrap();
+        assert!(enc_name.starts_with(ENCRYPTED_NAME_PREFIX), "{enc_name}");
+        let plain_name = upload(&account, &plain_text, 1_700_000_100_000).unwrap();
+        assert!(plain_name.starts_with(NAME_PREFIX) && !plain_name.starts_with(ENCRYPTED_NAME_PREFIX), "{plain_name}");
+
+        // Simulate a legacy encrypted backup uploaded without the `enc-` prefix.
+        let legacy_name = "billow-backup-legacy-pc-20231114-221320.json".to_string();
+        server
+            .state
+            .lock()
+            .unwrap()
+            .files
+            .insert(legacy_name.clone(), encrypted_text.as_bytes().to_vec());
+
+        let listed = list(&account).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].name, enc_name);
+        assert!(listed[0].encrypted);
+        assert!(!listed[0].device.starts_with("enc-"), "{}", listed[0].device);
+        assert_eq!(listed[1].name, plain_name);
+        assert!(!listed[1].encrypted);
+        assert_eq!(listed[2].name, legacy_name);
+        assert!(!listed[2].encrypted);
+        assert_eq!(listed[2].device, "legacy-pc");
+
+        // Legacy encrypted backup still inspects as encrypted and decrypts cleanly.
+        let legacy_detail = inspect(&account, &legacy_name).unwrap();
+        assert!(legacy_detail.encrypted);
+        let legacy_raw = download(&account, &legacy_name).unwrap();
+        assert_eq!(parse_with_passphrase(&legacy_raw, Some(passphrase)).unwrap(), file);
     }
 }

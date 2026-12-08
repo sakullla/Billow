@@ -94,6 +94,16 @@ description = "Enables the test_profile_group command without any pre-configured
 commands.allow = ["test_profile_group"]
 
 [[permission]]
+identifier = "allow-test-failed-nodes"
+description = "Enables the test_failed_nodes command without any pre-configured scope."
+commands.allow = ["test_failed_nodes"]
+
+[[permission]]
+identifier = "allow-cancel-node-test"
+description = "Enables the cancel_node_test command without any pre-configured scope."
+commands.allow = ["cancel_node_test"]
+
+[[permission]]
 identifier = "allow-set-node-query"
 description = "Enables the set_node_query command without any pre-configured scope."
 commands.allow = ["set_node_query"]

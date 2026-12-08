@@ -36,6 +36,8 @@ pub struct NodeTestEvent {
     pub failed: bool,
     pub tested: usize,
     pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1005,10 +1007,24 @@ pub fn fetch_provider_delays(
     catalog: &RuntimeCatalog,
     on_result: &mut dyn FnMut(&str, Option<u64>, bool),
 ) -> Result<Vec<NodeDelay>, String> {
+    fetch_provider_delays_cancellable(endpoint, nodes, catalog, None, on_result)
+}
+
+pub fn fetch_provider_delays_cancellable(
+    endpoint: &ControllerEndpoint,
+    nodes: &[String],
+    catalog: &RuntimeCatalog,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    on_result: &mut dyn FnMut(&str, Option<u64>, bool),
+) -> Result<Vec<NodeDelay>, String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return Err(KERNEL_DOWN.to_string());
     }
     if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    if is_cancelled() {
         return Ok(Vec::new());
     }
     // A fixed pool starts another probe as soon as one completes. A slow node
@@ -1021,19 +1037,45 @@ pub fn fetch_provider_delays(
             let sender = sender.clone();
             let next = &next;
             scope.spawn(move || loop {
+                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    break;
+                }
                 let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(name) = nodes.get(index) else { break };
+                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    break;
+                }
                 let outcome = delay_one(endpoint, name, catalog.provider_for(name));
-                if sender.send((index, outcome)).is_err() { break; }
+                if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                    break;
+                }
+                if sender.send((index, outcome)).is_err() {
+                    break;
+                }
             });
         }
         drop(sender);
         for (index, outcome) in receiver {
+            if is_cancelled() {
+                continue;
+            }
             let delay = match &outcome { Ok(ms) => Some(*ms), Err(_) => None };
             on_result(&nodes[index], delay, delay.is_none());
             results[index] = Some(outcome);
         }
     });
+    if is_cancelled() {
+        return Ok(nodes
+            .iter()
+            .zip(results)
+            .filter_map(|(name, item)| {
+                item.map(|res| NodeDelay {
+                    name: name.clone(),
+                    delay_ms: res.ok(),
+                })
+            })
+            .collect());
+    }
     let saw_controller = results
         .iter()
         .any(|item| !matches!(item, Some(Err(ProbeFail::Unavailable)) | None));
@@ -1761,6 +1803,7 @@ proxy-groups:
             failed: false,
             tested: 2,
             total: 3,
+            run_id: None,
         };
         assert_eq!(
             serde_json::to_string(&event).unwrap(),
@@ -1772,12 +1815,131 @@ proxy-groups:
             failed: true,
             tested: 3,
             total: 3,
+            run_id: Some(7),
         };
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&failed).unwrap()).unwrap();
         assert_eq!(value["delay"], serde_json::Value::Null);
         assert_eq!(value["failed"], true);
         assert_eq!(value["tested"], 3);
+        assert_eq!(value["run_id"], 7);
+    }
+
+    #[test]
+    fn fetch_provider_delays_cancellable_stops_dispatching_and_progress_events() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        // Pre-cancelled run sends no requests and does not report KERNEL_DOWN.
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: closed_port,
+            secret: String::new(),
+        };
+        let cancel = AtomicBool::new(true);
+        let mut emitted = 0usize;
+        let pre = fetch_provider_delays_cancellable(
+            &endpoint,
+            &["n0".to_string(), "n1".to_string()],
+            &RuntimeCatalog::default(),
+            Some(&cancel),
+            &mut |_, _, _| emitted += 1,
+        )
+        .unwrap();
+        assert!(pre.is_empty());
+        assert_eq!(emitted, 0);
+
+        // Mid-run cancellation: hold the initial 16-worker batch on a gate, flip cancel,
+        // release the gate, and confirm the queued tail (nodes 16..40) is never probed.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop_server);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_clone = Arc::clone(&requests);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_clone = Arc::clone(&gate);
+        let server = thread::spawn(move || {
+            thread::scope(|scope| {
+                while !stop_clone.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let requests = Arc::clone(&requests_clone);
+                            let gate = Arc::clone(&gate_clone);
+                            scope.spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                                let mut buf = [0u8; 1024];
+                                let _ = stream.read(&mut buf);
+                                requests.fetch_add(1, Ordering::SeqCst);
+                                let (lock, cvar) = &*gate;
+                                let mut open = lock.lock().unwrap();
+                                while !*open {
+                                    let (next, _) =
+                                        cvar.wait_timeout(open, Duration::from_secs(2)).unwrap();
+                                    open = next;
+                                    if !*open {
+                                        break;
+                                    }
+                                }
+                                let _ = stream
+                                    .write_all(http_response("200 OK", r#"{"delay":15}"#).as_bytes());
+                            });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let requests_watch = Arc::clone(&requests);
+        let gate_trigger = Arc::clone(&gate);
+        let canceller = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while requests_watch.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            cancel_trigger.store(true, Ordering::Release);
+            let (lock, cvar) = &*gate_trigger;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        });
+
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            secret: String::new(),
+        };
+        let names: Vec<String> = (0..40).map(|i| format!("n{i}")).collect();
+        let mut progress_count = 0usize;
+        let result = fetch_provider_delays_cancellable(
+            &endpoint,
+            &names,
+            &RuntimeCatalog::default(),
+            Some(cancel.as_ref()),
+            &mut |_, _, _| progress_count += 1,
+        )
+        .unwrap();
+        canceller.join().unwrap();
+        stop_server.store(true, Ordering::Release);
+        server.join().unwrap();
+
+        let total_requests = requests.load(Ordering::SeqCst);
+        assert!(
+            total_requests <= 16,
+            "queued nodes past the initial worker batch must not be dispatched after cancel (got {total_requests})"
+        );
+        assert_eq!(progress_count, 0, "cancelled run must stop emitting progress events");
+        assert!(result.is_empty());
     }
 
     #[test]
