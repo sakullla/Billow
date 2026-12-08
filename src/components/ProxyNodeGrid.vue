@@ -8,7 +8,7 @@ const header = ref<HTMLElement | null>(null)
 const columns = ref(1)
 const top = ref(0)
 const viewport = ref(600)
-const gap = computed(() => props.compact ? (props.dense ? 7 : 0) : props.list ? 0 : props.dense ? 6 : 8)
+const gap = computed(() => props.compact ? (props.dense ? 7 : 0) : props.list ? 0 : props.dense ? 6 : 9)
 // Phone list rows hold one name line plus the meta line (56px); desktop cards align inside/outside the 80-node threshold.
 const height = computed(() => props.compact ? 56 : props.list ? 46 : props.dense ? 42 : 62)
 const stride = computed(() => height.value + gap.value)

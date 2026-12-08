@@ -415,18 +415,23 @@ function captureFrozenTestState() {
 }
 
 watch(
-  () => store.testing.value,
-  (isTesting) => {
-    if (isTesting && modalOpen.value) {
+  [() => store.testing.value, modalOpen, () => props.group?.name] as const,
+  ([isTesting, isOpen]) => {
+    if (isTesting && isOpen) {
       captureFrozenTestState()
     } else if (!isTesting) {
       frozenOrder.value = null
       frozenFailedNames.value = null
     }
   },
+  { immediate: true },
 )
 
-watch(sortMode, () => {
+watch(sortMode, (nextSort) => {
+  if (store.testing.value && modalOpen.value && nextSort === 'delay') {
+    captureFrozenTestState()
+    return
+  }
   if (frozenOrder.value) frozenOrder.value = null
 })
 
@@ -1351,6 +1356,10 @@ function onSearchKeydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+.node-picker-head {
+  margin-top: 0;
+}
+
 .node-picker-controls {
   display: flex;
   flex-wrap: wrap;

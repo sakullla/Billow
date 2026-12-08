@@ -494,4 +494,108 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(wrapper.find('[data-testid="no-match"]').exists()).toBe(false)
     expect(wrapper.find('[data-node="🇸🇬 中转 01"]').exists()).toBe(true)
   })
+
+  it('preserves active search/region filters when jumping via group-jump-bar on desktop and captures frozen state when mounted or switched to delay mid-test', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    localStorage.setItem('billow:proxy-sort', JSON.stringify('delay'))
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      node_catalog: [
+        {
+          name: '主力组',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 150, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 80, failed: false },
+          ],
+        },
+        {
+          name: '流媒体',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 150, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 80, failed: false },
+          ],
+        },
+        {
+          name: 'AI 服务',
+          kind: 'manual',
+          group_type: 'select',
+          now: '🇭🇰 香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '🇭🇰 香港 01', node_type: 'ss', tags: ['UDP'], selected: true, delay_ms: 150, failed: false },
+            { name: '🇯🇵 日本 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 80, failed: false },
+          ],
+        },
+      ],
+    }
+    // Start a latency test BEFORE ProxiesView mounts to verify immediate freeze capture.
+    store.activeTest.value = { kind: 'all' }
+
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Order is frozen immediately upon mount mid-test (JP 80ms ahead of HK 150ms).
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
+    store.testResults.value = { '🇭🇰 香港 01': { delay: 15, failed: false } }
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
+
+    // Switching sort to default then back to delay mid-test captures the current delay order and keeps it frozen.
+    await wrapper.find('[data-value="default"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
+    await wrapper.find('[data-value="delay"]').trigger('click')
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
+    store.testResults.value = { '🇭🇰 香港 01': { delay: 15, failed: false }, '🇯🇵 日本 01': { delay: 5, failed: false } }
+    await flushPromises()
+    // Still frozen at HK first until test finishes!
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
+    store.activeTest.value = null
+    await flushPromises()
+    expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
+
+    // Apply a region filter and jump to AI 服务 via standalone group-jump-bar -> filter MUST stay active!
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="region-filter-HK"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="jump-group-AI 服务"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="region-filter-HK"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-group-card="AI 服务"]').classes()).toContain('open')
+    expect(groupNodeOrder(wrapper, 'AI 服务')).toEqual(['🇭🇰 香港 01'])
+  })
 })

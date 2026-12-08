@@ -325,4 +325,40 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     // After testing ends, the faster node rises to the top.
     expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
   })
+
+  it('captures frozen delay order immediately when opened while a latency test is already running', async () => {
+    localStorage.setItem('billow:node-picker-sort', JSON.stringify('delay'))
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const group = makeGroup()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      node_catalog: [group],
+    }
+    // Latency test is ALREADY running before modal opens.
+    store.activeTest.value = { kind: 'all' }
+
+    const wrapper = mount(NodePickerModal, {
+      props: { open: true, group },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    const initialOrder = pickerNodeOrder()
+    store.testResults.value = { '🇺🇸 洛杉矶 01': { delay: 5, failed: false } }
+    await flushPromises()
+    // Remains frozen while the in-flight test runs.
+    expect(pickerNodeOrder()).toEqual(initialOrder)
+
+    store.activeTest.value = null
+    await flushPromises()
+    expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
+  })
 })

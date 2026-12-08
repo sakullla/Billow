@@ -188,7 +188,7 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     expect(android.wrapper.find('[data-testid="hero-enable-vpn"]').exists()).toBe(true)
   })
 
-  it('respects pinned pickable groups in Hero primaryGroup and uses pin icon', async () => {
+  it('respects pinned pickable groups in Hero primaryGroup, prioritizes GLOBAL in global mode, and uses pin icon', async () => {
     const { wrapper, store } = await mountHome()
     await wrapper.find('[data-testid="pin-group-自动选择"]').trigger('click')
     await flushPromises()
@@ -196,6 +196,39 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('自动选择')
     expect(wrapper.find('[data-testid="pin-group-自动选择"] svg path').attributes('d')).toContain('M12 17v5')
     expect(store.snapshot.value.node_catalog.some((g) => g.name === '自动选择')).toBe(true)
+
+    // In global mode, GLOBAL takes priority over a pinned rule-mode group.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      mode: 'global',
+      node_catalog: [
+        ...store.snapshot.value.node_catalog.filter((g) => g.name !== 'GLOBAL'),
+        {
+          name: 'GLOBAL',
+          kind: 'manual',
+          group_type: 'select',
+          now: '香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '香港 01', node_type: 'ss', tags: [], selected: true, delay_ms: 42, failed: false },
+          ],
+        },
+      ],
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('GLOBAL')
+
+    // If GLOBAL is absent in global mode, falls back cleanly to the first pickable (pinned) group.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: store.snapshot.value.node_catalog.filter((g) => g.name !== 'GLOBAL'),
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('自动选择')
   })
 
   it('falls back to info-node parsed quota when subscription headers omit usage/expire', async () => {
@@ -314,5 +347,29 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     await chart.trigger('pointerdown', { clientX: 100, pointerType: 'touch' })
     await flushPromises()
     expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+
+    // Lifting the finger (touch pointerleave) keeps the readout visible until tapping outside or pointercancel.
+    await chart.trigger('pointerleave', { pointerType: 'touch' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+
+    document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(false)
+
+    // Touch pointercancel clears readout immediately, as does mouse pointerleave.
+    await chart.trigger('pointerdown', { clientX: 100, pointerType: 'touch' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+    await chart.trigger('pointercancel', { pointerType: 'touch' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(false)
+
+    await chart.trigger('pointermove', { clientX: 100, pointerType: 'mouse' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+    await chart.trigger('pointerleave', { pointerType: 'mouse' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(false)
   })
 })

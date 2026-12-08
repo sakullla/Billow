@@ -174,7 +174,13 @@ function onPointerMove(event: PointerEvent) {
   updateHoverFromEvent(event)
 }
 
-function onPointerLeave() {
+function onPointerLeave(event: PointerEvent) {
+  if (event.pointerType === 'touch' && touchActive) return
+  clearTouchOutside()
+  hoverIndex.value = null
+}
+
+function onPointerCancel() {
   clearTouchOutside()
   hoverIndex.value = null
 }
@@ -217,7 +223,7 @@ const label = computed(() =>
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerleave="onPointerLeave"
-      @pointercancel="onPointerLeave"
+      @pointercancel="onPointerCancel"
     >
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
         <defs>

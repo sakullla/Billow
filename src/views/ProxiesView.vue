@@ -540,9 +540,14 @@ watch(
       frozenFailedNames.value = null
     }
   },
+  { immediate: true },
 )
 
-watch(sort, () => {
+watch(sort, (nextSort) => {
+  if (store.testing.value && nextSort === 'delay') {
+    captureFrozenTestState()
+    return
+  }
   if (frozenOrders.value) frozenOrders.value = null
 })
 
@@ -1018,18 +1023,23 @@ async function locate(name: string | null, behavior: ScrollBehavior = 'instant')
 }
 
 /**
- * On phones, tapping the quick-jump pill bar switches focus cleanly to that
- * single group (unless "展开全部" is active), avoiding a 3000px stack of open groups.
+ * Tapping the quick-jump pill bar opens and scrolls directly to that group while
+ * keeping any active search/region/protocol/favorite filter intact (R4).
+ * On phones, it focuses cleanly on that single group (unless "展开全部" is active).
  */
 async function jumpToGroup(name: string) {
+  const group = manifest().find((item) => item.name === name)
+  if (!group) return
+  revealAuto(group)
   if (props.compact && !allExpanded.value) {
     open.value = new Set([name])
     persistOpen()
-    await scrollToGroup(name, 'smooth')
-    scheduleLocateClear(name)
-    return
+  } else if (!open.value.has(name)) {
+    open.value = new Set([...open.value, name])
+    persistOpen()
   }
-  await locate(name, 'smooth')
+  await scrollToGroup(name, 'smooth')
+  scheduleLocateClear(name)
 }
 
 onMounted(() => {

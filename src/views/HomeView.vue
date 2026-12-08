@@ -176,7 +176,10 @@ const hiddenGroupCount = computed(() => Math.max(0, allPickableGroups.value.leng
 const primaryGroup = computed(() => {
   const groups = allPickableGroups.value
   if (!groups.length) return null
-  if (isGroupPinned(groups[0]!.name) || snap.value.mode === 'global') {
+  if (snap.value.mode === 'global') {
+    return groups.find((group) => group.name === 'GLOBAL') ?? groups[0]!
+  }
+  if (isGroupPinned(groups[0]!.name)) {
     return groups[0]!
   }
   return groups.find((group) => Boolean(group.now)) ?? groups[0]!
