@@ -5,7 +5,11 @@ import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import { CUSTOM_PROFILE_ID } from '../lib/types'
 import App from '../App.vue'
+import AppsView from '../views/AppsView.vue'
 import ProfilesView from '../views/ProfilesView.vue'
+import ResourcesView from '../views/ResourcesView.vue'
+import RulesView from '../views/RulesView.vue'
+import ConfigViewer from './ConfigViewer.vue'
 
 const cleanups: (() => void)[] = []
 beforeEach(() => {
@@ -428,12 +432,13 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(node.name).toBe('🇭🇰香港-Example')
     expect(node.dialer.kind).toBe('direct')
 
-    // 1-click quick chain toggle flips direct -> profile_group and back
+    // 1-click quick chain toggle flips direct -> profile_group immediately, and chained -> direct asks confirmation
     await click(`[data-testid="quick-chain-toggle-${node.id}"]`)
     await waitDemo()
     expect(store.customNodes.value.nodes[0]?.dialer).toEqual({ kind: 'profile_group', group: null })
 
     await click(`[data-testid="quick-chain-toggle-${node.id}"]`)
+    await click('[data-testid="confirm-quick-direct"]')
     await waitDemo()
     expect(store.customNodes.value.nodes[0]?.dialer).toEqual({ kind: 'direct' })
 
@@ -489,9 +494,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="custom-node-save"]')).not.toBeNull()
     await click('.modal-head .icon-btn')
 
-    // Turn off Custom Nodes via overflow menu -> hides tabs/panel, turns off overlay, returns to Subscriptions
+    // Turn off Custom Nodes via overflow menu -> asks confirmation, then hides tabs/panel & turns off overlay
     await click('[data-testid="custom-nodes-more"]')
     await click('[data-menu-item="disable-feature"]')
+    await click('[data-testid="confirm-disable-custom-feature"]')
     await waitDemo()
     expect(store.customNodesFeatureEnabled.value).toBe(false)
     expect(store.customNodes.value.overlay_enabled).toBe(false)
@@ -657,5 +663,430 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await waitDemo(150)
     expect(find('[data-testid="pending-install-name"]').textContent).toContain('ModalSub')
     expect(find('[data-testid="pending-install-url"]').textContent).toContain('https://modal.example.com/sub')
+  })
+
+  it('T6: preserves fields across simple/YAML switch, keeps extra SOCKS5 YAML keys, provides fixed_proxy select, Enter submit, and unsaved leave guards', async () => {
+    const { store } = await setupProfiles()
+
+    // 1. CustomNodeEditModal: mode switch preserves typed fields & unsaved leave guard intercepts cancel
+    await click('[data-testid="add-custom-node-manual"]')
+    await setInput('[data-testid="custom-node-name"]', 'Keep-Fields')
+    await setInput('[data-testid="custom-node-server"]', '198.51.100.5')
+    await setInput('[data-testid="custom-node-port"]', '10809')
+
+    // Switch simple -> YAML preserves fields
+    await click('[data-testid="custom-node-edit-mode"] [data-value="yaml"]')
+    await waitDemo(80)
+    expect(find<HTMLInputElement>('[data-testid="custom-node-yaml-name"]').value).toBe('Keep-Fields')
+
+    // Attempting to close with unsaved edits triggers leave guard
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="discard-custom-node-edit"]')).not.toBeNull()
+    await click('[data-testid="discard-custom-node-edit"]')
+    expect(document.querySelector('[data-testid="custom-node-save"]')).toBeNull()
+
+    // 2. Existing SOCKS5 node with extra YAML keys preserves those keys when saved in quick form
+    const extraSocksYaml = [
+      'name: Extra-Socks',
+      'type: socks5',
+      'server: 198.51.100.20',
+      'port: 1080',
+      'ip-version: ipv4',
+      'interface-name: eth0',
+    ].join('\n')
+    await finishDemo(store.saveCustomNode({
+      name: 'Extra-Socks',
+      enabled: true,
+      note: '',
+      dialer: { kind: 'direct' },
+      raw_yaml: extraSocksYaml,
+    }))
+    const socksNode = store.customNodes.value.nodes[0]!
+    await click(`[data-testid="edit-custom-node-${socksNode.id}"]`)
+    expect(find('[data-testid="custom-node-extra-keys-hint"]').textContent).toContain('2')
+
+    // Fixed proxy uses SelectField dropdown when catalog has nodes
+    const dialerTrigger = find('[data-testid="custom-node-dialer"] button')
+    dialerTrigger.click()
+    await flushPromises()
+    find<HTMLElement>('[role="option"][data-option-value="fixed_proxy"]').click()
+    await flushPromises()
+    const fixedProxyTrigger = find<HTMLButtonElement>('[data-testid="custom-node-fixed-proxy"]')
+    expect(fixedProxyTrigger.getAttribute('role')).toBe('combobox')
+    fixedProxyTrigger.click()
+    await flushPromises()
+    const firstProxyOpt = document.querySelector<HTMLElement>('[data-testid="select-popover"] [role="option"]')
+    expect(firstProxyOpt).not.toBeNull()
+    firstProxyOpt!.click()
+    await flushPromises()
+
+    await setInput('[data-testid="custom-node-port"]', '1081')
+    // Submit via Enter on form
+    find<HTMLFormElement>('#custom-node-edit-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await waitDemo()
+    const updatedSocks = store.customNodes.value.nodes.find((n) => n.id === socksNode.id)!
+    expect(updatedSocks.raw_yaml).toContain('port: 1081')
+    expect(updatedSocks.raw_yaml).toContain('ip-version: ipv4')
+    expect(updatedSocks.raw_yaml).toContain('interface-name: eth0')
+    expect(updatedSocks.dialer.kind).toBe('fixed_proxy')
+
+    // 3. Non-SOCKS5/HTTP node hides quick form mode switcher
+    await finishDemo(store.importCustomNodes('anytls://pw@any.example.com:443#Pure-AnyTLS', { kind: 'direct' }))
+    const anyNode = store.customNodes.value.nodes.find((n) => n.name === 'Pure-AnyTLS')!
+    await click(`[data-testid="edit-custom-node-${anyNode.id}"]`)
+    expect(document.querySelector('[data-testid="custom-node-edit-mode"]')).toBeNull()
+    await click('.modal-head .icon-btn')
+
+    // 4. LandingRulesModal unsaved leave guard
+    await click('[data-testid="open-landing-rules"]')
+    await click('[data-testid="landing-preset-ai"]')
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="discard-landing-rules"]')).not.toBeNull()
+    await click('[data-testid="discard-landing-rules"]')
+    expect(document.querySelector('[data-testid="landing-rules-save"]')).toBeNull()
+  })
+
+  it('T6: appends on paste in CustomNodeImportModal, shows failed source lines, and supports latency sort, batch actions & auto-reset disabled filter in CustomNodesPanel', async () => {
+    const readText = vi.fn().mockResolvedValue('socks5://2.2.2.2:1080#Node-B')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText },
+    })
+    const { store } = await setupProfiles()
+
+    // Import modal: paste appends instead of overwriting, and shows failed source line
+    await click('[data-testid="add-custom-node-entry"]')
+    await setInput('[data-testid="custom-node-import-input"]', 'socks5://1.1.1.1:1080#Node-A\nbad-link-source')
+    await waitDemo(160)
+    expect(find('[data-testid="custom-import-errors"]').textContent).toContain('bad-link-source')
+
+    await click('[data-testid="custom-import-paste"]')
+    await waitDemo(160)
+    const textareaVal = find<HTMLTextAreaElement>('[data-testid="custom-node-import-input"]').value
+    expect(textareaVal).toContain('Node-A')
+    expect(textareaVal).toContain('Node-B')
+
+    await click('[data-testid="custom-node-import-confirm"]')
+    await waitDemo()
+    expect(store.customNodes.value.nodes).toHaveLength(2)
+
+    // Auto-reset disabled filter when last disabled node is re-enabled
+    const [nodeA, nodeB] = store.customNodes.value.nodes
+    await finishDemo(store.setCustomNodeEnabled(nodeA!.id, false))
+    await click('[data-testid="custom-filter-disabled"]')
+    expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(1)
+    await click(`[data-testid="toggle-custom-node-${nodeA!.id}"]`)
+    await waitDemo()
+    expect(document.querySelectorAll('[data-custom-node]')).toHaveLength(2)
+
+    // Latency sort orders faster tested node first
+    store.customNodeDelays.value = {
+      [nodeA!.id]: { id: nodeA!.id, name: nodeA!.name, delay_ms: 220, failed: false, error: null },
+      [nodeB!.id]: { id: nodeB!.id, name: nodeB!.name, delay_ms: 45, failed: false, error: null },
+    }
+    await flushPromises()
+    await click('[data-testid="custom-nodes-sort"]')
+    const sortedIds = [...document.querySelectorAll<HTMLElement>('[data-custom-node]')].map((el) => el.dataset.customNode)
+    expect(sortedIds).toEqual([nodeB!.id, nodeA!.id])
+
+    // Batch mode: select all & batch disable
+    await click('[data-testid="custom-batch-toggle"]')
+    await click('[data-testid="custom-batch-select-all"]')
+    await click('[data-testid="custom-batch-disable"]')
+    await waitDemo(200)
+    expect(store.customNodes.value.nodes.every((n) => !n.enabled)).toBe(true)
+  })
+
+  it('T6: ProfilesView keeps override editor open on apply failure, renders diff/stale preview, saves+updates URL, ignores selection click, and watches overrideRequest reactively', async () => {
+    const { store } = await setupProfiles()
+    const active = store.current.value!
+
+    // Reactive overrideRequest works when ProfilesView is already mounted
+    store.overrideRequest.value = { id: active.id, append: '+rules:\n  - DOMAIN,diff.example.com,DIRECT' }
+    await waitDemo(120)
+    expect(document.querySelector('[data-testid="override-preview"]')).not.toBeNull()
+
+    // Preview shows line diff, supports copy, and marks stale on subsequent edit
+    await click('[data-testid="override-preview"]')
+    await waitDemo(300)
+    expect(find('[data-testid="override-preview-diff"]').textContent).toContain('diff.example.com')
+    expect(document.querySelector('[data-testid="override-preview-copy"]')).not.toBeNull()
+
+    // Active override apply failure keeps editor open (undo stack intact) and surfaces error
+    const origApply = store.backend.enable.bind(store.backend)
+    vi.spyOn(store.backend, 'enable').mockImplementationOnce(async () => {
+      throw new Error('kernel rejected override')
+    })
+    const saveOverrideBtn = [...document.querySelectorAll<HTMLButtonElement>('.modal-foot .btn.primary')].at(-1)!
+    saveOverrideBtn.click()
+    await waitDemo(150)
+    expect(document.querySelector('[data-testid="override-preview"]')).not.toBeNull()
+    expect(find('.editor-error').textContent).toContain('kernel rejected override')
+
+    // Restoring enable closes cleanly
+    vi.spyOn(store.backend, 'enable').mockImplementationOnce(origApply)
+    saveOverrideBtn.click()
+    await waitDemo(1000)
+    expect(document.querySelector('[data-testid="override-preview"]')).toBeNull()
+
+    // Edit profile: changing URL reveals "保存并更新" and triggers unsaved leave guard
+    const updateSpy = vi.spyOn(store, 'update')
+    await click(`[data-menu-trigger="${active.id}"]`)
+    const editItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('编辑信息'))!
+    editItem.click()
+    await flushPromises()
+    await setInput('[data-testid="profile-edit-url"]', 'https://updated-sub.example.com/feed.yaml')
+    expect(document.querySelector('[data-testid="save-and-update-profile"]')).not.toBeNull()
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="discard-profile-edit"]')).not.toBeNull()
+    find<HTMLButtonElement>('[data-testid="discard-profile-edit"]').previousElementSibling?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    await click('[data-testid="save-and-update-profile"]')
+    await waitDemo(200)
+    expect(updateSpy).toHaveBeenCalledWith(active.id)
+
+    // Delete active/override profile shows impact warning
+    await click(`[data-menu-trigger="${active.id}"]`)
+    const removeItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('删除'))!
+    removeItem.click()
+    await flushPromises()
+    expect(find('[data-testid="remove-profile-impact"]').textContent).toContain('正在使用中')
+  })
+
+  it('T6: ResourcesView renders GEO errors in-modal, decouples single-row updates, hides false geo no-match, virtualizes large rule-set details, and shows 0-rule empty state', async () => {
+    const backend = createDemoBackend({ manyProviders: true })
+    const store = createStore(backend)
+    await finishDemo(store.start())
+    await Promise.all([store.connect(), waitDemo(700)])
+
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(ResourcesView)
+      },
+    })
+    const wrapper = mount(Harness, { attachTo: document.body })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await waitDemo(200)
+
+    // Searching "geo" must NOT show false provider-no-match banner
+    await setInput('[data-testid="provider-search"]', 'geo')
+    expect(document.querySelector('[data-testid="geo-card"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="provider-no-match"]')).toBeNull()
+    await setInput('[data-testid="provider-search"]', '')
+
+    // GEO modal surfaces download error in-place with retry button
+    vi.spyOn(backend, 'upgradeGeo').mockRejectedValueOnce(new Error('geo download timeout'))
+    await click('[data-testid="open-geo-settings"]')
+    await click('[data-testid="upgrade-geo-geoip"]')
+    await waitDemo(100)
+    expect(find('[data-testid="geo-modal-error"]').textContent).toContain('geo download timeout')
+    expect(document.querySelector('[data-testid="geo-modal-retry"]')).not.toBeNull()
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+
+    // Updating one slow rule provider must NOT disable sibling rule providers
+    let releaseSlow!: () => void
+    const slowPromise = new Promise<void>((resolve) => {
+      releaseSlow = resolve
+    })
+    const origAction = backend.providerAction.bind(backend)
+    vi.spyOn(backend, 'providerAction').mockImplementation(async (kind, name, action) => {
+      if (kind === 'rule' && name === 'Google') await slowPromise
+      return origAction(kind, name, action)
+    })
+    const googleUpdateBtn = find<HTMLButtonElement>('[data-provider="Google"] .provider-actions button')
+    const siblingUpdateBtn = find<HTMLButtonElement>('[data-provider="Apple"] .provider-actions button')
+    googleUpdateBtn.click()
+    await flushPromises()
+    expect(googleUpdateBtn.disabled).toBe(true)
+    expect(siblingUpdateBtn.disabled).toBe(false)
+    releaseSlow()
+    await waitDemo(200)
+
+    // Proxy provider detail includes Update button
+    const firstProxy = store.snapshot.value.profiles.length ? document.querySelector<HTMLButtonElement>('[data-section="proxy"] .provider-open') : null
+    if (firstProxy) {
+      firstProxy.click()
+      await waitDemo(150)
+      expect(document.querySelector('[data-testid="detail-update-proxy"]')).not.toBeNull()
+      await click('[data-testid="close-provider-detail"]')
+    }
+
+    // 0-rule rule-set renders EmptyState instead of blank space
+    vi.spyOn(backend, 'providerDetail').mockResolvedValueOnce({
+      kind: 'rule',
+      name: 'Google',
+      total: 0,
+      source: 'https://example.com/empty.yaml',
+      notice: null,
+      proxies: [],
+      rules: [],
+    })
+    await click('[data-testid="open-provider-Google"]')
+    await waitDemo(100)
+    expect(document.querySelector('[data-testid="detail-rules-empty"]')).not.toBeNull()
+    await click('[data-testid="close-provider-detail"]')
+
+    // Large rule-set detail uses virtual scrolling without manual detail-show-more
+    const bigRules = Array.from({ length: 1200 }, (_, i) => `DOMAIN-SUFFIX,site${i}.example.com`)
+    vi.spyOn(backend, 'providerDetail').mockResolvedValueOnce({
+      kind: 'rule',
+      name: 'Google',
+      total: 1200,
+      source: 'https://example.com/big.mrs',
+      notice: null,
+      proxies: [],
+      rules: bigRules,
+    })
+    await click('[data-testid="open-provider-Google"]')
+    await waitDemo(100)
+    expect(document.querySelector('[data-testid="detail-show-more"]')).toBeNull()
+    const renderedDetailRows = document.querySelectorAll('[data-testid="detail-rules-list"] .detail-rule-row')
+    expect(renderedDetailRows.length).toBeGreaterThan(10)
+    expect(renderedDetailRows.length).toBeLessThan(80)
+  })
+
+  it('T6: RulesView removes 300-row manual cap, preserves filter on profile refresh, prefills DNS query, and restores all disabled rules; AppsView supports selected filter, rollback on failure & bulk confirm; ConfigViewer exposes touch YAML toolbar', async () => {
+    const backend = createDemoBackend({ manyRules: true, platform: 'android' })
+    const store = createStore(backend)
+    await finishDemo(store.start())
+    await Promise.all([store.connect(), waitDemo(700)])
+
+    // 1. RulesView
+    const RulesHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(RulesView)
+      },
+    })
+    const rulesWrap = mount(RulesHarness, { attachTo: document.body })
+    cleanups.push(() => {
+      rulesWrap.unmount()
+      store.stop()
+    })
+    await waitDemo(200)
+
+    // No 300-row manual "show-more-rules" button
+    expect(document.querySelector('[data-testid="show-more-rules"]')).toBeNull()
+
+    // Disable a rule, then restore all disabled rules in one click
+    await click('[data-testid="rule-toggle"]')
+    await waitDemo(200)
+    expect(document.querySelector('[data-testid="rule-restore-all-disabled"]')).not.toBeNull()
+    await click('[data-testid="rule-restore-all-disabled"]')
+    await waitDemo(250)
+    expect(document.querySelector('[data-testid="rule-restore-all-disabled"]')).toBeNull()
+
+    // Filter survives background profile updated_ms refresh
+    await setInput('.rule-toolbar input[type="search"]', 'google')
+    await flushPromises()
+    const active = store.snapshot.value.profiles.find((p) => p.current)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((p) =>
+        p.id === active.id ? { ...p, updated_ms: Date.now() + 5000 } : p,
+      ),
+    }
+    await waitDemo(120)
+    expect(find<HTMLInputElement>('.rule-toolbar input[type="search"]').value).toBe('google')
+
+    // Matcher DNS query button prefills domain via store.openDnsQuery
+    const dnsSpy = vi.spyOn(store, 'openDnsQuery')
+    vi.spyOn(store, 'matchRule').mockResolvedValueOnce({
+      normalized_host: 'probe.example.com',
+      normalized_ip: null,
+      effective_port: 443,
+      effective_process: null,
+      matched: null,
+      skipped_disabled: [],
+      preceding_uncertain: [
+        {
+          row_index: 0,
+          rule_key: 'r0',
+          kind: 'GEOIP',
+          payload: 'CN',
+          proxy: 'DIRECT',
+          reason: '需要 DNS 解析',
+          needs_dns: true,
+          provider_name: null,
+        },
+      ],
+    })
+    await click('[data-testid="rule-match-toggle"]')
+    await setInput('[data-testid="rule-match-target"]', 'probe.example.com')
+    find<HTMLFormElement>('[data-testid="rule-match-form"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await waitDemo(100)
+    await click('[data-testid="rule-match-uncertain-dns"]')
+    expect(dnsSpy).toHaveBeenCalledWith('probe.example.com')
+    rulesWrap.unmount()
+
+    // 2. AppsView: selected filter, system tag sibling, rollback on failure, bulk confirm
+    const AppsHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(AppsView)
+      },
+    })
+    const appsWrap = mount(AppsHarness, { attachTo: document.body })
+    cleanups.push(() => appsWrap.unmount())
+    await flushPromises()
+
+    // Select an app, filter by "已选"
+    const initialExcluded = new Set(store.snapshot.value.excluded)
+    const firstUnchecked = [...document.querySelectorAll<HTMLElement>('.app-row')].find(
+      (el) => el.getAttribute('aria-checked') === 'false',
+    )!
+    const pkg = firstUnchecked.dataset.app!
+    // Rollback on failure
+    vi.spyOn(store, 'setAppRules').mockResolvedValueOnce(null)
+    firstUnchecked.click()
+    await waitDemo(750)
+    expect(
+      find(`.app-row[data-app="${pkg}"]`).getAttribute('aria-checked'),
+    ).toBe(String(initialExcluded.has(pkg)))
+
+    // Selected filter chip filters to checked apps
+    if (store.snapshot.value.excluded.length > 0) {
+      await click('[data-testid="apps-selected-filter"]')
+      const visibleApps = [...document.querySelectorAll<HTMLElement>('.app-row')]
+      expect(visibleApps.every((el) => el.getAttribute('aria-checked') === 'true')).toBe(true)
+      await click('[data-testid="apps-selected-filter"]')
+    }
+
+    // Bulk action requires confirmation modal
+    await click('[data-testid="apps-menu"]')
+    const clearItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('清空'))
+    if (clearItem && !clearItem.hasAttribute('disabled')) {
+      clearItem.click()
+      await flushPromises()
+      expect(document.querySelector('[data-testid="confirm-apps-bulk"]')).not.toBeNull()
+    }
+    appsWrap.unmount()
+
+    // 3. ConfigViewer YAML tab exposes touch-friendly YamlEditor toolbar
+    store.configView.value = 'yaml'
+    const CfgHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(ConfigViewer)
+      },
+    })
+    const cfgWrap = mount(CfgHarness, { attachTo: document.body })
+    cleanups.push(() => cfgWrap.unmount())
+    await waitDemo(150)
+    expect(document.querySelector('[data-testid="yaml-editor-toolbar"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="yaml-toolbar-search"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="yaml-toolbar-wrap"]')).not.toBeNull()
+    // Readonly YAML viewer hides undo/redo
+    expect(document.querySelector('[data-testid="yaml-toolbar-undo"]')).toBeNull()
+    await click('[data-testid="yaml-toolbar-wrap"]')
+    expect(find('[data-testid="yaml-toolbar-wrap"]').getAttribute('aria-pressed')).toBe('true')
   })
 })

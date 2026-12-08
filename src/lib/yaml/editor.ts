@@ -14,7 +14,7 @@ import {
   type CompletionResult as CmCompletionResult,
 } from '@codemirror/autocomplete'
 import { javascript } from '@codemirror/lang-javascript'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, redoDepth, undo, undoDepth } from '@codemirror/commands'
 import { yaml } from '@codemirror/lang-yaml'
 import {
   bracketMatching,
@@ -27,7 +27,7 @@ import {
   syntaxTree,
 } from '@codemirror/language'
 import { linter, lintGutter, type Diagnostic } from '@codemirror/lint'
-import { highlightSelectionMatches, search, searchKeymap } from '@codemirror/search'
+import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search'
 import { Compartment, EditorSelection, EditorState } from '@codemirror/state'
 import {
   Decoration,
@@ -53,6 +53,7 @@ import { completeConfigAccess, SCRIPT_SNIPPETS, type OverrideLanguage } from './
 export interface YamlEditorOptions {
   doc: string
   readOnly?: boolean
+  lineWrap?: boolean
   placeholder?: string
   label?: string
   names?: () => KnownNames
@@ -61,6 +62,7 @@ export interface YamlEditorOptions {
   language?: OverrideLanguage
   onChange?: (value: string) => void
   onSave?: () => void
+  onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void
 }
 
 export interface YamlEditorHandle {
@@ -68,7 +70,12 @@ export interface YamlEditorHandle {
   getValue(): string
   setValue(value: string): void
   setReadOnly(readOnly: boolean): void
+  setLineWrap(wrap: boolean): void
   setLanguage(language: OverrideLanguage): void
+  openSearch(): void
+  undo(): boolean
+  redo(): boolean
+  historyState(): { canUndo: boolean; canRedo: boolean }
   focus(): void
   destroy(): void
 }
@@ -213,8 +220,12 @@ const theme = EditorView.theme({
 export function createYamlEditor(parent: HTMLElement, options: YamlEditorOptions): YamlEditorHandle {
   let currentText = options.doc
   let language: OverrideLanguage = options.language ?? 'yaml'
+  let lineWrap = Boolean(options.lineWrap)
+  let lastCanUndo = false
+  let lastCanRedo = false
   const editable = new Compartment()
   const languageConf = new Compartment()
+  const lineWrapConf = new Compartment()
   const readOnlyState = (readOnly: boolean) => [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]
 
   const source = (context: CompletionContext) => {
@@ -277,12 +288,21 @@ export function createYamlEditor(parent: HTMLElement, options: YamlEditorOptions
           indentWithTab,
         ]),
         editable.of(readOnlyState(Boolean(options.readOnly))),
+        lineWrapConf.of(lineWrap ? EditorView.lineWrapping : []),
         options.placeholder ? placeholderExt(options.placeholder) : [],
         EditorView.contentAttributes.of({ 'aria-label': options.label ?? 'YAML', spellcheck: 'false', autocapitalize: 'off', autocorrect: 'off' }),
         EditorView.updateListener.of((update) => {
-          if (!update.docChanged) return
-          currentText = update.state.doc.toString()
-          if (!applying) options.onChange?.(currentText)
+          if (update.docChanged) {
+            currentText = update.state.doc.toString()
+            if (!applying) options.onChange?.(currentText)
+          }
+          const canUndo = undoDepth(update.state) > 0
+          const canRedo = redoDepth(update.state) > 0
+          if (canUndo !== lastCanUndo || canRedo !== lastCanRedo) {
+            lastCanUndo = canUndo
+            lastCanRedo = canRedo
+            options.onHistoryChange?.({ canUndo, canRedo })
+          }
         }),
         theme,
       ],
@@ -304,11 +324,26 @@ export function createYamlEditor(parent: HTMLElement, options: YamlEditorOptions
     setReadOnly(readOnly: boolean) {
       view.dispatch({ effects: editable.reconfigure(readOnlyState(readOnly)) })
     },
+    setLineWrap(wrap: boolean) {
+      if (wrap === lineWrap) return
+      lineWrap = wrap
+      view.dispatch({ effects: lineWrapConf.reconfigure(wrap ? EditorView.lineWrapping : []) })
+    },
     setLanguage(next: OverrideLanguage) {
       if (next === language) return
       language = next
       view.dispatch({ effects: languageConf.reconfigure(languageExtensions(next)) })
     },
+    openSearch() {
+      view.focus()
+      openSearchPanel(view)
+    },
+    undo: () => undo(view),
+    redo: () => redo(view),
+    historyState: () => ({
+      canUndo: undoDepth(view.state) > 0,
+      canRedo: redoDepth(view.state) > 0,
+    }),
     focus: () => view.focus(),
     destroy: () => view.destroy(),
   }

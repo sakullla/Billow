@@ -31,12 +31,57 @@ const emit = defineEmits<{
 const store = useStore()
 const raw = ref('')
 const dialerChoice = ref('direct')
+const fixedProxyName = ref('')
+const fixedProxyManual = ref(false)
 const preview = ref<ParseNodesResult>({ parsed: [], errors: [] })
 const previewing = ref(false)
 const qrBusy = ref(false)
 const submitError = ref<string | null>(null)
+const discardOpen = ref(false)
+const initialRaw = ref('')
+const initialDialer = ref('direct')
 let previewSeq = 0
 let previewTimer: ReturnType<typeof setTimeout> | null = null
+
+const MANUAL_FIXED_PROXY = '__manual__'
+
+const isDirty = computed(
+  () =>
+    props.open &&
+    (raw.value.trim() !== initialRaw.value ||
+      dialerChoice.value !== initialDialer.value ||
+      Boolean(fixedProxyName.value.trim())),
+)
+
+function appendRawText(incoming: string) {
+  const next = incoming.trim()
+  if (!next) return
+  const existing = raw.value.trim()
+  raw.value = existing ? `${existing}\n${next}` : next
+}
+
+function beforeClose(): boolean {
+  if (store.busy['customNodes:import'] || qrBusy.value) return false
+  if (isDirty.value) {
+    discardOpen.value = true
+    return false
+  }
+  return true
+}
+
+function requestClose() {
+  if (store.busy['customNodes:import'] || qrBusy.value) return
+  if (isDirty.value) {
+    discardOpen.value = true
+    return
+  }
+  emit('close')
+}
+
+function confirmDiscard() {
+  discardOpen.value = false
+  emit('close')
+}
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
 const isChainedMode = computed(() => dialerChoice.value !== 'direct')
@@ -82,7 +127,7 @@ async function handleQrOutcome(outcome: QrImportOutcome) {
   }
   submitError.value = null
   if (outcome.route.kind === 'nodes') {
-    raw.value = outcome.route.raw
+    appendRawText(outcome.route.raw)
     await runPreview(raw.value)
     return
   }
@@ -186,8 +231,56 @@ const dialerOptions = computed<SelectOption[]>(() => {
       icon: 'layers',
     })
   }
+  options.push({ value: 'fixed_proxy', label: tr('指定订阅节点名…'), icon: 'locate' })
   return options
 })
+
+const fixedProxyOptions = computed<SelectOption[]>(() => {
+  const seen = new Set<string>()
+  const options: SelectOption[] = []
+  for (const group of store.snapshot.value.node_catalog) {
+    if (group.hidden || group.name === LANDING_GROUP_NAME || seen.has(group.name)) continue
+    seen.add(group.name)
+    options.push({
+      value: group.name,
+      label: group.name,
+      hint: tr('代理组'),
+      groupIcon: group.icon,
+      groupType: group.group_type || 'select',
+    })
+  }
+  for (const group of store.snapshot.value.node_catalog) {
+    for (const node of group.nodes) {
+      if (!node.name || seen.has(node.name)) continue
+      seen.add(node.name)
+      options.push({
+        value: node.name,
+        label: node.name,
+        hint: node.node_type || undefined,
+        icon: 'globe',
+      })
+    }
+  }
+  const current = fixedProxyName.value.trim()
+  if (current && !seen.has(current)) {
+    options.unshift({ value: current, label: current, hint: tr('当前值'), icon: 'locate' })
+  }
+  options.push({ value: MANUAL_FIXED_PROXY, label: tr('手动输入名称…'), icon: 'edit' })
+  return options
+})
+
+const hasFixedProxyCatalog = computed(() => fixedProxyOptions.value.length > 1)
+
+function onFixedProxySelect(value: string | number) {
+  const next = String(value)
+  submitError.value = null
+  if (next === MANUAL_FIXED_PROXY) {
+    fixedProxyManual.value = true
+    return
+  }
+  fixedProxyManual.value = false
+  fixedProxyName.value = next
+}
 
 function protocolTone(protocol: string): string {
   const p = protocol.toLowerCase()
@@ -205,6 +298,9 @@ function resolveDialer(choice: string): DialerTarget {
   }
   if (choice.startsWith('custom_node:')) {
     return { kind: 'custom_node', id: choice.slice('custom_node:'.length) }
+  }
+  if (choice === 'fixed_proxy') {
+    return { kind: 'fixed_proxy', name: fixedProxyName.value.trim() }
   }
   return { kind: 'direct' }
 }
@@ -258,11 +354,19 @@ watch(
       clearTimeout(previewTimer)
       previewTimer = null
     }
-    if (!open) return
+    if (!open) {
+      discardOpen.value = false
+      return
+    }
     nativeQrAvailable.value = canScanNativeQr()
     submitError.value = null
+    discardOpen.value = false
+    fixedProxyName.value = ''
+    fixedProxyManual.value = false
     dialerChoice.value = hasSubscription.value ? 'profile_group:' : 'direct'
     raw.value = props.initialText?.trim() ?? ''
+    initialRaw.value = raw.value
+    initialDialer.value = dialerChoice.value
     if (raw.value) void runPreview(raw.value)
     else preview.value = { parsed: [], errors: [] }
   },
@@ -273,7 +377,7 @@ async function pasteClipboard() {
   try {
     const text = await navigator.clipboard.readText()
     if (text && text.trim()) {
-      raw.value = text.trim()
+      appendRawText(text)
       void runPreview(raw.value)
     } else {
       store.toast(tr('剪贴板为空'), 'info')
@@ -287,6 +391,11 @@ async function submit() {
   const trimmed = raw.value.trim()
   if (!trimmed || store.busy['customNodes:import']) return
   submitError.value = null
+  const dialer = resolveDialer(dialerChoice.value)
+  if (dialer.kind === 'fixed_proxy' && !dialer.name) {
+    submitError.value = tr('请填写中转节点或代理组名称')
+    return
+  }
   if (preview.value.parsed.length === 0) {
     await runPreview(trimmed)
   }
@@ -294,7 +403,7 @@ async function submit() {
     submitError.value = preview.value.errors[0]?.reason ?? tr('没有识别到可导入的节点')
     return
   }
-  const result = await store.importCustomNodes(trimmed, resolveDialer(dialerChoice.value))
+  const result = await store.importCustomNodes(trimmed, dialer)
   if (!result) {
     submitError.value = store.lastRunError.value ?? tr('导入失败')
     return
@@ -310,6 +419,7 @@ async function submit() {
     wide
     :title="t('customNodes.import.title')"
     :subtitle="tr('支持主流协议分享链接、Base64 列表或单节点 YAML')"
+    :before-close="beforeClose"
     @close="emit('close')"
   >
     <div class="stack custom-import-body" @paste="onPaste">
@@ -431,8 +541,10 @@ async function submit() {
         <div class="grow stack-xs">
           <strong>{{ t('customNodes.import.previewErrors', { count: preview.errors.length }) }}</strong>
           <ul class="custom-error-list">
-            <li v-for="err in preview.errors" :key="`${err.index}-${err.source}`">
-              <span class="mono">#{{ err.index }}</span> {{ err.reason }}
+            <li v-for="err in preview.errors" :key="`${err.index}-${err.source}`" class="custom-error-item">
+              <span class="mono">#{{ err.index }}</span>
+              <span>{{ err.reason }}</span>
+              <code v-if="err.source" class="custom-error-source mono ellipsis" :title="err.source">{{ err.source }}</code>
             </li>
           </ul>
         </div>
@@ -507,9 +619,41 @@ async function submit() {
                   :label="t('customNodes.dialer.label')"
                   class="field-select"
                   data-testid="custom-import-dialer"
-                  @update:model-value="(value) => { dialerChoice = String(value) }"
+                  @update:model-value="(value) => { dialerChoice = String(value); submitError = null }"
                 />
               </div>
+            </div>
+
+            <div v-if="dialerChoice === 'fixed_proxy'" class="field">
+              <div class="field-label-row">
+                <span>{{ tr('固定中转节点或组名') }}</span>
+                <button
+                  v-if="fixedProxyManual && hasFixedProxyCatalog"
+                  type="button"
+                  class="link-btn small"
+                  @click="fixedProxyManual = false"
+                >
+                  {{ tr('从列表选择') }}
+                </button>
+              </div>
+              <SelectField
+                v-if="hasFixedProxyCatalog && !fixedProxyManual"
+                :model-value="fixedProxyName"
+                :options="fixedProxyOptions"
+                :sheet="compact"
+                :label="tr('固定中转节点或组名')"
+                class="field-select"
+                data-testid="custom-import-fixed-proxy"
+                @update:model-value="onFixedProxySelect"
+              />
+              <input
+                v-else
+                v-model="fixedProxyName"
+                type="text"
+                spellcheck="false"
+                :placeholder="tr('例如：香港 01')"
+                data-testid="custom-import-fixed-proxy"
+              />
             </div>
           </div>
         </div>
@@ -522,7 +666,7 @@ async function submit() {
     </div>
 
     <template #footer>
-      <button type="button" class="btn ghost" @click="emit('close')">{{ tr('取消') }}</button>
+      <button type="button" class="btn ghost" @click="requestClose">{{ tr('取消') }}</button>
       <button
         type="button"
         class="btn primary"
@@ -533,6 +677,14 @@ async function submit() {
         <span v-if="store.busy['customNodes:import']" class="spinner xs" aria-hidden="true" />
         {{ preview.parsed.length > 0 ? tr('导入 {0} 个节点', { 0: preview.parsed.length }) : t('customNodes.import.confirm') }}
       </button>
+    </template>
+  </Modal>
+
+  <Modal :open="discardOpen" :title="tr('放弃待导入的节点？')" @close="discardOpen = false">
+    <p>{{ tr('关闭后，当前已输入但尚未导入的节点链接会丢失。') }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn danger" data-testid="discard-custom-import" @click="confirmDiscard">{{ tr('放弃内容') }}</button>
     </template>
   </Modal>
 </template>
@@ -553,5 +705,21 @@ async function submit() {
 .custom-qr-file-btn.disabled {
   opacity: 0.5;
   pointer-events: none;
+}
+
+.custom-error-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.custom-error-source {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--sunken);
+  color: var(--text-2);
+  font-size: 11px;
 }
 </style>

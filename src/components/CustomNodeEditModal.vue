@@ -33,8 +33,26 @@ const enabled = ref(true)
 const note = ref('')
 const dialerChoice = ref('direct')
 const fixedProxyName = ref('')
+const fixedProxyManual = ref(false)
 const showPassword = ref(false)
 const error = ref<string | null>(null)
+const discardOpen = ref(false)
+const initialSnapshot = ref('')
+const preservedExtraLines = ref<string[]>([])
+
+const MANUAL_FIXED_PROXY = '__manual__'
+const SIMPLE_YAML_KEYS = new Set([
+  'name',
+  'type',
+  'server',
+  'port',
+  'username',
+  'password',
+  'tls',
+  'skip-cert-verify',
+  'udp',
+  'dialer-proxy',
+])
 
 const simple = ref<SimpleProxyForm>({
   name: '',
@@ -53,6 +71,9 @@ const yamlText = ref('')
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
 const isChainedMode = computed(() => dialerChoice.value !== 'direct')
+const canUseSimpleMode = computed(
+  () => !props.node || ['socks5', 'http'].includes(props.node.protocol.toLowerCase()),
+)
 const knownNames = computed(() => {
   const catalog = store.snapshot.value.node_catalog
   return {
@@ -60,6 +81,53 @@ const knownNames = computed(() => {
     proxies: [...new Set(catalog.flatMap((group) => group.nodes.map((node) => node.name)))],
   }
 })
+
+const fixedProxyOptions = computed<SelectOption[]>(() => {
+  const seen = new Set<string>()
+  const options: SelectOption[] = []
+  for (const group of store.snapshot.value.node_catalog) {
+    if (group.hidden || group.name === LANDING_GROUP_NAME || seen.has(group.name)) continue
+    seen.add(group.name)
+    options.push({
+      value: group.name,
+      label: group.name,
+      hint: tr('代理组'),
+      groupIcon: group.icon,
+      groupType: group.group_type || 'select',
+    })
+  }
+  for (const group of store.snapshot.value.node_catalog) {
+    for (const node of group.nodes) {
+      if (!node.name || seen.has(node.name)) continue
+      seen.add(node.name)
+      options.push({
+        value: node.name,
+        label: node.name,
+        hint: node.node_type || undefined,
+        icon: 'globe',
+      })
+    }
+  }
+  const current = fixedProxyName.value.trim()
+  if (current && !seen.has(current)) {
+    options.unshift({ value: current, label: current, hint: tr('当前值'), icon: 'locate' })
+  }
+  options.push({ value: MANUAL_FIXED_PROXY, label: tr('手动输入名称…'), icon: 'edit' })
+  return options
+})
+
+const hasFixedProxyCatalog = computed(() => fixedProxyOptions.value.length > 1)
+
+function onFixedProxySelect(value: string | number) {
+  const next = String(value)
+  error.value = null
+  if (next === MANUAL_FIXED_PROXY) {
+    fixedProxyManual.value = true
+    return
+  }
+  fixedProxyManual.value = false
+  fixedProxyName.value = next
+}
 
 const modalSubtitle = computed(() => {
   if (!props.node) return tr('填写节点参数或直接粘贴单节点 YAML')
@@ -185,33 +253,185 @@ function unquoteYamlScalar(raw: string): string {
   return trimmed
 }
 
-function extractSimpleFromYaml(node: CustomNode): SimpleProxyForm | null {
-  const proto = node.protocol.toLowerCase()
-  if (proto !== 'socks5' && proto !== 'http') return null
+function quoteYamlScalar(value: string): string {
+  if (!value) return '""'
+  if (
+    /^[\s]|[\s]$/.test(value) ||
+    /[:#{}[\],&*?|<>=!%@`'"\\]/.test(value) ||
+    /^(true|false|null|~|-?\d+(\.\d+)?)$/i.test(value)
+  ) {
+    return JSON.stringify(value)
+  }
+  return value
+}
+
+function parseSimpleFromYaml(
+  rawYaml: string,
+  fallbackName = '',
+  fallbackProto = '',
+): { form: SimpleProxyForm | null; extraLines: string[]; protocol: string } {
   const fields: Record<string, string> = {}
-  for (const line of node.raw_yaml.split(/\r?\n/)) {
-    const trimmed = line.trim().replace(/^-\s+/, '')
+  const extraLines: string[] = []
+  const lines = rawYaml.split(/\r?\n/)
+  let skippingNested = false
+  let capturingExtraBlock = false
+  let baseIndent = 0
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!
+    const trimmed = rawLine.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
-    const idx = trimmed.indexOf(':')
-    if (idx <= 0) continue
-    const key = trimmed.slice(0, idx).trim()
-    const value = unquoteYamlScalar(trimmed.slice(idx + 1))
-    fields[key] = value
+    const indent = rawLine.length - rawLine.trimStart().length
+    const isListHead = i === 0 && trimmed.startsWith('- ')
+    const normalized = isListHead ? trimmed.slice(2).trim() : trimmed
+
+    if (capturingExtraBlock && indent > baseIndent) {
+      extraLines.push(rawLine)
+      continue
+    }
+    if (skippingNested && indent > baseIndent) {
+      continue
+    }
+    capturingExtraBlock = false
+    skippingNested = false
+
+    const idx = normalized.indexOf(':')
+    if (idx <= 0) {
+      extraLines.push(rawLine)
+      continue
+    }
+    const key = normalized.slice(0, idx).trim()
+    const rawVal = normalized.slice(idx + 1).trim()
+    baseIndent = isListHead ? 2 : indent
+    if (SIMPLE_YAML_KEYS.has(key)) {
+      fields[key] = unquoteYamlScalar(rawVal)
+      skippingNested = rawVal === ''
+    } else {
+      extraLines.push(isListHead ? normalized : rawLine)
+      capturingExtraBlock = rawVal === ''
+    }
+  }
+
+  const proto = (fields.type || fallbackProto).toLowerCase()
+  if (proto !== 'socks5' && proto !== 'http') {
+    return { form: null, extraLines, protocol: proto }
   }
   const server = fields.server ?? ''
   const port = Number(fields.port)
-  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null
-  return {
-    name: node.name || fields.name || '',
-    protocol: proto,
-    server,
-    port,
-    username: fields.username ?? '',
-    password: fields.password ?? '',
-    tls: fields.tls === 'true',
-    skip_cert_verify: fields['skip-cert-verify'] === 'true',
-    udp: fields.udp !== 'false',
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+    return { form: null, extraLines, protocol: proto }
   }
+  return {
+    protocol: proto,
+    extraLines,
+    form: {
+      name: fields.name || fallbackName || '',
+      protocol: proto,
+      server,
+      port,
+      username: fields.username ?? '',
+      password: fields.password ?? '',
+      tls: fields.tls === 'true',
+      skip_cert_verify: fields['skip-cert-verify'] === 'true',
+      udp: fields.udp !== 'false',
+    },
+  }
+}
+
+function serializeSimpleToYaml(f: SimpleProxyForm, extraLines: string[] = []): string {
+  const out: string[] = []
+  const name = f.name.trim()
+  if (name) out.push(`name: ${quoteYamlScalar(name)}`)
+  out.push(`type: ${f.protocol}`)
+  const server = f.server.trim()
+  if (server) out.push(`server: ${quoteYamlScalar(server)}`)
+  if (Number.isInteger(Number(f.port)) && Number(f.port) >= 1 && Number(f.port) <= 65535) {
+    out.push(`port: ${Number(f.port)}`)
+  }
+  const username = f.username.trim()
+  if (username) out.push(`username: ${quoteYamlScalar(username)}`)
+  if (f.password) out.push(`password: ${quoteYamlScalar(f.password)}`)
+  if (f.tls) {
+    out.push('tls: true')
+    if (f.skip_cert_verify) out.push('skip-cert-verify: true')
+  }
+  if (f.protocol === 'socks5') {
+    out.push(`udp: ${f.udp ? 'true' : 'false'}`)
+  }
+  for (const line of extraLines) out.push(line)
+  return out.join('\n')
+}
+
+function switchEditMode(next: 'simple' | 'yaml') {
+  if (next === mode.value) return
+  error.value = null
+  if (next === 'yaml') {
+    const hasSimpleContent = Boolean(
+      simple.value.name.trim() ||
+        simple.value.server.trim() ||
+        simple.value.username.trim() ||
+        simple.value.password ||
+        preservedExtraLines.value.length,
+    )
+    if (hasSimpleContent) {
+      yamlName.value = simple.value.name
+      yamlText.value = serializeSimpleToYaml(simple.value, preservedExtraLines.value)
+    }
+    mode.value = 'yaml'
+    return
+  }
+  const trimmed = yamlText.value.trim()
+  if (!trimmed) {
+    preservedExtraLines.value = []
+    mode.value = 'simple'
+    return
+  }
+  const parsed = parseSimpleFromYaml(trimmed, yamlName.value)
+  if (!parsed.form) {
+    error.value = tr('当前 YAML 不是 SOCKS5/HTTP 节点或缺少有效服务器与端口，请继续使用 YAML 编辑')
+    return
+  }
+  simple.value = parsed.form
+  preservedExtraLines.value = parsed.extraLines
+  mode.value = 'simple'
+}
+
+function currentDraftSnapshot(): string {
+  return JSON.stringify({
+    mode: mode.value,
+    enabled: enabled.value,
+    note: note.value,
+    dialerChoice: dialerChoice.value,
+    fixedProxyName: fixedProxyName.value,
+    simple: simple.value,
+    yamlName: yamlName.value,
+    yamlText: yamlText.value,
+  })
+}
+
+const isDirty = computed(() => props.open && currentDraftSnapshot() !== initialSnapshot.value)
+
+function beforeClose(): boolean {
+  if (store.busy['customNodes:save']) return false
+  if (isDirty.value) {
+    discardOpen.value = true
+    return false
+  }
+  return true
+}
+
+function requestClose() {
+  if (store.busy['customNodes:save']) return
+  if (isDirty.value) {
+    discardOpen.value = true
+    return
+  }
+  emit('close')
+}
+
+function confirmDiscard() {
+  discardOpen.value = false
+  emit('close')
 }
 
 function encodeDialer(dialer: DialerTarget): { choice: string; fixedName: string } {
@@ -244,15 +464,21 @@ function decodeDialer(): DialerTarget {
 watch(
   () => [props.open, props.node] as const,
   ([open, node]) => {
-    if (!open) return
+    if (!open) {
+      discardOpen.value = false
+      return
+    }
     error.value = null
+    discardOpen.value = false
     showPassword.value = false
+    fixedProxyManual.value = false
     if (!node) {
       mode.value = 'simple'
       enabled.value = true
       note.value = ''
       dialerChoice.value = hasSubscription.value ? 'profile_group:' : 'direct'
       fixedProxyName.value = ''
+      preservedExtraLines.value = []
       simple.value = {
         name: '',
         protocol: 'socks5',
@@ -266,6 +492,7 @@ watch(
       }
       yamlName.value = ''
       yamlText.value = ''
+      initialSnapshot.value = currentDraftSnapshot()
       return
     }
     enabled.value = node.enabled
@@ -275,11 +502,13 @@ watch(
     fixedProxyName.value = encoded.fixedName
     yamlName.value = node.name
     yamlText.value = node.raw_yaml
-    const extracted = extractSimpleFromYaml(node)
-    if (extracted) {
-      simple.value = extracted
+    const parsed = parseSimpleFromYaml(node.raw_yaml, node.name, node.protocol)
+    if (parsed.form) {
+      simple.value = { ...parsed.form, name: node.name || parsed.form.name }
+      preservedExtraLines.value = parsed.extraLines
       mode.value = 'simple'
     } else {
+      preservedExtraLines.value = []
       simple.value = {
         name: node.name,
         protocol: 'socks5',
@@ -293,6 +522,7 @@ watch(
       }
       mode.value = 'yaml'
     }
+    initialSnapshot.value = currentDraftSnapshot()
   },
   { immediate: true },
 )
@@ -319,21 +549,34 @@ async function submit() {
       return
     }
     const name = simple.value.name.trim() || `${server}:${port}`
-    input = {
-      id: props.node?.id ?? null,
+    const normalizedSimple: SimpleProxyForm = {
+      ...simple.value,
       name,
-      enabled: enabled.value,
-      note: note.value.trim(),
-      dialer,
-      simple: {
-        ...simple.value,
+      server,
+      port,
+      username: simple.value.username.trim(),
+      password: simple.value.password,
+    }
+    if (preservedExtraLines.value.length > 0) {
+      input = {
+        id: props.node?.id ?? null,
         name,
-        server,
-        port,
-        username: simple.value.username.trim(),
-        password: simple.value.password,
-      },
-      raw_yaml: null,
+        enabled: enabled.value,
+        note: note.value.trim(),
+        dialer,
+        simple: null,
+        raw_yaml: serializeSimpleToYaml(normalizedSimple, preservedExtraLines.value),
+      }
+    } else {
+      input = {
+        id: props.node?.id ?? null,
+        name,
+        enabled: enabled.value,
+        note: note.value.trim(),
+        dialer,
+        simple: normalizedSimple,
+        raw_yaml: null,
+      }
     }
   } else {
     const rawYaml = yamlText.value.trim()
@@ -368,17 +611,19 @@ async function submit() {
     wide
     :title="node ? t('customNodes.edit.titleEdit') : t('customNodes.edit.titleAdd')"
     :subtitle="modalSubtitle"
+    :before-close="beforeClose"
     @close="emit('close')"
   >
-    <form class="stack custom-edit-form" novalidate @submit.prevent="submit">
+    <form id="custom-node-edit-form" class="stack custom-edit-form" novalidate @submit.prevent="submit">
       <Segmented
+        v-if="canUseSimpleMode"
         :model-value="mode"
         :options="modeOptions"
         size="sm"
         block
         :label="tr('编辑方式')"
         data-testid="custom-node-edit-mode"
-        @update:model-value="(value) => { mode = value === 'yaml' ? 'yaml' : 'simple'; error = null }"
+        @update:model-value="(value) => switchEditMode(value === 'yaml' ? 'yaml' : 'simple')"
       />
 
       <template v-if="mode === 'simple'">
@@ -484,6 +729,9 @@ async function submit() {
                 <Toggle v-model="simple.udp" :label="t('customNodes.edit.udp')" data-testid="custom-node-udp" />
               </div>
             </div>
+            <p v-if="preservedExtraLines.length > 0" class="muted small" data-testid="custom-node-extra-keys-hint">
+              {{ tr('已保留 {0} 项扩展 YAML 字段，保存时不会丢失', { 0: preservedExtraLines.length }) }}
+            </p>
           </div>
         </div>
       </template>
@@ -592,16 +840,38 @@ async function submit() {
               <span>{{ dialerWarning }}</span>
             </p>
 
-            <label v-if="dialerChoice === 'fixed_proxy'" class="field">
-              <span>{{ tr('固定中转节点或组名') }}</span>
+            <div v-if="dialerChoice === 'fixed_proxy'" class="field">
+              <div class="field-label-row">
+                <span>{{ tr('固定中转节点或组名') }}</span>
+                <button
+                  v-if="fixedProxyManual && hasFixedProxyCatalog"
+                  type="button"
+                  class="link-btn small"
+                  data-testid="custom-node-fixed-proxy-use-select"
+                  @click="fixedProxyManual = false"
+                >
+                  {{ tr('从列表选择') }}
+                </button>
+              </div>
+              <SelectField
+                v-if="hasFixedProxyCatalog && !fixedProxyManual"
+                :model-value="fixedProxyName"
+                :options="fixedProxyOptions"
+                :sheet="compact"
+                :label="tr('固定中转节点或组名')"
+                class="field-select"
+                data-testid="custom-node-fixed-proxy"
+                @update:model-value="onFixedProxySelect"
+              />
               <input
+                v-else
                 v-model="fixedProxyName"
                 type="text"
                 spellcheck="false"
                 :placeholder="tr('例如：香港 01')"
                 data-testid="custom-node-fixed-proxy"
               />
-            </label>
+            </div>
           </div>
         </div>
       </div>
@@ -620,6 +890,7 @@ async function submit() {
         <Icon name="alert" :size="13" />
         <span>{{ error }}</span>
       </p>
+      <button type="submit" hidden aria-hidden="true" tabindex="-1" />
     </form>
 
     <template #footer>
@@ -627,17 +898,26 @@ async function submit() {
         <Toggle v-model="enabled" :label="tr('启用此节点')" data-testid="custom-node-enabled" />
         <span class="custom-modal-foot-label">{{ tr('启用此节点') }}</span>
       </div>
-      <button type="button" class="btn ghost" @click="emit('close')">{{ tr('取消') }}</button>
+      <button type="button" class="btn ghost" @click="requestClose">{{ tr('取消') }}</button>
       <button
-        type="button"
+        type="submit"
+        form="custom-node-edit-form"
         class="btn primary"
         :disabled="Boolean(store.busy['customNodes:save'])"
         data-testid="custom-node-save"
-        @click="submit"
+        @click.prevent="submit"
       >
         <span v-if="store.busy['customNodes:save']" class="spinner xs" aria-hidden="true" />
         {{ t('customNodes.edit.save') }}
       </button>
+    </template>
+  </Modal>
+
+  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="discardOpen = false">
+    <p>{{ tr('关闭后，这次对自建节点的编辑不会保存。') }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn danger" data-testid="discard-custom-node-edit" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
     </template>
   </Modal>
 </template>
