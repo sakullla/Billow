@@ -26,7 +26,7 @@ import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
-import { registerLayer } from '../lib/ui/focus'
+import { overlayDepth, registerLayer } from '../lib/ui/focus'
 import { useVirtualList } from '../lib/ui/virtual'
 import type { ClosedConnectionRow, ConnectionRow } from '../lib/types'
 
@@ -1106,6 +1106,7 @@ async function restoreReturnContext() {
 let releaseInspectorLayer: (() => void) | null = null
 
 function onInspectorGlobalKeydown(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || overlayDepth() > 0) return
   if (props.compact || selecting.value === null) return
   if (confirmAll.value || confirmClearClosed.value || ctxMenu.value) return
   if (event.key === 'Escape') {
@@ -1116,7 +1117,7 @@ function onInspectorGlobalKeydown(event: KeyboardEvent) {
   }
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return
   const target = event.target as HTMLElement | null
-  if (target?.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="menuitem"]')) {
+  if (target?.closest('input, textarea, select, [contenteditable="true"], [role="menu"], [role="menuitem"], [role="radiogroup"]')) {
     return
   }
   event.preventDefault()
@@ -1180,8 +1181,11 @@ watch(
   [query, routeFilter, protocolFilter, activeOnly, quickProcess, quickHost, sortKey, sortDir, aggSortKey, aggSortDir, tab, viewMode],
   () => {
     clearArmedClose()
-    hoverOrder.value = []
-    aggHoverOrder.value = []
+    hoverOrder.value = hoverHold.value && tab.value === 'active' && !paused.value ? sortedRows.value.map(idOf) : []
+    aggHoverOrder.value =
+      aggHoverHold.value && tab.value === 'active' && !paused.value
+        ? sortedAggregatedRows.value.map((item) => item.key)
+        : []
     if (restoringContext) return
     returnNotice.value = null
     table.reset(tableScroll.value)
@@ -1390,6 +1394,7 @@ function stepSelection(delta: -1 | 1) {
 }
 
 function onInspectorKeydown(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing || overlayDepth() > 0) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -1522,7 +1527,8 @@ function closeDetail(restoreFocus = true) {
   detailFromClosed.value = false
   if (restoreFocus && closedKey && !coarsePointer()) {
     void nextTick(() => {
-      if (document.activeElement && document.activeElement !== document.body) return
+      const active = document.activeElement
+      if (active && active !== document.body && !active.closest('.conn-inspector-panel')) return
       const target =
         document.querySelector<HTMLElement>(`[data-connection-id="${CSS.escape(closedKey)}"]`) ??
         document.querySelector<HTMLElement>('[data-testid="connection-search"]') ??
@@ -2215,8 +2221,6 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
         :class="{ paused: paused && tab === 'active' }"
         data-testid="connection-aggregate-table"
         @scroll="aggTable.onScroll"
-        @pointerenter="onAggPointerEnter"
-        @pointerleave="onAggPointerLeave"
       >
       <table class="table virtual">
         <thead>
@@ -2255,7 +2259,7 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
             <th v-if="tab === 'active'" style="width: 40px" />
           </tr>
         </thead>
-        <tbody>
+        <tbody @pointerenter="onAggPointerEnter" @pointerleave="onAggPointerLeave">
           <tr v-if="aggTable.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${aggTable.offset.value}px` }">
             <td :colspan="tab === 'active' ? 7 : 5" />
           </tr>
@@ -2385,8 +2389,6 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
       :class="{ paused: paused && tab === 'active', 'hover-held': hoverHold && !paused && tab === 'active' }"
       data-testid="connection-scroll"
       @scroll="table.onScroll"
-      @pointerenter="onTablePointerEnter"
-      @pointerleave="onTablePointerLeave"
     >
       <table class="table virtual resizable-table" :class="{ 'custom-cols': connCols.customized.value }" :style="connTableStyle">
         <colgroup>
@@ -2524,7 +2526,7 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
             <th />
           </tr>
         </thead>
-        <tbody>
+        <tbody @pointerenter="onTablePointerEnter" @pointerleave="onTablePointerLeave">
           <tr v-if="table.offset.value" class="v-spacer" aria-hidden="true" :style="{ height: `${table.offset.value}px` }">
             <td colspan="9" />
           </tr>
@@ -2919,7 +2921,7 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
   min-width: 0;
   padding-inline: 6px;
 }
-.conn-list .conn {
+.conn-list .conn:not(.conn-agg-card) {
   min-height: 112px;
   height: auto;
   overflow: visible;
@@ -2931,9 +2933,11 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
   font-weight: 600;
   color: var(--text);
 }
-.conn-agg-card {
+.conn-list .conn.conn-agg-card {
   cursor: pointer;
-  min-height: 76px;
+  min-height: 80px;
+  height: auto;
+  overflow: visible;
 }
 .conn-agg-total {
   color: var(--text);
