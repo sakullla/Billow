@@ -318,6 +318,28 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(document.querySelector('[data-testid="traffic-export-csv"]')).toBeNull()
     expect(document.querySelector('[data-testid="traffic-export-json"]')).toBeNull()
   })
+
+  it('exposes data-label metadata on numeric cells for narrow 375px compact stacked layout', async () => {
+    const hugeEntries: TrafficHistoryEntry[] = [
+      {
+        date: '2026-11-20',
+        profile: '主力高速订阅超长名称测试',
+        group: '节点选择',
+        node: '香港 01',
+        direct: false,
+        upload: 128 * 1024 ** 3,
+        download: 896 * 1024 ** 3,
+      },
+    ]
+    await setup(view({ entries: hugeEntries }))
+    const row = find<HTMLTableRowElement>('[data-testid="traffic-row"]')
+    expect(row.cells[1]?.getAttribute('data-label')).toBe('下载')
+    expect(row.cells[2]?.getAttribute('data-label')).toBe('上传')
+    expect(row.cells[3]?.getAttribute('data-label')).toBe('合计')
+    expect(row.cells[1]?.textContent).toContain('896')
+    expect(row.cells[2]?.textContent).toContain('128')
+    expect(row.cells[3]?.textContent).toContain('1.00 TB')
+  })
 })
 
 describe('demo traffic history (R43)', () => {

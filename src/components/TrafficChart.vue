@@ -1,7 +1,7 @@
-<script setup lang="ts">import { tr } from '../lib/i18n'
-
-import { computed, ref, useId } from 'vue'
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, useId } from 'vue'
 import { formatSpeed } from '../lib/format'
+import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
 
 /** `collecting` hides the curves until the session has enough samples to show a trend (R2). */
@@ -133,7 +133,9 @@ const inspected = computed(() => {
   }
 })
 
-function onPointerMove(event: PointerEvent) {
+let touchActive = false
+
+function updateHoverFromEvent(event: PointerEvent) {
   if (props.collecting) return
   const el = chartEl.value
   const count = sampleCount.value
@@ -144,9 +146,42 @@ function onPointerMove(event: PointerEvent) {
   hoverIndex.value = Math.round(ratio * (count - 1))
 }
 
-function onPointerLeave() {
+function onOutsidePointerDown(event: Event) {
+  const target = event.target as Node | null
+  if (chartEl.value && target && chartEl.value.contains(target)) return
+  clearTouchOutside()
   hoverIndex.value = null
 }
+
+function clearTouchOutside() {
+  touchActive = false
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', onOutsidePointerDown, true)
+  }
+}
+
+function onPointerDown(event: PointerEvent) {
+  updateHoverFromEvent(event)
+  if (event.pointerType === 'touch' && hoverIndex.value != null && !touchActive) {
+    touchActive = true
+    if (typeof document !== 'undefined') {
+      document.addEventListener('pointerdown', onOutsidePointerDown, true)
+    }
+  }
+}
+
+function onPointerMove(event: PointerEvent) {
+  updateHoverFromEvent(event)
+}
+
+function onPointerLeave() {
+  clearTouchOutside()
+  hoverIndex.value = null
+}
+
+onBeforeUnmount(() => {
+  clearTouchOutside()
+})
 
 // The chart is the summary of the last minute, so the accessible name carries the numbers.
 const label = computed(() =>
@@ -179,6 +214,7 @@ const label = computed(() =>
     <div
       ref="chartEl"
       class="chart"
+      @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerleave="onPointerLeave"
       @pointercancel="onPointerLeave"
@@ -220,3 +256,54 @@ const label = computed(() =>
     </div>
   </div>
 </template>
+
+<style scoped>
+.chart-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chart-head {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+.chart-readout {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chart-head-end {
+  min-width: 0;
+  margin-left: auto;
+}
+
+.chart {
+  touch-action: pan-y;
+}
+
+@media (max-width: 560px) {
+  .chart-readout {
+    order: 2;
+    flex: 1 0 100%;
+    padding: 4px 8px;
+    border-radius: 8px;
+    background: var(--sunken);
+    font-size: 11px;
+  }
+}
+
+:global(.compact .chart-readout) {
+  order: 2;
+  flex: 1 0 100%;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--sunken);
+  font-size: 11px;
+}
+</style>

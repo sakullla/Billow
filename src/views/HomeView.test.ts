@@ -130,3 +130,189 @@ describe('HomeView on-demand Exit IP (R5) & explicit Traffic Stats entry (R8)', 
     expect(card.find('[data-testid="exit-ip-on-demand-hint"]').text()).toContain('no background requests')
   })
 })
+
+describe('HomeView T4 refinements (R1, R3, R4)', () => {
+  it('shows standalone custom profile summary instead of empty profile warning in custom-only mode', async () => {
+    const { wrapper, store } = await mountHome()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      active_id: null,
+      profiles: [],
+      custom_profile_active: true,
+      custom_nodes: {
+        ...store.snapshot.value.custom_nodes,
+        nodes: [
+          {
+            id: 'c1',
+            name: 'HK-Custom',
+            enabled: true,
+            note: '',
+            protocol: 'vless',
+            raw_yaml: 'name: HK-Custom',
+            dialer: { kind: 'direct' },
+          },
+        ],
+      },
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-custom-profile-summary"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profile-card"]').text()).not.toContain('还没有启用配置')
+  })
+
+  it('distinguishes bare-kernel state cleanly and avoids duplicating desktop takeover buttons', async () => {
+    const { wrapper, store } = await mountHome()
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      system_proxy: false,
+      tun: false,
+      packet_tunnel: false,
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="status"]').text()).toBe('仅内核运行')
+    expect(wrapper.find('[data-testid="takeover-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="hero-enable-proxy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="hero-enable-tun"]').exists()).toBe(false)
+
+    // Android has no desktop takeover card, so Hero retains the VPN action.
+    const android = await mountHome({ platform: 'android' }, true)
+    android.store.snapshot.value = {
+      ...android.store.snapshot.value,
+      connected: false,
+      kernel_running: true,
+      vpn: false,
+    }
+    await flushPromises()
+    expect(android.wrapper.find('[data-testid="status"]').text()).toBe('仅内核运行')
+    expect(android.wrapper.find('[data-testid="hero-enable-vpn"]').exists()).toBe(true)
+  })
+
+  it('respects pinned pickable groups in Hero primaryGroup and uses pin icon', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.find('[data-testid="pin-group-自动选择"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="hero-node-pill"]').text()).toContain('自动选择')
+    expect(wrapper.find('[data-testid="pin-group-自动选择"] svg path').attributes('d')).toContain('M12 17v5')
+    expect(store.snapshot.value.node_catalog.some((g) => g.name === '自动选择')).toBe(true)
+  })
+
+  it('falls back to info-node parsed quota when subscription headers omit usage/expire', async () => {
+    const { wrapper, store } = await mountHome()
+    const active = store.snapshot.value.profiles.find((p) => p.current)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((p) =>
+        p.id === active.id ? { ...p, used: null, total: null, expire: null } : p,
+      ),
+      node_catalog: [
+        {
+          ...store.snapshot.value.node_catalog[0]!,
+          nodes: [
+            ...store.snapshot.value.node_catalog[0]!.nodes,
+            { name: '剩余流量：88 GB', node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false },
+            { name: '套餐到期：2027-06-01', node_type: 'ss', tags: [], selected: false, delay_ms: null, failed: false },
+          ],
+        },
+      ],
+    }
+    await flushPromises()
+    const quota = wrapper.find('[data-testid="home-info-quota"]')
+    expect(quota.exists()).toBe(true)
+    expect(quota.text()).toContain('88 GB')
+    expect(quota.text()).toContain('2027-06-01')
+  })
+
+  it('hides desktop drag copy on compact welcome, guards desktop dragleave on children, and gates failure stop button on kernel_running', async () => {
+    const mobile = await mountHome({}, true)
+    mobile.store.snapshot.value = {
+      ...mobile.store.snapshot.value,
+      profiles: [],
+      active_id: null,
+      custom_profile_active: false,
+      custom_nodes: { ...mobile.store.snapshot.value.custom_nodes, nodes: [] },
+    }
+    await flushPromises()
+    expect(mobile.wrapper.find('[data-testid="import-hint"]').text()).not.toContain('拖入')
+
+    const desktop = await mountHome({}, false)
+    desktop.store.snapshot.value = {
+      ...desktop.store.snapshot.value,
+      profiles: [],
+      active_id: null,
+      custom_profile_active: false,
+      custom_nodes: { ...desktop.store.snapshot.value.custom_nodes, nodes: [] },
+    }
+    await flushPromises()
+    const welcome = desktop.wrapper.find('[data-testid="welcome"]')
+    expect(desktop.wrapper.find('[data-testid="import-hint"]').text()).toContain('拖入')
+    await welcome.trigger('dragover')
+    expect(welcome.classes()).toContain('over')
+    // Leaving into a child node keeps the drag highlight active.
+    const child = welcome.find('[data-testid="status"]').element
+    await welcome.trigger('dragleave', { relatedTarget: child })
+    expect(welcome.classes()).toContain('over')
+    await welcome.trigger('dragleave', { relatedTarget: null })
+    expect(welcome.classes()).not.toContain('over')
+
+    // Failure banner stop button only renders when kernel_running is true.
+    const { wrapper, store } = await mountHome()
+    store.lastActionError.value = '端口占用'
+    store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="home-failure"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="stop-failed-session"]').exists()).toBe(false)
+
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: true }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="stop-failed-session"]').exists()).toBe(true)
+  })
+
+  it('shows spinner during iOS checkingVpn, toggles exit IP auto-query, and supports TrafficChart pointerdown', async () => {
+    const ios = await mountHome({}, true)
+    ios.store.snapshot.value = {
+      ...ios.store.snapshot.value,
+      platform: 'ios',
+      connected: false,
+      packet_session_state: 'unknown',
+    }
+    await flushPromises()
+    expect(ios.wrapper.find('[data-testid="connect-spinner"]').exists()).toBe(true)
+
+    const { wrapper, store } = await mountHome()
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+
+    const autoToggle = wrapper.find('[data-testid="exit-ip-auto-toggle"]')
+    expect(autoToggle.exists()).toBe(true)
+    expect(autoToggle.attributes('aria-pressed')).toBe('false')
+    await autoToggle.trigger('click')
+    await settle(300)
+    expect(store.autoExitIp.value).toBe(true)
+    expect(autoToggle.attributes('aria-pressed')).toBe('true')
+
+    // TrafficChart supports pointerdown for touch inspection.
+    store.trafficSamples.value = 10
+    store.traffic.value = {
+      up: [100, 200, 300, 400, 500, 600],
+      down: [1000, 2000, 3000, 4000, 5000, 6000],
+    }
+    await flushPromises()
+    const chart = wrapper.find('.chart')
+    vi.spyOn(chart.element, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      width: 200,
+      top: 0,
+      height: 80,
+      right: 200,
+      bottom: 80,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect)
+    await chart.trigger('pointerdown', { clientX: 100, pointerType: 'touch' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+  })
+})

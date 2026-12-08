@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import ChainPath from './ChainPath.vue'
 import EmptyState from './EmptyState.vue'
 import GroupIcon from './GroupIcon.vue'
@@ -22,6 +22,7 @@ import {
 } from '../lib/format'
 import { tr } from '../lib/i18n'
 import {
+  buildFrozenNodeOrder,
   collectNodeRegions,
   matchesNodeRegion,
   nodeRegionLabel,
@@ -30,8 +31,9 @@ import {
   type NodeRegionId,
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
-import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { highlightTokens, matchesTokens, splitQueryTokens, type HighlightPart } from '../lib/search'
 import { useStore } from '../lib/store'
+import { useVirtualList } from '../lib/ui/virtual'
 import type { NodeGroup, NodeItem } from '../lib/types'
 
 const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
@@ -119,11 +121,15 @@ const query = ref('')
 const activeProtocol = ref<string | null>(null)
 const activeRegion = ref<NodeRegionId | null>(null)
 const favoritesOnly = ref(false)
+const mobileFiltersOpen = ref(false)
 const sortMode = ref<PickerSort>(readSortPref())
 const hideFailed = ref<boolean>(readBoolPref(PICKER_HIDE_FAILED_KEY, false))
 const switchingNode = ref<string | null>(null)
 const unfixing = ref(false)
 const failedNode = ref<{ name: string; reason: string } | null>(null)
+const listEl = ref<HTMLElement | null>(null)
+const rowHeight = ref(56)
+let openScrollRaf: number | null = null
 
 watch(sortMode, (value) => writeSortPref(value))
 watch(hideFailed, (value) => writeBoolPref(PICKER_HIDE_FAILED_KEY, value))
@@ -136,12 +142,20 @@ watch(
       activeProtocol.value = null
       activeRegion.value = null
       favoritesOnly.value = false
+      mobileFiltersOpen.value = false
       switchingNode.value = null
       unfixing.value = false
       failedNode.value = null
     }
   },
 )
+
+onBeforeUnmount(() => {
+  if (openScrollRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(openScrollRaf)
+    openScrollRaf = null
+  }
+})
 
 /**
  * Long groups open with the active row in view. Scrolling (not focusing) keeps touch
@@ -156,11 +170,24 @@ watch(
     const activeName = group?.fixed || group?.now
     if (!activeName || query.value) return
     const run = () => {
-      const row = document.querySelector<HTMLElement>(
-        `[data-testid="node-picker-list"] [data-picker-node="${CSS.escape(activeName)}"]`,
+      openScrollRaf = null
+      const container = listEl.value
+      const scroller = container?.closest<HTMLElement>('.modal-body')
+      if (!container || !scroller) return
+      const activeIndex = rowModels.value.findIndex((item) => item.node.name === activeName)
+      if (activeIndex < 0) return
+      if (windowed.value) {
+        const listTop = container.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - scroller.clientTop
+        const head = scroller.querySelector<HTMLElement>('.node-picker-head')
+        const targetTop = Math.max(0, listTop + activeIndex * rowHeight.value - (scroller.clientHeight - (head?.offsetHeight ?? 0)) / 2)
+        scroller.scrollTop = targetTop
+        vlist.measure(scroller, listTop)
+        return
+      }
+      const row = container.querySelector<HTMLElement>(
+        `[data-picker-node="${CSS.escape(activeName)}"]`,
       )
-      const scroller = row?.closest<HTMLElement>('.modal-body')
-      if (!row || !scroller) return
+      if (!row) return
       const head = scroller.querySelector<HTMLElement>('.node-picker-head')
       const view = scroller.getBoundingClientRect()
       const rect = row.getBoundingClientRect()
@@ -168,8 +195,12 @@ watch(
       if (rect.top >= top && rect.bottom <= view.bottom) return
       row.scrollIntoView({ block: 'center' })
     }
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
-    else run()
+    if (typeof requestAnimationFrame === 'function') {
+      if (openScrollRaf !== null) cancelAnimationFrame(openScrollRaf)
+      openScrollRaf = requestAnimationFrame(run)
+    } else {
+      run()
+    }
   },
   { flush: 'post' },
 )
@@ -331,10 +362,6 @@ function toggleRegionFilter(id: NodeRegionId) {
   activeRegion.value = activeRegion.value === id ? null : id
 }
 
-function isFavorited(node: NodeItem): boolean {
-  return groupFavorites.value.has(node.name)
-}
-
 function toggleFavorite(node: NodeItem) {
   const group = props.group
   if (!group || isSwitching.value) return
@@ -364,20 +391,74 @@ function canTestNode(node: NodeItem): boolean {
   return true
 }
 
-function isTestingNode(name: string): boolean {
-  return store.pendingTests.value.has(name)
+/** Freeze delay sort order and hidden-failed set while a latency test runs so rows stay steady under pointer/touch (R3). */
+const frozenOrder = ref<ReadonlyMap<string, number> | null>(null)
+const frozenFailedNames = ref<ReadonlySet<string> | null>(null)
+
+function captureFrozenTestState() {
+  const group = props.group
+  if (!group) return
+  const currentOrder = sortProxyNodes(group.nodes, {
+    sort: sortMode.value,
+    favorites: groupFavorites.value,
+    getDelayState: (node) => {
+      const state = nodeState(node)
+      return { delay_ms: state.delay, failed: state.failed }
+    },
+  })
+  frozenOrder.value = buildFrozenNodeOrder(currentOrder)
+  const failed = new Set<string>()
+  for (const node of group.nodes) {
+    if (nodeState(node).failed) failed.add(node.name)
+  }
+  frozenFailedNames.value = failed
 }
 
-const filteredNodes = computed(() => {
+watch(
+  () => store.testing.value,
+  (isTesting) => {
+    if (isTesting && modalOpen.value) {
+      captureFrozenTestState()
+    } else if (!isTesting) {
+      frozenOrder.value = null
+      frozenFailedNames.value = null
+    }
+  },
+)
+
+watch(sortMode, () => {
+  if (frozenOrder.value) frozenOrder.value = null
+})
+
+watch(hideFailed, (next) => {
+  if (!store.testing.value) return
+  if (!next) {
+    frozenFailedNames.value = null
+    return
+  }
+  const failed = new Set<string>()
+  for (const node of props.group?.nodes ?? []) {
+    if (nodeState(node).failed) failed.add(node.name)
+  }
+  frozenFailedNames.value = failed
+})
+
+function isHiddenByFailed(node: NodeItem): boolean {
+  if (node.selected) return false
+  if (store.testing.value && frozenFailedNames.value) {
+    return frozenFailedNames.value.has(node.name)
+  }
+  return nodeState(node).failed
+}
+
+const filteredResult = computed(() => {
   const group = props.group
-  if (!group) return []
+  if (!group) return { nodes: [] as NodeItem[], hiddenFailedMatched: 0 }
   const tokens = queryTokens.value
   const favs = groupFavorites.value
+  let hiddenFailedMatched = 0
   const matched = group.nodes.filter((node) => {
     if (!tokens.length && !node.selected && isInfoNode(node.name)) return false
-    if (hideFailed.value && failedNodeCount.value > 0 && !node.selected && nodeState(node).failed) {
-      return false
-    }
     if (activeProtocol.value) {
       if (!isFilterableProxyNode(node) || protocolLabel(node.node_type).trim() !== activeProtocol.value) {
         return false
@@ -391,27 +472,177 @@ const filteredNodes = computed(() => {
     if (favoritesOnly.value && favoriteCount.value > 0 && !favs.has(node.name)) {
       return false
     }
-    if (!tokens.length) return true
-    const haystack = [
-      node.name,
-      node.node_type,
-      protocolLabel(node.node_type),
-      node.dialer_proxy ?? '',
-      viaOf(node),
-      ...node.tags,
-      ...node.tags.map((tag) => tagLabel(node, tag)),
-    ].join(' ')
-    return matchesTokens(haystack, tokens)
+    if (tokens.length) {
+      const haystack = [
+        node.name,
+        node.node_type,
+        protocolLabel(node.node_type),
+        node.dialer_proxy ?? '',
+        viaOf(node),
+        ...node.tags,
+        ...node.tags.map((tag) => tagLabel(node, tag)),
+      ].join(' ')
+      if (!matchesTokens(haystack, tokens)) return false
+    }
+    if (hideFailed.value && (failedNodeCount.value > 0 || (frozenFailedNames.value?.size ?? 0) > 0) && isHiddenByFailed(node)) {
+      hiddenFailedMatched += 1
+      return false
+    }
+    return true
   })
-  return sortProxyNodes(matched, {
+  const sorted = sortProxyNodes(matched, {
     sort: sortMode.value,
     favorites: favs,
+    frozenOrder: frozenOrder.value,
     getDelayState: (node) => {
       const state = nodeState(node)
       return { delay_ms: state.delay, failed: state.failed }
     },
   })
+  return { nodes: sorted, hiddenFailedMatched }
 })
+
+const filteredNodes = computed(() => filteredResult.value.nodes)
+const hiddenFailedByFilterCount = computed(() => filteredResult.value.hiddenFailedMatched)
+
+interface PickerRowTag {
+  key: string
+  label: string
+  udp: boolean
+  chained: boolean
+}
+
+interface PickerRowModel {
+  node: NodeItem
+  index: number
+  selected: boolean
+  fixed: boolean
+  favorited: boolean
+  prefix: HighlightPart[]
+  rest: HighlightPart[]
+  nestedGroup: NodeGroup | null
+  nestedLabel: string
+  nestedSmart: boolean
+  via: string
+  protocol: string
+  tags: PickerRowTag[]
+  canTest: boolean
+  delayLabel: string
+  tone: string
+  testing: boolean
+}
+
+/** Precomputed row view-models keep large-group rendering and virtualization free of repeated template work (R4). */
+const rowModels = computed<PickerRowModel[]>(() => {
+  const group = props.group
+  if (!group) return []
+  const favs = groupFavorites.value
+  const pending = store.pendingTests.value
+  return filteredNodes.value.map((node, index) => {
+    const parts = nameParts(node.name)
+    const nested = nestedGroupOf(node)
+    const state = nodeState(node)
+    const tags: PickerRowTag[] = node.tags.map((tag) => ({
+      key: tag,
+      label: tagLabel(node, tag),
+      udp: tag === 'UDP',
+      chained: tag === 'chained',
+    }))
+    if (node.dialer_proxy && !node.tags.includes('chained')) {
+      tags.push({
+        key: 'dialer-fallback',
+        label: tr('链式 · {0}', { 0: node.dialer_proxy }),
+        udp: false,
+        chained: true,
+      })
+    }
+    return {
+      node,
+      index,
+      selected: isSelected(node),
+      fixed: group.fixed === node.name,
+      favorited: favs.has(node.name),
+      prefix: parts.prefix,
+      rest: parts.rest,
+      nestedGroup: nested,
+      nestedLabel: nested ? groupTypeLabel(nested) : '',
+      nestedSmart: nested ? isSmartGroup(nested) : false,
+      via: nested ? viaOf(node) : '',
+      protocol: protocolLabel(node.node_type),
+      tags,
+      canTest: canTestNode(node),
+      delayLabel: delayText(state.delay, state.failed),
+      tone: delayTone(state.delay, state.failed),
+      testing: pending.has(node.name),
+    }
+  })
+})
+
+const VIRTUAL_THRESHOLD = 40
+const windowed = computed(() => rowModels.value.length > VIRTUAL_THRESHOLD)
+const vlist = useVirtualList(computed(() => rowModels.value.length), () => rowHeight.value, 6)
+const visibleRows = computed(() =>
+  windowed.value ? rowModels.value.slice(vlist.window.value.start, vlist.window.value.end) : rowModels.value,
+)
+
+let lastContentTop = 0
+let activeScroller: HTMLElement | null = null
+
+watch(
+  [modalOpen, listEl, windowed, () => rowModels.value.length],
+  ([isOpen, container, isWindowed], _, onCleanup) => {
+    if (!isOpen || !container || !isWindowed) {
+      activeScroller = null
+      return
+    }
+    const scroller = container.closest<HTMLElement>('.modal-body')
+    if (!scroller) return
+    activeScroller = scroller
+    const syncScroll = () => vlist.measure(scroller, lastContentTop)
+    const measure = () => {
+      const item = container.querySelector<HTMLElement>('.node-picker-item')
+      const measuredHeight = item?.getBoundingClientRect().height
+      if (measuredHeight && measuredHeight > 20) {
+        rowHeight.value = Math.round(measuredHeight) + 2
+      }
+      const top = container.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+      lastContentTop = scroller.scrollTop + top - scroller.clientTop
+      syncScroll()
+    }
+    measure()
+    scroller.addEventListener('scroll', syncScroll, { passive: true })
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
+    observer?.observe(scroller)
+    observer?.observe(container)
+    onCleanup(() => {
+      observer?.disconnect()
+      scroller.removeEventListener('scroll', syncScroll)
+      if (activeScroller === scroller) activeScroller = null
+    })
+  },
+  { flush: 'post' },
+)
+
+watch([query, activeProtocol, activeRegion, favoritesOnly, hideFailed, sortMode, () => props.group?.name], () => {
+  vlist.reset(activeScroller)
+})
+
+const secondaryFilterCount = computed(
+  () => Number(Boolean(activeRegion.value)) + Number(Boolean(activeProtocol.value)),
+)
+const activeRegionMeta = computed(() =>
+  activeRegion.value ? (regionFilters.value.find((item) => item.id === activeRegion.value) ?? null) : null,
+)
+const showMobileSecondaryFilters = computed(() => !props.compact || mobileFiltersOpen.value)
+
+function onChipRowWheel(event: WheelEvent) {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el || el.scrollWidth <= el.clientWidth) return
+  if (Math.abs(event.deltaY) > Math.abs(event.deltaX) && event.deltaY !== 0) {
+    el.scrollLeft += event.deltaY
+    event.preventDefault()
+  }
+}
 
 const fastestCandidate = computed<{ node: NodeItem; delay: number } | null>(() => {
   const group = props.group
@@ -538,6 +769,63 @@ function openInProxies() {
   store.go('proxies', group.name)
 }
 
+function focusSearchInput() {
+  document.querySelector<HTMLElement>('[data-testid="node-picker-search"]')?.focus({ preventScroll: true })
+}
+
+async function focusRowAt(targetIndex: number) {
+  const total = rowModels.value.length
+  if (total <= 0) return
+  const clamped = Math.min(Math.max(0, targetIndex), total - 1)
+  const target = rowModels.value[clamped]
+  if (!target) return
+  if (windowed.value) {
+    const scroller = activeScroller ?? listEl.value?.closest<HTMLElement>('.modal-body') ?? null
+    if (scroller) {
+      const start = vlist.window.value.start
+      const end = vlist.window.value.end
+      if (clamped < start || clamped >= end) {
+        scroller.scrollTop = Math.max(0, lastContentTop + clamped * rowHeight.value - scroller.clientHeight / 3)
+        vlist.measure(scroller, lastContentTop)
+        await nextTick()
+      }
+    }
+  }
+  const el = listEl.value?.querySelector<HTMLElement>(
+    `[data-picker-node="${CSS.escape(target.node.name)}"]:not(:disabled)`,
+  )
+  if (el) {
+    el.focus({ preventScroll: false })
+    el.scrollIntoView?.({ block: 'nearest' })
+  }
+}
+
+function onRowKeydown(event: KeyboardEvent, rowIndex: number) {
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    void focusRowAt(rowIndex + 1)
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (rowIndex <= 0) {
+      focusSearchInput()
+    } else {
+      void focusRowAt(rowIndex - 1)
+    }
+    return
+  }
+  if (event.key === 'Home') {
+    event.preventDefault()
+    void focusRowAt(0)
+    return
+  }
+  if (event.key === 'End') {
+    event.preventDefault()
+    void focusRowAt(rowModels.value.length - 1)
+  }
+}
+
 function onSearchKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && query.value) {
     event.preventDefault()
@@ -546,10 +834,9 @@ function onSearchKeydown(event: KeyboardEvent) {
     return
   }
   if (event.key === 'ArrowDown') {
-    const first = document.querySelector<HTMLElement>('[data-testid="node-picker-list"] [data-picker-node]:not(:disabled)')
-    if (first) {
+    if (rowModels.value.length > 0 && !offlineAutoGroup.value) {
       event.preventDefault()
-      first.focus({ preventScroll: true })
+      void focusRowAt(0)
     }
     return
   }
@@ -559,7 +846,7 @@ function onSearchKeydown(event: KeyboardEvent) {
       void pickNode(filteredNodes.value[0]!)
       return
     }
-    document.querySelector<HTMLElement>('[data-testid="node-picker-list"] [data-picker-node]:not(:disabled)')?.focus({ preventScroll: true })
+    void focusRowAt(0)
   }
 }
 </script>
@@ -574,28 +861,28 @@ function onSearchKeydown(event: KeyboardEvent) {
     @close="requestClose"
   >
     <div v-if="group" class="node-picker" data-testid="home-node-picker" :data-group="group.name">
-      <div class="node-picker-head" data-testid="node-picker-head">
-        <div class="node-picker-summary">
-          <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="18" /></span>
-          <div class="node-picker-summary-body">
-            <span v-if="autoTypeLabel(group)" class="tag sm">{{ autoTypeLabel(group) }}</span>
-            <span v-if="group.fixed" class="tag sm accent" data-testid="node-picker-fixed-tag">{{ tr('已固定') }}</span>
-            <ChainPath
-              v-if="currentHops.length"
-              class="node-picker-chain"
-              :hops="currentHops"
-              :groups="groupNames"
-              fold
-            />
-            <span v-else class="muted small">{{ tr('未选择节点') }}</span>
-            <span
-              v-if="currentDelay.tone !== 'none'"
-              class="delay mono"
-              :class="currentDelay.tone"
-              data-testid="node-picker-current-delay"
-            >{{ currentDelay.text }}</span>
-          </div>
-          <div class="node-picker-summary-actions">
+      <div class="node-picker-summary" data-testid="node-picker-summary">
+        <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="18" /></span>
+        <div class="node-picker-summary-body">
+          <span v-if="autoTypeLabel(group)" class="tag sm">{{ autoTypeLabel(group) }}</span>
+          <span v-if="group.fixed" class="tag sm accent" data-testid="node-picker-fixed-tag">{{ tr('已固定') }}</span>
+          <ChainPath
+            v-if="currentHops.length"
+            class="node-picker-chain"
+            :hops="currentHops"
+            :groups="groupNames"
+            fold
+            expandable
+          />
+          <span v-else class="muted small">{{ tr('未选择节点') }}</span>
+          <span
+            v-if="currentDelay.tone !== 'none'"
+            class="delay mono"
+            :class="currentDelay.tone"
+            data-testid="node-picker-current-delay"
+          >{{ currentDelay.text }}</span>
+        </div>
+        <div class="node-picker-summary-actions">
           <button
             v-if="group.fixed"
             type="button"
@@ -620,9 +907,10 @@ function onSearchKeydown(event: KeyboardEvent) {
           >
             <span>{{ tr('代理页') }}</span><Icon name="chevron-right" :size="14" />
           </button>
-          </div>
         </div>
+      </div>
 
+      <div class="node-picker-head" data-testid="node-picker-head">
         <div class="node-picker-toolbar">
           <label class="search node-picker-search">
             <Icon name="search" :size="15" />
@@ -646,6 +934,18 @@ function onSearchKeydown(event: KeyboardEvent) {
               <Icon name="x" :size="13" />
             </button>
           </label>
+
+          <button
+            v-if="testingGroup"
+            type="button"
+            class="btn ghost sm node-picker-tool"
+            :title="tr('取消当前测速')"
+            data-testid="node-picker-cancel-test"
+            @click="store.cancelNodeTest()"
+          >
+            <Icon name="x" :size="14" />
+            <span>{{ tr('取消') }}</span>
+          </button>
 
           <button
             type="button"
@@ -693,6 +993,40 @@ function onSearchKeydown(event: KeyboardEvent) {
             data-testid="node-picker-sort"
           />
           <button
+            v-if="compact && (protocolFilters.length || regionFilters.length)"
+            type="button"
+            class="chip sm node-picker-hide-failed"
+            :class="{ active: mobileFiltersOpen || secondaryFilterCount > 0 }"
+            :aria-expanded="mobileFiltersOpen"
+            data-testid="node-picker-filter-toggle"
+            @click="mobileFiltersOpen = !mobileFiltersOpen"
+          >
+            <Icon name="filter" :size="12" />
+            <span>{{ tr('筛选') }}</span>
+            <span v-if="secondaryFilterCount > 0" class="mono">{{ secondaryFilterCount }}</span>
+          </button>
+          <button
+            v-if="compact && !mobileFiltersOpen && activeRegionMeta"
+            type="button"
+            class="chip sm node-picker-hide-failed active"
+            data-testid="node-picker-active-region-pill"
+            @click="activeRegion = null"
+          >
+            <span class="region-flag" aria-hidden="true">{{ activeRegionMeta.flag }}</span>
+            <span>{{ nodeRegionLabel(activeRegionMeta.id) }}</span>
+            <Icon name="x" :size="11" />
+          </button>
+          <button
+            v-if="compact && !mobileFiltersOpen && activeProtocol"
+            type="button"
+            class="chip sm node-picker-hide-failed active"
+            data-testid="node-picker-active-protocol-pill"
+            @click="activeProtocol = null"
+          >
+            <span>{{ activeProtocol }}</span>
+            <Icon name="x" :size="11" />
+          </button>
+          <button
             v-if="favoriteCount > 0"
             type="button"
             class="chip sm node-picker-hide-failed node-picker-fav-only"
@@ -722,10 +1056,22 @@ function onSearchKeydown(event: KeyboardEvent) {
             <span>{{ tr('隐藏超时') }}</span>
             <span v-if="failedNodeCount > 0" class="mono">{{ failedNodeCount }}</span>
           </button>
+          <button
+            v-if="snap.kernel_running && !store.testing.value && failedNodeCount > 0"
+            type="button"
+            class="chip sm node-picker-hide-failed"
+            :disabled="isSwitching"
+            :title="tr('仅重测当前超时的 {0} 个节点', { 0: failedNodeCount })"
+            data-testid="node-picker-retest-failed"
+            @click="store.retestFailedNodes(group.name)"
+          >
+            <Icon name="refresh" :size="12" />
+            <span>{{ tr('重测超时') }}</span>
+          </button>
         </div>
 
         <div
-          v-if="protocolFilters.length || regionFilters.length"
+          v-if="showMobileSecondaryFilters && (protocolFilters.length || regionFilters.length)"
           class="node-picker-filters"
           data-testid="node-picker-filters"
         >
@@ -735,6 +1081,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             role="group"
             :aria-label="tr('按地区筛选')"
             data-testid="node-picker-region-filters"
+            @wheel="onChipRowWheel"
           >
             <button
               v-for="region in regionFilters"
@@ -769,6 +1116,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             role="group"
             :aria-label="tr('筛选')"
             data-testid="node-picker-protocol-filters"
+            @wheel="onChipRowWheel"
           >
             <button
               v-for="proto in protocolFilters"
@@ -804,7 +1152,24 @@ function onSearchKeydown(event: KeyboardEvent) {
       </div>
 
       <EmptyState
-        v-if="!filteredNodes.length && hasActiveFilter"
+        v-if="!filteredNodes.length && hideFailed && hiddenFailedByFilterCount > 0"
+        variant="no-match"
+        compact
+        :title="tr('匹配的 {0} 个节点均已超时', { 0: hiddenFailedByFilterCount })"
+        :description="tr('当前开启了「隐藏超时」，可先显示超时节点或仅重测超时节点。')"
+        data-testid="node-picker-empty"
+      >
+        <template #action>
+          <button type="button" class="btn primary sm" data-testid="node-picker-show-failed" @click="hideFailed = false">
+            {{ tr('显示超时节点') }}
+          </button>
+          <button type="button" class="btn ghost sm" data-testid="node-picker-clear-filter" @click="resetFilters">
+            {{ tr('重置筛选') }}
+          </button>
+        </template>
+      </EmptyState>
+      <EmptyState
+        v-else-if="!filteredNodes.length && hasActiveFilter"
         variant="no-match"
         compact
         data-testid="node-picker-empty"
@@ -823,68 +1188,71 @@ function onSearchKeydown(event: KeyboardEvent) {
         :description="tr('当前代理组暂无可切换的节点。')"
         data-testid="node-picker-empty"
       />
-      <div v-else class="node-picker-list" data-testid="node-picker-list">
+      <div v-else ref="listEl" class="node-picker-list" data-testid="node-picker-list">
         <div
-          v-for="(node, index) in filteredNodes"
-          :key="node.name"
+          v-if="windowed && vlist.offset.value"
+          class="node-picker-spacer"
+          :style="{ height: `${vlist.offset.value}px` }"
+          aria-hidden="true"
+        />
+        <div
+          v-for="row in visibleRows"
+          :key="row.node.name"
           class="node-picker-item"
           :class="{
-            active: isSelected(node),
-            favorited: isFavorited(node),
-            switching: switchingNode === node.name,
-            failed: failedNode?.name === node.name,
+            active: row.selected,
+            favorited: row.favorited,
+            switching: switchingNode === row.node.name,
+            failed: failedNode?.name === row.node.name,
           }"
-          :data-node-item="node.name"
+          :data-node-item="row.node.name"
         >
           <div class="node-picker-line">
             <button
               type="button"
               class="node-picker-row"
-              :class="{ active: isSelected(node), switching: switchingNode === node.name }"
-              :data-picker-node="node.name"
-              :data-testid="`picker-node-${node.name}`"
+              :class="{ active: row.selected, switching: switchingNode === row.node.name }"
+              :data-picker-node="row.node.name"
+              :data-testid="`picker-node-${row.node.name}`"
               :disabled="offlineAutoGroup"
-              :title="offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点') : node.name"
-              :aria-current="isSelected(node) ? 'true' : undefined"
-              :aria-busy="switchingNode === node.name || undefined"
+              :title="offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点') : row.node.name"
+              :aria-current="row.selected ? 'true' : undefined"
+              :aria-busy="switchingNode === row.node.name || undefined"
               :aria-disabled="rowDisabled || undefined"
-              :aria-describedby="failedNode?.name === node.name ? `picker-error-${index}` : undefined"
-              @click="pickNode(node)"
+              :aria-describedby="failedNode?.name === row.node.name ? `picker-error-${row.index}` : undefined"
+              @click="pickNode(row.node)"
+              @keydown="onRowKeydown($event, row.index)"
             >
               <span class="node-picker-body">
                 <span class="node-picker-title-row">
                   <span class="node-name node-picker-name">
-                    <span v-if="nameParts(node.name).prefix.length" class="node-prefix"><template v-for="(part, partIdx) in nameParts(node.name).prefix" :key="partIdx"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
-                    <template v-for="(part, partIdx) in nameParts(node.name).rest" :key="`r${partIdx}`">
+                    <span v-if="row.prefix.length" class="node-prefix"><template v-for="(part, partIdx) in row.prefix" :key="partIdx"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+                    <template v-for="(part, partIdx) in row.rest" :key="`r${partIdx}`">
                       <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
                     </template>
                   </span>
-                  <span v-if="group.fixed === node.name" class="tag accent sm">{{ tr('已固定') }}</span>
-                  <span v-else-if="isSelected(node)" class="sr-only" data-testid="picker-current-tag">{{ tr('当前') }}</span>
+                  <span v-if="row.fixed" class="tag accent sm">{{ tr('已固定') }}</span>
+                  <span v-else-if="row.selected" class="sr-only" data-testid="picker-current-tag">{{ tr('当前') }}</span>
                 </span>
-                <span v-if="nestedGroupOf(node)" class="node-meta node-via" data-testid="picker-node-via">
-                  <span class="node-type strategy">{{ groupTypeLabel(nestedGroupOf(node)!) }}</span>
-                  <span class="node-via-target" :title="viaOf(node) || undefined">
-                    {{ isSmartGroup(nestedGroupOf(node)) ? tr('按站点选择出口') : viaOf(node) ? `→ ${viaOf(node)}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}
+                <span v-if="row.nestedGroup" class="node-meta node-via" data-testid="picker-node-via">
+                  <span class="node-type strategy">{{ row.nestedLabel }}</span>
+                  <span class="node-via-target" :title="row.via || undefined">
+                    {{ row.nestedSmart ? tr('按站点选择出口') : row.via ? `→ ${row.via}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}
                   </span>
                 </span>
                 <span v-else class="node-meta" data-testid="picker-node-meta">
-                  <span v-if="protocolLabel(node.node_type)" class="node-type">{{ protocolLabel(node.node_type) }}</span>
+                  <span v-if="row.protocol" class="node-type">{{ row.protocol }}</span>
                   <span
-                    v-for="tag in node.tags"
-                    :key="tag"
+                    v-for="tag in row.tags"
+                    :key="tag.key"
                     class="node-tag"
-                    :class="{ udp: tag === 'UDP', chained: tag === 'chained' }"
-                  >{{ tagLabel(node, tag) }}</span>
-                  <span
-                    v-if="node.dialer_proxy && !node.tags.includes('chained')"
-                    class="node-tag chained"
-                  >{{ tr('链式 · {0}', { 0: node.dialer_proxy }) }}</span>
+                    :class="{ udp: tag.udp, chained: tag.chained }"
+                  >{{ tag.label }}</span>
                 </span>
               </span>
 
               <span
-                v-if="switchingNode === node.name"
+                v-if="switchingNode === row.node.name"
                 class="node-picker-state pending"
                 role="status"
                 data-testid="node-picker-switching"
@@ -895,23 +1263,23 @@ function onSearchKeydown(event: KeyboardEvent) {
             </button>
 
             <button
-              v-if="switchingNode !== node.name"
+              v-if="switchingNode !== row.node.name"
               type="button"
               class="icon-btn xs node-picker-fav"
-              :class="{ active: isFavorited(node) }"
+              :class="{ active: row.favorited }"
               :disabled="isSwitching"
-              :aria-pressed="isFavorited(node)"
-              :aria-label="isFavorited(node) ? tr('取消收藏') : tr('收藏节点')"
-              :title="isFavorited(node) ? tr('取消收藏') : tr('收藏节点')"
-              :data-testid="`picker-fav-node-${node.name}`"
-              @click.stop="toggleFavorite(node)"
+              :aria-pressed="row.favorited"
+              :aria-label="row.favorited ? tr('取消收藏') : tr('收藏节点')"
+              :title="row.favorited ? tr('取消收藏') : tr('收藏节点')"
+              :data-testid="`picker-fav-node-${row.node.name}`"
+              @click.stop="toggleFavorite(row.node)"
             >
               <svg
                 class="icon star-icon"
                 width="13"
                 height="13"
                 viewBox="0 0 24 24"
-                :fill="isFavorited(node) ? 'currentColor' : 'none'"
+                :fill="row.favorited ? 'currentColor' : 'none'"
                 stroke="currentColor"
                 stroke-width="2"
                 stroke-linecap="round"
@@ -923,39 +1291,39 @@ function onSearchKeydown(event: KeyboardEvent) {
             </button>
 
             <button
-              v-if="switchingNode !== node.name && canTestNode(node)"
+              v-if="switchingNode !== row.node.name && row.canTest"
               type="button"
               class="delay mono node-picker-node-test"
               :class="[
-                delayTone(nodeState(node).delay, nodeState(node).failed),
-                { busy: isTestingNode(node.name), untested: !delayText(nodeState(node).delay, nodeState(node).failed) },
+                row.tone,
+                { busy: row.testing, untested: !row.delayLabel },
               ]"
               :disabled="!snap.kernel_running || store.testing.value || isSwitching"
-              :aria-busy="isTestingNode(node.name) || undefined"
-              :aria-label="tr('测速 {0}', { 0: node.name })"
+              :aria-busy="row.testing || undefined"
+              :aria-label="tr('测速 {0}', { 0: row.node.name })"
               :title="snap.kernel_running ? tr('测试延迟') : tr('连接后才能测速')"
-              :data-testid="`picker-test-node-${node.name}`"
-              @click.stop="store.testNode(node.name)"
+              :data-testid="`picker-test-node-${row.node.name}`"
+              @click.stop="store.testNode(row.node.name)"
             >
-              <template v-if="isTestingNode(node.name)">
+              <template v-if="row.testing">
                 <span class="spinner xs" aria-hidden="true" />
                 <span class="sr-only">{{ tr('测速中') }}</span>
               </template>
-              <template v-else-if="delayText(nodeState(node).delay, nodeState(node).failed)">
-                {{ delayText(nodeState(node).delay, nodeState(node).failed) }}
+              <template v-else-if="row.delayLabel">
+                {{ row.delayLabel }}
               </template>
               <Icon v-else name="zap" :size="13" class="delay-zap" />
             </button>
             <span
-              v-else-if="switchingNode !== node.name && delayText(nodeState(node).delay, nodeState(node).failed)"
+              v-else-if="switchingNode !== row.node.name && row.delayLabel"
               class="delay mono node-picker-delay-static"
-              :class="delayTone(nodeState(node).delay, nodeState(node).failed)"
-            >{{ delayText(nodeState(node).delay, nodeState(node).failed) }}</span>
+              :class="row.tone"
+            >{{ row.delayLabel }}</span>
           </div>
 
           <div
-            v-if="failedNode?.name === node.name"
-            :id="`picker-error-${index}`"
+            v-if="failedNode?.name === row.node.name"
+            :id="`picker-error-${row.index}`"
             class="node-picker-error field-error small"
             role="alert"
             data-testid="node-picker-error"
@@ -967,10 +1335,16 @@ function onSearchKeydown(event: KeyboardEvent) {
               class="btn ghost sm"
               :disabled="isSwitching"
               data-testid="node-picker-retry"
-              @click="pickNode(node)"
+              @click="pickNode(row.node)"
             >{{ tr('重试') }}</button>
           </div>
         </div>
+        <div
+          v-if="windowed && vlist.tail.value"
+          class="node-picker-spacer"
+          :style="{ height: `${vlist.tail.value}px` }"
+          aria-hidden="true"
+        />
       </div>
     </div>
   </Modal>
@@ -1142,6 +1516,23 @@ function onSearchKeydown(event: KeyboardEvent) {
 .node-picker-delay-static {
   flex: none;
   margin-right: 10px;
+}
+
+.node-picker-spacer {
+  flex: none;
+  pointer-events: none;
+}
+
+:global(.node-picker .node-meta > .node-tag:first-child::before) {
+  content: none;
+  margin: 0;
+}
+
+:global(.compact .node-picker-fav) {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
 }
 
 @media (prefers-reduced-motion: reduce) {
