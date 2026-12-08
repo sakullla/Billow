@@ -1,26 +1,60 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { tr } from '../../lib/i18n'
 import Modal from '../Modal.vue'
 
 /**
  * The one place multi-field and list settings are edited: changes stay in the
- * dialog until 保存, 取消 drops them, and a dirty dialog does not close on a
- * stray backdrop click. Ctrl/⌘+S saves from any field.
+ * dialog until 保存, closing with unsaved edits asks before discarding, and
+ * Ctrl/⌘+S saves from any field.
  */
-const props = defineProps<{
-  title: string
-  subtitle?: string
-  dirty?: boolean
-  saving?: boolean
-  wide?: boolean
-  saveLabel?: string
-  saveTestid?: string
-  cancelTestid?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    title: string
+    subtitle?: string
+    open?: boolean
+    dirty?: boolean
+    saving?: boolean
+    wide?: boolean
+    saveLabel?: string
+    saveTestid?: string
+    cancelTestid?: string
+  }>(),
+  { open: true },
+)
 const emit = defineEmits<{ save: []; close: [] }>()
 
+const discardOpen = ref(false)
+
+watch(
+  () => props.open,
+  (open) => {
+    if (!open) discardOpen.value = false
+  },
+)
+
+function beforeClose(): boolean {
+  if (props.saving) return false
+  if (!props.dirty) return true
+  discardOpen.value = true
+  return false
+}
+
+function requestClose() {
+  if (beforeClose()) emit('close')
+}
+
+function keepEditing() {
+  discardOpen.value = false
+}
+
+function discardChanges() {
+  discardOpen.value = false
+  emit('close')
+}
+
 function onKeydown(event: KeyboardEvent) {
+  if (!props.open || discardOpen.value) return
   if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 's') {
     event.preventDefault()
     event.stopPropagation()
@@ -34,7 +68,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown, true))
 </script>
 
 <template>
-  <Modal :title="title" :subtitle="subtitle" :wide="wide" :close-on-backdrop="!dirty" @close="emit('close')">
+  <Modal
+    :open="open"
+    :title="title"
+    :subtitle="subtitle"
+    :wide="wide"
+    :before-close="beforeClose"
+    @close="emit('close')"
+  >
     <div class="editor-dialog">
       <slot />
     </div>
@@ -42,7 +83,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown, true))
       <div class="editor-dialog-start">
         <slot name="footer-start" />
       </div>
-      <button type="button" class="btn ghost" :data-testid="cancelTestid ?? 'editor-cancel'" @click="emit('close')">{{ tr('取消') }}</button>
+      <button type="button" class="btn ghost" :disabled="saving" :data-testid="cancelTestid ?? 'editor-cancel'" @click="requestClose">
+        {{ tr('取消') }}
+      </button>
       <button
         type="button"
         class="btn primary"
@@ -54,6 +97,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown, true))
         <span v-if="saving" class="spinner xs" aria-hidden="true" />
         {{ saveLabel ?? tr('保存') }}
       </button>
+    </template>
+  </Modal>
+
+  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="keepEditing">
+    <p class="small">{{ tr('关闭后，当前对「{0}」的修改不会保存。', { 0: title }) }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" data-testid="keep-editing" @click="keepEditing">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn danger" data-testid="discard-edits" @click="discardChanges">{{ tr('放弃修改') }}</button>
     </template>
   </Modal>
 </template>

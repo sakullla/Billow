@@ -68,6 +68,7 @@ async function chooseFile(text: string, name = 'billow-backup-test.json') {
     value: [{ name, text: read }] as unknown as FileList,
   })
   input.dispatchEvent(new Event('change', { bubbles: true }))
+  await vi.advanceTimersByTimeAsync(200)
   await flushPromises()
   return read
 }
@@ -124,28 +125,30 @@ describe('BackupSection', () => {
   })
 
   it('confirms with the sensitive-information warning before replacing the state', async () => {
-    const { store } = await setup()
+    const { backend, store } = await setup()
+    const restoreSpy = vi.spyOn(backend, 'restoreBackup')
     const before = store.snapshot.value.profiles.map((profile) => profile.name)
 
-    const cancelled = await chooseFile(backupText({ names: ['来自文件'] }))
+    await chooseFile(backupText({ names: ['来自文件'] }))
     expect(document.querySelector('[data-testid="backup-confirm-restore"]')).not.toBeNull()
     expect(find('[data-testid="backup-confirm-file"]').textContent).toContain('billow-backup-test.json')
+    expect(find('[data-testid="backup-confirm-profiles"]').textContent).toContain('来自文件')
     expect(find('[data-testid="backup-confirm-warning"]').textContent).toContain('敏感信息')
     expect(store.snapshot.value.profiles.map((profile) => profile.name)).toEqual(before)
 
     await click('backup-confirm-cancel')
     expect(document.querySelector('[data-testid="backup-confirm-restore"]')).toBeNull()
     expect(store.snapshot.value.profiles.map((profile) => profile.name)).toEqual(before)
-    expect(cancelled).not.toHaveBeenCalled()
+    expect(restoreSpy).not.toHaveBeenCalled()
 
-    const confirmed = await chooseFile(backupText({ names: ['来自文件'] }))
-    expect(confirmed).not.toHaveBeenCalled()
+    await chooseFile(backupText({ names: ['来自文件'] }))
+    expect(restoreSpy).not.toHaveBeenCalled()
     await click('backup-confirm-restore')
     await vi.waitFor(() => {
       expect(store.snapshot.value.profiles.map((profile) => profile.name)).toEqual(['来自文件'])
     })
     expect(store.snapshot.value.active_id).toBe('p1')
-    expect(confirmed).toHaveBeenCalledTimes(1)
+    expect(restoreSpy).toHaveBeenCalledTimes(1)
   })
 
   it('refuses a backup from a newer version and keeps the current state', async () => {
@@ -202,8 +205,7 @@ describe('BackupSection', () => {
     const item = find('[data-testid="webdav-item"]')
     expect(item.textContent).toContain('demo')
 
-    find('[data-testid="webdav-restore"]').click()
-    await flushPromises()
+    await click('webdav-restore')
     expect(find('[data-testid="backup-confirm-warning"]').textContent).toContain('敏感信息')
     await click('backup-confirm-restore')
     await vi.waitFor(() => {
@@ -518,17 +520,16 @@ describe('BackupSection', () => {
     })
   })
 
-  it('probes an encrypted local backup file, retries wrong passphrases safely, and restores after decrypt confirmation', async () => {
+  it('probes an encrypted local backup file directly into decrypt modal and restores with a single confirmation', async () => {
     const { store } = await setup()
     const plainPayload = backupText({ names: ['本地加密配置'] })
     const encryptedEnvelope = encryptDemoBackupText(plainPayload, 'local-pass-99')
 
     const before = store.snapshot.value.profiles.map((p) => p.name)
     await chooseFile(encryptedEnvelope, 'billow-encrypted.json')
-    await click('backup-confirm-restore')
-    await vi.waitFor(() => {
-      expect(document.querySelector('[data-testid="backup-decrypt-modal"]')).not.toBeNull()
-    })
+    // Single-loop flow: encrypted local file opens decrypt prompt directly without a premature red confirm modal.
+    expect(document.querySelector('[data-testid="backup-confirm-restore"]')).toBeNull()
+    expect(document.querySelector('[data-testid="backup-decrypt-modal"]')).not.toBeNull()
 
     // Wrong passphrase rejects without changing local profiles.
     await type('backup-decrypt-passphrase', 'wrong-local-pass')
@@ -538,7 +539,7 @@ describe('BackupSection', () => {
     })
     expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(before)
 
-    // Right passphrase decrypts and confirms, then restores the encrypted profile.
+    // Right passphrase decrypts and confirms once, then restores the encrypted profile.
     await type('backup-decrypt-passphrase', 'local-pass-99')
     await click('backup-decrypt-submit')
     await vi.waitFor(() => {
@@ -549,5 +550,83 @@ describe('BackupSection', () => {
     await vi.waitFor(() => {
       expect(store.snapshot.value.profiles.map((p) => p.name)).toEqual(['本地加密配置'])
     })
+  })
+
+  it('surfaces WebDAV encryption passphrase errors inline inside the WebDAV card and persists encrypted badges across remounts', async () => {
+    localStorage.clear()
+    const { backend, store } = await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+
+    // Turn on encryption without entering passphrase and click WebDAV upload.
+    await click('backup-encrypt-toggle')
+    await click('webdav-upload')
+    expect(find('[data-testid="webdav-encrypt-error"]').textContent).toContain('口令')
+    expect(store.toasts.value.some((toast) => toast.tone === 'error' && toast.text.includes('口令'))).toBe(true)
+
+    // Focus shortcut brings focus to the passphrase input.
+    find('[data-testid="webdav-focus-passphrase"]').click()
+    expect(document.activeElement).toBe(find('[data-testid="backup-passphrase"]'))
+
+    // Fill matching passphrase, upload encrypted backup, then remount to verify persistent encrypted badge.
+    await type('backup-passphrase', 'persist-pass-1')
+    await type('backup-passphrase-confirm', 'persist-pass-1')
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+    expect(find('[data-testid="webdav-item-encrypted"]').textContent).toContain('已加密')
+
+    // Remount a fresh BackupSection against the same backend (simulating app restart).
+    cleanups.splice(0).forEach((stop) => stop())
+    const store2 = createStore(backend)
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store2)
+        return () => h(BackupSection)
+      },
+    })
+    const wrapper2 = mount(Harness, { attachTo: document.body })
+    cleanups.push(() => {
+      wrapper2.unmount()
+      store2.stop()
+    })
+    await vi.advanceTimersByTimeAsync(350)
+    await flushPromises()
+    expect(find('[data-testid="webdav-item-encrypted"]').textContent).toContain('已加密')
+  })
+
+  it('edits WebDAV credentials as a draft and cancels without clearing the verified cloud backup list', async () => {
+    await setup()
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+    await click('webdav-upload')
+    await vi.waitFor(() => {
+      expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    })
+
+    // Open edit form and mutate URL/password without testing: cloud list stays intact and upload waits for test.
+    await click('webdav-edit')
+    await type('webdav-url', 'https://other.example.com/dav')
+    await type('webdav-password', 'changed')
+    expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
+    expect((find('[data-testid="webdav-upload"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(find('[data-testid="webdav-collapse"]').textContent).toContain('取消修改')
+
+    // Cancelling edit restores the verified summary bar and preserves the list.
+    await click('webdav-collapse')
+    expect(find('[data-testid="webdav-summary"]').textContent).toContain('dav.example.com/billow')
+    expect(find('[data-testid="webdav-status"]').textContent).toContain('连接可用')
+    expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(1)
   })
 })

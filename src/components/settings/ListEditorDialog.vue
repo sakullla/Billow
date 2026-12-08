@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import Icon from '../Icon.vue'
 import EditorDialog from './EditorDialog.vue'
 import { tr } from '../../lib/i18n'
@@ -9,25 +9,46 @@ import { tr } from '../../lib/i18n'
  * format people copy from configs and docs. Bad entries are named before
  * anything is saved.
  */
-const props = defineProps<{
-  title: string
-  subtitle?: string
-  items: readonly string[] | null
-  placeholder?: string
-  /** Shown under the box, e.g. what an empty list means. */
-  hint?: string
-  validate?: (item: string) => boolean
-  invalidMessage?: (item: string) => string
-  /** Offers 恢复默认 with these entries. */
-  defaults?: readonly string[]
-  saving?: boolean
-  testid?: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    title: string
+    subtitle?: string
+    open?: boolean
+    items: readonly string[] | null
+    placeholder?: string
+    /** Shown under the box, e.g. what an empty list means. */
+    hint?: string
+    validate?: (item: string) => boolean
+    invalidMessage?: (item: string) => string
+    /** Offers 恢复默认 with these entries. */
+    defaults?: readonly string[]
+    saving?: boolean
+    testid?: string
+  }>(),
+  { open: true },
+)
 const emit = defineEmits<{ save: [items: string[]]; close: [] }>()
 
 const text = ref((props.items ?? []).join('\n'))
 const error = ref<string | null>(null)
 const area = ref<HTMLTextAreaElement | null>(null)
+
+function syncFromProps() {
+  text.value = (props.items ?? []).join('\n')
+  error.value = null
+}
+
+watch(
+  () => [props.open, props.items, props.title] as const,
+  ([open], [wasOpen]) => {
+    if (open && !wasOpen) {
+      syncFromProps()
+      void nextTick(() => requestAnimationFrame(() => area.value?.focus()))
+    } else if (open) {
+      syncFromProps()
+    }
+  },
+)
 
 const parsed = computed(() => {
   const seen = new Set<string>()
@@ -45,7 +66,7 @@ const dirty = computed(() => parsed.value.join('\n') !== (props.items ?? []).joi
 const rows = computed(() => Math.min(14, Math.max(5, text.value.split('\n').length + 1)))
 
 onMounted(() => {
-  requestAnimationFrame(() => area.value?.focus())
+  if (props.open) requestAnimationFrame(() => area.value?.focus())
 })
 
 function save() {
@@ -66,6 +87,7 @@ function restoreDefaults() {
 
 <template>
   <EditorDialog
+    :open="open"
     :title="title"
     :subtitle="subtitle"
     :dirty="dirty"

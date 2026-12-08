@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
@@ -52,33 +52,57 @@ const statusText = computed(() =>
       : tr('接管不读系统代理的应用和命令行工具；首次开启需要系统授权'),
 )
 
-// ── Single fields: MTU and device name save on blur / Enter.
+// ── Single fields: MTU and device name save on blur / Enter / unmount.
 const mtu = ref(tun.value.mtu ? String(tun.value.mtu) : '')
 const device = ref(tun.value.device)
 const focused = ref<'mtu' | 'device' | null>(null)
+const mtuError = ref<string | null>(null)
+const deviceError = ref<string | null>(null)
 watch(() => tun.value.mtu, (value) => {
-  if (focused.value !== 'mtu') mtu.value = value ? String(value) : ''
+  if (focused.value !== 'mtu' && !mtuError.value) mtu.value = value ? String(value) : ''
 })
 watch(() => tun.value.device, (value) => {
-  if (focused.value !== 'device') device.value = value
+  if (focused.value !== 'device' && !deviceError.value) device.value = value
 })
-const mtuError = ref<string | null>(null)
-function commitMtu() {
+const mtuDirty = computed(() => mtu.value.trim() !== (tun.value.mtu ? String(tun.value.mtu) : ''))
+const deviceDirty = computed(() => device.value.trim() !== tun.value.device)
+function commitMtu(unmounting = false) {
   focused.value = null
   const raw = mtu.value.trim()
   const value = raw ? Number(raw) : 0
-  if (raw && (!Number.isInteger(value) || value < 576 || value > 65535)) {
-    mtuError.value = tr('MTU 需要是 576–65535 的整数；留空使用默认值')
+  if (raw && (!/^\d+$/.test(raw) || !Number.isInteger(value) || value < 576 || value > 65535)) {
+    const msg = tr('MTU 需要是 576–65535 的整数；留空使用默认值')
+    mtuError.value = msg
+    if (unmounting) store.toast(msg, 'error')
     return
   }
   mtuError.value = null
+  mtu.value = value ? String(value) : ''
   if (value !== tun.value.mtu) void saveTun({ mtu: value })
 }
-function commitDevice() {
+function commitDevice(unmounting = false) {
   focused.value = null
   const value = device.value.trim()
+  if (value && /\s/.test(value)) {
+    const msg = tr('网卡名称不能包含空格')
+    deviceError.value = msg
+    if (unmounting) store.toast(msg, 'error')
+    return
+  }
+  if (value && store.isMac.value && !/^utun\d*$/i.test(value)) {
+    const msg = tr('macOS 下网卡名称需要以 utun 开头（例如 utun8），或留空自动分配')
+    deviceError.value = msg
+    if (unmounting) store.toast(msg, 'error')
+    return
+  }
+  deviceError.value = null
+  device.value = value
   if (value !== tun.value.device) void saveTun({ device: value })
 }
+onBeforeUnmount(() => {
+  if (mtuDirty.value) commitMtu(true)
+  if (deviceDirty.value) commitDevice(true)
+})
 
 // ── List editors: DNS hijack and the two route lists (R32).
 type ListKey = 'dns_hijack' | 'route_exclude_address' | 'route_address'
@@ -340,32 +364,63 @@ watch(
       />
       <SettingsRow title="MTU" :description="tr('一般保持默认；遇到大包问题可调小，例如 1400')" setting="tun-mtu">
         <template #below>
-          <span v-if="mtuError" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
+          <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
         </template>
-        <input
-          v-model="mtu"
-          class="input sm mono srow-input short"
-          inputmode="numeric"
-          placeholder="1500"
-          aria-label="MTU"
-          data-testid="tun-mtu"
-          @focus="focused = 'mtu'"
-          @blur="commitMtu"
-          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-        />
+        <div class="inline-field">
+          <input
+            v-model="mtu"
+            class="input sm mono srow-input short"
+            inputmode="numeric"
+            placeholder="1500"
+            aria-label="MTU"
+            :aria-invalid="mtuError ? 'true' : undefined"
+            :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
+            data-testid="tun-mtu"
+            @focus="focused = 'mtu'"
+            @input="mtuError = null"
+            @blur="commitMtu()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+          />
+          <button
+            v-if="mtuDirty || mtuError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-tun-mtu"
+            @mousedown.prevent
+            @click="commitMtu()"
+          >{{ tr('保存') }}</button>
+        </div>
       </SettingsRow>
       <SettingsRow :title="tr('网卡名称')" :description="tr('留空由内核决定（macOS 需为 utun 开头）')" setting="tun-device">
-        <input
-          v-model="device"
-          class="input sm mono srow-input"
-          :placeholder="tr('自动')"
-          spellcheck="false"
-          :aria-label="tr('网卡名称')"
-          data-testid="tun-device"
-          @focus="focused = 'device'"
-          @blur="commitDevice"
-          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-        />
+        <template #below>
+          <span v-if="deviceError" id="tun-device-error" class="field-error small" role="alert" data-testid="tun-device-error"><Icon name="alert" :size="13" />{{ deviceError }}</span>
+        </template>
+        <div class="inline-field">
+          <input
+            v-model="device"
+            class="input sm mono srow-input"
+            :placeholder="tr('自动')"
+            spellcheck="false"
+            :aria-label="tr('网卡名称')"
+            :aria-invalid="deviceError ? 'true' : undefined"
+            :aria-describedby="deviceError ? 'tun-device-error' : undefined"
+            data-testid="tun-device"
+            @focus="focused = 'device'"
+            @input="deviceError = null"
+            @blur="commitDevice()"
+            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+          />
+          <button
+            v-if="deviceDirty || deviceError"
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-testid="save-tun-device"
+            @mousedown.prevent
+            @click="commitDevice()"
+          >{{ tr('保存') }}</button>
+        </div>
       </SettingsRow>
     </SettingsSection>
 
@@ -376,25 +431,25 @@ watch(
     </div>
 
     <ListEditorDialog
-      v-if="editor"
-      :title="editor.title"
-      :subtitle="editor.subtitle"
-      :items="editor.items"
-      :placeholder="editor.placeholder"
-      :hint="editor.hint"
-      :validate="editor.validate"
-      :invalid-message="(item) => tr('{0}中的「{1}」不是有效的 IP 或网段，例如 192.168.0.0/16', { 0: editor!.title, 1: item })"
+      :open="Boolean(editor)"
+      :title="editor?.title ?? ''"
+      :subtitle="editor?.subtitle"
+      :items="editor?.items ?? []"
+      :placeholder="editor?.placeholder"
+      :hint="editor?.hint"
+      :validate="editor?.validate"
+      :invalid-message="(item) => tr('{0}中的「{1}」不是有效的 IP 或网段，例如 192.168.0.0/16', { 0: editor?.title ?? '', 1: item })"
       :saving="busy"
-      :testid="editor.testid"
+      :testid="editor?.testid"
       @save="saveList"
       @close="editing = null"
     />
 
-    <Modal v-if="confirmReset" :title="tr('恢复 TUN 默认设置')" @close="confirmReset = false">
+    <Modal :open="confirmReset" :title="tr('恢复 TUN 默认设置')" @close="confirmReset = false">
       <p class="small">{{ tr('协议栈、路由、DNS 劫持、MTU 与路由范围都会恢复为默认值。TUN 的开关状态不变。') }}</p>
       <template #footer>
         <button type="button" class="btn ghost" @click="confirmReset = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn primary" data-testid="confirm-reset-tun" @click="resetTun">{{ tr('恢复默认') }}</button>
+        <button type="button" class="btn danger" data-testid="confirm-reset-tun" @click="resetTun">{{ tr('恢复默认') }}</button>
       </template>
     </Modal>
   </div>

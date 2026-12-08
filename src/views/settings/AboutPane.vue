@@ -44,7 +44,7 @@ function openRepo() {
 
   <SettingsSection :title="tr('应用更新')">
     <div data-setting="app-update" class="about-update">
-      <AppUpdateCard variant="row" />
+      <AppUpdateCard variant="row" hide-brand />
     </div>
   </SettingsSection>
 </template>

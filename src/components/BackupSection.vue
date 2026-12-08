@@ -6,25 +6,59 @@ import Toggle from './Toggle.vue'
 import SettingsRow from './settings/SettingsRow.vue'
 import SettingsSection from './settings/SettingsSection.vue'
 import { formatRelative } from '../lib/format'
-import { t } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import type { RemoteBackup, RemoteBackupDetail, WebdavSettings } from '../lib/types'
 
 /**
- * 备份与恢复 (R38): a local file next to the other exports, and a WebDAV
+ * 备份与恢复 (R38, R7): a local file next to the other exports, and a WebDAV
  * folder where uploading and restoring only happen when the user presses a
- * button (R45). Every restore is confirmed first and names the sensitive data
- * the file carries.
+ * button (R45). Every restore decrypts & previews first, then confirms once
+ * with sensitive-data guidance.
  */
 defineProps<{ compact?: boolean }>()
 
 const store = useStore()
 
+const ENCRYPTED_NAMES_KEY = 'billow.backupEncryptedNames'
+const MAX_ENCRYPTED_NAME_CACHE = 100
+
+function loadCachedEncryptedNames(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(ENCRYPTED_NAMES_KEY)
+    if (!raw) return {}
+    const list = JSON.parse(raw)
+    if (!Array.isArray(list)) return {}
+    const out: Record<string, boolean> = {}
+    for (const item of list) {
+      if (typeof item === 'string' && item) out[item] = true
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function saveCachedEncryptedNames(map: Record<string, boolean>) {
+  try {
+    const names = Object.entries(map)
+      .filter(([, encrypted]) => encrypted)
+      .map(([name]) => name)
+      .slice(-MAX_ENCRYPTED_NAME_CACHE)
+    if (names.length) localStorage.setItem(ENCRYPTED_NAMES_KEY, JSON.stringify(names))
+    else localStorage.removeItem(ENCRYPTED_NAMES_KEY)
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 const fileInput = ref<HTMLInputElement | null>(null)
+const passphraseInputEl = ref<HTMLInputElement | null>(null)
 const exporting = ref(false)
 const exported = ref<string | null>(null)
 const copiedPath = ref(false)
 const localError = ref<string | null>(null)
+let copiedPathTimer: ReturnType<typeof setTimeout> | null = null
 
 // Optional passphrase encryption for local export and WebDAV upload (R9); never persisted.
 const encryptEnabled = ref(false)
@@ -32,7 +66,20 @@ const encryptPassphrase = ref('')
 const encryptConfirm = ref('')
 const showEncryptPassphrase = ref(false)
 const encryptError = ref<string | null>(null)
-const encryptedRemote = ref<Record<string, boolean>>({})
+const webdavEncryptError = ref<string | null>(null)
+const encryptedRemote = ref<Record<string, boolean>>(loadCachedEncryptedNames())
+
+function rememberRemoteEncrypted(name: string, encrypted: boolean) {
+  const next = { ...encryptedRemote.value }
+  if (encrypted) next[name] = true
+  else delete next[name]
+  encryptedRemote.value = next
+  saveCachedEncryptedNames(next)
+}
+
+function isRemoteEncrypted(item: RemoteBackup): boolean {
+  return Boolean(item.encrypted || encryptedRemote.value[item.name])
+}
 
 const encryptValidationError = computed(() => {
   if (!encryptEnabled.value) return null
@@ -42,9 +89,18 @@ const encryptValidationError = computed(() => {
   return null
 })
 
+const encryptPassphraseReady = computed(
+  () => Boolean(encryptEnabled.value && encryptPassphrase.value && encryptPassphrase.value === encryptConfirm.value),
+)
+
+function clearEncryptErrors() {
+  encryptError.value = null
+  webdavEncryptError.value = null
+}
+
 function onToggleEncrypt(on: boolean) {
   encryptEnabled.value = on
-  encryptError.value = null
+  clearEncryptErrors()
   if (!on) {
     encryptPassphrase.value = ''
     encryptConfirm.value = ''
@@ -52,20 +108,39 @@ function onToggleEncrypt(on: boolean) {
   }
 }
 
-function resolveWritePassphrase(): { ok: true; passphrase: string | null } | { ok: false } {
+function focusPassphraseInput() {
+  const el = passphraseInputEl.value
+  if (!el) return
+  el.scrollIntoView?.({ block: 'center', behavior: 'auto' })
+  el.focus()
+}
+
+function resolveWritePassphrase(
+  source: 'local' | 'webdav',
+): { ok: true; passphrase: string | null } | { ok: false } {
   if (!encryptEnabled.value) {
-    encryptError.value = null
+    clearEncryptErrors()
     return { ok: true, passphrase: null }
   }
   if (!encryptPassphrase.value) {
-    encryptError.value = t('backup.encrypt.required')
+    const msg = t('backup.encrypt.required')
+    encryptError.value = msg
+    if (source === 'webdav') {
+      webdavEncryptError.value = msg
+      store.toast(msg, 'error')
+    }
     return { ok: false }
   }
   if (encryptPassphrase.value !== encryptConfirm.value) {
-    encryptError.value = t('backup.encrypt.mismatch')
+    const msg = t('backup.encrypt.mismatch')
+    encryptError.value = msg
+    if (source === 'webdav') {
+      webdavEncryptError.value = msg
+      store.toast(msg, 'error')
+    }
     return { ok: false }
   }
-  encryptError.value = null
+  clearEncryptErrors()
   return { ok: true, passphrase: encryptPassphrase.value }
 }
 
@@ -74,7 +149,7 @@ type PendingRestore =
       kind: 'local'
       name: string
       file: File
-      text?: string
+      text: string
       encrypted?: boolean
       passphrase?: string | null
       detail?: RemoteBackupDetail | null
@@ -91,6 +166,7 @@ type PendingRestore =
     }
 const pending = ref<PendingRestore | null>(null)
 const restoring = ref(false)
+const probingRestoreName = ref<string | null>(null)
 
 type DecryptPrompt =
   | {
@@ -115,7 +191,9 @@ const decryptPassphrase = ref('')
 const showDecryptPassphrase = ref(false)
 const decrypting = ref(false)
 
-const form = ref<WebdavSettings>({ url: '', username: '', password: '', folder: null, available: false })
+const emptyWebdav = (): WebdavSettings => ({ url: '', username: '', password: '', folder: null, available: false })
+const savedAccount = ref<WebdavSettings>(emptyWebdav())
+const form = ref<WebdavSettings>(emptyWebdav())
 const available = ref(false)
 const editingAccount = ref(true)
 const showPassword = ref(false)
@@ -153,13 +231,23 @@ const dialogBusy = ref(false)
 const detailPassword = ref(false)
 const detailUnlockPassphrase = ref('')
 const showDetailUnlockPassphrase = ref(false)
-const hasAccount = computed(() => Boolean(form.value.url || form.value.username || form.value.password))
+const hasAccount = computed(() => Boolean(savedAccount.value.url || savedAccount.value.username || savedAccount.value.password || form.value.url || form.value.username || form.value.password))
+const draftDirty = computed(
+  () =>
+    form.value.url.trim() !== savedAccount.value.url.trim() ||
+    form.value.username.trim() !== savedAccount.value.username.trim() ||
+    form.value.password !== savedAccount.value.password,
+)
 
 onBeforeUnmount(() => {
   encryptPassphrase.value = ''
   encryptConfirm.value = ''
   decryptPassphrase.value = ''
   detailUnlockPassphrase.value = ''
+  if (copiedPathTimer) {
+    clearTimeout(copiedPathTimer)
+    copiedPathTimer = null
+  }
 })
 
 function reason(error: unknown): string {
@@ -169,6 +257,7 @@ function reason(error: unknown): string {
 onMounted(async () => {
   try {
     const info = await store.backend.webdavSettings()
+    savedAccount.value = { ...info }
     form.value = { ...info }
     available.value = info.available
     // Verified accounts open in summary mode so upload & cloud backups stay above the fold.
@@ -184,7 +273,7 @@ const canTest = computed(() => Boolean(form.value.url.trim()))
 
 /** Short human-readable endpoint for the collapsed account summary row. */
 const endpointLabel = computed(() => {
-  const raw = form.value.url.trim()
+  const raw = savedAccount.value.url.trim()
   if (!raw) return '—'
   try {
     const parsed = new URL(raw)
@@ -197,7 +286,7 @@ const endpointLabel = computed(() => {
 
 async function onExport() {
   if (exporting.value) return
-  const resolved = resolveWritePassphrase()
+  const resolved = resolveWritePassphrase('local')
   if (!resolved.ok) return
   exporting.value = true
   localError.value = null
@@ -212,15 +301,13 @@ async function onExport() {
 
 async function copyExportedPath() {
   if (!exported.value) return
-  try {
-    await navigator.clipboard?.writeText(exported.value)
+  const ok = await store.copyText(exported.value, t('backup.pathCopied'))
+  if (ok) {
     copiedPath.value = true
-    store.toast(t('backup.pathCopied'), 'success')
-    setTimeout(() => {
+    if (copiedPathTimer) clearTimeout(copiedPathTimer)
+    copiedPathTimer = setTimeout(() => {
       copiedPath.value = false
     }, 1800)
-  } catch {
-    // Clipboard may be unavailable in restricted contexts; title tooltip still exposes the path.
   }
 }
 
@@ -229,35 +316,75 @@ function pickFile() {
   fileInput.value?.click()
 }
 
-function onFile(event: Event) {
+async function onFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   // Let the same file be picked again after a cancelled confirmation.
   input.value = ''
-  if (file) pending.value = { kind: 'local', name: file.name, file }
+  if (!file) return
+  localError.value = null
+  let text: string
+  try {
+    text = await file.text()
+  } catch (error) {
+    localError.value = t('backup.readError', { reason: reason(error) })
+    return
+  }
+  let inspected: RemoteBackupDetail | null = null
+  try {
+    inspected = await store.inspectBackupText(text)
+  } catch {
+    inspected = null
+  }
+  if (inspected?.encrypted) {
+    decryptPassphrase.value = ''
+    showDecryptPassphrase.value = false
+    decryptPrompt.value = {
+      kind: 'local',
+      name: file.name,
+      file,
+      text,
+      detail: inspected,
+      error: null,
+    }
+    return
+  }
+  pending.value = {
+    kind: 'local',
+    name: file.name,
+    file,
+    text,
+    encrypted: false,
+    detail: inspected,
+  }
 }
 
-/** Save the account first so the test uses exactly what is on screen. */
-async function saveAccount(): Promise<boolean> {
-  try {
-    const saved = await store.backend.setWebdav(form.value.url, form.value.username, form.value.password)
-    // Any change makes a previous test result stale.
-    available.value = saved.available
-    form.value.folder = saved.folder
-    return saved.available
-  } catch (error) {
-    testError.value = reason(error)
-    available.value = false
-    return false
-  }
+function startEditAccount() {
+  form.value = { ...savedAccount.value }
+  testError.value = null
+  showPassword.value = false
+  editingAccount.value = true
+}
+
+function cancelEditAccount() {
+  form.value = { ...savedAccount.value }
+  testError.value = null
+  showPassword.value = false
+  if (available.value) editingAccount.value = false
 }
 
 async function refreshList() {
   listing.value = true
   listError.value = null
   try {
-    remote.value = await store.backend.listRemoteBackups()
+    const items = await store.backend.listRemoteBackups()
+    remote.value = items
     listed.value = true
+    for (const item of items) {
+      if (item.encrypted && !encryptedRemote.value[item.name]) {
+        rememberRemoteEncrypted(item.name, true)
+      }
+    }
   } catch (error) {
     listError.value = reason(error)
     remote.value = []
@@ -273,16 +400,11 @@ function openAccountDetails() {
 
 function editFromDetails() {
   dialog.value = null
-  editingAccount.value = true
+  startEditAccount()
 }
 
 async function copyText(text: string) {
-  try {
-    await navigator.clipboard?.writeText(text)
-    store.toast(t('backup.webdav.copied'), 'success')
-  } catch {
-    // The value stays visible and selectable when the clipboard is unavailable.
-  }
+  await store.copyText(text, t('backup.webdav.copied'))
 }
 
 function askClearAccount() {
@@ -301,7 +423,6 @@ async function confirmClearAccount(withCloud = false) {
   try {
     if (withCloud) {
       try {
-        await saveAccount()
         await store.backend.deleteAllRemoteBackups()
       } catch (error) {
         dialog.value = { kind: 'clear-account', error: reason(error) }
@@ -309,6 +430,7 @@ async function confirmClearAccount(withCloud = false) {
       }
     }
     const cleared = await store.backend.clearWebdav()
+    savedAccount.value = { ...cleared }
     form.value = { ...cleared }
     available.value = false
     editingAccount.value = true
@@ -317,6 +439,7 @@ async function confirmClearAccount(withCloud = false) {
     uploaded.value = null
     remote.value = []
     encryptedRemote.value = {}
+    saveCachedEncryptedNames({})
     listed.value = false
     listError.value = null
     dialog.value = null
@@ -345,7 +468,7 @@ async function openBackupDetails(item: RemoteBackup) {
   }
   try {
     const detail = await store.inspectRemoteBackup(item.name)
-    encryptedRemote.value = { ...encryptedRemote.value, [item.name]: detail.encrypted }
+    rememberRemoteEncrypted(item.name, detail.encrypted)
     // Only fill the dialog that is still showing this backup.
     if (dialog.value?.kind === 'backup' && dialog.value.item.name === item.name) {
       dialog.value = {
@@ -386,7 +509,7 @@ async function unlockBackupDetails() {
   dialog.value = { ...current, unlocking: true, unlockError: null }
   try {
     const detail = await store.inspectRemoteBackup(current.item.name, passphrase)
-    encryptedRemote.value = { ...encryptedRemote.value, [current.item.name]: detail.encrypted }
+    rememberRemoteEncrypted(current.item.name, detail.encrypted)
     if (dialog.value?.kind === 'backup' && dialog.value.item.name === current.item.name) {
       dialog.value = {
         ...dialog.value,
@@ -416,15 +539,15 @@ function restoreFromDetails(item: RemoteBackup) {
   const passphrase = current?.kind === 'backup' && current.unlocked ? current.passphrase : null
   dialog.value = null
   detailUnlockPassphrase.value = ''
-  askRestore({
+  void askRestore({
     kind: 'remote',
     name: item.name,
     device: item.device,
     modified: item.modified,
     size: item.size,
-    encrypted: detail?.encrypted,
+    encrypted: detail?.encrypted ?? isRemoteEncrypted(item),
     passphrase,
-    detail: passphrase ? detail : null,
+    detail: detail && (!detail.encrypted || passphrase) ? detail : null,
   })
 }
 
@@ -435,6 +558,7 @@ async function confirmDeleteBackup() {
   try {
     await store.backend.deleteRemoteBackup(target.item.name)
     remote.value = remote.value.filter((entry) => entry.name !== target.item.name)
+    rememberRemoteEncrypted(target.item.name, false)
     dialog.value = null
     store.toast(t('backup.webdav.deleted'), 'success')
     await refreshList()
@@ -454,9 +578,10 @@ async function confirmDeleteAll() {
   if (dialog.value?.kind !== 'delete-all' || dialogBusy.value) return
   dialogBusy.value = true
   try {
-    await saveAccount()
     const count = await store.backend.deleteAllRemoteBackups()
     remote.value = []
+    encryptedRemote.value = {}
+    saveCachedEncryptedNames({})
     dialog.value = null
     store.toast(t('backup.webdav.deletedAll', { count }), 'success')
     await refreshList()
@@ -491,37 +616,52 @@ async function onTest() {
   if (testing.value) return
   testing.value = true
   testError.value = null
+  const previous = { ...savedAccount.value }
   try {
-    await saveAccount()
+    const saved = await store.backend.setWebdav(form.value.url, form.value.username, form.value.password)
+    form.value.folder = saved.folder
     const result = await store.backend.testWebdav()
-    available.value = result.available
-    testError.value = result.error
     if (result.available) {
+      savedAccount.value = { ...form.value, folder: saved.folder, available: true }
+      available.value = true
+      testError.value = null
       editingAccount.value = false
       showPassword.value = false
       await refreshList()
     } else {
-      remote.value = []
+      testError.value = result.error
+      if (previous.available) {
+        // Restore previously verified credentials in backend so Cancel keeps working without wiping cloud list.
+        await store.backend.setWebdav(previous.url, previous.username, previous.password).catch(() => undefined)
+        available.value = true
+      } else {
+        available.value = false
+        remote.value = []
+      }
     }
   } catch (error) {
-    available.value = false
     testError.value = reason(error)
+    if (previous.available) {
+      await store.backend.setWebdav(previous.url, previous.username, previous.password).catch(() => undefined)
+      available.value = true
+    } else {
+      available.value = false
+    }
   } finally {
     testing.value = false
   }
 }
 
 async function onUpload() {
-  if (uploading.value || !available.value) return
-  const resolved = resolveWritePassphrase()
+  if (uploading.value || !available.value || (editingAccount.value && draftDirty.value)) return
+  const resolved = resolveWritePassphrase('webdav')
   if (!resolved.ok) return
   uploading.value = true
   testError.value = null
   try {
-    await saveAccount()
     const name = await store.backend.uploadBackup(resolved.passphrase)
     if (resolved.passphrase) {
-      encryptedRemote.value = { ...encryptedRemote.value, [name]: true }
+      rememberRemoteEncrypted(name, true)
     }
     uploaded.value = name
     await refreshList()
@@ -532,23 +672,14 @@ async function onUpload() {
   }
 }
 
-async function onAccountChange() {
-  testError.value = null
-  await saveAccount()
+async function askRestore(item: Extract<PendingRestore, { kind: 'remote' }>) {
+  if (probingRestoreName.value || restoring.value) return
   uploaded.value = null
-  if (!available.value) {
-    remote.value = []
-    listed.value = false
+  if (item.passphrase) {
+    pending.value = item
+    return
   }
-}
-
-function askRestore(item: PendingRestore) {
-  uploaded.value = null
-  if (
-    item.kind === 'remote' &&
-    !item.passphrase &&
-    (item.encrypted || encryptedRemote.value[item.name])
-  ) {
+  if (item.encrypted || encryptedRemote.value[item.name]) {
     decryptPassphrase.value = ''
     showDecryptPassphrase.value = false
     decryptPrompt.value = {
@@ -562,7 +693,42 @@ function askRestore(item: PendingRestore) {
     }
     return
   }
-  pending.value = item
+  if (item.detail) {
+    pending.value = item
+    return
+  }
+  // Probe remote backup before showing the danger confirm dialog so encrypted legacy files go straight to decrypt.
+  probingRestoreName.value = item.name
+  try {
+    let inspected: RemoteBackupDetail | null = null
+    try {
+      inspected = await store.inspectRemoteBackup(item.name)
+      rememberRemoteEncrypted(item.name, inspected.encrypted)
+    } catch {
+      inspected = null
+    }
+    if (inspected?.encrypted) {
+      decryptPassphrase.value = ''
+      showDecryptPassphrase.value = false
+      decryptPrompt.value = {
+        kind: 'remote',
+        name: item.name,
+        device: item.device ?? inspected.device,
+        modified: item.modified,
+        size: item.size ?? inspected.size,
+        detail: inspected,
+        error: null,
+      }
+      return
+    }
+    pending.value = {
+      ...item,
+      encrypted: false,
+      detail: inspected,
+    }
+  } finally {
+    probingRestoreName.value = null
+  }
 }
 
 function closeDecryptPrompt() {
@@ -588,7 +754,7 @@ async function submitDecrypt() {
         ? await store.inspectBackupText(target.text, passphrase)
         : await store.inspectRemoteBackup(target.name, passphrase)
     if (target.kind === 'remote') {
-      encryptedRemote.value = { ...encryptedRemote.value, [target.name]: detail.encrypted }
+      rememberRemoteEncrypted(target.name, detail.encrypted)
     }
     decryptPrompt.value = null
     decryptPassphrase.value = ''
@@ -627,65 +793,9 @@ async function confirmRestore() {
   restoring.value = true
   try {
     if (target.kind === 'local') {
-      if (target.text !== undefined) {
-        await store.restoreBackup(target.text, target.passphrase)
-      } else {
-        let text: string
-        try {
-          text = await target.file.text()
-        } catch (error) {
-          pending.value = null
-          localError.value = t('backup.readError', { reason: reason(error) })
-          return
-        }
-        let inspected: RemoteBackupDetail | null = null
-        try {
-          inspected = await store.inspectBackupText(text)
-        } catch {
-          inspected = null
-        }
-        if (inspected?.encrypted) {
-          pending.value = null
-          decryptPassphrase.value = ''
-          showDecryptPassphrase.value = false
-          decryptPrompt.value = {
-            kind: 'local',
-            name: target.name,
-            file: target.file,
-            text,
-            detail: inspected,
-            error: null,
-          }
-          return
-        }
-        await store.restoreBackup(text)
-      }
-    } else if (target.passphrase) {
-      await store.restoreRemoteBackup(target.name, target.passphrase)
+      await store.restoreBackup(target.text, target.passphrase)
     } else {
-      let inspected: RemoteBackupDetail | null = null
-      try {
-        inspected = await store.inspectRemoteBackup(target.name)
-        encryptedRemote.value = { ...encryptedRemote.value, [target.name]: inspected.encrypted }
-      } catch {
-        inspected = null
-      }
-      if (inspected?.encrypted) {
-        pending.value = null
-        decryptPassphrase.value = ''
-        showDecryptPassphrase.value = false
-        decryptPrompt.value = {
-          kind: 'remote',
-          name: target.name,
-          device: target.device ?? inspected.device,
-          modified: target.modified,
-          size: target.size ?? inspected.size,
-          detail: inspected,
-          error: null,
-        }
-        return
-      }
-      await store.restoreRemoteBackup(target.name)
+      await store.restoreRemoteBackup(target.name, target.passphrase)
     }
     pending.value = null
     exported.value = null
@@ -718,7 +828,7 @@ function formatSize(size: number | null): string {
 
 function backupTitle(item: RemoteBackup): string {
   if (item.device && item.device.trim()) return item.device.trim()
-  return item.name.replace(/^billow-backup-/, '').replace(/\.json$/i, '') || item.name
+  return item.name.replace(/^billow-backup-(?:enc-)?/, '').replace(/\.json$/i, '') || item.name
 }
 </script>
 
@@ -764,13 +874,14 @@ function backupTitle(item: RemoteBackup): string {
         <span>{{ t('backup.encrypt.passphrase') }}</span>
         <div class="input-with-action">
           <input
+            ref="passphraseInputEl"
             v-model="encryptPassphrase"
             class="input"
             :type="showEncryptPassphrase ? 'text' : 'password'"
             autocomplete="new-password"
             :placeholder="t('backup.encrypt.passphrasePlaceholder')"
             data-testid="backup-passphrase"
-            @input="encryptError = null"
+            @input="clearEncryptErrors"
           />
           <button
             type="button"
@@ -794,7 +905,7 @@ function backupTitle(item: RemoteBackup): string {
           autocomplete="new-password"
           :placeholder="t('backup.encrypt.confirmPlaceholder')"
           data-testid="backup-passphrase-confirm"
-          @input="encryptError = null"
+          @input="clearEncryptErrors"
         />
       </label>
       <p
@@ -856,8 +967,8 @@ function backupTitle(item: RemoteBackup): string {
     <div v-if="available && !editingAccount" class="srow backup-account-bar" data-setting="webdav" data-testid="webdav-summary">
       <span class="backup-row-icon accent" aria-hidden="true"><Icon name="globe" :size="15" /></span>
       <div class="srow-main">
-        <span class="srow-title ellipsis" :title="form.url">{{ endpointLabel }}</span>
-        <span v-if="form.username" class="srow-desc ellipsis">{{ form.username }}</span>
+        <span class="srow-title ellipsis" :title="savedAccount.url">{{ endpointLabel }}</span>
+        <span v-if="savedAccount.username" class="srow-desc ellipsis">{{ savedAccount.username }}</span>
       </div>
       <div class="backup-summary-actions">
         <button
@@ -872,7 +983,7 @@ function backupTitle(item: RemoteBackup): string {
           type="button"
           class="btn sm"
           data-testid="webdav-edit"
-          @click="editingAccount = true"
+          @click="startEditAccount"
         >
           <Icon name="edit" :size="14" />{{ t('backup.webdav.edit') }}
         </button>
@@ -889,7 +1000,7 @@ function backupTitle(item: RemoteBackup): string {
       </div>
     </div>
 
-    <!-- Account form: open by default until verified, or when user chooses to edit. -->
+    <!-- Account form: open by default until verified, or when user chooses to edit (draft until tested). -->
     <form v-else class="srow srow-form backup-grid" data-setting="webdav" @submit.prevent="onTest">
       <label class="field backup-url">
         <span>{{ t('backup.webdav.url') }}</span>
@@ -903,7 +1014,7 @@ function backupTitle(item: RemoteBackup): string {
           autocapitalize="off"
           :placeholder="t('backup.webdav.urlPlaceholder')"
           data-testid="webdav-url"
-          @change="onAccountChange"
+          @input="testError = null"
         />
       </label>
       <label class="field">
@@ -916,7 +1027,7 @@ function backupTitle(item: RemoteBackup): string {
           autocomplete="username"
           autocapitalize="off"
           data-testid="webdav-username"
-          @change="onAccountChange"
+          @input="testError = null"
         />
       </label>
       <label class="field">
@@ -928,7 +1039,7 @@ function backupTitle(item: RemoteBackup): string {
             :type="showPassword ? 'text' : 'password'"
             autocomplete="current-password"
             data-testid="webdav-password"
-            @change="onAccountChange"
+            @input="testError = null"
           />
           <button
             type="button"
@@ -951,6 +1062,7 @@ function backupTitle(item: RemoteBackup): string {
           <p v-else-if="uploaded" class="backup-note ok small" data-testid="webdav-uploaded">
             <Icon name="check" :size="14" /><span class="ellipsis">{{ t('backup.webdav.uploaded', { name: uploaded }) }}</span>
           </p>
+          <p v-else-if="available && draftDirty" class="muted small">{{ tr('账号已修改，点击「测试连接」验证并保存，或取消修改') }}</p>
           <p v-else-if="!available" class="muted small">{{ t('backup.webdav.needTest') }}</p>
         </div>
         <div class="backup-actions">
@@ -968,9 +1080,9 @@ function backupTitle(item: RemoteBackup): string {
             type="button"
             class="btn ghost sm"
             data-testid="webdav-collapse"
-            @click="editingAccount = false"
+            @click="cancelEditAccount"
           >
-            {{ t('backup.webdav.done') }}
+            {{ draftDirty ? tr('取消修改') : t('backup.webdav.done') }}
           </button>
           <button
             type="button"
@@ -985,9 +1097,9 @@ function backupTitle(item: RemoteBackup): string {
           <button
             type="button"
             class="btn sm"
-            :class="{ primary: available }"
+            :class="{ primary: available && !draftDirty }"
             data-testid="webdav-upload"
-            :disabled="!available || uploading"
+            :disabled="!available || draftDirty || uploading"
             @click="onUpload"
           >
             <span v-if="uploading" class="spinner xs" aria-hidden="true" />
@@ -1012,6 +1124,25 @@ function backupTitle(item: RemoteBackup): string {
       <p class="backup-note warn small" data-testid="webdav-plain-warning">
         <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }}</span>
       </p>
+    </div>
+    <div v-else-if="available && encryptEnabled" class="srow srow-info backup-feedback-row" data-testid="webdav-encrypt-status">
+      <div v-if="webdavEncryptError || encryptValidationError" class="backup-encrypt-inline">
+        <p class="field-error small backup-note grow" role="alert" data-testid="webdav-encrypt-error">
+          <Icon name="alert" :size="14" /><span>{{ webdavEncryptError || encryptValidationError }}</span>
+        </p>
+        <button type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
+          {{ tr('填写口令') }}
+        </button>
+      </div>
+      <div v-else class="backup-encrypt-inline">
+        <p class="backup-note small muted grow">
+          <Icon name="lock" :size="14" />
+          <span>{{ encryptPassphraseReady ? tr('已开启备份加密，上传时将使用上方口令加密') : tr('已开启备份加密，请先在上方填写并确认口令') }}</span>
+        </p>
+        <button v-if="!encryptPassphraseReady" type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
+          {{ tr('填写口令') }}
+        </button>
+      </div>
     </div>
 
     <!-- Cloud backups only appear once the account works; restoring always asks first. -->
@@ -1062,77 +1193,83 @@ function backupTitle(item: RemoteBackup): string {
           </div>
         </li>
         <li v-for="(item, index) in remote" :key="item.name" class="srow backup-row" data-testid="webdav-item">
-          <span class="backup-row-icon" :class="{ latest: index === 0 }" aria-hidden="true">
-            <Icon name="file" :size="15" />
-          </span>
-          <div class="srow-main">
-            <span class="srow-title backup-item-title" :title="item.name">
-              <span class="ellipsis">{{ backupTitle(item) }}</span>
-              <span v-if="index === 0" class="srow-badge">{{ t('backup.webdav.latest') }}</span>
-              <span v-if="encryptedRemote[item.name]" class="srow-badge accent" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
+          <div class="backup-row-head">
+            <span class="backup-row-icon" :class="{ latest: index === 0 }" aria-hidden="true">
+              <Icon :name="isRemoteEncrypted(item) ? 'lock' : 'file'" :size="15" />
             </span>
-            <span class="srow-desc backup-item-meta" :title="item.name">
-              <template v-if="item.modified">
-                <span>{{ formatModified(item.modified) }}</span>
-                <span v-if="!compact && formatExactTime(item.modified)" class="backup-item-exact"> · {{ formatExactTime(item.modified) }}</span>
-              </template>
-              <template v-if="item.size != null">
-                <template v-if="item.modified"> · </template>{{ formatSize(item.size) }}
-              </template>
-            </span>
+            <div class="srow-main">
+              <span class="srow-title backup-item-title" :title="item.name">
+                <span class="ellipsis">{{ backupTitle(item) }}</span>
+                <span v-if="index === 0" class="srow-badge">{{ t('backup.webdav.latest') }}</span>
+                <span v-if="isRemoteEncrypted(item)" class="srow-badge accent" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
+              </span>
+              <span class="srow-desc backup-item-meta" :title="item.name">
+                <template v-if="item.modified">
+                  <span>{{ formatModified(item.modified) }}</span>
+                  <span v-if="!compact && formatExactTime(item.modified)" class="backup-item-exact"> · {{ formatExactTime(item.modified) }}</span>
+                </template>
+                <template v-if="item.size != null">
+                  <template v-if="item.modified"> · </template>{{ formatSize(item.size) }}
+                </template>
+              </span>
+            </div>
           </div>
-          <div class="backup-row-tools">
+          <div class="backup-row-actions">
+            <div class="backup-row-tools">
+              <button
+                type="button"
+                class="icon-btn sm"
+                data-testid="webdav-item-details"
+                :title="t('backup.webdav.backupDetails')"
+                :aria-label="t('backup.webdav.backupDetails')"
+                @click="openBackupDetails(item)"
+              >
+                <Icon name="info" :size="14" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn sm danger-text"
+                data-testid="webdav-item-delete"
+                :title="t('backup.webdav.deleteBackup')"
+                :aria-label="t('backup.webdav.deleteBackup')"
+                @click="askDeleteBackup(item)"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </div>
             <button
               type="button"
-              class="icon-btn sm"
-              data-testid="webdav-item-details"
-              :title="t('backup.webdav.backupDetails')"
-              :aria-label="t('backup.webdav.backupDetails')"
-              @click="openBackupDetails(item)"
+              class="btn sm backup-row-btn"
+              data-testid="webdav-restore"
+              :disabled="probingRestoreName === item.name || restoring"
+              @click="askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size, encrypted: isRemoteEncrypted(item) })"
             >
-              <Icon name="info" :size="14" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm danger-text"
-              data-testid="webdav-item-delete"
-              :title="t('backup.webdav.deleteBackup')"
-              :aria-label="t('backup.webdav.deleteBackup')"
-              @click="askDeleteBackup(item)"
-            >
-              <Icon name="trash" :size="14" />
+              <span v-if="probingRestoreName === item.name" class="spinner xs" aria-hidden="true" />
+              {{ t('backup.webdav.restore') }}
             </button>
           </div>
-          <button
-            type="button"
-            class="btn sm backup-row-btn"
-            data-testid="webdav-restore"
-            @click="askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size })"
-          >
-            {{ t('backup.webdav.restore') }}
-          </button>
         </li>
       </ul>
     </template>
   </SettingsSection>
 
   <Modal
-    v-if="dialog?.kind === 'account'"
+    :open="dialog?.kind === 'account'"
     :title="t('backup.webdav.accountTitle')"
     @close="closeDialog"
   >
-    <dl class="backup-detail-list" data-testid="webdav-account-details">
+    <dl v-if="dialog?.kind === 'account'" class="backup-detail-list" data-testid="webdav-account-details">
       <div>
         <dt>{{ t('backup.webdav.url') }}</dt>
         <dd>
-          <span class="mono backup-detail-value" data-testid="webdav-detail-url">{{ form.url || '—' }}</span>
+          <span class="mono backup-detail-value" data-testid="webdav-detail-url">{{ savedAccount.url || '—' }}</span>
           <button
-            v-if="form.url"
+            v-if="savedAccount.url"
             type="button"
             class="icon-btn xs"
             :title="t('backup.copyPath')"
             :aria-label="t('backup.copyPath')"
-            @click="copyText(form.url)"
+            @click="copyText(savedAccount.url)"
           >
             <Icon name="copy" :size="13" />
           </button>
@@ -1140,20 +1277,20 @@ function backupTitle(item: RemoteBackup): string {
       </div>
       <div>
         <dt>{{ t('backup.webdav.folder') }}</dt>
-        <dd><span class="mono backup-detail-value" data-testid="webdav-detail-folder">{{ form.folder || '—' }}</span></dd>
+        <dd><span class="mono backup-detail-value" data-testid="webdav-detail-folder">{{ savedAccount.folder || '—' }}</span></dd>
       </div>
       <div>
         <dt>{{ t('backup.webdav.username') }}</dt>
-        <dd><span class="backup-detail-value" data-testid="webdav-detail-username">{{ form.username || t('backup.webdav.none') }}</span></dd>
+        <dd><span class="backup-detail-value" data-testid="webdav-detail-username">{{ savedAccount.username || t('backup.webdav.none') }}</span></dd>
       </div>
       <div>
         <dt>{{ t('backup.webdav.password') }}</dt>
         <dd>
           <span class="mono backup-detail-value" data-testid="webdav-detail-password">{{
-            !form.password ? t('backup.webdav.none') : detailPassword ? form.password : '•'.repeat(Math.min(form.password.length, 12))
+            !savedAccount.password ? t('backup.webdav.none') : detailPassword ? savedAccount.password : '•'.repeat(Math.min(savedAccount.password.length, 12))
           }}</span>
           <button
-            v-if="form.password"
+            v-if="savedAccount.password"
             type="button"
             class="icon-btn xs"
             :title="detailPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
@@ -1190,15 +1327,15 @@ function backupTitle(item: RemoteBackup): string {
   </Modal>
 
   <Modal
-    v-if="dialog?.kind === 'clear-account'"
+    :open="dialog?.kind === 'clear-account'"
     :title="t('backup.webdav.clearTitle')"
     :before-close="() => !dialogBusy"
     @close="closeDialog"
   >
-    <div class="backup-confirm">
+    <div v-if="dialog?.kind === 'clear-account'" class="backup-confirm">
       <p>{{ t('backup.webdav.clearBody') }}</p>
       <p class="backup-note small muted"><Icon name="info" :size="14" /><span>{{ t('backup.webdav.clearKeepsCloud') }}</span></p>
-      <p v-if="form.folder" class="backup-note warn small"><Icon name="alert" :size="14" /><span>{{ t('backup.webdav.clearCloudHint') }}</span></p>
+      <p v-if="savedAccount.folder" class="backup-note warn small"><Icon name="alert" :size="14" /><span>{{ t('backup.webdav.clearCloudHint') }}</span></p>
       <p v-if="dialog.error" class="field-error small backup-note" role="alert" data-testid="webdav-clear-error">
         <Icon name="alert" :size="14" /><span>{{ dialog.error }}</span>
       </p>
@@ -1207,7 +1344,7 @@ function backupTitle(item: RemoteBackup): string {
       <button type="button" class="btn ghost" :disabled="dialogBusy" @click="closeDialog">{{ t('backup.confirm.cancel') }}</button>
       <span class="grow" />
       <button
-        v-if="form.folder"
+        v-if="savedAccount.folder"
         type="button"
         class="btn danger"
         data-testid="webdav-clear-with-cloud"
@@ -1223,12 +1360,12 @@ function backupTitle(item: RemoteBackup): string {
   </Modal>
 
   <Modal
-    v-if="dialog?.kind === 'backup'"
+    :open="dialog?.kind === 'backup'"
     :title="t('backup.webdav.backupDetails')"
-    :subtitle="dialog.item.name"
+    :subtitle="dialog?.kind === 'backup' ? dialog.item.name : undefined"
     @close="closeDialog"
   >
-    <div class="backup-confirm" data-testid="webdav-backup-details">
+    <div v-if="dialog?.kind === 'backup'" class="backup-confirm" data-testid="webdav-backup-details">
       <div v-if="!dialog.detail && !dialog.error" class="muted small backup-loading">
         <span class="spinner xs" aria-hidden="true" /><span>{{ t('backup.webdav.reading') }}</span>
       </div>
@@ -1317,30 +1454,32 @@ function backupTitle(item: RemoteBackup): string {
       </template>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost danger-text" data-testid="webdav-detail-delete" @click="askDeleteBackup(dialog.item)">
-        <Icon name="trash" :size="14" />{{ t('backup.webdav.delete') }}
-      </button>
-      <span class="grow" />
-      <button type="button" class="btn ghost" @click="closeDialog">{{ t('backup.webdav.close') }}</button>
-      <button
-        type="button"
-        class="btn primary"
-        data-testid="webdav-detail-restore"
-        :disabled="Boolean(dialog.error)"
-        @click="restoreFromDetails(dialog.item)"
-      >
-        {{ t('backup.webdav.restore') }}
-      </button>
+      <template v-if="dialog?.kind === 'backup'">
+        <button type="button" class="btn ghost danger-text" data-testid="webdav-detail-delete" @click="askDeleteBackup(dialog.item)">
+          <Icon name="trash" :size="14" />{{ t('backup.webdav.delete') }}
+        </button>
+        <span class="grow" />
+        <button type="button" class="btn ghost" @click="closeDialog">{{ t('backup.webdav.close') }}</button>
+        <button
+          type="button"
+          class="btn primary"
+          data-testid="webdav-detail-restore"
+          :disabled="Boolean(dialog.error)"
+          @click="restoreFromDetails(dialog.item)"
+        >
+          {{ t('backup.webdav.restore') }}
+        </button>
+      </template>
     </template>
   </Modal>
 
   <Modal
-    v-if="dialog?.kind === 'delete-backup'"
+    :open="dialog?.kind === 'delete-backup'"
     :title="t('backup.webdav.deleteTitle')"
     :before-close="() => !dialogBusy"
     @close="closeDialog"
   >
-    <div class="backup-confirm">
+    <div v-if="dialog?.kind === 'delete-backup'" class="backup-confirm">
       <p>{{ t('backup.webdav.deleteBody') }}</p>
       <div class="backup-confirm-card" data-testid="webdav-delete-file">
         <p class="backup-confirm-file small">
@@ -1360,16 +1499,16 @@ function backupTitle(item: RemoteBackup): string {
   </Modal>
 
   <Modal
-    v-if="dialog?.kind === 'delete-all'"
+    :open="dialog?.kind === 'delete-all'"
     :title="t('backup.webdav.deleteAllTitle')"
     :before-close="() => !dialogBusy"
     @close="closeDialog"
   >
-    <div class="backup-confirm">
+    <div v-if="dialog?.kind === 'delete-all'" class="backup-confirm">
       <p>{{ t('backup.webdav.deleteAllBody', { count: remote.length }) }}</p>
       <div class="backup-confirm-card">
         <p class="backup-confirm-file small">
-          <Icon name="globe" :size="14" /><span class="ellipsis mono" :title="form.folder ?? ''">{{ form.folder }}</span>
+          <Icon name="globe" :size="14" /><span class="ellipsis mono" :title="savedAccount.folder ?? ''">{{ savedAccount.folder }}</span>
         </p>
       </div>
       <p class="backup-note small muted"><Icon name="info" :size="14" /><span>{{ t('backup.webdav.deleteAllScope') }}</span></p>
@@ -1386,12 +1525,12 @@ function backupTitle(item: RemoteBackup): string {
   </Modal>
 
   <Modal
-    v-if="decryptPrompt"
+    :open="Boolean(decryptPrompt)"
     :title="t('backup.encrypt.decryptTitle')"
     :before-close="() => !decrypting"
     @close="closeDecryptPrompt"
   >
-    <form class="backup-confirm" data-testid="backup-decrypt-modal" @submit.prevent="submitDecrypt">
+    <form v-if="decryptPrompt" class="backup-confirm" data-testid="backup-decrypt-modal" @submit.prevent="submitDecrypt">
       <p>{{ t('backup.encrypt.decryptBody') }}</p>
       <div class="backup-confirm-card">
         <div class="backup-confirm-head small">
@@ -1446,8 +1585,8 @@ function backupTitle(item: RemoteBackup): string {
     </template>
   </Modal>
 
-  <Modal v-if="pending" :title="t('backup.confirm.title')" :before-close="() => !restoring" @close="pending = null">
-    <div class="backup-confirm">
+  <Modal :open="Boolean(pending)" :title="t('backup.confirm.title')" :before-close="() => !restoring" @close="pending = null">
+    <div v-if="pending" class="backup-confirm">
       <p>{{ t('backup.confirm.body') }}</p>
       <div class="backup-confirm-card" data-testid="backup-confirm-file">
         <div class="backup-confirm-head small">
@@ -1621,10 +1760,33 @@ function backupTitle(item: RemoteBackup): string {
   padding: 0;
 }
 .backup-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   transition: background var(--dur-fast) var(--ease);
 }
 .backup-row:hover {
   background: var(--hover);
+}
+.backup-row-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+}
+.backup-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.backup-encrypt-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
 }
 .backup-row-icon {
   display: grid;
@@ -1780,6 +1942,19 @@ function backupTitle(item: RemoteBackup): string {
   }
   .backup-item-exact {
     display: none;
+  }
+  .backup-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .backup-row-actions {
+    width: 100%;
+    justify-content: space-between;
+    padding-left: 46px;
+  }
+  .backup-row-actions .backup-row-btn {
+    min-width: 84px;
   }
 }
 </style>

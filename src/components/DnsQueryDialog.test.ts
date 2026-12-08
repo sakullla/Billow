@@ -111,8 +111,68 @@ describe('DnsQueryDialog', () => {
     await submit()
 
     expect(find('[data-testid="dns-query-error"]')!.textContent).toContain('没有找到记录（NXDOMAIN）')
-    expect(find('[data-testid="dns-query-meta"]')!.textContent).toContain('状态码 3')
+    expect(find('[data-testid="dns-query-meta"]')!.textContent).toContain('状态码 3 (NXDOMAIN)')
     expect(body().querySelectorAll('[data-testid="dns-query-answer"]')).toHaveLength(0)
+  })
+
+  it('shows human-readable RCODE labels and an explicit NOERROR empty state when no records return', async () => {
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => {
+      if (name === 'broken.example') {
+        return { name, qtype, status: 2, answers: [], elapsed_ms: 19, error: null }
+      }
+      return { name, qtype, status: 0, answers: [], elapsed_ms: 7, error: null }
+    })
+    mountDialog({ running: true, query })
+    await flushPromises()
+
+    await typeName('ipv4only.example')
+    await submit()
+    expect(find('[data-testid="dns-query-empty"]')!.textContent).toContain('NOERROR')
+    expect(find('[data-testid="dns-query-empty"]')!.textContent).toContain('A')
+
+    await typeName('broken.example')
+    await submit()
+    expect(find('[data-testid="dns-query-meta"]')!.textContent).toContain('SERVFAIL')
+    expect(find('[data-testid="dns-query-empty"]')!.textContent).toContain('SERVFAIL')
+  })
+
+  it('prefills domain from store.openDnsQuery and supports collapsible history in compact layout', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      status: 0,
+      answers: [{ type: 'A', value: '93.184.216.34', ttl: 60 }],
+      elapsed_ms: 6,
+      error: null,
+    }))
+    store.openDnsQuery('https://api.example.com/v1')
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(DnsQueryDialog, { running: true, query, compact: true, onClose: () => undefined })
+      },
+    })
+    const wrapper = mount(Harness, { attachTo: body() })
+    await flushPromises()
+
+    const input = find('[data-testid="dns-query-name"]') as HTMLInputElement
+    expect(input.value).toBe('api.example.com')
+    expect(find('.dns-query-row')!.classList.contains('compact')).toBe(true)
+
+    await submit()
+    // Compact mode keeps history collapsed by default to preserve result space; toggle expands it.
+    expect(find('[data-testid="dns-history-toggle"]')!.getAttribute('aria-expanded')).toBe('false')
+    expect(find('[data-testid="dns-history-list"]')).toBeNull()
+
+    find('[data-testid="dns-history-toggle"]')!.click()
+    await flushPromises()
+    expect(find('[data-testid="dns-history-toggle"]')!.getAttribute('aria-expanded')).toBe('true')
+    expect(body().querySelectorAll('[data-testid="dns-history-item"]')).toHaveLength(1)
+
+    wrapper.unmount()
+    store.stop()
   })
 
   it('keeps the record-type SelectField popover interactive inside the modal focus trap', async () => {

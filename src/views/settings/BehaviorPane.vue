@@ -26,31 +26,58 @@ function effective(key: 'unified_delay'): boolean {
   return current.value[key] ?? config.value[key] ?? false
 }
 
-// ── Delay test: URL and timeout save on blur / Enter.
+// ── Delay test: URL and timeout save on blur / Enter / unmount with validation.
 const testUrl = ref(settings.value.test_url)
 const timeout = ref(settings.value.test_timeout_ms ? String(settings.value.test_timeout_ms) : '')
 const probeFocused = ref<'url' | 'timeout' | null>(null)
+const testUrlError = ref<string | null>(null)
+const timeoutError = ref<string | null>(null)
 watch(() => settings.value.test_url, (value) => {
-  if (probeFocused.value !== 'url') testUrl.value = value
+  if (probeFocused.value !== 'url' && !testUrlError.value) testUrl.value = value
 })
 watch(() => settings.value.test_timeout_ms, (value) => {
-  if (probeFocused.value !== 'timeout') timeout.value = value ? String(value) : ''
+  if (probeFocused.value !== 'timeout' && !timeoutError.value) timeout.value = value ? String(value) : ''
 })
-const timeoutError = ref<string | null>(null)
-function commitProbe(silent = false) {
+const testUrlDirty = computed(() => testUrl.value.trim() !== current.value.test_url)
+const timeoutDirty = computed(() => timeout.value.trim() !== (current.value.test_timeout_ms ? String(current.value.test_timeout_ms) : ''))
+
+function isValidProbeUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+function commitTestUrl(unmounting = false) {
   probeFocused.value = null
   const url = testUrl.value.trim()
+  if (url && !isValidProbeUrl(url)) {
+    const msg = tr('测速地址必须是有效的 http:// 或 https:// 网址')
+    testUrlError.value = msg
+    if (unmounting) store.toast(msg, 'error')
+    return
+  }
+  testUrlError.value = null
+  testUrl.value = url
+  if (url !== current.value.test_url) void save({ test_url: url }, { quiet: false })
+}
+
+function commitTimeout(unmounting = false) {
+  probeFocused.value = null
   const raw = timeout.value.trim()
   const ms = raw ? Number(raw) : 0
-  if (raw && (!Number.isInteger(ms) || ms < 0)) {
-    if (!silent) timeoutError.value = tr('测速超时需要是非负整数（毫秒）')
+  if (raw && (!/^\d+$/.test(raw) || !Number.isInteger(ms) || ms < 0)) {
+    const msg = tr('测速超时需要是非负整数（毫秒）')
+    timeoutError.value = msg
+    if (unmounting) store.toast(msg, 'error')
     return
   }
   timeoutError.value = null
-  if (url === current.value.test_url && ms === current.value.test_timeout_ms) return
-  void save({ test_url: url, test_timeout_ms: ms })
+  timeout.value = ms ? String(ms) : ''
+  if (ms !== current.value.test_timeout_ms) void save({ test_timeout_ms: ms }, { quiet: false })
 }
-onBeforeUnmount(() => commitProbe(true))
 
 // ── Process matching (desktop).
 const PROCESS_MODES = computed(() => [
@@ -130,24 +157,36 @@ async function saveSniff() {
   sniffOpen.value = false
 }
 
-// ── Subscription User-Agent: saved on blur / Enter.
+// ── Subscription User-Agent: saved on blur / Enter / unmount.
 const subscriptionUa = ref(settings.value.subscription_user_agent)
 const uaFocused = ref(false)
 const uaError = ref<string | null>(null)
 const defaultUa = computed(() => subscriptionUserAgent(store.kernel.value.version))
 watch(() => settings.value.subscription_user_agent, (value) => {
-  if (!uaFocused.value) subscriptionUa.value = value
+  if (!uaFocused.value && !uaError.value) subscriptionUa.value = value
 })
-function commitUa() {
+const uaDirty = computed(() => subscriptionUa.value.trim() !== current.value.subscription_user_agent)
+function commitUa(unmounting = false) {
   uaFocused.value = false
   const value = subscriptionUa.value
   if (value.length > 256 || /[^\x20-\x7e]/.test(value)) {
-    uaError.value = tr('User-Agent 只能包含可打印的 ASCII 字符，不能含换行')
+    const msg = tr('User-Agent 只能包含可打印的 ASCII 字符，不能含换行')
+    uaError.value = msg
+    if (unmounting) store.toast(msg, 'error')
     return
   }
   uaError.value = null
-  if (value.trim() !== current.value.subscription_user_agent) void save({ subscription_user_agent: value.trim() })
+  const trimmed = value.trim()
+  subscriptionUa.value = trimmed
+  if (trimmed !== current.value.subscription_user_agent) {
+    void save({ subscription_user_agent: trimmed }, { quiet: false })
+  }
 }
+onBeforeUnmount(() => {
+  if (testUrlDirty.value) commitTestUrl(true)
+  if (timeoutDirty.value) commitTimeout(true)
+  if (uaDirty.value) commitUa(true)
+})
 </script>
 
 <template>
@@ -169,34 +208,65 @@ function commitUa() {
 
   <SettingsSection :title="tr('延迟测试')">
     <SettingsRow :title="tr('测速地址')" :description="tr('测试节点延迟时请求的网址')" setting="test-url" :stacked="compact">
-      <input
-        v-model="testUrl"
-        class="input sm mono srow-input wide"
-        type="url"
-        spellcheck="false"
-        placeholder="http://www.gstatic.com/generate_204"
-        :aria-label="tr('测速地址')"
-        data-testid="test-url"
-        @focus="probeFocused = 'url'"
-        @blur="commitProbe()"
-        @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-      />
+      <template #below>
+        <span v-if="testUrlError" id="test-url-error" class="field-error small" role="alert" data-testid="test-url-error"><Icon name="alert" :size="13" />{{ testUrlError }}</span>
+      </template>
+      <div class="inline-field">
+        <input
+          v-model="testUrl"
+          class="input sm mono srow-input wide"
+          type="url"
+          spellcheck="false"
+          placeholder="http://www.gstatic.com/generate_204"
+          :aria-label="tr('测速地址')"
+          :aria-invalid="testUrlError ? 'true' : undefined"
+          :aria-describedby="testUrlError ? 'test-url-error' : undefined"
+          data-testid="test-url"
+          @focus="probeFocused = 'url'"
+          @input="testUrlError = null"
+          @blur="commitTestUrl()"
+          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+        />
+        <button
+          v-if="testUrlDirty || testUrlError"
+          type="button"
+          class="btn primary sm"
+          :disabled="busy"
+          data-testid="save-test-url"
+          @mousedown.prevent
+          @click="commitTestUrl()"
+        >{{ tr('保存') }}</button>
+      </div>
     </SettingsRow>
     <SettingsRow :title="tr('测速超时')" :description="tr('超过这个时间（毫秒）算作超时')" setting="test-timeout">
       <template #below>
-        <span v-if="timeoutError" class="field-error small" role="alert"><Icon name="alert" :size="13" />{{ timeoutError }}</span>
+        <span v-if="timeoutError" id="test-timeout-error" class="field-error small" role="alert" data-testid="test-timeout-error"><Icon name="alert" :size="13" />{{ timeoutError }}</span>
       </template>
-      <input
-        v-model="timeout"
-        class="input sm mono srow-input short"
-        inputmode="numeric"
-        placeholder="5000"
-        :aria-label="tr('测速超时')"
-        data-testid="test-timeout"
-        @focus="probeFocused = 'timeout'"
-        @blur="commitProbe()"
-        @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-      />
+      <div class="inline-field">
+        <input
+          v-model="timeout"
+          class="input sm mono srow-input short"
+          inputmode="numeric"
+          placeholder="5000"
+          :aria-label="tr('测速超时')"
+          :aria-invalid="timeoutError ? 'true' : undefined"
+          :aria-describedby="timeoutError ? 'test-timeout-error' : undefined"
+          data-testid="test-timeout"
+          @focus="probeFocused = 'timeout'"
+          @input="timeoutError = null"
+          @blur="commitTimeout()"
+          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+        />
+        <button
+          v-if="timeoutDirty || timeoutError"
+          type="button"
+          class="btn primary sm"
+          :disabled="busy"
+          data-testid="save-test-timeout"
+          @mousedown.prevent
+          @click="commitTimeout()"
+        >{{ tr('保存') }}</button>
+      </div>
     </SettingsRow>
     <SettingsRow
       :title="tr('统一延迟')"
@@ -258,29 +328,43 @@ function commitUa() {
       data-testid="subscription-settings"
     >
       <template #below>
-        <span v-if="uaError" class="field-error small" role="alert"><Icon name="alert" :size="13" />{{ uaError }}</span>
+        <span v-if="uaError" id="subscription-ua-error" class="field-error small" role="alert" data-testid="subscription-ua-error"><Icon name="alert" :size="13" />{{ uaError }}</span>
       </template>
-      <input
-        v-model="subscriptionUa"
-        class="input sm mono srow-input full"
-        type="text"
-        maxlength="256"
-        :placeholder="defaultUa"
-        spellcheck="false"
-        autocomplete="off"
-        autocapitalize="off"
-        enterkeyhint="done"
-        :aria-label="tr('默认 User-Agent')"
-        data-testid="global-subscription-user-agent"
-        @focus="uaFocused = true"
-        @blur="commitUa"
-        @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-      />
+      <div class="inline-field full-width">
+        <input
+          v-model="subscriptionUa"
+          class="input sm mono srow-input full"
+          type="text"
+          maxlength="256"
+          :placeholder="defaultUa"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          enterkeyhint="done"
+          :aria-label="tr('默认 User-Agent')"
+          :aria-invalid="uaError ? 'true' : undefined"
+          :aria-describedby="uaError ? 'subscription-ua-error' : undefined"
+          data-testid="global-subscription-user-agent"
+          @focus="uaFocused = true"
+          @input="uaError = null"
+          @blur="commitUa()"
+          @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+        />
+        <button
+          v-if="uaDirty || uaError"
+          type="button"
+          class="btn primary sm"
+          :disabled="busy"
+          data-testid="save-subscription-ua"
+          @mousedown.prevent
+          @click="commitUa()"
+        >{{ tr('保存') }}</button>
+      </div>
     </SettingsRow>
   </SettingsSection>
 
   <EditorDialog
-    v-if="sniffOpen"
+    :open="sniffOpen"
     :title="tr('嗅探选项')"
     :subtitle="tr('留空的项跟随配置文件')"
     :dirty="sniffDirty"
@@ -328,3 +412,13 @@ function commitUa() {
     </div>
   </EditorDialog>
 </template>
+
+<style scoped>
+.inline-field.full-width {
+  width: 100%;
+}
+.inline-field.full-width > .srow-input {
+  flex: 1;
+  min-width: 0;
+}
+</style>

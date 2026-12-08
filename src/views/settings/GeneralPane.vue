@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
 import Icon from '../../components/Icon.vue'
+import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
@@ -47,6 +48,25 @@ const autoConnectDescription = computed(() => {
   return tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')
 })
 const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
+const confirmDisableCustomNodes = ref(false)
+
+function onToggleCustomNodes(on: boolean) {
+  if (on) {
+    void store.setCustomNodesFeatureEnabled(true)
+    return
+  }
+  const snap = store.snapshot.value
+  if (snap.custom_profile_active || snap.custom_nodes.nodes.length > 0) {
+    confirmDisableCustomNodes.value = true
+    return
+  }
+  void store.setCustomNodesFeatureEnabled(false)
+}
+
+function confirmDisableCustomNodesAction() {
+  confirmDisableCustomNodes.value = false
+  void store.setCustomNodesFeatureEnabled(false)
+}
 </script>
 
 <template>
@@ -238,10 +258,35 @@ const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
         :busy="Boolean(store.busy['customNodes:overlay'])"
         :label="t('customNodes.title')"
         data-testid="custom-nodes-feature-toggle"
-        @update:model-value="(on) => store.setCustomNodesFeatureEnabled(on)"
+        @update:model-value="onToggleCustomNodes"
       />
     </SettingsRow>
   </SettingsSection>
+
+  <Modal
+    :open="confirmDisableCustomNodes"
+    :title="tr('关闭自建节点与落地？')"
+    @close="confirmDisableCustomNodes = false"
+  >
+    <p class="small">
+      {{
+        store.snapshot.value.custom_profile_active
+          ? tr('当前正在使用「纯自建节点」模式；关闭后会停止注入并隐藏自建节点入口，已有节点数据会保留在本地。')
+          : tr('关闭后会停止向运行配置注入自建节点与落地规则，并隐藏入口；已有节点数据会保留在本地，随时可重新开启。')
+      }}
+    </p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="confirmDisableCustomNodes = false">{{ tr('取消') }}</button>
+      <button
+        type="button"
+        class="btn danger"
+        data-testid="confirm-disable-custom-nodes"
+        @click="confirmDisableCustomNodesAction"
+      >
+        {{ tr('确认关闭') }}
+      </button>
+    </template>
+  </Modal>
 
   <SettingsSection v-if="openShortcuts && !compact" :title="tr('键盘')">
     <SettingsRow
