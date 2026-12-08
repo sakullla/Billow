@@ -166,12 +166,18 @@ const virtual = useDynamicVirtualList(
 const visible = computed(() => filtered.value.slice(virtual.window.value.start, virtual.window.value.end))
 
 const observedRows = new Map<HTMLElement, number>()
+const observedByKey = new Map<string, HTMLElement>()
 let rowObserver: ResizeObserver | null = null
 if (typeof ResizeObserver !== 'undefined') {
   rowObserver = new ResizeObserver((entries) => {
     if (!props.compact) return
     for (const entry of entries) {
       const el = entry.target as HTMLElement
+      if (!el.isConnected) {
+        rowObserver?.unobserve(el)
+        observedRows.delete(el)
+        continue
+      }
       const idx = observedRows.get(el)
       if (idx == null) continue
       const h = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height
@@ -180,19 +186,43 @@ if (typeof ResizeObserver !== 'undefined') {
   })
 }
 
-function bindRuleRow(el: unknown, rowIndex: number) {
-  if (!(el instanceof HTMLElement)) return
-  observedRows.set(el, rowIndex)
-  if (props.compact) {
-    rowObserver?.observe(el)
-    const h = el.getBoundingClientRect?.().height ?? 0
-    if (h > 0) virtual.setItemHeight(rowIndex, h, scroller.value)
+function clearObservedRows() {
+  rowObserver?.disconnect()
+  observedRows.clear()
+  observedByKey.clear()
+}
+
+function bindRuleRow(el: unknown, rowKey: string, rowIndex: number) {
+  const prev = observedByKey.get(rowKey)
+  if (!(el instanceof HTMLElement)) {
+    if (prev) {
+      rowObserver?.unobserve(prev)
+      observedRows.delete(prev)
+      observedByKey.delete(rowKey)
+    }
+    return
   }
+  if (prev && prev !== el) {
+    rowObserver?.unobserve(prev)
+    observedRows.delete(prev)
+  }
+  if (!props.compact) {
+    observedByKey.delete(rowKey)
+    observedRows.delete(el)
+    rowObserver?.unobserve(el)
+    return
+  }
+  observedByKey.set(rowKey, el)
+  observedRows.set(el, rowIndex)
+  rowObserver?.observe(el)
+  const h = el.getBoundingClientRect?.().height ?? 0
+  if (h > 0) virtual.setItemHeight(rowIndex, h, scroller.value)
 }
 
 watch(
   () => props.compact,
-  () => {
+  (isCompact) => {
+    if (!isCompact) clearObservedRows()
     virtual.invalidate(scroller.value, { keepScroll: true })
   },
 )
@@ -693,8 +723,7 @@ onBeforeUnmount(() => {
   ++loadId
   ++matchGen
   clearHighlight()
-  rowObserver?.disconnect()
-  observedRows.clear()
+  clearObservedRows()
 })
 </script>
 
@@ -1199,7 +1228,7 @@ onBeforeUnmount(() => {
       <div
         v-for="({ rule, index }, position) in visible"
         :key="rule.key ?? `i${index}`"
-        :ref="(el) => bindRuleRow(el, virtual.window.value.start + position)"
+        :ref="(el) => bindRuleRow(el, rule.key ?? `i${index}`, virtual.window.value.start + position)"
         class="rule-row"
         :class="{ 'is-compact': compact, disabled: rule.disabled, highlighted: highlightedRowIndex === index }"
         :data-row-index="virtual.window.value.start + position"

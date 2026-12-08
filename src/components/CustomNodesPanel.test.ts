@@ -731,6 +731,49 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(updatedSocks.raw_yaml).toContain('interface-name: eth0')
     expect(updatedSocks.dialer.kind).toBe('fixed_proxy')
 
+    // 2b. List-item SOCKS5 YAML with extra keys & nested block dedents cleanly to valid root YAML
+    const listItemSocksYaml = [
+      '- name: List-Socks',
+      '  type: socks5',
+      '  server: 198.51.100.30',
+      '  port: 1080',
+      '  ip-version: ipv4',
+      '  ws-opts:',
+      '    path: /ws',
+    ].join('\n')
+    await finishDemo(store.saveCustomNode({
+      name: 'List-Socks',
+      enabled: true,
+      note: '',
+      dialer: { kind: 'direct' },
+      raw_yaml: listItemSocksYaml,
+    }))
+    // Preserve exact list-item YAML indentation on the node (matching Rust backend output)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      custom_nodes: {
+        ...store.snapshot.value.custom_nodes,
+        nodes: store.snapshot.value.custom_nodes.nodes.map((n) =>
+          n.name === 'List-Socks' ? { ...n, raw_yaml: listItemSocksYaml } : n,
+        ),
+      },
+    }
+    await flushPromises()
+    const listSocksNode = store.customNodes.value.nodes.find((n) => n.name === 'List-Socks')!
+    const saveSpy = vi.spyOn(store, 'saveCustomNode')
+    await click(`[data-testid="edit-custom-node-${listSocksNode.id}"]`)
+    await setInput('[data-testid="custom-node-port"]', '1082')
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+    const submittedYaml = saveSpy.mock.calls.at(-1)?.[0]?.raw_yaml ?? ''
+    const submittedLines = submittedYaml.split('\n')
+    expect(submittedLines).toContain('port: 1082')
+    expect(submittedLines).toContain('ip-version: ipv4')
+    expect(submittedLines).toContain('ws-opts:')
+    expect(submittedLines).toContain('  path: /ws')
+    expect(submittedLines.some((line) => line.startsWith('  ip-version:'))).toBe(false)
+    saveSpy.mockRestore()
+
     // 3. Non-SOCKS5/HTTP node hides quick form mode switcher
     await finishDemo(store.importCustomNodes('anytls://pw@any.example.com:443#Pure-AnyTLS', { kind: 'direct' }))
     const anyNode = store.customNodes.value.nodes.find((n) => n.name === 'Pure-AnyTLS')!
@@ -783,8 +826,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
 
     // Latency sort orders faster tested node first
     store.customNodeDelays.value = {
-      [nodeA!.id]: { id: nodeA!.id, name: nodeA!.name, delay_ms: 220, failed: false, error: null },
-      [nodeB!.id]: { id: nodeB!.id, name: nodeB!.name, delay_ms: 45, failed: false, error: null },
+      [nodeA!.id]: { id: nodeA!.id, name: nodeA!.name, runtime_name: null, delay_ms: 220, failed: false, error: null },
+      [nodeB!.id]: { id: nodeB!.id, name: nodeB!.name, runtime_name: null, delay_ms: 45, failed: false, error: null },
     }
     await flushPromises()
     await click('[data-testid="custom-nodes-sort"]')
@@ -954,7 +997,32 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   })
 
   it('T6: RulesView removes 300-row manual cap, preserves filter on profile refresh, prefills DNS query, and restores all disabled rules; AppsView supports selected filter, rollback on failure & bulk confirm; ConfigViewer exposes touch YAML toolbar', async () => {
-    const backend = createDemoBackend({ manyRules: true, platform: 'android' })
+    const backend = createDemoBackend({ platform: 'android' })
+    const disabledKeys = new Set<string>()
+    const buildBigRules = () =>
+      Array.from({ length: 420 }, (_, idx) => {
+        const key = `big-rule-${idx}`
+        return {
+          key,
+          kind: 'DOMAIN-SUFFIX',
+          payload: idx === 0 ? 'google.com' : `host${idx}.example.com`,
+          proxy: idx % 2 === 0 ? 'DIRECT' : '节点选择',
+          disabled: disabledKeys.has(key),
+          hit_count: 420 - idx,
+          last_hit: null,
+        }
+      })
+    vi.spyOn(backend, 'rules').mockImplementation(async () => ({
+      rules: buildBigRules(),
+      disabled: [...disabledKeys],
+      error: null,
+    }))
+    vi.spyOn(backend, 'setRuleDisabled').mockImplementation(async (key, disabled) => {
+      if (disabled) disabledKeys.add(key)
+      else disabledKeys.delete(key)
+      return { rules: buildBigRules(), disabled: [...disabledKeys], error: null }
+    })
+
     const store = createStore(backend)
     await finishDemo(store.start())
     await Promise.all([store.connect(), waitDemo(700)])
@@ -973,8 +1041,16 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     })
     await waitDemo(200)
 
-    // No 300-row manual "show-more-rules" button
+    // No 300-row manual "show-more-rules" button even with >300 rules, and scrolling past row 300 renders directly
     expect(document.querySelector('[data-testid="show-more-rules"]')).toBeNull()
+    const ruleScrollerEl = find<HTMLElement>('[data-testid="rule-scroll"]')
+    ruleScrollerEl.scrollTop = 18000
+    ruleScrollerEl.dispatchEvent(new Event('scroll'))
+    await flushPromises()
+    expect(Number(find('[data-testid="rule-row"]').getAttribute('data-row-index'))).toBeGreaterThan(300)
+    ruleScrollerEl.scrollTop = 0
+    ruleScrollerEl.dispatchEvent(new Event('scroll'))
+    await flushPromises()
 
     // Disable a rule, then restore all disabled rules in one click
     await click('[data-testid="rule-toggle"]')
@@ -1045,7 +1121,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     )!
     const pkg = firstUnchecked.dataset.app!
     // Rollback on failure
-    vi.spyOn(store, 'setAppRules').mockResolvedValueOnce(null)
+    vi.spyOn(store, 'setAppRules').mockResolvedValueOnce(undefined)
     firstUnchecked.click()
     await waitDemo(750)
     expect(

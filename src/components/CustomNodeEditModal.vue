@@ -265,6 +265,13 @@ function quoteYamlScalar(value: string): string {
   return value
 }
 
+function dedentLine(line: string, amount: number): string {
+  if (amount <= 0) return line
+  let strip = 0
+  while (strip < amount && strip < line.length && line[strip] === ' ') strip++
+  return line.slice(strip)
+}
+
 function parseSimpleFromYaml(
   rawYaml: string,
   fallbackName = '',
@@ -276,17 +283,21 @@ function parseSimpleFromYaml(
   let skippingNested = false
   let capturingExtraBlock = false
   let baseIndent = 0
+  let itemIndent: number | null = null
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i]!
     const trimmed = rawLine.trim()
     if (!trimmed || trimmed.startsWith('#')) continue
     const indent = rawLine.length - rawLine.trimStart().length
-    const isListHead = i === 0 && trimmed.startsWith('- ')
+    const isListHead: boolean = itemIndent === null && trimmed.startsWith('- ')
+    if (itemIndent === null) {
+      itemIndent = isListHead ? indent + 2 : indent
+    }
     const normalized = isListHead ? trimmed.slice(2).trim() : trimmed
 
     if (capturingExtraBlock && indent > baseIndent) {
-      extraLines.push(rawLine)
+      extraLines.push(dedentLine(rawLine, itemIndent))
       continue
     }
     if (skippingNested && indent > baseIndent) {
@@ -297,17 +308,17 @@ function parseSimpleFromYaml(
 
     const idx = normalized.indexOf(':')
     if (idx <= 0) {
-      extraLines.push(rawLine)
+      extraLines.push(dedentLine(rawLine, itemIndent))
       continue
     }
     const key = normalized.slice(0, idx).trim()
     const rawVal = normalized.slice(idx + 1).trim()
-    baseIndent = isListHead ? 2 : indent
+    baseIndent = isListHead ? itemIndent : indent
     if (SIMPLE_YAML_KEYS.has(key)) {
       fields[key] = unquoteYamlScalar(rawVal)
       skippingNested = rawVal === ''
     } else {
-      extraLines.push(isListHead ? normalized : rawLine)
+      extraLines.push(isListHead ? normalized : dedentLine(rawLine, itemIndent))
       capturingExtraBlock = rawVal === ''
     }
   }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
 import {
   canScanNativeQr,
@@ -411,6 +411,14 @@ async function submit() {
   emit('imported', result.imported.length)
   emit('close')
 }
+
+onBeforeUnmount(() => {
+  if (previewTimer) {
+    clearTimeout(previewTimer)
+    previewTimer = null
+  }
+  previewSeq += 1
+})
 </script>
 
 <template>
