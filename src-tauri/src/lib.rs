@@ -137,8 +137,9 @@ impl Drop for ActiveNodeTestGuard<'_> {
     }
 }
 
-fn cancel_active_node_test(app: &AppHandle) -> bool {
-    app.state::<ProfileStore>().cancel_node_test()
+pub(crate) fn cancel_active_node_test(app: &AppHandle) -> bool {
+    app.try_state::<ProfileStore>()
+        .is_some_and(|store| store.cancel_node_test())
 }
 
 fn run_node_test_inner(
