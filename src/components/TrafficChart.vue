@@ -200,7 +200,7 @@ const label = computed(() =>
 <template>
   <div class="chart-wrap" :class="{ idle: !collecting && highest === 0 }">
     <!-- One header row: the legend, swapped for the hovered sample's readout, so nothing ever stacks. -->
-    <div class="chart-head">
+    <div class="chart-head" :class="{ inspecting: Boolean(inspected) }">
       <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
         <span class="muted">{{ inspected.when }}</span>
         <span class="down">↓ {{ formatSpeed(inspected.downVal) }}</span>
@@ -269,47 +269,43 @@ const label = computed(() =>
   max-width: 100%;
 }
 
+/* One fixed-height line. Hovering swaps the peak and links for the sample's
+   readout in place, so the chart under the pointer never moves. */
 .chart-head {
-  flex-wrap: wrap;
-  gap: 4px 10px;
+  flex-wrap: nowrap;
+  gap: 10px;
+  height: 20px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .chart-readout {
   display: inline-flex;
-  flex-wrap: wrap;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: 10px;
   min-width: 0;
-  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .chart-head-end {
   min-width: 0;
   margin-left: auto;
+  white-space: nowrap;
+}
+
+.chart-head.inspecting .chart-head-end {
+  display: none;
 }
 
 .chart {
   touch-action: pan-y;
 }
 
-@media (max-width: 560px) {
-  .chart-readout {
-    order: 2;
-    flex: 1 0 100%;
-    padding: 4px 8px;
-    border-radius: 8px;
-    background: var(--sunken);
-    font-size: 11px;
-  }
-}
-
 :global(.compact .chart-readout) {
-  order: 2;
-  flex: 1 0 100%;
-  padding: 4px 8px;
-  border-radius: 8px;
-  background: var(--sunken);
+  gap: 8px;
   font-size: 11px;
 }
 </style>
