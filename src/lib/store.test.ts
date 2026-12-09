@@ -1818,6 +1818,95 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
     expect(emptyPinSpy).not.toHaveBeenCalled()
     expect(store2.favoriteNodes.value).toEqual({})
     expect(store2.homePinnedGroups.value).toEqual([])
+    // Stale localStorage cache is cleared to match authoritative empty backend state.
+    expect(localStorage.getItem(FAVORITE_NODES_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(HOME_PINNED_GROUPS_STORAGE_KEY)).toBeNull()
+  })
+
+  it('defers migration flags until IPC resolves and serializes/coalesces rapid preference writes', async () => {
+    localStorage.setItem(FAVORITE_NODES_STORAGE_KEY, JSON.stringify({ 节点选择: ['香港 01'] }))
+    localStorage.setItem(HOME_PINNED_GROUPS_STORAGE_KEY, JSON.stringify(['流媒体']))
+
+    // 1. Transient IPC failure must NOT set migrated flags, allowing retry on next startup.
+    const failingBackend = createDemoBackend()
+    vi.spyOn(failingBackend, 'setFavoriteNodes').mockRejectedValueOnce(new Error('disk busy'))
+    vi.spyOn(failingBackend, 'setHomePinnedGroups').mockRejectedValueOnce(new Error('disk busy'))
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const scope1 = effectScope()
+    const store1 = scope1.run(() => createStore(failingBackend))!
+    cleanup.push(() => {
+      store1.stop()
+      scope1.stop()
+      errSpy.mockRestore()
+    })
+    await store1.start()
+    await flushPromises()
+    expect(localStorage.getItem(FAVORITE_NODES_MIGRATED_KEY)).toBeNull()
+    expect(localStorage.getItem(HOME_PINNED_GROUPS_MIGRATED_KEY)).toBeNull()
+
+    // 2. Next startup retries migration and sets flags only after IPC resolves.
+    const backend = createDemoBackend()
+    const favCalls: Record<string, string[]>[] = []
+    const pinCalls: string[][] = []
+    const origSetFav = backend.setFavoriteNodes.bind(backend)
+    const origSetPin = backend.setHomePinnedGroups.bind(backend)
+    const favFirst = deferred<Awaited<ReturnType<typeof origSetFav>>>()
+    const pinFirst = deferred<Awaited<ReturnType<typeof origSetPin>>>()
+    let favCount = 0
+    let pinCount = 0
+    vi.spyOn(backend, 'setFavoriteNodes').mockImplementation(async (map) => {
+      favCalls.push(structuredClone(map))
+      favCount += 1
+      if (favCount === 1) return favFirst.promise
+      return origSetFav(map)
+    })
+    vi.spyOn(backend, 'setHomePinnedGroups').mockImplementation(async (groups) => {
+      pinCalls.push([...groups])
+      pinCount += 1
+      if (pinCount === 1) return pinFirst.promise
+      return origSetPin(groups)
+    })
+
+    const scope2 = effectScope()
+    const store2 = scope2.run(() => createStore(backend))!
+    cleanup.push(() => {
+      store2.stop()
+      scope2.stop()
+    })
+    await store2.start()
+    await flushPromises()
+
+    // Migration IPC is still in flight -> flags must not be set yet.
+    expect(favCalls).toHaveLength(1)
+    expect(pinCalls).toHaveLength(1)
+    expect(localStorage.getItem(FAVORITE_NODES_MIGRATED_KEY)).toBeNull()
+    expect(localStorage.getItem(HOME_PINNED_GROUPS_MIGRATED_KEY)).toBeNull()
+
+    // Rapid clicks while first write is in flight must serialize & coalesce to latest value.
+    store2.toggleFavoriteNode('节点选择', '日本 01')
+    store2.toggleFavoriteNode('节点选择', '新加坡 01')
+    store2.setHomePinnedGroups(['节点选择'])
+    store2.setHomePinnedGroups(['节点选择', '自动选择'])
+    await flushPromises()
+    expect(favCalls).toHaveLength(1)
+    expect(pinCalls).toHaveLength(1)
+
+    // Complete first in-flight writes -> coalesced latest writes flush next and mark migrated.
+    favFirst.resolve(await origSetFav({ 节点选择: ['香港 01'] }))
+    pinFirst.resolve(await origSetPin(['流媒体']))
+    await flushPromises()
+
+    expect(favCalls).toEqual([
+      { 节点选择: ['香港 01'] },
+      { 节点选择: ['香港 01', '日本 01', '新加坡 01'] },
+    ])
+    expect(pinCalls).toEqual([['流媒体'], ['节点选择', '自动选择']])
+    expect(localStorage.getItem(FAVORITE_NODES_MIGRATED_KEY)).toBe('1')
+    expect(localStorage.getItem(HOME_PINNED_GROUPS_MIGRATED_KEY)).toBe('1')
+    expect((await backend.shell()).favorite_nodes).toEqual({
+      节点选择: ['香港 01', '日本 01', '新加坡 01'],
+    })
+    expect((await backend.shell()).home_pinned_groups).toEqual(['节点选择', '自动选择'])
   })
 
   it('preserves manual exit IP results when turning off auto_exit_ip and supports explicit clearExitIp', async () => {

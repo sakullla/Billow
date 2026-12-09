@@ -575,6 +575,51 @@ export function createStore(backend: Backend) {
     }
   }
 
+  let pendingFavoriteNodes: Record<string, string[]> | null = null
+  let savingFavoriteNodes = false
+  let pendingHomePinnedGroups: string[] | null = null
+  let savingHomePinnedGroups = false
+
+  async function persistFavoriteNodes(next: Record<string, string[]>) {
+    pendingFavoriteNodes = next
+    if (savingFavoriteNodes) return
+    savingFavoriteNodes = true
+    try {
+      while (pendingFavoriteNodes !== null) {
+        const payload = pendingFavoriteNodes
+        pendingFavoriteNodes = null
+        try {
+          await backend.setFavoriteNodes(payload)
+          writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
+        } catch (error) {
+          console.error(error)
+        }
+      }
+    } finally {
+      savingFavoriteNodes = false
+    }
+  }
+
+  async function persistHomePinnedGroups(next: string[]) {
+    pendingHomePinnedGroups = next
+    if (savingHomePinnedGroups) return
+    savingHomePinnedGroups = true
+    try {
+      while (pendingHomePinnedGroups !== null) {
+        const payload = pendingHomePinnedGroups
+        pendingHomePinnedGroups = null
+        try {
+          await backend.setHomePinnedGroups(payload)
+          writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
+        } catch (error) {
+          console.error(error)
+        }
+      }
+    } finally {
+      savingHomePinnedGroups = false
+    }
+  }
+
   function applyShellPreferences(shell: ShellState, allowMigration: boolean) {
     const backendFavs = normalizeFavoriteNodes(shell.favorite_nodes)
     const backendPinned = normalizeHomePinnedGroups(shell.home_pinned_groups)
@@ -585,16 +630,16 @@ export function createStore(backend: Backend) {
       writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
     } else if (allowMigration && !readMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)) {
       const localFavs = loadFavoriteNodes()
-      writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
       if (hasAnyFavoriteNodes(localFavs)) {
         favoriteNodes.value = localFavs
-        void backend.setFavoriteNodes(toPlainFavoriteNodes(localFavs)).catch(console.error)
+        void persistFavoriteNodes(toPlainFavoriteNodes(localFavs))
       } else {
         favoriteNodes.value = backendFavs
+        writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
       }
     } else {
       favoriteNodes.value = backendFavs
-      if (!allowMigration) saveFavoriteNodes(backendFavs)
+      saveFavoriteNodes(backendFavs)
     }
 
     if (backendPinned.length > 0) {
@@ -603,16 +648,16 @@ export function createStore(backend: Backend) {
       writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
     } else if (allowMigration && !readMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)) {
       const localPinned = loadHomePinnedGroups()
-      writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
       if (localPinned.length > 0) {
         homePinnedGroups.value = localPinned
-        void backend.setHomePinnedGroups(localPinned).catch(console.error)
+        void persistHomePinnedGroups(localPinned)
       } else {
         homePinnedGroups.value = []
+        writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
       }
     } else {
       homePinnedGroups.value = backendPinned
-      if (!allowMigration) saveHomePinnedGroups(backendPinned)
+      saveHomePinnedGroups(backendPinned)
     }
   }
 
@@ -628,8 +673,7 @@ export function createStore(backend: Backend) {
     const next = toggleFavoriteNodeInMap(favoriteNodes.value, groupName, nodeName)
     favoriteNodes.value = next
     saveFavoriteNodes(next)
-    writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
-    void backend.setFavoriteNodes(toPlainFavoriteNodes(next)).catch(console.error)
+    void persistFavoriteNodes(toPlainFavoriteNodes(next))
     return isFavoriteNodeInMap(next, groupName, nodeName)
   }
 
@@ -641,8 +685,7 @@ export function createStore(backend: Backend) {
     const next = normalizeHomePinnedGroups(groups)
     homePinnedGroups.value = next
     saveHomePinnedGroups(next)
-    writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
-    void backend.setHomePinnedGroups(next).catch(console.error)
+    void persistHomePinnedGroups(next)
   }
 
   function toggleHomePinnedGroup(groupName: string): boolean {

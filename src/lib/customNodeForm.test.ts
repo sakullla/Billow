@@ -4,6 +4,7 @@ import {
   defaultCustomNodeForm,
   normalizeFormProtocol,
   parseCustomNodeYaml,
+  quoteYamlScalar,
   serializeCustomNodeForm,
   validateCustomNodeForm,
 } from './customNodeForm'
@@ -198,5 +199,73 @@ describe('customNodeForm', () => {
     expect(validateCustomNodeForm(vless)).toBeTruthy() // missing UUID
     vless.uuid = '11111111-1111-1111-1111-111111111111'
     expect(validateCustomNodeForm(vless)).toBeNull()
+  })
+
+  it('preserves non-TLS VLESS nodes when YAML omits both tls and reality-opts', () => {
+    const plainVlessYaml = [
+      'name: Plain VLESS',
+      'type: vless',
+      'server: plain.example.com',
+      'port: 80',
+      'uuid: 22222222-2222-2222-2222-222222222222',
+      'network: ws',
+      'ws-opts:',
+      '  path: /ws',
+    ].join('\n')
+
+    const parsed = parseCustomNodeYaml(plainVlessYaml)
+    expect(parsed.form).not.toBeNull()
+    expect(parsed.form?.protocol).toBe('vless')
+    expect(parsed.form?.tls).toBe(false)
+
+    const out = serializeCustomNodeForm(parsed.form!, parsed.extraLines, parsed.extraNested)
+    expect(out).toContain('tls: false')
+    expect(out).not.toContain('tls: true')
+
+    const reparsed = parseCustomNodeYaml(out)
+    expect(reparsed.form?.tls).toBe(false)
+  })
+
+  it('quotes scientific notation, radix numbers, YAML 1.1/1.2 keywords, block indicators, and control chars safely', () => {
+    for (const tricky of [
+      '1e04',
+      '1E-5',
+      '0x1a',
+      '0o10',
+      '0b10',
+      '0012',
+      'yes',
+      'no',
+      'on',
+      'off',
+      '.inf',
+      '-.inf',
+      '.nan',
+      '- secret',
+      '---',
+      '...',
+      '? key',
+      'line1\ninjected: true',
+      'tab\there',
+    ]) {
+      expect(quoteYamlScalar(tricky), tricky).toBe(JSON.stringify(tricky))
+    }
+
+    // Round-trip a VLESS Reality node with hex short-id `1e04` and a `- secret` name / newline-free fields
+    const form = defaultCustomNodeForm('vless')
+    form.name = '- Leading Dash'
+    form.server = '1.2.3.4'
+    form.port = 443
+    form.uuid = '22222222-2222-2222-2222-222222222222'
+    form.tls = true
+    form.reality_public_key = 'PUBKEY123'
+    form.reality_short_id = '1e04'
+    const out = serializeCustomNodeForm(form)
+    expect(out).toContain('name: "- Leading Dash"')
+    expect(out).toContain('short-id: "1e04"')
+    expect(out).toContain('server: 1.2.3.4')
+    const reparsed = parseCustomNodeYaml(out)
+    expect(reparsed.form?.name).toBe('- Leading Dash')
+    expect(reparsed.form?.reality_short_id).toBe('1e04')
   })
 })

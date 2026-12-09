@@ -302,8 +302,13 @@ export function quoteYamlScalar(value: string): string {
   if (!value) return '""'
   if (
     /^[\s]|[\s]$/.test(value) ||
+    /[\x00-\x1f\x7f]/.test(value) ||
+    /^[-?.]/.test(value) ||
     /[:#{}[\],&*?|<>=!%@`'"\\]/.test(value) ||
-    /^(true|false|null|~|-?\d+(\.\d+)?)$/i.test(value)
+    /^(true|false|yes|no|on|off|y|n|null|~|\.inf|[+-]\.inf|\.nan)$/i.test(value) ||
+    /^[+-]?(?:\d+(?:_\d+)*(?:\.\d+(?:_\d+)*)?(?:e[+-]?\d+(?:_\d+)*)?|\.\d+(?:_\d+)*(?:e[+-]?\d+(?:_\d+)*)?|0x[0-9a-f_]+|0o[0-7_]+|0b[01_]+)$/i.test(
+      value,
+    )
   ) {
     return JSON.stringify(value)
   }
@@ -634,11 +639,13 @@ export function parseCustomNodeYaml(
   if (protocol === 'trojan' || protocol === 'hysteria2' || protocol === 'tuic' || protocol === 'anytls') {
     form.tls = true
   } else if (byKey.has('tls')) {
-    form.tls = parseBoolScalar(byKey.get('tls')?.rawValue, form.tls)
+    form.tls = parseBoolScalar(byKey.get('tls')?.rawValue, false)
   } else if (protocol === 'http' && rawProto.trim().toLowerCase() === 'https') {
     form.tls = true
   } else if (protocol === 'vless' && byKey.has('reality-opts')) {
     form.tls = true
+  } else {
+    form.tls = false
   }
 
   form.sni = scalar('servername') || scalar('sni')
