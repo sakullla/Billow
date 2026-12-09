@@ -206,6 +206,15 @@ pub enum Key {
     VisualRuleMissingTarget,
     SnapshotCorrupt,
     SnapshotMissing,
+    WinServiceUnsupported,
+    WinServiceUacCancelled,
+    WinServiceFallback,
+    WifiSceneEnteredDirect,
+    WifiSceneEnteredDisconnect,
+    WifiSceneRestored,
+    SecretStoreUnavailable,
+    SyncPassphraseMissing,
+    SyncConflictPaused,
 }
 
 impl Key {
@@ -488,6 +497,42 @@ impl Key {
                 Some("The snapshot file is damaged and cannot be rolled back"),
             ),
             Self::SnapshotMissing => ("找不到对应的快照", Some("Snapshot not found")),
+            Self::WinServiceUnsupported => (
+                "后台服务模式仅支持 Windows 桌面端",
+                Some("Background service mode is only supported on Windows desktop"),
+            ),
+            Self::WinServiceUacCancelled => (
+                "已取消管理员授权，服务状态保持不变",
+                Some("Administrator authorization was cancelled; service state is unchanged"),
+            ),
+            Self::WinServiceFallback => (
+                "后台服务不可用（{reason}），已自动回退至按次 UAC 提权",
+                Some("Background service unavailable ({reason}); falling back to per-launch UAC elevation"),
+            ),
+            Self::WifiSceneEnteredDirect => (
+                "已接入受信任 Wi-Fi「{ssid}」，自动切换为直连模式",
+                Some("Joined trusted Wi-Fi “{ssid}”; switched to Direct mode"),
+            ),
+            Self::WifiSceneEnteredDisconnect => (
+                "已接入受信任 Wi-Fi「{ssid}」，已自动断开连接",
+                Some("Joined trusted Wi-Fi “{ssid}”; disconnected automatically"),
+            ),
+            Self::WifiSceneRestored => (
+                "已离开受信任 Wi-Fi，已恢复原网络状态",
+                Some("Left trusted Wi-Fi; restored previous proxy state"),
+            ),
+            Self::SecretStoreUnavailable => (
+                "当前系统无可用的安全凭据存储，拒绝明文落盘加密口令；请改用手动输入口令同步或手动备份",
+                Some("No OS secure credential store is available; refusing to save the passphrase in plaintext. Use manual passphrase sync or manual backup instead"),
+            ),
+            Self::SyncPassphraseMissing => (
+                "已启用加密自动同步，但系统安全凭据库中未保存同步口令",
+                Some("Encrypted auto-sync is enabled, but no passphrase is stored in the OS credential store"),
+            ),
+            Self::SyncConflictPaused => (
+                "检测到本机与云端同时修改，已暂停自动同步，请手动选择保留版本",
+                Some("Both local and remote changed; auto-sync is paused until you choose a version"),
+            ),
         }
     }
 }
@@ -663,6 +708,15 @@ mod tests {
             Key::VisualRuleMissingTarget,
             Key::SnapshotCorrupt,
             Key::SnapshotMissing,
+            Key::WinServiceUnsupported,
+            Key::WinServiceUacCancelled,
+            Key::WinServiceFallback,
+            Key::WifiSceneEnteredDirect,
+            Key::WifiSceneEnteredDisconnect,
+            Key::WifiSceneRestored,
+            Key::SecretStoreUnavailable,
+            Key::SyncPassphraseMissing,
+            Key::SyncConflictPaused,
         ] {
             assert!(!tr_at(Locale::ZhCn, key).trim().is_empty(), "{key:?} has no Chinese text");
             assert!(!tr_at(Locale::En, key).trim().is_empty(), "{key:?} has no English text");

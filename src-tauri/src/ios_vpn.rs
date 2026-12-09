@@ -168,6 +168,133 @@ pub struct IosSelected {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosOnDemandResult {
+    pub enabled: bool,
+    #[serde(default)]
+    pub trusted_ssids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosSecretGetResult {
+    pub found: bool,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosSecretDeleteResult {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutsProfileEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutsGroupEntry {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+    pub nodes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutsIndex {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub profiles: Vec<ShortcutsProfileEntry>,
+    #[serde(default)]
+    pub groups: Vec<ShortcutsGroupEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosShortcutsIndexSummary {
+    pub profiles: usize,
+    pub groups: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "action")]
+pub enum IosIntentRequest {
+    #[serde(rename = "setMode")]
+    SetMode { mode: String },
+    #[serde(rename = "switchProfile", rename_all = "camelCase")]
+    SwitchProfile {
+        profile_id: String,
+        #[serde(default)]
+        profile_name: Option<String>,
+    },
+    #[serde(rename = "selectNode")]
+    SelectNode { group: String, node: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct IosIntentPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_reload: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_reconnect: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosIntentResponse {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<IosIntentPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IosVpnError>,
+}
+
+impl IosIntentResponse {
+    pub fn ok(payload: IosIntentPayload) -> Self {
+        Self {
+            ok: true,
+            data: Some(payload),
+            error: None,
+        }
+    }
+
+    pub fn err(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(IosVpnError::new(code, message)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| {
+            r#"{"ok":false,"error":{"code":0,"message":"intent response encoding failed","domain":"app.billow.client.ios_vpn"}}"#.to_string()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostRequest {
     pub command: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,8 +313,18 @@ pub struct HostRequest {
     pub started_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(rename = "trustedSsids", skip_serializing_if = "Option::is_none")]
+    pub trusted_ssids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keeping: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<ShortcutsIndex>,
 }
 
 impl HostRequest {
@@ -202,7 +339,12 @@ impl HostRequest {
             prepared_from: None,
             started_at_ms: None,
             enabled: None,
+            trusted_ssids: None,
             keeping: None,
+            service: None,
+            account: None,
+            value: None,
+            index: None,
         }
     }
 
@@ -644,6 +786,158 @@ pub async fn ios_vpn_prune(keeping: Vec<String>) -> Result<(), IosVpnError> {
     .await
 }
 
+#[allow(dead_code)]
+pub(crate) fn set_on_demand_with(
+    transport: &impl HostTransport,
+    enabled: bool,
+    trusted_ssids: Vec<String>,
+    engine: Option<&str>,
+) -> Result<IosOnDemandResult, IosVpnError> {
+    let mut request = HostRequest::new("setOnDemand");
+    request.enabled = Some(enabled);
+    request.trusted_ssids = Some(trusted_ssids);
+    if let Some(engine) = engine.filter(|value| !value.trim().is_empty()) {
+        request = request.engine(engine);
+    }
+    decode(dispatch(transport, &request)?)
+}
+
+#[allow(dead_code)]
+pub(crate) fn set_on_demand(
+    enabled: bool,
+    trusted_ssids: Vec<String>,
+    engine: Option<&str>,
+) -> Result<IosOnDemandResult, IosVpnError> {
+    set_on_demand_with(&PlatformTransport, enabled, trusted_ssids, engine)
+}
+
+#[allow(dead_code)]
+pub(crate) fn secret_get_with(
+    transport: &impl HostTransport,
+    service: &str,
+    account: &str,
+) -> Result<Option<String>, IosVpnError> {
+    let mut request = HostRequest::new("secretGet");
+    if !service.trim().is_empty() {
+        request.service = Some(service.trim().to_string());
+    }
+    request.account = Some(account.trim().to_string());
+    let result: IosSecretGetResult = decode(dispatch(transport, &request)?)?;
+    Ok(if result.found { result.value } else { None })
+}
+
+#[allow(dead_code)]
+pub(crate) fn secret_get(service: &str, account: &str) -> Result<Option<String>, IosVpnError> {
+    secret_get_with(&PlatformTransport, service, account)
+}
+
+#[allow(dead_code)]
+pub(crate) fn secret_set_with(
+    transport: &impl HostTransport,
+    service: &str,
+    account: &str,
+    value: &str,
+) -> Result<(), IosVpnError> {
+    let mut request = HostRequest::new("secretSet");
+    if !service.trim().is_empty() {
+        request.service = Some(service.trim().to_string());
+    }
+    request.account = Some(account.trim().to_string());
+    request.value = Some(value.to_string());
+    dispatch(transport, &request)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn secret_set(service: &str, account: &str, value: &str) -> Result<(), IosVpnError> {
+    secret_set_with(&PlatformTransport, service, account, value)
+}
+
+#[allow(dead_code)]
+pub(crate) fn secret_delete_with(
+    transport: &impl HostTransport,
+    service: &str,
+    account: &str,
+) -> Result<bool, IosVpnError> {
+    let mut request = HostRequest::new("secretDelete");
+    if !service.trim().is_empty() {
+        request.service = Some(service.trim().to_string());
+    }
+    request.account = Some(account.trim().to_string());
+    let result: IosSecretDeleteResult = decode(dispatch(transport, &request)?)?;
+    Ok(result.deleted)
+}
+
+#[allow(dead_code)]
+pub(crate) fn secret_delete(service: &str, account: &str) -> Result<bool, IosVpnError> {
+    secret_delete_with(&PlatformTransport, service, account)
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_shortcuts_index(
+    snapshot: &crate::profile::ProfileSnapshot,
+    now_ms: u64,
+) -> ShortcutsIndex {
+    let mut profiles: Vec<ShortcutsProfileEntry> = snapshot
+        .profiles
+        .iter()
+        .map(|entry| ShortcutsProfileEntry {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            active: Some(snapshot.active_id.as_deref() == Some(entry.id.as_str())),
+        })
+        .collect();
+    if snapshot.custom_profile_active
+        || snapshot.custom_nodes.nodes.iter().any(|node| node.enabled)
+    {
+        if !profiles.iter().any(|entry| entry.id == "__custom__") {
+            profiles.push(ShortcutsProfileEntry {
+                id: "__custom__".to_string(),
+                name: match crate::i18n::locale() {
+                    crate::i18n::Locale::En => "Custom Nodes".to_string(),
+                    crate::i18n::Locale::ZhCn => "自建节点".to_string(),
+                },
+                active: Some(snapshot.custom_profile_active),
+            });
+        }
+    }
+    let groups: Vec<ShortcutsGroupEntry> = snapshot
+        .node_catalog
+        .iter()
+        .filter(|group| !group.hidden && (group.kind == "manual" || group.pinnable) && !group.nodes.is_empty())
+        .map(|group| ShortcutsGroupEntry {
+            name: group.name.clone(),
+            kind: Some(group.kind.clone()),
+            current: (!group.now.trim().is_empty()).then(|| group.now.clone()),
+            nodes: group.nodes.iter().map(|node| node.name.clone()).collect(),
+        })
+        .collect();
+    ShortcutsIndex {
+        mode: snapshot.mode.clone(),
+        active_profile_id: snapshot.active_id.clone(),
+        profiles,
+        groups,
+        updated_at_ms: Some(now_ms),
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn update_shortcuts_index_with(
+    transport: &impl HostTransport,
+    index: ShortcutsIndex,
+) -> Result<IosShortcutsIndexSummary, IosVpnError> {
+    let mut request = HostRequest::new("updateShortcutsIndex");
+    request.index = Some(index);
+    decode(dispatch(transport, &request)?)
+}
+
+#[allow(dead_code)]
+pub(crate) fn update_shortcuts_index(
+    index: ShortcutsIndex,
+) -> Result<IosShortcutsIndexSummary, IosVpnError> {
+    update_shortcuts_index_with(&PlatformTransport, index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1349,114 @@ mod tests {
         .is_err());
         assert_eq!(*fail_steps.borrow(), ["cancel", "checkpoint", "disconnect"]);
         assert!(cancel2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn on_demand_secret_and_shortcuts_index_requests_match_swift_bridge_contract() {
+        let on_demand_mock = Mock::new(r#"{"ok":true,"data":{"enabled":true,"trustedSsids":["Home","Office"]}}"#);
+        let applied = set_on_demand_with(
+            &on_demand_mock,
+            true,
+            vec!["Home".into(), "Office".into()],
+            Some("rust"),
+        )
+        .unwrap();
+        assert!(applied.enabled);
+        assert_eq!(applied.trusted_ssids, vec!["Home", "Office"]);
+        let sent: serde_json::Value = serde_json::from_str(&on_demand_mock.seen.borrow()[0]).unwrap();
+        assert_eq!(sent["command"], "setOnDemand");
+        assert_eq!(sent["enabled"], true);
+        assert_eq!(sent["trustedSsids"], serde_json::json!(["Home", "Office"]));
+        assert_eq!(sent["engine"], "rust");
+
+        let get_mock = Mock::new(r#"{"ok":true,"data":{"found":true,"value":"s3cr3t"}}"#);
+        assert_eq!(
+            secret_get_with(&get_mock, "app.billow.client", "webdav-sync-passphrase").unwrap(),
+            Some("s3cr3t".to_string())
+        );
+        let sent_get: serde_json::Value = serde_json::from_str(&get_mock.seen.borrow()[0]).unwrap();
+        assert_eq!(sent_get["command"], "secretGet");
+        assert_eq!(sent_get["service"], "app.billow.client");
+        assert_eq!(sent_get["account"], "webdav-sync-passphrase");
+
+        let set_mock = Mock::new(r#"{"ok":true,"data":{"stored":true}}"#);
+        secret_set_with(&set_mock, "app.billow.client", "webdav-sync-passphrase", "pw").unwrap();
+        let sent_set: serde_json::Value = serde_json::from_str(&set_mock.seen.borrow()[0]).unwrap();
+        assert_eq!(sent_set["command"], "secretSet");
+        assert_eq!(sent_set["value"], "pw");
+
+        let del_mock = Mock::new(r#"{"ok":true,"data":{"deleted":true}}"#);
+        assert!(secret_delete_with(&del_mock, "app.billow.client", "webdav-sync-passphrase").unwrap());
+
+        let idx_mock = Mock::new(r#"{"ok":true,"data":{"profiles":1,"groups":1}}"#);
+        let summary = update_shortcuts_index_with(
+            &idx_mock,
+            ShortcutsIndex {
+                mode: Some("rule".into()),
+                active_profile_id: Some("p1".into()),
+                profiles: vec![ShortcutsProfileEntry {
+                    id: "p1".into(),
+                    name: "Main".into(),
+                    active: Some(true),
+                }],
+                groups: vec![ShortcutsGroupEntry {
+                    name: "Proxy".into(),
+                    kind: Some("manual".into()),
+                    current: Some("HK-01".into()),
+                    nodes: vec!["HK-01".into(), "JP-01".into()],
+                }],
+                updated_at_ms: Some(12345),
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.profiles, 1);
+        assert_eq!(summary.groups, 1);
+        let sent_idx: serde_json::Value = serde_json::from_str(&idx_mock.seen.borrow()[0]).unwrap();
+        assert_eq!(sent_idx["command"], "updateShortcutsIndex");
+        assert_eq!(sent_idx["index"]["activeProfileId"], "p1");
+        assert_eq!(sent_idx["index"]["groups"][0]["name"], "Proxy");
+    }
+
+    #[test]
+    fn intent_request_and_response_round_trip_matches_swift_app_intents() {
+        let set_mode: IosIntentRequest =
+            serde_json::from_str(r#"{"action":"setMode","mode":"direct"}"#).unwrap();
+        assert_eq!(set_mode, IosIntentRequest::SetMode { mode: "direct".into() });
+
+        let switch_profile: IosIntentRequest = serde_json::from_str(
+            r#"{"action":"switchProfile","profileId":"p2","profileName":"Work"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            switch_profile,
+            IosIntentRequest::SwitchProfile {
+                profile_id: "p2".into(),
+                profile_name: Some("Work".into()),
+            }
+        );
+
+        let select_node: IosIntentRequest =
+            serde_json::from_str(r#"{"action":"selectNode","group":"Proxy","node":"HK-01"}"#)
+                .unwrap();
+        assert_eq!(
+            select_node,
+            IosIntentRequest::SelectNode {
+                group: "Proxy".into(),
+                node: "HK-01".into(),
+            }
+        );
+
+        let reply = IosIntentResponse::ok(IosIntentPayload {
+            message: Some("Switched".into()),
+            needs_reload: Some(true),
+            needs_reconnect: Some(false),
+            version: Some("v2".into()),
+        })
+        .to_json();
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["needsReload"], true);
+        assert_eq!(parsed["data"]["needsReconnect"], false);
+        assert_eq!(parsed["data"]["version"], "v2");
     }
 }

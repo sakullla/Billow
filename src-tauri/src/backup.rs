@@ -401,6 +401,79 @@ fn stamp(now_ms: u64) -> String {
     )
 }
 
+pub(crate) fn utc_stamp(now_ms: u64) -> String {
+    stamp(now_ms)
+}
+
+fn write_canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
+    match value {
+        serde_json::Value::Null => out.extend_from_slice(b"null"),
+        serde_json::Value::Bool(b) => {
+            out.extend_from_slice(if *b { b"true" } else { b"false" })
+        }
+        serde_json::Value::Number(n) => {
+            out.extend_from_slice(n.to_string().as_bytes());
+        }
+        serde_json::Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_string(s) {
+                out.extend_from_slice(encoded.as_bytes());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            out.push(b'{');
+            for (idx, key) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded) = serde_json::to_string(key) {
+                    out.extend_from_slice(encoded.as_bytes());
+                }
+                out.push(b':');
+                if let Some(val) = map.get(key) {
+                    write_canonical_json(val, out);
+                }
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Computes a deterministic SHA-256 content fingerprint of a `BackupFile`
+/// excluding volatile metadata (`created_ms`, `device`, `app_version`,
+/// `platform`) so automatic cloud sync can reliably detect real state changes.
+pub fn canonical_content_hash(file: &BackupFile) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut value = serde_json::to_value(file).unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("created_ms");
+        obj.remove("device");
+        obj.remove("app_version");
+        obj.remove("platform");
+    }
+    let mut canonical = Vec::new();
+    write_canonical_json(&value, &mut canonical);
+    let digest = Sha256::digest(&canonical);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn civil_from_days(days: i64) -> (i64, u64, u64) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -847,6 +920,29 @@ pub fn inspect_with_passphrase(
 /// Collect `response` blocks from a `multistatus` answer, keeping only Billow
 /// backup file names. `local_name` ignores the server's namespace prefixes.
 pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
+    parse_listing_with_prefix(body, NAME_PREFIX)
+        .into_iter()
+        .map(|entry| {
+            let (device, encrypted) = parse_remote_name(&entry.name);
+            RemoteBackup {
+                device,
+                name: entry.name,
+                modified: entry.modified,
+                size: entry.size,
+                encrypted,
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WebDavEntry {
+    pub name: String,
+    pub modified: Option<String>,
+    pub size: Option<u64>,
+}
+
+pub(crate) fn parse_listing_with_prefix(body: &str, prefix: &str) -> Vec<WebDavEntry> {
     struct Block {
         collection: bool,
         href: String,
@@ -901,7 +997,7 @@ pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
                 "response" => {
                     if let Some(block) = current.take()
                         && !block.collection
-                        && let Some(name) = file_name_of(&block.href)
+                        && let Some(name) = file_name_with_prefix(&block.href, prefix)
                     {
                         blocks.push(Block { href: name, ..block });
                     }
@@ -915,29 +1011,113 @@ pub fn parse_listing(body: &str) -> Vec<RemoteBackup> {
     }
     blocks
         .into_iter()
-        .map(|block| {
-            let (device, encrypted) = parse_remote_name(&block.href);
-            RemoteBackup {
-                device,
-                name: block.href,
-                modified: block.modified,
-                size: block.size,
-                encrypted,
-            }
+        .map(|block| WebDavEntry {
+            name: block.href,
+            modified: block.modified,
+            size: block.size,
         })
         .collect()
 }
 
 /// Keep the last path segment of an `href` and undo percent-encoding.
-fn file_name_of(href: &str) -> Option<String> {
+fn file_name_with_prefix(href: &str, prefix: &str) -> Option<String> {
     let path = href.split(['?', '#']).next().unwrap_or(href);
     let segment = path.rsplit('/').next()?;
     let name = percent_decode(segment);
     let name = name.trim();
-    if !name.starts_with(NAME_PREFIX) || !name.ends_with(".json") || name.len() <= NAME_PREFIX.len() {
+    if !name.starts_with(prefix) || !name.ends_with(".json") || name.len() <= prefix.len() {
         return None;
     }
     Some(name.to_string())
+}
+
+const SYNC_NAME_PREFIX: &str = "billow-sync-";
+
+fn sync_file_url(account: &WebDavAccount, name: &str) -> Result<String, String> {
+    let directory = account.directory()?;
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name.starts_with(SYNC_NAME_PREFIX)
+        || !name.ends_with(".json")
+    {
+        return Err(i18n::tr(Key::WebdavUnknownBackup).to_string());
+    }
+    let mut url = tauri::Url::parse(&directory)
+        .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?;
+    url.path_segments_mut()
+        .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?
+        .pop_if_empty()
+        .push(name);
+    Ok(url.into())
+}
+
+pub(crate) fn webdav_put_sync_file(
+    account: &WebDavAccount,
+    name: &str,
+    text: &str,
+) -> Result<(), String> {
+    let directory = account.directory()?;
+    let url = sync_file_url(account, name)?;
+    let agent = agent();
+    ensure_directory(&agent, &directory, account)?;
+    request(&agent, "PUT", &url, account)
+        .set("Content-Type", "application/json; charset=utf-8")
+        .send_string(text)
+        .map_err(transport)?;
+    Ok(())
+}
+
+pub(crate) fn webdav_get_sync_file(
+    account: &WebDavAccount,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let url = sync_file_url(account, name)?;
+    let agent = agent();
+    match request(&agent, "GET", &url, account).call() {
+        Ok(response) => {
+            let mut text = String::new();
+            response
+                .into_reader()
+                .take(MAX_BODY)
+                .read_to_string(&mut text)
+                .map_err(|_| i18n::tr(Key::WebdavRequestFailed))?;
+            Ok(Some(text))
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(error) => Err(transport(error)),
+    }
+}
+
+pub(crate) fn webdav_delete_sync_file(
+    account: &WebDavAccount,
+    name: &str,
+) -> Result<(), String> {
+    let url = sync_file_url(account, name)?;
+    let agent = agent();
+    match request(&agent, "DELETE", &url, account).call() {
+        Ok(_) | Err(ureq::Error::Status(404, _)) => Ok(()),
+        Err(error) => Err(transport(error)),
+    }
+}
+
+pub(crate) fn webdav_list_sync_files(account: &WebDavAccount) -> Result<Vec<WebDavEntry>, String> {
+    let directory = account.directory()?;
+    let agent = agent();
+    ensure_directory(&agent, &directory, account)?;
+    let response = request(&agent, "PROPFIND", &directory, account)
+        .set("Depth", "1")
+        .set("Content-Type", "application/xml; charset=utf-8")
+        .send_string(PROPFIND_BODY)
+        .map_err(transport)?;
+    let mut body = String::new();
+    response
+        .into_reader()
+        .take(MAX_BODY)
+        .read_to_string(&mut body)
+        .map_err(|_| i18n::tr(Key::WebdavRequestFailed))?;
+    Ok(parse_listing_with_prefix(&body, SYNC_NAME_PREFIX))
 }
 
 fn parse_remote_name(name: &str) -> (String, bool) {
@@ -1973,5 +2153,36 @@ mod tests {
         assert!(legacy_detail.encrypted);
         let legacy_raw = download(&account, &legacy_name).unwrap();
         assert_eq!(parse_with_passphrase(&legacy_raw, Some(passphrase)).unwrap(), file);
+    }
+
+    #[test]
+    fn canonical_content_hash_ignores_volatile_metadata_and_sync_listing_is_isolated() {
+        let mut a = sample_file();
+        let mut b = sample_file();
+        b.created_ms += 999_999;
+        b.device = "other-machine".to_string();
+        b.app_version = "0.9.99".to_string();
+        b.platform = "android".to_string();
+        assert_eq!(canonical_content_hash(&a), canonical_content_hash(&b));
+
+        b.shell.theme = "light".to_string();
+        assert_ne!(canonical_content_hash(&a), canonical_content_hash(&b));
+        a.shell.theme = "light".to_string();
+        assert_eq!(canonical_content_hash(&a), canonical_content_hash(&b));
+
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+        <d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/billow/billow-backup-pc-20261209-100000.json</d:href></d:response>
+          <d:response><d:href>/billow/billow-sync-meta.json</d:href></d:response>
+          <d:response><d:href>/billow/billow-sync-r000001-pc-20261209-100000.json</d:href></d:response>
+          <d:response><d:href>/billow/billow-sync-enc-r000002-mac-20261209-100500.json</d:href></d:response>
+        </d:multistatus>"#;
+        let manual = parse_listing(xml);
+        assert_eq!(manual.len(), 1);
+        assert_eq!(manual[0].name, "billow-backup-pc-20261209-100000.json");
+
+        let sync_files = parse_listing_with_prefix(xml, SYNC_NAME_PREFIX);
+        assert_eq!(sync_files.len(), 3);
+        assert!(sync_files.iter().all(|entry| entry.name.starts_with(SYNC_NAME_PREFIX)));
     }
 }

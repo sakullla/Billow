@@ -19,16 +19,20 @@ mod override_engine;
 mod override_library;
 mod packed;
 mod profile;
+mod secret_store;
 mod shell;
 mod shutdown;
 mod snapshots;
+mod sync;
 mod takeover;
 mod tray;
 mod traffic_history;
 mod resources;
 mod visual_rules;
+mod wifi_scene;
 #[cfg(target_os = "windows")]
 mod win_process;
+mod win_service;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1207,6 +1211,7 @@ fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot 
         book.snapshot()
     };
     // Switching profiles can release or re-establish the VPN (R41).
+    sync_ios_shortcuts_index(&snapshot);
     publish_android(app);
     snapshot
 }
@@ -1403,6 +1408,7 @@ fn export_node_share(app: AppHandle, id: String) -> Result<custom_nodes::CustomN
 
 #[tauri::command(async)]
 fn connect_session(app: AppHandle) -> Result<ProfileSnapshot, String> {
+    note_wifi_scene_manual_override(&app);
     let snapshot = with_session(&app, |session| {
         let ProfileSession {
             book,
@@ -1413,14 +1419,19 @@ fn connect_session(app: AppHandle) -> Result<ProfileSnapshot, String> {
         } = session;
         book.connect(runtime, proxy, tun, vpn)
     });
+    #[cfg(target_os = "ios")]
+    sync_ios_on_demand_from_store(&app);
+    sync_ios_shortcuts_index(&snapshot);
     publish_android(&app);
     Ok(snapshot)
 }
 
 #[tauri::command(async)]
 fn disconnect_session(app: AppHandle) -> ProfileSnapshot {
+    note_wifi_scene_manual_override(&app);
     cancel_active_node_test(&app);
     let snapshot = with_session(&app, |session| disconnect_profile_session(&app, session));
+    sync_ios_shortcuts_index(&snapshot);
     publish_android(&app);
     snapshot
 }
@@ -1546,10 +1557,12 @@ fn set_app_rules(app: AppHandle, mode: String, packages: Vec<String>) -> Profile
 
 #[tauri::command(async)]
 fn select_profile_node(app: AppHandle, group: String, node: String) -> ProfileSnapshot {
-    with_session(&app, |session| {
+    let snapshot = with_session(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.select_node(&group, &node, runtime)
-    })
+    });
+    sync_ios_shortcuts_index(&snapshot);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -1595,10 +1608,13 @@ fn set_connection_query(app: AppHandle, query: String) -> ProfileSnapshot {
 
 #[tauri::command(async)]
 fn set_outbound_mode(app: AppHandle, mode: String) -> ProfileSnapshot {
-    with_session(&app, |session| {
+    note_wifi_scene_manual_override(&app);
+    let snapshot = with_session(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.set_outbound_mode(&mode, runtime)
-    })
+    });
+    sync_ios_shortcuts_index(&snapshot);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -3300,8 +3316,10 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                         refresh_tray(&handle, &snapshot);
                         let _ = handle.emit("profile-changed", snapshot);
                     }
+                    poll_desktop_wifi_scene(&handle);
                 }
-                std::thread::sleep(std::time::Duration::from_secs(10));
+                let sleep_secs = if wifi_scene_needs_fast_poll(&handle) { 1 } else if wifi_scene_is_enabled(&handle) { 5 } else { 10 };
+                std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
             }
             return;
         }
@@ -3363,6 +3381,18 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 (false, connected, guard_pending)
             });
             next_sleep = kernel_guardian_interval(connected, guard_pending);
+            #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+            if wifi_scene_is_enabled(&handle) {
+                poll_desktop_wifi_scene(&handle);
+                let cap = if wifi_scene_needs_fast_poll(&handle) {
+                    std::time::Duration::from_secs(1)
+                } else {
+                    std::time::Duration::from_secs(5)
+                };
+                if next_sleep > cap {
+                    next_sleep = cap;
+                }
+            }
 
             #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
             {
@@ -5057,8 +5087,928 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeWidgetPresen
     }
 }
 
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_billow_client_WifiSceneMonitor_nativeWifiSsidChanged(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    ssid: jni::objects::JString,
+    permission: jni::objects::JString,
+) {
+    let ssid_text: Option<String> = if ssid.is_null() {
+        None
+    } else {
+        env.get_string(&ssid).ok().map(Into::into)
+    };
+    let perm_text: String = if permission.is_null() {
+        String::new()
+    } else {
+        env.get_string(&permission).ok().map(Into::into).unwrap_or_default()
+    };
+    let perm = wifi_scene::PermissionState::from_str_lossy(&perm_text);
+    let handle = ANDROID_APP.lock().ok().and_then(|slot| slot.clone());
+    if let Some(app) = handle {
+        handle_observed_wifi_scene(&app, ssid_text.as_deref(), perm);
+    }
+}
+
+// ─────────────── Wi-Fi Scene, Auto-Sync & iOS Intents Runtime (R5/R6/R7) ───────────────
+
+struct WifiSceneStore {
+    machine: Mutex<wifi_scene::WifiSceneMachine>,
+    #[allow(dead_code)]
+    debounce_scheduled: AtomicBool,
+}
+
+#[allow(dead_code)]
+struct SyncStore {
+    cursor_path: std::path::PathBuf,
+    cursor: Mutex<sync::SyncCursor>,
+    debouncer: Mutex<sync::SyncDebouncer>,
+    syncing: AtomicBool,
+}
+
+#[cfg(target_os = "ios")]
+static IOS_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+
+fn prepare_wifi_scene(app: &tauri::App) {
+    let settings = {
+        let store = app.state::<Store>();
+        lock(&store.state).wifi_scene.clone()
+    };
+    let enabled = settings.enabled;
+    app.manage(WifiSceneStore {
+        machine: Mutex::new(wifi_scene::WifiSceneMachine::new(settings.clone())),
+        debounce_scheduled: AtomicBool::new(false),
+    });
+    #[cfg(target_os = "android")]
+    if enabled {
+        wifi_scene::start_android_monitor();
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if let Ok(mut slot) = IOS_APP.lock() {
+            *slot = Some(app.handle().clone());
+        }
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            let _ = wifi_scene::sync_ios_on_demand(&settings, None);
+            let snapshot = with_profile(&handle, |session| session.book.snapshot());
+            sync_ios_shortcuts_index(&snapshot);
+        });
+    }
+    let _ = enabled;
+}
+
+fn prepare_sync(app: &tauri::App) {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| std::env::temp_dir().join(format!("billow-sync-{}", std::process::id())));
+    let path = sync::cursor_path(&data_dir);
+    let cursor = sync::read_cursor(&path);
+    app.manage(SyncStore {
+        cursor_path: path,
+        cursor: Mutex::new(cursor),
+        debouncer: Mutex::new(sync::SyncDebouncer::new(sync::LOCAL_DEBOUNCE)),
+        syncing: AtomicBool::new(false),
+    });
+}
+
+fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wifi_scene_is_enabled(app: &AppHandle) -> bool {
+    app.try_state::<WifiSceneStore>()
+        .is_some_and(|store| lock_mutex(&store.machine).enabled())
+}
+
+fn wifi_scene_needs_fast_poll(app: &AppHandle) -> bool {
+    app.try_state::<WifiSceneStore>()
+        .is_some_and(|store| lock_mutex(&store.machine).has_pending_transition())
+}
+
+fn current_connection_and_mode(app: &AppHandle) -> (bool, String) {
+    with_profile(app, |session| {
+        let connected = session.book.is_connected();
+        let mode = session
+            .book
+            .snapshot()
+            .mode
+            .unwrap_or_else(|| "rule".to_string());
+        (connected, mode)
+    })
+}
+
+fn note_wifi_scene_manual_override(app: &AppHandle) {
+    let Some(store) = app.try_state::<WifiSceneStore>() else {
+        return;
+    };
+    let status = {
+        let mut machine = lock_mutex(&store.machine);
+        machine.note_manual_override();
+        machine.status()
+    };
+    let _ = app.emit("wifi-scene-changed", status);
+}
+
+#[allow(dead_code)]
+pub(crate) fn wifi_scene_status_snapshot(app: &AppHandle) -> wifi_scene::WifiSceneStatus {
+    let Some(store) = app.try_state::<WifiSceneStore>() else {
+        return wifi_scene::WifiSceneMachine::new(shell::WifiSceneSettings::default()).status();
+    };
+    let (probe_needed, current_enabled) = {
+        let machine = lock_mutex(&store.machine);
+        (machine.status().current_ssid.is_none(), machine.enabled())
+    };
+    if !cfg!(target_os = "ios") && (current_enabled || probe_needed) {
+        let probe = wifi_scene::probe_wifi();
+        let (connected, mode) = current_connection_and_mode(app);
+        let mut machine = lock_mutex(&store.machine);
+        let _ = machine.observe(
+            probe.ssid.as_deref(),
+            probe.permission,
+            std::time::Instant::now(),
+            connected,
+            &mode,
+        );
+        return machine.status();
+    }
+    lock_mutex(&store.machine).status()
+}
+
+#[allow(dead_code)]
+pub(crate) fn update_wifi_scene_settings(
+    app: &AppHandle,
+    settings: shell::WifiSceneSettings,
+) -> Result<wifi_scene::WifiSceneStatus, String> {
+    let normalized = settings.normalized();
+    {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        state.wifi_scene = normalized.clone();
+        persist(app, &state);
+    }
+    notify_sync_local_change(app);
+
+    #[cfg(target_os = "ios")]
+    wifi_scene::sync_ios_on_demand(&normalized, None)?;
+
+    #[cfg(target_os = "android")]
+    if normalized.enabled {
+        wifi_scene::start_android_monitor();
+    } else {
+        wifi_scene::stop_android_monitor();
+    }
+
+    let (connected, mode) = current_connection_and_mode(app);
+    let (effect, status) = {
+        let store = app.state::<WifiSceneStore>();
+        let mut machine = lock_mutex(&store.machine);
+        let effect = machine.update_settings(normalized, connected, &mode);
+        (effect, machine.status())
+    };
+    apply_wifi_scene_effect(app, effect);
+    let _ = app.emit("wifi-scene-changed", &status);
+    Ok(status)
+}
+
+#[cfg(target_os = "ios")]
+fn sync_ios_on_demand_from_store(app: &AppHandle) {
+    let settings = {
+        let store = app.state::<Store>();
+        lock(&store.state).wifi_scene.clone()
+    };
+    if settings.enabled {
+        let _ = wifi_scene::sync_ios_on_demand(&settings, None);
+    }
+}
+
+#[allow(dead_code)]
+fn handle_observed_wifi_scene(
+    app: &AppHandle,
+    ssid: Option<&str>,
+    permission: wifi_scene::PermissionState,
+) {
+    let Some(store) = app.try_state::<WifiSceneStore>() else {
+        return;
+    };
+    let (connected, mode) = current_connection_and_mode(app);
+    let (effect, status, needs_debounce) = {
+        let mut machine = lock_mutex(&store.machine);
+        let effect = machine.observe(
+            ssid,
+            permission,
+            std::time::Instant::now(),
+            connected,
+            &mode,
+        );
+        (effect, machine.status(), machine.has_pending_transition())
+    };
+    apply_wifi_scene_effect(app, effect);
+    let _ = app.emit("wifi-scene-changed", &status);
+
+    // On event-driven platforms (Android), schedule one bounded wakeup after 3s
+    // so a pending debounce commits without an active polling loop.
+    if needs_debounce && !store.debounce_scheduled.swap(true, Ordering::AcqRel) {
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(wifi_scene::DEFAULT_DEBOUNCE + std::time::Duration::from_millis(120));
+            if let Some(store) = handle.try_state::<WifiSceneStore>() {
+                store.debounce_scheduled.store(false, Ordering::Release);
+                if shutdown::suppress_background_work() {
+                    return;
+                }
+                let (connected, mode) = current_connection_and_mode(&handle);
+                let (effect, status) = {
+                    let mut machine = lock_mutex(&store.machine);
+                    let effect = machine.poll_debounce(std::time::Instant::now(), connected, &mode);
+                    (effect, machine.status())
+                };
+                apply_wifi_scene_effect(&handle, effect);
+                let _ = handle.emit("wifi-scene-changed", &status);
+            }
+        });
+    }
+}
+
+#[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+fn poll_desktop_wifi_scene(app: &AppHandle) {
+    if !wifi_scene_is_enabled(app) || shutdown::suppress_background_work() {
+        return;
+    }
+    let probe = wifi_scene::probe_wifi();
+    let Some(store) = app.try_state::<WifiSceneStore>() else {
+        return;
+    };
+    let (connected, mode) = current_connection_and_mode(app);
+    let (effect, status) = {
+        let mut machine = lock_mutex(&store.machine);
+        let mut effect = machine.observe(
+            probe.ssid.as_deref(),
+            probe.permission,
+            std::time::Instant::now(),
+            connected,
+            &mode,
+        );
+        if effect == wifi_scene::WifiSceneEffect::None {
+            effect = machine.poll_debounce(std::time::Instant::now(), connected, &mode);
+        }
+        (effect, machine.status())
+    };
+    apply_wifi_scene_effect(app, effect);
+    let _ = app.emit("wifi-scene-changed", &status);
+}
+
+fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect) {
+    match effect {
+        wifi_scene::WifiSceneEffect::None => {}
+        wifi_scene::WifiSceneEffect::SwitchMode { mode, reason } => {
+            let snapshot = with_session(app, |session| {
+                let ProfileSession { book, runtime, .. } = session;
+                book.record_info_log(&reason);
+                book.set_outbound_mode(&mode, runtime)
+            });
+            refresh_tray(app, &snapshot);
+            publish_android(app);
+            let _ = app.emit("profile-changed", snapshot);
+        }
+        wifi_scene::WifiSceneEffect::Disconnect { reason } => {
+            cancel_active_node_test(app);
+            let snapshot = with_session(app, |session| {
+                session.book.record_info_log(&reason);
+                disconnect_profile_session(app, session)
+            });
+            refresh_tray(app, &snapshot);
+            publish_android(app);
+            let _ = app.emit("profile-changed", snapshot);
+        }
+        wifi_scene::WifiSceneEffect::Reconnect { mode, reason } => {
+            let snapshot = with_session(app, |session| {
+                let ProfileSession {
+                    book,
+                    runtime,
+                    proxy,
+                    tun,
+                    vpn,
+                } = session;
+                book.record_info_log(&reason);
+                let mut snap = book.connect(runtime, proxy, tun, vpn);
+                if let Some(ref target_mode) = mode {
+                    snap = book.set_outbound_mode(target_mode, runtime);
+                }
+                snap
+            });
+            refresh_tray(app, &snapshot);
+            publish_android(app);
+            let _ = app.emit("profile-changed", snapshot);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn notify_sync_local_change(app: &AppHandle) {
+    if let Some(store) = app.try_state::<SyncStore>() {
+        lock_mutex(&store.debouncer).mark_dirty(std::time::Instant::now());
+    }
+}
+
+struct SyncSuppressGuard<'a> {
+    store: &'a SyncStore,
+}
+
+impl Drop for SyncSuppressGuard<'_> {
+    fn drop(&mut self) {
+        lock_mutex(&self.store.debouncer).set_suppressed(false);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn sync_status_snapshot(app: &AppHandle) -> sync::SyncStatus {
+    let shell = {
+        let store = app.state::<Store>();
+        lock(&store.state).clone()
+    };
+    let local_hash = current_backup(app)
+        .ok()
+        .map(|file| backup::canonical_content_hash(&file));
+    let Some(sync_store) = app.try_state::<SyncStore>() else {
+        return sync::build_status(
+            &shell,
+            &sync::SyncCursor::default(),
+            false,
+            local_hash.as_deref(),
+            &secret_store::PlatformSecretStore,
+        );
+    };
+    let cursor = lock_mutex(&sync_store.cursor).clone();
+    let syncing = sync_store.syncing.load(Ordering::Acquire);
+    sync::build_status(
+        &shell,
+        &cursor,
+        syncing,
+        local_hash.as_deref(),
+        &secret_store::PlatformSecretStore,
+    )
+}
+
+#[allow(dead_code)]
+fn apply_remote_sync_backup(
+    app: &AppHandle,
+    mut file: backup::BackupFile,
+) -> Result<String, String> {
+    let sync_store = app.try_state::<SyncStore>();
+    let _suppress = sync_store.as_deref().map(|s| {
+        lock_mutex(&s.debouncer).set_suppressed(true);
+        SyncSuppressGuard { store: s }
+    });
+
+    // R3/R6: always capture an automatic local protection snapshot before applying remote state.
+    with_profile(app, |session| {
+        let _ = session.book.capture_auto_sync_snapshot();
+    });
+
+    let shell_before = {
+        let store = app.state::<Store>();
+        lock(&store.state).clone()
+    };
+    let profiles_before = with_profile(app, |session| session.book.backup_state());
+    backup::merge_platform(&mut file, &backup_platform(), &profiles_before, &shell_before);
+    let shell_after = file.shell.apply(&shell_before);
+
+    let (mihomo, rust) = engine_paths(app);
+    let client = subscription_client(app);
+    cancel_active_node_test(app);
+    let outcome = {
+        let store = app.state::<ProfileStore>();
+        let mut session = lock_profiles(&store.session);
+        prepare_runtime_paths(&mut session, mihomo, rust);
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = &mut *session;
+        match book.restore_backup(file.profiles, &client, runtime) {
+            Ok(snapshot) => {
+                book.apply_release(proxy, tun, vpn);
+                book.reconcile_system_proxy(proxy);
+                Ok(snapshot)
+            }
+            Err(reason) => Err(reason),
+        }
+    };
+    let restored = match outcome {
+        Ok(snapshot) => snapshot,
+        Err(reason) => {
+            return Err(i18n::tr_args(
+                i18n::Key::BackupRestoreFailed,
+                &[("reason", &reason)],
+            ));
+        }
+    };
+
+    let path = shell_path(app)?;
+    if let Err(error) = write_shell_state(&path, &shell_after) {
+        let _ = with_profile(app, |session| {
+            let ProfileSession {
+                book,
+                runtime,
+                proxy,
+                ..
+            } = session;
+            let undone = book.restore_backup(profiles_before, &client, runtime);
+            book.reconcile_system_proxy(proxy);
+            undone
+        });
+        return Err(i18n::tr_args(
+            i18n::Key::BackupRestoreFailed,
+            &[("reason", &error)],
+        ));
+    }
+    {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        *state = shell_after.clone();
+        if let Some(traffic) = app.try_state::<TrafficStore>() {
+            traffic.set_enabled(state.traffic_history);
+        }
+        #[cfg(desktop)]
+        {
+            TRAFFIC_HISTORY_ENABLED.store(state.traffic_history, Ordering::Relaxed);
+            SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
+        }
+    }
+    if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
+        let (connected, mode) = current_connection_and_mode(app);
+        let mut machine = lock_mutex(&wifi_store.machine);
+        let _ = machine.update_settings(shell_after.wifi_scene.clone(), connected, &mode);
+        let _ = app.emit("wifi-scene-changed", machine.status());
+    }
+    #[cfg(target_os = "ios")]
+    let _ = wifi_scene::sync_ios_on_demand(&shell_after.wifi_scene, None);
+    #[cfg(desktop)]
+    sync_desktop_controller_metrics(app);
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        for (action, combo) in &shell_before.hotkeys {
+            if shell_after.hotkeys.get(action) != Some(combo) {
+                let _ = app.global_shortcut().unregister(combo.as_str());
+            }
+        }
+    }
+    hotkeys::prepare(app);
+    i18n::apply_preference(&shell_after.language);
+    apply_native_theme(app, &shell_after.theme);
+    refresh_tray(app, &restored);
+    sync_ios_shortcuts_index(&restored);
+    let _ = app.emit("profile-changed", &restored);
+    let _ = app.emit("shell-changed", &shell_after);
+
+    let post_backup = current_backup(app)?;
+    Ok(backup::canonical_content_hash(&post_backup))
+}
+
+#[allow(dead_code)]
+pub(crate) fn run_webdav_sync_once(
+    app: &AppHandle,
+    manual: bool,
+    explicit_passphrase: Option<String>,
+) -> Result<(sync::SyncStatus, sync::SyncOutcome), String> {
+    let sync_store = app
+        .try_state::<SyncStore>()
+        .ok_or_else(|| "自动同步状态尚未初始化".to_string())?;
+    if sync_store.syncing.swap(true, Ordering::AcqRel) {
+        return Ok((sync_status_snapshot(app), sync::SyncOutcome::BackoffSkipped));
+    }
+    let _ = app.emit("sync-state-changed", sync_status_snapshot(app));
+
+    let result = (|| {
+        let account = webdav_account(app);
+        let (encrypted, max_remote) = {
+            let store = app.state::<Store>();
+            let state = lock(&store.state);
+            (state.webdav_sync_encrypted, state.webdav_sync_max_remote)
+        };
+        let passphrase = match explicit_passphrase.filter(|s| !s.is_empty()) {
+            Some(p) => Some(p),
+            None if encrypted => {
+                secret_store::get(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
+                    .map_err(|err| err.to_string())?
+            }
+            None => None,
+        };
+        let local_file = current_backup(app)?;
+        let local_is_empty = local_file.profiles.profiles.is_empty()
+            && local_file.profiles.custom_nodes.nodes.is_empty();
+        let ctx = sync::SyncContext {
+            local_file,
+            local_is_empty,
+            encrypted,
+            passphrase,
+            max_remote,
+            now_ms: diagnostics::now_ms(),
+            manual,
+            cursor_path: &sync_store.cursor_path,
+        };
+        let transport = sync::WebDavSyncTransport::new(&account);
+        let mut cursor = lock_mutex(&sync_store.cursor).clone();
+        let outcome = sync::run_sync_cycle(&transport, &mut cursor, &ctx, &mut |remote_file| {
+            apply_remote_sync_backup(app, remote_file)
+        });
+        *lock_mutex(&sync_store.cursor) = cursor;
+        outcome
+    })();
+
+    sync_store.syncing.store(false, Ordering::Release);
+    let status = sync_status_snapshot(app);
+    let _ = app.emit("sync-state-changed", &status);
+    result.map(|outcome| (status, outcome))
+}
+
+#[allow(dead_code)]
+pub(crate) fn resolve_webdav_sync_conflict(
+    app: &AppHandle,
+    resolution: sync::ConflictResolution,
+    explicit_passphrase: Option<String>,
+) -> Result<sync::SyncStatus, String> {
+    let sync_store = app
+        .try_state::<SyncStore>()
+        .ok_or_else(|| "自动同步状态尚未初始化".to_string())?;
+    if sync_store.syncing.swap(true, Ordering::AcqRel) {
+        return Err("正在同步中，请稍候重试".to_string());
+    }
+    let _ = app.emit("sync-state-changed", sync_status_snapshot(app));
+
+    let result = (|| {
+        let account = webdav_account(app);
+        let (encrypted, max_remote) = {
+            let store = app.state::<Store>();
+            let state = lock(&store.state);
+            (state.webdav_sync_encrypted, state.webdav_sync_max_remote)
+        };
+        let passphrase = match explicit_passphrase.filter(|s| !s.is_empty()) {
+            Some(p) => Some(p),
+            None if encrypted => {
+                secret_store::get(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
+                    .map_err(|err| err.to_string())?
+            }
+            None => None,
+        };
+        let local_file = current_backup(app)?;
+        let local_is_empty = local_file.profiles.profiles.is_empty();
+        let ctx = sync::SyncContext {
+            local_file,
+            local_is_empty,
+            encrypted,
+            passphrase,
+            max_remote,
+            now_ms: diagnostics::now_ms(),
+            manual: true,
+            cursor_path: &sync_store.cursor_path,
+        };
+        let transport = sync::WebDavSyncTransport::new(&account);
+        let mut cursor = lock_mutex(&sync_store.cursor).clone();
+        let res = sync::resolve_conflict(
+            resolution,
+            &transport,
+            &mut cursor,
+            &ctx,
+            &mut |remote_file| apply_remote_sync_backup(app, remote_file),
+        );
+        *lock_mutex(&sync_store.cursor) = cursor;
+        res
+    })();
+
+    sync_store.syncing.store(false, Ordering::Release);
+    let status = sync_status_snapshot(app);
+    let _ = app.emit("sync-state-changed", &status);
+    result.map(|_| status)
+}
+
+fn sync_ios_shortcuts_index(snapshot: &ProfileSnapshot) {
+    #[cfg(target_os = "ios")]
+    {
+        let index = ios_vpn::build_shortcuts_index(snapshot, diagnostics::now_ms());
+        let _ = ios_vpn::update_shortcuts_index(index);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = snapshot;
+    }
+}
+
+#[allow(dead_code)]
+struct HeadlessIosKernel {
+    engine: Engine,
+}
+
+impl KernelLaunch for HeadlessIosKernel {
+    fn start_or_reload(&mut self, _config_yaml: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop_kernel(&mut self) {}
+
+    fn running(&mut self) -> bool {
+        false
+    }
+
+    fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    fn set_engine(&mut self, engine: Engine) {
+        self.engine = engine;
+    }
+
+    fn select_proxy(&mut self, _group: &str, _node: &str) -> Result<(), String> {
+        Err("VPN is not running".to_string())
+    }
+}
+
+#[allow(dead_code)]
+fn execute_ios_intent_with_book(
+    request: ios_vpn::IosIntentRequest,
+    book: &mut ProfileBook,
+    runtime: &mut ProcessRuntime,
+    connected_engine: Option<&str>,
+    live_version: Option<&str>,
+    stage_ios: impl FnOnce(&str, Option<&str>, bool) -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError>,
+) -> ios_vpn::IosIntentResponse {
+    match request {
+        ios_vpn::IosIntentRequest::SetMode { mode } => {
+            let trimmed = mode.trim().to_ascii_lowercase();
+            if !matches!(trimmed.as_str(), "rule" | "global" | "direct") {
+                return ios_vpn::IosIntentResponse::err(
+                    8,
+                    format!("Unsupported outbound mode '{mode}'"),
+                );
+            }
+            let snap = book.set_outbound_mode(&trimmed, runtime);
+            if let Some(failure) = snap.failure {
+                // If the loopback controller wasn't reachable while VPN is connected,
+                // persist was skipped; stage the updated config and ask Swift to reload.
+                if connected_engine.is_some() {
+                    let mut offline = ProcessRuntime::new(std::env::temp_dir());
+                    let _ = book.set_outbound_mode(&trimmed, &mut offline);
+                    let rust = connected_engine == Some("rust")
+                        || Engine::packaged() == Some(Engine::Rust);
+                    if let Ok(yaml) = book.effective_config() {
+                        if let Ok(prepared) = stage_ios(&yaml, None, rust) {
+                            let reconnect = rust && live_version != Some(prepared.version.as_str());
+                            return ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
+                                message: Some(format!("Billow mode set to {trimmed}.")),
+                                needs_reload: Some(!reconnect),
+                                needs_reconnect: Some(reconnect),
+                                version: Some(prepared.version),
+                            });
+                        }
+                    }
+                }
+                return ios_vpn::IosIntentResponse::err(0, failure);
+            }
+            ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
+                message: Some(format!("Billow mode set to {trimmed}.")),
+                needs_reload: Some(false),
+                needs_reconnect: Some(false),
+                version: None,
+            })
+        }
+        ios_vpn::IosIntentRequest::SwitchProfile {
+            profile_id,
+            profile_name,
+        } => {
+            let mut proxy = takeover::host_proxy();
+            let mut tun = takeover::host_tun();
+            let mut vpn = takeover::host_vpn();
+            let client = HttpSubscriptionClient::new();
+
+            let target_id = if profile_id == "__custom__" {
+                "__custom__".to_string()
+            } else {
+                let current_snap = book.snapshot();
+                if current_snap.profiles.iter().any(|p| p.id == profile_id) {
+                    profile_id.clone()
+                } else if let Some(ref name) = profile_name {
+                    match current_snap
+                        .profiles
+                        .iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(name.trim()))
+                    {
+                        Some(found) => found.id.clone(),
+                        None => {
+                            return ios_vpn::IosIntentResponse::err(
+                                2,
+                                format!("Profile '{profile_id}' not found"),
+                            );
+                        }
+                    }
+                } else {
+                    return ios_vpn::IosIntentResponse::err(
+                        2,
+                        format!("Profile '{profile_id}' not found"),
+                    );
+                }
+            };
+
+            let mut headless = HeadlessIosKernel {
+                engine: book.engine(),
+            };
+            let snap = if target_id == "__custom__" {
+                match book.use_custom_profile(&mut headless) {
+                    Ok(s) => s,
+                    Err(err) => return ios_vpn::IosIntentResponse::err(0, err),
+                }
+            } else {
+                let s = book.enable(&target_id, &client, &mut headless);
+                book.apply_release(&mut proxy, &mut tun, &mut vpn);
+                book.reconcile_system_proxy(&mut proxy);
+                s
+            };
+            if let Some(failure) = snap.failure {
+                return ios_vpn::IosIntentResponse::err(0, failure);
+            }
+            let display = profile_name
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    snap.profiles
+                        .iter()
+                        .find(|p| p.id == target_id)
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| target_id.clone());
+
+            let rust = connected_engine == Some("rust")
+                || Engine::packaged() == Some(Engine::Rust)
+                || book.engine() == Engine::Rust;
+            let yaml = match book.effective_config() {
+                Ok(yaml) => yaml,
+                Err(err) => return ios_vpn::IosIntentResponse::err(0, err),
+            };
+            match stage_ios(&yaml, None, rust) {
+                Ok(prepared) => {
+                    let is_connected = connected_engine.is_some();
+                    let reconnect =
+                        is_connected && rust && live_version != Some(prepared.version.as_str());
+                    let reload = is_connected && !reconnect;
+                    ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
+                        message: Some(format!("Switched Billow profile to {display}.")),
+                        needs_reload: Some(reload),
+                        needs_reconnect: Some(reconnect),
+                        version: Some(prepared.version),
+                    })
+                }
+                Err(err) => ios_vpn::IosIntentResponse::err(err.code, err.message),
+            }
+        }
+        ios_vpn::IosIntentRequest::SelectNode { group, node } => {
+            let snap = book.select_node(&group, &node, runtime);
+            if let Some(err) = snap.nodes_error.or(snap.failure) {
+                return ios_vpn::IosIntentResponse::err(0, err);
+            }
+            ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
+                message: Some(format!("Selected {node} in {group}.")),
+                needs_reload: Some(false),
+                needs_reconnect: Some(false),
+                version: None,
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn resolve_ios_headless_dirs() -> Result<(std::path::PathBuf, PacketStaging), String> {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "iOS HOME directory unavailable".to_string())?;
+    let primary_id = if Engine::packaged() == Some(Engine::Rust) {
+        "app.billow.client.rust"
+    } else {
+        "app.billow.client"
+    };
+    let app_support = home.join("Library").join("Application Support");
+    let primary_profiles = app_support.join(primary_id).join("profiles");
+    let fallback_profiles = app_support.join("app.billow.client").join("profiles");
+    let profiles_dir = if primary_profiles.join("profiles.json").is_file() {
+        primary_profiles
+    } else if fallback_profiles.join("profiles.json").is_file() {
+        fallback_profiles
+    } else {
+        std::fs::create_dir_all(&primary_profiles).map_err(|e| e.to_string())?;
+        primary_profiles
+    };
+    let cache = home.join("Library").join("Caches").join(primary_id);
+    let _ = std::fs::create_dir_all(&cache);
+    let geo = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("runtime/geo")))
+        .unwrap_or_else(|| home.join("runtime/geo"));
+    let kernel_home = resources::kernel_home().unwrap_or_else(|| profiles_dir.clone());
+    Ok((
+        profiles_dir,
+        PacketStaging {
+            home: kernel_home,
+            geo,
+            cache,
+        },
+    ))
+}
+
+#[cfg(target_os = "ios")]
+fn execute_ios_intent_json(raw_json: &str) -> String {
+    let request: ios_vpn::IosIntentRequest = match serde_json::from_str(raw_json) {
+        Ok(req) => req,
+        Err(err) => {
+            return ios_vpn::IosIntentResponse::err(8, format!("Invalid intent request: {err}"))
+                .to_json();
+        }
+    };
+
+    let live_engines = ios_vpn::engine_states().ok().unwrap_or_default();
+    let live_connected = live_engines.iter().find(|row| row.connected);
+    let connected_engine = live_connected.map(|row| row.engine.as_str());
+    let live_version = live_connected.and_then(|row| row.version.as_deref());
+
+    let live_app = IOS_APP.lock().ok().and_then(|slot| slot.clone());
+    if let Some(app) = live_app {
+        let (response, snapshot) = with_profile(&app, |session| {
+            let ProfileSession { book, runtime, .. } = session;
+            book.sync_packet_tunnel_view(runtime, live_connected, false);
+            let resp = execute_ios_intent_with_book(
+                request,
+                book,
+                runtime,
+                connected_engine,
+                live_version,
+                |yaml, version, rust| {
+                    PacketStaging::new(&app)?.prepare_ios(yaml, version, connected_engine, rust)
+                },
+            );
+            (resp, book.snapshot())
+        });
+        sync_ios_shortcuts_index(&snapshot);
+        let _ = app.emit("profile-changed", snapshot);
+        return response.to_json();
+    }
+
+    let (profiles_dir, staging) = match resolve_ios_headless_dirs() {
+        Ok(dirs) => dirs,
+        Err(err) => return ios_vpn::IosIntentResponse::err(0, err).to_json(),
+    };
+    let mut book = ProfileBook::open(&profiles_dir);
+    let mut runtime = ProcessRuntime::new(&profiles_dir);
+    book.sync_packet_tunnel_view(&mut runtime, live_connected, false);
+    let response = execute_ios_intent_with_book(
+        request,
+        &mut book,
+        &mut runtime,
+        connected_engine,
+        live_version,
+        |yaml, version, rust| staging.prepare_ios(yaml, version, connected_engine, rust),
+    );
+    sync_ios_shortcuts_index(&book.snapshot());
+    response.to_json()
+}
+
+/// Headless C-ABI entry point invoked by `BillowVPNIntents.swift` for
+/// background Apple Shortcuts / Siri execution (`openAppWhenRun = false`).
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn billow_ios_intent_execute(
+    request: *const std::ffi::c_char,
+) -> *mut std::ffi::c_char {
+    let reply = if request.is_null() {
+        ios_vpn::IosIntentResponse::err(8, "Empty intent request").to_json()
+    } else {
+        let raw = unsafe { std::ffi::CStr::from_ptr(request) }.to_string_lossy();
+        execute_ios_intent_json(&raw)
+    };
+    let sanitized = reply.replace('\0', "");
+    std::ffi::CString::new(sanitized)
+        .map(std::ffi::CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn billow_ios_intent_free(pointer: *mut std::ffi::c_char) {
+    if !pointer.is_null() {
+        unsafe {
+            drop(std::ffi::CString::from_raw(pointer));
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    if win_service::run_service_if_requested() { return; }
     #[cfg(target_os = "windows")]
     if elevation::run_helper_if_requested() { return; }
     #[cfg(target_os = "windows")]
@@ -5240,6 +6190,8 @@ pub fn run() {
             prepare_shell(app);
             prepare_kernel(app);
             prepare_profiles(app);
+            prepare_wifi_scene(app);
+            prepare_sync(app);
             prepare_traffic_history(app);
             #[cfg(target_os = "windows")]
             shutdown::spawn_windows_shutdown_listener(app.handle().clone());
@@ -6024,5 +6976,132 @@ rules:
 
         stop.store(true, Ordering::Release);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn headless_ios_intents_execute_mode_profile_node_and_build_shortcuts_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        let mut runtime = ProcessRuntime::new(dir.path());
+
+        let yaml_a = r#"mixed-port: 7890
+mode: rule
+proxies:
+  - name: HK-01
+    type: socks5
+    server: 127.0.0.1
+    port: 1080
+  - name: JP-01
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - HK-01
+      - JP-01
+rules:
+  - MATCH,Proxy
+"#;
+        let yaml_b = yaml_a.replace("HK-01", "SG-01");
+        let s1 = book.add_local("Alpha", yaml_a);
+        let id_a = s1.profiles[0].id.clone();
+        let s2 = book.add_local("Beta", &yaml_b);
+        let id_b = s2.profiles.iter().find(|p| p.name == "Beta").unwrap().id.clone();
+
+        // Activate Alpha first.
+        let switch_a = execute_ios_intent_with_book(
+            ios_vpn::IosIntentRequest::SwitchProfile {
+                profile_id: id_a.clone(),
+                profile_name: Some("Alpha".into()),
+            },
+            &mut book,
+            &mut runtime,
+            Some("rust"),
+            Some("v-old"),
+            |_yaml, _ver, _rust| {
+                Ok(ios_vpn::IosPrepareResult {
+                    version: "v-alpha".into(),
+                    engines: vec!["rust".into()],
+                    files: 1,
+                })
+            },
+        );
+        assert!(switch_a.ok, "{switch_a:?}");
+        let data_a = switch_a.data.unwrap();
+        assert_eq!(data_a.needs_reconnect, Some(true));
+        assert_eq!(data_a.version.as_deref(), Some("v-alpha"));
+
+        // Build shortcuts index from snapshot.
+        let index = ios_vpn::build_shortcuts_index(&book.snapshot(), 1_700_000_000_000);
+        assert_eq!(index.active_profile_id.as_deref(), Some(id_a.as_str()));
+        assert_eq!(index.profiles.len(), 2);
+        assert_eq!(index.groups.len(), 1);
+        assert_eq!(index.groups[0].name, "Proxy");
+        assert_eq!(index.groups[0].nodes, vec!["HK-01", "JP-01"]);
+
+        // Set outbound mode to direct.
+        let mode_res = execute_ios_intent_with_book(
+            ios_vpn::IosIntentRequest::SetMode {
+                mode: "direct".into(),
+            },
+            &mut book,
+            &mut runtime,
+            None,
+            None,
+            |_, _, _| unreachable!(),
+        );
+        assert!(mode_res.ok, "{mode_res:?}");
+        assert_eq!(book.snapshot().mode.as_deref(), Some("direct"));
+
+        // Invalid mode returns structured error.
+        let bad_mode = execute_ios_intent_with_book(
+            ios_vpn::IosIntentRequest::SetMode {
+                mode: "invalid".into(),
+            },
+            &mut book,
+            &mut runtime,
+            None,
+            None,
+            |_, _, _| unreachable!(),
+        );
+        assert!(!bad_mode.ok);
+
+        // Select node JP-01 in Proxy group.
+        let node_res = execute_ios_intent_with_book(
+            ios_vpn::IosIntentRequest::SelectNode {
+                group: "Proxy".into(),
+                node: "JP-01".into(),
+            },
+            &mut book,
+            &mut runtime,
+            None,
+            None,
+            |_, _, _| unreachable!(),
+        );
+        assert!(node_res.ok, "{node_res:?}");
+
+        // Switch to Beta profile while disconnected -> stages without reconnect/reload.
+        let switch_b = execute_ios_intent_with_book(
+            ios_vpn::IosIntentRequest::SwitchProfile {
+                profile_id: id_b.clone(),
+                profile_name: Some("Beta".into()),
+            },
+            &mut book,
+            &mut runtime,
+            None,
+            None,
+            |_yaml, _ver, _rust| {
+                Ok(ios_vpn::IosPrepareResult {
+                    version: "v-beta".into(),
+                    engines: vec!["rust".into()],
+                    files: 1,
+                })
+            },
+        );
+        assert!(switch_b.ok, "{switch_b:?}");
+        assert_eq!(book.snapshot().active_id.as_deref(), Some(id_b.as_str()));
+        assert_eq!(switch_b.data.unwrap().needs_reconnect, Some(false));
     }
 }

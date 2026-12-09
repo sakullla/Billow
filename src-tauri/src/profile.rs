@@ -1799,6 +1799,8 @@ pub struct ProcessRuntime {
     child: Option<Child>,
     #[cfg(target_os = "windows")]
     elevated: Option<crate::elevation::ElevatedKernel>,
+    #[cfg(target_os = "windows")]
+    service: Option<crate::win_service::WinServiceSession>,
     config_path: Option<PathBuf>,
     last_requested_yaml: Option<String>,
     controller: Option<ControllerEndpoint>,
@@ -1907,6 +1909,8 @@ impl ProcessRuntime {
             child: None,
             #[cfg(target_os = "windows")]
             elevated: None,
+            #[cfg(target_os = "windows")]
+            service: None,
             config_path: None,
             last_requested_yaml: None,
             controller: None,
@@ -2163,6 +2167,8 @@ impl ProcessRuntime {
         }
         #[cfg(target_os = "windows")]
         drop(self.elevated.take());
+        #[cfg(target_os = "windows")]
+        drop(self.service.take());
         if let Some(path) = self.config_path.take() {
             let _ = fs::remove_file(path);
         }
@@ -2468,7 +2474,7 @@ impl ProcessRuntime {
         #[cfg(target_os = "windows")]
         let needs_elevation = tun_requested && !crate::elevation::is_admin();
         #[cfg(target_os = "windows")]
-        let can_reload = !needs_elevation || self.elevated.is_some();
+        let can_reload = !needs_elevation || self.elevated.is_some() || self.service.is_some();
         #[cfg(not(target_os = "windows"))]
         let can_reload = true;
         // A forced restart skips both the no-op and the hot-reload path.
@@ -2548,11 +2554,32 @@ impl ProcessRuntime {
             }
         }
         fs::create_dir_all(&self.work_dir).map_err(|_| "配置没有写入".to_string())?;
+        // Prefer the optional Windows background service when available (R4),
+        // transparently falling back to the per-launch UAC helper (`elevation.rs`)
+        // when the service is not installed, stopped, or unreachable.
+        #[cfg(target_os = "windows")]
+        let mut service_session = if needs_elevation {
+            match crate::win_service::WinServiceSession::try_connect() {
+                Ok(session) => Some(session),
+                Err(reason) => {
+                    eprintln!(
+                        "[billow] {}",
+                        crate::i18n::tr_args(
+                            crate::i18n::Key::WinServiceFallback,
+                            &[("reason", &reason)],
+                        )
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // A live elevated helper starts the next kernel itself, so a restart with TUN needs no
         // second UAC prompt. It keeps the old kernel until the new launch request arrives, and
         // its stdout reader keeps feeding the existing log buffer.
         #[cfg(target_os = "windows")]
-        let mut reused = if needs_elevation {
+        let mut reused = if needs_elevation && service_session.is_none() {
             self.elevated.take().filter(|helper| helper.running())
         } else { None };
         #[cfg(target_os = "windows")]
@@ -2561,7 +2588,7 @@ impl ProcessRuntime {
         let reused_logs: Option<CapturedLogs> = None;
         // Consent/handshake precedes shutdown, so cancelling UAC leaves the old session intact.
         #[cfg(target_os = "windows")]
-        let mut elevated = if needs_elevation && reused.is_none() {
+        let mut elevated = if needs_elevation && service_session.is_none() && reused.is_none() {
             Some(crate::elevation::ElevatedKernel::prepare()?)
         } else { None };
         self.stop();
@@ -2686,7 +2713,47 @@ impl ProcessRuntime {
             Ok(streams)
         };
         #[cfg(target_os = "windows")]
-        let streams = if let Some(mut helper) = reused.take() {
+        let streams = if let Some(mut svc) = service_session.take() {
+            match svc.start(&path, &self.home_dir, &config_path, self.engine.as_str(), desktop_tun) {
+                Ok(()) => {
+                    let streams: Vec<LogReader> = svc
+                        .take_stdout()
+                        .into_iter()
+                        .map(|stdout| (Box::new(stdout) as Box<dyn Read + Send>, true))
+                        .collect();
+                    self.service = Some(svc);
+                    streams
+                }
+                Err(svc_err) => {
+                    drop(svc);
+                    let reason = svc_err.to_string();
+                    eprintln!(
+                        "[billow] {}",
+                        crate::i18n::tr_args(
+                            crate::i18n::Key::WinServiceFallback,
+                            &[("reason", &reason)],
+                        )
+                    );
+                    let mut fallback = crate::elevation::ElevatedKernel::prepare().map_err(|err| {
+                        let _ = fs::remove_file(&config_path);
+                        err
+                    })?;
+                    fallback
+                        .start(&path, &self.home_dir, &config_path, self.engine.as_str(), desktop_tun)
+                        .map_err(|error| {
+                            let _ = fs::remove_file(&config_path);
+                            format!("{}：{error}", kernel_error())
+                        })?;
+                    let streams: Vec<LogReader> = fallback
+                        .take_stdout()
+                        .into_iter()
+                        .map(|stdout| (Box::new(stdout) as Box<dyn Read + Send>, true))
+                        .collect();
+                    self.elevated = Some(fallback);
+                    streams
+                }
+            }
+        } else if let Some(mut helper) = reused.take() {
             // The helper stops the previous kernel before starting this one.
             helper.start(&path, &self.home_dir, &config_path, self.engine.as_str(), desktop_tun).map_err(|error| {
                 let _ = fs::remove_file(&config_path);
@@ -2985,10 +3052,15 @@ impl KernelLaunch for ProcessRuntime {
             None => false,
         };
         #[cfg(target_os = "windows")]
-        let alive = alive || self.elevated.as_ref().is_some_and(|helper| helper.running());
+        let alive = alive
+            || self.elevated.as_ref().is_some_and(|helper| helper.running())
+            || self.service.as_ref().is_some_and(|svc| svc.running());
         if !alive {
             #[cfg(target_os = "windows")]
-            { self.elevated = None; }
+            {
+                self.elevated = None;
+                self.service = None;
+            }
             #[cfg(all(unix, not(target_os = "android")))]
             if let Some(child) = &self.child {
                 remove_kernel_pid(&self.work_dir, child.id());
