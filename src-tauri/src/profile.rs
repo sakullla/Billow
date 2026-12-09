@@ -2680,9 +2680,10 @@ impl ProcessRuntime {
         }
         // A kernel orphaned by an earlier app process still holds the mixed and
         // controller ports; every new start would fail with "address in use".
-        // A reused helper still runs the previous kernel here and replaces it itself.
+        // A reused helper or live Windows service stops and awaits the previous
+        // privileged kernel itself before spawning the replacement.
         #[cfg(target_os = "windows")]
-        if reused.is_none() {
+        if reused.is_none() && service_session.is_none() {
             let stuck = kernel_root(&path)
                 .map(|root| crate::win_process::end_stray_kernels(&root, None))
                 .unwrap_or_default();

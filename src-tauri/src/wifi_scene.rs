@@ -165,6 +165,25 @@ impl WifiSceneMachine {
         self.pending_ssid.is_some()
     }
 
+    /// Returns how much time remains before the currently pending SSID transition
+    /// commits (`Some(Duration::ZERO)` when ready to commit now, `None` when idle).
+    pub fn pending_debounce_remaining(&self, now: Instant) -> Option<Duration> {
+        let since = self.pending_since?;
+        Some(self.debounce.saturating_sub(now.saturating_duration_since(since)))
+    }
+
+    /// Updates displayed `current_ssid` and `permission` for read-only status
+    /// queries without advancing debounce timers or mutating automation state.
+    pub fn record_probe_for_display(&mut self, ssid: Option<&str>, permission: PermissionState) {
+        let clean = sanitize_ssid(ssid);
+        self.permission = permission;
+        if permission != PermissionState::Granted && clean.is_none() {
+            self.raw_ssid = None;
+        } else {
+            self.raw_ssid = clean;
+        }
+    }
+
     pub fn status(&self) -> WifiSceneStatus {
         let current_ssid = self.stable_ssid.clone().or_else(|| self.raw_ssid.clone());
         let active = self.settings.enabled
@@ -733,7 +752,10 @@ mod platform {
         let deadline = Instant::now() + timeout;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return None;
+                    }
                     let mut out = String::new();
                     if let Some(mut stdout) = child.stdout.take() {
                         let _ = stdout.take(64 * 1024).read_to_string(&mut out);
@@ -1134,5 +1156,55 @@ mod tests {
         if result.ssid.is_some() {
             assert_eq!(result.permission, PermissionState::Granted);
         }
+    }
+
+    #[test]
+    fn back_to_back_transitions_reset_remaining_debounce_and_display_probe_is_side_effect_free() {
+        let t0 = Instant::now();
+        let mut machine = WifiSceneMachine::new(settings(
+            true,
+            &["HomeWiFi"],
+            WifiSceneAction::Direct,
+        ));
+
+        // Transition 1: None at t0 -> remaining 3s.
+        assert_eq!(
+            machine.observe(None, PermissionState::Granted, t0, true, "rule"),
+            WifiSceneEffect::None
+        );
+        // Back-to-back Transition 2: HomeWiFi at t0 + 1s resets pending_since.
+        assert_eq!(
+            machine.observe(
+                Some("HomeWiFi"),
+                PermissionState::Granted,
+                t0 + Duration::from_secs(1),
+                true,
+                "rule"
+            ),
+            WifiSceneEffect::None
+        );
+        // At t0 + 3.1s (only 2.1s since HomeWiFi), remaining is still > 0 and poll does not commit.
+        let rem = machine
+            .pending_debounce_remaining(t0 + Duration::from_millis(3100))
+            .unwrap();
+        assert_eq!(rem, Duration::from_millis(900));
+        assert_eq!(
+            machine.poll_debounce(t0 + Duration::from_millis(3100), true, "rule"),
+            WifiSceneEffect::None
+        );
+        // Display probe never advances the state machine.
+        machine.record_probe_for_display(Some("HomeWiFi"), PermissionState::Granted);
+        assert!(!machine.status().active);
+        assert!(machine.has_pending_transition());
+
+        // At t0 + 4.0s (3.0s since HomeWiFi), remaining is zero and poll commits SwitchMode.
+        assert_eq!(
+            machine.pending_debounce_remaining(t0 + Duration::from_secs(4)),
+            Some(Duration::ZERO)
+        );
+        let eff = machine.poll_debounce(t0 + Duration::from_secs(4), true, "rule");
+        assert!(matches!(eff, WifiSceneEffect::SwitchMode { ref mode, .. } if mode == "direct"));
+        assert_eq!(machine.pending_debounce_remaining(t0 + Duration::from_secs(4)), None);
+        assert!(machine.status().active);
     }
 }

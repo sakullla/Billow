@@ -2,20 +2,23 @@
 //!
 //! Single-binary SCM service host:
 //! - `--billow-service-run` runs the Windows Service Control Manager loop and
-//!   serves a restricted local Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`, SDDL
-//!   limited to SYSTEM, Administrators, and Interactive Users).
+//!   serves a restricted local Named Pipe (`FILE_FLAG_OVERLAPPED`,
+//!   `PIPE_REJECT_REMOTE_CLIENTS`, SDDL limited to SYSTEM, Administrators, and
+//!   Interactive Users, plus mandatory `QueryFullProcessImageNameW` verification
+//!   against the admin-ACL pinned `policy.json`).
 //! - `--billow-service-install` / `--billow-service-repair` /
 //!   `--billow-service-uninstall` / `--billow-service-restart` are invoked once
 //!   under UAC (`ShellExecuteExW("runas")`) when the user explicitly manages
 //!   the service from Settings -> TUN Mode.
 //! - Dual-edition isolation: Mihomo and Billow Rust use distinct SCM service
 //!   names, pipe names, and `%ProgramData%` directories.
-//! - Anti-update-lock copy: install copies the executable to an admin-ACL
-//!   directory under `%ProgramData%\Billow[\-Rust]\service\billow-service.exe`
-//!   so per-user NSIS app updates are never blocked by a running service.
-//! - Strict whitelist validation: only verified Mihomo (`kernels/files/<64hex>/core.exe`)
-//!   or Billow Rust (`runtime/billow-kernel.exe`) binaries and `.yaml` configs
-//!   without reparse points may be launched.
+//! - Anti-update-lock copy: install copies the executable (and for Rust
+//!   edition, `runtime/billow-kernel.exe`) into an admin-ACL directory under
+//!   `%ProgramData%\Billow[\-Rust]\service\` and writes `policy.json` +
+//!   `version.txt`.
+//! - Strict anchored whitelist validation: every path is checked across all
+//!   ancestors for symlinks/reparse points and anchored to trusted roots in
+//!   `policy.json`.
 
 #![allow(dead_code)]
 
@@ -31,6 +34,7 @@ pub const FLAG_INSTALL: &str = "--billow-service-install";
 pub const FLAG_UNINSTALL: &str = "--billow-service-uninstall";
 pub const FLAG_REPAIR: &str = "--billow-service-repair";
 pub const FLAG_RESTART: &str = "--billow-service-restart";
+pub const FLAG_POLICY_SOURCE: &str = "--policy-source";
 
 pub const MAX_IPC_LINE_BYTES: usize = 128 * 1024;
 
@@ -84,6 +88,50 @@ impl EditionConfig {
     pub fn version_marker_path(&self, program_data: &Path) -> PathBuf {
         self.install_dir(program_data).join("version.txt")
     }
+
+    pub fn policy_path(&self, program_data: &Path) -> PathBuf {
+        self.install_dir(program_data).join("policy.json")
+    }
+
+    pub fn pinned_rust_kernel_path(&self, program_data: &Path) -> PathBuf {
+        self.install_dir(program_data)
+            .join("runtime")
+            .join("billow-kernel.exe")
+    }
+}
+
+/// Admin-ACL policy written under `%ProgramData%\Billow[\-Rust]\service\policy.json`
+/// during elevated install/repair. The LocalSystem service refuses to trust any
+/// connecting client or launch path that falls outside this policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedServicePolicy {
+    pub edition: String,
+    pub allowed_client_exe: PathBuf,
+    #[serde(default)]
+    pub mihomo_kernels_root: Option<PathBuf>,
+    #[serde(default)]
+    pub rust_kernel_exe: Option<PathBuf>,
+    #[serde(default)]
+    pub rust_kernel_source: Option<PathBuf>,
+    #[serde(default)]
+    pub allowed_config_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub allowed_home_roots: Vec<PathBuf>,
+}
+
+/// Inputs passed from the desktop app to the elevated installer when writing
+/// `policy.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceInstallContext {
+    pub client_exe: PathBuf,
+    #[serde(default)]
+    pub mihomo_kernels_root: Option<PathBuf>,
+    #[serde(default)]
+    pub rust_kernel_source: Option<PathBuf>,
+    #[serde(default)]
+    pub allowed_config_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub allowed_home_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,13 +226,14 @@ pub fn classify_service_state(
     installed: bool,
     scm_running: bool,
     registered_bin_matches: bool,
+    policy_valid: bool,
     installed_version: Option<&str>,
     expected_version: &str,
 ) -> ServiceState {
     if !installed {
         return ServiceState::NotInstalled;
     }
-    if !registered_bin_matches {
+    if !registered_bin_matches || !policy_valid {
         return ServiceState::NeedsRepair;
     }
     if installed_version.map(str::trim) != Some(expected_version.trim()) {
@@ -201,18 +250,67 @@ fn has_parent_traversal(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_64_hex(segment: &str) -> bool {
-    segment.len() == 64 && segment.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_valid_mihomo_hash_dir(segment: &str) -> bool {
+    // `kernel.rs` uses `files/<64hex>/core.exe` or `files/<64hex>-<pid>-<nonce>/core.exe`.
+    if segment.len() < 64 {
+        return false;
+    }
+    let prefix = &segment[..64];
+    if !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if segment.len() == 64 {
+        return true;
+    }
+    let rest = &segment[64..];
+    rest.starts_with('-')
+        && rest[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-')
 }
 
-fn has_reparse_or_symlink(path: &Path, depth: usize) -> Result<bool, String> {
+fn normalize_for_compare(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if cfg!(target_os = "windows") {
+        stripped
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    } else {
+        stripped.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn paths_equal(a: &Path, b: &Path) -> bool {
+    normalize_for_compare(a) == normalize_for_compare(b)
+}
+
+pub fn path_within_root(path: &Path, root: &Path) -> bool {
+    let p = normalize_for_compare(path);
+    let r = normalize_for_compare(root);
+    if r.is_empty() {
+        return false;
+    }
+    if p == r {
+        return true;
+    }
+    let sep = if cfg!(target_os = "windows") { '\\' } else { '/' };
+    p.starts_with(&r) && p.as_bytes().get(r.len()) == Some(&(sep as u8))
+}
+
+/// Checks every ancestor from `path` up to the filesystem root for symlinks
+/// (and Windows reparse points) so no attacker can redirect any path segment.
+pub fn has_reparse_or_symlink(path: &Path) -> Result<bool, String> {
     let mut current = Some(path);
-    let mut remaining = depth;
     while let Some(candidate) = current {
-        if remaining == 0 || candidate.as_os_str().is_empty() {
+        if candidate.as_os_str().is_empty() {
             break;
         }
-        remaining -= 1;
+        if candidate.parent().is_none() {
+            // Reached filesystem root (e.g. `/` or `C:\`).
+            break;
+        }
         let meta = match std::fs::symlink_metadata(candidate) {
             Ok(meta) => meta,
             Err(_) => {
@@ -236,75 +334,45 @@ fn has_reparse_or_symlink(path: &Path, depth: usize) -> Result<bool, String> {
     Ok(false)
 }
 
-fn check_kernel_whitelist(canonical_kernel: &Path, engine: Engine) -> Result<(), String> {
-    let file_name = canonical_kernel
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match engine {
-        Engine::Mihomo => {
-            if file_name != "core.exe" {
-                return Err("拒绝启动非白名单 Mihomo 内核文件".to_string());
-            }
-            let hash_dir = canonical_kernel
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or_default();
-            let files_dir = canonical_kernel
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let kernels_dir = canonical_kernel
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !is_64_hex(hash_dir) || files_dir != "files" || kernels_dir != "kernels" {
-                return Err("拒绝启动非受控目录中的 Mihomo 内核".to_string());
-            }
-        }
-        Engine::Rust => {
-            if file_name != "billow-kernel.exe" {
-                return Err("拒绝启动非白名单 Billow Rust 内核文件".to_string());
-            }
-            let runtime_dir = canonical_kernel
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if runtime_dir != "runtime" {
-                return Err("拒绝启动非受控目录中的 Billow Rust 内核".to_string());
-            }
-        }
+/// Verifies that the connecting IPC client process executable matches the
+/// admin-ACL pinned `allowed_client_exe` in `policy.json`.
+pub fn verify_client_image_path(
+    actual_client_exe: &Path,
+    policy: &TrustedServicePolicy,
+) -> Result<(), String> {
+    if !actual_client_exe.is_absolute() || has_parent_traversal(actual_client_exe) {
+        return Err("IPC 客户端可执行路径无效".to_string());
+    }
+    if has_reparse_or_symlink(actual_client_exe)? {
+        return Err("拒绝来自符号链接或重解析点路径的 IPC 客户端".to_string());
+    }
+    let actual = actual_client_exe
+        .canonicalize()
+        .map_err(|_| "无法规范化 IPC 客户端路径".to_string())?;
+    let expected = policy
+        .allowed_client_exe
+        .canonicalize()
+        .unwrap_or_else(|_| policy.allowed_client_exe.clone());
+    if !paths_equal(&actual, &expected) {
+        return Err("拒绝未授权客户端进程访问 Billow 后台服务".to_string());
     }
     Ok(())
 }
 
-/// Validates a kernel launch request against strict path, extension, edition,
-/// regular-file, and symlink/reparse-point rules before the service spawns
-/// anything.
-pub fn validate_launch_paths(
+/// Validates a kernel launch request against the admin-ACL [`TrustedServicePolicy`],
+/// enforcing anchored trusted roots, exact binary structure, `.yaml` extension,
+/// and full-ancestor symlink/reparse-point checks.
+pub fn validate_launch_paths_with_policy(
     kernel: &Path,
     home: &Path,
     config: &Path,
     engine_raw: &str,
     tun: bool,
-    edition_packaged: Option<Engine>,
+    policy: &TrustedServicePolicy,
 ) -> Result<ValidatedLaunch, String> {
     let engine = Engine::parse(engine_raw)?;
-    if let Some(packaged) = edition_packaged {
-        if engine != packaged {
-            return Err("请求启动的内核发行版与当前后台服务不匹配".to_string());
-        }
+    if engine.as_str() != policy.edition {
+        return Err("请求启动的内核发行版与当前后台服务不匹配".to_string());
     }
     if !kernel.is_absolute() || !home.is_absolute() || !config.is_absolute() {
         return Err("内核启动路径必须为绝对路径".to_string());
@@ -312,13 +380,13 @@ pub fn validate_launch_paths(
     if has_parent_traversal(kernel) || has_parent_traversal(home) || has_parent_traversal(config) {
         return Err("内核启动路径包含非法相对跳转".to_string());
     }
-    let kernel_depth = match engine {
-        Engine::Mihomo => 4, // kernels/files/<64hex>/core.exe
-        Engine::Rust => 2,   // runtime/billow-kernel.exe
-    };
-    if has_reparse_or_symlink(kernel, kernel_depth)? || has_reparse_or_symlink(config, 1)? {
+    if has_reparse_or_symlink(kernel)?
+        || has_reparse_or_symlink(config)?
+        || has_reparse_or_symlink(home)?
+    {
         return Err("拒绝启动包含符号链接或重解析点的内核或配置路径".to_string());
     }
+
     let kernel_meta =
         std::fs::symlink_metadata(kernel).map_err(|_| "目标内核文件不存在".to_string())?;
     if !kernel_meta.file_type().is_file() {
@@ -333,6 +401,7 @@ pub fn validate_launch_paths(
     if !home_meta.is_dir() {
         return Err("目标工作目录无效".to_string());
     }
+
     let canonical_kernel = kernel
         .canonicalize()
         .map_err(|_| "无法规范化目标内核路径".to_string())?;
@@ -351,10 +420,80 @@ pub fn validate_launch_paths(
     if ext != "yaml" {
         return Err("后台服务仅接受 .yaml 配置文件".to_string());
     }
-    check_kernel_whitelist(&canonical_kernel, engine)?;
+
+    let config_allowed = policy
+        .allowed_config_roots
+        .iter()
+        .any(|root| path_within_root(&canonical_config, root));
+    if !config_allowed {
+        return Err("拒绝加载非受控目录中的配置文件".to_string());
+    }
+
+    let home_allowed = policy
+        .allowed_home_roots
+        .iter()
+        .any(|root| path_within_root(&canonical_home, root));
+    if !home_allowed {
+        return Err("拒绝使用非受控内核工作目录".to_string());
+    }
+
+    let resolved_kernel = match engine {
+        Engine::Mihomo => {
+            let Some(ref kernels_root) = policy.mihomo_kernels_root else {
+                return Err("后台服务未配置受信任 Mihomo 内核目录".to_string());
+            };
+            let files_root = kernels_root.join("files");
+            if !path_within_root(&canonical_kernel, &files_root) {
+                return Err("拒绝启动受信任内核目录之外的 Mihomo 内核".to_string());
+            }
+            let file_name = canonical_kernel
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let hash_dir = canonical_kernel
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let parent_files = canonical_kernel
+                .parent()
+                .and_then(|p| p.parent())
+                .ok_or_else(|| "Mihomo 内核目录结构无效".to_string())?;
+            if file_name != "core.exe"
+                || !is_valid_mihomo_hash_dir(hash_dir)
+                || !paths_equal(parent_files, &files_root)
+            {
+                return Err("拒绝启动非白名单 Mihomo 内核文件".to_string());
+            }
+            canonical_kernel
+        }
+        Engine::Rust => {
+            let Some(ref pinned_exe) = policy.rust_kernel_exe else {
+                return Err("后台服务未配置受信任 Billow Rust 内核副本".to_string());
+            };
+            if has_reparse_or_symlink(pinned_exe)? {
+                return Err("受信任 Billow Rust 内核副本包含非法重解析点".to_string());
+            }
+            let pinned_canonical = pinned_exe
+                .canonicalize()
+                .map_err(|_| "受信任 Billow Rust 内核副本不存在，请修复后台服务".to_string())?;
+            let matches_pinned = paths_equal(&canonical_kernel, &pinned_canonical);
+            let matches_source = policy
+                .rust_kernel_source
+                .as_ref()
+                .is_some_and(|src| paths_equal(&canonical_kernel, src));
+            if !matches_pinned && !matches_source {
+                return Err("拒绝启动非白名单 Billow Rust 内核文件".to_string());
+            }
+            // Always launch the admin-ACL pinned copy in %ProgramData% so an unprivileged
+            // user cannot swap the binary inside a per-user install folder.
+            pinned_canonical
+        }
+    };
 
     Ok(ValidatedLaunch {
-        kernel: canonical_kernel,
+        kernel: resolved_kernel,
         home: canonical_home,
         config: canonical_config,
         engine,
@@ -397,7 +536,17 @@ pub fn install() -> Result<WinServiceStatus, String> {
 }
 
 #[cfg(not(target_os = "windows"))]
+pub fn install_with_context(_context: &ServiceInstallContext) -> Result<WinServiceStatus, String> {
+    Err(i18n::tr(Key::WinServiceUnsupported).to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
 pub fn repair() -> Result<WinServiceStatus, String> {
+    Err(i18n::tr(Key::WinServiceUnsupported).to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn repair_with_context(_context: &ServiceInstallContext) -> Result<WinServiceStatus, String> {
     Err(i18n::tr(Key::WinServiceUnsupported).to_string())
 }
 
@@ -417,21 +566,23 @@ pub fn uninstall() -> Result<WinServiceStatus, String> {
 mod platform {
     use std::ffi::c_void;
     use std::fs::File;
-    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Write};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use super::{
-        EditionConfig, FLAG_INSTALL, FLAG_REPAIR, FLAG_RESTART, FLAG_RUN, FLAG_UNINSTALL,
-        MAX_IPC_LINE_BYTES, ServiceRequest, ServiceResponse, ServiceState, ValidatedLaunch,
-        WinServiceStatus, classify_service_state, decode_request_line, encode_response_line,
-        expected_version, validate_launch_paths,
+        EditionConfig, FLAG_INSTALL, FLAG_POLICY_SOURCE, FLAG_REPAIR, FLAG_RESTART, FLAG_RUN,
+        FLAG_UNINSTALL, MAX_IPC_LINE_BYTES, ServiceInstallContext, ServiceRequest, ServiceResponse,
+        ServiceState, TrustedServicePolicy, ValidatedLaunch, WinServiceStatus,
+        classify_service_state, decode_request_line, encode_response_line, expected_version,
+        has_reparse_or_symlink, paths_equal, validate_launch_paths_with_policy,
+        verify_client_image_path,
     };
     use crate::engine::Engine;
     use crate::i18n::{self, Key};
@@ -444,26 +595,23 @@ mod platform {
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_CANCELLED: i32 = 1223;
     const ERROR_PIPE_CONNECTED: i32 = 535;
-    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    const ERROR_IO_PENDING: i32 = 997;
+    const ERROR_BROKEN_PIPE: i32 = 109;
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
     const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
     const SC_MANAGER_CONNECT: u32 = 0x0001;
-    const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
     const SC_MANAGER_ALL_ACCESS: u32 = 0xF003F;
     const SERVICE_QUERY_CONFIG: u32 = 0x0001;
-    const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
     const SERVICE_QUERY_STATUS: u32 = 0x0004;
     const SERVICE_START: u32 = 0x0010;
     const SERVICE_STOP: u32 = 0x0020;
-    const SERVICE_DELETE: u32 = 0x0001_0000;
     const SERVICE_ALL_ACCESS: u32 = 0xF01FF;
 
     const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
     const SERVICE_AUTO_START: u32 = 0x0000_0002;
     const SERVICE_ERROR_NORMAL: u32 = 0x0000_0001;
-    const SERVICE_NO_CHANGE: u32 = 0xFFFF_FFFF;
 
     const SERVICE_STOPPED: u32 = 0x0000_0001;
     const SERVICE_START_PENDING: u32 = 0x0000_0002;
@@ -478,6 +626,7 @@ mod platform {
     const SERVICE_CONFIG_DESCRIPTION: u32 = 1;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
@@ -486,7 +635,6 @@ mod platform {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const OPEN_EXISTING: u32 = 3;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 
     const SDDL_REVISION_1: u32 = 1;
     const SE_FILE_OBJECT: u32 = 1;
@@ -500,10 +648,20 @@ mod platform {
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 
-    // Pipe DACL: SYSTEM full, Builtin Administrators full, Interactive Users read/write.
+    // Pipe DACL: SYSTEM full, Builtin Administrators full, Interactive Users read/write
+    // (always paired with mandatory QueryFullProcessImageNameW verification against policy.json).
     const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
     // Service directory DACL: SYSTEM + Administrators full; Users read/execute only.
     const SERVICE_DIR_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GXGR;;;BU)";
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: Handle,
+    }
 
     #[repr(C)]
     struct SecurityAttributes {
@@ -700,7 +858,7 @@ mod platform {
             default_timeout: u32,
             security_attributes: *mut SecurityAttributes,
         ) -> Handle;
-        fn ConnectNamedPipe(pipe: Handle, overlapped: *mut c_void) -> i32;
+        fn ConnectNamedPipe(pipe: Handle, overlapped: *mut Overlapped) -> i32;
         fn DisconnectNamedPipe(pipe: Handle) -> i32;
         fn WaitNamedPipeW(name: *const u16, timeout_ms: u32) -> i32;
         fn GetNamedPipeClientProcessId(pipe: Handle, client_pid: *mut u32) -> i32;
@@ -713,6 +871,34 @@ mod platform {
             flags_and_attributes: u32,
             template_file: Handle,
         ) -> Handle;
+        fn ReadFile(
+            file: Handle,
+            buffer: *mut u8,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            file: Handle,
+            buffer: *const u8,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            file: Handle,
+            overlapped: *mut Overlapped,
+            bytes_transferred: *mut u32,
+            wait: i32,
+        ) -> i32;
+        fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> i32;
+        fn CreateEventW(
+            attributes: *mut c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn SetEvent(event: Handle) -> i32;
         fn CreatePipe(
             read: *mut Handle,
             write: *mut Handle,
@@ -728,9 +914,20 @@ mod platform {
         ) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
         fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            count: u32,
+            handles: *const Handle,
+            wait_all: i32,
+            milliseconds: u32,
+        ) -> u32;
         fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
 
@@ -771,6 +968,194 @@ mod platform {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
     }
 
+    fn create_manual_event() -> io::Result<OwnedHandle> {
+        let raw = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn signal_event(event: &OwnedHandle) {
+        unsafe { SetEvent(event.as_raw_handle()) };
+    }
+
+    fn query_process_image(process: &OwnedHandle) -> io::Result<PathBuf> {
+        let mut buf = vec![0u16; 32_768];
+        let mut size = buf.len() as u32;
+        if unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, buf.as_mut_ptr(), &mut size)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(
+            &buf[..size as usize],
+        )))
+    }
+
+    // ─────────────── Overlapped Duplex Pipe (Zero Read/Write Deadlock) ───────────────
+
+    struct OverlappedPipe {
+        handle: OwnedHandle,
+        write_lock: Mutex<()>,
+    }
+
+    impl OverlappedPipe {
+        fn new(handle: OwnedHandle) -> Self {
+            Self {
+                handle,
+                write_lock: Mutex::new(()),
+            }
+        }
+
+        fn raw(&self) -> Handle {
+            self.handle.as_raw_handle()
+        }
+
+        fn read_chunk(&self, buf: &mut [u8], cancel: Option<Handle>) -> io::Result<usize> {
+            let io_event = create_manual_event()?;
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: io_event.as_raw_handle(),
+            };
+            let mut read: u32 = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.raw(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    &mut read,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Ok(read as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_BROKEN_PIPE) {
+                return Ok(0);
+            }
+            if err.raw_os_error() != Some(ERROR_IO_PENDING) {
+                return Err(err);
+            }
+            if let Some(cancel_h) = cancel {
+                let handles = [io_event.as_raw_handle(), cancel_h];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+                if wait != WAIT_OBJECT_0 {
+                    unsafe { CancelIoEx(self.raw(), &mut ov) };
+                    let mut dummy: u32 = 0;
+                    unsafe { GetOverlappedResult(self.raw(), &mut ov, &mut dummy, 1) };
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "pipe read cancelled"));
+                }
+            } else {
+                unsafe { WaitForSingleObject(io_event.as_raw_handle(), u32::MAX) };
+            }
+            let mut transferred: u32 = 0;
+            if unsafe { GetOverlappedResult(self.raw(), &mut ov, &mut transferred, 1) } == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_BROKEN_PIPE) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            Ok(transferred as usize)
+        }
+
+        fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+            let _guard = self
+                .write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let io_event = create_manual_event()?;
+            while !data.is_empty() {
+                let mut ov = Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: io_event.as_raw_handle(),
+                };
+                let mut written: u32 = 0;
+                let ok = unsafe {
+                    WriteFile(
+                        self.raw(),
+                        data.as_ptr(),
+                        data.len().min(64 * 1024) as u32,
+                        &mut written,
+                        &mut ov,
+                    )
+                };
+                let n = if ok != 0 {
+                    written as usize
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() != Some(ERROR_IO_PENDING) {
+                        return Err(err);
+                    }
+                    let mut transferred: u32 = 0;
+                    if unsafe { GetOverlappedResult(self.raw(), &mut ov, &mut transferred, 1) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    transferred as usize
+                };
+                if n == 0 {
+                    return Err(io::Error::new(io::ErrorKind::WriteZero, "pipe write zero"));
+                }
+                data = &data[n..];
+            }
+            Ok(())
+        }
+    }
+
+    struct OverlappedLineReader {
+        pipe: Arc<OverlappedPipe>,
+        pending: Vec<u8>,
+    }
+
+    impl OverlappedLineReader {
+        fn new(pipe: Arc<OverlappedPipe>) -> Self {
+            Self {
+                pipe,
+                pending: Vec::with_capacity(4096),
+            }
+        }
+
+        fn read_line(&mut self, cancel: Option<Handle>) -> io::Result<Option<String>> {
+            loop {
+                if let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = self.pending.drain(..=pos).collect();
+                    let text = String::from_utf8(line_bytes)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+                    return Ok(Some(text));
+                }
+                if self.pending.len() > MAX_IPC_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "IPC line exceeded max size",
+                    ));
+                }
+                let mut chunk = [0u8; 4096];
+                let n = self.pipe.read_chunk(&mut chunk, cancel)?;
+                if n == 0 {
+                    if self.pending.is_empty() {
+                        return Ok(None);
+                    }
+                    let tail = std::mem::take(&mut self.pending);
+                    let text = String::from_utf8(tail)
+                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))?;
+                    return Ok(Some(text));
+                }
+                self.pending.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+
+    // ─────────────── Paths & Policy Persistence ───────────────
+
     fn program_data_root() -> PathBuf {
         std::env::var_os("ProgramData")
             .filter(|v| !v.is_empty())
@@ -792,8 +1177,81 @@ mod platform {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
-            std::ffi::OsString::from_wide(slice).to_string_lossy().into_owned()
+            std::ffi::OsString::from_wide(slice)
+                .to_string_lossy()
+                .into_owned()
         }
+    }
+
+    fn load_policy(cfg: &EditionConfig) -> Result<TrustedServicePolicy, String> {
+        let program_data = program_data_root();
+        let path = cfg.policy_path(&program_data);
+        if has_reparse_or_symlink(&path)? {
+            return Err("后台服务策略文件包含非法重解析点".to_string());
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|_| "后台服务策略文件缺失，请修复服务".to_string())?;
+        let policy: TrustedServicePolicy =
+            serde_json::from_str(&text).map_err(|_| "后台服务策略文件已损坏，请修复服务".to_string())?;
+        if policy.edition != cfg.edition.as_str() {
+            return Err("后台服务策略发行版不匹配".to_string());
+        }
+        Ok(policy)
+    }
+
+    fn discover_default_install_context(cfg: &EditionConfig) -> Result<ServiceInstallContext, String> {
+        let client_exe = std::env::current_exe()
+            .and_then(|p| p.canonicalize())
+            .map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+        let identifier = if cfg.edition == Engine::Rust {
+            "app.billow.client.rust"
+        } else {
+            "app.billow.client"
+        };
+        let mut config_roots = Vec::new();
+        let mut home_roots = Vec::new();
+        let mut mihomo_kernels_root = None;
+
+        if let Some(roaming) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let app_dir = roaming.join(identifier);
+            let profiles = app_dir.join("profiles");
+            let kernels = app_dir.join("kernels");
+            config_roots.push(profiles.canonicalize().unwrap_or(profiles.clone()));
+            home_roots.push(profiles.canonicalize().unwrap_or(profiles));
+            if cfg.edition == Engine::Mihomo {
+                mihomo_kernels_root = Some(kernels.canonicalize().unwrap_or(kernels));
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let app_dir = local.join(identifier);
+            let profiles = app_dir.join("profiles");
+            config_roots.push(profiles.canonicalize().unwrap_or(profiles));
+            if cfg.edition == Engine::Mihomo && mihomo_kernels_root.is_none() {
+                let kernels = app_dir.join("kernels");
+                mihomo_kernels_root = Some(kernels.canonicalize().unwrap_or(kernels));
+            }
+        }
+        if let Some(kh) = crate::resources::kernel_home() {
+            home_roots.push(kh.canonicalize().unwrap_or(kh));
+        }
+
+        let rust_kernel_source = if cfg.edition == Engine::Rust {
+            client_exe
+                .parent()
+                .map(|dir| dir.join("runtime").join("billow-kernel.exe"))
+                .filter(|p| p.is_file())
+                .and_then(|p| p.canonicalize().ok())
+        } else {
+            None
+        };
+
+        Ok(ServiceInstallContext {
+            client_exe,
+            mihomo_kernels_root,
+            rust_kernel_source,
+            allowed_config_roots: config_roots,
+            allowed_home_roots: home_roots,
+        })
     }
 
     fn apply_restricted_dir_acl(dir: &Path) -> io::Result<()> {
@@ -859,30 +1317,78 @@ mod platform {
         Ok(handle)
     }
 
-    // ─────────────── Global SCM Service Runtime State ───────────────
+    // ─────────────── Global Single-Kernel SCM Runtime State ───────────────
+
+    struct ManagedKernel {
+        child: Child,
+        job: Option<OwnedHandle>,
+        session_id: u64,
+        pid: u32,
+    }
+
+    impl ManagedKernel {
+        fn stop_and_wait(&mut self) {
+            // Closing the kill-on-close Job Object terminates the kernel and any
+            // child processes immediately; `wait()` guarantees ports are released
+            // before Launch/Stop returns.
+            self.job.take();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 
     struct ServiceRuntimeState {
         stop_requested: AtomicBool,
+        stop_event: OwnedHandle,
+        next_session_id: AtomicU64,
         active_pid: AtomicU32,
         status_handle: Mutex<usize>,
-        active_job: Mutex<Option<OwnedHandle>>,
+        active_kernel: Mutex<Option<ManagedKernel>>,
     }
 
     impl ServiceRuntimeState {
         fn new() -> Self {
+            let stop_event = create_manual_event().expect("CreateEventW failed");
             Self {
                 stop_requested: AtomicBool::new(false),
+                stop_event,
+                next_session_id: AtomicU64::new(1),
                 active_pid: AtomicU32::new(0),
                 status_handle: Mutex::new(0),
-                active_job: Mutex::new(None),
+                active_kernel: Mutex::new(None),
             }
         }
 
-        fn kill_active_kernel(&self) {
-            if let Ok(mut slot) = self.active_job.lock() {
-                slot.take();
+        fn stop_active_kernel(&self) {
+            let taken = self
+                .active_kernel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some(mut kernel) = taken {
+                kernel.stop_and_wait();
             }
             self.active_pid.store(0, Ordering::Release);
+        }
+
+        fn stop_if_owned(&self, session_id: u64) {
+            let taken = {
+                let mut guard = self
+                    .active_kernel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if guard.as_ref().is_some_and(|k| k.session_id == session_id) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(mut kernel) = taken {
+                kernel.stop_and_wait();
+                if self.active_pid.load(Ordering::Acquire) == kernel.pid {
+                    self.active_pid.store(0, Ordering::Release);
+                }
+            }
         }
 
         fn report_status(&self, state: u32, exit_code: u32, wait_hint: u32) {
@@ -924,28 +1430,12 @@ mod platform {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 state.stop_requested.store(true, Ordering::SeqCst);
                 state.report_status(SERVICE_STOP_PENDING, 0, 5_000);
-                state.kill_active_kernel();
-                // Poke our own pipe once to unblock ConnectNamedPipe promptly.
-                let cfg = EditionConfig::current();
-                let pipe_w = wide(cfg.pipe_name);
-                let h = unsafe {
-                    CreateFileW(
-                        pipe_w.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        0,
-                        std::ptr::null_mut(),
-                        OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if !h.is_null() && h as isize != INVALID_HANDLE_VALUE {
-                    unsafe { CloseHandle(h) };
-                }
+                signal_event(&state.stop_event);
+                state.stop_active_kernel();
                 0
             }
             SERVICE_CONTROL_INTERROGATE => 0,
-            _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
+            _ => 120,
         }
     }
 
@@ -971,7 +1461,7 @@ mod platform {
 
         run_pipe_server(cfg, state);
 
-        state.kill_active_kernel();
+        state.stop_active_kernel();
         state.report_status(SERVICE_STOPPED, 0, 0);
     }
 
@@ -999,9 +1489,9 @@ mod platform {
         let raw = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                4,
+                8,
                 64 * 1024,
                 64 * 1024,
                 0,
@@ -1014,6 +1504,41 @@ mod platform {
         Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
+    fn connect_named_pipe_overlapped(pipe: &OwnedHandle, stop_event: &OwnedHandle) -> io::Result<bool> {
+        let connect_event = create_manual_event()?;
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: connect_event.as_raw_handle(),
+        };
+        let ok = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), &mut ov) };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_PIPE_CONNECTED) {
+            return Ok(true);
+        }
+        if err.raw_os_error() != Some(ERROR_IO_PENDING) {
+            return Err(err);
+        }
+        let handles = [connect_event.as_raw_handle(), stop_event.as_raw_handle()];
+        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+        if wait != WAIT_OBJECT_0 {
+            unsafe { CancelIoEx(pipe.as_raw_handle(), &mut ov) };
+            let mut dummy: u32 = 0;
+            unsafe { GetOverlappedResult(pipe.as_raw_handle(), &mut ov, &mut dummy, 1) };
+            return Ok(false);
+        }
+        let mut dummy: u32 = 0;
+        if unsafe { GetOverlappedResult(pipe.as_raw_handle(), &mut ov, &mut dummy, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+
     fn run_pipe_server(cfg: EditionConfig, state: &'static ServiceRuntimeState) {
         while !state.stop_requested.load(Ordering::Acquire) {
             let pipe = match create_restricted_pipe(cfg.pipe_name) {
@@ -1023,19 +1548,22 @@ mod platform {
                     continue;
                 }
             };
-            let connected = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), std::ptr::null_mut()) };
-            if connected == 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(ERROR_PIPE_CONNECTED) {
-                    continue;
-                }
+            match connect_named_pipe_overlapped(&pipe, &state.stop_event) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => continue,
             }
             if state.stop_requested.load(Ordering::Acquire) {
                 unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
                 break;
             }
+            let Ok(policy) = load_policy(&cfg) else {
+                unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
+                continue;
+            };
             let mut client_pid: u32 = 0;
-            let pid_ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) };
+            let pid_ok =
+                unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) };
             if pid_ok == 0 || client_pid == 0 || client_pid == std::process::id() {
                 unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
                 continue;
@@ -1048,37 +1576,34 @@ mod platform {
                 continue;
             }
             let client_proc = unsafe { OwnedHandle::from_raw_handle(client_proc_raw) };
+            let client_image = match query_process_image(&client_proc) {
+                Ok(path) => path,
+                Err(_) => {
+                    unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
+                    continue;
+                }
+            };
+            if verify_client_image_path(&client_image, &policy).is_err() {
+                unsafe { DisconnectNamedPipe(pipe.as_raw_handle()) };
+                continue;
+            }
+            let session_id = state.next_session_id.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
-                handle_client_connection(cfg, state, pipe, client_proc);
+                handle_client_connection(cfg, policy, state, session_id, pipe, client_proc);
             });
         }
     }
 
-    struct ManagedKernel {
-        child: Child,
-        _job: OwnedHandle,
-    }
-
-    impl ManagedKernel {
-        fn stop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    fn write_response(writer: &Arc<Mutex<File>>, response: &ServiceResponse) -> io::Result<()> {
+    fn write_response(pipe: &OverlappedPipe, response: &ServiceResponse) -> io::Result<()> {
         let line = encode_response_line(response).map_err(io::Error::other)?;
-        let mut guard = writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.write_all(line.as_bytes())?;
-        guard.flush()
+        pipe.write_all(line.as_bytes())
     }
 
     fn spawn_validated_kernel(
         launch: &ValidatedLaunch,
-        writer: Arc<Mutex<File>>,
+        pipe: Arc<OverlappedPipe>,
         state: &'static ServiceRuntimeState,
+        session_id: u64,
     ) -> io::Result<(ManagedKernel, u32)> {
         let job = create_kill_on_close_job()?;
         let mut command = Command::new(&launch.kernel);
@@ -1115,12 +1640,12 @@ mod platform {
         let pid = child.id();
         state.active_pid.store(pid, Ordering::Release);
         if let Some(stdout) = child.stdout.take() {
-            let w = Arc::clone(&writer);
+            let p = Arc::clone(&pipe);
             std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
                     if write_response(
-                        &w,
+                        &p,
                         &ServiceResponse::Log {
                             stream: "stdout".to_string(),
                             line,
@@ -1134,12 +1659,12 @@ mod platform {
             });
         }
         if let Some(stderr) = child.stderr.take() {
-            let w = Arc::clone(&writer);
+            let p = Arc::clone(&pipe);
             std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
                     if write_response(
-                        &w,
+                        &p,
                         &ServiceResponse::Log {
                             stream: "stderr".to_string(),
                             line,
@@ -1152,55 +1677,63 @@ mod platform {
                 }
             });
         }
-        Ok((ManagedKernel { child, _job: job }, pid))
+        Ok((
+            ManagedKernel {
+                child,
+                job: Some(job),
+                session_id,
+                pid,
+            },
+            pid,
+        ))
     }
 
     fn handle_client_connection(
         cfg: EditionConfig,
+        policy: TrustedServicePolicy,
         state: &'static ServiceRuntimeState,
-        pipe: OwnedHandle,
+        session_id: u64,
+        pipe_handle: OwnedHandle,
         client_proc: OwnedHandle,
     ) {
-        let pipe_file = File::from(pipe);
-        let Ok(write_file) = pipe_file.try_clone() else {
+        let pipe = Arc::new(OverlappedPipe::new(pipe_handle));
+        let Ok(cancel_event) = create_manual_event() else {
             return;
         };
-        let writer = Arc::new(Mutex::new(write_file));
-        let mut reader = BufReader::new(pipe_file);
-        let active_kernel: Arc<Mutex<Option<ManagedKernel>>> = Arc::new(Mutex::new(None));
+        let cancel_event = Arc::new(cancel_event);
         let session_done = Arc::new(AtomicBool::new(false));
 
-        // Watch client process exit so a crashed UI never leaves an elevated kernel running.
-        let watcher_kernel = Arc::clone(&active_kernel);
-        let watcher_done = Arc::clone(&session_done);
+        // Watch client process exit and service stop so a crashed UI never leaves an elevated kernel.
+        let watch_done = Arc::clone(&session_done);
+        let watch_cancel = Arc::clone(&cancel_event);
         std::thread::spawn(move || {
-            unsafe { WaitForSingleObject(client_proc.as_raw_handle(), u32::MAX) };
-            if !watcher_done.load(Ordering::Acquire) {
-                if let Ok(mut guard) = watcher_kernel.lock() {
-                    if let Some(mut kernel) = guard.take() {
-                        kernel.stop();
-                    }
-                }
-                state.active_pid.store(0, Ordering::Release);
+            let handles = [
+                client_proc.as_raw_handle(),
+                watch_cancel.as_raw_handle(),
+                state.stop_event.as_raw_handle(),
+            ];
+            let wait = unsafe { WaitForMultipleObjects(3, handles.as_ptr(), 0, u32::MAX) };
+            if wait == WAIT_OBJECT_0 && !watch_done.load(Ordering::Acquire) {
+                signal_event(&watch_cancel);
+                state.stop_if_owned(session_id);
+            } else if wait == WAIT_OBJECT_0 + 2 {
+                signal_event(&watch_cancel);
             }
         });
 
-        let mut line = String::new();
+        let mut reader = OverlappedLineReader::new(Arc::clone(&pipe));
         loop {
-            line.clear();
-            let read_res = (&mut reader)
-                .take((MAX_IPC_LINE_BYTES + 1) as u64)
-                .read_line(&mut line);
-            let Ok(n) = read_res else {
-                break;
+            let line = match reader.read_line(Some(cancel_event.as_raw_handle())) {
+                Ok(Some(line)) => line,
+                Ok(None) | Err(_) => break,
             };
-            if n == 0 || state.stop_requested.load(Ordering::Acquire) {
+            if state.stop_requested.load(Ordering::Acquire) {
                 break;
             }
             let req = match decode_request_line(&line) {
                 Ok(req) => req,
                 Err(message) => {
-                    let _ = write_response(&writer, &ServiceResponse::Error { message });
+                    let _ = write_response(&pipe, &ServiceResponse::Error { message });
                     continue;
                 }
             };
@@ -1208,7 +1741,7 @@ mod platform {
                 ServiceRequest::Ping => {
                     let pid = state.active_pid.load(Ordering::Acquire);
                     let _ = write_response(
-                        &writer,
+                        &pipe,
                         &ServiceResponse::Pong {
                             version: expected_version().to_string(),
                             edition: cfg.edition.as_str().to_string(),
@@ -1220,7 +1753,7 @@ mod platform {
                 ServiceRequest::Status => {
                     let pid = state.active_pid.load(Ordering::Acquire);
                     let _ = write_response(
-                        &writer,
+                        &pipe,
                         &ServiceResponse::Status {
                             running: pid != 0,
                             pid: (pid != 0).then_some(pid),
@@ -1229,13 +1762,8 @@ mod platform {
                     );
                 }
                 ServiceRequest::Stop => {
-                    if let Ok(mut guard) = active_kernel.lock() {
-                        if let Some(mut kernel) = guard.take() {
-                            kernel.stop();
-                        }
-                    }
-                    state.active_pid.store(0, Ordering::Release);
-                    let _ = write_response(&writer, &ServiceResponse::Stopped);
+                    state.stop_if_owned(session_id);
+                    let _ = write_response(&pipe, &ServiceResponse::Stopped);
                 }
                 ServiceRequest::Launch {
                     kernel,
@@ -1244,64 +1772,62 @@ mod platform {
                     engine,
                     tun,
                 } => {
-                    if let Ok(mut guard) = active_kernel.lock() {
-                        if let Some(mut prev) = guard.take() {
-                            prev.stop();
-                        }
-                    }
-                    state.active_pid.store(0, Ordering::Release);
-                    let validated = match validate_launch_paths(
-                        &kernel,
-                        &home,
-                        &config,
-                        &engine,
-                        tun,
-                        Some(cfg.edition),
+                    let validated = match validate_launch_paths_with_policy(
+                        &kernel, &home, &config, &engine, tun, &policy,
                     ) {
                         Ok(v) => v,
                         Err(message) => {
-                            let _ = write_response(&writer, &ServiceResponse::Error { message });
+                            let _ = write_response(&pipe, &ServiceResponse::Error { message });
                             continue;
                         }
                     };
-                    match spawn_validated_kernel(&validated, Arc::clone(&writer), state) {
+                    // Atomically stop & await any previous service-hosted kernel before spawning.
+                    state.stop_active_kernel();
+                    match spawn_validated_kernel(&validated, Arc::clone(&pipe), state, session_id) {
                         Ok((managed, pid)) => {
-                            if let Ok(mut guard) = active_kernel.lock() {
+                            {
+                                let mut guard = state
+                                    .active_kernel
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner());
                                 *guard = Some(managed);
                             }
-                            let _ = write_response(&writer, &ServiceResponse::Started { pid });
-                            let exit_kernel = Arc::clone(&active_kernel);
-                            let exit_writer = Arc::clone(&writer);
+                            let _ = write_response(&pipe, &ServiceResponse::Started { pid });
+                            let exit_pipe = Arc::clone(&pipe);
                             let exit_done = Arc::clone(&session_done);
                             std::thread::spawn(move || {
                                 loop {
                                     if exit_done.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    let exited = if let Ok(mut guard) = exit_kernel.lock() {
+                                    let exited = {
+                                        let mut guard = state
+                                            .active_kernel
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner());
                                         match guard.as_mut() {
-                                            Some(k) if k.child.id() == pid => match k.child.try_wait() {
-                                                Ok(Some(st)) => {
-                                                    guard.take();
-                                                    Some(st.code())
+                                            Some(k) if k.session_id == session_id && k.pid == pid => {
+                                                match k.child.try_wait() {
+                                                    Ok(Some(st)) => {
+                                                        guard.take();
+                                                        Some(st.code())
+                                                    }
+                                                    Ok(None) => None,
+                                                    Err(_) => {
+                                                        guard.take();
+                                                        Some(None)
+                                                    }
                                                 }
-                                                Ok(None) => None,
-                                                Err(_) => {
-                                                    guard.take();
-                                                    Some(None)
-                                                }
-                                            },
+                                            }
                                             _ => break,
                                         }
-                                    } else {
-                                        break;
                                     };
                                     if let Some(code) = exited {
                                         if state.active_pid.load(Ordering::Acquire) == pid {
                                             state.active_pid.store(0, Ordering::Release);
                                         }
                                         let _ = write_response(
-                                            &exit_writer,
+                                            &exit_pipe,
                                             &ServiceResponse::Exited { code },
                                         );
                                         break;
@@ -1312,7 +1838,7 @@ mod platform {
                         }
                         Err(error) => {
                             let _ = write_response(
-                                &writer,
+                                &pipe,
                                 &ServiceResponse::Error {
                                     message: format!("启动内核失败: {error}"),
                                 },
@@ -1324,12 +1850,9 @@ mod platform {
         }
 
         session_done.store(true, Ordering::Release);
-        if let Ok(mut guard) = active_kernel.lock() {
-            if let Some(mut kernel) = guard.take() {
-                kernel.stop();
-            }
-        }
-        state.active_pid.store(0, Ordering::Release);
+        signal_event(&cancel_event);
+        state.stop_if_owned(session_id);
+        unsafe { DisconnectNamedPipe(pipe.raw()) };
     }
 
     // ─────────────── SCM Management (Install / Repair / Uninstall / Restart) ───────────────
@@ -1361,14 +1884,31 @@ mod platform {
         Ok(())
     }
 
-    fn install_or_repair_elevated(cfg: EditionConfig) -> io::Result<()> {
+    fn install_or_repair_elevated(
+        cfg: EditionConfig,
+        install_ctx: Option<ServiceInstallContext>,
+    ) -> io::Result<()> {
         let program_data = program_data_root();
         let install_dir = cfg.install_dir(&program_data);
         let target_exe = cfg.service_exe_path(&program_data);
         let version_file = cfg.version_marker_path(&program_data);
-        let current_exe = std::env::current_exe()?;
+        let policy_file = cfg.policy_path(&program_data);
+        let current_exe = std::env::current_exe()?.canonicalize()?;
 
-        let scm_raw = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
+        let ctx = match install_ctx {
+            Some(c) => c,
+            None => discover_default_install_context(&cfg).map_err(io::Error::other)?,
+        };
+        let allowed_client_exe = ctx
+            .client_exe
+            .canonicalize()
+            .unwrap_or_else(|_| current_exe.clone());
+        if has_reparse_or_symlink(&allowed_client_exe).map_err(io::Error::other)? {
+            return Err(io::Error::other("客户端程序路径包含非法重解析点"));
+        }
+
+        let scm_raw =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
         if scm_raw.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1389,6 +1929,56 @@ mod platform {
         if current_exe.canonicalize().ok() != target_exe.canonicalize().ok() {
             std::fs::copy(&current_exe, &target_exe)?;
         }
+
+        // For Rust edition, copy billow-kernel.exe into the admin-ACL service directory.
+        let (rust_kernel_exe, rust_kernel_source) = if cfg.edition == Engine::Rust {
+            let src = ctx.rust_kernel_source.or_else(|| {
+                allowed_client_exe
+                    .parent()
+                    .map(|p| p.join("runtime").join("billow-kernel.exe"))
+                    .filter(|p| p.is_file())
+            });
+            if let Some(source) = src {
+                if has_reparse_or_symlink(&source).map_err(io::Error::other)? {
+                    return Err(io::Error::other("Billow Rust 内核路径包含非法重解析点"));
+                }
+                let canonical_src = source.canonicalize()?;
+                let pinned = cfg.pinned_rust_kernel_path(&program_data);
+                if let Some(parent) = pinned.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if canonical_src != pinned.canonicalize().unwrap_or_default() {
+                    std::fs::copy(&canonical_src, &pinned)?;
+                }
+                (Some(pinned.canonicalize().unwrap_or(pinned)), Some(canonical_src))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let policy = TrustedServicePolicy {
+            edition: cfg.edition.as_str().to_string(),
+            allowed_client_exe,
+            mihomo_kernels_root: ctx
+                .mihomo_kernels_root
+                .map(|p| p.canonicalize().unwrap_or(p)),
+            rust_kernel_exe,
+            rust_kernel_source,
+            allowed_config_roots: ctx
+                .allowed_config_roots
+                .into_iter()
+                .map(|p| p.canonicalize().unwrap_or(p))
+                .collect(),
+            allowed_home_roots: ctx
+                .allowed_home_roots
+                .into_iter()
+                .map(|p| p.canonicalize().unwrap_or(p))
+                .collect(),
+        };
+        let policy_json = serde_json::to_vec_pretty(&policy).map_err(io::Error::other)?;
+        std::fs::write(&policy_file, policy_json)?;
         std::fs::write(&version_file, expected_version())?;
         let _ = apply_restricted_dir_acl(&install_dir);
 
@@ -1463,7 +2053,8 @@ mod platform {
     fn uninstall_elevated(cfg: EditionConfig) -> io::Result<()> {
         let program_data = program_data_root();
         let install_dir = cfg.install_dir(&program_data);
-        let scm_raw = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
+        let scm_raw =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
         if scm_raw.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1484,7 +2075,8 @@ mod platform {
     }
 
     fn restart_elevated(cfg: EditionConfig) -> io::Result<()> {
-        let scm_raw = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        let scm_raw =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
         if scm_raw.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -1512,11 +2104,14 @@ mod platform {
         Ok(())
     }
 
-    fn run_uac_action(flag: &str) -> Result<(), String> {
+    fn run_uac_action(
+        flag: &str,
+        install_ctx: Option<&ServiceInstallContext>,
+    ) -> Result<(), String> {
         let cfg = EditionConfig::current();
         if crate::elevation::is_admin() {
             let res = match flag {
-                FLAG_INSTALL | FLAG_REPAIR => install_or_repair_elevated(cfg),
+                FLAG_INSTALL | FLAG_REPAIR => install_or_repair_elevated(cfg, install_ctx.cloned()),
                 FLAG_UNINSTALL => uninstall_elevated(cfg),
                 FLAG_RESTART => restart_elevated(cfg),
                 _ => Err(io::Error::other("未知的服务操作")),
@@ -1524,8 +2119,21 @@ mod platform {
             return res.map_err(|err| err.to_string());
         }
         let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+        let mut temp_policy_file: Option<tempfile::NamedTempFile> = None;
+        let arg_string = if let Some(ctx) = install_ctx {
+            let mut tf = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+            let bytes = serde_json::to_vec(ctx).map_err(|e| e.to_string())?;
+            tf.write_all(&bytes).map_err(|e| e.to_string())?;
+            tf.flush().map_err(|e| e.to_string())?;
+            let path_str = tf.path().display().to_string();
+            temp_policy_file = Some(tf);
+            format!("{flag} {FLAG_POLICY_SOURCE} \"{path_str}\"")
+        } else {
+            flag.to_string()
+        };
+
         let file = wide_path(&exe);
-        let args = wide(flag);
+        let args = wide(&arg_string);
         let verb = wide("runas");
         let mut info: ShellExecuteInfoW = unsafe { std::mem::zeroed() };
         info.size = std::mem::size_of::<ShellExecuteInfoW>() as u32;
@@ -1543,16 +2151,19 @@ mod platform {
             error
         };
         if let Some(error) = err {
+            drop(temp_policy_file);
             if error.raw_os_error() == Some(ERROR_CANCELLED) {
                 return Err(i18n::tr(Key::WinServiceUacCancelled).to_string());
             }
             return Err(error.to_string());
         }
         if info.process.is_null() {
+            drop(temp_policy_file);
             return Err("系统未返回授权进程".to_string());
         }
         let process = unsafe { OwnedHandle::from_raw_handle(info.process) };
         let wait = unsafe { WaitForSingleObject(process.as_raw_handle(), 30_000) };
+        drop(temp_policy_file);
         if wait != WAIT_OBJECT_0 {
             return Err("服务操作超时".to_string());
         }
@@ -1564,7 +2175,7 @@ mod platform {
         Ok(())
     }
 
-    fn connect_pipe(pipe_name: &str, timeout_ms: u32) -> io::Result<File> {
+    fn connect_pipe_overlapped(pipe_name: &str, timeout_ms: u32) -> io::Result<Arc<OverlappedPipe>> {
         let pipe_w = wide(pipe_name);
         let _ = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), timeout_ms) };
         let raw = unsafe {
@@ -1574,24 +2185,27 @@ mod platform {
                 0,
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
         };
         if raw.is_null() || raw as isize == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(unsafe { File::from_raw_handle(raw) })
+        Ok(Arc::new(OverlappedPipe::new(unsafe {
+            OwnedHandle::from_raw_handle(raw)
+        })))
     }
 
     fn ping_service(cfg: &EditionConfig) -> Result<(String, Option<u32>), String> {
-        let mut pipe = connect_pipe(cfg.pipe_name, 500).map_err(|err| err.to_string())?;
-        let req = serde_json::to_string(&ServiceRequest::Ping).map_err(|e| e.to_string())? + "\n";
+        let pipe = connect_pipe_overlapped(cfg.pipe_name, 500).map_err(|err| err.to_string())?;
+        let req =
+            serde_json::to_string(&ServiceRequest::Ping).map_err(|e| e.to_string())? + "\n";
         pipe.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        pipe.flush().map_err(|e| e.to_string())?;
-        let mut reader = BufReader::new(pipe);
-        let mut line = String::new();
-        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let mut reader = OverlappedLineReader::new(Arc::clone(&pipe));
+        let Some(line) = reader.read_line(None).map_err(|e| e.to_string())? else {
+            return Err("服务连接提前关闭".to_string());
+        };
         match serde_json::from_str::<ServiceResponse>(line.trim())
             .map_err(|e| format!("服务响应无效: {e}"))?
         {
@@ -1602,7 +2216,8 @@ mod platform {
     }
 
     fn query_scm_info(cfg: &EditionConfig) -> (bool, bool, Option<String>) {
-        let scm_raw = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+        let scm_raw =
+            unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
         if scm_raw.is_null() {
             return (false, false, None);
         }
@@ -1625,7 +2240,9 @@ mod platform {
 
         let mut needed: u32 = 0;
         unsafe { QueryServiceConfigW(svc.0, std::ptr::null_mut(), 0, &mut needed) };
-        let bin_path = if needed > 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER) {
+        let bin_path = if needed > 0
+            && io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER)
+        {
             let mut buf = vec![0u8; needed as usize];
             if unsafe { QueryServiceConfigW(svc.0, buf.as_mut_ptr(), needed, &mut needed) } != 0 {
                 let header = unsafe { &*(buf.as_ptr() as *const QueryServiceConfigWHeader) };
@@ -1647,6 +2264,13 @@ mod platform {
         let bin_matches = bin_path
             .as_deref()
             .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected_cmd.trim()));
+        let policy_valid = match load_policy(&cfg) {
+            Ok(policy) => std::env::current_exe()
+                .ok()
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|exe| paths_equal(&exe, &policy.allowed_client_exe)),
+            Err(_) => false,
+        };
         let marker_version = std::fs::read_to_string(cfg.version_marker_path(&program_data))
             .ok()
             .map(|s| s.trim().to_string())
@@ -1666,6 +2290,7 @@ mod platform {
             installed,
             scm_running,
             bin_matches,
+            policy_valid,
             installed_version.as_deref(),
             expected_version(),
         );
@@ -1684,23 +2309,42 @@ mod platform {
     }
 
     pub fn install() -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_INSTALL)?;
+        let cfg = EditionConfig::current();
+        let ctx = discover_default_install_context(&cfg)?;
+        install_with_context(&ctx)
+    }
+
+    pub fn install_with_context(context: &ServiceInstallContext) -> Result<WinServiceStatus, String> {
+        run_uac_action(FLAG_INSTALL, Some(context))?;
         Ok(status())
     }
 
     pub fn repair() -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_REPAIR)?;
+        let cfg = EditionConfig::current();
+        let ctx = discover_default_install_context(&cfg)?;
+        repair_with_context(&ctx)
+    }
+
+    pub fn repair_with_context(context: &ServiceInstallContext) -> Result<WinServiceStatus, String> {
+        run_uac_action(FLAG_REPAIR, Some(context))?;
         Ok(status())
     }
 
     pub fn restart() -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_RESTART)?;
+        run_uac_action(FLAG_RESTART, None)?;
         Ok(status())
     }
 
     pub fn uninstall() -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_UNINSTALL)?;
+        run_uac_action(FLAG_UNINSTALL, None)?;
         Ok(status())
+    }
+
+    fn parse_policy_source_arg(args: &[String]) -> Option<ServiceInstallContext> {
+        let idx = args.iter().position(|a| a == FLAG_POLICY_SOURCE)?;
+        let path = args.get(idx + 1)?;
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
     }
 
     /// Dispatches Windows service CLI flags before Tauri initializes.
@@ -1729,7 +2373,12 @@ mod platform {
             }
             FLAG_INSTALL | FLAG_REPAIR => {
                 crate::shutdown::configure_helper_process();
-                let code = if install_or_repair_elevated(cfg).is_ok() { 0 } else { 1 };
+                let ctx = parse_policy_source_arg(&args);
+                let code = if install_or_repair_elevated(cfg, ctx).is_ok() {
+                    0
+                } else {
+                    1
+                };
                 std::process::exit(code);
             }
             FLAG_UNINSTALL => {
@@ -1749,24 +2398,26 @@ mod platform {
     // ─────────────── Client Session for ProcessRuntime::launch ───────────────
 
     pub struct WinServiceSession {
-        writer: Option<File>,
+        pipe: Option<Arc<OverlappedPipe>>,
+        reader: Option<OverlappedLineReader>,
         log_read: Option<File>,
         running: Arc<AtomicBool>,
-        reader_started: bool,
-        raw_reader: Option<BufReader<File>>,
+        cancel_event: Arc<OwnedHandle>,
+        stopped_signal: Arc<(Mutex<bool>, Condvar)>,
     }
 
     impl WinServiceSession {
         pub fn try_connect() -> Result<Self, String> {
             let cfg = EditionConfig::current();
-            let mut pipe = connect_pipe(cfg.pipe_name, 800).map_err(|err| err.to_string())?;
-            let req = serde_json::to_string(&ServiceRequest::Ping).map_err(|e| e.to_string())? + "\n";
+            let pipe =
+                connect_pipe_overlapped(cfg.pipe_name, 800).map_err(|err| err.to_string())?;
+            let req =
+                serde_json::to_string(&ServiceRequest::Ping).map_err(|e| e.to_string())? + "\n";
             pipe.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-            pipe.flush().map_err(|e| e.to_string())?;
-            let read_clone = pipe.try_clone().map_err(|e| e.to_string())?;
-            let mut reader = BufReader::new(read_clone);
-            let mut line = String::new();
-            reader.read_line(&mut line).map_err(|e| e.to_string())?;
+            let mut reader = OverlappedLineReader::new(Arc::clone(&pipe));
+            let Some(line) = reader.read_line(None).map_err(|e| e.to_string())? else {
+                return Err("后台服务连接意外关闭".to_string());
+            };
             match serde_json::from_str::<ServiceResponse>(line.trim())
                 .map_err(|e| format!("服务响应无效: {e}"))?
             {
@@ -1777,12 +2428,14 @@ mod platform {
                             expected_version()
                         ));
                     }
+                    let cancel_event = create_manual_event().map_err(|e| e.to_string())?;
                     Ok(Self {
-                        writer: Some(pipe),
+                        pipe: Some(pipe),
+                        reader: Some(reader),
                         log_read: None,
                         running: Arc::new(AtomicBool::new(false)),
-                        reader_started: false,
-                        raw_reader: Some(reader),
+                        cancel_event: Arc::new(cancel_event),
+                        stopped_signal: Arc::new((Mutex::new(false), Condvar::new())),
                     })
                 }
                 ServiceResponse::Error { message } => Err(message),
@@ -1806,25 +2459,20 @@ mod platform {
                 tun,
             };
             let encoded = serde_json::to_string(&req).map_err(io::Error::other)? + "\n";
-            let writer = self
-                .writer
-                .as_mut()
+            let pipe = self
+                .pipe
+                .as_ref()
                 .ok_or_else(|| io::Error::other("后台服务通道已关闭"))?;
-            writer.write_all(encoded.as_bytes())?;
-            writer.flush()?;
+            pipe.write_all(encoded.as_bytes())?;
 
-            // Wait for Started / Error synchronously before pumping logs.
             let mut reader = self
-                .raw_reader
+                .reader
                 .take()
                 .ok_or_else(|| io::Error::other("后台服务读端不可用"))?;
-            let mut line = String::new();
             loop {
-                line.clear();
-                let n = reader.read_line(&mut line)?;
-                if n == 0 {
+                let Some(line) = reader.read_line(None)? else {
                     return Err(io::Error::other("后台服务连接意外中断"));
-                }
+                };
                 match serde_json::from_str::<ServiceResponse>(line.trim())
                     .map_err(|e| io::Error::other(format!("后台服务响应异常: {e}")))?
                 {
@@ -1843,37 +2491,43 @@ mod platform {
             let mut log_write = unsafe { File::from_raw_handle(write_h) };
             self.log_read = Some(log_read);
             self.running.store(true, Ordering::Release);
-            self.reader_started = true;
 
             let running_flag = Arc::clone(&self.running);
+            let cancel_h = Arc::clone(&self.cancel_event);
+            let stopped_sig = Arc::clone(&self.stopped_signal);
             std::thread::spawn(move || {
-                let mut line = String::new();
                 loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => match serde_json::from_str::<ServiceResponse>(line.trim()) {
-                            Ok(ServiceResponse::Log { line: text, .. }) => {
-                                if writeln!(log_write, "{text}").is_err() {
+                    match reader.read_line(Some(cancel_h.as_raw_handle())) {
+                        Ok(Some(line)) => {
+                            match serde_json::from_str::<ServiceResponse>(line.trim()) {
+                                Ok(ServiceResponse::Log { line: text, .. }) => {
+                                    if writeln!(log_write, "{text}").is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ServiceResponse::Exited { .. })
+                                | Ok(ServiceResponse::Stopped) => {
                                     break;
                                 }
+                                Ok(ServiceResponse::Error { message }) => {
+                                    let _ = writeln!(
+                                        log_write,
+                                        "{}",
+                                        serde_json::json!({"type": "error", "payload": message})
+                                    );
+                                    break;
+                                }
+                                _ => {}
                             }
-                            Ok(ServiceResponse::Exited { .. }) | Ok(ServiceResponse::Stopped) => {
-                                break;
-                            }
-                            Ok(ServiceResponse::Error { message }) => {
-                                let _ = writeln!(
-                                    log_write,
-                                    "{}",
-                                    serde_json::json!({"type": "error", "payload": message})
-                                );
-                                break;
-                            }
-                            _ => {}
-                        },
+                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
                 running_flag.store(false, Ordering::Release);
+                let (lock, cv) = &*stopped_sig;
+                let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+                *done = true;
+                cv.notify_all();
             });
             Ok(())
         }
@@ -1887,12 +2541,22 @@ mod platform {
         }
 
         pub fn stop(&mut self) {
-            if let Some(mut writer) = self.writer.take() {
+            let was_running = self.running.load(Ordering::Acquire);
+            if let Some(pipe) = self.pipe.as_ref() {
                 if let Ok(encoded) = serde_json::to_string(&ServiceRequest::Stop) {
-                    let _ = writeln!(writer, "{encoded}");
-                    let _ = writer.flush();
+                    let msg = format!("{encoded}\n");
+                    let _ = pipe.write_all(msg.as_bytes());
                 }
             }
+            if was_running {
+                let (lock, cv) = &*self.stopped_signal;
+                let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                if !*guard {
+                    let _ = cv.wait_timeout(guard, Duration::from_secs(5));
+                }
+            }
+            signal_event(&self.cancel_event);
+            self.pipe.take();
             self.running.store(false, Ordering::Release);
         }
     }
@@ -1906,7 +2570,8 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 pub use platform::{
-    WinServiceSession, install, repair, restart, run_service_if_requested, status, uninstall,
+    WinServiceSession, install, install_with_context, repair, repair_with_context, restart,
+    run_service_if_requested, status, uninstall,
 };
 
 #[cfg(test)]
@@ -1933,28 +2598,36 @@ mod tests {
             rust.service_exe_path(root),
             PathBuf::from("/ProgramData/Billow-Rust/service/billow-service.exe")
         );
+        assert_eq!(
+            rust.pinned_rust_kernel_path(root),
+            PathBuf::from("/ProgramData/Billow-Rust/service/runtime/billow-kernel.exe")
+        );
     }
 
     #[test]
-    fn service_state_classification_detects_version_drift_and_misconfigured_binary() {
+    fn service_state_classification_detects_version_policy_and_binary_drift() {
         assert_eq!(
-            classify_service_state(false, false, false, None, "0.1.72"),
+            classify_service_state(false, false, false, false, None, "0.1.72"),
             ServiceState::NotInstalled
         );
         assert_eq!(
-            classify_service_state(true, true, true, Some("0.1.72"), "0.1.72"),
+            classify_service_state(true, true, true, true, Some("0.1.72"), "0.1.72"),
             ServiceState::Running
         );
         assert_eq!(
-            classify_service_state(true, false, true, Some("0.1.72"), "0.1.72"),
+            classify_service_state(true, false, true, true, Some("0.1.72"), "0.1.72"),
             ServiceState::Stopped
         );
         assert_eq!(
-            classify_service_state(true, true, true, Some("0.1.71"), "0.1.72"),
+            classify_service_state(true, true, true, false, Some("0.1.72"), "0.1.72"),
             ServiceState::NeedsRepair
         );
         assert_eq!(
-            classify_service_state(true, true, false, Some("0.1.72"), "0.1.72"),
+            classify_service_state(true, true, true, true, Some("0.1.71"), "0.1.72"),
+            ServiceState::NeedsRepair
+        );
+        assert_eq!(
+            classify_service_state(true, true, false, true, Some("0.1.72"), "0.1.72"),
             ServiceState::NeedsRepair
         );
     }
@@ -1991,90 +2664,200 @@ mod tests {
     }
 
     #[test]
-    fn whitelist_accepts_only_verified_kernel_and_yaml_paths_without_symlinks() {
+    fn anchored_policy_blocks_untrusted_roots_spoofed_clients_and_ancestor_symlinks() {
         let dir = tempfile::tempdir().unwrap();
+        // Canonicalize the OS temp root (macOS `/var` -> `/private/var`) so full-ancestor
+        // symlink checking operates on clean physical paths just like Windows `%ProgramData%`.
+        let root = dir.path().canonicalize().unwrap();
         let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let mihomo_dir = dir.path().join("kernels").join("files").join(hash);
-        let rust_dir = dir.path().join("runtime");
-        let home_dir = dir.path().join("home");
-        std::fs::create_dir_all(&mihomo_dir).unwrap();
-        std::fs::create_dir_all(&rust_dir).unwrap();
-        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let client_exe = root.join("app").join("Billow.exe");
+        let attacker_exe = root.join("evil").join("attacker.exe");
+        let trusted_kernels = root.join("appdata").join("kernels");
+        let mihomo_dir = trusted_kernels.join("files").join(hash);
+        let untrusted_mihomo = root.join("temp").join("kernels").join("files").join(hash);
+        let pinned_rust_dir = root.join("programdata").join("service").join("runtime");
+        let app_rust_dir = root.join("app").join("runtime");
+        let untrusted_rust_dir = root.join("temp").join("runtime");
+        let profiles_dir = root.join("appdata").join("profiles");
+        let home_dir = root.join("home");
+        let untrusted_dir = root.join("temp");
+
+        for p in [
+            client_exe.parent().unwrap(),
+            attacker_exe.parent().unwrap(),
+            &mihomo_dir,
+            &untrusted_mihomo,
+            &pinned_rust_dir,
+            &app_rust_dir,
+            &untrusted_rust_dir,
+            &profiles_dir,
+            &home_dir,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
 
         let mihomo_exe = mihomo_dir.join("core.exe");
-        let rust_exe = rust_dir.join("billow-kernel.exe");
-        let fake_exe = dir.path().join("cmd.exe");
-        let cfg_yaml = home_dir.join("runtime-1.yaml");
-        let cfg_bad = home_dir.join("runtime-1.txt");
-        std::fs::write(&mihomo_exe, b"bin").unwrap();
-        std::fs::write(&rust_exe, b"bin").unwrap();
-        std::fs::write(&fake_exe, b"bin").unwrap();
-        std::fs::write(&cfg_yaml, b"mixed-port: 7890\n").unwrap();
-        std::fs::write(&cfg_bad, b"mixed-port: 7890\n").unwrap();
+        let fake_mihomo_exe = untrusted_mihomo.join("core.exe");
+        let pinned_rust_exe = pinned_rust_dir.join("billow-kernel.exe");
+        let app_rust_exe = app_rust_dir.join("billow-kernel.exe");
+        let fake_rust_exe = untrusted_rust_dir.join("billow-kernel.exe");
+        let cfg_yaml = profiles_dir.join("runtime-1.yaml");
+        let untrusted_yaml = untrusted_dir.join("evil.yaml");
+        let cfg_bad = profiles_dir.join("runtime-1.txt");
 
-        let ok_mihomo = validate_launch_paths(
+        for f in [
+            &client_exe,
+            &attacker_exe,
+            &mihomo_exe,
+            &fake_mihomo_exe,
+            &pinned_rust_exe,
+            &app_rust_exe,
+            &fake_rust_exe,
+            &cfg_yaml,
+            &untrusted_yaml,
+            &cfg_bad,
+        ] {
+            std::fs::write(f, b"data").unwrap();
+        }
+
+        let mihomo_policy = TrustedServicePolicy {
+            edition: "mihomo".into(),
+            allowed_client_exe: client_exe.clone(),
+            mihomo_kernels_root: Some(trusted_kernels.clone()),
+            rust_kernel_exe: None,
+            rust_kernel_source: None,
+            allowed_config_roots: vec![profiles_dir.clone()],
+            allowed_home_roots: vec![home_dir.clone()],
+        };
+        let rust_policy = TrustedServicePolicy {
+            edition: "rust".into(),
+            allowed_client_exe: client_exe.clone(),
+            mihomo_kernels_root: None,
+            rust_kernel_exe: Some(pinned_rust_exe.clone()),
+            rust_kernel_source: Some(app_rust_exe.clone()),
+            allowed_config_roots: vec![profiles_dir.clone()],
+            allowed_home_roots: vec![home_dir.clone()],
+        };
+
+        // Client process identity verification.
+        assert!(verify_client_image_path(&client_exe, &mihomo_policy).is_ok());
+        assert!(verify_client_image_path(&attacker_exe, &mihomo_policy).is_err());
+
+        // Legitimate anchored Mihomo launch passes.
+        let ok_m = validate_launch_paths_with_policy(
             &mihomo_exe,
             &home_dir,
             &cfg_yaml,
             "mihomo",
             true,
-            Some(Engine::Mihomo),
+            &mihomo_policy,
         )
         .unwrap();
-        assert_eq!(ok_mihomo.engine, Engine::Mihomo);
+        assert_eq!(ok_m.kernel, mihomo_exe);
 
-        let ok_rust = validate_launch_paths(
-            &rust_exe,
-            &home_dir,
-            &cfg_yaml,
-            "rust",
-            true,
-            Some(Engine::Rust),
-        )
-        .unwrap();
-        assert_eq!(ok_rust.engine, Engine::Rust);
-
-        // Edition mismatch is rejected.
+        // Spoofed %TEMP%/kernels/files/<64hex>/core.exe is REJECTED.
         assert!(
-            validate_launch_paths(
-                &rust_exe,
+            validate_launch_paths_with_policy(
+                &fake_mihomo_exe,
                 &home_dir,
                 &cfg_yaml,
-                "rust",
+                "mihomo",
                 true,
-                Some(Engine::Mihomo)
+                &mihomo_policy,
             )
             .is_err()
         );
 
-        // Arbitrary executables are rejected.
+        // Legitimate Rust launch resolves to the admin-ACL pinned copy in ProgramData.
+        let ok_r = validate_launch_paths_with_policy(
+            &app_rust_exe,
+            &home_dir,
+            &cfg_yaml,
+            "rust",
+            true,
+            &rust_policy,
+        )
+        .unwrap();
+        assert_eq!(ok_r.kernel, pinned_rust_exe);
+
+        // Spoofed %TEMP%/runtime/billow-kernel.exe is REJECTED.
         assert!(
-            validate_launch_paths(&fake_exe, &home_dir, &cfg_yaml, "mihomo", true, None).is_err()
-        );
-        assert!(
-            validate_launch_paths(&fake_exe, &home_dir, &cfg_yaml, "rust", true, None).is_err()
+            validate_launch_paths_with_policy(
+                &fake_rust_exe,
+                &home_dir,
+                &cfg_yaml,
+                "rust",
+                true,
+                &rust_policy,
+            )
+            .is_err()
         );
 
-        // Non-yaml config is rejected.
+        // Untrusted config directory, non-yaml extension, and untrusted home dir are REJECTED.
         assert!(
-            validate_launch_paths(&mihomo_exe, &home_dir, &cfg_bad, "mihomo", true, None).is_err()
+            validate_launch_paths_with_policy(
+                &mihomo_exe,
+                &home_dir,
+                &untrusted_yaml,
+                "mihomo",
+                true,
+                &mihomo_policy,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_launch_paths_with_policy(
+                &mihomo_exe,
+                &home_dir,
+                &cfg_bad,
+                "mihomo",
+                true,
+                &mihomo_policy,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_launch_paths_with_policy(
+                &mihomo_exe,
+                &untrusted_dir,
+                &cfg_yaml,
+                "mihomo",
+                true,
+                &mihomo_policy,
+            )
+            .is_err()
         );
 
-        // Parent traversal is rejected.
-        let traversal = mihomo_dir.join("..").join(hash).join("core.exe");
+        // Edition mismatch is REJECTED.
         assert!(
-            validate_launch_paths(&traversal, &home_dir, &cfg_yaml, "mihomo", true, None).is_err()
+            validate_launch_paths_with_policy(
+                &app_rust_exe,
+                &home_dir,
+                &cfg_yaml,
+                "rust",
+                true,
+                &mihomo_policy,
+            )
+            .is_err()
         );
 
-        // Symlinked kernel is rejected on Unix.
+        // Full-ancestor symlink check rejects symlinked ancestors at any depth.
         #[cfg(unix)]
         {
-            let link_dir = dir.path().join("runtime_link");
-            std::fs::create_dir_all(&link_dir).unwrap();
-            let link = rust_dir.join("evil.yaml");
-            std::os::unix::fs::symlink(&cfg_yaml, &link).unwrap();
+            let sym_root = root.join("sym_appdata");
+            std::os::unix::fs::symlink(root.join("appdata"), &sym_root).unwrap();
+            let via_symlink = sym_root.join("kernels").join("files").join(hash).join("core.exe");
             assert!(
-                validate_launch_paths(&mihomo_exe, &home_dir, &link, "mihomo", true, None).is_err()
+                validate_launch_paths_with_policy(
+                    &via_symlink,
+                    &home_dir,
+                    &cfg_yaml,
+                    "mihomo",
+                    true,
+                    &mihomo_policy,
+                )
+                .is_err()
             );
         }
     }

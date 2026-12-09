@@ -5108,16 +5108,24 @@ pub extern "system" fn Java_app_billow_client_WifiSceneMonitor_nativeWifiSsidCha
     let perm = wifi_scene::PermissionState::from_str_lossy(&perm_text);
     let handle = ANDROID_APP.lock().ok().and_then(|slot| slot.clone());
     if let Some(app) = handle {
-        handle_observed_wifi_scene(&app, ssid_text.as_deref(), perm);
+        // Offload off Android's mainHandler thread so locking ProfileStore or
+        // toggling VPN never blocks the UI thread or causes ANRs.
+        tauri::async_runtime::spawn_blocking(move || {
+            handle_observed_wifi_scene(&app, ssid_text.as_deref(), perm);
+        });
     }
 }
 
 // ─────────────── Wi-Fi Scene, Auto-Sync & iOS Intents Runtime (R5/R6/R7) ───────────────
 
-struct WifiSceneStore {
-    machine: Mutex<wifi_scene::WifiSceneMachine>,
+struct WifiSceneRuntime {
+    machine: wifi_scene::WifiSceneMachine,
     #[allow(dead_code)]
-    debounce_scheduled: AtomicBool,
+    debounce_running: bool,
+}
+
+struct WifiSceneStore {
+    runtime: Mutex<WifiSceneRuntime>,
 }
 
 #[allow(dead_code)]
@@ -5131,6 +5139,42 @@ struct SyncStore {
 #[cfg(target_os = "ios")]
 static IOS_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
+#[allow(dead_code)]
+pub(crate) fn win_service_install_context(
+    app: &AppHandle,
+) -> Result<win_service::ServiceInstallContext, String> {
+    let client_exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+    let mut config_roots = Vec::new();
+    let mut home_roots = Vec::new();
+    if let Ok(dir) = profiles_dir(app) {
+        let canonical = dir.canonicalize().unwrap_or(dir);
+        config_roots.push(canonical.clone());
+        home_roots.push(canonical);
+    }
+    if let Some(home) = kernel_home(app) {
+        home_roots.push(home.canonicalize().unwrap_or(home));
+    }
+    let mihomo_kernels_root = if Engine::packaged() == Some(Engine::Rust) {
+        None
+    } else {
+        kernel_dir(app).ok().map(|d| d.canonicalize().unwrap_or(d))
+    };
+    let rust_kernel_source = if Engine::packaged() == Some(Engine::Mihomo) {
+        None
+    } else {
+        rust_kernel_path(app).map(|p| p.canonicalize().unwrap_or(p))
+    };
+    Ok(win_service::ServiceInstallContext {
+        client_exe,
+        mihomo_kernels_root,
+        rust_kernel_source,
+        allowed_config_roots: config_roots,
+        allowed_home_roots: home_roots,
+    })
+}
+
 fn prepare_wifi_scene(app: &tauri::App) {
     let settings = {
         let store = app.state::<Store>();
@@ -5138,8 +5182,10 @@ fn prepare_wifi_scene(app: &tauri::App) {
     };
     let enabled = settings.enabled;
     app.manage(WifiSceneStore {
-        machine: Mutex::new(wifi_scene::WifiSceneMachine::new(settings.clone())),
-        debounce_scheduled: AtomicBool::new(false),
+        runtime: Mutex::new(WifiSceneRuntime {
+            machine: wifi_scene::WifiSceneMachine::new(settings.clone()),
+            debounce_running: false,
+        }),
     });
     #[cfg(target_os = "android")]
     if enabled {
@@ -5152,7 +5198,16 @@ fn prepare_wifi_scene(app: &tauri::App) {
         }
         let handle = app.handle().clone();
         std::thread::spawn(move || {
-            let _ = wifi_scene::sync_ios_on_demand(&settings, None);
+            // Respect a prior manual disconnect on iOS: only clear stale rules
+            // when disabled/empty, or sync when the tunnel is already connected.
+            if !settings.enabled || settings.trusted_ssids.is_empty() {
+                let _ = wifi_scene::sync_ios_on_demand(&settings, None);
+            } else if ios_vpn::engine_states()
+                .ok()
+                .is_some_and(|rows| rows.iter().any(|row| row.connected))
+            {
+                let _ = wifi_scene::sync_ios_on_demand(&settings, None);
+            }
             let snapshot = with_profile(&handle, |session| session.book.snapshot());
             sync_ios_shortcuts_index(&snapshot);
         });
@@ -5183,12 +5238,12 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn wifi_scene_is_enabled(app: &AppHandle) -> bool {
     app.try_state::<WifiSceneStore>()
-        .is_some_and(|store| lock_mutex(&store.machine).enabled())
+        .is_some_and(|store| lock_mutex(&store.runtime).machine.enabled())
 }
 
 fn wifi_scene_needs_fast_poll(app: &AppHandle) -> bool {
     app.try_state::<WifiSceneStore>()
-        .is_some_and(|store| lock_mutex(&store.machine).has_pending_transition())
+        .is_some_and(|store| lock_mutex(&store.runtime).machine.has_pending_transition())
 }
 
 fn current_connection_and_mode(app: &AppHandle) -> (bool, String) {
@@ -5208,9 +5263,9 @@ fn note_wifi_scene_manual_override(app: &AppHandle) {
         return;
     };
     let status = {
-        let mut machine = lock_mutex(&store.machine);
-        machine.note_manual_override();
-        machine.status()
+        let mut rt = lock_mutex(&store.runtime);
+        rt.machine.note_manual_override();
+        rt.machine.status()
     };
     let _ = app.emit("wifi-scene-changed", status);
 }
@@ -5221,23 +5276,19 @@ pub(crate) fn wifi_scene_status_snapshot(app: &AppHandle) -> wifi_scene::WifiSce
         return wifi_scene::WifiSceneMachine::new(shell::WifiSceneSettings::default()).status();
     };
     let (probe_needed, current_enabled) = {
-        let machine = lock_mutex(&store.machine);
-        (machine.status().current_ssid.is_none(), machine.enabled())
+        let rt = lock_mutex(&store.runtime);
+        (rt.machine.status().current_ssid.is_none(), rt.machine.enabled())
     };
     if !cfg!(target_os = "ios") && (current_enabled || probe_needed) {
         let probe = wifi_scene::probe_wifi();
-        let (connected, mode) = current_connection_and_mode(app);
-        let mut machine = lock_mutex(&store.machine);
-        let _ = machine.observe(
-            probe.ssid.as_deref(),
-            probe.permission,
-            std::time::Instant::now(),
-            connected,
-            &mode,
-        );
-        return machine.status();
+        // Side-effect-free display refresh: never advances state transitions or
+        // discards WifiSceneEffect during a read-only status query.
+        let mut rt = lock_mutex(&store.runtime);
+        rt.machine
+            .record_probe_for_display(probe.ssid.as_deref(), probe.permission);
+        return rt.machine.status();
     }
-    lock_mutex(&store.machine).status()
+    lock_mutex(&store.runtime).machine.status()
 }
 
 #[allow(dead_code)]
@@ -5267,9 +5318,9 @@ pub(crate) fn update_wifi_scene_settings(
     let (connected, mode) = current_connection_and_mode(app);
     let (effect, status) = {
         let store = app.state::<WifiSceneStore>();
-        let mut machine = lock_mutex(&store.machine);
-        let effect = machine.update_settings(normalized, connected, &mode);
-        (effect, machine.status())
+        let mut rt = lock_mutex(&store.runtime);
+        let effect = rt.machine.update_settings(normalized, connected, &mode);
+        (effect, rt.machine.status())
     };
     apply_wifi_scene_effect(app, effect);
     let _ = app.emit("wifi-scene-changed", &status);
@@ -5297,39 +5348,69 @@ fn handle_observed_wifi_scene(
         return;
     };
     let (connected, mode) = current_connection_and_mode(app);
-    let (effect, status, needs_debounce) = {
-        let mut machine = lock_mutex(&store.machine);
-        let effect = machine.observe(
+    let (effect, status, should_spawn_debouncer) = {
+        let mut rt = lock_mutex(&store.runtime);
+        let effect = rt.machine.observe(
             ssid,
             permission,
             std::time::Instant::now(),
             connected,
             &mode,
         );
-        (effect, machine.status(), machine.has_pending_transition())
+        let spawn = if rt.machine.has_pending_transition() && !rt.debounce_running {
+            rt.debounce_running = true;
+            true
+        } else {
+            false
+        };
+        (effect, rt.machine.status(), spawn)
     };
     apply_wifi_scene_effect(app, effect);
     let _ = app.emit("wifi-scene-changed", &status);
 
-    // On event-driven platforms (Android), schedule one bounded wakeup after 3s
-    // so a pending debounce commits without an active polling loop.
-    if needs_debounce && !store.debounce_scheduled.swap(true, Ordering::AcqRel) {
+    // On event-driven platforms (Android), loop until every back-to-back SSID
+    // transition finishes its 3s debounce window; clear `debounce_running`
+    // under the machine lock only when no pending transition remains.
+    if should_spawn_debouncer {
         let handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(wifi_scene::DEFAULT_DEBOUNCE + std::time::Duration::from_millis(120));
-            if let Some(store) = handle.try_state::<WifiSceneStore>() {
-                store.debounce_scheduled.store(false, Ordering::Release);
-                if shutdown::suppress_background_work() {
-                    return;
+        std::thread::spawn(move || loop {
+            let Some(store) = handle.try_state::<WifiSceneStore>() else {
+                break;
+            };
+            if shutdown::suppress_background_work() {
+                lock_mutex(&store.runtime).debounce_running = false;
+                break;
+            }
+            let remaining = {
+                let mut rt = lock_mutex(&store.runtime);
+                match rt.machine.pending_debounce_remaining(std::time::Instant::now()) {
+                    None => {
+                        rt.debounce_running = false;
+                        break;
+                    }
+                    Some(rem) => rem,
                 }
-                let (connected, mode) = current_connection_and_mode(&handle);
-                let (effect, status) = {
-                    let mut machine = lock_mutex(&store.machine);
-                    let effect = machine.poll_debounce(std::time::Instant::now(), connected, &mode);
-                    (effect, machine.status())
-                };
-                apply_wifi_scene_effect(&handle, effect);
-                let _ = handle.emit("wifi-scene-changed", &status);
+            };
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining + std::time::Duration::from_millis(50));
+                continue;
+            }
+            let (connected, mode) = current_connection_and_mode(&handle);
+            let (effect, status, keep_looping) = {
+                let mut rt = lock_mutex(&store.runtime);
+                let effect = rt
+                    .machine
+                    .poll_debounce(std::time::Instant::now(), connected, &mode);
+                let more = rt.machine.has_pending_transition();
+                if !more {
+                    rt.debounce_running = false;
+                }
+                (effect, rt.machine.status(), more)
+            };
+            apply_wifi_scene_effect(&handle, effect);
+            let _ = handle.emit("wifi-scene-changed", &status);
+            if !keep_looping {
+                break;
             }
         });
     }
@@ -5346,8 +5427,8 @@ fn poll_desktop_wifi_scene(app: &AppHandle) {
     };
     let (connected, mode) = current_connection_and_mode(app);
     let (effect, status) = {
-        let mut machine = lock_mutex(&store.machine);
-        let mut effect = machine.observe(
+        let mut rt = lock_mutex(&store.runtime);
+        let mut effect = rt.machine.observe(
             probe.ssid.as_deref(),
             probe.permission,
             std::time::Instant::now(),
@@ -5355,9 +5436,11 @@ fn poll_desktop_wifi_scene(app: &AppHandle) {
             &mode,
         );
         if effect == wifi_scene::WifiSceneEffect::None {
-            effect = machine.poll_debounce(std::time::Instant::now(), connected, &mode);
+            effect = rt
+                .machine
+                .poll_debounce(std::time::Instant::now(), connected, &mode);
         }
-        (effect, machine.status())
+        (effect, rt.machine.status())
     };
     apply_wifi_scene_effect(app, effect);
     let _ = app.emit("wifi-scene-changed", &status);
@@ -5543,14 +5626,35 @@ fn apply_remote_sync_backup(
             SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
         }
     }
+    #[cfg(target_os = "android")]
+    if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
+        if shell_after.wifi_scene.enabled {
+            wifi_scene::start_android_monitor();
+        } else {
+            wifi_scene::stop_android_monitor();
+        }
+    }
     if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
         let (connected, mode) = current_connection_and_mode(app);
-        let mut machine = lock_mutex(&wifi_store.machine);
-        let _ = machine.update_settings(shell_after.wifi_scene.clone(), connected, &mode);
-        let _ = app.emit("wifi-scene-changed", machine.status());
+        let (effect, status) = {
+            let mut rt = lock_mutex(&wifi_store.runtime);
+            let effect = rt
+                .machine
+                .update_settings(shell_after.wifi_scene.clone(), connected, &mode);
+            (effect, rt.machine.status())
+        };
+        apply_wifi_scene_effect(app, effect);
+        let _ = app.emit("wifi-scene-changed", status);
     }
     #[cfg(target_os = "ios")]
-    let _ = wifi_scene::sync_ios_on_demand(&shell_after.wifi_scene, None);
+    if !shell_after.wifi_scene.enabled
+        || shell_after.wifi_scene.trusted_ssids.is_empty()
+        || ios_vpn::engine_states()
+            .ok()
+            .is_some_and(|rows| rows.iter().any(|row| row.connected))
+    {
+        let _ = wifi_scene::sync_ios_on_demand(&shell_after.wifi_scene, None);
+    }
     #[cfg(desktop)]
     sync_desktop_controller_metrics(app);
     #[cfg(desktop)]
@@ -5751,14 +5855,15 @@ fn execute_ios_intent_with_book(
                 );
             }
             let snap = book.set_outbound_mode(&trimmed, runtime);
+            let rust = connected_engine == Some("rust")
+                || Engine::packaged() == Some(Engine::Rust)
+                || book.engine() == Engine::Rust;
             if let Some(failure) = snap.failure {
                 // If the loopback controller wasn't reachable while VPN is connected,
                 // persist was skipped; stage the updated config and ask Swift to reload.
                 if connected_engine.is_some() {
                     let mut offline = ProcessRuntime::new(std::env::temp_dir());
                     let _ = book.set_outbound_mode(&trimmed, &mut offline);
-                    let rust = connected_engine == Some("rust")
-                        || Engine::packaged() == Some(Engine::Rust);
                     if let Ok(yaml) = book.effective_config() {
                         if let Ok(prepared) = stage_ios(&yaml, None, rust) {
                             let reconnect = rust && live_version != Some(prepared.version.as_str());
@@ -5772,6 +5877,11 @@ fn execute_ios_intent_with_book(
                     }
                 }
                 return ios_vpn::IosIntentResponse::err(0, failure);
+            }
+            // Best-effort restage App Group config.yaml so subsequent background
+            // ConnectBillowVPNIntent or On-Demand starts use the updated outbound mode.
+            if let Ok(yaml) = book.effective_config() {
+                let _ = stage_ios(&yaml, None, rust);
             }
             ios_vpn::IosIntentResponse::ok(ios_vpn::IosIntentPayload {
                 message: Some(format!("Billow mode set to {trimmed}.")),
@@ -6190,6 +6300,12 @@ pub fn run() {
             prepare_shell(app);
             prepare_kernel(app);
             prepare_profiles(app);
+            // Populate ANDROID_APP before starting WifiSceneMonitor so its
+            // immediate initial SSID/permission JNI callback is never dropped.
+            #[cfg(target_os = "android")]
+            if let Ok(mut slot) = ANDROID_APP.lock() {
+                *slot = Some(app.handle().clone());
+            }
             prepare_wifi_scene(app);
             prepare_sync(app);
             prepare_traffic_history(app);
@@ -6232,9 +6348,6 @@ pub fn run() {
             // first status as soon as the runtime is up (R41).
             #[cfg(target_os = "android")]
             {
-                if let Ok(mut slot) = ANDROID_APP.lock() {
-                    *slot = Some(app.handle().clone());
-                }
                 publish_android(app.handle());
                 spawn_android_status(app.handle());
             }
@@ -7041,7 +7154,8 @@ rules:
         assert_eq!(index.groups[0].name, "Proxy");
         assert_eq!(index.groups[0].nodes, vec!["HK-01", "JP-01"]);
 
-        // Set outbound mode to direct.
+        // Set outbound mode to direct while disconnected -> restages config.yaml with mode: direct.
+        let mut staged_mode_yaml = String::new();
         let mode_res = execute_ios_intent_with_book(
             ios_vpn::IosIntentRequest::SetMode {
                 mode: "direct".into(),
@@ -7050,10 +7164,21 @@ rules:
             &mut runtime,
             None,
             None,
-            |_, _, _| unreachable!(),
+            |yaml, _ver, _rust| {
+                staged_mode_yaml = yaml.to_string();
+                Ok(ios_vpn::IosPrepareResult {
+                    version: "v-direct".into(),
+                    engines: vec!["rust".into()],
+                    files: 1,
+                })
+            },
         );
         assert!(mode_res.ok, "{mode_res:?}");
         assert_eq!(book.snapshot().mode.as_deref(), Some("direct"));
+        assert!(
+            staged_mode_yaml.contains("mode: direct"),
+            "SetMode must restage App Group config.yaml with updated mode: {staged_mode_yaml}"
+        );
 
         // Invalid mode returns structured error.
         let bad_mode = execute_ios_intent_with_book(
