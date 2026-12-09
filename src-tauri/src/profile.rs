@@ -28,8 +28,19 @@ use crate::nodes::{
     self, ControllerEndpoint, KERNEL_DOWN, NEED_PROFILE, NO_MATCH, NO_NODES, NOT_MANUAL, NodeDelay,
     NodeGroupView, ParsedGroup, SELECT_FAILED,
 };
+use crate::override_library::{
+    self, OverrideItem, OverrideItemView, OverrideLibraryState, OverrideRefreshRequest,
+    OverrideSourceKind, OverrideStepTrace, RemoteTextSource, SaveOverrideItemInput,
+};
+use crate::snapshots::{
+    self, SnapshotDiffView, SnapshotMeta, SnapshotPayload, SnapshotScope, SnapshotStore,
+    SnapshotTrigger,
+};
 use crate::takeover::{
     self, ClientPlatform, PlatformRelease, ProxyEndpoint, SystemProxy, TunGrant, VpnGrant,
+};
+use crate::visual_rules::{
+    self, VisualRule, VisualRuleWarning, VisualRulesPreview, VisualRulesState,
 };
 
 const BODY_LIMIT: u64 = 2_000_000;
@@ -113,6 +124,8 @@ struct Profile {
     override_text: String,
     /// Override included in the last successful apply. Editor text can be newer.
     applied_override: String,
+    /// Ordered non-global override library item IDs bound to this profile (R1).
+    override_ids: Vec<String>,
     override_error: Option<String>,
     failure: Option<String>,
     last_success_ms: Option<u64>,
@@ -179,9 +192,9 @@ impl NodeMetadata {
 }
 
 impl Profile {
-    fn node_metadata(&self) -> Option<&NodeMetadata> {
+    fn node_metadata_with(&self, library: &OverrideLibraryState) -> Option<&NodeMetadata> {
         self.node_metadata.get_or_init(|| {
-            let value = document_value(self)?;
+            let value = document_value_with(self, library)?;
             Some(NodeMetadata::from_value(&value))
         }).as_ref()
     }
@@ -842,6 +855,7 @@ pub struct ProfileView {
     pub current: bool,
     pub failure: Option<String>,
     pub override_text: String,
+    pub override_ids: Vec<String>,
     pub override_error: Option<String>,
     pub used: Option<u64>,
     pub total: Option<u64>,
@@ -935,6 +949,9 @@ pub struct ProfileSnapshot {
     pub custom_nodes_warnings: Vec<CustomNodeWarning>,
     pub custom_profile_active: bool,
     pub landing_presets: Vec<LandingPresetInfo>,
+    pub override_library: Vec<OverrideItemView>,
+    pub visual_rules: VisualRulesState,
+    pub visual_rule_warnings: Vec<VisualRuleWarning>,
 }
 
 impl ProfileSnapshot {
@@ -1371,6 +1388,56 @@ impl SubscriptionSource for HttpSubscriptionClient {
             content: text,
             userinfo,
         })
+    }
+}
+
+impl HttpSubscriptionClient {
+    /// Pure-text HTTP fetch for remote override scripts/YAML (R1).
+    /// Reuses connect/read timeouts, 2 MiB limit, UA validation, and kernel DNS
+    /// fallback without running subscription YAML/URI or age parsing.
+    pub fn fetch_plain_text(&self, url: &str, user_agent: &str) -> Result<String, String> {
+        let custom = normalize_subscription_user_agent(user_agent)?;
+        let user_agent = if custom.is_empty() { &self.default_user_agent } else { &custom };
+        let url = override_library::validate_remote_override_url(url)?;
+        let request = |agent: &ureq::Agent| agent.get(&url).set("User-Agent", user_agent).call();
+        let response = match request(&self.agent) {
+            Err(ureq::Error::Transport(error)) if error.kind() == ureq::ErrorKind::Dns => {
+                match &self.dns_fallback {
+                    Some(agent) => request(agent),
+                    None => Err(ureq::Error::Transport(error)),
+                }
+            }
+            result => result,
+        }
+        .map_err(|err| {
+            let reason = match err {
+                ureq::Error::Status(code, _) => format!("HTTP {code}"),
+                ureq::Error::Transport(error) => match error.kind() {
+                    ureq::ErrorKind::Dns => "DNS 解析失败".to_string(),
+                    ureq::ErrorKind::ConnectionFailed => "无法连接服务器".to_string(),
+                    ureq::ErrorKind::TooManyRedirects => "重定向次数过多".to_string(),
+                    _ => "网络请求失败".to_string(),
+                },
+            };
+            format!("{}（{reason}）", crate::i18n::tr(crate::i18n::Key::OverrideFetchFailed))
+        })?;
+        let mut body = Vec::new();
+        response
+            .into_reader()
+            .take(BODY_LIMIT + 1)
+            .read_to_end(&mut body)
+            .map_err(|_| crate::i18n::tr(crate::i18n::Key::OverrideFetchFailed).to_string())?;
+        if body.len() as u64 > BODY_LIMIT {
+            return Err("远程覆写内容超过 2 MiB 上限".to_string());
+        }
+        String::from_utf8(body)
+            .map_err(|_| "远程覆写内容不是有效的 UTF-8 文本".to_string())
+    }
+}
+
+impl RemoteTextSource for HttpSubscriptionClient {
+    fn fetch_text(&self, url: &str, user_agent: &str) -> Result<String, String> {
+        self.fetch_plain_text(url, user_agent)
     }
 }
 
@@ -3207,6 +3274,10 @@ struct DiskState<'a> {
     custom_selected: BTreeMap<String, String>,
     #[serde(default)]
     custom_fixed: BTreeMap<String, String>,
+    #[serde(default)]
+    override_library: OverrideLibraryState,
+    #[serde(default)]
+    visual_rules: VisualRulesState,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3225,6 +3296,8 @@ struct DiskProfile<'a> {
     override_text: Cow<'a, str>,
     #[serde(default)]
     applied_override: Cow<'a, str>,
+    #[serde(default)]
+    override_ids: Vec<String>,
     #[serde(default)]
     override_error: Option<String>,
     #[serde(default)]
@@ -3269,6 +3342,10 @@ pub struct ProfileBackup {
     pub custom_selected: BTreeMap<String, String>,
     #[serde(default)]
     pub custom_fixed: BTreeMap<String, String>,
+    #[serde(default)]
+    pub override_library: OverrideLibraryState,
+    #[serde(default)]
+    pub visual_rules: VisualRulesState,
 }
 
 /// One configuration entry in a backup: subscription URL, YAML, 覆写 and the age
@@ -3286,6 +3363,8 @@ pub struct ProfileBackupEntry {
     pub override_text: String,
     #[serde(default)]
     pub applied_override: String,
+    #[serde(default)]
+    pub override_ids: Vec<String>,
     #[serde(default)]
     pub selected: BTreeMap<String, String>,
     #[serde(default)]
@@ -3372,6 +3451,9 @@ pub struct ProfileBook {
     custom_nodes: CustomNodesState,
     custom_selected: BTreeMap<String, String>,
     custom_fixed: BTreeMap<String, String>,
+    override_library: OverrideLibraryState,
+    visual_rules: VisualRulesState,
+    snapshots: SnapshotStore,
     /// Test-only write-failure injection for the restore rollback path (R38).
     #[cfg(test)]
     persist_failures: AtomicUsize,
@@ -3410,11 +3492,18 @@ struct BookRestorePoint {
     custom_nodes: CustomNodesState,
     custom_selected: BTreeMap<String, String>,
     custom_fixed: BTreeMap<String, String>,
+    override_library: OverrideLibraryState,
+    visual_rules: VisualRulesState,
 }
 
 impl ProfileBook {
     pub fn open(directory: impl Into<PathBuf>) -> Self {
         let directory = directory.into();
+        let snapshots_dir = if directory.file_name().and_then(|s| s.to_str()) == Some("profiles") {
+            directory.parent().unwrap_or(&directory).join("snapshots")
+        } else {
+            directory.join("snapshots")
+        };
         let path = directory.join("profiles.json");
         let mut book = Self {
             path,
@@ -3479,6 +3568,9 @@ impl ProfileBook {
             custom_nodes: CustomNodesState::default(),
             custom_selected: BTreeMap::new(),
             custom_fixed: BTreeMap::new(),
+            override_library: OverrideLibraryState::default(),
+            visual_rules: VisualRulesState::default(),
+            snapshots: SnapshotStore::new(snapshots_dir),
             #[cfg(test)]
             persist_failures: AtomicUsize::new(0),
         };
@@ -3491,6 +3583,10 @@ impl ProfileBook {
             book.engine = engine;
         }
         book
+    }
+
+    pub fn set_snapshots_dir(&mut self, dir: PathBuf) {
+        self.snapshots = SnapshotStore::new(dir);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3511,6 +3607,7 @@ impl ProfileBook {
                 current: self.active_id.as_deref() == Some(profile.id.as_str()),
                 failure: profile.failure.clone(),
                 override_text: profile.override_text.clone(),
+                override_ids: profile.override_ids.clone(),
                 override_error: profile.override_error.clone(),
                 used: profile.usage.as_ref().and_then(|usage| usage.used),
                 total: profile.usage.as_ref().and_then(|usage| usage.total),
@@ -3597,6 +3694,9 @@ impl ProfileBook {
             custom_nodes_warnings: self.custom_nodes_warnings(),
             custom_profile_active: self.active_id.as_deref() == Some(CUSTOM_PROFILE_ID),
             landing_presets: LANDING_PRESETS.to_vec(),
+            override_library: self.override_library.views(),
+            visual_rules: self.visual_rules.clone(),
+            visual_rule_warnings: self.visual_rule_warnings(),
         }
     }
 
@@ -3751,14 +3851,32 @@ impl ProfileBook {
     }
 
     pub fn save_override(&mut self, id: &str, text: &str) -> ProfileSnapshot {
-        if let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) {
-            profile.override_text = text.to_string();
+        if let Some(index) = self.index_of(id) {
+            if self.profiles[index].override_text != text {
+                self.capture_profile_snapshot(index, SnapshotTrigger::OverrideSave);
+            }
+            self.profiles[index].override_text = text.to_string();
             // Judge the draft right away so the editor can show why it would not apply.
-            profile.override_error = if text.trim().is_empty() || profile.content.trim().is_empty() {
+            let has_any_override = !text.trim().is_empty()
+                || self.has_active_library_overrides(&self.profiles[index].override_ids);
+            self.profiles[index].override_error = if !has_any_override
+                || self.profiles[index].content.trim().is_empty()
+            {
                 None
             } else {
-                match prepare_named(&profile.content, text, &profile.name) {
-                    Err(PrepareError::Override(reason)) => Some(format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError))),
+                let profile = &self.profiles[index];
+                match self.prepare_profile_pipeline(
+                    &profile.content,
+                    &profile.id,
+                    &profile.name,
+                    &profile.override_ids,
+                    text,
+                    None,
+                ) {
+                    Err(PrepareError::Override(reason)) => Some(format!(
+                        "{}: {reason}",
+                        crate::i18n::tr(crate::i18n::Key::OverrideError)
+                    )),
                     _ => None,
                 }
             };
@@ -4786,7 +4904,16 @@ impl ProfileBook {
             .map(|item| item.content.as_str())
             .unwrap_or(self.profiles[index].content.as_str());
         let override_text = self.profiles[index].override_text.clone();
-        let prepared = match prepare_named(content, &override_text, &self.profiles[index].name) {
+        let override_ids = self.profiles[index].override_ids.clone();
+        let profile_name = self.profiles[index].name.clone();
+        let prepared = match self.prepare_profile_pipeline(
+            content,
+            id,
+            &profile_name,
+            &override_ids,
+            &override_text,
+            None,
+        ) {
             Ok(prepared) => prepared,
             Err(PrepareError::Content) => {
                 self.fail_activation(index, content_error());
@@ -4858,6 +4985,13 @@ impl ProfileBook {
         self.runtime_base = Some(yaml);
         self.disabled_rules.clear();
         let now = now_ms();
+        if let Some(fetched_item) = fetched.as_ref() {
+            if !self.profiles[index].content.trim().is_empty()
+                && self.profiles[index].content != fetched_item.content
+            {
+                self.capture_profile_snapshot(index, SnapshotTrigger::SubscriptionUpdate);
+            }
+        }
         {
             let profile = &mut self.profiles[index];
             if let Some(fetched) = fetched {
@@ -4910,7 +5044,7 @@ impl ProfileBook {
     }
 
     fn activate_custom(&mut self, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
-        let standalone = match custom_nodes::generate_standalone_yaml(&self.custom_nodes) {
+        let (standalone_yaml, _) = match self.prepare_standalone_with_visual_rules() {
             Ok(result) => result,
             Err(message) => {
                 self.fail_activation_standalone(message);
@@ -4921,7 +5055,7 @@ impl ProfileBook {
         let (tun_enable, fd) =
             self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
         let (settled, settled_port) =
-            match apply_settings(&standalone.yaml, &self.settings, desktop)
+            match apply_settings(&standalone_yaml, &self.settings, desktop)
                 .and_then(|(yaml, port)| {
                     self.stage_tun(self.engine, &yaml, tun_enable, fd, CUSTOM_PROFILE_ID).map(|yaml| (yaml, port))
                 })
@@ -5166,8 +5300,13 @@ impl ProfileBook {
         let effective: Value = serde_yaml::from_str(&effective_yaml).map_err(|_| content_error())?;
         let (raw, prepared) = if self.active_id.as_deref() == Some(CUSTOM_PROFILE_ID) {
             let standalone = custom_nodes::generate_standalone_yaml(&self.custom_nodes)?;
-            let parsed = serde_yaml::from_str::<Value>(&standalone.yaml).unwrap_or(Value::Null);
-            (parsed.clone(), parsed)
+            let raw_parsed = serde_yaml::from_str::<Value>(&standalone.yaml).unwrap_or(Value::Null);
+            let prepared_parsed = self
+                .prepare_standalone_with_visual_rules()
+                .ok()
+                .and_then(|(yaml, _)| serde_yaml::from_str::<Value>(&yaml).ok())
+                .unwrap_or_else(|| raw_parsed.clone());
+            (raw_parsed, prepared_parsed)
         } else {
             let profile = self
                 .active_id
@@ -5175,13 +5314,21 @@ impl ProfileBook {
                 .and_then(|id| self.profiles.iter().find(|profile| &profile.id == id))
                 .ok_or_else(|| crate::i18n::tr(crate::i18n::Key::NoProfile).to_string())?;
             let raw = parse_config(&profile.content).unwrap_or(Value::Null);
-            let prepared = prepare(&profile.content, &profile.applied_override)
+            let prepared = self
+                .prepare_profile_pipeline(
+                    &profile.content,
+                    &profile.id,
+                    &profile.name,
+                    &profile.override_ids,
+                    &profile.applied_override,
+                    None,
+                )
                 .ok()
                 .and_then(|prepared| {
                     custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes)
                         .ok()
                         .and_then(|overlaid| serde_yaml::from_str::<Value>(&overlaid.yaml).ok())
-                        .or_else(|| serde_yaml::from_str::<Value>(&prepared.yaml).ok())
+                        .or(Some(prepared.value))
                 })
                 .unwrap_or_else(|| raw.clone());
             (raw, prepared)
@@ -5208,15 +5355,16 @@ impl ProfileBook {
             return Err(StartError::Idle(crate::i18n::tr(crate::i18n::Key::NoProfile).to_string()));
         };
         if active == CUSTOM_PROFILE_ID {
-            let standalone = custom_nodes::generate_standalone_yaml(&self.custom_nodes)
+            let (standalone_yaml, _) = self
+                .prepare_standalone_with_visual_rules()
                 .map_err(StartError::Failed)?;
             let (settled, settled_port) = apply_settings(
-                &standalone.yaml,
+                &standalone_yaml,
                 &self.settings,
                 self.platform == ClientPlatform::Desktop,
             )
             .map_err(StartError::Failed)?;
-            let standalone_port = serde_yaml::from_str::<Value>(&standalone.yaml)
+            let standalone_port = serde_yaml::from_str::<Value>(&standalone_yaml)
                 .ok()
                 .and_then(|value| read_i64(&value, "mixed-port"));
             let Some(port) = settled_port
@@ -5238,7 +5386,14 @@ impl ProfileBook {
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == active) else {
             return Err(StartError::Idle(crate::i18n::tr(crate::i18n::Key::NoProfile).to_string()));
         };
-        let prepared = match prepare_named(&profile.content, &profile.applied_override, &profile.name) {
+        let prepared = match self.prepare_profile_pipeline(
+            &profile.content,
+            &profile.id,
+            &profile.name,
+            &profile.override_ids,
+            &profile.applied_override,
+            None,
+        ) {
             Ok(prepared) => prepared,
             Err(PrepareError::Override(reason)) => return Err(StartError::Failed(format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError)))),
             Err(PrepareError::Content) => return Err(StartError::Failed(content_error())),
@@ -5382,6 +5537,7 @@ impl ProfileBook {
             content,
             override_text: String::new(),
             applied_override: String::new(),
+            override_ids: Vec::new(),
             override_error: None,
             failure: None,
             last_success_ms: None,
@@ -5429,6 +5585,7 @@ impl ProfileBook {
                     content: profile.content.into_owned(),
                     override_text: profile.override_text.into_owned(),
                     applied_override: profile.applied_override.into_owned(),
+                    override_ids: profile.override_ids,
                     override_error: profile.override_error,
                     failure: profile.failure,
                     last_success_ms: profile.last_success_ms,
@@ -5451,6 +5608,10 @@ impl ProfileBook {
         normalize_custom_nodes_state(&mut self.custom_nodes);
         self.custom_selected = disk.custom_selected;
         self.custom_fixed = disk.custom_fixed;
+        self.override_library = disk.override_library;
+        self.override_library.normalize();
+        self.visual_rules = disk.visual_rules;
+        self.visual_rules.normalize();
         let known = disk.active_id.as_deref() == Some(CUSTOM_PROFILE_ID)
             || self
                 .profiles
@@ -5528,7 +5689,14 @@ impl ProfileBook {
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == active) else {
             return;
         };
-        if let Ok(prepared) = prepare(&profile.content, &profile.applied_override) {
+        if let Ok(prepared) = self.prepare_profile_pipeline(
+            &profile.content,
+            &profile.id,
+            &profile.name,
+            &profile.override_ids,
+            &profile.applied_override,
+            None,
+        ) {
             let configured = apply_settings(&prepared.yaml, &self.settings, self.platform == ClientPlatform::Desktop)
                 .ok().and_then(|(_, port)| port);
             // Proxy-only edits must not replace the live port with the subscription's
@@ -5593,6 +5761,8 @@ impl ProfileBook {
             custom_nodes: self.custom_nodes.clone(),
             custom_selected: self.custom_selected.clone(),
             custom_fixed: self.custom_fixed.clone(),
+            override_library: self.override_library.clone(),
+            visual_rules: self.visual_rules.clone(),
             profiles: self
                 .profiles
                 .iter()
@@ -5606,6 +5776,7 @@ impl ProfileBook {
                     proxy_count: Some(profile.proxy_count),
                     override_text: Cow::Borrowed(&profile.override_text),
                     applied_override: Cow::Borrowed(&profile.applied_override),
+                    override_ids: profile.override_ids.clone(),
                     override_error: profile.override_error.clone(),
                     failure: profile.failure.clone(),
                     last_success_ms: profile.last_success_ms,
@@ -5641,6 +5812,7 @@ impl ProfileBook {
                     content: profile.content.clone(),
                     override_text: profile.override_text.clone(),
                     applied_override: profile.applied_override.clone(),
+                    override_ids: profile.override_ids.clone(),
                     selected: profile.selected.clone(),
                     fixed: profile.fixed.clone(),
                     interval_hours: profile.interval_hours,
@@ -5657,6 +5829,8 @@ impl ProfileBook {
             custom_nodes: self.custom_nodes.clone(),
             custom_selected: self.custom_selected.clone(),
             custom_fixed: self.custom_fixed.clone(),
+            override_library: self.override_library.backup_copy(),
+            visual_rules: self.visual_rules.clone(),
         }
     }
 
@@ -5732,6 +5906,8 @@ impl ProfileBook {
             custom_nodes: self.custom_nodes.clone(),
             custom_selected: self.custom_selected.clone(),
             custom_fixed: self.custom_fixed.clone(),
+            override_library: self.override_library.clone(),
+            visual_rules: self.visual_rules.clone(),
         }
     }
 
@@ -5755,6 +5931,9 @@ impl ProfileBook {
         self.custom_nodes = point.custom_nodes;
         self.custom_selected = point.custom_selected;
         self.custom_fixed = point.custom_fixed;
+        self.override_library = point.override_library;
+        self.visual_rules = point.visual_rules;
+        self.invalidate_all_node_metadata();
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
     }
 
@@ -5801,6 +5980,7 @@ impl ProfileBook {
                     content: entry.content,
                     override_text: entry.override_text,
                     applied_override: entry.applied_override,
+                    override_ids: entry.override_ids,
                     override_error: None,
                     failure: None,
                     last_success_ms: None,
@@ -5822,6 +6002,10 @@ impl ProfileBook {
         normalize_custom_nodes_state(&mut self.custom_nodes);
         self.custom_selected = state.custom_selected;
         self.custom_fixed = state.custom_fixed;
+        self.override_library = state.override_library;
+        self.override_library.normalize();
+        self.visual_rules = state.visual_rules;
+        self.visual_rules.normalize();
         let known = state.active_id.as_deref() == Some(CUSTOM_PROFILE_ID)
             || state
                 .active_id
@@ -6348,7 +6532,14 @@ impl ProfileBook {
             NodesTarget::Profile(index) => {
                 let profile = &self.profiles[index];
                 if self.custom_nodes.overlay_enabled && self.custom_nodes.has_enabled_nodes() {
-                    if let Ok(prepared) = prepare(&profile.content, &profile.applied_override) {
+                    if let Ok(prepared) = self.prepare_profile_pipeline(
+                        &profile.content,
+                        &profile.id,
+                        &profile.name,
+                        &profile.override_ids,
+                        &profile.applied_override,
+                        None,
+                    ) {
                         if let Ok(overlaid) =
                             custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes)
                         {
@@ -6358,7 +6549,7 @@ impl ProfileBook {
                         }
                     }
                 }
-                document_value(profile)
+                document_value_with(profile, &self.override_library)
             }
         }
     }
@@ -6389,7 +6580,7 @@ impl ProfileBook {
             NodesTarget::Profile(index)
                 if !(self.custom_nodes.overlay_enabled && self.custom_nodes.has_enabled_nodes()) =>
             {
-                let Some(meta) = self.profiles[index].node_metadata() else {
+                let Some(meta) = self.profiles[index].node_metadata_with(&self.override_library) else {
                     return (Vec::new(), Some(NO_NODES.to_string()), Some(profile_id));
                 };
                 meta
@@ -7390,7 +7581,10 @@ impl ProfileBook {
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == active) else {
             return ConfigValues::default();
         };
-        profile.node_metadata().map(|metadata| metadata.config.clone()).unwrap_or_default()
+        profile
+            .node_metadata_with(&self.override_library)
+            .map(|metadata| metadata.config.clone())
+            .unwrap_or_default()
     }
 
     fn index_of(&self, id: &str) -> Option<usize> {
@@ -7415,6 +7609,7 @@ impl ProfileBook {
         }
         self.profiles.remove(index);
         self.delays.remove(id);
+        self.visual_rules.remove_profile_rules(id);
         if active {
             self.active_id = None;
             self.disabled_rules.clear();
@@ -7433,6 +7628,7 @@ impl ProfileBook {
         };
         let name = clean_name(name, &self.profiles[index].name.clone());
         self.profiles[index].name = name;
+        self.profiles[index].node_metadata.take();
         self.persist();
         self.snapshot()
     }
@@ -7512,9 +7708,25 @@ impl ProfileBook {
             .profiles
             .iter()
             .find(|profile| profile.id == id)
-            .ok_or_else(|| missing_profile())?;
-        let (yaml, logs) = preview_override(&profile.content, text, &profile.name)?;
-        Ok(OverridePreview { yaml, logs })
+            .ok_or_else(missing_profile)?;
+        let prepared = self
+            .prepare_profile_pipeline(
+                &profile.content,
+                &profile.id,
+                &profile.name,
+                &profile.override_ids,
+                text,
+                None,
+            )
+            .map_err(|err| match err {
+                PrepareError::Content => content_error(),
+                PrepareError::Override(reason) => reason,
+            })?;
+        Ok(OverridePreview {
+            yaml: prepared.yaml,
+            logs: prepared.logs,
+            steps: prepared.steps,
+        })
     }
 
     pub fn profile_content(&self, id: &str) -> Option<String> {
@@ -7540,6 +7752,10 @@ impl ProfileBook {
             self.input_error = Some(content_error());
             return self.snapshot();
         };
+        if !self.profiles[index].content.trim().is_empty() && self.profiles[index].content != content
+        {
+            self.capture_profile_snapshot(index, SnapshotTrigger::YamlEdit);
+        }
         let profile = &mut self.profiles[index];
         profile.node_metadata.take();
         profile.refresh_revision += 1;
@@ -7613,6 +7829,12 @@ impl ProfileBook {
                 return false;
             }
         };
+        if !self.profiles[index].content.trim().is_empty()
+            && self.profiles[index].content != fetched.content
+        {
+            self.capture_profile_snapshot(index, SnapshotTrigger::SubscriptionUpdate);
+        }
+        let profile = &mut self.profiles[index];
         let previous_content = if profile.content == fetched.content {
             None
         } else {
@@ -8696,9 +8918,14 @@ impl ProfileBook {
             .as_deref()
             .and_then(|id| self.profiles.iter().find(|p| p.id == id))
         {
-            if let Ok(prepared) =
-                prepare_named(&profile.content, &profile.applied_override, &profile.name)
-            {
+            if let Ok(prepared) = self.prepare_profile_pipeline(
+                &profile.content,
+                &profile.id,
+                &profile.name,
+                &profile.override_ids,
+                &profile.applied_override,
+                None,
+            ) {
                 return custom_nodes::resolve_overlay_runtime_names(
                     &prepared.yaml,
                     &self.custom_nodes,
@@ -8860,9 +9087,14 @@ impl ProfileBook {
             .as_deref()
             .and_then(|id| self.profiles.iter().find(|p| p.id == id))
         {
-            if let Ok(prepared) =
-                prepare_named(&profile.content, &profile.applied_override, &profile.name)
-            {
+            if let Ok(prepared) = self.prepare_profile_pipeline(
+                &profile.content,
+                &profile.id,
+                &profile.name,
+                &profile.override_ids,
+                &profile.applied_override,
+                None,
+            ) {
                 return match custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes) {
                     Ok(result) => result.warnings,
                     Err(message) => vec![CustomNodeWarning {
@@ -9310,6 +9542,986 @@ impl ProfileBook {
             Ok(())
         })
     }
+
+    // ── Unified configuration preparation pipeline (R1, R2) ──
+
+    fn invalidate_all_node_metadata(&mut self) {
+        for profile in &mut self.profiles {
+            profile.node_metadata.take();
+        }
+    }
+
+    fn has_active_library_overrides(&self, profile_override_ids: &[String]) -> bool {
+        self.override_library.items.iter().any(|item| {
+            item.enabled
+                && !item.content.trim().is_empty()
+                && (item.global || profile_override_ids.iter().any(|id| id == &item.id))
+        })
+    }
+
+    fn custom_extra_targets(&self) -> Vec<String> {
+        if !self.custom_nodes.overlay_enabled || !self.custom_nodes.has_enabled_nodes() {
+            return Vec::new();
+        }
+        let mut targets = vec![custom_nodes::LANDING_GROUP_NAME.to_string()];
+        for node in &self.custom_nodes.nodes {
+            if node.enabled && !node.name.trim().is_empty() {
+                targets.push(node.name.clone());
+            }
+        }
+        targets
+    }
+
+    /// Unified pipeline steps 1–5 (ADR-1):
+    /// 1. Parse raw YAML (resolving `<<` merges)
+    /// 2. Apply enabled global override library items in list order
+    /// 3. Apply enabled profile-bound override library items in `profile.override_ids` order (deduped)
+    /// 4. Apply legacy inline per-profile override (`override_text` / `applied_override`) with real `profile_name`
+    /// 5. Prepend enabled R2 visual routing rules (skipping missing targets with warnings)
+    fn prepare_profile_pipeline(
+        &self,
+        content: &str,
+        profile_id: &str,
+        profile_name: &str,
+        profile_override_ids: &[String],
+        inline_override: &str,
+        allow_unconfirmed_id: Option<&str>,
+    ) -> Result<PipelinePrepared, PrepareError> {
+        let mut base = parse_config(content).map_err(|_| PrepareError::Content)?;
+        let chain = override_library::apply_override_chain(
+            &mut base,
+            &self.override_library,
+            profile_override_ids,
+            inline_override,
+            profile_name,
+            parse_yaml,
+            allow_unconfirmed_id,
+        )
+        .map_err(|err| PrepareError::Override(err.display_reason()))?;
+
+        let extra_targets = self.custom_extra_targets();
+        let vr = visual_rules::inject_visual_rules(
+            &mut base,
+            &self.visual_rules,
+            Some(profile_id),
+            &extra_targets,
+        );
+
+        let mut steps = chain.steps;
+        if !vr.injected_lines.is_empty() || !vr.warnings.is_empty() {
+            let skipped_reason = if vr.warnings.is_empty() {
+                None
+            } else {
+                Some(format!("{} 条规则因策略组不存在已跳过", vr.warnings.len()))
+            };
+            steps.push(OverrideStepTrace {
+                source_id: "visual_rules".to_string(),
+                name: "可视化分流规则".to_string(),
+                kind: "visual_rules".to_string(),
+                logs: Vec::new(),
+                error: None,
+                skipped_reason,
+            });
+        }
+
+        let yaml = serde_yaml::to_string(&base).map_err(|_| PrepareError::Content)?;
+        Ok(PipelinePrepared {
+            mixed_port: read_i64(&base, "mixed-port"),
+            mode: read_string(&base, "mode"),
+            yaml,
+            value: base,
+            logs: chain.logs,
+            steps,
+            visual_rule_warnings: vr.warnings,
+        })
+    }
+
+    /// Pure custom-node mode skips subscription-oriented override library items,
+    /// while still prepending global R2 visual routing rules (ADR-1).
+    fn prepare_standalone_with_visual_rules(&self) -> Result<(String, Vec<VisualRuleWarning>), String> {
+        let standalone = custom_nodes::generate_standalone_yaml(&self.custom_nodes)?;
+        let mut doc = parse_yaml(&standalone.yaml).map_err(|_| content_error())?;
+        let vr = visual_rules::inject_visual_rules(&mut doc, &self.visual_rules, None, &[]);
+        let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+        Ok((yaml, vr.warnings))
+    }
+
+    fn mutate_pipeline_state<F>(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+        mutate: F,
+    ) -> Result<ProfileSnapshot, String>
+    where
+        F: FnOnce(&mut ProfileBook) -> Result<(), String>,
+    {
+        let point = self.restore_point();
+        let was_connected = point.connected;
+        let was_live = self.connected || self.kernel_running;
+        let takeover_before = self.takeover;
+        let endpoint_before = self.our_endpoint.clone();
+        let release_before = self.pending_release.clone();
+        let runtime_base_before = self.runtime_base.clone();
+        let disabled_rules_before = self.disabled_rules.clone();
+
+        if let Err(reason) = mutate(self) {
+            self.rollback_custom_mutation(
+                point,
+                was_connected,
+                was_live,
+                takeover_before,
+                endpoint_before,
+                release_before,
+                runtime_base_before,
+                disabled_rules_before,
+                false,
+                kernel,
+            );
+            return Err(reason);
+        }
+
+        self.invalidate_all_node_metadata();
+
+        if was_live && self.active_id.is_some() {
+            let (tun_enable, fd) =
+                self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
+            if let Err(err) = self.reload(kernel, tun_enable, fd) {
+                let reason = match err {
+                    StartError::Idle(message) | StartError::Failed(message) => message,
+                };
+                self.rollback_custom_mutation(
+                    point,
+                    was_connected,
+                    was_live,
+                    takeover_before,
+                    endpoint_before,
+                    release_before,
+                    runtime_base_before,
+                    disabled_rules_before,
+                    false,
+                    kernel,
+                );
+                return Err(reason);
+            }
+        } else {
+            self.runtime_base = None;
+        }
+
+        if let Err(reason) = self.persist_checked() {
+            self.rollback_custom_mutation(
+                point,
+                was_connected,
+                was_live,
+                takeover_before,
+                endpoint_before,
+                release_before,
+                runtime_base_before,
+                disabled_rules_before,
+                was_live,
+                kernel,
+            );
+            return Err(reason);
+        }
+
+        self.recompute_effective();
+        Ok(self.publish(kernel))
+    }
+
+    // ── Profile & custom-node reordering (R7) ──
+
+    #[allow(dead_code)]
+    pub fn reorder_profiles(&mut self, ids: &[String]) -> Result<ProfileSnapshot, String> {
+        let mut seen = BTreeSet::new();
+        for raw in ids {
+            let id = raw.trim();
+            if !seen.insert(id.to_string()) {
+                return Err("配置排序列表包含重复项".to_string());
+            }
+            if !self.profiles.iter().any(|profile| profile.id == id) {
+                return Err(format!("配置排序列表包含未知配置：{id}"));
+            }
+        }
+        let existing_order: Vec<String> = self.profiles.iter().map(|p| p.id.clone()).collect();
+        let mut by_id: std::collections::HashMap<String, Profile> =
+            std::mem::take(&mut self.profiles)
+                .into_iter()
+                .map(|profile| (profile.id.clone(), profile))
+                .collect();
+        let mut reordered = Vec::with_capacity(by_id.len());
+        for raw in ids {
+            if let Some(profile) = by_id.remove(raw.trim()) {
+                reordered.push(profile);
+            }
+        }
+        for id in existing_order {
+            if let Some(profile) = by_id.remove(&id) {
+                reordered.push(profile);
+            }
+        }
+        self.profiles = reordered;
+        self.persist_checked()?;
+        Ok(self.snapshot())
+    }
+
+    #[allow(dead_code)]
+    pub fn reorder_custom_nodes(
+        &mut self,
+        ids: &[String],
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let ids = ids.to_vec();
+        self.mutate_custom_nodes(kernel, |book| book.custom_nodes.reorder_nodes(&ids))
+    }
+
+    // ── Reusable override library (R1) ──
+
+    #[allow(dead_code)]
+    pub fn save_override_item(
+        &mut self,
+        input: SaveOverrideItemInput,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let name = override_library::clean_override_name(&input.name);
+        let url = match input.source_kind {
+            OverrideSourceKind::Remote => override_library::validate_remote_override_url(&input.url)?,
+            OverrideSourceKind::Local => String::new(),
+        };
+        let user_agent = normalize_subscription_user_agent(&input.user_agent)?;
+        let interval_hours = if input.source_kind == OverrideSourceKind::Remote {
+            override_library::normalize_interval_hours(input.interval_hours)
+        } else {
+            0
+        };
+        if input.content.len() > override_library::MAX_OVERRIDE_BYTES {
+            return Err("覆写内容超过 2 MiB 上限".to_string());
+        }
+        let editing_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+
+        self.capture_rules_and_overrides_snapshot(SnapshotTrigger::OverrideSave);
+        let now = now_ms();
+        self.mutate_pipeline_state(kernel, |book| {
+            if let Some(id) = editing_id {
+                let Some(existing) = book.override_library.find_mut(&id) else {
+                    return Err("找不到对应的覆写条目".to_string());
+                };
+                let content_changed = existing.content != input.content;
+                existing.name = name;
+                existing.source_kind = input.source_kind;
+                existing.global = input.global;
+                existing.enabled = input.enabled;
+                if input.source_kind == OverrideSourceKind::Local || !input.content.is_empty() {
+                    existing.content = input.content;
+                }
+                existing.url = url;
+                existing.user_agent = user_agent;
+                existing.interval_hours = interval_hours;
+                if content_changed {
+                    existing.updated_ms = Some(now);
+                    existing.failure = None;
+                }
+                if let Some(sha) = input.confirm_script_sha256.as_deref().map(str::trim) {
+                    if !sha.is_empty() && sha == existing.content_sha256() {
+                        existing.confirmed_script_sha256 = Some(sha.to_string());
+                    }
+                } else if content_changed && existing.source_kind == OverrideSourceKind::Remote {
+                    if existing.confirmed_script_sha256.as_deref()
+                        != Some(existing.content_sha256().as_str())
+                    {
+                        existing.confirmed_script_sha256 = None;
+                    }
+                }
+            } else {
+                let id = book.override_library.alloc_id();
+                let mut item = OverrideItem {
+                    id,
+                    name,
+                    source_kind: input.source_kind,
+                    global: input.global,
+                    enabled: input.enabled,
+                    content: input.content,
+                    url,
+                    user_agent,
+                    interval_hours,
+                    updated_ms: Some(now),
+                    last_success_ms: None,
+                    failure: None,
+                    confirmed_script_sha256: None,
+                };
+                if let Some(sha) = input.confirm_script_sha256.as_deref().map(str::trim) {
+                    if !sha.is_empty() && sha == item.content_sha256() {
+                        item.confirmed_script_sha256 = Some(sha.to_string());
+                    }
+                }
+                book.override_library.items.push(item);
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_override_item(
+        &mut self,
+        id: &str,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let id = id.trim().to_string();
+        if self.override_library.find(&id).is_none() {
+            return Err("找不到对应的覆写条目".to_string());
+        }
+        self.capture_rules_and_overrides_snapshot(SnapshotTrigger::OverrideSave);
+        self.mutate_pipeline_state(kernel, |book| {
+            book.override_library.items.retain(|item| item.id != id);
+            for profile in &mut book.profiles {
+                profile.override_ids.retain(|oid| oid != &id);
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn set_override_item_enabled(
+        &mut self,
+        id: &str,
+        enabled: bool,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let id = id.trim().to_string();
+        if self.override_library.find(&id).is_none() {
+            return Err("找不到对应的覆写条目".to_string());
+        }
+        self.capture_rules_and_overrides_snapshot(SnapshotTrigger::OverrideSave);
+        self.mutate_pipeline_state(kernel, |book| {
+            let Some(item) = book.override_library.find_mut(&id) else {
+                return Err("找不到对应的覆写条目".to_string());
+            };
+            item.enabled = enabled;
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn reorder_override_items(
+        &mut self,
+        ids: &[String],
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let ids = ids.to_vec();
+        self.capture_rules_and_overrides_snapshot(SnapshotTrigger::OverrideSave);
+        self.mutate_pipeline_state(kernel, |book| book.override_library.reorder(&ids))
+    }
+
+    #[allow(dead_code)]
+    pub fn set_profile_overrides(
+        &mut self,
+        profile_id: &str,
+        override_ids: Vec<String>,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let Some(index) = self.index_of(profile_id) else {
+            return Err(missing_profile());
+        };
+        let mut deduped = Vec::with_capacity(override_ids.len());
+        let mut seen = BTreeSet::new();
+        for raw in override_ids {
+            let oid = raw.trim().to_string();
+            if oid.is_empty() || !seen.insert(oid.clone()) {
+                continue;
+            }
+            if self.override_library.find(&oid).is_none() {
+                return Err(format!("找不到覆写条目：{oid}"));
+            }
+            deduped.push(oid);
+        }
+        if self.profiles[index].override_ids != deduped {
+            self.capture_profile_snapshot(index, SnapshotTrigger::OverrideSave);
+        }
+        self.mutate_pipeline_state(kernel, |book| {
+            if let Some(profile) = book.profiles.get_mut(index) {
+                profile.override_ids = deduped;
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn confirm_override_script(
+        &mut self,
+        id: &str,
+        sha256: &str,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let id = id.trim().to_string();
+        let sha = sha256.trim().to_ascii_lowercase();
+        let Some(item) = self.override_library.find(&id) else {
+            return Err("找不到对应的覆写条目".to_string());
+        };
+        if item.content_sha256() != sha {
+            return Err("远程脚本内容已变化，请重新预览后再确认".to_string());
+        }
+        self.mutate_pipeline_state(kernel, |book| {
+            let Some(item) = book.override_library.find_mut(&id) else {
+                return Err("找不到对应的覆写条目".to_string());
+            };
+            item.confirmed_script_sha256 = Some(sha);
+            Ok(())
+        })
+    }
+
+    /// Previews applying the full override chain for `profile_id`, optionally
+    /// allowing dry-run sandbox execution of one specific unconfirmed remote JS item.
+    #[allow(dead_code)]
+    pub fn preview_override_item(
+        &self,
+        profile_id: &str,
+        item_id: &str,
+        allow_unconfirmed: bool,
+    ) -> Result<OverridePreview, String> {
+        let profile = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .ok_or_else(missing_profile)?;
+        let Some(item) = self.override_library.find(item_id) else {
+            return Err("找不到对应的覆写条目".to_string());
+        };
+        let mut override_ids = profile.override_ids.clone();
+        if !item.global && !override_ids.iter().any(|id| id == item_id) {
+            override_ids.push(item_id.to_string());
+        }
+        let prepared = self
+            .prepare_profile_pipeline(
+                &profile.content,
+                &profile.id,
+                &profile.name,
+                &override_ids,
+                &profile.override_text,
+                allow_unconfirmed.then_some(item_id),
+            )
+            .map_err(|err| match err {
+                PrepareError::Content => content_error(),
+                PrepareError::Override(reason) => reason,
+            })?;
+        Ok(OverridePreview {
+            yaml: prepared.yaml,
+            logs: prepared.logs,
+            steps: prepared.steps,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn due_remote_override_ids(&self, now_ms: u64) -> Vec<String> {
+        self.override_library.due_remote_ids(now_ms)
+    }
+
+    #[allow(dead_code)]
+    pub fn prepare_override_refresh(&self, id: &str) -> Option<OverrideRefreshRequest> {
+        let item = self.override_library.find(id.trim())?;
+        if item.source_kind != OverrideSourceKind::Remote || item.url.trim().is_empty() {
+            return None;
+        }
+        Some(OverrideRefreshRequest {
+            id: item.id.clone(),
+            url: item.url.clone(),
+            user_agent: item.user_agent.clone(),
+        })
+    }
+
+    /// Commits a remote override fetch. On fetch failure, preserves the cached
+    /// `content` and records `failure`. On content change, captures a workspace
+    /// snapshot, invalidates outdated JS SHA-256 confirmation, and reloads live
+    /// sessions safely (rolling back if reload fails).
+    #[allow(dead_code)]
+    pub fn finish_override_refresh(
+        &mut self,
+        request: &OverrideRefreshRequest,
+        fetched: Result<String, String>,
+        kernel: &mut dyn KernelLaunch,
+    ) -> bool {
+        let Some(pos) = self
+            .override_library
+            .items
+            .iter()
+            .position(|item| item.id == request.id && item.url == request.url)
+        else {
+            return false;
+        };
+        let now = now_ms();
+        let new_content = match fetched {
+            Ok(text) => text,
+            Err(message) => {
+                self.override_library.items[pos].failure = Some(message);
+                self.persist();
+                return false;
+            }
+        };
+        if new_content.len() > override_library::MAX_OVERRIDE_BYTES {
+            self.override_library.items[pos].failure = Some("远程覆写内容超过 2 MiB 上限".to_string());
+            self.persist();
+            return false;
+        }
+
+        let changed = self.override_library.items[pos].content != new_content;
+        if changed && !self.override_library.items[pos].content.trim().is_empty() {
+            self.capture_rules_and_overrides_snapshot(SnapshotTrigger::OverrideSave);
+        }
+
+        let item_id = request.id.clone();
+        let affects_active = self.override_item_affects_active(&item_id);
+        let prev_content = self.override_library.items[pos].content.clone();
+        let prev_confirmed = self.override_library.items[pos].confirmed_script_sha256.clone();
+
+        {
+            let item = &mut self.override_library.items[pos];
+            item.content = new_content;
+            item.updated_ms = Some(now);
+            item.last_success_ms = Some(now);
+            item.failure = None;
+            if item.confirmed_script_sha256.as_deref() != Some(item.content_sha256().as_str()) {
+                item.confirmed_script_sha256 = None;
+            }
+        }
+        self.invalidate_all_node_metadata();
+
+        let live = affects_active && (self.connected || self.kernel_running) && kernel.running();
+        if live && changed {
+            let (tun_enable, fd) =
+                self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
+            if let Err(StartError::Failed(message) | StartError::Idle(message)) =
+                self.reload(kernel, tun_enable, fd)
+            {
+                let item = &mut self.override_library.items[pos];
+                item.content = prev_content;
+                item.confirmed_script_sha256 = prev_confirmed;
+                item.failure = Some(message);
+                self.invalidate_all_node_metadata();
+                self.persist();
+                return false;
+            }
+            self.sync_runtime(kernel);
+        } else {
+            self.recompute_effective();
+        }
+        self.persist();
+        live && changed
+    }
+
+    #[allow(dead_code)]
+    pub fn refresh_override_item(
+        &mut self,
+        id: &str,
+        source: &dyn RemoteTextSource,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let Some(req) = self.prepare_override_refresh(id) else {
+            return Err("找不到对应的远程覆写条目".to_string());
+        };
+        let fetched = source.fetch_text(&req.url, &req.user_agent);
+        let had_err = fetched.as_ref().err().cloned();
+        self.finish_override_refresh(&req, fetched, kernel);
+        if let Some(err) = had_err {
+            return Err(err);
+        }
+        Ok(self.publish(kernel))
+    }
+
+    fn override_item_affects_active(&self, item_id: &str) -> bool {
+        let Some(item) = self.override_library.find(item_id) else {
+            return false;
+        };
+        if !item.enabled {
+            return false;
+        }
+        let Some(active) = self.active_id.as_deref() else {
+            return false;
+        };
+        if active == CUSTOM_PROFILE_ID {
+            return false;
+        }
+        if item.global {
+            return true;
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.id == active)
+            .is_some_and(|p| p.override_ids.iter().any(|oid| oid == item_id))
+    }
+
+    // ── Visual routing rules (R2) ──
+
+    #[allow(dead_code)]
+    pub fn save_visual_rules(
+        &mut self,
+        rules: Vec<VisualRule>,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let mut allocator = self.visual_rules.clone();
+        let normalized = visual_rules::validate_and_normalize_rules(rules, &mut allocator)?;
+        if self.visual_rules.rules != normalized {
+            self.capture_rules_and_overrides_snapshot(SnapshotTrigger::VisualRulesSave);
+        }
+        let next_id = allocator.next_id;
+        self.mutate_pipeline_state(kernel, |book| {
+            book.visual_rules.next_id = next_id;
+            book.visual_rules.rules = normalized;
+            book.visual_rules.normalize();
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn add_visual_rule(
+        &mut self,
+        rule: VisualRule,
+        prepend: bool,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let mut next = self.visual_rules.rules.clone();
+        if prepend {
+            next.insert(0, rule);
+        } else {
+            next.push(rule);
+        }
+        self.save_visual_rules(next, kernel)
+    }
+
+    #[allow(dead_code)]
+    pub fn preview_visual_rules(
+        &self,
+        profile_id: Option<&str>,
+        rules: &[VisualRule],
+    ) -> Result<VisualRulesPreview, String> {
+        let target_id = profile_id.or(self.active_id.as_deref());
+        let (doc, extra_targets, effective_pid) = match target_id {
+            Some(CUSTOM_PROFILE_ID) => {
+                let standalone = custom_nodes::generate_standalone_yaml(&self.custom_nodes)?;
+                let doc = parse_yaml(&standalone.yaml).map_err(|_| content_error())?;
+                (doc, Vec::new(), None)
+            }
+            Some(pid) => {
+                if let Some(profile) = self.profiles.iter().find(|p| p.id == pid) {
+                    let doc = document_value_with(profile, &self.override_library)
+                        .unwrap_or(Value::Null);
+                    (doc, self.custom_extra_targets(), Some(pid))
+                } else {
+                    (Value::Null, Vec::new(), Some(pid))
+                }
+            }
+            None => (Value::Null, Vec::new(), None),
+        };
+        visual_rules::preview_visual_rules(&doc, rules, effective_pid, &extra_targets)
+    }
+
+    pub fn visual_rule_warnings(&self) -> Vec<VisualRuleWarning> {
+        self.visual_rule_warnings_for(self.active_id.as_deref())
+    }
+
+    pub fn visual_rule_warnings_for(&self, profile_id: Option<&str>) -> Vec<VisualRuleWarning> {
+        if self.visual_rules.rules.is_empty() {
+            return Vec::new();
+        }
+        match profile_id {
+            Some(CUSTOM_PROFILE_ID) => self
+                .prepare_standalone_with_visual_rules()
+                .map(|(_, warnings)| warnings)
+                .unwrap_or_default(),
+            Some(pid) => {
+                let Some(profile) = self.profiles.iter().find(|p| p.id == pid) else {
+                    return Vec::new();
+                };
+                if profile.content.trim().is_empty() {
+                    return Vec::new();
+                }
+                let doc =
+                    document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
+                let extra = self.custom_extra_targets();
+                let valid_targets = visual_rules::extract_valid_targets(&doc, &extra);
+                visual_rules::evaluate_applicable_rules(
+                    &self.visual_rules.rules,
+                    Some(pid),
+                    &valid_targets,
+                )
+                .warnings
+            }
+            None => Vec::new(),
+        }
+    }
+
+    // ── Bounded local snapshots & reversible rollback (R3) ──
+
+    fn capture_profile_snapshot(&self, index: usize, trigger: SnapshotTrigger) -> Option<SnapshotMeta> {
+        let profile = self.profiles.get(index)?;
+        let profile_visual_rules = self.visual_rules.profile_rules(&profile.id);
+        let rule_count = count_rules(&profile.content) + profile_visual_rules.len();
+        let payload = SnapshotPayload::Profile {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            content: profile.content.clone(),
+            override_text: profile.override_text.clone(),
+            applied_override: profile.applied_override.clone(),
+            override_ids: profile.override_ids.clone(),
+            profile_visual_rules,
+        };
+        let scope = SnapshotScope::Profile {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+        };
+        let summary = format!("{} · {} 节点", profile.name, profile.proxy_count);
+        match self.snapshots.capture(
+            trigger,
+            scope,
+            &payload,
+            profile.proxy_count,
+            rule_count,
+            summary,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                eprintln!("[billow] snapshot capture warning: {err}");
+                None
+            }
+        }
+    }
+
+    fn capture_rules_and_overrides_snapshot(&self, trigger: SnapshotTrigger) -> Option<SnapshotMeta> {
+        let profile_override_ids: BTreeMap<String, Vec<String>> = self
+            .profiles
+            .iter()
+            .filter(|p| !p.override_ids.is_empty())
+            .map(|p| (p.id.clone(), p.override_ids.clone()))
+            .collect();
+        let payload = SnapshotPayload::RulesAndOverrides {
+            override_library: self.override_library.clone(),
+            visual_rules: self.visual_rules.clone(),
+            profile_override_ids,
+        };
+        let summary = format!(
+            "{} 条覆写 · {} 条规则",
+            self.override_library.items.len(),
+            self.visual_rules.rules.len()
+        );
+        match self.snapshots.capture(
+            trigger,
+            SnapshotScope::Workspace,
+            &payload,
+            self.profiles.len(),
+            self.visual_rules.rules.len(),
+            summary,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                eprintln!("[billow] workspace snapshot capture warning: {err}");
+                None
+            }
+        }
+    }
+
+    /// Captures a full workspace snapshot before applying an `AutoSyncPull` backup (R3 / R6).
+    #[allow(dead_code)]
+    pub fn capture_auto_sync_snapshot(&self) -> Option<SnapshotMeta> {
+        let backup = self.backup_state();
+        let proxy_count: usize = self.profiles.iter().map(|p| p.proxy_count).sum();
+        let summary = format!(
+            "{} 份配置 · {} 条覆写 · {} 条规则",
+            backup.profiles.len(),
+            backup.override_library.items.len(),
+            backup.visual_rules.rules.len()
+        );
+        let payload = SnapshotPayload::WorkspaceBackup { backup };
+        match self.snapshots.capture(
+            SnapshotTrigger::AutoSyncPull,
+            SnapshotScope::Workspace,
+            &payload,
+            proxy_count,
+            self.visual_rules.rules.len(),
+            summary,
+        ) {
+            Ok(meta) => meta,
+            Err(err) => {
+                eprintln!("[billow] auto-sync snapshot capture warning: {err}");
+                None
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn list_snapshots(&self, profile_id: Option<&str>) -> Vec<SnapshotMeta> {
+        self.snapshots.list(profile_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn snapshot_diff(&self, id: &str) -> Result<SnapshotDiffView, String> {
+        let (meta, payload) = self.snapshots.load_payload(id)?;
+        let (snapshot_text, current_text) = match payload {
+            SnapshotPayload::Profile {
+                profile_id,
+                content,
+                override_text,
+                override_ids,
+                profile_visual_rules,
+                ..
+            } => {
+                let snap = snapshots::render_profile_diff_text(
+                    &content,
+                    &override_text,
+                    &override_ids,
+                    &profile_visual_rules,
+                );
+                let curr = if let Some(profile) = self.profiles.iter().find(|p| p.id == profile_id)
+                {
+                    let rules = self.visual_rules.profile_rules(&profile_id);
+                    snapshots::render_profile_diff_text(
+                        &profile.content,
+                        &profile.override_text,
+                        &profile.override_ids,
+                        &rules,
+                    )
+                } else {
+                    String::new()
+                };
+                (snap, curr)
+            }
+            SnapshotPayload::RulesAndOverrides {
+                override_library,
+                visual_rules,
+                profile_override_ids,
+            } => {
+                let snap = snapshots::render_rules_and_overrides_diff_text(
+                    &override_library,
+                    &visual_rules,
+                    &profile_override_ids,
+                );
+                let curr_links: BTreeMap<String, Vec<String>> = self
+                    .profiles
+                    .iter()
+                    .filter(|p| !p.override_ids.is_empty())
+                    .map(|p| (p.id.clone(), p.override_ids.clone()))
+                    .collect();
+                let curr = snapshots::render_rules_and_overrides_diff_text(
+                    &self.override_library,
+                    &self.visual_rules,
+                    &curr_links,
+                );
+                (snap, curr)
+            }
+            SnapshotPayload::WorkspaceBackup { backup } => {
+                let snap = snapshots::render_workspace_backup_diff_text(&backup);
+                let curr = snapshots::render_workspace_backup_diff_text(&self.backup_state());
+                (snap, curr)
+            }
+        };
+        Ok(SnapshotDiffView {
+            meta,
+            snapshot_text,
+            current_text,
+        })
+    }
+
+    /// Reversibly rolls back to a verified snapshot: first captures a
+    /// `ManualRollback` snapshot of the current state, then applies and reloads
+    /// atomically (rolling back via `BookRestorePoint` if reload/persist fails).
+    #[allow(dead_code)]
+    pub fn rollback_snapshot(
+        &mut self,
+        id: &str,
+        source: &dyn SubscriptionSource,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let (_meta, payload) = self.snapshots.load_payload(id)?;
+        match payload {
+            SnapshotPayload::Profile {
+                profile_id,
+                content,
+                override_text,
+                applied_override,
+                override_ids,
+                profile_visual_rules,
+                ..
+            } => {
+                let Some(index) = self.index_of(&profile_id) else {
+                    return Err(missing_profile());
+                };
+                // Save current state before rollback so rollback itself is reversible.
+                self.capture_profile_snapshot(index, SnapshotTrigger::ManualRollback);
+                self.mutate_pipeline_state(kernel, |book| {
+                    let proxy_count = count_proxies(&content);
+                    let valid_override_ids: Vec<String> = override_ids
+                        .into_iter()
+                        .filter(|oid| book.override_library.find(oid).is_some())
+                        .collect();
+                    let profile = &mut book.profiles[index];
+                    profile.content = content;
+                    profile.override_text = override_text;
+                    profile.applied_override = applied_override;
+                    profile.override_ids = valid_override_ids;
+                    profile.proxy_count = proxy_count;
+                    profile.override_error = None;
+                    profile.failure = None;
+                    profile.updated_ms = Some(now_ms());
+                    profile.node_metadata.take();
+                    book.visual_rules
+                        .replace_profile_rules(&profile_id, profile_visual_rules);
+                    Ok(())
+                })
+            }
+            SnapshotPayload::RulesAndOverrides {
+                override_library,
+                visual_rules,
+                profile_override_ids,
+            } => {
+                self.capture_rules_and_overrides_snapshot(SnapshotTrigger::ManualRollback);
+                self.mutate_pipeline_state(kernel, |book| {
+                    book.override_library = override_library;
+                    book.override_library.normalize();
+                    book.visual_rules = visual_rules;
+                    book.visual_rules.normalize();
+                    for profile in &mut book.profiles {
+                        if let Some(ids) = profile_override_ids.get(&profile.id) {
+                            profile.override_ids = ids
+                                .iter()
+                                .filter(|oid| book.override_library.find(oid).is_some())
+                                .cloned()
+                                .collect();
+                        } else {
+                            profile
+                                .override_ids
+                                .retain(|oid| book.override_library.find(oid).is_some());
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            SnapshotPayload::WorkspaceBackup { backup } => {
+                // Save current full workspace before rollback.
+                let current_backup = self.backup_state();
+                let proxy_count: usize = self.profiles.iter().map(|p| p.proxy_count).sum();
+                let _ = self.snapshots.capture(
+                    SnapshotTrigger::ManualRollback,
+                    SnapshotScope::Workspace,
+                    &SnapshotPayload::WorkspaceBackup {
+                        backup: current_backup,
+                    },
+                    proxy_count,
+                    self.visual_rules.rules.len(),
+                    "回滚前工作区状态".to_string(),
+                );
+                self.restore_backup(backup, source, kernel)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_snapshot(&self, id: &str) -> Result<bool, String> {
+        self.snapshots.delete(id)
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_snapshots(&self, scope: Option<&str>) -> Result<usize, String> {
+        self.snapshots.clear(scope)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9336,6 +10548,18 @@ fn normalize_custom_nodes_state(state: &mut CustomNodesState) {
     state.next_rule_id = state.next_rule_id.max(max_rule + 1).max(1);
 }
 
+struct PipelinePrepared {
+    yaml: String,
+    value: Value,
+    mixed_port: Option<i64>,
+    mode: Option<String>,
+    logs: Vec<String>,
+    steps: Vec<OverrideStepTrace>,
+    #[allow(dead_code)]
+    visual_rule_warnings: Vec<VisualRuleWarning>,
+}
+
+#[allow(dead_code)]
 struct Prepared {
     yaml: String,
     mixed_port: Option<i64>,
@@ -9377,6 +10601,8 @@ enum StartError {
 pub struct OverridePreview {
     pub yaml: String,
     pub logs: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<OverrideStepTrace>,
 }
 
 enum PrepareError {
@@ -9435,22 +10661,34 @@ fn force_tun(yaml: &str, enable: bool, fd: Option<i32>) -> Result<String, String
     serde_yaml::to_string(&value).map_err(|_| content_error())
 }
 
-fn document_value(profile: &Profile) -> Option<Value> {
+fn document_value_with(profile: &Profile, library: &OverrideLibraryState) -> Option<Value> {
     if profile.content.trim().is_empty() {
         return None;
     }
-    let prepared = match prepare(&profile.content, &profile.applied_override) {
-        Ok(prepared) => prepared,
-        Err(_) => prepare(&profile.content, "").ok()?,
-    };
-    serde_yaml::from_str(&prepared.yaml).ok()
+    let mut base = parse_config(&profile.content).ok()?;
+    if override_library::apply_override_chain(
+        &mut base,
+        library,
+        &profile.override_ids,
+        &profile.applied_override,
+        &profile.name,
+        parse_yaml,
+        None,
+    )
+    .is_ok()
+    {
+        return Some(base);
+    }
+    parse_config(&profile.content).ok()
 }
 
+#[cfg(test)]
 fn prepare(content: &str, override_text: &str) -> Result<Prepared, PrepareError> {
     prepare_named(content, override_text, "")
 }
 
 /// Profile content with its 覆写 applied (YAML merge or `main(config, name)` script).
+#[allow(dead_code)]
 fn prepare_named(content: &str, override_text: &str, name: &str) -> Result<Prepared, PrepareError> {
     let mut base = parse_config(content).map_err(|_| PrepareError::Content)?;
     if !override_text.trim().is_empty() {
@@ -9468,7 +10706,15 @@ fn prepare_named(content: &str, override_text: &str, name: &str) -> Result<Prepa
     })
 }
 
+fn count_rules(content: &str) -> usize {
+    parse_yaml(content)
+        .ok()
+        .and_then(|v| mapping_get(&v, "rules").and_then(Value::as_sequence).map(Vec::len))
+        .unwrap_or(0)
+}
+
 /// Apply `override_text` to `content` without saving, for the editor's preview.
+#[allow(dead_code)]
 pub fn preview_override(content: &str, override_text: &str, name: &str) -> Result<(String, Vec<String>), String> {
     let mut base = parse_config(content).map_err(|_| content_error())?;
     let applied = crate::override_engine::apply(&mut base, override_text, name, parse_yaml)?;
@@ -18025,5 +19271,427 @@ rules:
             book.prepare_node_test(NodeTestScope::Failed(None), &mut runtime, sess1),
             NodeTestPrep::Immediate(snapshot) if snapshot.nodes_error.is_none()
         ));
+    }
+
+    struct FakeRemoteText {
+        response: Result<String, String>,
+    }
+
+    impl RemoteTextSource for FakeRemoteText {
+        fn fetch_text(&self, _url: &str, _user_agent: &str) -> Result<String, String> {
+            self.response.clone()
+        }
+    }
+
+    #[test]
+    fn unified_pipeline_applies_fixed_order_and_passes_real_profile_name_everywhere() {
+        let dir = temp_dir("pipeline-order");
+        let mut book = ProfileBook::open(&dir.0);
+        let base_yaml = "mixed-port: 7890\nmode: rule\nproxies:\n  - { name: HK-01, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [HK-01] }\nrules:\n  - MATCH,Proxy\n";
+        book.add_local("AlphaSub", base_yaml);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+
+        // Global override (step 2)
+        book.save_override_item(
+            SaveOverrideItemInput {
+                id: None,
+                name: "GlobalYAML".into(),
+                source_kind: OverrideSourceKind::Local,
+                global: true,
+                enabled: true,
+                content: "mixed-port: 7891\n+rules:\n  - DOMAIN,global-ov.example,DIRECT\n".into(),
+                url: String::new(),
+                user_agent: String::new(),
+                interval_hours: 0,
+                confirm_script_sha256: None,
+            },
+            &mut kernel,
+        )
+        .unwrap();
+
+        // Profile-bound JS override that inspects `profileName` (step 3)
+        let after_p_ov = book
+            .save_override_item(
+                SaveOverrideItemInput {
+                    id: None,
+                    name: "NameCheckJS".into(),
+                    source_kind: OverrideSourceKind::Local,
+                    global: false,
+                    enabled: true,
+                    content: "function main(config, name) {\n  console.log('seen=' + name)\n  if (name === 'AlphaSub') {\n    config['mixed-port'] = 7895\n    config.rules.unshift('DOMAIN,named-' + name.toLowerCase() + '.example,Proxy')\n  }\n  return config\n}\n".into(),
+                    url: String::new(),
+                    user_agent: String::new(),
+                    interval_hours: 0,
+                    confirm_script_sha256: None,
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        let profile_ov_id = after_p_ov.override_library[1].id.clone();
+        book.set_profile_overrides("p1", vec![profile_ov_id], &mut kernel)
+            .unwrap();
+
+        // Inline per-profile override (step 4)
+        book.save_override("p1", "+rules:\n  - DOMAIN,inline-ov.example,DIRECT\n");
+
+        // Visual rules (step 5): 1 valid global, 1 missing target warning
+        book.save_visual_rules(
+            vec![
+                VisualRule {
+                    id: String::new(),
+                    enabled: true,
+                    scope: visual_rules::VisualRuleScope::Global,
+                    rule_type: visual_rules::VisualRuleType::DomainSuffix,
+                    value: "visual.example".into(),
+                    policy: "DIRECT".into(),
+                    no_resolve: false,
+                    note: "global visual".into(),
+                },
+                VisualRule {
+                    id: String::new(),
+                    enabled: true,
+                    scope: visual_rules::VisualRuleScope::Profile {
+                        profile_id: "p1".into(),
+                    },
+                    rule_type: visual_rules::VisualRuleType::IpCidr,
+                    value: "10.0.0.1/8".into(),
+                    policy: "NonExistentGroup".into(),
+                    no_resolve: true,
+                    note: "missing group".into(),
+                },
+            ],
+            &mut kernel,
+        )
+        .unwrap();
+
+        // Preview reflects exact order, steps, logs with real profile_name
+        let preview = book
+            .preview_override("p1", "+rules:\n  - DOMAIN,inline-ov.example,DIRECT\n")
+            .unwrap();
+        assert_eq!(preview.logs, ["seen=AlphaSub"]);
+        assert_eq!(preview.steps.len(), 4); // GlobalYAML, NameCheckJS, inline, visual_rules
+        assert!(preview.steps[3].skipped_reason.is_some());
+
+        // Activate and check live YAML, overview, recompute_effective, and visual rule warnings
+        let snap = book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(snap.mixed_port, Some(7895));
+        assert_eq!(snap.visual_rule_warnings.len(), 1);
+        assert_eq!(snap.visual_rule_warnings[0].policy, "NonExistentGroup");
+
+        let running: Value = serde_yaml::from_str(kernel.running.as_deref().unwrap()).unwrap();
+        let rules: Vec<&str> = running["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                "DOMAIN-SUFFIX,visual.example,DIRECT",
+                "DOMAIN,inline-ov.example,DIRECT",
+                "DOMAIN,named-alphasub.example,Proxy",
+                "DOMAIN,global-ov.example,DIRECT",
+                "MATCH,Proxy",
+            ]
+        );
+
+        // config_overview and recompute_effective also see profile_name == "AlphaSub"
+        let overview = book.config_overview().unwrap();
+        assert_eq!(overview.prepared["mixed-port"], 7895);
+        book.recompute_effective();
+        assert_eq!(book.mixed_port, Some(7895));
+    }
+
+    #[test]
+    fn remote_override_http_fetch_js_confirmation_and_failure_cache_preservation() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let script = "function main(config) { config['mixed-port'] = 7912; return config }\n";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script_body = script.to_string();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    script_body.len(),
+                    script_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = HttpSubscriptionClient::new();
+        let url = format!("http://{addr}/override.js");
+        let fetched = client.fetch_plain_text(&url, "BillowTest/1.0").unwrap();
+        server.join().unwrap();
+        assert_eq!(fetched, script);
+
+        let dir = temp_dir("remote-ov");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("sub.yaml", "mixed-port: 7890\nmode: rule\nrules:\n  - MATCH,DIRECT\n");
+        let mut kernel = CustomTestKernel::default();
+        book.enable("p1", &RejectSource, &mut kernel);
+        book.connected = true;
+        book.kernel_running = true;
+
+        let snap = book
+            .save_override_item(
+                SaveOverrideItemInput {
+                    id: None,
+                    name: "RemoteJS".into(),
+                    source_kind: OverrideSourceKind::Remote,
+                    global: true,
+                    enabled: true,
+                    content: String::new(),
+                    url: url.clone(),
+                    user_agent: String::new(),
+                    interval_hours: 6,
+                    confirm_script_sha256: None,
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        let ov_id = snap.override_library[0].id.clone();
+
+        // Refresh fetches remote JS -> must NOT execute before SHA-256 confirmation!
+        let snap = book
+            .refresh_override_item(
+                &ov_id,
+                &FakeRemoteText {
+                    response: Ok(script.to_string()),
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        assert!(snap.override_library[0].needs_script_confirmation);
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7890);
+
+        // Explicit dry-run preview lets user inspect result before confirming
+        let dry = book.preview_override_item("p1", &ov_id, true).unwrap();
+        assert_eq!(port_of(&dry.yaml), 7912);
+
+        // Confirm matching SHA-256 -> live reloads to 7912
+        let sha = snap.override_library[0].content_sha256.clone();
+        assert!(book.confirm_override_script(&ov_id, "0000", &mut kernel).is_err());
+        let confirmed = book.confirm_override_script(&ov_id, &sha, &mut kernel).unwrap();
+        assert!(!confirmed.override_library[0].needs_script_confirmation);
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7912);
+
+        // Fetch failure keeps cached content and records failure without breaking running config
+        let err = book.refresh_override_item(
+            &ov_id,
+            &FakeRemoteText {
+                response: Err("network down".into()),
+            },
+            &mut kernel,
+        );
+        assert!(err.is_err());
+        let after_fail = book.snapshot();
+        assert_eq!(after_fail.override_library[0].content, script);
+        assert_eq!(
+            after_fail.override_library[0].failure.as_deref(),
+            Some("network down")
+        );
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7912);
+    }
+
+    #[test]
+    fn pure_custom_mode_skips_override_library_but_applies_global_visual_rules() {
+        let dir = temp_dir("custom-vr");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        book.save_custom_node(
+            SaveCustomNodeInput {
+                id: None,
+                name: Some("MySocks".into()),
+                enabled: true,
+                note: String::new(),
+                dialer: DialerTarget::Direct,
+                simple: Some(SimpleProxyForm {
+                    protocol: "socks5".into(),
+                    name: "MySocks".into(),
+                    server: "1.2.3.4".into(),
+                    port: 1080,
+                    username: String::new(),
+                    password: String::new(),
+                    tls: false,
+                    udp: true,
+                    skip_cert_verify: false,
+                }),
+                raw_yaml: None,
+            },
+            &mut kernel,
+        )
+        .unwrap();
+        book.save_override_item(
+            SaveOverrideItemInput {
+                id: None,
+                name: "GlobalSubOnly".into(),
+                source_kind: OverrideSourceKind::Local,
+                global: true,
+                enabled: true,
+                content: "mixed-port: 9123\n".into(),
+                url: String::new(),
+                user_agent: String::new(),
+                interval_hours: 0,
+                confirm_script_sha256: None,
+            },
+            &mut kernel,
+        )
+        .unwrap();
+        book.save_visual_rules(
+            vec![VisualRule {
+                id: String::new(),
+                enabled: true,
+                scope: visual_rules::VisualRuleScope::Global,
+                rule_type: visual_rules::VisualRuleType::DomainSuffix,
+                value: "custom-direct.example".into(),
+                policy: "DIRECT".into(),
+                no_resolve: false,
+                note: String::new(),
+            }],
+            &mut kernel,
+        )
+        .unwrap();
+
+        book.enable(CUSTOM_PROFILE_ID, &RejectSource, &mut kernel);
+        let running: Value = serde_yaml::from_str(kernel.running.as_deref().unwrap()).unwrap();
+        assert_ne!(running["mixed-port"], 9123, "custom mode skips override library");
+        let first_rule = running["rules"].as_sequence().unwrap()[0].as_str().unwrap();
+        assert_eq!(first_rule, "DOMAIN-SUFFIX,custom-direct.example,DIRECT");
+    }
+
+    #[test]
+    fn automatic_snapshots_capture_diff_and_reversibly_rollback_while_excluded_from_backups() {
+        let dir = temp_dir("snap-e2e");
+        let mut book = ProfileBook::open(&dir.0);
+        let yaml_v1 = "mixed-port: 7890\nmode: rule\nproxies:\n  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nrules:\n  - MATCH,DIRECT\n";
+        let yaml_v2 = "mixed-port: 7899\nmode: rule\nproxies:\n  - { name: HK-2, type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: p }\nrules:\n  - MATCH,DIRECT\n";
+        book.add_local("a.yaml", yaml_v1);
+        let mut kernel = CustomTestKernel::default();
+        book.enable("p1", &RejectSource, &mut kernel);
+        book.connected = true;
+        book.kernel_running = true;
+
+        // YAML edit automatically captures a YamlEdit snapshot of v1.
+        book.save_profile_content("p1", yaml_v2, &mut kernel);
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7899);
+        let snaps = book.list_snapshots(Some("p1"));
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].trigger, SnapshotTrigger::YamlEdit);
+
+        // Diff shows v1 vs v2.
+        let diff = book.snapshot_diff(&snaps[0].id).unwrap();
+        assert!(diff.snapshot_text.contains("7890"));
+        assert!(diff.current_text.contains("7899"));
+
+        // Snapshots are excluded from profiles.json and ProfileBackup.
+        let backup_json = serde_json::to_string(&book.backup_state()).unwrap();
+        assert!(!backup_json.contains(&snaps[0].id));
+        let disk_json = fs::read_to_string(dir.0.join("profiles.json")).unwrap();
+        assert!(!disk_json.contains(&snaps[0].id));
+
+        // Rollback restores v1, reloads live kernel, AND saves a ManualRollback snapshot of v2!
+        book.rollback_snapshot(&snaps[0].id, &RejectSource, &mut kernel)
+            .unwrap();
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7890);
+        let after_rb = book.list_snapshots(Some("p1"));
+        assert_eq!(after_rb.len(), 2);
+        assert_eq!(after_rb[0].trigger, SnapshotTrigger::ManualRollback);
+
+        // Rolling back to the ManualRollback snapshot brings v2 back (reversible!).
+        book.rollback_snapshot(&after_rb[0].id, &RejectSource, &mut kernel)
+            .unwrap();
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7899);
+
+        // AutoSyncPull workspace snapshot capture & corrupt file refusal.
+        let sync_snap = book.capture_auto_sync_snapshot().expect("auto-sync snapshot");
+        assert_eq!(sync_snap.trigger, SnapshotTrigger::AutoSyncPull);
+        fs::write(
+            book.snapshots.dir().join(format!("{}.json", sync_snap.id)),
+            b"corrupted",
+        )
+        .unwrap();
+        assert!(book
+            .rollback_snapshot(&sync_snap.id, &RejectSource, &mut kernel)
+            .is_err());
+        assert_eq!(port_of(kernel.loaded.last().unwrap()), 7899);
+    }
+
+    #[test]
+    fn reorder_profiles_and_custom_nodes_persist_and_backup_round_trips() {
+        let dir = temp_dir("reorder-e2e");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("one.yaml", &config(7890));
+        book.add_local("two.yaml", &config(7891));
+        book.add_local("three.yaml", &config(7892));
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+
+        let snap = book
+            .reorder_profiles(&["p3".into(), "p1".into(), "p2".into()])
+            .unwrap();
+        let ids: Vec<&str> = snap.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["p3", "p1", "p2"]);
+
+        for name in ["NodeA", "NodeB"] {
+            book.save_custom_node(
+                SaveCustomNodeInput {
+                    id: None,
+                    name: Some(name.into()),
+                    enabled: true,
+                    note: String::new(),
+                    dialer: DialerTarget::Direct,
+                    simple: Some(SimpleProxyForm {
+                        protocol: "socks5".into(),
+                        name: name.into(),
+                        server: "1.2.3.4".into(),
+                        port: 1080,
+                        username: String::new(),
+                        password: String::new(),
+                        tls: false,
+                        udp: true,
+                        skip_cert_verify: false,
+                    }),
+                    raw_yaml: None,
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        }
+        let reordered_nodes = book
+            .reorder_custom_nodes(&["cn2".into(), "cn1".into()], &mut kernel)
+            .unwrap();
+        let node_names: Vec<&str> = reordered_nodes
+            .custom_nodes
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(node_names, ["NodeB", "NodeA"]);
+
+        // Reopen from disk -> order persists.
+        let reopened = ProfileBook::open(&dir.0);
+        let reopened_ids: Vec<&str> = reopened.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(reopened_ids, ["p3", "p1", "p2"]);
+        let reopened_nodes: Vec<&str> = reopened
+            .custom_nodes
+            .nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(reopened_nodes, ["NodeB", "NodeA"]);
+
+        // Backup & restore into fresh ProfileBook preserves override_library, visual_rules, override_ids, and order.
+        let backup = reopened.backup_state();
+        let dir2 = temp_dir("reorder-restore");
+        let mut fresh = ProfileBook::open(&dir2.0);
+        fresh.restore_backup(backup, &RejectSource, &mut kernel).unwrap();
+        let restored_ids: Vec<&str> = fresh.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(restored_ids, ["p3", "p1", "p2"]);
     }
 }

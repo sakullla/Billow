@@ -199,6 +199,13 @@ pub enum Key {
     TrayCopyProxyEnvFailed,
     ProxyGuardRestored,
     DesktopNetworkRecovery,
+    OverrideScriptUnconfirmed,
+    OverrideRemoteEmpty,
+    OverrideInlineName,
+    OverrideFetchFailed,
+    VisualRuleMissingTarget,
+    SnapshotCorrupt,
+    SnapshotMissing,
 }
 
 impl Key {
@@ -462,6 +469,25 @@ impl Key {
                 "检测到系统唤醒或网络变更（{event}），已通知内核恢复连接与 DNS",
                 Some("Detected system wake or network change ({event}); notified kernel to recover connections and DNS"),
             ),
+            Self::OverrideScriptUnconfirmed => (
+                "远程 JS 脚本尚未预览确认，已安全跳过",
+                Some("Remote JS script is not confirmed yet and was skipped"),
+            ),
+            Self::OverrideRemoteEmpty => (
+                "远程覆写尚未拉取内容，已跳过",
+                Some("Remote override has no cached content yet and was skipped"),
+            ),
+            Self::OverrideInlineName => ("单配置覆写", Some("Profile override")),
+            Self::OverrideFetchFailed => ("远程覆写拉取失败", Some("Failed to fetch remote override")),
+            Self::VisualRuleMissingTarget => (
+                "策略目标「{policy}」在当前配置中不存在，已安全跳过",
+                Some("Target policy “{policy}” does not exist in the current config and was skipped"),
+            ),
+            Self::SnapshotCorrupt => (
+                "快照文件已损坏，无法回滚",
+                Some("The snapshot file is damaged and cannot be rolled back"),
+            ),
+            Self::SnapshotMissing => ("找不到对应的快照", Some("Snapshot not found")),
         }
     }
 }
@@ -630,6 +656,13 @@ mod tests {
             Key::TrayCopyProxyEnvFailed,
             Key::ProxyGuardRestored,
             Key::DesktopNetworkRecovery,
+            Key::OverrideScriptUnconfirmed,
+            Key::OverrideRemoteEmpty,
+            Key::OverrideInlineName,
+            Key::OverrideFetchFailed,
+            Key::VisualRuleMissingTarget,
+            Key::SnapshotCorrupt,
+            Key::SnapshotMissing,
         ] {
             assert!(!tr_at(Locale::ZhCn, key).trim().is_empty(), "{key:?} has no Chinese text");
             assert!(!tr_at(Locale::En, key).trim().is_empty(), "{key:?} has no English text");

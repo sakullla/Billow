@@ -16,14 +16,17 @@ mod kernel;
 mod mrs;
 mod nodes;
 mod override_engine;
+mod override_library;
 mod packed;
 mod profile;
 mod shell;
 mod shutdown;
+mod snapshots;
 mod takeover;
 mod tray;
 mod traffic_history;
 mod resources;
+mod visual_rules;
 #[cfg(target_os = "windows")]
 mod win_process;
 
@@ -572,6 +575,9 @@ fn prepare_profiles(app: &tauri::App) {
         )),
     };
     let mut book = ProfileBook::open(&directory);
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        book.set_snapshots_dir(data_dir.join("snapshots"));
+    }
     let mut runtime = ProcessRuntime::new(&directory);
     #[cfg(not(target_os = "android"))]
     if let Ok(resources) = app.path().resource_dir() {

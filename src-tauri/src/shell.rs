@@ -9,6 +9,42 @@ pub const DEFAULT_HEIGHT: f64 = 680.0;
 pub const MIN_WIDTH: f64 = 360.0;
 pub const MIN_HEIGHT: f64 = 480.0;
 const MAX_EDGE: f64 = 10000.0;
+pub const MAX_FAVORITE_GROUPS: usize = 200;
+pub const MAX_FAVORITE_NODES_PER_GROUP: usize = 200;
+pub const MAX_HOME_PINNED_GROUPS: usize = 64;
+pub const MAX_TRUSTED_SSIDS: usize = 100;
+pub const DEFAULT_SYNC_INTERVAL_MINS: u32 = 15;
+pub const DEFAULT_SYNC_MAX_REMOTE: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WifiSceneAction {
+    #[default]
+    Direct,
+    Disconnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WifiSceneSettings {
+    pub enabled: bool,
+    pub trusted_ssids: Vec<String>,
+    pub action: WifiSceneAction,
+}
+
+impl WifiSceneSettings {
+    pub fn normalized(mut self) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        self.trusted_ssids = self
+            .trusted_ssids
+            .into_iter()
+            .map(|raw| clean_field(&raw, 64, true))
+            .filter(|ssid| !ssid.is_empty() && seen.insert(ssid.clone()))
+            .take(MAX_TRUSTED_SSIDS)
+            .collect();
+        self
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ShellState {
@@ -59,6 +95,27 @@ pub struct ShellState {
     /// Off by default to avoid unnecessary background polling when idle.
     #[serde(default)]
     pub show_tray_speed: bool,
+    /// Favorited node names per proxy group (R7), synced via `ShellBackup`.
+    #[serde(default)]
+    pub favorite_nodes: BTreeMap<String, Vec<String>>,
+    /// Pinned proxy group names on the Home page (R7), synced via `ShellBackup`.
+    #[serde(default)]
+    pub home_pinned_groups: Vec<String>,
+    /// Cross-platform Wi-Fi / SSID automation settings (R5), synced via `ShellBackup`.
+    #[serde(default)]
+    pub wifi_scene: WifiSceneSettings,
+    /// Machine-local WebDAV bidirectional auto-sync switch (R6). Never in `ShellBackup`.
+    #[serde(default)]
+    pub webdav_auto_sync: bool,
+    /// Machine-local WebDAV auto-sync check interval in minutes (5/15/30/60, default 15).
+    #[serde(default = "default_sync_interval_mins")]
+    pub webdav_sync_interval_mins: u32,
+    /// Machine-local WebDAV auto-sync remote revision cap (3..=30, default 10).
+    #[serde(default = "default_sync_max_remote")]
+    pub webdav_sync_max_remote: u32,
+    /// Machine-local flag for encrypted WebDAV auto-sync (passphrase lives only in OS keystore).
+    #[serde(default)]
+    pub webdav_sync_encrypted: bool,
 }
 
 fn default_true() -> bool {
@@ -89,6 +146,14 @@ fn default_height() -> f64 {
     DEFAULT_HEIGHT
 }
 
+fn default_sync_interval_mins() -> u32 {
+    DEFAULT_SYNC_INTERVAL_MINS
+}
+
+fn default_sync_max_remote() -> u32 {
+    DEFAULT_SYNC_MAX_REMOTE
+}
+
 impl Default for ShellState {
     fn default() -> Self {
         Self {
@@ -108,6 +173,13 @@ impl Default for ShellState {
             auto_exit_ip: false,
             traffic_history: false,
             show_tray_speed: false,
+            favorite_nodes: BTreeMap::new(),
+            home_pinned_groups: Vec::new(),
+            wifi_scene: WifiSceneSettings::default(),
+            webdav_auto_sync: false,
+            webdav_sync_interval_mins: DEFAULT_SYNC_INTERVAL_MINS,
+            webdav_sync_max_remote: DEFAULT_SYNC_MAX_REMOTE,
+            webdav_sync_encrypted: false,
         }
     }
 }
@@ -138,6 +210,12 @@ pub struct ShellBackup {
     pub traffic_history: bool,
     /// macOS menu bar live speed toggle (R3).
     pub show_tray_speed: bool,
+    /// Favorited nodes per proxy group (R7).
+    pub favorite_nodes: BTreeMap<String, Vec<String>>,
+    /// Pinned proxy groups on Home (R7).
+    pub home_pinned_groups: Vec<String>,
+    /// Wi-Fi / SSID automation preferences (R5).
+    pub wifi_scene: WifiSceneSettings,
 }
 
 impl Default for ShellBackup {
@@ -153,6 +231,9 @@ impl Default for ShellBackup {
             hotkeys: BTreeMap::new(),
             traffic_history: false,
             show_tray_speed: false,
+            favorite_nodes: BTreeMap::new(),
+            home_pinned_groups: Vec::new(),
+            wifi_scene: WifiSceneSettings::default(),
         }
     }
 }
@@ -170,12 +251,15 @@ impl ShellBackup {
             hotkeys: state.hotkeys.clone(),
             traffic_history: state.traffic_history,
             show_tray_speed: state.show_tray_speed,
+            favorite_nodes: clean_favorite_nodes(&state.favorite_nodes),
+            home_pinned_groups: clean_home_pinned_groups(&state.home_pinned_groups),
+            wifi_scene: state.wifi_scene.clone().normalized(),
         }
     }
 
     /// Apply these settings onto the current state. Everything a backup leaves
     /// out is taken from `current`, so a restore never moves the window or
-    /// replaces the WebDAV account configured on this machine.
+    /// replaces the WebDAV account or local auto-sync switches on this machine.
     pub fn apply(&self, current: &ShellState) -> ShellState {
         ShellState {
             theme: resolve_theme(&self.theme).to_string(),
@@ -190,6 +274,9 @@ impl ShellBackup {
             hotkeys: crate::hotkeys::clean_bindings(&self.hotkeys),
             traffic_history: self.traffic_history,
             show_tray_speed: self.show_tray_speed,
+            favorite_nodes: clean_favorite_nodes(&self.favorite_nodes),
+            home_pinned_groups: clean_home_pinned_groups(&self.home_pinned_groups),
+            wifi_scene: self.wifi_scene.clone().normalized(),
             ..current.clone()
         }
     }
@@ -268,11 +355,64 @@ pub fn normalize(mut state: ShellState) -> ShellState {
     // A password may legitimately hold spaces, so only control characters go.
     state.webdav_password = clean_field(&state.webdav_password, 500, false);
     state.hotkeys = crate::hotkeys::clean_bindings(&state.hotkeys);
+    state.favorite_nodes = clean_favorite_nodes(&state.favorite_nodes);
+    state.home_pinned_groups = clean_home_pinned_groups(&state.home_pinned_groups);
+    state.wifi_scene = state.wifi_scene.normalized();
+    state.webdav_sync_interval_mins = resolve_sync_interval_mins(state.webdav_sync_interval_mins);
+    state.webdav_sync_max_remote = resolve_sync_max_remote(state.webdav_sync_max_remote);
     if usable_window_size(state.width, state.height).is_none() {
         state.width = DEFAULT_WIDTH;
         state.height = DEFAULT_HEIGHT;
     }
     state
+}
+
+pub fn resolve_sync_interval_mins(value: u32) -> u32 {
+    match value {
+        5 | 15 | 30 | 60 => value,
+        _ => DEFAULT_SYNC_INTERVAL_MINS,
+    }
+}
+
+pub fn resolve_sync_max_remote(value: u32) -> u32 {
+    if value == 0 {
+        DEFAULT_SYNC_MAX_REMOTE
+    } else {
+        value.clamp(3, 30)
+    }
+}
+
+pub fn clean_favorite_nodes(raw: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut cleaned = BTreeMap::new();
+    for (group, nodes) in raw {
+        if cleaned.len() >= MAX_FAVORITE_GROUPS {
+            break;
+        }
+        let group = clean_field(group, 128, true);
+        if group.is_empty() {
+            continue;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let items: Vec<String> = nodes
+            .iter()
+            .map(|node| clean_field(node, 200, true))
+            .filter(|node| !node.is_empty() && seen.insert(node.clone()))
+            .take(MAX_FAVORITE_NODES_PER_GROUP)
+            .collect();
+        if !items.is_empty() {
+            cleaned.insert(group, items);
+        }
+    }
+    cleaned
+}
+
+pub fn clean_home_pinned_groups(raw: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    raw.iter()
+        .map(|group| clean_field(group, 128, true))
+        .filter(|group| !group.is_empty() && seen.insert(group.clone()))
+        .take(MAX_HOME_PINNED_GROUPS)
+        .collect()
 }
 
 fn clean_field(raw: &str, limit: usize, trim: bool) -> String {
@@ -417,6 +557,19 @@ mod tests {
             auto_exit_ip: true,
             traffic_history: true,
             show_tray_speed: true,
+            favorite_nodes: [("Proxy".to_string(), vec!["HK-01".to_string(), "JP-01".to_string()])]
+                .into_iter()
+                .collect(),
+            home_pinned_groups: vec!["Proxy".to_string()],
+            wifi_scene: WifiSceneSettings {
+                enabled: true,
+                trusted_ssids: vec!["HomeWiFi".to_string()],
+                action: WifiSceneAction::Disconnect,
+            },
+            webdav_auto_sync: true,
+            webdav_sync_interval_mins: 30,
+            webdav_sync_max_remote: 15,
+            webdav_sync_encrypted: true,
         };
         write_shell_state(&path, &state).unwrap();
         let loaded = read_shell_state(&path);
@@ -632,5 +785,56 @@ mod tests {
         let legacy: ShellBackup = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
         assert!(!legacy.show_tray_speed);
         assert!(!legacy.apply(&enabled).show_tray_speed);
+    }
+
+    #[test]
+    fn favorites_pinned_groups_wifi_scene_and_sync_fields_normalize_and_backup_cleanly() {
+        let mut raw = ShellState::default();
+        raw.favorite_nodes.insert(
+            "Proxy".into(),
+            vec!["HK-01".into(), "HK-01".into(), "".into(), "JP-01".into()],
+        );
+        raw.home_pinned_groups = vec!["Proxy".into(), "Proxy".into(), "Media".into()];
+        raw.wifi_scene = WifiSceneSettings {
+            enabled: true,
+            trusted_ssids: vec![" Home ".into(), "Home".into(), "".into()],
+            action: WifiSceneAction::Disconnect,
+        };
+        raw.webdav_auto_sync = true;
+        raw.webdav_sync_interval_mins = 99; // invalid -> fallback 15
+        raw.webdav_sync_max_remote = 50; // clamped -> 30
+        raw.webdav_sync_encrypted = true;
+
+        let normalized = normalize(raw);
+        assert_eq!(normalized.favorite_nodes["Proxy"], vec!["HK-01", "JP-01"]);
+        assert_eq!(normalized.home_pinned_groups, vec!["Proxy", "Media"]);
+        assert_eq!(normalized.wifi_scene.trusted_ssids, vec!["Home"]);
+        assert_eq!(normalized.webdav_sync_interval_mins, 15);
+        assert_eq!(normalized.webdav_sync_max_remote, 30);
+
+        // Backup carries favorites, pinned groups and wifi_scene, but leaves machine-local sync switches out.
+        let backup = ShellBackup::of(&normalized);
+        let json = serde_json::to_string(&backup).unwrap();
+        assert!(!json.contains("webdav_auto_sync"), "{json}");
+        assert!(!json.contains("webdav_sync_encrypted"), "{json}");
+
+        let target = ShellState {
+            webdav_auto_sync: false,
+            webdav_sync_interval_mins: 5,
+            webdav_sync_max_remote: 6,
+            webdav_sync_encrypted: false,
+            ..ShellState::default()
+        };
+        let restored = serde_json::from_str::<ShellBackup>(&json)
+            .unwrap()
+            .apply(&target);
+        assert_eq!(restored.favorite_nodes["Proxy"], vec!["HK-01", "JP-01"]);
+        assert_eq!(restored.home_pinned_groups, vec!["Proxy", "Media"]);
+        assert!(restored.wifi_scene.enabled);
+        assert_eq!(restored.wifi_scene.action, WifiSceneAction::Disconnect);
+        assert!(!restored.webdav_auto_sync);
+        assert_eq!(restored.webdav_sync_interval_mins, 5);
+        assert_eq!(restored.webdav_sync_max_remote, 6);
+        assert!(!restored.webdav_sync_encrypted);
     }
 }

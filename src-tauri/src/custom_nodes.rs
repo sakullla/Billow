@@ -197,6 +197,37 @@ impl CustomNodesState {
     pub fn has_enabled_nodes(&self) -> bool {
         self.nodes.iter().any(|node| node.enabled)
     }
+
+    pub fn reorder_nodes(&mut self, ids: &[String]) -> Result<(), String> {
+        let mut seen = HashSet::new();
+        for raw in ids {
+            let id = raw.trim();
+            if !seen.insert(id.to_string()) {
+                return Err("自建节点排序列表包含重复节点".to_string());
+            }
+            if !self.nodes.iter().any(|node| node.id == id) {
+                return Err(format!("自建节点排序列表包含未知节点：{id}"));
+            }
+        }
+        let existing_order: Vec<String> = self.nodes.iter().map(|node| node.id.clone()).collect();
+        let mut by_id: HashMap<String, CustomNode> = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .map(|node| (node.id.clone(), node))
+            .collect();
+        let mut reordered = Vec::with_capacity(by_id.len());
+        for raw in ids {
+            if let Some(node) = by_id.remove(raw.trim()) {
+                reordered.push(node);
+            }
+        }
+        for id in existing_order {
+            if let Some(node) = by_id.remove(&id) {
+                reordered.push(node);
+            }
+        }
+        self.nodes = reordered;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2810,5 +2841,24 @@ rules:
         assert!(wg_share.uri.is_none());
         assert!(wg_share.reason.is_some());
         assert!(wg_share.yaml.contains("wireguard"));
+    }
+
+    #[test]
+    fn reorder_nodes_reorders_preserves_unmentioned_and_rejects_invalid() {
+        let mut state = CustomNodesState::default();
+        for name in ["A", "B", "C"] {
+            let id = state.alloc_node_id();
+            state.nodes.push(CustomNode {
+                id,
+                name: name.to_string(),
+                ..Default::default()
+            });
+        }
+        state.reorder_nodes(&["cn3".into(), "cn1".into()]).unwrap();
+        let ids: Vec<&str> = state.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["cn3", "cn1", "cn2"]);
+
+        assert!(state.reorder_nodes(&["cn1".into(), "cn1".into()]).is_err());
+        assert!(state.reorder_nodes(&["cn999".into()]).is_err());
     }
 }

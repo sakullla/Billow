@@ -12,6 +12,7 @@
 //!   with memory and time limits; `console.log` output is collected.
 
 use rquickjs::{CatchResultExt, CaughtError, Context, Function, Object, Promise, Runtime, Value as JsValue};
+use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::time::{Duration, Instant};
 
@@ -23,10 +24,20 @@ const SCRIPT_MEMORY: usize = 256 * 1024 * 1024;
 const SCRIPT_STACK: usize = 1024 * 1024;
 const MAX_LOGS: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OverrideKind {
     Yaml,
     Script,
+}
+
+impl OverrideKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yaml => "yaml",
+            Self::Script => "script",
+        }
+    }
 }
 
 /// Result of applying an override: the merged config and anything the script logged.
