@@ -263,6 +263,25 @@ const conflictModalOpen = ref(false)
 const conflictPassphrase = ref('')
 const showConflictPassphrase = ref(false)
 const conflictError = ref<string | null>(null)
+const conflictNeedsPassphraseOverride = ref(false)
+
+/**
+ * Rust `resolve_webdav_sync_conflict_inner` reads the OS keystore only when
+ * `webdav_sync_encrypted` is enabled (`sync.encrypted === true`). Require an
+ * explicit passphrase whenever the remote revision is encrypted and either no
+ * passphrase is stored or encrypted auto-sync is turned off, and also reveal
+ * the input after a failed encrypted `use_remote` attempt so a rotated remote
+ * passphrase can be entered directly.
+ */
+const conflictPassphraseRequired = computed(() =>
+  Boolean(sync.value.conflict?.remote_encrypted && (!sync.value.passphrase_stored || !sync.value.encrypted)),
+)
+const showConflictPassphraseField = computed(() =>
+  Boolean(
+    sync.value.conflict?.remote_encrypted &&
+      (conflictPassphraseRequired.value || conflictNeedsPassphraseOverride.value),
+  ),
+)
 
 const secretStoreBackendLabel = computed(() => {
   switch (sync.value.secret_store_backend) {
@@ -411,6 +430,7 @@ function openConflictModal() {
   conflictError.value = null
   conflictPassphrase.value = ''
   showConflictPassphrase.value = false
+  conflictNeedsPassphraseOverride.value = false
   conflictModalOpen.value = true
 }
 
@@ -419,13 +439,14 @@ function closeConflictModal() {
   conflictModalOpen.value = false
   conflictPassphrase.value = ''
   showConflictPassphrase.value = false
+  conflictNeedsPassphraseOverride.value = false
   conflictError.value = null
 }
 
 async function resolveConflict(resolution: SyncConflictResolution) {
   const info = sync.value.conflict
   if (!info || syncBusy.value) return
-  if (resolution === 'use_remote' && info.remote_encrypted && !sync.value.passphrase_stored && !conflictPassphrase.value) {
+  if (resolution === 'use_remote' && conflictPassphraseRequired.value && !conflictPassphrase.value) {
     conflictError.value = tr('云端同步副本已加密，请先输入解密口令')
     return
   }
@@ -438,8 +459,14 @@ async function resolveConflict(resolution: SyncConflictResolution) {
     conflictModalOpen.value = false
     conflictPassphrase.value = ''
     showConflictPassphrase.value = false
-  } else if (store.lastRunError.value) {
-    conflictError.value = store.lastRunError.value
+    conflictNeedsPassphraseOverride.value = false
+  } else {
+    if (resolution === 'use_remote' && info.remote_encrypted) {
+      conflictNeedsPassphraseOverride.value = true
+    }
+    if (store.lastRunError.value) {
+      conflictError.value = store.lastRunError.value
+    }
   }
 }
 
@@ -1707,7 +1734,7 @@ function backupTitle(item: RemoteBackup): string {
       </dl>
 
       <label
-        v-if="sync.conflict.remote_encrypted && !sync.passphrase_stored"
+        v-if="showConflictPassphraseField"
         class="field"
       >
         <span>{{ tr('云端解密口令（采用云端时需要）') }}</span>

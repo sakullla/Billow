@@ -775,4 +775,93 @@ describe('BackupSection', () => {
       expect(store.syncStatus.value.phase).toBe('synced')
     })
   })
+
+  it('requires passphrase in conflict modal when remote is encrypted and encrypted auto-sync is off despite stored passphrase, and reveals override field after failed decryption (R6)', async () => {
+    const { backend, store } = await setup({ syncConflict: true, secretStoreAvailable: true })
+    const baseStatus = await backend.webdavSyncStatus()
+    const encryptedConflict = {
+      ...baseStatus.conflict!,
+      remote_encrypted: true,
+    }
+
+    // Case 1: passphrase_stored=true but encrypted=false -> backend will NOT read keystore; modal must require passphrase.
+    let currentMockStatus = {
+      ...baseStatus,
+      enabled: true,
+      encrypted: false,
+      passphrase_stored: true,
+      phase: 'conflict' as const,
+      conflict: encryptedConflict,
+    }
+    vi.spyOn(backend, 'webdavSyncStatus').mockImplementation(async () => ({ ...currentMockStatus }))
+    store.syncStatus.value = { ...currentMockStatus }
+    const resolveSpy = vi.spyOn(backend, 'resolveWebdavSyncConflict').mockImplementation(async () => {
+      currentMockStatus = {
+        ...currentMockStatus,
+        phase: 'synced' as const,
+        conflict: null,
+      } as unknown as typeof currentMockStatus
+      return { ...currentMockStatus }
+    })
+    await flushPromises()
+
+    await click('webdav-sync-open-conflict')
+    expect(document.querySelector('[data-testid="webdav-conflict-passphrase"]')).not.toBeNull()
+
+    // Empty passphrase blocks use_remote inline without calling backend.
+    await click('webdav-conflict-use-remote')
+    expect(find('[data-testid="webdav-conflict-error"]').textContent).toContain('口令')
+    expect(resolveSpy).not.toHaveBeenCalled()
+
+    // Entering passphrase succeeds and passes it to resolveWebdavSyncConflict.
+    await type('webdav-conflict-passphrase', 'manual-override-pass')
+    await click('webdav-conflict-use-remote')
+    await vi.waitFor(() => {
+      expect(resolveSpy).toHaveBeenCalledWith('use_remote', 'manual-override-pass')
+      expect(store.syncStatus.value.phase).toBe('synced')
+    })
+
+    // Case 2: encrypted=true & passphrase_stored=true, but remote used a rotated passphrase -> decryption failure reveals override field.
+    currentMockStatus = {
+      ...baseStatus,
+      enabled: true,
+      encrypted: true,
+      passphrase_stored: true,
+      phase: 'conflict' as const,
+      conflict: encryptedConflict,
+    }
+    let attempt = 0
+    resolveSpy.mockReset()
+    resolveSpy.mockImplementation(async () => {
+      attempt += 1
+      if (attempt === 1) throw new Error('口令不正确，无法解密云端备份')
+      currentMockStatus = {
+        ...currentMockStatus,
+        phase: 'synced' as const,
+        conflict: null,
+      } as unknown as typeof currentMockStatus
+      return { ...currentMockStatus }
+    })
+    store.syncStatus.value = { ...currentMockStatus }
+    await flushPromises()
+
+    await click('webdav-sync-open-conflict')
+    // Initially hidden because encrypted && passphrase_stored are both true.
+    expect(document.querySelector('[data-testid="webdav-conflict-passphrase"]')).toBeNull()
+
+    // First attempt fails decryption -> modal stays open, displays error, and reveals passphrase override input.
+    await click('webdav-conflict-use-remote')
+    await vi.waitFor(() => {
+      expect(find('[data-testid="webdav-conflict-error"]').textContent).toContain('口令不正确')
+      expect(document.querySelector('[data-testid="webdav-conflict-passphrase"]')).not.toBeNull()
+    })
+
+    // Retry with rotated passphrase succeeds.
+    await type('webdav-conflict-passphrase', 'rotated-remote-pass')
+    await click('webdav-conflict-use-remote')
+    await vi.waitFor(() => {
+      expect(resolveSpy).toHaveBeenLastCalledWith('use_remote', 'rotated-remote-pass')
+      expect(store.syncStatus.value.phase).toBe('synced')
+    })
+  })
 })

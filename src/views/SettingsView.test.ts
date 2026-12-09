@@ -531,7 +531,19 @@ describe('SettingsView & panes (T7)', () => {
       const row = winWrapper.get('[data-testid="win-service-row"]')
       expect(row.attributes('data-setting')).toBe('win-service')
       expect(row.text()).toContain('需要修复')
-      expect(winWrapper.find('[data-testid="win-service-repair-hint"]').exists()).toBe(true)
+      expect(winWrapper.get('[data-testid="win-service-repair-hint"]').text()).toContain('当前服务版本为')
+
+      // Policy/binary needs_repair with matching versions must not quote identical versions as a mismatch.
+      winStore.winService.value = {
+        ...winStore.winService.value!,
+        state: 'needs_repair',
+        installed_version: winStore.winService.value!.expected_version,
+        detail: '服务配置校验失败，请重新修复',
+      }
+      await flushPromises()
+      const genericRepairHint = winWrapper.get('[data-testid="win-service-repair-hint"]').text()
+      expect(genericRepairHint).not.toContain('当前服务版本为')
+      expect(genericRepairHint).toContain('修复服务')
 
       await winWrapper.get('[data-testid="win-service-repair"]').trigger('click')
       await vi.waitFor(() => {
@@ -602,6 +614,20 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="wifi-ssid-add"]').trigger('submit')
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Office-WiFi"]').exists()).toBe(true)
+
+      // Submitting via Enter while a previous save is in flight must preserve ssidDraft instead of silently dropping it.
+      store.busy.wifiScene = true
+      await flushPromises()
+      const ssidInput = wrapper.get('[data-testid="wifi-ssid-input"]')
+      await ssidInput.setValue('Pending-WiFi')
+      await wrapper.get('.wifi-ssid-form').trigger('submit')
+      await flushPromises()
+      expect((ssidInput.element as HTMLInputElement).value).toBe('Pending-WiFi')
+      delete store.busy.wifiScene
+      await flushPromises()
+      await wrapper.get('.wifi-ssid-form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Pending-WiFi"]').exists()).toBe(true)
 
       await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
       await flushPromises()

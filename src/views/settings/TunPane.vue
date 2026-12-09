@@ -240,6 +240,16 @@ const winServiceInstalled = computed(() => {
   return state === 'running' || state === 'stopped' || state === 'needs_repair'
 })
 
+const winServiceVersionMismatch = computed(() => {
+  const status = winServiceStatus.value
+  return Boolean(
+    status?.state === 'needs_repair' &&
+      status.installed_version &&
+      status.expected_version &&
+      status.installed_version !== status.expected_version,
+  )
+})
+
 // ── Linux TUN permissions & graphical pkexec elevation (R4)
 const linuxStatus = ref<LinuxTunStatus | null>(null)
 const linuxChecking = ref(false)
@@ -350,7 +360,10 @@ watch(
             data-testid="win-service-repair-hint"
           >
             <Icon name="alert" :size="13" />
-            <span>{{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}</span>
+            <span v-if="winServiceVersionMismatch">
+              {{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}
+            </span>
+            <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
           </p>
           <p v-if="winServiceMeta" class="muted small mono win-service-meta" data-testid="win-service-meta">
             {{ winServiceMeta }}

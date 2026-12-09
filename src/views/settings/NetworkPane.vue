@@ -281,6 +281,7 @@ async function saveWifi(patch: Partial<{ enabled: boolean; trusted_ssids: string
 }
 
 function addTrustedSsid(raw: string) {
+  if (wifiBusy.value) return
   const cleaned = raw.trim()
   if (!cleaned) return
   if (wifi.value.trusted_ssids.includes(cleaned)) {
@@ -292,11 +293,12 @@ function addTrustedSsid(raw: string) {
 }
 
 function removeTrustedSsid(ssid: string) {
+  if (wifiBusy.value) return
   void saveWifi({ trusted_ssids: wifi.value.trusted_ssids.filter((item) => item !== ssid) })
 }
 
 function addCurrentWifiSsid() {
-  if (!wifi.value.current_ssid || currentSsidTrusted.value) return
+  if (wifiBusy.value || !wifi.value.current_ssid || currentSsidTrusted.value) return
   addTrustedSsid(wifi.value.current_ssid)
 }
 
