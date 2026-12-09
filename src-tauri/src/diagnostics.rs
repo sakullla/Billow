@@ -156,6 +156,45 @@ fn rule_base(kind: &str, payload: &str, proxy: &str) -> String {
     )
 }
 
+/// Identity that pairs a config rule with the kernel's `/rules` row. Kernels
+/// report `IP-CIDR6` as `IPCIDR` and `FINAL` as `Match`, lowercase GeoIP and
+/// GeoSite codes, and print CIDRs in their own form. Those spellings must not
+/// turn a rule from the config into an apparently kernel-injected one.
+fn rule_match_base(kind: &str, payload: &str, proxy: &str) -> String {
+    let kind = match normalize_rule_kind(kind).as_str() {
+        "ipcidr6" => "ipcidr".to_string(),
+        "srcipcidr6" => "srcipcidr".to_string(),
+        "final" => "match".to_string(),
+        other => other.to_string(),
+    };
+    let payload = payload.trim();
+    let payload = match kind.as_str() {
+        "ipcidr" | "srcipcidr" => canonical_cidr(payload).unwrap_or_else(|| payload.to_lowercase()),
+        _ => payload.to_lowercase(),
+    };
+    format!("{kind}|{payload}|{}", proxy.trim())
+}
+
+/// `2604:0F20::1/32` and `2604:f20::/32` name the same network.
+fn canonical_cidr(text: &str) -> Option<String> {
+    let (address, prefix) = match text.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix.parse::<u8>().ok()?)),
+        None => (text, None),
+    };
+    match address.parse::<std::net::IpAddr>().ok()? {
+        std::net::IpAddr::V4(ip) => {
+            let prefix = prefix.unwrap_or(32);
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix.min(32))).unwrap_or(0);
+            Some(format!("{}/{}", std::net::Ipv4Addr::from(u32::from(ip) & mask), prefix.min(32)))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let prefix = prefix.unwrap_or(128);
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix.min(128))).unwrap_or(0);
+            Some(format!("{}/{}", std::net::Ipv6Addr::from(u128::from(ip) & mask), prefix.min(128)))
+        }
+    }
+}
+
 /// Keys for a `/rules` response, in the order the kernel reports them.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn rule_keys(rules: &[RuleView]) -> Vec<String> {
@@ -215,7 +254,7 @@ pub fn rule_rows(
 ) -> Vec<RuleRowView> {
     let mut available: HashMap<String, VecDeque<usize>> = HashMap::new();
     for (kernel_index, row) in kernel.iter().enumerate() {
-        available.entry(rule_base(&row.kind, &row.payload, &row.proxy))
+        available.entry(rule_match_base(&row.kind, &row.payload, &row.proxy))
             .or_default()
             .push_back(kernel_index);
     }
@@ -228,7 +267,7 @@ pub fn rule_rows(
             if disabled.contains(&rule.key) != disabled_pass {
                 continue;
             }
-            let base = rule_base(&rule.kind, &rule.payload, &rule.proxy);
+            let base = rule_match_base(&rule.kind, &rule.payload, &rule.proxy);
             if let Some(kernel_index) = available.get_mut(&base).and_then(VecDeque::pop_front) {
                 config_matches[config_index] = Some(kernel_index);
                 matched[kernel_index] = true;
@@ -3897,6 +3936,45 @@ rules:
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2].key, None);
         assert!(!rows[2].disabled);
+    }
+
+    #[test]
+    fn rule_rows_pair_config_rules_with_the_kernels_own_spelling() {
+        let yaml = "rules:
+  - IP-CIDR6,2604:F20::/32,ChatGPT,no-resolve
+  - IP-CIDR6,2620:120:e000:0::1/40,YouTube
+  - IP-CIDR,10.1.2.3/8,DIRECT
+  - GEOIP,LAN,DIRECT
+  - GEOIP,CN,DIRECT
+  - FINAL,Available
+";
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let config = config_rules(&value);
+        let view = |kind: &str, payload: &str, proxy: &str| RuleView {
+            kind: kind.to_string(),
+            payload: payload.to_string(),
+            proxy: proxy.to_string(),
+            hit_count: None,
+            last_hit: None,
+        };
+        // Mihomo and the Rust kernel both report IP-CIDR6 as IPCIDR, lowercase
+        // GeoIP codes, print canonical networks and call FINAL Match.
+        let kernel = vec![
+            view("IPCIDR", "2604:f20::/32", "ChatGPT"),
+            view("IPCIDR", "2620:120:e000::/40", "YouTube"),
+            view("IPCIDR", "10.0.0.0/8", "DIRECT"),
+            view("GeoIP", "lan", "DIRECT"),
+            view("GeoIP", "cn", "DIRECT"),
+            view("Match", "", "Available"),
+            view("ProcessName", "kernel-added", "DIRECT"),
+        ];
+        let rows = rule_rows(&config, &kernel, &BTreeSet::new());
+        assert_eq!(rows.len(), 7);
+        for (row, rule) in rows.iter().zip(&config) {
+            assert_eq!(row.key.as_deref(), Some(rule.key.as_str()), "{} {}", row.kind, row.payload);
+        }
+        assert_eq!(rows[0].payload, "2604:f20::/32", "rows show the kernel's own text");
+        assert_eq!(rows[6].key, None, "a rule only the kernel added stays read-only");
     }
 
     #[test]
