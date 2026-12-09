@@ -54,6 +54,11 @@ describe('settings catalog', () => {
     expect(searchSettings('配色', desktop).map((entry) => entry.id)).toContain('palette')
     expect(searchSettings('bypass', android)).toEqual([])
     expect(searchSettings('uwp', { ...desktop, windows: false })).toEqual([])
+    expect(searchSettings('服务模式', desktop).map((entry) => entry.id)).toContain('win-service')
+    expect(searchSettings('服务模式', { ...desktop, windows: false }).map((entry) => entry.id)).not.toContain('win-service')
+    expect(searchSettings('wifi', desktop).map((entry) => entry.id)).toContain('wifi-scene')
+    expect(searchSettings('webdav', desktop).map((entry) => entry.id)).toContain('webdav-auto-sync')
+    expect(searchSettings('数据目录', desktop).map((entry) => entry.id)).toContain('data-dir')
   })
 })
 

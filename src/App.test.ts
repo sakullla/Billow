@@ -387,7 +387,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="mode-segmented"] [data-value="global"]').attributes('aria-checked')).toBe('true')
   })
 
-  it('lists profiles with the active one first and switches on click', async () => {
+  it('lists profiles in user order and switches active profile on click', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="profiles"]').trigger('click')
     await flushPromises()
@@ -397,7 +397,7 @@ describe('App', () => {
     await cards[1].trigger('click')
     await settle(800)
     expect(wrapper.find('[data-profile="p2"]').classes()).toContain('current')
-    expect(wrapper.findAll('[data-profile]')[0].attributes('data-profile')).toBe('p2')
+    expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p1', 'p2', 'p3'])
   })
 
   async function openProfiles(wrapper: Awaited<ReturnType<typeof mountApp>>['wrapper']) {
@@ -635,8 +635,8 @@ describe('App', () => {
     const menu = wrapper.find('[role="menu"]')
     expect(menu.exists()).toBe(true)
     const items = () => menu.findAll('[role="menuitem"]')
-    // edit, content, override, effective config (current profile only), copy, remove
-    expect(items().length).toBe(6)
+    // edit, content, override, override-library, visual-rules, snapshots, effective config (current profile only), copy, remove
+    expect(items().length).toBe(9)
     expect(document.activeElement).toBe(items()[0].element)
 
     press(menu.element, 'ArrowDown')
@@ -880,7 +880,7 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
-    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats'])
+    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip'])
     await wrapper.find('[data-tool="rules"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('rules')

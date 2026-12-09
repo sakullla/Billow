@@ -25,4 +25,19 @@ describe('scoped styles', () => {
       .map(({ file, line, text }) => `${file}:${line} ${text.trim()}`)
     expect(offenders).toEqual([])
   })
+
+  it('preserves warning border styling on .sync-conflict-box in v5.css', () => {
+    const v5 = readFileSync(join(__dirname, 'styles', 'v5.css'), 'utf8')
+    expect(v5).not.toContain('.sync-conflict-box')
+  })
+
+  it('uses --ime-lift instead of raw --native-ime for bottom sheet keyboard lift in redesign.css', () => {
+    const redesign = readFileSync(join(__dirname, 'styles', 'redesign.css'), 'utf8')
+    expect(redesign).toContain('var(--ime-lift')
+    // Ensure .modal-backdrop.sheet rules do not apply raw --native-ime (which causes Android double-lift)
+    const sheetBlock = redesign.match(/\.modal-backdrop\.sheet\b[\s\S]*?\n\}/g) ?? []
+    for (const block of sheetBlock) {
+      expect(block).not.toContain('--native-ime')
+    }
+  })
 })

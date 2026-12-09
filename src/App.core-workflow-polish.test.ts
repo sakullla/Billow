@@ -1157,11 +1157,11 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     expect(body().find('[data-testid="sheet-refresh-p2"]').classes()).toContain('success')
   })
 
-  it('R2: pins/unpins home proxy groups with localStorage persistence and ignores stale names', async () => {
-    // Pre-seed storage with one stale group name and one valid group name
+  it('R2: migrates legacy localStorage home proxy group pins to backend state and preserves order across restarts', async () => {
+    // Pre-seed legacy storage with one stale group name and one valid group name
     localStorage.setItem('billow:home-pinned-groups', JSON.stringify(['已删除的失效组', '流媒体']))
 
-    const { wrapper } = await mountApp()
+    const { wrapper, backend } = await mountApp()
     const groupOrder = () =>
       wrapper.findAll('[data-testid="groups-card"] [data-group]').map((el) => el.attributes('data-group'))
 
@@ -1183,9 +1183,12 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     expect(groupOrder()[0]).toBe('自动选择')
     expect(JSON.parse(localStorage.getItem('billow:home-pinned-groups') ?? '[]')).not.toContain('流媒体')
 
-    // Remount preserves pinned order from localStorage
-    const remounted = await mountApp()
-    const remountOrder = remounted.wrapper
+    // Remount against the same backend preserves pinned order from ShellState
+    wrapper.unmount()
+    const remounted = mount(App, { props: { backend, width: 1200 }, attachTo: document.body })
+    mounted.push(remounted)
+    await settle(50)
+    const remountOrder = remounted
       .findAll('[data-testid="groups-card"] [data-group]')
       .map((el) => el.attributes('data-group'))
     expect(remountOrder[0]).toBe('自动选择')

@@ -92,6 +92,45 @@ describe('R42 language setting', () => {
     await wrapper.get('[data-testid="open-dns-query"]').trigger('click')
     await settle(20)
     expectEnglish('DNS query dialog')
+
+    // Close DNS dialog and check new R1-R3 lazy-loaded modals in English
+    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    await settle(40)
+    store.go('profiles')
+    await settle(80)
+    await wrapper.get('[data-testid="open-override-library"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(120)
+    expect(document.body.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
+    expectEnglish('Override Library modal')
+    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    await settle(40)
+
+    await wrapper.get('[data-testid="open-visual-rules"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(120)
+    expect(document.body.querySelector('[data-testid="visual-rules-modal"]')).not.toBeNull()
+    expectEnglish('Visual Rules modal')
+    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    await settle(40)
+
+    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(120)
+    expect(document.body.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
+    expectEnglish('Snapshots modal')
+    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    await settle(40)
+  })
+
+  it('keeps the Windows service mode pane free of untranslated text', async () => {
+    const wrapper = await mountApp(createDemoBackend({ latin: true, systemLocale: 'en', os: 'windows' }))
+    const store = (wrapper.vm as unknown as { store: any }).store
+    store.go('settings')
+    store.settingsTab.value = 'tun'
+    await settle(80)
+    expect(wrapper.find('[data-testid="win-service-row"]').exists()).toBe(true)
+    expectEnglish('Windows service mode pane')
   })
 
   it('keeps mobile settings root and diagnostic tool shortcuts free of untranslated text', async () => {
@@ -106,6 +145,7 @@ describe('R42 language setting', () => {
     expectEnglish('mobile settings root')
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="dns-query"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="traffic-stats"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]').exists()).toBe(true)
   })
 })
 

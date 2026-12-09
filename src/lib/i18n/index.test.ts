@@ -69,6 +69,21 @@ describe('frontend dictionary', () => {
     expect(t('settings.exitIp.detail')).toContain('hides the card when off')
     expect(t('settings.exitIp.detail')).toContain('ip.sb')
     expect(t('settings.exitIp.detail')).toContain('ipinfo.io')
+
+    // R1-R7 competitive parity copy spot-checks and zero stray CJK in UI_EN values
+    expect(tr('覆写库')).toBe('Override Library')
+    expect(tr('可视化分流规则')).toBe('Visual Routing Rules')
+    expect(tr('配置快照与回滚')).toBe('Snapshots & Rollback')
+    expect(tr('后台服务模式')).toBe('Background Service Mode')
+    expect(tr('Wi-Fi 场景自动化')).toBe('Wi-Fi Scene Automation')
+    expect(tr('WebDAV 自动云同步')).toBe('WebDAV Auto-Sync')
+    expect(tr('查出口 IP')).toBe('Check exit IP')
+    expect(tr('数据目录')).toBe('Data directory')
+    expect(tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: 'MacBook', 1: 4 })).toBe(
+      'Sync conflict with cloud (MacBook · r4); auto-sync is paused',
+    )
+    const strayCjk = Object.entries(UI_EN).filter(([k, v]) => k !== '简体中文' && /[\u3400-\u9fff]/.test(v))
+    expect(strayCjk).toEqual([])
   })
   it('falls back to Chinese when a key has no English text', () => {
     // An empty dictionary is how an untranslated key behaves: never a key or a blank.

@@ -208,6 +208,39 @@ describe('Exit IP lookup (R40)', () => {
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
   })
 
+  it('supports on-demand manual exit IP lookup from Home while auto-query stays off without background calls', async () => {
+    const { wrapper, backend } = await mountApp()
+    const store = storeOf(wrapper)
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+
+    expect(store.app.value?.auto_exit_ip).toBe(false)
+    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(false)
+
+    await connect(wrapper)
+    expect(exitSpy).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(true)
+
+    // Clicking the lightweight trigger queries on demand and reveals the card
+    await wrapper.find('[data-testid="home-exit-ip-trigger"]').trigger('click')
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+
+    // Switching nodes marks stale without triggering an automatic background query
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="exit-ip-stale"]').exists()).toBe(true)
+
+    // Collapsing returns cleanly to the lightweight trigger
+    await wrapper.find('[data-testid="exit-ip-dismiss"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(true)
+  })
+
   it('puts exit IP and traffic history together under 通用 → 首页与统计 on desktop', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
