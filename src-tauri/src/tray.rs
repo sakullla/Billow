@@ -39,10 +39,11 @@ impl TrayVisualState {
         }
     }
 
-    /// On macOS, only the disconnected icon stays a monochrome template; active
-    /// states disable template rendering so the colored status badge remains clear.
+    /// macOS menu bar icons are monochrome templates in every state, so they
+    /// follow the light/dark menu bar and the highlighted (menu open) state like
+    /// system items. The state is carried by the glyph's shape, not by color.
     pub fn as_template_on_macos(self) -> bool {
-        self == Self::Disconnected
+        true
     }
 
     /// RGBA badge color drawn in the bottom-right corner for connected states.
@@ -102,42 +103,30 @@ pub fn render_tray_rgba(
         return out;
     }
 
-    match state {
-        TrayVisualState::Disconnected => {
-            if !is_template_base {
-                // Softly desaturate and dim the colored desktop icon so disconnected
-                // stands out immediately from active states.
-                for px in out[..expected].chunks_exact_mut(4) {
-                    let a = px[3];
-                    if a == 0 {
-                        continue;
-                    }
-                    let luma = (0.299 * f32::from(px[0])
-                        + 0.587 * f32::from(px[1])
-                        + 0.114 * f32::from(px[2]))
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                    px[0] = ((u16::from(px[0]) + u16::from(luma) * 3) / 4) as u8;
-                    px[1] = ((u16::from(px[1]) + u16::from(luma) * 3) / 4) as u8;
-                    px[2] = ((u16::from(px[2]) + u16::from(luma) * 3) / 4) as u8;
-                    px[3] = ((u16::from(a) * 190) / 255) as u8;
-                }
+    if is_template_base {
+        render_template_state(&mut out[..expected], width, height, state);
+        return out;
+    }
+
+    if state == TrayVisualState::Disconnected {
+        // Softly desaturate and dim the colored desktop icon so disconnected
+        // stands out immediately from active states.
+        for px in out[..expected].chunks_exact_mut(4) {
+            let a = px[3];
+            if a == 0 {
+                continue;
             }
-            return out;
+            let luma = (0.299 * f32::from(px[0])
+                + 0.587 * f32::from(px[1])
+                + 0.114 * f32::from(px[2]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+            px[0] = ((u16::from(px[0]) + u16::from(luma) * 3) / 4) as u8;
+            px[1] = ((u16::from(px[1]) + u16::from(luma) * 3) / 4) as u8;
+            px[2] = ((u16::from(px[2]) + u16::from(luma) * 3) / 4) as u8;
+            px[3] = ((u16::from(a) * 190) / 255) as u8;
         }
-        _ => {
-            if is_template_base {
-                // Non-template macOS icons need a mid-contrast base glyph visible
-                // on both light and dark menu bars.
-                for px in out[..expected].chunks_exact_mut(4) {
-                    if px[3] > 0 {
-                        px[0] = 15;
-                        px[1] = 148;
-                        px[2] = 136;
-                    }
-                }
-            }
-        }
+        return out;
     }
 
     let Some(badge) = state.badge_rgba() else {
@@ -192,6 +181,56 @@ pub fn render_tray_rgba(
     }
 
     out
+}
+
+/// macOS template variants: disconnected dims the glyph; connected states cut a
+/// clear gap into the bottom-right corner and draw a badge in it. A hollow ring
+/// means the kernel runs without taking over traffic, a solid dot means the
+/// system proxy is on, and a dot inside a ring means TUN / Packet Tunnel.
+fn render_template_state(out: &mut [u8], width: u32, height: u32, state: TrayVisualState) {
+    if state == TrayVisualState::Disconnected {
+        for px in out.chunks_exact_mut(4) {
+            px[3] = ((u16::from(px[3]) * 115) / 255) as u8;
+        }
+        return;
+    }
+    let min_dim = width.min(height) as f32;
+    let radius = min_dim * 0.2;
+    let gap = radius + min_dim * 0.075;
+    let cx = width as f32 - radius - 0.5;
+    let cy = height as f32 - radius - 0.5;
+    let coverage = |distance: f32, edge: f32| (edge + 0.5 - distance).clamp(0.0, 1.0);
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let distance = (dx * dx + dy * dy).sqrt();
+            if distance > gap + 1.0 {
+                continue;
+            }
+            let index = ((y * width + x) * 4) as usize;
+            let px = &mut out[index..index + 4];
+            // Clear the glyph around the badge so the two never touch.
+            let keep = 1.0 - coverage(distance, gap);
+            let mut alpha = f32::from(px[3]) / 255.0 * keep;
+            let stroke = (min_dim * 0.075).max(1.5);
+            let badge = match state {
+                TrayVisualState::ConnectedBare => {
+                    coverage(distance, radius) * (1.0 - coverage(distance, radius - stroke))
+                }
+                TrayVisualState::SystemProxy => coverage(distance, radius),
+                _ => {
+                    let ring = coverage(distance, radius) * (1.0 - coverage(distance, radius - stroke));
+                    ring.max(coverage(distance, radius - stroke * 2.0))
+                }
+            };
+            alpha = alpha.max(badge);
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+            px[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 fn build_tray_icon_set() -> Option<TrayIconSet> {
@@ -277,13 +316,24 @@ pub fn format_speed_compact(bytes_per_sec: u64) -> String {
     }
 }
 
-/// Formats compact upload/download speeds into a fixed 11-character monospaced slot
-/// (`↓  0B ↑  0B`, `↓1.2M ↑ 86K`) so macOS menu bar updates never shift width.
+/// One menu bar rate with its unit: `0 B/s`, `86 KB/s`, `1.2 MB/s`.
+pub fn format_tray_rate(bytes_per_sec: u64) -> String {
+    let compact = format_speed_compact(bytes_per_sec);
+    let unit = compact.chars().last().unwrap_or('B');
+    let number = &compact[..compact.len() - unit.len_utf8()];
+    match unit {
+        'B' => format!("{number} B/s"),
+        prefix => format!("{number} {prefix}B/s"),
+    }
+}
+
+/// Two stacked menu bar lines, upload over download, each a right-aligned rate
+/// followed by its arrow so units and arrows stay in fixed columns.
 pub fn format_tray_speed(upload_bps: u64, download_bps: u64) -> String {
     format!(
-        "↓{:>4} ↑{:>4}",
-        format_speed_compact(download_bps),
-        format_speed_compact(upload_bps)
+        "{} ↑\n{} ↓",
+        format_tray_rate(upload_bps),
+        format_tray_rate(download_bps)
     )
 }
 
@@ -813,7 +863,7 @@ mod tests {
             ..connected()
         };
         assert_eq!(TrayVisualState::from_snapshot(&bare), TrayVisualState::ConnectedBare);
-        assert!(!TrayVisualState::ConnectedBare.as_template_on_macos());
+        assert!(TrayVisualState::ConnectedBare.as_template_on_macos());
         assert!(tooltip(&bare, Locale::ZhCn).contains("未接管"));
         assert!(tooltip(&bare, Locale::En).contains("No takeover"));
 
@@ -859,12 +909,24 @@ mod tests {
         assert_ne!(proxy.rgba, tun.rgba);
         assert!(tray_icon_for_state(TrayVisualState::SystemProxy).is_some());
 
-        // Template mode rendering leaves disconnected template untouched and tints active states.
+        // macOS templates stay monochrome: disconnected dims the glyph and each
+        // connected state draws its own badge shape in black.
         let sample = vec![0u8, 0, 0, 255].repeat(32 * 32);
         let mac_disconnected = render_tray_rgba(&sample, 32, 32, TrayVisualState::Disconnected, true);
-        assert_eq!(mac_disconnected, sample);
-        let mac_tun = render_tray_rgba(&sample, 32, 32, TrayVisualState::Tun, true);
-        assert_ne!(mac_tun, sample);
+        assert!(mac_disconnected.chunks_exact(4).all(|px| px[3] < 255 && px[3] > 0));
+        let shapes: Vec<Vec<u8>> = [TrayVisualState::ConnectedBare, TrayVisualState::SystemProxy, TrayVisualState::Tun]
+            .into_iter()
+            .map(|state| render_tray_rgba(&vec![0u8; 32 * 32 * 4], 32, 32, state, true))
+            .collect();
+        for shape in &shapes {
+            assert!(shape.chunks_exact(4).all(|px| px[..3] == [0, 0, 0]), "template pixels stay black");
+            assert!(shape.chunks_exact(4).any(|px| px[3] > 200), "badge is drawn");
+        }
+        assert_ne!(shapes[0], shapes[1]);
+        assert_ne!(shapes[1], shapes[2]);
+        let glyph = render_tray_rgba(&sample, 32, 32, TrayVisualState::SystemProxy, true);
+        let gap_pixel = ((32 - 1) * 32 + (32 - 12)) * 4 + 3;
+        assert!(glyph[gap_pixel] < 255, "the glyph is cleared around the badge");
     }
 
     #[test]
@@ -888,11 +950,11 @@ mod tests {
         assert_eq!(format_speed_compact(12 * 1024 * 1024 * 1024), "12G");
         assert_eq!(format_speed_compact(u64::MAX), "999T");
 
-        assert_eq!(format_tray_speed(0, 0), "↓  0B ↑  0B");
-        assert_eq!(format_tray_speed(86 * 1024, 1_258_291), "↓1.2M ↑ 86K");
-        assert_eq!(format_tray_speed(1023 * 1024, 999), "↓999B ↑1.0M");
+        assert_eq!(format_tray_speed(0, 0), "0 B/s ↑\n0 B/s ↓");
+        assert_eq!(format_tray_speed(86 * 1024, 1_258_291), "86 KB/s ↑\n1.2 MB/s ↓");
+        assert_eq!(format_tray_speed(1023 * 1024, 999), "1.0 MB/s ↑\n999 B/s ↓");
 
-        // Every speed combination stays strictly 11 chars so macOS menu bar never shifts.
+        // Every rate fits the fixed two-line slot: at most "999 KB/s" per line.
         let samples = [
             0u64,
             1,
@@ -917,9 +979,10 @@ mod tests {
                 "token for {down} exceeded 4 chars: {}",
                 format_speed_compact(down)
             );
+            assert!(format_tray_rate(down).chars().count() <= 8, "{}", format_tray_rate(down));
             for &up in &samples {
                 let text = format_tray_speed(up, down);
-                assert_eq!(text.chars().count(), 11, "unexpected width for ({up}, {down}): {text:?}");
+                assert_eq!(text.lines().count(), 2, "{text:?}");
             }
         }
 

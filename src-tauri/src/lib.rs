@@ -3965,11 +3965,61 @@ fn macos_tray_speed_active(show_tray_speed: bool, connected: bool) -> bool {
     show_tray_speed && connected
 }
 
+/// Icon plus two stacked rate lines; the longest line is "999 KB/s ↑".
 #[cfg(target_os = "macos")]
-const MACOS_TRAY_SPEED_WIDTH: f64 = 124.0;
+const MACOS_TRAY_SPEED_WIDTH: f64 = 88.0;
 
+/// Two 9 pt lines fit the 22 pt menu bar with a 9.5 pt line height, raised
+/// 3 pt so the pair is centered (measured with AppKit's status bar button).
 #[cfg(target_os = "macos")]
-const MACOS_TRAY_SPEED_FONT_SIZE: f64 = 11.5;
+const MACOS_TRAY_SPEED_FONT_SIZE: f64 = 9.0;
+#[cfg(target_os = "macos")]
+const MACOS_TRAY_SPEED_LINE_HEIGHT: f64 = 9.5;
+#[cfg(target_os = "macos")]
+const MACOS_TRAY_SPEED_BASELINE: f64 = 3.0;
+
+/// The stacked speed title: tabular system digits, right-aligned, fixed lines.
+#[cfg(target_os = "macos")]
+fn macos_tray_speed_title(text: &str) -> objc2::rc::Retained<objc2_foundation::NSAttributedString> {
+    use objc2::runtime::AnyObject;
+    use objc2::AllocAnyThread;
+    use objc2_app_kit::{
+        NSBaselineOffsetAttributeName, NSColor, NSFont, NSFontAttributeName, NSFontWeightSemibold,
+        NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
+        NSTextAlignment,
+    };
+    use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber, NSString};
+
+    // SAFETY: `NSFontWeightSemibold` is an AppKit extern constant initialized by the framework.
+    let weight = unsafe { NSFontWeightSemibold };
+    let font = NSFont::monospacedDigitSystemFontOfSize_weight(MACOS_TRAY_SPEED_FONT_SIZE, weight);
+    let style = NSMutableParagraphStyle::new();
+    style.setAlignment(NSTextAlignment::Right);
+    style.setMinimumLineHeight(MACOS_TRAY_SPEED_LINE_HEIGHT);
+    style.setMaximumLineHeight(MACOS_TRAY_SPEED_LINE_HEIGHT);
+    let baseline = NSNumber::new_f64(MACOS_TRAY_SPEED_BASELINE);
+    // Dynamic label color follows the menu bar's light/dark appearance.
+    let color = NSColor::labelColor();
+    // SAFETY: the attribute names are AppKit extern constants.
+    let keys = unsafe {
+        [
+            NSFontAttributeName,
+            NSParagraphStyleAttributeName,
+            NSBaselineOffsetAttributeName,
+            NSForegroundColorAttributeName,
+        ]
+    };
+    let values: [&AnyObject; 4] = [font.as_ref(), style.as_ref(), baseline.as_ref(), color.as_ref()];
+    let attributes = NSDictionary::from_slices(&keys, &values);
+    // SAFETY: a fresh allocation initialized with a valid string and attribute dictionary.
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &NSString::from_str(text),
+            Some(&attributes),
+        )
+    }
+}
 
 #[cfg(target_os = "macos")]
 struct MacosTrayTitleState {
@@ -4006,20 +4056,11 @@ fn configure_macos_tray_speed_layout(tray: &tauri::tray::TrayIcon, fixed: bool) 
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
         };
-        use objc2_app_kit::{
-            NSFont, NSFontWeightMedium, NSLineBreakMode, NSVariableStatusItemLength,
-        };
+        use objc2_app_kit::{NSFont, NSLineBreakMode, NSVariableStatusItemLength};
         if fixed {
             status_item.setLength(MACOS_TRAY_SPEED_WIDTH);
             if let Some(button) = status_item.button(mtm) {
-                // SAFETY: `NSFontWeightMedium` is an AppKit extern constant initialized by the framework.
-                let weight = unsafe { NSFontWeightMedium };
-                let font = NSFont::monospacedSystemFontOfSize_weight(
-                    MACOS_TRAY_SPEED_FONT_SIZE,
-                    weight,
-                );
-                button.setFont(Some(&font));
-                button.setUsesSingleLineMode(true);
+                button.setUsesSingleLineMode(false);
                 button.setLineBreakMode(NSLineBreakMode::ByClipping);
             }
         } else {
@@ -4050,8 +4091,7 @@ fn set_macos_tray_title_fast(tray: &tauri::tray::TrayIcon, title: &str) {
             return;
         };
         if let Some(button) = status_item.button(mtm) {
-            let ns_title = objc2_foundation::NSString::from_str(&text);
-            button.setTitle(&ns_title);
+            button.setAttributedTitle(&macos_tray_speed_title(&text));
         }
     });
 }
@@ -4145,6 +4185,8 @@ pub(crate) fn macos_tray_speed_sample(up: u64, down: u64) {
                 TRAY_CONNECTED.load(Ordering::Relaxed),
             ) {
                 let _ = tray.set_title(Some(&formatted));
+                // Tauri sets a plain title; restyle it as the stacked readout.
+                set_macos_tray_title_fast(&tray, &formatted);
             }
             if !macos_tray_speed_active(
                 SHOW_TRAY_SPEED.load(Ordering::Relaxed),
