@@ -66,7 +66,10 @@ object BillowSecretStore {
         val key = getOrCreateSecretKey() ?: return false
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
-        return true
+        val iv = cipher.iv
+        cipher.updateAAD(aadBytes("__probe__"))
+        val ciphertext = cipher.doFinal(byteArrayOf(PAYLOAD_MARKER_V1))
+        return iv != null && iv.size in MIN_IV_BYTES..MAX_IV_BYTES && ciphertext.size >= 1 + GCM_TAG_BYTES
     }
 
     /**
@@ -159,9 +162,8 @@ object BillowSecretStore {
         val secretKey = getOrCreateSecretKey() ?: return null
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val iv = cipher.iv
         cipher.updateAAD(aadBytes(key))
-        val iv = cipher.iv ?: return null
-        if (iv.size < MIN_IV_BYTES || iv.size > MAX_IV_BYTES) return null
 
         val valueBytes = value.toByteArray(Charsets.UTF_8)
         val plaintext = ByteArray(1 + valueBytes.size)
@@ -173,6 +175,7 @@ object BillowSecretStore {
             valueBytes.fill(0)
             plaintext.fill(0)
         }
+        if (iv == null || iv.size !in MIN_IV_BYTES..MAX_IV_BYTES) return null
 
         val blob = ByteArray(2 + iv.size + ciphertext.size)
         blob[0] = BLOB_VERSION.toByte()

@@ -38,7 +38,7 @@ object WifiSceneMonitor {
     const val PERMISSION_UNKNOWN = "unknown"
 
     private val lock = Any()
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private var activityRef: WeakReference<MainActivity> = WeakReference(null)
 
     private var started = false
@@ -77,12 +77,20 @@ object WifiSceneMonitor {
         val shouldEmit: Pair<String?, String>? = synchronized(lock) {
             if (!started) return
             val nowGranted = permission == PERMISSION_GRANTED
+            var reregistered = false
             if (nowGranted && !registeredWithPermission) {
                 reregisterNetworkCallbackLocked(appContext, true)
+                reregistered = true
             } else if (!nowGranted) {
                 registeredWithPermission = false
             }
-            val ssid = probeCurrentSsidLocked(appContext, permission)
+            val probe = probeCurrentSsidWithPresenceLocked(appContext, permission, backfillCache = true)
+            if (nowGranted && probe.hasPhysicalWifi && probe.ssid == null && !reregistered && Build.VERSION.SDK_INT >= 31) {
+                // Joining Wi-Fi while backgrounded caches a redacted null SSID; re-register
+                // in foreground so Android replays unredacted WifiInfo via FLAG_INCLUDE_LOCATION_INFO.
+                reregisterNetworkCallbackLocked(appContext, true)
+            }
+            val ssid = probe.ssid
             lastKnownSsid = ssid
             prepareReportLocked(ssid, permission, force = false)
         }
@@ -462,24 +470,53 @@ object WifiSceneMonitor {
         return activeWifiNetworks.values.lastOrNull { it != null }
     }
 
-    private fun probeCurrentSsidLocked(appContext: Context, permission: String): String? {
-        if (permission != PERMISSION_GRANTED) return null
-        val cm = appContext.getSystemService(ConnectivityManager::class.java) ?: return null
+    private data class WifiProbeResult(val hasPhysicalWifi: Boolean, val ssid: String?)
+
+    private fun probeCurrentSsidLocked(appContext: Context, permission: String): String? =
+        probeCurrentSsidWithPresenceLocked(appContext, permission, backfillCache = started).ssid
+
+    private fun probeCurrentSsidWithPresenceLocked(
+        appContext: Context,
+        permission: String,
+        backfillCache: Boolean,
+    ): WifiProbeResult {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java)
+            ?: return WifiProbeResult(hasPhysicalWifi = false, ssid = null)
         val physicalWifi = findPhysicalWifiNetworks(cm)
-        if (physicalWifi.isEmpty()) return null
+        if (physicalWifi.isEmpty()) {
+            if (backfillCache) activeWifiNetworks.clear()
+            return WifiProbeResult(hasPhysicalWifi = false, ssid = null)
+        }
+        if (permission != PERMISSION_GRANTED) {
+            return WifiProbeResult(hasPhysicalWifi = true, ssid = null)
+        }
 
         // Prefer SSID already delivered by the active API 31+ FLAG_INCLUDE_LOCATION_INFO callback.
         if (started && activeWifiNetworks.isNotEmpty()) {
             for ((network, _) in physicalWifi) {
                 val cached = activeWifiNetworks[network.networkHandle]
-                if (cached != null) return cached
+                if (cached != null) {
+                    return WifiProbeResult(hasPhysicalWifi = true, ssid = cached)
+                }
             }
         }
-        for ((_, caps) in physicalWifi) {
+        for ((network, caps) in physicalWifi) {
             val fromCaps = extractSsidFromCapabilities(caps)
-            if (fromCaps != null) return fromCaps
+            if (fromCaps != null) {
+                if (backfillCache) {
+                    activeWifiNetworks.remove(network.networkHandle)
+                    activeWifiNetworks[network.networkHandle] = fromCaps
+                }
+                return WifiProbeResult(hasPhysicalWifi = true, ssid = fromCaps)
+            }
         }
-        return queryLegacyWifiManagerSsid(appContext)
+        val legacy = queryLegacyWifiManagerSsid(appContext)
+        if (legacy != null && backfillCache) {
+            val primaryHandle = physicalWifi.first().first.networkHandle
+            activeWifiNetworks.remove(primaryHandle)
+            activeWifiNetworks[primaryHandle] = legacy
+        }
+        return WifiProbeResult(hasPhysicalWifi = true, ssid = legacy)
     }
 
     private fun findPhysicalWifiNetworks(cm: ConnectivityManager): List<Pair<Network, NetworkCapabilities>> {
@@ -570,7 +607,6 @@ object WifiSceneMonitor {
         }
         if (unquoted.isBlank()) return null
         if (unquoted.equals("<unknown ssid>", ignoreCase = true)) return null
-        if (unquoted.equals(WifiManager.UNKNOWN_SSID, ignoreCase = true)) return null
         if (unquoted.equals("0x", ignoreCase = true)) return null
         return unquoted
     }
@@ -618,7 +654,14 @@ object WifiSceneMonitor {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val ssid = extractSsidFromCapabilities(networkCapabilities)
                 ?: queryLegacyWifiManagerSsid(appContext)
-            handleNetworkUpdate(appContext, this, network.networkHandle, ssid, present = true)
+            handleNetworkUpdate(
+                appContext,
+                this,
+                network.networkHandle,
+                ssid,
+                present = true,
+                preserveExistingOnNull = true,
+            )
         }
 
         override fun onLost(network: Network) {
@@ -648,7 +691,14 @@ object WifiSceneMonitor {
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val ssid = extractSsidFromCapabilities(networkCapabilities)
                 ?: queryLegacyWifiManagerSsid(appContext)
-            handleNetworkUpdate(appContext, this, network.networkHandle, ssid, present = true)
+            handleNetworkUpdate(
+                appContext,
+                this,
+                network.networkHandle,
+                ssid,
+                present = true,
+                preserveExistingOnNull = true,
+            )
         }
 
         override fun onLost(network: Network) {

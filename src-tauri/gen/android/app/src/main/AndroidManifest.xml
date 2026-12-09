@@ -21,6 +21,10 @@
     <!-- Optional camera for native QR import; keep installable on camera-less devices. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <!-- Optional Wi-Fi/location features for Wi-Fi scene automation; keep installable on Android TV / Ethernet-only devices. -->
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <application
         android:icon="@mipmap/ic_launcher"
