@@ -52,10 +52,11 @@ const initialSnapshot = ref('')
 const discardOpen = ref(false)
 const formError = ref<string | null>(null)
 const formErrorField = ref<'value' | 'policy' | 'general' | null>(null)
-const editingRuleIndex = ref<number | null>(null)
+const editingRuleId = ref<string | null>(null)
 
 // Form state
 const formScope = ref<'global' | 'profile'>('global')
+const formScopeProfileId = ref<string | null>(null)
 const formType = ref<VisualRuleType>('DOMAIN-SUFFIX')
 const formValue = ref('')
 const formPolicy = ref('DIRECT')
@@ -67,7 +68,10 @@ const formNote = ref('')
 const previewOpen = ref(false)
 const previewLoading = ref(false)
 const previewData = ref<VisualRulesPreview | null>(null)
+const previewSignature = ref<string | null>(null)
+const previewProfileId = ref<string | null>(null)
 const previewError = ref<string | null>(null)
+let previewSeq = 0
 
 // Drag state
 const draggingRuleId = ref<string | null>(null)
@@ -90,8 +94,11 @@ const FORM_SCOPE_OPTIONS = computed((): readonly { id: 'global' | 'profile'; lab
   const opts: { id: 'global' | 'profile'; label: string }[] = [
     { id: 'global', label: tr('全局生效') },
   ]
-  if (targetProfile.value) {
-    opts.push({ id: 'profile', label: tr('仅「{0}」', { 0: targetProfile.value.name }) })
+  const boundProfileId = formScopeProfileId.value ?? targetProfileId.value
+  if (boundProfileId) {
+    const found = profiles.value.find((p) => p.id === boundProfileId)
+    const label = found ? found.name : tr('配置 {0}', { 0: boundProfileId })
+    opts.push({ id: 'profile', label: tr('仅「{0}」', { 0: label }) })
   }
   return opts
 })
@@ -261,7 +268,7 @@ function validateRuleInput(
     policy: string
     enabled: boolean
   },
-  ignoreIndex: number | null,
+  ignoreId: string | null,
 ): { message: string; field: 'value' | 'policy' | 'general' } | null {
   const val = candidate.value.trim()
   if (!val) return { message: tr('请填写匹配值'), field: 'value' }
@@ -289,15 +296,15 @@ function validateRuleInput(
   ) {
     return { message: tr('请输入有效域名，不包含协议或路径'), field: 'value' }
   }
-  if (candidate.rule_type === 'GEOIP' && !/^[a-zA-Z]{2,8}$/.test(val)) {
+  if (candidate.rule_type === 'GEOIP' && !/^[A-Za-z0-9_-]{2,64}$/.test(val)) {
     return { message: tr('GEOIP 需为国家/地区代码，例如 CN、US、PRIVATE'), field: 'value' }
   }
 
   if (candidate.enabled) {
     const norm = normalizeValueForCheck(candidate.rule_type, val)
     const sk = scopeKey(candidate.scope)
-    const dup = draftRules.value.some((existing, idx) => {
-      if (idx === ignoreIndex || !existing.enabled) return false
+    const dup = draftRules.value.some((existing) => {
+      if ((ignoreId !== null && existing.id === ignoreId) || !existing.enabled) return false
       return (
         scopeKey(existing.scope) === sk &&
         existing.rule_type === candidate.rule_type &&
@@ -317,12 +324,14 @@ function serializeRules(list: readonly VisualRule[]): string {
   )
 }
 
+const currentDraftSignature = computed(() => serializeRules(draftRules.value))
+
 const isDirty = computed(
   () =>
     props.open &&
-    (serializeRules(draftRules.value) !== initialSnapshot.value ||
+    (currentDraftSignature.value !== initialSnapshot.value ||
       Boolean(formValue.value.trim()) ||
-      editingRuleIndex.value !== null),
+      editingRuleId.value !== null),
 )
 
 const visibleRules = computed(() =>
@@ -339,21 +348,41 @@ const visibleRules = computed(() =>
 
 const canReorderVisible = computed(() => scopeFilter.value === 'all' && draftRules.value.length > 1)
 
+const hasFreshPreview = computed(
+  () =>
+    previewData.value !== null &&
+    previewSignature.value === currentDraftSignature.value &&
+    previewProfileId.value === targetProfileId.value,
+)
+
 function rulePolicyMissing(rule: VisualRule): string | null {
   if (!rule.enabled) return null
-  const warningFromBackend =
-    previewData.value?.warnings.find((w) => w.rule_id === rule.id) ??
-    store.visualRuleWarnings.value.find((w) => w.rule_id === rule.id)
-  if (warningFromBackend) {
-    return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: warningFromBackend.policy })
+  const appliesToTarget =
+    rule.scope.kind === 'global' ||
+    (targetProfileId.value !== null && rule.scope.profile_id === targetProfileId.value)
+
+  // Authoritative backend preview for the current draft & targetProfileId takes precedence.
+  if (hasFreshPreview.value && appliesToTarget) {
+    const match = previewData.value!.warnings.find((w) => w.rule_id === rule.id)
+    if (match) {
+      return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: match.policy })
+    }
+    return null
   }
-  // When a profile catalog is loaded, validate target policy proactively in UI too.
-  if (hasActiveCatalog.value && !validPolicyTargets.value.has(rule.policy.trim())) {
-    if (
-      rule.scope.kind === 'global' ||
-      rule.scope.profile_id === snap.value.active_id ||
-      rule.scope.profile_id === targetProfileId.value
-    ) {
+
+  const activeId = snap.value.active_id
+  const appliesToActive =
+    activeId !== null &&
+    (rule.scope.kind === 'profile'
+      ? rule.scope.profile_id === activeId
+      : targetProfileId.value === null || targetProfileId.value === activeId)
+
+  if (appliesToActive) {
+    const warningFromStore = store.visualRuleWarnings.value.find((w) => w.rule_id === rule.id)
+    if (warningFromStore) {
+      return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: warningFromStore.policy })
+    }
+    if (hasActiveCatalog.value && !validPolicyTargets.value.has(rule.policy.trim())) {
       return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: rule.policy })
     }
   }
@@ -371,7 +400,8 @@ function scopeLabel(scope: VisualRuleScope): string {
 }
 
 function resetForm() {
-  editingRuleIndex.value = null
+  editingRuleId.value = null
+  formScopeProfileId.value = targetProfileId.value
   formScope.value = scopeFilter.value === 'profile' && targetProfile.value ? 'profile' : 'global'
   formType.value = 'DOMAIN-SUFFIX'
   formValue.value = ''
@@ -387,6 +417,7 @@ watch(
   () => props.open,
   (open) => {
     if (!open) {
+      ++previewSeq
       discardOpen.value = false
       draggingRuleId.value = null
       dragOverRuleId.value = null
@@ -394,12 +425,15 @@ watch(
     }
     draftRules.value = store.visualRules.value.rules.map((r) => ({
       ...r,
+      id: r.id || `draft-${tempRuleSeq++}`,
       scope: r.scope.kind === 'global' ? { kind: 'global' } : { kind: 'profile', profile_id: r.scope.profile_id },
     }))
     initialSnapshot.value = serializeRules(draftRules.value)
     scopeFilter.value = 'all'
     previewOpen.value = false
     previewData.value = null
+    previewSignature.value = null
+    previewProfileId.value = null
     previewError.value = null
     resetForm()
   },
@@ -409,14 +443,15 @@ watch(
 watch(formType, (next) => {
   if (!visualRuleSupportsNoResolve(next)) {
     formNoResolve.value = false
-  } else if (editingRuleIndex.value === null && (next === 'IP-CIDR' || next === 'IP-CIDR6')) {
+  } else if (editingRuleId.value === null && (next === 'IP-CIDR' || next === 'IP-CIDR6')) {
     formNoResolve.value = true
   }
 })
 
 function buildScope(): VisualRuleScope {
-  if (formScope.value === 'profile' && targetProfileId.value) {
-    return { kind: 'profile', profile_id: targetProfileId.value }
+  if (formScope.value === 'profile') {
+    const pid = formScopeProfileId.value ?? targetProfileId.value
+    if (pid) return { kind: 'profile', profile_id: pid }
   }
   return { kind: 'global' }
 }
@@ -425,7 +460,9 @@ function submitRuleForm() {
   formError.value = null
   formErrorField.value = null
   const scope = buildScope()
-  const existing = editingRuleIndex.value !== null ? draftRules.value[editingRuleIndex.value] : null
+  const existing = editingRuleId.value !== null
+    ? draftRules.value.find((r) => r.id === editingRuleId.value) ?? null
+    : null
   const candidate: VisualRule = {
     id: existing?.id ?? `draft-${tempRuleSeq++}`,
     enabled: existing?.enabled ?? true,
@@ -436,14 +473,14 @@ function submitRuleForm() {
     no_resolve: visualRuleSupportsNoResolve(formType.value) ? formNoResolve.value : false,
     note: formNote.value.trim(),
   }
-  const err = validateRuleInput(candidate, editingRuleIndex.value)
+  const err = validateRuleInput(candidate, existing?.id ?? null)
   if (err) {
     formError.value = err.message
     formErrorField.value = err.field
     return
   }
-  if (editingRuleIndex.value !== null) {
-    draftRules.value = draftRules.value.map((r, i) => (i === editingRuleIndex.value ? candidate : r))
+  if (existing) {
+    draftRules.value = draftRules.value.map((r) => (r.id === existing.id ? candidate : r))
   } else {
     draftRules.value = [candidate, ...draftRules.value]
   }
@@ -451,13 +488,19 @@ function submitRuleForm() {
   if (previewOpen.value) void runPreview()
 }
 
-function startEditRule(index: number) {
-  const target = draftRules.value[index]
+function startEditRule(ruleId: string) {
+  const target = draftRules.value.find((r) => r.id === ruleId)
   if (!target) return
   formError.value = null
   formErrorField.value = null
-  editingRuleIndex.value = index
-  formScope.value = target.scope.kind === 'profile' && targetProfileId.value ? 'profile' : 'global'
+  editingRuleId.value = target.id
+  if (target.scope.kind === 'profile') {
+    formScopeProfileId.value = target.scope.profile_id
+    formScope.value = 'profile'
+  } else {
+    formScopeProfileId.value = targetProfileId.value
+    formScope.value = 'global'
+  }
   formType.value = target.rule_type
   formValue.value = target.value
   formPolicy.value = target.policy
@@ -466,26 +509,25 @@ function startEditRule(index: number) {
   formNote.value = target.note
 }
 
-function toggleRuleEnabled(index: number, enabled: boolean) {
-  const target = draftRules.value[index]
+function toggleRuleEnabled(ruleId: string, enabled: boolean) {
+  const target = draftRules.value.find((r) => r.id === ruleId)
   if (!target) return
   formError.value = null
   if (enabled) {
-    const err = validateRuleInput({ ...target, enabled: true }, index)
+    const err = validateRuleInput({ ...target, enabled: true }, target.id)
     if (err) {
       formError.value = err.message
       formErrorField.value = err.field
       return
     }
   }
-  draftRules.value = draftRules.value.map((r, i) => (i === index ? { ...r, enabled } : r))
+  draftRules.value = draftRules.value.map((r) => (r.id === ruleId ? { ...r, enabled } : r))
   if (previewOpen.value) void runPreview()
 }
 
-function removeRule(index: number) {
-  if (editingRuleIndex.value === index) resetForm()
-  else if (editingRuleIndex.value !== null && editingRuleIndex.value > index) editingRuleIndex.value -= 1
-  draftRules.value = draftRules.value.filter((_, i) => i !== index)
+function removeRule(ruleId: string) {
+  if (editingRuleId.value === ruleId) resetForm()
+  draftRules.value = draftRules.value.filter((r) => r.id !== ruleId)
   if (previewOpen.value) void runPreview()
 }
 
@@ -496,7 +538,6 @@ function moveRule(index: number, delta: -1 | 1) {
   const [moved] = next.splice(index, 1)
   next.splice(nextIndex, 0, moved!)
   draftRules.value = next
-  if (editingRuleIndex.value === index) editingRuleIndex.value = nextIndex
   if (previewOpen.value) void runPreview()
 }
 
@@ -507,15 +548,18 @@ function onRuleDragStart(event: DragEvent, id: string) {
   if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
 }
 
+function isRuleReorderDrag(event: DragEvent): boolean {
+  return draggingRuleId.value !== null || Array.from(event.dataTransfer?.types ?? []).includes(REORDER_MIME)
+}
+
 function onRuleDragOver(event: DragEvent, targetId: string) {
-  if (!canReorderVisible.value) return
-  if (!draggingRuleId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
+  if (!canReorderVisible.value || !isRuleReorderDrag(event)) return
   event.preventDefault()
   dragOverRuleId.value = targetId
 }
 
 function onRuleDrop(event: DragEvent, targetId: string) {
-  if (!canReorderVisible.value) return
+  if (!canReorderVisible.value || !isRuleReorderDrag(event)) return
   event.preventDefault()
   const payload = event.dataTransfer?.getData(REORDER_MIME) || ''
   const sourceId =
@@ -617,16 +661,26 @@ function applyTemplate(tpl: QuickTemplate) {
 }
 
 async function runPreview() {
+  const seq = ++previewSeq
+  const reqProfileId = targetProfileId.value
+  const reqSignature = currentDraftSignature.value
   previewOpen.value = true
   previewLoading.value = true
   previewError.value = null
   try {
-    previewData.value = await store.previewVisualRules(targetProfileId.value, draftRules.value)
+    const result = await store.previewVisualRules(reqProfileId, draftRules.value)
+    if (seq !== previewSeq) return
+    previewData.value = result
+    previewSignature.value = reqSignature
+    previewProfileId.value = reqProfileId
   } catch (error) {
+    if (seq !== previewSeq) return
     previewError.value = error instanceof Error ? error.message : String(error)
     previewData.value = null
+    previewSignature.value = null
+    previewProfileId.value = null
   } finally {
-    previewLoading.value = false
+    if (seq === previewSeq) previewLoading.value = false
   }
 }
 
@@ -741,7 +795,7 @@ async function saveAll() {
       <!-- Add / Edit Form -->
       <form class="vr-form-card stack-sm" novalidate data-testid="visual-rule-form" @submit.prevent="submitRuleForm">
         <div class="vr-form-head">
-          <strong class="small">{{ editingRuleIndex !== null ? tr('编辑分流规则') : tr('添加分流规则') }}</strong>
+          <strong class="small">{{ editingRuleId !== null ? tr('编辑分流规则') : tr('添加分流规则') }}</strong>
           <Segmented
             v-if="FORM_SCOPE_OPTIONS.length > 1"
             v-model="formScope"
@@ -836,7 +890,7 @@ async function saveAll() {
           </div>
           <div class="vr-form-submit-row">
             <button
-              v-if="editingRuleIndex !== null"
+              v-if="editingRuleId !== null"
               type="button"
               class="btn ghost sm"
               data-testid="visual-rule-cancel-edit"
@@ -849,8 +903,8 @@ async function saveAll() {
               class="btn primary sm"
               data-testid="visual-rule-add"
             >
-              <Icon :name="editingRuleIndex !== null ? 'check' : 'plus'" :size="14" />
-              {{ editingRuleIndex !== null ? tr('更新规则') : tr('添加到列表') }}
+              <Icon :name="editingRuleId !== null ? 'check' : 'plus'" :size="14" />
+              {{ editingRuleId !== null ? tr('更新规则') : tr('添加到列表') }}
             </button>
           </div>
         </div>
@@ -973,7 +1027,7 @@ async function saveAll() {
               :model-value="rule.enabled"
               :label="formatVisualRuleLine(rule)"
               :data-testid="`visual-rule-toggle-${index}`"
-              @update:model-value="(val) => toggleRuleEnabled(index, val)"
+              @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
             />
             <button
               type="button"
@@ -981,7 +1035,7 @@ async function saveAll() {
               :title="tr('编辑')"
               :aria-label="tr('编辑规则')"
               :data-testid="`visual-rule-edit-${index}`"
-              @click="startEditRule(index)"
+              @click="startEditRule(rule.id)"
             >
               <Icon name="edit" :size="14" />
             </button>
@@ -991,7 +1045,7 @@ async function saveAll() {
               :title="tr('删除')"
               :aria-label="tr('删除规则')"
               :data-testid="`visual-rule-delete-${index}`"
-              @click="removeRule(index)"
+              @click="removeRule(rule.id)"
             >
               <Icon name="trash" :size="14" />
             </button>

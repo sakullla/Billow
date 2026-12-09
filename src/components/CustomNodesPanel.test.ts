@@ -1572,4 +1572,103 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.visualRules.value.rules.some((r) => r.value === 'snap-test.example')).toBe(false)
     expect(document.querySelectorAll('[data-snapshot-id]').length).toBeGreaterThanOrEqual(countBeforeRollback)
   })
+
+  it('T7-A2: preserves cross-profile rule scope & editing target across reorder, allows non-country GEOIP, avoids inactive-profile false warnings, isolates custom-node file drops, and avoids duplicate snapshot loads', async () => {
+    const { store, backend } = await setupProfiles()
+
+    // Seed two rules: Rule A (global) and Rule B (scoped to inactive profile p2 with p2-only group)
+    await finishDemo(store.saveVisualRules([
+      {
+        id: '',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'rule-a.example',
+        policy: 'DIRECT',
+        no_resolve: false,
+        note: 'Rule A',
+      },
+      {
+        id: '',
+        enabled: true,
+        scope: { kind: 'profile', profile_id: 'p2' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'rule-b.example',
+        policy: 'P2OnlyGroup',
+        no_resolve: false,
+        note: 'Rule B',
+      },
+    ]))
+
+    // Open VisualRulesModal while p1 is active
+    await click('[data-testid="open-visual-rules"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(100)
+
+    // Inactive profile p2 rule must NOT trigger false missing-policy warning against active p1 catalog
+    expect(document.querySelector('[data-testid="visual-rule-warning-1"]')).toBeNull()
+
+    // Start editing Rule B (index 1, scoped to p2), then move Rule A (index 0) down past Rule B
+    await click('[data-testid="visual-rule-edit-1"]')
+    await click('[data-testid="visual-rule-down-0"]')
+    await setInput('[data-testid="visual-rule-note"]', 'Rule B Updated')
+    await click('[data-testid="visual-rule-add"]')
+
+    // Also add a non-country GEOIP rule like CLOUDFLARE & CATEGORY-ADS
+    await click('[data-testid="visual-rule-type"]')
+    find<HTMLElement>('[role="option"][data-option-value="GEOIP"]').click()
+    await flushPromises()
+    await setInput('[data-testid="visual-rule-value"]', 'CLOUDFLARE')
+    await click('[data-testid="visual-rule-add"]')
+    expect(document.querySelector('[data-testid="visual-rule-error"]')).toBeNull()
+
+    await click('[data-testid="visual-rules-save"]')
+    await waitDemo(120)
+
+    const savedA = store.visualRules.value.rules.find((r) => r.value === 'rule-a.example')!
+    const savedB = store.visualRules.value.rules.find((r) => r.value === 'rule-b.example')!
+    const savedGeo = store.visualRules.value.rules.find((r) => r.value === 'CLOUDFLARE')!
+    expect(savedA.note).toBe('Rule A')
+    expect(savedA.scope).toEqual({ kind: 'global' })
+    expect(savedB.note).toBe('Rule B Updated')
+    expect(savedB.scope).toEqual({ kind: 'profile', profile_id: 'p2' })
+    expect(savedGeo.rule_type).toBe('GEOIP')
+
+    // External file drop onto a CustomNodesPanel card must NOT be swallowed by onNodeDrop
+    await finishDemo(store.importCustomNodes(
+      ['socks5://1.1.1.1:1080#Drop-Node-1', 'socks5://2.2.2.2:1080#Drop-Node-2'].join('\n'),
+      { kind: 'direct' },
+    ))
+    const pageEl = find('.page.profiles')
+    const nodeCard = find('[data-custom-node]')
+    const file = new File(['proxies: []\nrules: []\n'], 'dropped-from-node.yaml', { type: 'text/yaml' })
+    const fileDt = {
+      types: ['Files'],
+      files: [file],
+      getData: () => '',
+    }
+    const dragOver = new Event('dragover', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragOver, 'dataTransfer', { value: fileDt })
+    pageEl.dispatchEvent(dragOver)
+    await flushPromises()
+    expect(document.querySelector('.drop-banner')).not.toBeNull()
+
+    const beforeProfiles = store.snapshot.value.profiles.length
+    const dropEvt = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvt, 'dataTransfer', { value: fileDt })
+    nodeCard.dispatchEvent(dropEvt)
+    await waitDemo(200)
+    expect(document.querySelector('.drop-banner')).toBeNull()
+    expect(store.snapshot.value.profiles.length).toBe(beforeProfiles + 1)
+
+    // SnapshotsModal opened with profileId via profile card menu calls listSnapshots only once
+    await click('[data-testid="profiles-tab-subscriptions"]')
+    const listSpy = vi.spyOn(backend, 'listSnapshots')
+    await click('[data-menu-trigger="p1"]')
+    await click('[data-menu-item="snapshots"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(120)
+    expect(listSpy).toHaveBeenCalledTimes(1)
+    listSpy.mockRestore()
+  })
 })

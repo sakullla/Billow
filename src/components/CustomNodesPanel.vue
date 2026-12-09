@@ -71,6 +71,13 @@ async function moveCustomNode(index: number, delta: -1 | 1) {
   await store.reorderCustomNodes(ids)
 }
 
+function isNodeReorderDrag(event: DragEvent): boolean {
+  if (draggingNodeId.value !== null) return true
+  const types = event.dataTransfer?.types
+  if (!types) return false
+  return Array.from(types).includes(REORDER_MIME)
+}
+
 function onNodeDragStart(event: DragEvent, id: string) {
   if (!canReorder.value) return
   draggingNodeId.value = id
@@ -79,14 +86,14 @@ function onNodeDragStart(event: DragEvent, id: string) {
 }
 
 function onNodeDragOver(event: DragEvent, targetId: string) {
-  if (!canReorder.value) return
-  if (!draggingNodeId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
+  if (!canReorder.value || !isNodeReorderDrag(event)) return
   event.preventDefault()
+  event.stopPropagation()
   dragOverNodeId.value = targetId
 }
 
 async function onNodeDrop(event: DragEvent, targetId: string) {
-  if (!canReorder.value) return
+  if (!canReorder.value || !isNodeReorderDrag(event)) return
   event.preventDefault()
   event.stopPropagation()
   const payload = event.dataTransfer?.getData(REORDER_MIME) || ''

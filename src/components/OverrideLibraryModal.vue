@@ -112,6 +112,7 @@ const previewBaseYaml = ref<string | null>(null)
 const previewMode = ref<'diff' | 'full'>('diff')
 const previewLoading = ref(false)
 const confirmingScript = ref(false)
+let previewSeq = 0
 
 const draggingId = ref<string | null>(null)
 const dragOverId = ref<string | null>(null)
@@ -172,6 +173,7 @@ watch(
   () => [props.open, props.profileId] as const,
   ([open]) => {
     if (!open) {
+      ++previewSeq
       discardOpen.value = false
       deleting.value = null
       draggingId.value = null
@@ -180,6 +182,7 @@ watch(
       dragOverBoundId.value = null
       return
     }
+    ++previewSeq
     editing.value = null
     editorError.value = null
     previewItem.value = null
@@ -194,6 +197,12 @@ watch(profiles, (list) => {
   if (selectedProfileId.value && !list.some((p) => p.id === selectedProfileId.value)) {
     resetTargetProfile()
   }
+})
+
+watch(selectedProfileId, (next, prev) => {
+  if (!props.open || next === prev || !previewItem.value) return
+  const item = livePreviewItem.value ?? previewItem.value
+  void openPreview(item, item.needs_script_confirmation)
 })
 
 function startCreate(sourceKind: OverrideSourceKind = 'local') {
@@ -463,13 +472,23 @@ async function refreshRemote(item: OverrideItemView) {
   }
 }
 
+function closePreview() {
+  ++previewSeq
+  previewLoading.value = false
+  previewItem.value = null
+  previewResult.value = null
+  previewBaseYaml.value = null
+}
+
 async function openPreview(item: OverrideItemView, allowUnconfirmed = false) {
+  const seq = ++previewSeq
   previewItem.value = item
   previewResult.value = null
   previewBaseYaml.value = null
   previewMode.value = 'diff'
   const profile = targetProfile.value
   if (!profile) {
+    previewLoading.value = false
     previewResult.value = {
       yaml: item.content,
       logs: [],
@@ -485,10 +504,12 @@ async function openPreview(item: OverrideItemView, allowUnconfirmed = false) {
       store.previewOverrideItem(profile.id, item.id, allowUnconfirmed || item.needs_script_confirmation),
       store.backend.content(profile.id).catch(() => null),
     ])
+    if (seq !== previewSeq) return
     previewBaseYaml.value = base
     previewResult.value = { ...result, error: null }
     if (base == null) previewMode.value = 'full'
   } catch (error) {
+    if (seq !== previewSeq) return
     previewResult.value = {
       yaml: '',
       logs: [],
@@ -496,7 +517,7 @@ async function openPreview(item: OverrideItemView, allowUnconfirmed = false) {
       error: error instanceof Error ? error.message : String(error),
     }
   } finally {
-    previewLoading.value = false
+    if (seq === previewSeq) previewLoading.value = false
   }
 }
 
@@ -1020,7 +1041,7 @@ async function copyPreviewYaml() {
               type="button"
               class="icon-btn sm"
               :aria-label="tr('关闭预览')"
-              @click="previewItem = null; previewResult = null"
+              @click="closePreview"
             >
               <Icon name="x" :size="14" />
             </button>

@@ -98,17 +98,25 @@ const lineDiff = computed(() => {
   return computeLineDiff(diffView.value.current_text, diffView.value.snapshot_text)
 })
 
+let listSeq = 0
+let diffSeq = 0
+let skipNextScopeWatch = false
+
 async function loadList() {
+  const seq = ++listSeq
   loading.value = true
   loadError.value = null
   try {
     const arg = scopeFilter.value === 'all' ? null : scopeFilter.value
-    snapshots.value = await store.listSnapshots(arg)
+    const result = await store.listSnapshots(arg)
+    if (seq !== listSeq) return
+    snapshots.value = result
   } catch (error) {
+    if (seq !== listSeq) return
     loadError.value = error instanceof Error ? error.message : String(error)
     snapshots.value = []
   } finally {
-    loading.value = false
+    if (seq === listSeq) loading.value = false
   }
 }
 
@@ -116,39 +124,58 @@ watch(
   () => [props.open, props.profileId] as const,
   ([open, pid]) => {
     if (!open) {
+      ++listSeq
+      ++diffSeq
+      skipNextScopeWatch = false
       rollbackTarget.value = null
       clearConfirmOpen.value = false
       return
     }
-    scopeFilter.value = pid && profiles.value.some((p) => p.id === pid) ? pid : 'all'
+    ++diffSeq
+    const nextScope = pid && profiles.value.some((p) => p.id === pid) ? pid : 'all'
+    if (scopeFilter.value !== nextScope) {
+      skipNextScopeWatch = true
+      scopeFilter.value = nextScope
+    }
     diffTarget.value = null
     diffView.value = null
     diffError.value = null
+    diffLoading.value = false
     void loadList()
   },
   { immediate: true },
 )
 
 watch(scopeFilter, () => {
+  if (skipNextScopeWatch) {
+    skipNextScopeWatch = false
+    return
+  }
   if (!props.open) return
+  ++diffSeq
   diffTarget.value = null
   diffView.value = null
   diffError.value = null
+  diffLoading.value = false
   void loadList()
 })
 
 async function openDiff(meta: SnapshotMeta) {
+  const seq = ++diffSeq
   diffTarget.value = meta
   diffView.value = null
   diffError.value = null
   diffTab.value = 'diff'
   diffLoading.value = true
   try {
-    diffView.value = await store.snapshotDiff(meta.id)
+    const view = await store.snapshotDiff(meta.id)
+    if (seq !== diffSeq) return
+    diffView.value = view
   } catch (error) {
+    if (seq !== diffSeq) return
     diffError.value = error instanceof Error ? error.message : String(error)
   } finally {
-    diffLoading.value = false
+    if (seq === diffSeq) diffLoading.value = false
   }
 }
 
