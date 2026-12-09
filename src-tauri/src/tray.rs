@@ -4,6 +4,7 @@
 //! be tested without a running Tauri app; `lib.rs` turns the entries into native
 //! menu items and routes clicks back through [`parse`].
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::i18n::{self, Key, Locale};
@@ -377,6 +378,7 @@ pub enum TrayCommand {
     Mode(String),
     Profile(String),
     Node { group: String, node: String },
+    UnfixGroup(String),
     TestAll,
     RefreshAllProfiles,
     CopyProxyEnv,
@@ -479,33 +481,65 @@ fn delay_suffix(delay: Option<u64>, failed: bool, locale: Locale) -> String {
     }
 }
 
-fn groups_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry> {
-    let manual: Vec<_> = snapshot
+fn has_usable_profile(snapshot: &ProfileSnapshot) -> bool {
+    !snapshot.profiles.is_empty()
+        || snapshot.custom_profile_active
+        || snapshot.custom_nodes.nodes.iter().any(|node| node.enabled)
+}
+
+fn groups_menu(
+    snapshot: &ProfileSnapshot,
+    favorites: &BTreeMap<String, Vec<String>>,
+    locale: Locale,
+) -> Option<TrayEntry> {
+    let selectable: Vec<_> = snapshot
         .node_catalog
         .iter()
-        .filter(|group| group.kind == "manual" && !group.nodes.is_empty())
+        .filter(|group| {
+            !group.hidden && (group.kind == "manual" || group.pinnable) && !group.nodes.is_empty()
+        })
         .filter(|group| snapshot.mode.as_deref() == Some("global") || group.name != "GLOBAL")
         .collect();
-    if manual.is_empty() {
+    if selectable.is_empty() {
         return None;
     }
-    let mut items: Vec<TrayEntry> = manual
+    let mut items: Vec<TrayEntry> = selectable
         .iter()
         .take(MAX_GROUPS)
         .map(|group| {
-            let mut nodes: Vec<TrayEntry> = group
+            let fav_set: HashSet<&str> = favorites
+                .get(&group.name)
+                .map(|list| list.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let mut ordered: Vec<(&crate::nodes::NodeItemView, bool)> = group
                 .nodes
                 .iter()
-                .take(MAX_NODES)
-                .map(|node| {
-                    check(
-                        format!("node{SEP}{}{SEP}{}", group.name, node.name),
-                        format!("{}{}", node.name, delay_suffix(node.delay_ms, node.failed, locale)),
-                        node.name == group.now,
-                        true,
-                    )
-                })
+                .map(|node| (node, fav_set.contains(node.name.as_str())))
                 .collect();
+            ordered.sort_by_key(|&(_, fav)| !fav);
+
+            let mut nodes: Vec<TrayEntry> = Vec::with_capacity(ordered.len().min(MAX_NODES) + 4);
+            if group.pinnable && group.fixed.is_some() {
+                nodes.push(action(
+                    format!("unfix{SEP}{}", group.name),
+                    i18n::tr_at(locale, Key::TrayUnfixGroup),
+                    true,
+                ));
+                nodes.push(TrayEntry::Separator);
+            }
+            for (node, fav) in ordered.into_iter().take(MAX_NODES) {
+                let prefix = if fav { "★ " } else { "" };
+                nodes.push(check(
+                    format!("node{SEP}{}{SEP}{}", group.name, node.name),
+                    format!(
+                        "{prefix}{}{}",
+                        node.name,
+                        delay_suffix(node.delay_ms, node.failed, locale)
+                    ),
+                    node.name == group.now,
+                    true,
+                ));
+            }
             if group.nodes.len() > MAX_NODES {
                 nodes.push(TrayEntry::Separator);
                 nodes.push(action(
@@ -518,7 +552,7 @@ fn groups_menu(snapshot: &ProfileSnapshot, locale: Locale) -> Option<TrayEntry> 
             TrayEntry::Submenu { text: format!("{}  ·  {now}", group.name), enabled: true, items: nodes }
         })
         .collect();
-    if manual.len() > MAX_GROUPS {
+    if selectable.len() > MAX_GROUPS {
         items.push(TrayEntry::Separator);
         items.push(action(format!("nav{SEP}proxies"), i18n::tr_at(locale, Key::TrayAllGroups), true));
     }
@@ -564,7 +598,17 @@ fn has_remote_subscription(snapshot: &ProfileSnapshot) -> bool {
 
 /// The whole tray menu, top to bottom: state, the one primary action, quick
 /// switches (mode, nodes, profile), quick utilities, traffic takeover, then window and quit.
+#[allow(dead_code)]
 pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
+    model_with_favorites(snapshot, &BTreeMap::new(), locale)
+}
+
+/// Same as [`model`], pinning persisted favorite nodes to the top of each proxy group submenu (R7).
+pub fn model_with_favorites(
+    snapshot: &ProfileSnapshot,
+    favorites: &BTreeMap<String, Vec<String>>,
+    locale: Locale,
+) -> Vec<TrayEntry> {
     let mut entries = vec![
         TrayEntry::Label(status_line(snapshot, locale)),
         action("show", i18n::tr_at(locale, Key::TrayShow), true),
@@ -595,7 +639,7 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
                 .map(|id| check(format!("mode{SEP}{id}"), mode_label(id, locale).unwrap_or(id), mode == *id, true))
                 .collect(),
         });
-        if let Some(groups) = groups_menu(snapshot, locale) {
+        if let Some(groups) = groups_menu(snapshot, favorites, locale) {
             entries.push(groups);
         }
     }
@@ -620,7 +664,7 @@ pub fn model(snapshot: &ProfileSnapshot, locale: Locale) -> Vec<TrayEntry> {
             snapshot.connected,
         ));
     }
-    if !snapshot.packet_tunnel && !snapshot.profiles.is_empty() {
+    if !snapshot.packet_tunnel && has_usable_profile(snapshot) {
         entries.push(TrayEntry::Separator);
         entries.push(check("proxy", i18n::tr_at(locale, Key::TraySystemProxy), snapshot.system_proxy, true));
         entries.push(check("tun", i18n::tr_at(locale, Key::TrayTun), snapshot.tun, true));
@@ -652,6 +696,7 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
         "profile" => Some(TrayCommand::Profile(first)),
         "nav" => Some(TrayCommand::Navigate(first)),
         "node" => Some(TrayCommand::Node { group: first, node: parts.next()?.to_string() }),
+        "unfix" => Some(TrayCommand::UnfixGroup(first)),
         _ => None,
     }
 }
@@ -1045,6 +1090,130 @@ mod tests {
         assert!(matches!(
             find(&en_entries, "Copy proxy env command"),
             Some(TrayEntry::Action { id, enabled: false, .. }) if id == "copy-proxy-env"
+        ));
+    }
+
+    #[test]
+    fn custom_only_mode_shows_system_proxy_and_tun_toggles_unless_packet_tunnel() {
+        let active_custom = ProfileSnapshot {
+            active_id: Some(crate::custom_nodes::CUSTOM_PROFILE_ID.into()),
+            custom_profile_active: true,
+            system_proxy: true,
+            tun: false,
+            packet_tunnel: false,
+            ..ProfileSnapshot::default()
+        };
+        let entries = model(&active_custom, Locale::ZhCn);
+        assert!(matches!(
+            find(&entries, "系统代理"),
+            Some(TrayEntry::Check { id, checked: true, enabled: true, .. }) if id == "proxy"
+        ));
+        assert!(matches!(
+            find(&entries, "TUN 模式"),
+            Some(TrayEntry::Check { id, checked: false, enabled: true, .. }) if id == "tun"
+        ));
+
+        // Even before activating, having an enabled custom node counts as usable.
+        let mut with_enabled_custom = ProfileSnapshot::default();
+        with_enabled_custom.custom_nodes.nodes.push(crate::custom_nodes::CustomNode {
+            id: "cn1".into(),
+            name: "MyNode".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(find(&model(&with_enabled_custom, Locale::ZhCn), "系统代理").is_some());
+        assert!(find(&model(&with_enabled_custom, Locale::ZhCn), "TUN 模式").is_some());
+
+        // Disabled custom node alone does not unlock takeover switches.
+        with_enabled_custom.custom_nodes.nodes[0].enabled = false;
+        assert!(find(&model(&with_enabled_custom, Locale::ZhCn), "系统代理").is_none());
+        assert!(find(&model(&with_enabled_custom, Locale::ZhCn), "TUN 模式").is_none());
+    }
+
+    #[test]
+    fn tray_groups_include_pinnable_auto_groups_unfix_and_pin_favorites() {
+        let mut snapshot = connected();
+        let mut auto_group = group("自动测速", "auto", "节点 42", &[]);
+        auto_group.pinnable = true;
+        auto_group.fixed = Some("节点 42".into());
+        auto_group.nodes = (0..MAX_NODES + 5)
+            .map(|i| NodeItemView {
+                name: format!("节点 {i}"),
+                delay_ms: Some(50 + i as u64),
+                ..NodeItemView::default()
+            })
+            .collect();
+
+        let mut unfixed_auto = group("故障转移", "auto", "香港 01", &["香港 01", "日本 01"]);
+        unfixed_auto.pinnable = true;
+
+        let mut hidden_manual = group("隐藏组", "manual", "香港 01", &["香港 01"]);
+        hidden_manual.hidden = true;
+
+        snapshot.node_catalog = vec![
+            group("节点选择", "manual", "香港 01", &["香港 01", "日本 01", "新加坡 01"]),
+            auto_group,
+            unfixed_auto,
+            hidden_manual,
+        ];
+
+        let mut favorites = BTreeMap::new();
+        favorites.insert("节点选择".to_string(), vec!["新加坡 01".to_string()]);
+        favorites.insert("自动测速".to_string(), vec!["节点 42".to_string()]);
+
+        let entries = model_with_favorites(&snapshot, &favorites, Locale::ZhCn);
+        let Some(TrayEntry::Submenu { items: groups, .. }) = find(&entries, "代理组") else {
+            panic!("groups submenu missing");
+        };
+        // Manual + 2 pinnable auto groups; hidden group excluded.
+        assert_eq!(groups.len(), 3);
+
+        // Manual group pins favorited "新加坡 01" first with ★ prefix while keeping raw node id.
+        let TrayEntry::Submenu { items: manual_items, .. } = &groups[0] else {
+            panic!("manual group");
+        };
+        assert!(matches!(
+            &manual_items[0],
+            TrayEntry::Check { id, text, checked: false, .. }
+                if text.starts_with("★ 新加坡 01")
+                && parse(id) == Some(TrayCommand::Node { group: "节点选择".into(), node: "新加坡 01".into() })
+        ));
+
+        // Fixed pinnable auto group starts with UnfixGroup + separator, then pinned favorite "节点 42" even beyond MAX_NODES.
+        let TrayEntry::Submenu { items: auto_items, .. } = &groups[1] else {
+            panic!("pinnable fixed auto group");
+        };
+        assert!(matches!(
+            &auto_items[0],
+            TrayEntry::Action { id, text, enabled: true }
+                if text == "恢复自动选择"
+                && parse(id) == Some(TrayCommand::UnfixGroup("自动测速".into()))
+        ));
+        assert_eq!(auto_items[1], TrayEntry::Separator);
+        assert!(matches!(
+            &auto_items[2],
+            TrayEntry::Check { id, text, checked: true, .. }
+                if text.starts_with("★ 节点 42")
+                && parse(id) == Some(TrayCommand::Node { group: "自动测速".into(), node: "节点 42".into() })
+        ));
+
+        // Unfixed pinnable auto group has no unfix item.
+        let TrayEntry::Submenu { items: fallback_items, .. } = &groups[2] else {
+            panic!("pinnable unfixed auto group");
+        };
+        assert!(matches!(&fallback_items[0], TrayEntry::Check { .. }));
+
+        // English label for unfix item.
+        let en_entries = model_with_favorites(&snapshot, &favorites, Locale::En);
+        let Some(TrayEntry::Submenu { items: en_groups, .. }) = find(&en_entries, "Proxy groups") else {
+            panic!("en groups");
+        };
+        let TrayEntry::Submenu { items: en_auto_items, .. } = &en_groups[1] else {
+            panic!("en auto group");
+        };
+        assert!(matches!(
+            &en_auto_items[0],
+            TrayEntry::Action { text, .. } if text == "Restore automatic"
         ));
     }
 }

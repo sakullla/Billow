@@ -27,3 +27,28 @@ commands.allow = ["set_last_entry"]
 identifier = "allow-set-exit-ip-auto"
 description = "Enables the set_exit_ip_auto command without any pre-configured scope."
 commands.allow = ["set_exit_ip_auto"]
+
+[[permission]]
+identifier = "allow-set-favorite-nodes"
+description = "Enables the set_favorite_nodes command without any pre-configured scope."
+commands.allow = ["set_favorite_nodes"]
+
+[[permission]]
+identifier = "allow-set-home-pinned-groups"
+description = "Enables the set_home_pinned_groups command without any pre-configured scope."
+commands.allow = ["set_home_pinned_groups"]
+
+[[permission]]
+identifier = "allow-wifi-scene-status"
+description = "Enables the wifi_scene_status command without any pre-configured scope."
+commands.allow = ["wifi_scene_status"]
+
+[[permission]]
+identifier = "allow-set-wifi-scene-settings"
+description = "Enables the set_wifi_scene_settings command without any pre-configured scope."
+commands.allow = ["set_wifi_scene_settings"]
+
+[[permission]]
+identifier = "allow-request-wifi-scene-permission"
+description = "Enables the request_wifi_scene_permission command without any pre-configured scope."
+commands.allow = ["request_wifi_scene_permission"]

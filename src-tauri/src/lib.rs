@@ -892,7 +892,7 @@ fn prepare_kernel(app: &tauri::App) {
 }
 
 /// Window chrome state plus the language the UI should render in.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 struct ShellInfo {
     theme: String,
     palette: String,
@@ -900,6 +900,8 @@ struct ShellInfo {
     language: String,
     /// Effective locale after resolving "follow system" (R42).
     locale: &'static str,
+    favorite_nodes: std::collections::BTreeMap<String, Vec<String>>,
+    home_pinned_groups: Vec<String>,
 }
 
 impl ShellInfo {
@@ -910,6 +912,8 @@ impl ShellInfo {
             last_entry: state.last_entry.clone(),
             language: state.language.clone(),
             locale: i18n::locale().tag(),
+            favorite_nodes: state.favorite_nodes.clone(),
+            home_pinned_groups: state.home_pinned_groups.clone(),
         }
     }
 }
@@ -925,13 +929,17 @@ fn shell_state(app: AppHandle) -> ShellInfo {
 fn set_theme(app: AppHandle, theme: String) -> ShellInfo {
     let resolved = resolve_theme(&theme).to_string();
     let store = app.state::<Store>();
-    let state = {
+    let (state, changed) = {
         let mut state = lock(&store.state);
+        let changed = state.theme != resolved;
         state.theme = resolved.clone();
         persist(&app, &state);
-        state.clone()
+        (state.clone(), changed)
     };
     apply_native_theme(&app, &resolved);
+    if changed {
+        notify_sync_local_change(&app);
+    }
     ShellInfo::of(&state)
 }
 
@@ -939,12 +947,16 @@ fn set_theme(app: AppHandle, theme: String) -> ShellInfo {
 fn set_palette(app: AppHandle, palette: String) -> ShellInfo {
     let resolved = resolve_palette(&palette).to_string();
     let store = app.state::<Store>();
-    let state = {
+    let (state, changed) = {
         let mut state = lock(&store.state);
+        let changed = state.palette != resolved;
         state.palette = resolved;
         persist(&app, &state);
-        state.clone()
+        (state.clone(), changed)
     };
+    if changed {
+        notify_sync_local_change(&app);
+    }
     ShellInfo::of(&state)
 }
 
@@ -953,12 +965,13 @@ fn set_palette(app: AppHandle, palette: String) -> ShellInfo {
 #[tauri::command(async)]
 fn set_language(app: AppHandle, language: String) -> ShellInfo {
     let resolved = resolve_language(&language).to_string();
-    let state = {
+    let (state, changed) = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
+        let changed = state.language != resolved;
         state.language = resolved.clone();
         persist(&app, &state);
-        state.clone()
+        (state.clone(), changed)
     };
     i18n::apply_preference(&resolved);
     let snapshot = with_profile(&app, |session| session.book.snapshot());
@@ -966,6 +979,9 @@ fn set_language(app: AppHandle, language: String) -> ShellInfo {
     // The notification, the tile and the widget render their own text in this
     // language, so they are republished with the new one (R41, R42).
     publish_android(&app);
+    if changed {
+        notify_sync_local_change(&app);
+    }
     ShellInfo::of(&state)
 }
 
@@ -977,6 +993,51 @@ fn set_last_entry(app: AppHandle, entry: String) -> ShellInfo {
     if state.last_entry != entry {
         state.last_entry = entry.to_string();
         persist(&app, &state);
+    }
+    ShellInfo::of(&state)
+}
+
+/// Persists per-group favorited node names and refreshes the desktop tray (R7).
+#[tauri::command(async)]
+fn set_favorite_nodes(
+    app: AppHandle,
+    favorite_nodes: std::collections::BTreeMap<String, Vec<String>>,
+) -> ShellInfo {
+    let cleaned = shell::clean_favorite_nodes(&favorite_nodes);
+    let (state, changed) = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let changed = state.favorite_nodes != cleaned;
+        if changed {
+            state.favorite_nodes = cleaned;
+            persist(&app, &state);
+        }
+        (state.clone(), changed)
+    };
+    if changed {
+        let snapshot = with_profile(&app, |session| session.book.snapshot());
+        refresh_tray(&app, &snapshot);
+        notify_sync_local_change(&app);
+    }
+    ShellInfo::of(&state)
+}
+
+/// Persists Home pinned proxy group names (R7).
+#[tauri::command(async)]
+fn set_home_pinned_groups(app: AppHandle, groups: Vec<String>) -> ShellInfo {
+    let cleaned = shell::clean_home_pinned_groups(&groups);
+    let (state, changed) = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let changed = state.home_pinned_groups != cleaned;
+        if changed {
+            state.home_pinned_groups = cleaned;
+            persist(&app, &state);
+        }
+        (state.clone(), changed)
+    };
+    if changed {
+        notify_sync_local_change(&app);
     }
     ShellInfo::of(&state)
 }
@@ -1213,6 +1274,7 @@ fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot 
     // Switching profiles can release or re-establish the VPN (R41).
     sync_ios_shortcuts_index(&snapshot);
     publish_android(app);
+    notify_sync_local_change(app);
     snapshot
 }
 
@@ -1235,12 +1297,20 @@ fn profile_state(app: AppHandle, connection_details: Option<bool>, node_catalog_
 
 #[tauri::command(async)]
 fn add_subscription_profile(app: AppHandle, url: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.add_subscription(&url))
+    let snapshot = with_profile(&app, |session| session.book.add_subscription(&url));
+    if snapshot.input_error.is_none() {
+        notify_sync_local_change(&app);
+    }
+    snapshot
 }
 
 #[tauri::command(async)]
 fn add_local_profile(app: AppHandle, name: String, content: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.add_local(&name, &content))
+    let snapshot = with_profile(&app, |session| session.book.add_local(&name, &content));
+    if snapshot.input_error.is_none() {
+        notify_sync_local_change(&app);
+    }
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -1250,7 +1320,11 @@ fn stage_install_link(app: AppHandle, link: String) -> ProfileSnapshot {
 
 #[tauri::command(async)]
 fn confirm_install_link(app: AppHandle) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.confirm_pending())
+    let snapshot = with_profile(&app, |session| session.book.confirm_pending());
+    if snapshot.input_error.is_none() {
+        notify_sync_local_change(&app);
+    }
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -1275,7 +1349,294 @@ fn preview_profile_override(app: AppHandle, id: String, text: String) -> Result<
 
 #[tauri::command(async)]
 fn save_profile_override(app: AppHandle, id: String, text: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.save_override(&id, &text))
+    let snapshot = with_profile(&app, |session| session.book.save_override(&id, &text));
+    notify_sync_local_change(&app);
+    snapshot
+}
+
+#[tauri::command(async)]
+fn reorder_profiles(app: AppHandle, ids: Vec<String>) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_profile(&app, |session| session.book.reorder_profiles(&ids))?;
+    refresh_tray(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn reorder_custom_nodes(app: AppHandle, ids: Vec<String>) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.reorder_custom_nodes(&ids, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+// ─────────────────────── 覆写库 (R1) ───────────────────────
+
+#[tauri::command(async)]
+fn save_override_item(
+    app: AppHandle,
+    input: override_library::SaveOverrideItemInput,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.save_override_item(input, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn delete_override_item(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.delete_override_item(&id, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn set_override_item_enabled(
+    app: AppHandle,
+    id: String,
+    enabled: bool,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.set_override_item_enabled(&id, enabled, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn reorder_override_items(app: AppHandle, ids: Vec<String>) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.reorder_override_items(&ids, runtime)
+    })?;
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn set_profile_overrides(
+    app: AppHandle,
+    profile_id: String,
+    override_ids: Vec<String>,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.set_profile_overrides(&profile_id, override_ids, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn confirm_override_script(
+    app: AppHandle,
+    id: String,
+    sha256: String,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.confirm_override_script(&id, &sha256, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn preview_override_item(
+    app: AppHandle,
+    profile_id: String,
+    item_id: String,
+    allow_unconfirmed: Option<bool>,
+) -> Result<profile::OverridePreview, String> {
+    with_profile(&app, |session| {
+        session
+            .book
+            .preview_override_item(&profile_id, &item_id, allow_unconfirmed.unwrap_or(false))
+    })
+}
+
+fn refresh_one_override(
+    app: &AppHandle,
+    client: &HttpSubscriptionClient,
+    id: &str,
+) -> Result<ProfileSnapshot, String> {
+    let Some(request) = with_profile(app, |session| session.book.prepare_override_refresh(id)) else {
+        return Err("找不到对应的远程覆写条目".to_string());
+    };
+    let fetched = override_library::RemoteTextSource::fetch_text(
+        client,
+        &request.url,
+        &request.user_agent,
+    );
+    let fetch_err = fetched.as_ref().err().cloned();
+    let (snapshot, item_err) = with_session_raw(app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            ..
+        } = session;
+        let reloaded = book.finish_override_refresh(&request, fetched, runtime);
+        if reloaded {
+            book.reconcile_system_proxy(proxy);
+        }
+        let snapshot = book.snapshot();
+        let item_err = snapshot
+            .override_library
+            .iter()
+            .find(|item| item.id == request.id)
+            .and_then(|item| item.failure.clone());
+        (snapshot, item_err)
+    });
+    if let Some(err) = fetch_err.or(item_err) {
+        return Err(err);
+    }
+    Ok(snapshot)
+}
+
+fn refresh_override_ids(app: &AppHandle, ids: &[String]) -> (ProfileSnapshot, bool) {
+    if ids.is_empty() {
+        return (profile_snapshot(app, true), false);
+    }
+    let client = subscription_client(app);
+    let mut any_ok = false;
+    for id in ids {
+        if refresh_one_override(app, &client, id).is_ok() {
+            any_ok = true;
+        }
+    }
+    (profile_snapshot(app, true), any_ok)
+}
+
+#[tauri::command]
+async fn refresh_override_item(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = subscription_client(&app);
+        let snapshot = refresh_one_override(&app, &client, &id)?;
+        refresh_tray(&app, &snapshot);
+        publish_android(&app);
+        notify_sync_local_change(&app);
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// ─────────────────────── 可视化分流规则 (R2) ───────────────────────
+
+#[tauri::command(async)]
+fn save_visual_rules(
+    app: AppHandle,
+    rules: Vec<visual_rules::VisualRule>,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.save_visual_rules(rules, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn add_visual_rule(
+    app: AppHandle,
+    rule: visual_rules::VisualRule,
+    prepend: Option<bool>,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.add_visual_rule(rule, prepend.unwrap_or(true), runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn preview_visual_rules(
+    app: AppHandle,
+    profile_id: Option<String>,
+    rules: Vec<visual_rules::VisualRule>,
+) -> Result<visual_rules::VisualRulesPreview, String> {
+    with_profile(&app, |session| {
+        session
+            .book
+            .preview_visual_rules(profile_id.as_deref(), &rules)
+    })
+}
+
+// ─────────────────────── 本地自动快照与回滚 (R3) ───────────────────────
+
+#[tauri::command(async)]
+fn list_snapshots(app: AppHandle, profile_id: Option<String>) -> Vec<snapshots::SnapshotMeta> {
+    with_profile(&app, |session| session.book.list_snapshots(profile_id.as_deref()))
+}
+
+#[tauri::command(async)]
+fn snapshot_diff(app: AppHandle, id: String) -> Result<snapshots::SnapshotDiffView, String> {
+    with_profile(&app, |session| session.book.snapshot_diff(&id))
+}
+
+#[tauri::command]
+async fn rollback_snapshot(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
+    cancel_active_node_test(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = subscription_client(&app);
+        let snapshot = with_session_result(&app, |session| {
+            let ProfileSession {
+                book,
+                runtime,
+                proxy,
+                tun,
+                vpn,
+            } = session;
+            let snapshot = book.rollback_snapshot(&id, &client, runtime)?;
+            book.apply_release(proxy, tun, vpn);
+            book.reconcile_system_proxy(proxy);
+            Ok(snapshot)
+        })?;
+        refresh_tray(&app, &snapshot);
+        sync_ios_shortcuts_index(&snapshot);
+        publish_android(&app);
+        notify_sync_local_change(&app);
+        Ok(snapshot)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command(async)]
+fn delete_snapshot(app: AppHandle, id: String) -> Result<bool, String> {
+    with_profile(&app, |session| session.book.delete_snapshot(&id))
+}
+
+#[tauri::command(async)]
+fn clear_snapshots(app: AppHandle, scope: Option<String>) -> Result<usize, String> {
+    with_profile(&app, |session| session.book.clear_snapshots(scope.as_deref()))
 }
 
 fn with_session_result<T>(
@@ -1310,6 +1671,7 @@ fn import_custom_nodes(
         book.import_custom_nodes(&raw, dialer, runtime)
     })?;
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(result)
 }
 
@@ -1323,6 +1685,7 @@ fn save_custom_node(
         book.save_custom_node(input, runtime)
     })?;
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(snapshot)
 }
 
@@ -1333,6 +1696,7 @@ fn delete_custom_node(app: AppHandle, id: String) -> Result<ProfileSnapshot, Str
         book.delete_custom_node(&id, runtime)
     })?;
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(snapshot)
 }
 
@@ -1347,6 +1711,7 @@ fn set_custom_node_enabled(
         book.set_custom_node_enabled(&id, enabled, runtime)
     })?;
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(snapshot)
 }
 
@@ -1357,6 +1722,7 @@ fn set_custom_nodes_overlay(app: AppHandle, enabled: bool) -> Result<ProfileSnap
         book.set_custom_nodes_overlay(enabled, runtime)
     })?;
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(snapshot)
 }
 
@@ -1371,6 +1737,7 @@ fn save_landing_rules(
         book.save_landing_rules(rules_enabled, rules, runtime)
     })?;
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(snapshot)
 }
 
@@ -1381,7 +1748,9 @@ fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
         let ProfileSession { book, runtime, .. } = session;
         book.use_custom_profile(runtime)
     })?;
+    refresh_tray(&app, &snapshot);
     publish_android(&app);
+    notify_sync_local_change(&app);
     Ok(snapshot)
 }
 
@@ -1527,6 +1896,7 @@ fn exclude_package(app: AppHandle, package_name: String) -> ProfileSnapshot {
         book.exclude_package(&package_name, runtime, vpn)
     });
     publish_android(&app);
+    notify_sync_local_change(&app);
     snapshot
 }
 
@@ -1539,6 +1909,7 @@ fn include_package(app: AppHandle, package_name: String) -> ProfileSnapshot {
         book.include_package(&package_name, runtime, vpn)
     });
     publish_android(&app);
+    notify_sync_local_change(&app);
     snapshot
 }
 
@@ -1552,6 +1923,7 @@ fn set_app_rules(app: AppHandle, mode: String, packages: Vec<String>) -> Profile
         book.set_app_rules(&mode, &packages, runtime, vpn)
     });
     publish_android(&app);
+    notify_sync_local_change(&app);
     snapshot
 }
 
@@ -1562,15 +1934,18 @@ fn select_profile_node(app: AppHandle, group: String, node: String) -> ProfileSn
         book.select_node(&group, &node, runtime)
     });
     sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
     snapshot
 }
 
 #[tauri::command(async)]
 fn unfix_profile_group(app: AppHandle, group: String) -> ProfileSnapshot {
-    with_session(&app, |session| {
+    let snapshot = with_session(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.unfix_group(&group, runtime)
-    })
+    });
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -1614,6 +1989,7 @@ fn set_outbound_mode(app: AppHandle, mode: String) -> ProfileSnapshot {
         book.set_outbound_mode(&mode, runtime)
     });
     sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
     snapshot
 }
 
@@ -1641,32 +2017,44 @@ fn set_runtime_log_level(
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, id: String) -> ProfileSnapshot {
     cancel_active_node_test(&app);
-    with_profile(&app, |session| session.book.delete_profile(&id))
+    let snapshot = with_profile(&app, |session| session.book.delete_profile(&id));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
 fn rename_profile(app: AppHandle, id: String, name: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.rename_profile(&id, &name))
+    let snapshot = with_profile(&app, |session| session.book.rename_profile(&id, &name));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
 fn set_profile_source(app: AppHandle, id: String, url: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.set_profile_source(&id, &url))
+    let snapshot = with_profile(&app, |session| session.book.set_profile_source(&id, &url));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
 fn set_profile_user_agent(app: AppHandle, id: String, user_agent: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.set_profile_user_agent(&id, &user_agent))
+    let snapshot = with_profile(&app, |session| session.book.set_profile_user_agent(&id, &user_agent));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
 fn set_profile_interval(app: AppHandle, id: String, hours: u32) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.set_profile_interval(&id, hours))
+    let snapshot = with_profile(&app, |session| session.book.set_profile_interval(&id, hours));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
 fn set_profile_age_key(app: AppHandle, id: String, key: String) -> ProfileSnapshot {
-    with_profile(&app, |session| session.book.set_profile_age_key(&id, &key))
+    let snapshot = with_profile(&app, |session| session.book.set_profile_age_key(&id, &key));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -2036,12 +2424,14 @@ fn lan_address() -> Option<String> {
 
 #[tauri::command(async)]
 fn save_profile_content(app: AppHandle, id: String, content: String) -> ProfileSnapshot {
-    with_session(&app, |session| {
+    let snapshot = with_session(&app, |session| {
         let ProfileSession { book, runtime, proxy, .. } = session;
         book.save_profile_content(&id, &content, runtime);
         book.reconcile_system_proxy(proxy);
         book.snapshot()
-    })
+    });
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 fn refresh_one(app: &AppHandle, client: &HttpSubscriptionClient, id: &str) {
@@ -2061,6 +2451,7 @@ fn refresh_one(app: &AppHandle, client: &HttpSubscriptionClient, id: &str) {
 async fn refresh_profile(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         refresh_one(&app, &subscription_client(&app), &id);
+        notify_sync_local_change(&app);
         with_profile(&app, |session| session.book.snapshot())
     }).await.map_err(|error| error.to_string())
 }
@@ -2069,7 +2460,11 @@ async fn refresh_profile(app: AppHandle, id: String) -> Result<ProfileSnapshot, 
 async fn refresh_all_profiles(app: AppHandle) -> Result<ProfileSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let ids = with_profile(&app, |session| session.book.subscription_ids());
-        refresh_ids(&app, &ids)
+        let snapshot = refresh_ids(&app, &ids);
+        if !ids.is_empty() {
+            notify_sync_local_change(&app);
+        }
+        snapshot
     }).await.map_err(|error| error.to_string())
 }
 
@@ -2109,6 +2504,7 @@ fn save_kernel_settings(app: AppHandle, settings: KernelSettings) -> ProfileSnap
         book.save_settings(settings, runtime, proxy, tun, vpn)
     });
     publish_android(&app);
+    notify_sync_local_change(&app);
     snapshot
 }
 
@@ -2620,7 +3016,38 @@ fn restore_backup_text(
     hotkeys::prepare(&app);
     i18n::apply_preference(&shell_after.language);
     apply_native_theme(&app, &shell_after.theme);
+    #[cfg(target_os = "android")]
+    if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
+        if shell_after.wifi_scene.enabled {
+            wifi_scene::start_android_monitor();
+        } else {
+            wifi_scene::stop_android_monitor();
+        }
+    }
+    if let Some(wifi_store) = app.try_state::<WifiSceneStore>() {
+        let (connected, mode) = current_connection_and_mode(&app);
+        let (effect, status) = {
+            let mut rt = lock_mutex(&wifi_store.runtime);
+            let effect = rt
+                .machine
+                .update_settings(shell_after.wifi_scene.clone(), connected, &mode);
+            (effect, rt.machine.status())
+        };
+        apply_wifi_scene_effect(&app, effect);
+        let _ = app.emit("wifi-scene-changed", status);
+    }
+    #[cfg(target_os = "ios")]
+    if !shell_after.wifi_scene.enabled
+        || shell_after.wifi_scene.trusted_ssids.is_empty()
+        || ios_vpn::engine_states()
+            .ok()
+            .is_some_and(|rows| rows.iter().any(|row| row.connected))
+    {
+        let _ = wifi_scene::sync_ios_on_demand(&shell_after.wifi_scene, None);
+    }
     refresh_tray(&app, &restored);
+    sync_ios_shortcuts_index(&restored);
+    notify_sync_local_change(&app);
     Ok(restored)
 }
 
@@ -2681,6 +3108,9 @@ fn set_webdav_settings(
     };
     if changed {
         app.state::<Store>().webdav_ok.store(false, Ordering::SeqCst);
+        if let Some(sync_store) = app.try_state::<SyncStore>() {
+            sync_store.wake_worker();
+        }
     }
     webdav_info(&app)
 }
@@ -2694,9 +3124,14 @@ fn clear_webdav_settings(app: AppHandle) -> WebdavInfo {
         state.webdav_url.clear();
         state.webdav_user.clear();
         state.webdav_password.clear();
+        state.webdav_auto_sync = false;
         persist(&app, &state);
     }
     app.state::<Store>().webdav_ok.store(false, Ordering::SeqCst);
+    if let Some(sync_store) = app.try_state::<SyncStore>() {
+        sync_store.wake_worker();
+    }
+    let _ = app.emit("sync-state-changed", sync_status_snapshot(&app));
     webdav_info(&app)
 }
 
@@ -2713,6 +3148,11 @@ fn test_webdav(app: AppHandle) -> WebdavTest {
     let result = backup::test_connection(&webdav_account(&app));
     let available = result.is_ok();
     app.state::<Store>().webdav_ok.store(available, Ordering::SeqCst);
+    if available {
+        if let Some(sync_store) = app.try_state::<SyncStore>() {
+            sync_store.wake_worker();
+        }
+    }
     WebdavTest {
         available,
         error: result.err(),
@@ -2767,6 +3207,214 @@ fn restore_remote_backup(
 ) -> Result<ProfileSnapshot, String> {
     let text = backup::download(&webdav_account(&app), &name)?;
     restore_backup_text(app, text, passphrase)
+}
+
+#[tauri::command(async)]
+fn open_data_dir(app: AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|err| err.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        app.opener()
+            .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(dir.display().to_string())
+}
+
+// ─────────────────────── Windows 后台服务模式 (R4) ───────────────────────
+
+#[tauri::command(async)]
+fn win_service_status() -> win_service::WinServiceStatus {
+    win_service::status()
+}
+
+#[tauri::command]
+async fn install_win_service(app: AppHandle) -> Result<win_service::WinServiceStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = win_service_install_context(&app)?;
+        win_service::install_with_context(&ctx)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn repair_win_service(app: AppHandle) -> Result<win_service::WinServiceStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = win_service_install_context(&app)?;
+        win_service::repair_with_context(&ctx)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn restart_win_service() -> Result<win_service::WinServiceStatus, String> {
+    tauri::async_runtime::spawn_blocking(win_service::restart)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn uninstall_win_service() -> Result<win_service::WinServiceStatus, String> {
+    tauri::async_runtime::spawn_blocking(win_service::uninstall)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+// ─────────────────────── Wi-Fi / SSID 场景自动化 (R5) ───────────────────────
+
+#[tauri::command(async)]
+fn wifi_scene_status(app: AppHandle) -> wifi_scene::WifiSceneStatus {
+    wifi_scene_status_snapshot(&app)
+}
+
+#[tauri::command(async)]
+fn set_wifi_scene_settings(
+    app: AppHandle,
+    settings: shell::WifiSceneSettings,
+) -> Result<wifi_scene::WifiSceneStatus, String> {
+    update_wifi_scene_settings(&app, settings)
+}
+
+#[tauri::command(async)]
+fn request_wifi_scene_permission(
+    app: AppHandle,
+    open_settings: Option<bool>,
+) -> Result<wifi_scene::WifiSceneStatus, String> {
+    let force_settings = open_settings.unwrap_or(false);
+    #[cfg(target_os = "android")]
+    {
+        if force_settings || !wifi_scene::android_request_permission() {
+            let _ = wifi_scene::android_open_settings();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = force_settings;
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app.opener().open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
+            None::<&str>,
+        );
+    }
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    let _ = force_settings;
+    Ok(wifi_scene_status_snapshot(&app))
+}
+
+// ─────────────────────── WebDAV 双向自动云同步 (R6) ───────────────────────
+
+#[tauri::command(async)]
+fn webdav_sync_status(app: AppHandle) -> sync::SyncStatus {
+    sync_status_snapshot(&app)
+}
+
+#[tauri::command(async)]
+fn set_webdav_sync_settings(
+    app: AppHandle,
+    enabled: bool,
+    interval_mins: u32,
+    max_remote: u32,
+    encrypted: bool,
+) -> Result<sync::SyncStatus, String> {
+    if enabled && encrypted {
+        let store_status = secret_store::status();
+        if !store_status.available {
+            return Err(store_status
+                .reason
+                .unwrap_or_else(|| i18n::tr(i18n::Key::SecretStoreUnavailable).to_string()));
+        }
+    }
+    let resolved_interval = shell::resolve_sync_interval_mins(interval_mins);
+    let resolved_max = shell::resolve_sync_max_remote(max_remote);
+    let became_enabled = {
+        let store = app.state::<Store>();
+        let mut state = lock(&store.state);
+        let was_enabled = state.webdav_auto_sync;
+        state.webdav_auto_sync = enabled;
+        state.webdav_sync_interval_mins = resolved_interval;
+        state.webdav_sync_max_remote = resolved_max;
+        state.webdav_sync_encrypted = encrypted;
+        persist(&app, &state);
+        enabled && !was_enabled
+    };
+    if let Some(sync_store) = app.try_state::<SyncStore>() {
+        if became_enabled {
+            sync_store.request_check();
+        } else {
+            sync_store.wake_worker();
+        }
+    }
+    let status = sync_status_snapshot(&app);
+    let _ = app.emit("sync-state-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command(async)]
+fn set_webdav_sync_passphrase(
+    app: AppHandle,
+    passphrase: String,
+) -> Result<sync::SyncStatus, String> {
+    if passphrase.is_empty() {
+        secret_store::delete(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
+            .map_err(|err| err.to_string())?;
+    } else {
+        secret_store::set(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY, &passphrase)
+            .map_err(|err| err.to_string())?;
+    }
+    if let Some(sync_store) = app.try_state::<SyncStore>() {
+        if app.state::<Store>().state.lock().map(|s| s.webdav_auto_sync).unwrap_or(false) {
+            sync_store.request_check();
+        }
+    }
+    let status = sync_status_snapshot(&app);
+    let _ = app.emit("sync-state-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command(async)]
+fn clear_webdav_sync_passphrase(app: AppHandle) -> Result<sync::SyncStatus, String> {
+    secret_store::delete(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
+        .map_err(|err| err.to_string())?;
+    let status = sync_status_snapshot(&app);
+    let _ = app.emit("sync-state-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn trigger_webdav_sync(
+    app: AppHandle,
+    passphrase: Option<String>,
+) -> Result<sync::SyncStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (status, _) = run_webdav_sync_once(&app, true, passphrase)?;
+        Ok(status)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn resolve_webdav_sync_conflict(
+    app: AppHandle,
+    resolution: sync::ConflictResolution,
+    passphrase: Option<String>,
+) -> Result<sync::SyncStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = resolve_webdav_sync_conflict_inner(&app, resolution, passphrase)?;
+        if let Some(sync_store) = app.try_state::<SyncStore>() {
+            sync_store.wake_worker();
+        }
+        Ok(status)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[derive(serde::Serialize)]
@@ -2915,6 +3563,7 @@ fn set_app_behavior(
     }
     #[cfg(not(desktop))]
     let _ = speed_changed;
+    notify_sync_local_change(&app);
     app_info(app)
 }
 
@@ -2922,13 +3571,19 @@ fn set_app_behavior(
 /// the frontend is the only caller, and nothing runs in the background.
 #[tauri::command]
 fn set_exit_ip_auto(app: AppHandle, enabled: bool) -> AppInfo {
-    {
+    let changed = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
         if state.auto_exit_ip != enabled {
             state.auto_exit_ip = enabled;
             persist(&app, &state);
+            true
+        } else {
+            false
         }
+    };
+    if changed {
+        notify_sync_local_change(&app);
     }
     app_info(app)
 }
@@ -3002,8 +3657,9 @@ fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
     if changed {
         sync_desktop_controller_metrics(&app);
     }
-    #[cfg(not(desktop))]
-    let _ = changed;
+    if changed {
+        notify_sync_local_change(&app);
+    }
     app_info(app)
 }
 
@@ -3078,7 +3734,7 @@ fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession)
     change(&mut session)
 }
 
-/// Checks subscription update intervals once a minute.
+/// Checks subscription and remote-override update intervals once a minute (R1).
 fn spawn_auto_update(app: &AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || {
@@ -3091,15 +3747,33 @@ fn spawn_auto_update(app: &AppHandle) {
                 continue;
             }
             let now = diagnostics::now_ms();
-            let due = with_profile(&handle, |session| session.book.due_profiles(now));
-            if due.is_empty() {
+            let (due_profiles, due_overrides) = with_profile(&handle, |session| {
+                (
+                    session.book.due_profiles(now),
+                    session.book.due_remote_override_ids(now),
+                )
+            });
+            if due_profiles.is_empty() && due_overrides.is_empty() {
                 continue;
             }
-            let snapshot = refresh_ids(&handle, &due);
+            let mut snapshot = if !due_profiles.is_empty() {
+                refresh_ids(&handle, &due_profiles)
+            } else {
+                profile_snapshot(&handle, true)
+            };
+            let mut any_override_ok = false;
+            if !due_overrides.is_empty() && !shutdown::suppress_background_work() {
+                let (next_snapshot, ok) = refresh_override_ids(&handle, &due_overrides);
+                snapshot = next_snapshot;
+                any_override_ok = ok;
+            }
             if shutdown::suppress_background_work() {
                 continue;
             }
-            // A background subscription update can change node names and the
+            if !due_profiles.is_empty() || any_override_ok {
+                notify_sync_local_change(&handle);
+            }
+            // A background subscription or override update can change node names and the
             // active profile while no window exists (R44), so the tray is told.
             refresh_tray(&handle, &snapshot);
             let _ = handle.emit("profile-changed", snapshot);
@@ -3416,6 +4090,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                     if let (Some(event), Some((endpoint, is_rust, instance))) =
                         (event, desktop_recovery_target)
                     {
+                        request_webdav_sync_check(&handle);
                         if diagnostics::dispatch_network_recovery(
                             &endpoint,
                             event,
@@ -3612,8 +4287,10 @@ enum BackendAction {
     SystemProxy,
     Tun,
     Mode(String),
+    ModeCycle,
     Profile(String),
     Node { group: String, node: String },
+    UnfixGroup(String),
     TestAll,
     RefreshAllProfiles,
     CopyProxyEnv,
@@ -3632,6 +4309,7 @@ impl BackendAction {
             TrayCommand::Mode(mode) => Self::Mode(mode),
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
+            TrayCommand::UnfixGroup(group) => Self::UnfixGroup(group),
             TrayCommand::TestAll => Self::TestAll,
             TrayCommand::RefreshAllProfiles => Self::RefreshAllProfiles,
             TrayCommand::CopyProxyEnv => Self::CopyProxyEnv,
@@ -3648,6 +4326,10 @@ impl BackendAction {
             hotkeys::Action::ModeRule | hotkeys::Action::ModeGlobal | hotkeys::Action::ModeDirect => {
                 Self::Mode(action.mode().unwrap_or("rule").to_string())
             }
+            hotkeys::Action::ModeCycle => Self::ModeCycle,
+            hotkeys::Action::TestAll => Self::TestAll,
+            hotkeys::Action::RefreshAll => Self::RefreshAllProfiles,
+            hotkeys::Action::CopyProxyEnv => Self::CopyProxyEnv,
         }
     }
 }
@@ -3925,8 +4607,14 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
             set_tun_enabled(app.clone(), !on)
         }
         BackendAction::Mode(mode) => Ok(set_outbound_mode(app.clone(), mode)),
+        BackendAction::ModeCycle => {
+            let current = with_profile(app, |session| session.book.snapshot().mode);
+            let next = hotkeys::next_cycle_mode(current.as_deref());
+            Ok(set_outbound_mode(app.clone(), next.to_string()))
+        }
         BackendAction::Profile(id) => Ok(enable_profile(app.clone(), id)),
         BackendAction::Node { group, node } => Ok(select_profile_node(app.clone(), group, node)),
+        BackendAction::UnfixGroup(group) => Ok(unfix_profile_group(app.clone(), group)),
         BackendAction::Show
         | BackendAction::Navigate(_)
         | BackendAction::ToggleWindow
@@ -3983,7 +4671,14 @@ fn build_menu_items(
 
 #[cfg(desktop)]
 fn tray_menu(app: &AppHandle, snapshot: &ProfileSnapshot) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
-    let items = build_menu_items(app, &tray::model(snapshot, i18n::locale()))?;
+    let favorites = app
+        .try_state::<Store>()
+        .map(|store| lock(&store.state).favorite_nodes.clone())
+        .unwrap_or_default();
+    let items = build_menu_items(
+        app,
+        &tray::model_with_favorites(snapshot, &favorites, i18n::locale()),
+    )?;
     let refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = items.iter().map(|item| item.as_ref()).collect();
     tauri::menu::Menu::with_items(app, &refs)
 }
@@ -4395,6 +5090,9 @@ fn release_proxy_on_exit(app: &AppHandle) {
 
 pub(crate) fn cleanup_for_exit(app: &AppHandle) {
     shutdown::run_exit_cleanup_once(|| {
+        if let Some(sync_store) = app.try_state::<SyncStore>() {
+            sync_store.wake_worker();
+        }
         release_proxy_on_exit(app);
         flush_traffic_history(app);
     });
@@ -4986,6 +5684,9 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChang
         _ => return,
     };
     let Some(app) = android_app() else { return; };
+    if kind == 3 || kind == 4 {
+        request_webdav_sync_check(&app);
+    }
     pump_android_network(&app, |queue, now| {
         let id = elapsed_nanos.max(1) as u64;
         if kind == 4 {
@@ -5128,12 +5829,69 @@ struct WifiSceneStore {
     runtime: Mutex<WifiSceneRuntime>,
 }
 
-#[allow(dead_code)]
 struct SyncStore {
     cursor_path: std::path::PathBuf,
     cursor: Mutex<sync::SyncCursor>,
     debouncer: Mutex<sync::SyncDebouncer>,
     syncing: AtomicBool,
+    check_requested: AtomicBool,
+    wake: (Mutex<u64>, std::sync::Condvar),
+}
+
+impl SyncStore {
+    fn wake_worker(&self) {
+        let (lock, cvar) = &self.wake;
+        let mut seq = lock_mutex(lock);
+        *seq = seq.wrapping_add(1);
+        cvar.notify_one();
+    }
+
+    fn request_check(&self) {
+        self.check_requested.store(true, Ordering::Release);
+        self.wake_worker();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncWaitPlan {
+    Park,
+    RunNow,
+    Wait(std::time::Duration),
+}
+
+fn plan_sync_wait(
+    enabled: bool,
+    has_url: bool,
+    has_conflict: bool,
+    check_requested: bool,
+    debounce_remaining: Option<std::time::Duration>,
+    last_check: Option<std::time::Instant>,
+    interval: std::time::Duration,
+    now: std::time::Instant,
+) -> SyncWaitPlan {
+    if !enabled || !has_url || has_conflict {
+        return SyncWaitPlan::Park;
+    }
+    if check_requested || last_check.is_none() {
+        return SyncWaitPlan::RunNow;
+    }
+    if let Some(rem) = debounce_remaining {
+        if rem.is_zero() {
+            return SyncWaitPlan::RunNow;
+        }
+        let periodic_rem = last_check
+            .map(|prev| interval.saturating_sub(now.saturating_duration_since(prev)))
+            .unwrap_or(std::time::Duration::ZERO);
+        return SyncWaitPlan::Wait(rem.min(periodic_rem));
+    }
+    let periodic_rem = last_check
+        .map(|prev| interval.saturating_sub(now.saturating_duration_since(prev)))
+        .unwrap_or(std::time::Duration::ZERO);
+    if periodic_rem.is_zero() {
+        SyncWaitPlan::RunNow
+    } else {
+        SyncWaitPlan::Wait(periodic_rem)
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -5227,6 +5985,102 @@ fn prepare_sync(app: &tauri::App) {
         cursor: Mutex::new(cursor),
         debouncer: Mutex::new(sync::SyncDebouncer::new(sync::LOCAL_DEBOUNCE)),
         syncing: AtomicBool::new(false),
+        check_requested: AtomicBool::new(false),
+        wake: (Mutex::new(0), std::sync::Condvar::new()),
+    });
+}
+
+fn request_webdav_sync_check(app: &AppHandle) {
+    let enabled = app
+        .try_state::<Store>()
+        .is_some_and(|store| {
+            let state = lock(&store.state);
+            state.webdav_auto_sync && !state.webdav_url.trim().is_empty()
+        });
+    if !enabled {
+        return;
+    }
+    if let Some(sync_store) = app.try_state::<SyncStore>() {
+        sync_store.request_check();
+    }
+}
+
+/// Lightweight background WebDAV bidirectional auto-sync worker (R6).
+/// Parks on a Condvar with zero CPU/network overhead whenever auto-sync is off,
+/// unconfigured, or paused on conflict; wakes immediately on debounced local
+/// edits, network recovery, setting updates, or periodic check intervals.
+fn spawn_webdav_sync_worker(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        // Brief startup grace period so initial profile/window setup settles.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let mut last_check: Option<std::time::Instant> = None;
+        loop {
+            if shutdown::is_system_shutting_down() {
+                break;
+            }
+            let Some(sync_store) = handle.try_state::<SyncStore>() else {
+                break;
+            };
+            let (enabled, has_url, interval_mins) = {
+                let store = handle.state::<Store>();
+                let state = lock(&store.state);
+                (
+                    state.webdav_auto_sync,
+                    !state.webdav_url.trim().is_empty(),
+                    shell::resolve_sync_interval_mins(state.webdav_sync_interval_mins),
+                )
+            };
+            let has_conflict = lock_mutex(&sync_store.cursor).conflict.is_some();
+            let check_requested = sync_store.check_requested.load(Ordering::Acquire);
+            let now = std::time::Instant::now();
+            let debounce_remaining = lock_mutex(&sync_store.debouncer).remaining(now);
+            let interval = std::time::Duration::from_secs(u64::from(interval_mins) * 60);
+
+            match plan_sync_wait(
+                enabled,
+                has_url,
+                has_conflict,
+                check_requested,
+                debounce_remaining,
+                last_check,
+                interval,
+                now,
+            ) {
+                SyncWaitPlan::Park => {
+                    let (lock, cvar) = &sync_store.wake;
+                    let seq_guard = lock_mutex(lock);
+                    let observed = *seq_guard;
+                    drop(
+                        cvar.wait_while(seq_guard, |s| {
+                            *s == observed && !shutdown::is_system_shutting_down()
+                        })
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    );
+                }
+                SyncWaitPlan::Wait(delay) => {
+                    let (lock, cvar) = &sync_store.wake;
+                    let seq_guard = lock_mutex(lock);
+                    let observed = *seq_guard;
+                    drop(
+                        cvar.wait_timeout_while(seq_guard, delay, |s| {
+                            *s == observed && !shutdown::is_system_shutting_down()
+                        })
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    );
+                }
+                SyncWaitPlan::RunNow => {
+                    if shutdown::suppress_background_work() {
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        continue;
+                    }
+                    sync_store.check_requested.store(false, Ordering::Release);
+                    let _ = lock_mutex(&sync_store.debouncer).take_if_ready(std::time::Instant::now());
+                    let _ = run_webdav_sync_once(&handle, false, None);
+                    last_check = Some(std::time::Instant::now());
+                }
+            }
+        }
     });
 }
 
@@ -5492,10 +6346,20 @@ fn apply_wifi_scene_effect(app: &AppHandle, effect: wifi_scene::WifiSceneEffect)
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn notify_sync_local_change(app: &AppHandle) {
+    let enabled = app
+        .try_state::<Store>()
+        .is_some_and(|store| {
+            let state = lock(&store.state);
+            state.webdav_auto_sync && !state.webdav_url.trim().is_empty()
+        });
+    if !enabled {
+        return;
+    }
     if let Some(store) = app.try_state::<SyncStore>() {
-        lock_mutex(&store.debouncer).mark_dirty(std::time::Instant::now());
+        if lock_mutex(&store.debouncer).mark_dirty(std::time::Instant::now()) {
+            store.wake_worker();
+        }
     }
 }
 
@@ -5672,7 +6536,7 @@ fn apply_remote_sync_backup(
     refresh_tray(app, &restored);
     sync_ios_shortcuts_index(&restored);
     let _ = app.emit("profile-changed", &restored);
-    let _ = app.emit("shell-changed", &shell_after);
+    let _ = app.emit("shell-changed", ShellInfo::of(&shell_after));
 
     let post_backup = current_backup(app)?;
     Ok(backup::canonical_content_hash(&post_backup))
@@ -5735,8 +6599,7 @@ pub(crate) fn run_webdav_sync_once(
     result.map(|outcome| (status, outcome))
 }
 
-#[allow(dead_code)]
-pub(crate) fn resolve_webdav_sync_conflict(
+pub(crate) fn resolve_webdav_sync_conflict_inner(
     app: &AppHandle,
     resolution: sync::ConflictResolution,
     explicit_passphrase: Option<String>,
@@ -6179,6 +7042,8 @@ pub fn run() {
             set_palette,
             set_language,
             set_last_entry,
+            set_favorite_nodes,
+            set_home_pinned_groups,
             kernel_state,
             kernel_engines,
             set_kernel_engine,
@@ -6194,6 +7059,24 @@ pub fn run() {
             update_profile,
             save_profile_override,
             preview_profile_override,
+            reorder_profiles,
+            reorder_custom_nodes,
+            save_override_item,
+            delete_override_item,
+            set_override_item_enabled,
+            reorder_override_items,
+            set_profile_overrides,
+            confirm_override_script,
+            preview_override_item,
+            refresh_override_item,
+            save_visual_rules,
+            add_visual_rule,
+            preview_visual_rules,
+            list_snapshots,
+            snapshot_diff,
+            rollback_snapshot,
+            delete_snapshot,
+            clear_snapshots,
             preview_custom_nodes_import,
             import_custom_nodes,
             save_custom_node,
@@ -6261,9 +7144,24 @@ pub fn run() {
             inspect_remote_backup,
             delete_remote_backup,
             delete_all_remote_backups,
+            webdav_sync_status,
+            set_webdav_sync_settings,
+            set_webdav_sync_passphrase,
+            clear_webdav_sync_passphrase,
+            trigger_webdav_sync,
+            resolve_webdav_sync_conflict,
             clear_notice,
             refresh_kernel,
             app_info,
+            open_data_dir,
+            win_service_status,
+            install_win_service,
+            repair_win_service,
+            restart_win_service,
+            uninstall_win_service,
+            wifi_scene_status,
+            set_wifi_scene_settings,
+            request_wifi_scene_permission,
             set_autostart,
             set_app_behavior,
             set_exit_ip_auto,
@@ -6312,6 +7210,7 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             shutdown::spawn_windows_shutdown_listener(app.handle().clone());
             spawn_auto_update(app.handle());
+            spawn_webdav_sync_worker(app.handle());
             #[cfg(desktop)]
             {
                 prepare_tray(app);
@@ -7228,5 +8127,229 @@ rules:
         assert!(switch_b.ok, "{switch_b:?}");
         assert_eq!(book.snapshot().active_id.as_deref(), Some(id_b.as_str()));
         assert_eq!(switch_b.data.unwrap().needs_reconnect, Some(false));
+    }
+
+    #[test]
+    fn sync_worker_wait_plan_parks_when_disabled_unconfigured_or_conflicted() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let interval = Duration::from_secs(900);
+
+        // Disabled, unconfigured, or conflicted -> parks with zero polling.
+        assert_eq!(
+            plan_sync_wait(false, true, false, false, None, None, interval, now),
+            SyncWaitPlan::Park
+        );
+        assert_eq!(
+            plan_sync_wait(true, false, false, false, None, None, interval, now),
+            SyncWaitPlan::Park
+        );
+        assert_eq!(
+            plan_sync_wait(true, true, true, true, Some(Duration::ZERO), None, interval, now),
+            SyncWaitPlan::Park
+        );
+
+        // Initial check or explicit check request runs immediately.
+        assert_eq!(
+            plan_sync_wait(true, true, false, false, None, None, interval, now),
+            SyncWaitPlan::RunNow
+        );
+        assert_eq!(
+            plan_sync_wait(true, true, false, true, None, Some(now), interval, now),
+            SyncWaitPlan::RunNow
+        );
+
+        // Pending debounce sleeps only for remaining debounce window (shorter than periodic interval).
+        assert_eq!(
+            plan_sync_wait(
+                true,
+                true,
+                false,
+                false,
+                Some(Duration::from_secs(4)),
+                Some(now),
+                interval,
+                now
+            ),
+            SyncWaitPlan::Wait(Duration::from_secs(4))
+        );
+        // Zero debounce remaining runs immediately.
+        assert_eq!(
+            plan_sync_wait(
+                true,
+                true,
+                false,
+                false,
+                Some(Duration::ZERO),
+                Some(now),
+                interval,
+                now
+            ),
+            SyncWaitPlan::RunNow
+        );
+        // No local changes waits for remaining periodic interval.
+        assert_eq!(
+            plan_sync_wait(
+                true,
+                true,
+                false,
+                false,
+                None,
+                Some(now),
+                interval,
+                now + Duration::from_secs(300)
+            ),
+            SyncWaitPlan::Wait(Duration::from_secs(600))
+        );
+        // Periodic interval elapsed runs immediately.
+        assert_eq!(
+            plan_sync_wait(
+                true,
+                true,
+                false,
+                false,
+                None,
+                Some(now),
+                interval,
+                now + Duration::from_secs(900)
+            ),
+            SyncWaitPlan::RunNow
+        );
+    }
+
+    #[test]
+    fn all_registered_commands_have_matching_permissions_and_least_privilege_capabilities() {
+        use std::collections::{HashMap, HashSet};
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lib_src = std::fs::read_to_string(manifest_dir.join("src/lib.rs")).unwrap();
+        let start = lib_src
+            .find("tauri::generate_handler![")
+            .expect("generate_handler! macro");
+        let rest = &lib_src[start + "tauri::generate_handler![".len()..];
+        let end = rest.find(']').expect("closing bracket of generate_handler!");
+        let commands: Vec<String> = rest[..end]
+            .split(',')
+            .map(|entry| entry.split("//").next().unwrap_or("").trim())
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| entry.rsplit("::").next().unwrap().to_string())
+            .collect();
+        assert!(!commands.is_empty());
+
+        // Ensure representative R1-R7 commands are registered.
+        for required in [
+            "set_favorite_nodes",
+            "set_home_pinned_groups",
+            "open_data_dir",
+            "reorder_profiles",
+            "reorder_custom_nodes",
+            "save_override_item",
+            "refresh_override_item",
+            "confirm_override_script",
+            "save_visual_rules",
+            "add_visual_rule",
+            "preview_visual_rules",
+            "list_snapshots",
+            "snapshot_diff",
+            "rollback_snapshot",
+            "win_service_status",
+            "install_win_service",
+            "wifi_scene_status",
+            "set_wifi_scene_settings",
+            "request_wifi_scene_permission",
+            "webdav_sync_status",
+            "set_webdav_sync_settings",
+            "set_webdav_sync_passphrase",
+            "trigger_webdav_sync",
+            "resolve_webdav_sync_conflict",
+        ] {
+            assert!(
+                commands.iter().any(|cmd| cmd == required),
+                "missing registered command: {required}"
+            );
+        }
+
+        // Parse permissions/*.toml -> map command name to permission identifier.
+        let mut perm_by_command: HashMap<String, String> = HashMap::new();
+        for entry in std::fs::read_dir(manifest_dir.join("permissions")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("toml") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for block in text.split("[[permission]]").skip(1) {
+                let id = block
+                    .lines()
+                    .find_map(|line| {
+                        let line = line.trim();
+                        line.strip_prefix("identifier")
+                            .and_then(|r| r.split_once('='))
+                            .map(|(_, v)| v.trim().trim_matches('"').to_string())
+                    });
+                let allow_line = block
+                    .lines()
+                    .find(|line| line.trim().starts_with("commands.allow"));
+                if let (Some(id), Some(allow_line)) = (id, allow_line) {
+                    if let (Some(l), Some(r)) = (allow_line.find('['), allow_line.find(']')) {
+                        for raw in allow_line[l + 1..r].split(',') {
+                            let cmd = raw.trim().trim_matches('"').trim_matches('\'');
+                            if !cmd.is_empty() {
+                                perm_by_command.insert(cmd.to_string(), id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect all permissions granted to the `main` window across capabilities/*.json.
+        let mut granted: HashSet<String> = HashSet::new();
+        for entry in std::fs::read_dir(manifest_dir.join("capabilities")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let cap: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let for_main = cap["windows"]
+                .as_array()
+                .is_some_and(|w| w.iter().any(|item| item.as_str() == Some("main")));
+            if !for_main {
+                continue;
+            }
+            if let Some(perms) = cap["permissions"].as_array() {
+                for perm in perms {
+                    if let Some(s) = perm.as_str() {
+                        granted.insert(s.to_string());
+                    } else if let Some(s) = perm["identifier"].as_str() {
+                        granted.insert(s.to_string());
+                    }
+                }
+            }
+        }
+
+        for cmd in &commands {
+            let perm_id = perm_by_command
+                .get(cmd)
+                .unwrap_or_else(|| panic!("command `{cmd}` is missing from src-tauri/permissions/*.toml"));
+            assert!(
+                granted.contains(perm_id),
+                "permission `{perm_id}` for command `{cmd}` is missing from src-tauri/capabilities/*.json"
+            );
+        }
+
+        // Least-privilege security guard: never grant wildcard opener/fs/shell permissions.
+        let default_cap =
+            std::fs::read_to_string(manifest_dir.join("capabilities/default.json")).unwrap();
+        for forbidden in [
+            "opener:allow-open-path",
+            "opener:default",
+            "fs:allow-",
+            "shell:allow-",
+        ] {
+            assert!(
+                !default_cap.contains(forbidden),
+                "capabilities/default.json must not grant high-risk permission `{forbidden}`"
+            );
+        }
     }
 }

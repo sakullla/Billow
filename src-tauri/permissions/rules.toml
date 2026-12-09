@@ -2,3 +2,18 @@
 identifier = "allow-set-rule-disabled"
 description = "Temporarily enables or disables an existing rule in the active profile."
 commands.allow = ["set_rule_disabled"]
+
+[[permission]]
+identifier = "allow-save-visual-rules"
+description = "Enables the save_visual_rules command without any pre-configured scope."
+commands.allow = ["save_visual_rules"]
+
+[[permission]]
+identifier = "allow-add-visual-rule"
+description = "Enables the add_visual_rule command without any pre-configured scope."
+commands.allow = ["add_visual_rule"]
+
+[[permission]]
+identifier = "allow-preview-visual-rules"
+description = "Enables the preview_visual_rules command without any pre-configured scope."
+commands.allow = ["preview_visual_rules"]

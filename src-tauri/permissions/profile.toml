@@ -177,3 +177,78 @@ commands.allow = ["test_all_custom_nodes"]
 identifier = "allow-export-node-share"
 description = "Enables the export_node_share command without any pre-configured scope."
 commands.allow = ["export_node_share"]
+
+[[permission]]
+identifier = "allow-reorder-profiles"
+description = "Enables the reorder_profiles command without any pre-configured scope."
+commands.allow = ["reorder_profiles"]
+
+[[permission]]
+identifier = "allow-reorder-custom-nodes"
+description = "Enables the reorder_custom_nodes command without any pre-configured scope."
+commands.allow = ["reorder_custom_nodes"]
+
+[[permission]]
+identifier = "allow-save-override-item"
+description = "Enables the save_override_item command without any pre-configured scope."
+commands.allow = ["save_override_item"]
+
+[[permission]]
+identifier = "allow-delete-override-item"
+description = "Enables the delete_override_item command without any pre-configured scope."
+commands.allow = ["delete_override_item"]
+
+[[permission]]
+identifier = "allow-set-override-item-enabled"
+description = "Enables the set_override_item_enabled command without any pre-configured scope."
+commands.allow = ["set_override_item_enabled"]
+
+[[permission]]
+identifier = "allow-reorder-override-items"
+description = "Enables the reorder_override_items command without any pre-configured scope."
+commands.allow = ["reorder_override_items"]
+
+[[permission]]
+identifier = "allow-set-profile-overrides"
+description = "Enables the set_profile_overrides command without any pre-configured scope."
+commands.allow = ["set_profile_overrides"]
+
+[[permission]]
+identifier = "allow-confirm-override-script"
+description = "Enables the confirm_override_script command without any pre-configured scope."
+commands.allow = ["confirm_override_script"]
+
+[[permission]]
+identifier = "allow-preview-override-item"
+description = "Enables the preview_override_item command without any pre-configured scope."
+commands.allow = ["preview_override_item"]
+
+[[permission]]
+identifier = "allow-refresh-override-item"
+description = "Enables the refresh_override_item command without any pre-configured scope."
+commands.allow = ["refresh_override_item"]
+
+[[permission]]
+identifier = "allow-list-snapshots"
+description = "Enables the list_snapshots command without any pre-configured scope."
+commands.allow = ["list_snapshots"]
+
+[[permission]]
+identifier = "allow-snapshot-diff"
+description = "Enables the snapshot_diff command without any pre-configured scope."
+commands.allow = ["snapshot_diff"]
+
+[[permission]]
+identifier = "allow-rollback-snapshot"
+description = "Enables the rollback_snapshot command without any pre-configured scope."
+commands.allow = ["rollback_snapshot"]
+
+[[permission]]
+identifier = "allow-delete-snapshot"
+description = "Enables the delete_snapshot command without any pre-configured scope."
+commands.allow = ["delete_snapshot"]
+
+[[permission]]
+identifier = "allow-clear-snapshots"
+description = "Enables the clear_snapshots command without any pre-configured scope."
+commands.allow = ["clear_snapshots"]

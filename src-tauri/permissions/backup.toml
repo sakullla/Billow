@@ -62,3 +62,33 @@ commands.allow = ["delete_remote_backup"]
 identifier = "allow-delete-all-remote-backups"
 description = "Enables the delete_all_remote_backups command without any pre-configured scope."
 commands.allow = ["delete_all_remote_backups"]
+
+[[permission]]
+identifier = "allow-webdav-sync-status"
+description = "Enables the webdav_sync_status command without any pre-configured scope."
+commands.allow = ["webdav_sync_status"]
+
+[[permission]]
+identifier = "allow-set-webdav-sync-settings"
+description = "Enables the set_webdav_sync_settings command without any pre-configured scope."
+commands.allow = ["set_webdav_sync_settings"]
+
+[[permission]]
+identifier = "allow-set-webdav-sync-passphrase"
+description = "Enables the set_webdav_sync_passphrase command without any pre-configured scope."
+commands.allow = ["set_webdav_sync_passphrase"]
+
+[[permission]]
+identifier = "allow-clear-webdav-sync-passphrase"
+description = "Enables the clear_webdav_sync_passphrase command without any pre-configured scope."
+commands.allow = ["clear_webdav_sync_passphrase"]
+
+[[permission]]
+identifier = "allow-trigger-webdav-sync"
+description = "Enables the trigger_webdav_sync command without any pre-configured scope."
+commands.allow = ["trigger_webdav_sync"]
+
+[[permission]]
+identifier = "allow-resolve-webdav-sync-conflict"
+description = "Enables the resolve_webdav_sync_conflict command without any pre-configured scope."
+commands.allow = ["resolve_webdav_sync_conflict"]

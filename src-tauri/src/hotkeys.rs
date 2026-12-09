@@ -23,17 +23,25 @@ pub enum Action {
     ModeRule,
     ModeGlobal,
     ModeDirect,
+    ModeCycle,
+    TestAll,
+    RefreshAll,
+    CopyProxyEnv,
     /// Show the window, or hide it when it is already in front.
     ToggleWindow,
 }
 
-pub const ACTIONS: [Action; 7] = [
+pub const ACTIONS: [Action; 11] = [
     Action::ToggleConnection,
     Action::SystemProxy,
     Action::Tun,
     Action::ModeRule,
     Action::ModeGlobal,
     Action::ModeDirect,
+    Action::ModeCycle,
+    Action::TestAll,
+    Action::RefreshAll,
+    Action::CopyProxyEnv,
     Action::ToggleWindow,
 ];
 
@@ -46,6 +54,10 @@ impl Action {
             Self::ModeRule => "mode-rule",
             Self::ModeGlobal => "mode-global",
             Self::ModeDirect => "mode-direct",
+            Self::ModeCycle => "mode-cycle",
+            Self::TestAll => "test-all",
+            Self::RefreshAll => "refresh-all",
+            Self::CopyProxyEnv => "copy-proxy-env",
             Self::ToggleWindow => "window",
         }
     }
@@ -72,9 +84,23 @@ impl Action {
             Self::ModeRule => Key::TrayModeRule,
             Self::ModeGlobal => Key::TrayModeGlobal,
             Self::ModeDirect => Key::TrayModeDirect,
+            Self::ModeCycle => Key::HotkeyModeCycle,
+            Self::TestAll => Key::HotkeyTestAll,
+            Self::RefreshAll => Key::HotkeyRefreshAll,
+            Self::CopyProxyEnv => Key::HotkeyCopyProxyEnv,
             Self::ToggleWindow => Key::HotkeyWindow,
         };
         i18n::tr_at(locale, key)
+    }
+}
+
+/// Cycles outbound mode in fixed order: `rule` -> `global` -> `direct` -> `rule`.
+pub fn next_cycle_mode(current: Option<&str>) -> &'static str {
+    match current {
+        Some("rule") => "global",
+        Some("global") => "direct",
+        Some("direct") => "rule",
+        _ => "rule",
     }
 }
 
@@ -370,6 +396,7 @@ pub fn set(app: &AppHandle, action_id: &str, combo: &str) -> Result<Settings, St
         }
         crate::persist(app, &state);
     }
+    crate::notify_sync_local_change(app);
     Ok(settings(app))
 }
 
@@ -515,5 +542,27 @@ mod tests {
         assert!(!keep_binding("Ctrl+Alt+P", "", false));
         // Clearing an action that was never bound stays a no-op.
         assert!(keep_binding("", "", false));
+    }
+
+    #[test]
+    fn extended_hotkey_actions_parse_and_cycle_modes_cleanly() {
+        assert_eq!(Action::parse("mode-cycle"), Some(Action::ModeCycle));
+        assert_eq!(Action::parse("test-all"), Some(Action::TestAll));
+        assert_eq!(Action::parse("refresh-all"), Some(Action::RefreshAll));
+        assert_eq!(Action::parse("copy-proxy-env"), Some(Action::CopyProxyEnv));
+
+        assert_eq!(next_cycle_mode(Some("rule")), "global");
+        assert_eq!(next_cycle_mode(Some("global")), "direct");
+        assert_eq!(next_cycle_mode(Some("direct")), "rule");
+        assert_eq!(next_cycle_mode(None), "rule");
+        assert_eq!(next_cycle_mode(Some("unknown")), "rule");
+
+        let cleaned = clean_bindings(&bindings(&[
+            ("mode-cycle", "Ctrl+Alt+M"),
+            ("test-all", "Ctrl+Alt+T"),
+            ("refresh-all", "Ctrl+Alt+R"),
+            ("copy-proxy-env", "Ctrl+Alt+C"),
+        ]));
+        assert_eq!(cleaned.len(), 4);
     }
 }

@@ -227,3 +227,33 @@ commands.allow = ["linux_tun_status"]
 identifier = "allow-authorize-linux-tun"
 description = "Enables the authorize_linux_tun command without any pre-configured scope."
 commands.allow = ["authorize_linux_tun"]
+
+[[permission]]
+identifier = "allow-open-data-dir"
+description = "Enables the open_data_dir command to open Billow's application config directory."
+commands.allow = ["open_data_dir"]
+
+[[permission]]
+identifier = "allow-win-service-status"
+description = "Enables the win_service_status command without any pre-configured scope."
+commands.allow = ["win_service_status"]
+
+[[permission]]
+identifier = "allow-install-win-service"
+description = "Enables the install_win_service command without any pre-configured scope."
+commands.allow = ["install_win_service"]
+
+[[permission]]
+identifier = "allow-repair-win-service"
+description = "Enables the repair_win_service command without any pre-configured scope."
+commands.allow = ["repair_win_service"]
+
+[[permission]]
+identifier = "allow-restart-win-service"
+description = "Enables the restart_win_service command without any pre-configured scope."
+commands.allow = ["restart_win_service"]
+
+[[permission]]
+identifier = "allow-uninstall-win-service"
+description = "Enables the uninstall_win_service command without any pre-configured scope."
+commands.allow = ["uninstall_win_service"]
