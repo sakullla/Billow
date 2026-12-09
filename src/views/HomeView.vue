@@ -432,11 +432,11 @@ const runtime = computed(() => {
   if (snap.value.connected) {
     items.push({ key: 'connections', get label() { return tr('活动连接') }, value: String(snap.value.connection_total) })
   }
-  if (snap.value.kernel_memory != null) {
-    items.push({ key: 'memory', get label() { return tr('内核内存') }, value: formatBytes(snap.value.kernel_memory) })
-  }
   if (snap.value.kernel_uptime_secs != null) {
     items.push({ key: 'uptime', get label() { return tr('运行时长') }, value: uptimeText(snap.value.kernel_uptime_secs) })
+  }
+  if (snap.value.kernel_memory != null) {
+    items.push({ key: 'memory', get label() { return tr('内核内存') }, value: formatBytes(snap.value.kernel_memory) })
   }
   const version = store.displayedKernel.value.version
   if (version) items.push({ key: 'kernel', get label() { return tr('内核版本') }, value: version })
@@ -535,6 +535,15 @@ function heroHopsOf(group: NodeGroup): string[] {
   const serverTail = hops.filter((hop, idx) => idx === hops.length - 1 || (!groupNames.value.has(hop) && hop !== 'GLOBAL'))
   return serverTail.length ? serverTail : hops.slice(-1)
 }
+
+/** A country flag in the exit server's name, shown as the node card's badge. */
+const heroFlag = computed(() => {
+  const group = primaryGroup.value
+  if (!group) return null
+  const hops = group.now ? hopsOf(group) : [group.name]
+  const exit = hops[hops.length - 1] ?? ''
+  return exit.match(/[\u{1F1E6}-\u{1F1FF}]{2}/u)?.[0] ?? null
+})
 
 function onPrimary() {
   if (!store.hasProfiles.value) {
@@ -644,12 +653,21 @@ onBeforeUnmount(() => {
 
     <div v-else class="home-layout">
       <!-- Unified Cockpit Hero: state, 1-tap profile/node pills, primary power orb/trigger, live rates, chart & runtime -->
+      <!-- Tide hero: state, the power orb, the exit node and live traffic. The card fills with the accent tide while traffic flows through Billow. -->
       <section class="card hero" :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]" data-testid="home-status">
+        <div class="hero-tide" aria-hidden="true">
+          <span class="tide-glow" />
+          <svg class="tide-waves" viewBox="0 0 400 80" preserveAspectRatio="none">
+            <path class="tide-wave a" d="M0 46 C 60 30 120 62 200 44 S 340 26 400 40 L 400 80 L 0 80 Z" />
+            <path class="tide-wave b" d="M0 56 C 80 42 150 70 230 54 S 350 44 400 58 L 400 80 L 0 80 Z" />
+          </svg>
+        </div>
         <div class="hero-topbar">
           <span class="hero-status-pill">
             <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" aria-hidden="true" />
-            <Icon v-else-if="takeoverOn && !store.connecting.value && !checkingVpn" name="check" :size="13" aria-hidden="true" />
+            <span v-else-if="takeoverOn && !store.connecting.value && !checkingVpn" class="live-dot" aria-hidden="true" />
             <span v-else-if="store.connecting.value || checkingVpn" class="spinner xs" aria-hidden="true" />
+            <span v-else class="idle-dot" aria-hidden="true" />
             <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
           </span>
           <div class="hero-pills-right">
@@ -694,8 +712,29 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="hero-main">
+          <div class="hero-action" data-testid="home-action">
+            <button
+              type="button"
+              class="connect-control"
+              :class="status.tone"
+              :disabled="store.connecting.value || checkingVpn"
+              :aria-busy="store.connecting.value || checkingVpn || undefined"
+              data-testid="power"
+              @click="onPrimary"
+            >
+              <span class="connect-halo" aria-hidden="true" />
+              <span class="connect-glyph">
+                <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
+                <Icon v-else :name="connectIcon" :size="compact ? 34 : 30" :stroke="2.2" />
+              </span>
+              <span class="connect-label">{{ connectLabel }}</span>
+            </button>
+          </div>
+
           <div class="hero-state">
-            <h1 class="status-word" data-testid="status">{{ status.word }}</h1>
+            <div class="hero-headline">
+              <h1 class="status-word" data-testid="status">{{ status.word }}</h1>
+            </div>
             <p v-if="store.connectStage.value" class="hero-sub muted" role="status">{{ store.connectStage.value }}</p>
             <div v-else class="hero-context">
               <button
@@ -706,17 +745,21 @@ onBeforeUnmount(() => {
                 :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
                 @click="openNodePicker(primaryGroup.name)"
               >
-                <Icon name="globe" :size="14" class="hero-node-icon" />
-                <span v-if="!compact" class="hero-node-group">{{ primaryGroup.name }}</span>
-                <span v-if="!compact" class="hero-node-sep" aria-hidden="true">·</span>
-                <!-- Phones drop the group label here, so they show only the server (or relay → server) the traffic leaves through. -->
-                <ChainPath class="hero-node-name" :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])" :groups="groupNames" />
+                <span class="hero-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
+                  <template v-if="heroFlag">{{ heroFlag }}</template>
+                  <Icon v-else name="globe" :size="18" />
+                </span>
+                <span class="hero-node-text">
+                  <!-- Phones show only the server (or relay → server) the traffic leaves through. -->
+                  <ChainPath class="hero-node-name" :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])" :groups="groupNames" />
+                  <span class="hero-node-group">{{ primaryGroup.name }}</span>
+                </span>
                 <span
                   v-if="primaryDelay.tone !== 'none'"
                   class="hero-node-delay mono"
                   :class="primaryDelay.tone"
                 >{{ primaryDelay.text }}</span>
-                <Icon name="chevron-right" :size="13" class="muted" />
+                <Icon name="chevron-right" :size="16" class="hero-node-chevron" />
               </button>
               <p v-else-if="snap.mode === 'direct'" class="hero-sub muted">
                 <span>{{ tr('当前直连出站 · 不经过代理节点') }}</span>
@@ -739,24 +782,6 @@ onBeforeUnmount(() => {
                 </template>
               </p>
             </div>
-          </div>
-
-          <div class="hero-action" data-testid="home-action">
-            <button
-              type="button"
-              class="connect-control"
-              :class="status.tone"
-              :disabled="store.connecting.value || checkingVpn"
-              :aria-busy="store.connecting.value || checkingVpn || undefined"
-              data-testid="power"
-              @click="onPrimary"
-            >
-              <span class="connect-glyph">
-                <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
-                <Icon v-else :name="connectIcon" :size="compact ? 30 : 21" :stroke="2.3" />
-              </span>
-              <span class="connect-label">{{ connectLabel }}</span>
-            </button>
           </div>
         </div>
 
@@ -803,17 +828,17 @@ onBeforeUnmount(() => {
           <button v-if="!failureText && !connected" type="button" class="btn ghost sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
         </div>
 
-        <!-- Live traffic: the two rates read as the chart's own scale, one block instead of cards + legend rows. -->
+        <!-- Live traffic: two rate tiles over one shared chart. -->
         <Transition name="hero-reveal">
           <div v-if="snap.connected" class="hero-traffic">
             <div class="hero-rates" data-testid="rates">
               <div class="rate down">
-                <span class="rate-label"><Icon name="down" :size="12" :stroke="2.4" />{{ tr('下载') }}</span>
+                <span class="rate-label"><span class="rate-icon"><Icon name="down" :size="12" :stroke="2.6" /></span>{{ tr('下载') }}</span>
                 <span class="rate-value">{{ speedParts(snap.download).value }}<span class="rate-unit">{{ speedParts(snap.download).unit }}</span></span>
                 <span v-if="snap.download_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.download_total) }}</span>
               </div>
               <div class="rate up">
-                <span class="rate-label"><Icon name="up" :size="12" :stroke="2.4" />{{ tr('上传') }}</span>
+                <span class="rate-label"><span class="rate-icon"><Icon name="up" :size="12" :stroke="2.6" /></span>{{ tr('上传') }}</span>
                 <span class="rate-value">{{ speedParts(snap.upload).value }}<span class="rate-unit">{{ speedParts(snap.upload).unit }}</span></span>
                 <span v-if="snap.upload_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.upload_total) }}</span>
               </div>
@@ -822,7 +847,7 @@ onBeforeUnmount(() => {
               <TrafficChart
                 :up="store.traffic.value.up"
                 :down="store.traffic.value.down"
-                :height="compact ? 56 : 92"
+                :height="compact ? 52 : 72"
                 :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
                 hide-legend
               >
@@ -837,9 +862,16 @@ onBeforeUnmount(() => {
           </div>
         </Transition>
 
+        <!-- Connections and uptime lead; kernel memory and version stay as a quiet footnote. -->
         <Transition name="hero-reveal">
           <dl v-if="snap.connected && runtime.length" class="runtime" data-testid="runtime">
-            <div v-for="item in runtime" :key="item.key" class="runtime-item" :data-testid="`runtime-${item.key}`">
+            <div
+              v-for="item in runtime"
+              :key="item.key"
+              class="runtime-item"
+              :class="{ minor: item.key === 'memory' || item.key === 'kernel' }"
+              :data-testid="`runtime-${item.key}`"
+            >
               <dt>{{ item.label }}</dt>
               <dd>
                 <button v-if="item.key === 'connections'" type="button" class="runtime-link" @click="store.go('connections')">

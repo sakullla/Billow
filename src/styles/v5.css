@@ -1,0 +1,277 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   Billow 5 — "Tide"
+   Loaded last. Builds on the palette tokens: a little more depth behind the
+   content, softer and rounder surfaces, pill-shaped secondary controls, a
+   floating glass dock on phones and clearer type hierarchy. Page-specific
+   layouts live with their pages (home.css, settings.css).
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  --radius-card: 20px;
+  --radius-panel: 24px;
+  --radius-sheet: 28px;
+  --radius-control: 12px;
+  --card-border: color-mix(in srgb, var(--text) 7%, transparent);
+  --glass: color-mix(in srgb, var(--surface) 76%, transparent);
+  --glass-border: color-mix(in srgb, var(--text) 9%, transparent);
+  --page-wash:
+    radial-gradient(1200px 520px at 0% -10%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 60%),
+    radial-gradient(900px 480px at 110% 0%, color-mix(in srgb, var(--data-down) 5%, transparent), transparent 62%);
+  --dock-shadow: 0 18px 40px -16px rgba(12, 22, 26, 0.32), 0 2px 8px -2px rgba(12, 22, 26, 0.08);
+}
+
+/* ───────────── Surfaces ───────────── */
+:root .shell:not(.compact) .main {
+  background-image: var(--page-wash);
+}
+.compact .main {
+  background-image: var(--page-wash);
+  background-attachment: local;
+}
+.card {
+  border-color: var(--card-border);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.035), 0 10px 28px -18px rgba(12, 22, 26, 0.16), var(--card-highlight);
+}
+.compact .card {
+  --radius-card: 22px;
+}
+.card-head h2 {
+  font-size: 17px;
+  font-weight: 720;
+}
+
+/* ───────────── Page heads ───────────── */
+.page-head h1 {
+  font-size: 30px;
+  font-weight: 790;
+  letter-spacing: -0.04em;
+}
+.compact .page-head h1 {
+  font-size: 32px;
+}
+.page-head h1 + p,
+.page-head > div > p {
+  color: var(--text-3);
+  font-weight: 520;
+}
+
+/* ───────────── Controls ───────────── */
+.btn {
+  border-radius: var(--radius-control);
+}
+.btn.primary {
+  box-shadow: 0 8px 18px -10px var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+.btn.primary:hover:not(:disabled) {
+  box-shadow: 0 10px 22px -10px var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.search {
+  border-radius: var(--radius-pill);
+  padding-left: 14px;
+  background: var(--glass);
+  border-color: var(--glass-border);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.04);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.segmented {
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--sunken) 88%, transparent);
+  border-color: transparent;
+}
+.segment {
+  border-radius: var(--radius-pill);
+}
+.segment.active {
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.08), 0 4px 12px -4px rgba(12, 22, 26, 0.16);
+}
+.segment.active .icon {
+  color: var(--accent-ink);
+}
+.tag {
+  border-radius: var(--radius-pill);
+  padding-left: 8px;
+  padding-right: 8px;
+}
+.icon-btn {
+  border-radius: 11px;
+}
+
+:root .shell .search,
+:root .shell .proxies-toolbar .search,
+:root .shell .settings-search {
+  border-radius: var(--radius-pill);
+  background: var(--glass);
+  border-color: var(--glass-border);
+}
+:root .shell .search:focus-within,
+:root .shell .settings-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+:root .shell .segmented {
+  border-radius: var(--radius-pill);
+  padding: 4px;
+}
+:root .shell .segmented .segment {
+  border-radius: var(--radius-pill);
+}
+/* Quantities read in the interface font with tabular digits, not as code. */
+.usage-text .mono,
+.profile-usage .mono,
+.rate-total,
+.runtime-item dd {
+  font-family: var(--font);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+}
+
+/* ───────────── Desktop sidebar ───────────── */
+.nav-item {
+  border-radius: 12px;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.nav-item.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.06), 0 6px 14px -10px rgba(12, 22, 26, 0.3), inset 0 0 0 1px var(--card-border);
+}
+.nav-item.active .icon {
+  color: var(--accent);
+}
+.sidebar:not(.collapsed) .nav-item.active::before {
+  content: '';
+  position: absolute;
+  left: -6px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+.side-status {
+  border-radius: 18px;
+  border: 1px solid var(--card-border);
+}
+.side-status.on {
+  background-image:
+    radial-gradient(120% 120% at 0% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%);
+}
+
+/* ───────────── Phone dock: a floating glass bar ───────────── */
+.compact .page {
+  padding-bottom: calc(var(--tabbar-h) + max(14px, var(--safe-bottom)) + 34px);
+}
+.compact .tabbar {
+  left: calc(14px + var(--safe-left));
+  right: calc(14px + var(--safe-right));
+  bottom: max(12px, calc(var(--safe-bottom) - 6px));
+  min-height: 0;
+  padding: 6px;
+  border-radius: 28px;
+  border: 1px solid var(--glass-border);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  backdrop-filter: saturate(180%) blur(26px);
+  -webkit-backdrop-filter: saturate(180%) blur(26px);
+  box-shadow: var(--dock-shadow);
+  gap: 4px;
+}
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
+  .compact .tabbar {
+    border-top-width: 1px;
+  }
+}
+.compact .tab {
+  min-height: 50px;
+  border-radius: 22px;
+  gap: 1px;
+  font-size: 10.5px;
+  font-weight: 600;
+  transition: background var(--dur-base) var(--ease), color var(--dur-fast) var(--ease);
+}
+.compact .tab.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.compact .tab.active .tab-icon-wrap {
+  transform: none;
+}
+
+/* ───────────── Lists and rows shared across pages ───────────── */
+.delay,
+.home-group-delay {
+  border-radius: var(--radius-pill);
+  font-weight: 680;
+}
+
+/* ───────────── Proxies: node cards ───────────── */
+.shell:not(.compact) .nodes:not(.list) {
+  gap: 10px;
+  background: transparent;
+}
+.shell:not(.compact) .nodes:not(.dense):not(.list) .node {
+  border-radius: 16px;
+  padding: 12px 12px 12px 16px;
+  border-color: var(--card-border);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.03);
+}
+.shell:not(.compact) .node:hover:not(.selected):not(.locked) {
+  transform: translateY(-1px);
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+  box-shadow: 0 10px 20px -14px rgba(12, 22, 26, 0.35);
+}
+.node.selected {
+  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
+  background: linear-gradient(140deg, color-mix(in srgb, var(--accent) 13%, var(--surface)), var(--surface) 80%);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent), 0 10px 22px -16px var(--accent);
+}
+.node.selected::before {
+  left: 5px;
+  top: 12px;
+  bottom: 12px;
+}
+.node-type {
+  border-radius: 6px;
+}
+.compact .nodes:not(.dense) .node.selected {
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  box-shadow: none;
+}
+.group-card,
+.proxy-group {
+  overflow: hidden;
+}
+
+/* ───────────── Overlays ───────────── */
+.modal {
+  border: 1px solid var(--card-border);
+  box-shadow: 0 30px 80px -24px rgba(12, 22, 26, 0.45), 0 4px 18px -6px rgba(12, 22, 26, 0.12);
+}
+.toast {
+  border-radius: var(--radius-pill);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+/* ───────────── Dark theme depth ───────────── */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+    --dock-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  }
+}
+:root[data-theme='dark'] {
+  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --dock-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.03);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn:active:not(:disabled) {
+    transform: none;
+  }
+}
