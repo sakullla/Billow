@@ -90,13 +90,15 @@ final class BillowVPNManager {
 
     private func existingManager(for engine: Engine) async throws -> NETunnelProviderManager? {
         let managers = try await loadManagers()
+        #if os(iOS)
+        let matches = managers.filter { Engine.matching($0.protocolConfiguration) == engine }
+        return Self.preferredIOSSession(matches) { $0.connection.status }
+        #else
         return managers.first { Engine.matching($0.protocolConfiguration) == engine }
+        #endif
     }
 
-    func manager(for engine: Engine) async throws -> NETunnelProviderManager {
-        if let existing = try await existingManager(for: engine) {
-            return existing
-        }
+    private func makeManager(for engine: Engine) -> NETunnelProviderManager {
         let manager = NETunnelProviderManager()
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = engine.bundleId
@@ -104,7 +106,16 @@ final class BillowVPNManager {
         manager.protocolConfiguration = proto
         manager.localizedDescription = "Billow \(engine.displayName)"
         manager.isEnabled = true
+        return manager
+    }
+
+    func manager(for engine: Engine) async throws -> NETunnelProviderManager {
+        if let existing = try await existingManager(for: engine) {
+            return existing
+        }
+        let manager = makeManager(for: engine)
         try await manager.saveToPreferences()
+        try await manager.loadFromPreferences()
         return manager
     }
 
@@ -214,7 +225,7 @@ final class BillowVPNManager {
                                on manager: NETunnelProviderManager) -> Bool {
         let ssids = normalizedTrustedSsids(trustedSsids)
         if enabled, !ssids.isEmpty {
-            if manager.isOnDemandEnabled, let rules = manager.onDemandRules, rules.count == 2,
+            if manager.isEnabled, manager.isOnDemandEnabled, let rules = manager.onDemandRules, rules.count == 2,
                let disconnectRule = rules[0] as? NEOnDemandRuleDisconnect,
                disconnectRule.interfaceTypeMatch == .wiFi,
                disconnectRule.ssidMatch == ssids,
@@ -236,6 +247,7 @@ final class BillowVPNManager {
             connectRule.interfaceTypeMatch = .any
             manager.onDemandRules = [disconnectRule, connectRule]
             manager.isOnDemandEnabled = true
+            manager.isEnabled = true
             return true
         }
         guard manager.isOnDemandEnabled || !(manager.onDemandRules?.isEmpty ?? true) else {
@@ -260,22 +272,32 @@ final class BillowVPNManager {
         let normalized = Self.normalizedTrustedSsids(trustedSsids)
         let active = enabled && !normalized.isEmpty
         let config = OnDemandConfiguration(enabled: active, trustedSsids: active ? normalized : [])
-        saveOnDemandPreference(config)
 
         let managers = try await loadManagers()
         if active {
             let targetEngine = engine ?? selected()
-            for other in managers {
-                guard let matched = Engine.matching(other.protocolConfiguration), matched != targetEngine else {
-                    continue
-                }
+            let matching = managers.filter { Engine.matching($0.protocolConfiguration) == targetEngine }
+            let existingTarget = Self.preferredIOSSession(matching) { $0.connection.status }
+
+            // Clear On-Demand on every other Billow manager, including stale
+            // duplicate profiles for the same engine.
+            for other in managers where other !== existingTarget && Engine.matching(other.protocolConfiguration) != nil {
                 if Self.updateOnDemand(enabled: false, trustedSsids: [], on: other) {
                     try await other.saveToPreferences()
                 }
             }
-            let target = try await manager(for: targetEngine)
-            if Self.updateOnDemand(enabled: true, trustedSsids: normalized, on: target) {
-                try await target.saveToPreferences()
+
+            if let target = existingTarget {
+                if Self.updateOnDemand(enabled: true, trustedSsids: normalized, on: target) {
+                    try await target.saveToPreferences()
+                }
+            } else {
+                // Fresh install: apply On-Demand rules before the single saveToPreferences()
+                // to avoid back-to-back saves without loadFromPreferences().
+                let fresh = makeManager(for: targetEngine)
+                _ = Self.updateOnDemand(enabled: true, trustedSsids: normalized, on: fresh)
+                try await fresh.saveToPreferences()
+                try await fresh.loadFromPreferences()
             }
         } else {
             for manager in managers where Engine.matching(manager.protocolConfiguration) != nil {
@@ -284,6 +306,9 @@ final class BillowVPNManager {
                 }
             }
         }
+
+        // Persist local preference only after NetworkExtension preferences succeed.
+        saveOnDemandPreference(config)
         return config
     }
 

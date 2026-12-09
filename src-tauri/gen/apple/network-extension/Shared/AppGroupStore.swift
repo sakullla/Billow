@@ -150,7 +150,7 @@ struct ShortcutsIndex: Codable, Equatable {
 
     func nodeRefs(forIdentifiers identifiers: [String]) -> [NodeRef] {
         let all = allNodeRefs()
-        let byId = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        let byId = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var result: [NodeRef] = []
         var seen = Set<String>()
         for identifier in identifiers {

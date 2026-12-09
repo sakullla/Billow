@@ -1155,7 +1155,7 @@ enum BillowMobileHost {
                     throw BillowVPNError.make(.configurationMissing, "enabled must be a Boolean")
                 }
                 let ssids: [String]
-                if let raw = object["trustedSsids"] {
+                if let raw = object["trustedSsids"], !(raw is NSNull) {
                     guard let list = raw as? [String] else {
                         throw BillowVPNError.make(.configurationMissing, "trustedSsids must be an array of strings")
                     }
@@ -1164,7 +1164,7 @@ enum BillowMobileHost {
                     ssids = []
                 }
                 let targetEngine: BillowVPNManager.Engine?
-                if object["engine"] != nil {
+                if let rawEngine = object["engine"], !(rawEngine is NSNull) {
                     targetEngine = try engine(object)
                 } else {
                     targetEngine = nil
@@ -1206,7 +1206,8 @@ enum BillowMobileHost {
                 let payloadObject: [String: Any]
                 if let nested = object["index"] as? [String: Any] {
                     payloadObject = nested
-                } else if object["profiles"] != nil || object["groups"] != nil {
+                } else if (object["profiles"] != nil && !(object["profiles"] is NSNull))
+                       || (object["groups"] != nil && !(object["groups"] is NSNull)) {
                     payloadObject = object
                 } else {
                     throw BillowVPNError.make(.configurationMissing, "index object is required")

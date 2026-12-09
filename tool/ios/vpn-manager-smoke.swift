@@ -179,11 +179,13 @@ enum VPNManagerSmoke {
         precondition(BillowVPNManager.normalizedTrustedSsids([" Home ", "", "Office", "Home", "\n"]) == ["Home", "Office"])
 
         let manager = NETunnelProviderManager()
+        manager.isEnabled = false
         precondition(!BillowVPNManager.updateOnDemand(enabled: false, trustedSsids: [], on: manager))
         precondition(!BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["  ", ""], on: manager))
         precondition(!manager.isOnDemandEnabled && manager.onDemandRules == nil)
 
         precondition(BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Home", " Office ", "Home"], on: manager))
+        precondition(manager.isEnabled, "Enabling On-Demand must also enable a disabled VPN profile")
         precondition(manager.isOnDemandEnabled)
         let rules = manager.onDemandRules ?? []
         precondition(rules.count == 2)
@@ -193,8 +195,13 @@ enum VPNManagerSmoke {
         precondition(disconnectRule?.ssidMatch == ["Home", "Office"])
         precondition(connectRule?.interfaceTypeMatch == .any)
 
-        // Idempotent when rules already match.
+        // Idempotent when rules and isEnabled already match.
         precondition(!BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Home", "Office"], on: manager))
+
+        // If iOS disables the profile while rules remain, updateOnDemand must re-enable it.
+        manager.isEnabled = false
+        precondition(BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Home", "Office"], on: manager))
+        precondition(manager.isEnabled && manager.isOnDemandEnabled)
 
         // Updating SSID list rewrites the rule set.
         precondition(BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Lab"], on: manager))
@@ -297,6 +304,16 @@ enum VPNManagerSmoke {
         precondition(refs.count == 2)
         precondition(refs[0].group == "Streaming" && refs[0].name == "HK-01")
         precondition(refs[1].group == "Proxy" && refs[1].name == "JP-01")
+
+        // Unsanitized indexes with duplicate entries or separator collisions must never trap.
+        let duplicateIndex = ShortcutsIndex(
+            groups: [
+                .init(name: "Proxy", nodes: ["HK-01", "HK-01"]),
+                .init(name: "Proxy", nodes: ["HK-01"]),
+            ]
+        )
+        let deduped = duplicateIndex.nodeRefs(forIdentifiers: [hkProxyId])
+        precondition(deduped.count == 1 && deduped[0].group == "Proxy" && deduped[0].name == "HK-01")
         print("ok: AppGroupStore persists, sanitizes, and queries shortcuts-index.json")
     }
 
