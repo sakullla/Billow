@@ -32,8 +32,20 @@ final class BillowVPNManager {
         static let appGroup = "selectedEngine"
     }
 
+    private enum OnDemandKey {
+        static let enabled = "onDemandEnabled"
+        static let trustedSsids = "onDemandTrustedSsids"
+    }
+
+    struct OnDemandConfiguration: Equatable {
+        var enabled: Bool
+        var trustedSsids: [String]
+    }
+
     private let groupId: String
     private let log = BillowLog("host")
+    private let onDemandLock = NSLock()
+    private var cachedOnDemand: OnDemandConfiguration?
 
     init(groupId: String = BillowEngineIdentity.defaultAppGroup) {
         self.groupId = groupId
@@ -135,6 +147,13 @@ final class BillowVPNManager {
                     guard let live = try await status(connection: connection), live.version == requestedVersion else {
                         throw BillowVPNError.make(.engineStartFailed, "The provider did not activate \(requestedVersion)")
                     }
+                    #if os(iOS)
+                    let saved = savedOnDemandPreference()
+                    if saved.enabled, !saved.trustedSsids.isEmpty,
+                       Self.updateOnDemand(enabled: true, trustedSsids: saved.trustedSsids, on: manager) {
+                        try await manager.saveToPreferences()
+                    }
+                    #endif
                     return
                 }
                 if state == .invalid || (state == .disconnected && sawActivity) { break }
@@ -146,6 +165,11 @@ final class BillowVPNManager {
         } catch {
             // A start accepted by the OS can complete after a failed check. Stop
             // that same session before reporting the failure to any caller.
+            #if os(iOS)
+            if Self.disableOnDemand(on: manager) {
+                try? await manager.saveToPreferences()
+            }
+            #endif
             try await stop(connection)
             throw error
         }
@@ -158,12 +182,136 @@ final class BillowVPNManager {
         for manager in managers where Engine.matching(manager.protocolConfiguration) == .rust {
             try await saveRecovery(false, on: manager)
         }
+        #elseif os(iOS)
+        // Disable On-Demand before stopping so iOS does not immediately
+        // re-establish the tunnel after an explicit user disconnect.
+        for manager in managers where Engine.matching(manager.protocolConfiguration) != nil {
+            if Self.disableOnDemand(on: manager) {
+                try await manager.saveToPreferences()
+            }
+        }
         #endif
         for manager in managers where manager.connection.status != .invalid && manager.connection.status != .disconnected {
             guard Engine.matching(manager.protocolConfiguration) != nil else { continue }
             try await stop(manager.connection)
         }
     }
+
+    static func normalizedTrustedSsids(_ ssids: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in ssids {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    /// Configures native `NEOnDemandRule` trusted-Wi-Fi automation on a manager:
+    /// disconnect on trusted Wi-Fi SSIDs, connect on all other networks.
+    static func updateOnDemand(enabled: Bool, trustedSsids: [String],
+                               on manager: NETunnelProviderManager) -> Bool {
+        let ssids = normalizedTrustedSsids(trustedSsids)
+        if enabled, !ssids.isEmpty {
+            if manager.isOnDemandEnabled, let rules = manager.onDemandRules, rules.count == 2,
+               let disconnectRule = rules[0] as? NEOnDemandRuleDisconnect,
+               disconnectRule.interfaceTypeMatch == .wiFi,
+               disconnectRule.ssidMatch == ssids,
+               disconnectRule.dnsSearchDomainMatch == nil,
+               disconnectRule.dnsServerAddressMatch == nil,
+               disconnectRule.probeURL == nil,
+               let connectRule = rules[1] as? NEOnDemandRuleConnect,
+               connectRule.interfaceTypeMatch == .any,
+               connectRule.dnsSearchDomainMatch == nil,
+               connectRule.dnsServerAddressMatch == nil,
+               connectRule.ssidMatch == nil,
+               connectRule.probeURL == nil {
+                return false
+            }
+            let disconnectRule = NEOnDemandRuleDisconnect()
+            disconnectRule.interfaceTypeMatch = .wiFi
+            disconnectRule.ssidMatch = ssids
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            manager.onDemandRules = [disconnectRule, connectRule]
+            manager.isOnDemandEnabled = true
+            return true
+        }
+        guard manager.isOnDemandEnabled || !(manager.onDemandRules?.isEmpty ?? true) else {
+            return false
+        }
+        manager.isOnDemandEnabled = false
+        manager.onDemandRules = nil
+        return true
+    }
+
+    /// Pauses On-Demand without clearing the user's saved trusted-Wi-Fi intent
+    /// so an explicit manual disconnect does not auto-reconnect immediately.
+    static func disableOnDemand(on manager: NETunnelProviderManager) -> Bool {
+        guard manager.isOnDemandEnabled else { return false }
+        manager.isOnDemandEnabled = false
+        return true
+    }
+
+    #if os(iOS)
+    @discardableResult
+    func setOnDemand(enabled: Bool, trustedSsids: [String], engine: Engine? = nil) async throws -> OnDemandConfiguration {
+        let normalized = Self.normalizedTrustedSsids(trustedSsids)
+        let active = enabled && !normalized.isEmpty
+        let config = OnDemandConfiguration(enabled: active, trustedSsids: active ? normalized : [])
+        saveOnDemandPreference(config)
+
+        let managers = try await loadManagers()
+        if active {
+            let targetEngine = engine ?? selected()
+            for other in managers {
+                guard let matched = Engine.matching(other.protocolConfiguration), matched != targetEngine else {
+                    continue
+                }
+                if Self.updateOnDemand(enabled: false, trustedSsids: [], on: other) {
+                    try await other.saveToPreferences()
+                }
+            }
+            let target = try await manager(for: targetEngine)
+            if Self.updateOnDemand(enabled: true, trustedSsids: normalized, on: target) {
+                try await target.saveToPreferences()
+            }
+        } else {
+            for manager in managers where Engine.matching(manager.protocolConfiguration) != nil {
+                if Self.updateOnDemand(enabled: false, trustedSsids: [], on: manager) {
+                    try await manager.saveToPreferences()
+                }
+            }
+        }
+        return config
+    }
+
+    private func saveOnDemandPreference(_ config: OnDemandConfiguration) {
+        onDemandLock.lock()
+        cachedOnDemand = config
+        onDemandLock.unlock()
+        if let defaults = UserDefaults(suiteName: groupId) {
+            defaults.set(config.enabled, forKey: OnDemandKey.enabled)
+            defaults.set(config.trustedSsids, forKey: OnDemandKey.trustedSsids)
+        }
+    }
+
+    private func savedOnDemandPreference() -> OnDemandConfiguration {
+        onDemandLock.lock()
+        let cached = cachedOnDemand
+        onDemandLock.unlock()
+        if let cached {
+            return cached
+        }
+        guard let defaults = UserDefaults(suiteName: groupId) else {
+            return OnDemandConfiguration(enabled: false, trustedSsids: [])
+        }
+        let enabled = defaults.bool(forKey: OnDemandKey.enabled)
+        let ssids = Self.normalizedTrustedSsids(defaults.stringArray(forKey: OnDemandKey.trustedSsids) ?? [])
+        return OnDemandConfiguration(enabled: enabled && !ssids.isEmpty, trustedSsids: enabled ? ssids : [])
+    }
+    #endif
 
     #if os(macOS)
     func setRecovery(_ enabled: Bool) async throws {

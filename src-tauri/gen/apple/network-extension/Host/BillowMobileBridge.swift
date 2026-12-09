@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import Security
 #if os(macOS)
 import AppKit
 import Carbon
@@ -898,6 +899,11 @@ public func billowReadScopedFile(_ urlString: UnsafePointer<CChar>?) -> UnsafeMu
 ///   { "command": "reload", "engine": "rust" }
 ///   { "command": "prune", "keeping": ["v1", "v2"] }
 ///   { "command": "selected" }
+///   { "command": "setOnDemand", "enabled": true, "trustedSsids": ["HomeWiFi"], "engine"?: "rust" }
+///   { "command": "secretGet", "service"?: "app.billow.client", "account": "webdav-sync-passphrase" }
+///   { "command": "secretSet", "service"?: "app.billow.client", "account": "webdav-sync-passphrase", "value": "…" }
+///   { "command": "secretDelete", "service"?: "app.billow.client", "account": "webdav-sync-passphrase" }
+///   { "command": "updateShortcutsIndex", "index": { "mode"?: "rule", "activeProfileId"?: "p1", "profiles": [...], "groups": [...], "updatedAtMs"?: 0 } }
 ///
 /// Responses: `{ "ok": true, "data": … }` or
 /// `{ "ok": false, "error": { "code", "message", "domain" } }`. Codes are the
@@ -979,7 +985,7 @@ enum BillowMobileHost {
     static func waitForReply(command: String, semaphore: DispatchSemaphore,
                              timeout: TimeInterval) -> DispatchTimeoutResult {
         switch command {
-        case "engines", "status", "activeVersion", "selected":
+        case "engines", "status", "activeVersion", "selected", "secretGet":
             return semaphore.wait(timeout: .now() + timeout)
         default:
             // Saving a VPN configuration can wait for a system permission dialog.
@@ -1143,12 +1149,106 @@ enum BillowMobileHost {
                 ResourcesInstaller().prune(keeping: keeping)
                 return success(["keeping": keeping])
 
+            #if os(iOS)
+            case "setOnDemand":
+                guard let enabled = object["enabled"] as? Bool else {
+                    throw BillowVPNError.make(.configurationMissing, "enabled must be a Boolean")
+                }
+                let ssids: [String]
+                if let raw = object["trustedSsids"] {
+                    guard let list = raw as? [String] else {
+                        throw BillowVPNError.make(.configurationMissing, "trustedSsids must be an array of strings")
+                    }
+                    ssids = list
+                } else {
+                    ssids = []
+                }
+                let targetEngine: BillowVPNManager.Engine?
+                if object["engine"] != nil {
+                    targetEngine = try engine(object)
+                } else {
+                    targetEngine = nil
+                }
+                let applied = try await BillowVPNManager.shared.setOnDemand(
+                    enabled: enabled,
+                    trustedSsids: ssids,
+                    engine: targetEngine
+                )
+                return success([
+                    "enabled": applied.enabled,
+                    "trustedSsids": applied.trustedSsids,
+                ])
+            #endif
+
+            case "secretGet":
+                let service = secretService(object)
+                let account = try secretAccount(object)
+                let value = try BillowKeychainStore.get(service: service, account: account)
+                return success([
+                    "found": value != nil,
+                    "value": value.map { $0 as Any } ?? NSNull(),
+                ])
+
+            case "secretSet":
+                let service = secretService(object)
+                let account = try secretAccount(object)
+                let value = try string(object, "value")
+                try BillowKeychainStore.set(service: service, account: account, value: value)
+                return success(["stored": true])
+
+            case "secretDelete":
+                let service = secretService(object)
+                let account = try secretAccount(object)
+                let deleted = try BillowKeychainStore.delete(service: service, account: account)
+                return success(["deleted": deleted])
+
+            case "updateShortcutsIndex":
+                let payloadObject: [String: Any]
+                if let nested = object["index"] as? [String: Any] {
+                    payloadObject = nested
+                } else if object["profiles"] != nil || object["groups"] != nil {
+                    payloadObject = object
+                } else {
+                    throw BillowVPNError.make(.configurationMissing, "index object is required")
+                }
+                guard let store = AppGroupStore(groupId: BillowVPNManager.shared.appGroupId) else {
+                    throw BillowVPNError.make(.resourceInvalid,
+                                              "App Group unavailable (entitlement missing?)")
+                }
+                let payloadData: Data
+                do {
+                    payloadData = try JSONSerialization.data(withJSONObject: payloadObject)
+                } catch {
+                    throw BillowVPNError.make(.configurationMissing, "Invalid shortcuts index JSON", underlying: error)
+                }
+                let saved = try store.writeShortcutsIndexJSON(payloadData)
+                return success([
+                    "profiles": saved.profiles.count,
+                    "groups": saved.groups.count,
+                ])
+
             default:
                 throw BillowVPNError.make(.unsupportedCommand, "unknown host command '\(command)'")
             }
         } catch {
             return errorResponse(error)
         }
+    }
+
+    private static func secretService(_ object: [String: Any]) -> String {
+        if let raw = object["service"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return BillowKeychainStore.defaultService
+    }
+
+    private static func secretAccount(_ object: [String: Any]) throws -> String {
+        let raw = (object["account"] as? String) ?? (object["key"] as? String)
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            throw BillowVPNError.make(.configurationMissing, "account is required")
+        }
+        return trimmed
     }
 
     private static func engine(_ object: [String: Any]) throws -> BillowVPNManager.Engine {
@@ -1208,5 +1308,85 @@ enum BillowMobileHost {
             return #"{"ok":false,"error":{"code":0,"message":"response encoding failed","domain":"app.billow.client.vpn"}}"#
         }
         return text
+    }
+}
+
+/// Security.framework Keychain wrapper for sensitive host credentials (such as
+/// WebDAV encrypted auto-sync passphrases). Secrets are never written to plain
+/// files or logs and stay bound to this device after first unlock.
+enum BillowKeychainStore {
+    static var defaultService: String {
+        Bundle.main.bundleIdentifier ?? "app.billow.client"
+    }
+
+    static func baseQuery(service: String, account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    static func readQuery(service: String, account: String) -> [String: Any] {
+        var query = baseQuery(service: service, account: account)
+        query[kSecReturnData as String] = kCFBooleanTrue
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        return query
+    }
+
+    static func addQuery(service: String, account: String, data: Data) -> [String: Any] {
+        var query = baseQuery(service: service, account: account)
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return query
+    }
+
+    static func updateAttributes(data: Data) -> [String: Any] {
+        [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+    }
+
+    static func get(service: String, account: String) throws -> String? {
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(readQuery(service: service, account: account) as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess else {
+            throw BillowVPNError.make(.providerFailed, "Keychain read failed (OSStatus \(status))")
+        }
+        guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+            throw BillowVPNError.make(.resourceInvalid, "Keychain entry is not valid UTF-8")
+        }
+        return value
+    }
+
+    static func set(service: String, account: String, value: String) throws {
+        guard let data = value.data(using: .utf8) else {
+            throw BillowVPNError.make(.configurationMissing, "Secret value is not valid UTF-8")
+        }
+        var status = SecItemAdd(addQuery(service: service, account: account, data: data) as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            status = SecItemUpdate(
+                baseQuery(service: service, account: account) as CFDictionary,
+                updateAttributes(data: data) as CFDictionary
+            )
+        }
+        guard status == errSecSuccess else {
+            throw BillowVPNError.make(.providerFailed, "Keychain write failed (OSStatus \(status))")
+        }
+    }
+
+    static func delete(service: String, account: String) throws -> Bool {
+        let status = SecItemDelete(baseQuery(service: service, account: account) as CFDictionary)
+        if status == errSecItemNotFound {
+            return false
+        }
+        guard status == errSecSuccess else {
+            throw BillowVPNError.make(.providerFailed, "Keychain delete failed (OSStatus \(status))")
+        }
+        return true
     }
 }

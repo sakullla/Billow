@@ -1,4 +1,5 @@
 import NetworkExtension
+import Security
 
 @main
 enum VPNManagerSmoke {
@@ -42,13 +43,14 @@ enum VPNManagerSmoke {
         try verifyOfflineResourceRetention()
         #endif
 
-        for command in ["connect", "disconnect", "reload", "prepare", "prune", "select", "setRecovery"] {
+        for command in ["connect", "disconnect", "reload", "prepare", "prune", "select", "setRecovery",
+                        "setOnDemand", "secretSet", "secretDelete", "updateShortcutsIndex"] {
             let signal = DispatchSemaphore(value: 0)
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { signal.signal() }
             let result = BillowMobileHost.waitForReply(command: command, semaphore: signal, timeout: 0)
             precondition(result == .success, "Returned before \(command) completed")
         }
-        for command in ["engines", "status", "selected", "activeVersion"] {
+        for command in ["engines", "status", "selected", "activeVersion", "secretGet"] {
             let result = BillowMobileHost.waitForReply(command: command, semaphore: .init(value: 0), timeout: 0)
             precondition(result == .timedOut)
         }
@@ -167,6 +169,135 @@ enum VPNManagerSmoke {
         let v4Only = ProviderSupport.networkSettings(ipv6Enabled: false)
         precondition(v4Only.ipv6Settings == nil && v4Only.ipv4Settings != nil)
         print("ok: bridge waits for writes, reports unavailable state and installs IPv6 routes on demand")
+
+        verifyTrustedWiFiOnDemand()
+        verifyKeychainQueriesAndBridgeValidation()
+        try verifyShortcutsIndexStore()
+    }
+
+    private static func verifyTrustedWiFiOnDemand() {
+        precondition(BillowVPNManager.normalizedTrustedSsids([" Home ", "", "Office", "Home", "\n"]) == ["Home", "Office"])
+
+        let manager = NETunnelProviderManager()
+        precondition(!BillowVPNManager.updateOnDemand(enabled: false, trustedSsids: [], on: manager))
+        precondition(!BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["  ", ""], on: manager))
+        precondition(!manager.isOnDemandEnabled && manager.onDemandRules == nil)
+
+        precondition(BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Home", " Office ", "Home"], on: manager))
+        precondition(manager.isOnDemandEnabled)
+        let rules = manager.onDemandRules ?? []
+        precondition(rules.count == 2)
+        let disconnectRule = rules[0] as? NEOnDemandRuleDisconnect
+        let connectRule = rules[1] as? NEOnDemandRuleConnect
+        precondition(disconnectRule?.interfaceTypeMatch == .wiFi)
+        precondition(disconnectRule?.ssidMatch == ["Home", "Office"])
+        precondition(connectRule?.interfaceTypeMatch == .any)
+
+        // Idempotent when rules already match.
+        precondition(!BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Home", "Office"], on: manager))
+
+        // Updating SSID list rewrites the rule set.
+        precondition(BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Lab"], on: manager))
+        precondition((manager.onDemandRules?.first as? NEOnDemandRuleDisconnect)?.ssidMatch == ["Lab"])
+
+        // Manual disconnect pauses On-Demand without losing the ability to clear or re-enable.
+        precondition(BillowVPNManager.disableOnDemand(on: manager))
+        precondition(!manager.isOnDemandEnabled)
+        precondition(!BillowVPNManager.disableOnDemand(on: manager))
+
+        // Reconnect restores On-Demand cleanly.
+        precondition(BillowVPNManager.updateOnDemand(enabled: true, trustedSsids: ["Lab"], on: manager))
+        precondition(manager.isOnDemandEnabled)
+
+        // Pausing then turning off On-Demand completely clears residual rules.
+        precondition(BillowVPNManager.disableOnDemand(on: manager))
+        precondition(BillowVPNManager.updateOnDemand(enabled: false, trustedSsids: [], on: manager))
+        precondition(!manager.isOnDemandEnabled && manager.onDemandRules == nil)
+        precondition(!BillowVPNManager.updateOnDemand(enabled: false, trustedSsids: [], on: manager))
+        print("ok: NEOnDemandRule trusted Wi-Fi automation writes, pauses on disconnect, and clears cleanly")
+    }
+
+    private static func verifyKeychainQueriesAndBridgeValidation() {
+        let data = Data("secret-passphrase".utf8)
+        let readQuery = BillowKeychainStore.readQuery(service: "app.billow.client.sync", account: "webdav")
+        precondition(readQuery[kSecClass as String] as? String == (kSecClassGenericPassword as String))
+        precondition(readQuery[kSecAttrService as String] as? String == "app.billow.client.sync")
+        precondition(readQuery[kSecAttrAccount as String] as? String == "webdav")
+        precondition(readQuery[kSecReturnData as String] as? Bool == true)
+        precondition(readQuery[kSecMatchLimit as String] as? String == (kSecMatchLimitOne as String))
+
+        let addQuery = BillowKeychainStore.addQuery(service: "app.billow.client.sync", account: "webdav", data: data)
+        precondition(addQuery[kSecValueData as String] as? Data == data)
+        precondition(addQuery[kSecAttrAccessible as String] as? String == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
+
+        let updateAttrs = BillowKeychainStore.updateAttributes(data: data)
+        precondition(updateAttrs[kSecValueData as String] as? Data == data)
+        precondition(updateAttrs[kSecAttrAccessible as String] as? String == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
+
+        func decodeReply(_ raw: String) -> [String: Any] {
+            let replyData = Data(raw.utf8)
+            return (try? JSONSerialization.jsonObject(with: replyData) as? [String: Any]) ?? [:]
+        }
+        for invalidRequest in [
+            #"{"command":"secretGet"}"#,
+            #"{"command":"secretSet","account":"webdav"}"#,
+            #"{"command":"secretSet","account":"   ","value":"abc"}"#,
+            #"{"command":"secretDelete","account":""}"#,
+            #"{"command":"updateShortcutsIndex"}"#,
+        ] {
+            let reply = decodeReply(BillowMobileHost.handle(invalidRequest))
+            precondition(reply["ok"] as? Bool == false, "Expected validation error for \(invalidRequest)")
+            let error = reply["error"] as? [String: Any]
+            precondition(error?["code"] as? Int == BillowVPNError.Code.configurationMissing.rawValue)
+        }
+        print("ok: Keychain query attributes and bridge parameter validation are enforced")
+    }
+
+    private static func verifyShortcutsIndexStore() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("billow-shortcuts-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = AppGroupStore(rootURL: root, groupId: "group.test")
+        precondition(store.readShortcutsIndex() == nil)
+
+        let rawJSON = Data(#"""
+        {
+          "mode": "rule",
+          "activeProfileId": "p1",
+          "profiles": [
+            { "id": "p1", "name": "Airport A", "active": true },
+            { "id": "p1", "name": "Duplicate", "active": false },
+            { "id": " ", "name": "Blank ID" },
+            { "id": "__custom__", "name": "Custom Nodes", "active": false }
+          ],
+          "groups": [
+            { "name": "Proxy", "kind": "manual", "current": "HK-01", "nodes": ["HK-01", "JP-01", "HK-01", " "] },
+            { "name": "EmptyGroup", "kind": "manual", "nodes": [" "] },
+            { "name": "Streaming", "kind": "manual", "current": "HK-01", "nodes": ["HK-01", "US-01"] }
+          ],
+          "updatedAtMs": 1733746699000
+        }
+        """#.utf8)
+        let saved = try store.writeShortcutsIndexJSON(rawJSON)
+        precondition(saved.profiles.map(\.id) == ["p1", "__custom__"])
+        precondition(saved.groups.map(\.name) == ["Proxy", "Streaming"])
+        precondition(saved.groups[0].nodes == ["HK-01", "JP-01"])
+
+        let loaded = store.readShortcutsIndex()
+        precondition(loaded == saved)
+
+        let hkProxyId = ShortcutsIndex.encodeNodeId(group: "Proxy", node: "HK-01")
+        let hkStreamId = ShortcutsIndex.encodeNodeId(group: "Streaming", node: "HK-01")
+        precondition(hkProxyId != hkStreamId)
+        let decoded = ShortcutsIndex.decodeNodeId(hkStreamId)
+        precondition(decoded?.group == "Streaming" && decoded?.node == "HK-01")
+
+        let refs = saved.nodeRefs(forIdentifiers: [hkStreamId, "JP-01"])
+        precondition(refs.count == 2)
+        precondition(refs[0].group == "Streaming" && refs[0].name == "HK-01")
+        precondition(refs[1].group == "Proxy" && refs[1].name == "JP-01")
+        print("ok: AppGroupStore persists, sanitizes, and queries shortcuts-index.json")
     }
 
     #if os(macOS)

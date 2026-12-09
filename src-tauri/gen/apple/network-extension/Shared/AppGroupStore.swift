@@ -22,11 +22,148 @@ enum AppGroupLayout {
     static let manifestFile = "manifest.json"
     static let versionsDir = "versions"
     static let configFile = "config.yaml"
+    static let shortcutsIndexFile = "shortcuts-index.json"
 
     /// NETunnelProviderProtocol.providerConfiguration keys.
     static let groupKey = "appGroup"
     static let versionKey = "configVersion"
     static let extensionKey = "extensionId"
+}
+
+/// Compact read-only snapshot written by the host for Apple Shortcuts
+/// `AppEntity` / `EntityQuery` pickers so profiles, proxy groups, and nodes
+/// can be enumerated without launching the WebView UI.
+struct ShortcutsIndex: Codable, Equatable {
+    struct ProfileEntry: Codable, Equatable {
+        var id: String
+        var name: String
+        var active: Bool?
+    }
+
+    struct GroupEntry: Codable, Equatable {
+        var name: String
+        var kind: String?
+        var current: String?
+        var nodes: [String]
+    }
+
+    struct NodeRef: Equatable {
+        var id: String
+        var group: String
+        var name: String
+    }
+
+    static let nodeIdSeparator = "\u{1f}"
+
+    var mode: String?
+    var activeProfileId: String?
+    var profiles: [ProfileEntry]
+    var groups: [GroupEntry]
+    var updatedAtMs: UInt64?
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case activeProfileId
+        case profiles
+        case groups
+        case updatedAtMs
+    }
+
+    init(mode: String? = nil,
+         activeProfileId: String? = nil,
+         profiles: [ProfileEntry] = [],
+         groups: [GroupEntry] = [],
+         updatedAtMs: UInt64? = nil) {
+        self.mode = mode
+        self.activeProfileId = activeProfileId
+        self.profiles = profiles
+        self.groups = groups
+        self.updatedAtMs = updatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try container.decodeIfPresent(String.self, forKey: .mode)
+        activeProfileId = try container.decodeIfPresent(String.self, forKey: .activeProfileId)
+        profiles = try container.decodeIfPresent([ProfileEntry].self, forKey: .profiles) ?? []
+        groups = try container.decodeIfPresent([GroupEntry].self, forKey: .groups) ?? []
+        updatedAtMs = try container.decodeIfPresent(UInt64.self, forKey: .updatedAtMs)
+    }
+
+    static func encodeNodeId(group: String, node: String) -> String {
+        "\(group)\(nodeIdSeparator)\(node)"
+    }
+
+    static func decodeNodeId(_ id: String) -> (group: String, node: String)? {
+        guard let range = id.range(of: nodeIdSeparator) else { return nil }
+        let group = String(id[..<range.lowerBound])
+        let node = String(id[range.upperBound...])
+        guard !group.isEmpty, !node.isEmpty else { return nil }
+        return (group, node)
+    }
+
+    func sanitized() -> ShortcutsIndex {
+        var seenProfiles = Set<String>()
+        let cleanProfiles = profiles.compactMap { entry -> ProfileEntry? in
+            let id = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, !name.isEmpty, seenProfiles.insert(id).inserted else { return nil }
+            return ProfileEntry(id: id, name: name, active: entry.active)
+        }
+
+        var seenGroups = Set<String>()
+        let cleanGroups = groups.compactMap { entry -> GroupEntry? in
+            let name = entry.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seenGroups.insert(name).inserted else { return nil }
+            var seenNodes = Set<String>()
+            let cleanNodes = entry.nodes.compactMap { raw -> String? in
+                let node = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !node.isEmpty, seenNodes.insert(node).inserted else { return nil }
+                return node
+            }
+            guard !cleanNodes.isEmpty else { return nil }
+            return GroupEntry(name: name, kind: entry.kind, current: entry.current, nodes: cleanNodes)
+        }
+
+        return ShortcutsIndex(
+            mode: mode,
+            activeProfileId: activeProfileId,
+            profiles: cleanProfiles,
+            groups: cleanGroups,
+            updatedAtMs: updatedAtMs
+        )
+    }
+
+    func allNodeRefs() -> [NodeRef] {
+        var result: [NodeRef] = []
+        for group in groups {
+            for node in group.nodes {
+                result.append(NodeRef(
+                    id: Self.encodeNodeId(group: group.name, node: node),
+                    group: group.name,
+                    name: node
+                ))
+            }
+        }
+        return result
+    }
+
+    func nodeRefs(forIdentifiers identifiers: [String]) -> [NodeRef] {
+        let all = allNodeRefs()
+        let byId = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        var result: [NodeRef] = []
+        var seen = Set<String>()
+        for identifier in identifiers {
+            if let exact = byId[identifier], seen.insert(exact.id).inserted {
+                result.append(exact)
+                continue
+            }
+            if let match = all.first(where: { $0.name == identifier }), seen.insert(match.id).inserted {
+                result.append(match)
+            }
+        }
+        return result
+    }
 }
 
 struct SharedManifest: Codable {
@@ -114,6 +251,7 @@ final class AppGroupStore {
 
     var currentURL: URL { rootURL.appendingPathComponent(AppGroupLayout.currentFile) }
     var versionsURL: URL { rootURL.appendingPathComponent(AppGroupLayout.versionsDir) }
+    var shortcutsIndexURL: URL { rootURL.appendingPathComponent(AppGroupLayout.shortcutsIndexFile) }
     private var leasesURL: URL { rootURL.appendingPathComponent(".resource-leases", isDirectory: true) }
     private var retiredURL: URL { rootURL.appendingPathComponent(".retired-versions", isDirectory: true) }
 
@@ -429,6 +567,36 @@ final class AppGroupStore {
         let url = rootURL.appendingPathComponent("status/\(engine).json")
         guard let data = try? Data(contentsOf: url) else { return nil }
         return ProviderSupport.decodeStatus(data)
+    }
+
+    /// Read-only index consumed by iOS App Intents (`EntityQuery`).
+    func readShortcutsIndex() -> ShortcutsIndex? {
+        guard let data = try? Data(contentsOf: shortcutsIndexURL),
+              let index = try? JSONDecoder().decode(ShortcutsIndex.self, from: data) else {
+            return nil
+        }
+        return index.sanitized()
+    }
+
+    @discardableResult
+    func writeShortcutsIndex(_ index: ShortcutsIndex) throws -> ShortcutsIndex {
+        let clean = index.sanitized()
+        try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(clean).write(to: shortcutsIndexURL, options: .atomic)
+        return clean
+    }
+
+    @discardableResult
+    func writeShortcutsIndexJSON(_ data: Data) throws -> ShortcutsIndex {
+        let decoded: ShortcutsIndex
+        do {
+            decoded = try JSONDecoder().decode(ShortcutsIndex.self, from: data)
+        } catch {
+            throw BillowVPNError.make(.configurationMissing, "Invalid shortcuts index payload", underlying: error)
+        }
+        return try writeShortcutsIndex(decoded)
     }
 
     private func listedFiles(_ stagedDir: URL) throws -> [String: SharedManifest.FileEntry] {
