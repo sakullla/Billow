@@ -31,6 +31,8 @@ class MainActivity : TauriActivity() {
     private var lastSystemDark: Boolean? = null
     /** Guards against overlapping native QR scanner launches. */
     @Volatile private var qrScanPending = false
+    /** Guards against overlapping runtime location permission requests for Wi-Fi scenes. */
+    @Volatile private var wifiPermissionPending = false
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!qrScanPending) return@registerForActivityResult
@@ -41,12 +43,20 @@ class MainActivity : TauriActivity() {
                 pushQrResult(ok = false, status = QrScannerActivity.STATUS_DENIED)
             }
         }
+    private val wifiLocationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            wifiPermissionPending = false
+            val fineGranted = results[android.Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+                checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            WifiSceneMonitor.onPermissionResult(this, fineGranted)
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         pendingTap = takeTap(intent)
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         BillowVpnBridge.attach(this)
+        WifiSceneMonitor.attach(this)
         requestNotificationPermission()
     }
 
@@ -82,6 +92,7 @@ class MainActivity : TauriActivity() {
         getSystemService(PowerManager::class.java)?.let { BillowVpnBridge.reportScreenInteractive(it.isInteractive) }
         runPendingTap()
         BillowVpnBridge.checkHealthOnResume()
+        WifiSceneMonitor.onActivityResume(this)
         pushSystemDark()
     }
 
@@ -109,6 +120,8 @@ class MainActivity : TauriActivity() {
     override fun onDestroy() {
         pendingTap = false
         qrScanPending = false
+        wifiPermissionPending = false
+        WifiSceneMonitor.detach(this)
         window.decorView.removeCallbacks(tapRetry)
         insetsTarget?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
         insetsTarget = null
@@ -140,6 +153,30 @@ class MainActivity : TauriActivity() {
                         window.decorView.postDelayed(tapRetry, TAP_RETRY_MS)
                     }
                 }
+            }
+        }
+    }
+
+    /** Requests precise location on demand when the user enables Wi-Fi scene automation (R5). */
+    internal fun requestWifiSceneLocationPermission() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+                WifiSceneMonitor.onPermissionResult(this, true)
+                return@runOnUiThread
+            }
+            if (wifiPermissionPending) return@runOnUiThread
+            wifiPermissionPending = true
+            try {
+                wifiLocationPermissionLauncher.launch(
+                    arrayOf(
+                        android.Manifest.permission.ACCESS_FINE_LOCATION,
+                        android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                    ),
+                )
+            } catch (_: Exception) {
+                wifiPermissionPending = false
+                WifiSceneMonitor.onPermissionResult(this, false)
             }
         }
     }

@@ -10,6 +10,11 @@
          normal notification; Android 13+ asks the user for this (R41). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- Optional Wi-Fi scene automation: ACCESS_FINE_LOCATION is requested at runtime
+         only when the user enables Wi-Fi scene automation (R5). -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
