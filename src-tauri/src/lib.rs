@@ -1426,6 +1426,8 @@ fn reorder_override_items(app: AppHandle, ids: Vec<String>) -> Result<ProfileSna
         let ProfileSession { book, runtime, .. } = session;
         book.reorder_override_items(&ids, runtime)
     })?;
+    refresh_tray(&app, &snapshot);
+    publish_android(&app);
     notify_sync_local_change(&app);
     Ok(snapshot)
 }
@@ -1480,9 +1482,9 @@ fn refresh_one_override(
     app: &AppHandle,
     client: &HttpSubscriptionClient,
     id: &str,
-) -> Result<ProfileSnapshot, String> {
+) -> Result<ProfileSnapshot, (String, Option<ProfileSnapshot>)> {
     let Some(request) = with_profile(app, |session| session.book.prepare_override_refresh(id)) else {
-        return Err("找不到对应的远程覆写条目".to_string());
+        return Err(("找不到对应的远程覆写条目".to_string(), None));
     };
     let fetched = override_library::RemoteTextSource::fetch_text(
         client,
@@ -1510,7 +1512,7 @@ fn refresh_one_override(
         (snapshot, item_err)
     });
     if let Some(err) = fetch_err.or(item_err) {
-        return Err(err);
+        return Err((err, Some(snapshot)));
     }
     Ok(snapshot)
 }
@@ -1533,11 +1535,20 @@ fn refresh_override_ids(app: &AppHandle, ids: &[String]) -> (ProfileSnapshot, bo
 async fn refresh_override_item(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let client = subscription_client(&app);
-        let snapshot = refresh_one_override(&app, &client, &id)?;
-        refresh_tray(&app, &snapshot);
-        publish_android(&app);
-        notify_sync_local_change(&app);
-        Ok(snapshot)
+        match refresh_one_override(&app, &client, &id) {
+            Ok(snapshot) => {
+                refresh_tray(&app, &snapshot);
+                publish_android(&app);
+                notify_sync_local_change(&app);
+                Ok(snapshot)
+            }
+            Err((err, updated_snapshot)) => {
+                if let Some(snapshot) = updated_snapshot {
+                    let _ = app.emit("profile-changed", &snapshot);
+                }
+                Err(err)
+            }
+        }
     })
     .await
     .map_err(|error| error.to_string())?
@@ -3109,7 +3120,12 @@ fn set_webdav_settings(
     if changed {
         app.state::<Store>().webdav_ok.store(false, Ordering::SeqCst);
         if let Some(sync_store) = app.try_state::<SyncStore>() {
-            sync_store.wake_worker();
+            sync_store.reset_backoff();
+            if webdav_auto_sync_is_enabled(&app) {
+                sync_store.request_check();
+            } else {
+                sync_store.wake_worker();
+            }
         }
     }
     webdav_info(&app)
@@ -3150,7 +3166,12 @@ fn test_webdav(app: AppHandle) -> WebdavTest {
     app.state::<Store>().webdav_ok.store(available, Ordering::SeqCst);
     if available {
         if let Some(sync_store) = app.try_state::<SyncStore>() {
-            sync_store.wake_worker();
+            sync_store.reset_backoff();
+            if webdav_auto_sync_is_enabled(&app) {
+                sync_store.request_check();
+            } else {
+                sync_store.wake_worker();
+            }
         }
     }
     WebdavTest {
@@ -3333,19 +3354,26 @@ fn set_webdav_sync_settings(
     }
     let resolved_interval = shell::resolve_sync_interval_mins(interval_mins);
     let resolved_max = shell::resolve_sync_max_remote(max_remote);
-    let became_enabled = {
+    let (became_enabled, settings_changed) = {
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
         let was_enabled = state.webdav_auto_sync;
+        let changed = state.webdav_auto_sync != enabled
+            || state.webdav_sync_interval_mins != resolved_interval
+            || state.webdav_sync_max_remote != resolved_max
+            || state.webdav_sync_encrypted != encrypted;
         state.webdav_auto_sync = enabled;
         state.webdav_sync_interval_mins = resolved_interval;
         state.webdav_sync_max_remote = resolved_max;
         state.webdav_sync_encrypted = encrypted;
         persist(&app, &state);
-        enabled && !was_enabled
+        (enabled && !was_enabled, changed)
     };
     if let Some(sync_store) = app.try_state::<SyncStore>() {
-        if became_enabled {
+        if enabled {
+            sync_store.reset_backoff();
+        }
+        if became_enabled || (enabled && settings_changed) {
             sync_store.request_check();
         } else {
             sync_store.wake_worker();
@@ -3369,8 +3397,11 @@ fn set_webdav_sync_passphrase(
             .map_err(|err| err.to_string())?;
     }
     if let Some(sync_store) = app.try_state::<SyncStore>() {
-        if app.state::<Store>().state.lock().map(|s| s.webdav_auto_sync).unwrap_or(false) {
+        sync_store.reset_backoff();
+        if webdav_auto_sync_is_enabled(&app) {
             sync_store.request_check();
+        } else {
+            sync_store.wake_worker();
         }
     }
     let status = sync_status_snapshot(&app);
@@ -3836,6 +3867,7 @@ impl DesktopWakeDetector {
 struct NetworkChangeDebouncer {
     baseline: Option<String>,
     pending: Option<(String, std::time::Instant)>,
+    was_offline: bool,
     debounce: std::time::Duration,
 }
 
@@ -3845,6 +3877,7 @@ impl NetworkChangeDebouncer {
         Self {
             baseline: None,
             pending: None,
+            was_offline: false,
             debounce,
         }
     }
@@ -3852,21 +3885,27 @@ impl NetworkChangeDebouncer {
     fn reset(&mut self, signature: Option<String>) {
         self.baseline = signature;
         self.pending = None;
+        self.was_offline = false;
     }
 
-    /// Returns `true` when a changed network signature has stayed different for
-    /// at least `debounce`, and advances the baseline.
+    /// Returns `true` when a changed network signature (or offline-to-online
+    /// recovery back onto the same or different interface) has stayed stable
+    /// for at least `debounce`, and advances the baseline.
     fn poll(&mut self, current: Option<String>, now: std::time::Instant) -> bool {
         let Some(sig) = current else {
+            if self.baseline.is_some() {
+                self.was_offline = true;
+            }
             self.pending = None;
             return false;
         };
         let Some(ref base) = self.baseline else {
             self.baseline = Some(sig);
             self.pending = None;
+            self.was_offline = false;
             return false;
         };
-        if base == &sig {
+        if !self.was_offline && base == &sig {
             self.pending = None;
             return false;
         }
@@ -3875,6 +3914,7 @@ impl NetworkChangeDebouncer {
                 if now.saturating_duration_since(*since) >= self.debounce {
                     self.baseline = Some(sig);
                     self.pending = None;
+                    self.was_offline = false;
                     return true;
                 }
                 false
@@ -3981,6 +4021,10 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             // A user can stop or start the VPN in System Settings while the
             // webview is closed. Never run the sidecar crash recovery here.
             let mut last = None;
+            let mut wake_detector =
+                DesktopWakeDetector::new(std::time::SystemTime::now(), std::time::Instant::now());
+            let mut net_debouncer =
+                NetworkChangeDebouncer::new(std::time::Duration::from_secs(3));
             while !shutdown::is_system_shutting_down() && !PACKET_TUNNEL_EXIT_READY.load(Ordering::Acquire) {
                 if !PACKET_TUNNEL_EXITING.load(Ordering::Acquire) {
                     let snapshot = profile_snapshot(&handle, false);
@@ -3991,8 +4035,30 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                         let _ = handle.emit("profile-changed", snapshot);
                     }
                     poll_desktop_wifi_scene(&handle);
+                    let now_wall = std::time::SystemTime::now();
+                    let now_mono = std::time::Instant::now();
+                    if webdav_auto_sync_is_enabled(&handle) && !shutdown::suppress_background_work() {
+                        let recovered = if wake_detector.check(now_wall, now_mono) {
+                            net_debouncer.reset(desktop_network_signature());
+                            true
+                        } else {
+                            net_debouncer.poll(desktop_network_signature(), now_mono)
+                        };
+                        if recovered {
+                            request_webdav_sync_check(&handle);
+                        }
+                    } else {
+                        wake_detector.reset(now_wall, now_mono);
+                        net_debouncer.reset(None);
+                    }
                 }
-                let sleep_secs = if wifi_scene_needs_fast_poll(&handle) { 1 } else if wifi_scene_is_enabled(&handle) { 5 } else { 10 };
+                let sleep_secs = if wifi_scene_needs_fast_poll(&handle) {
+                    1
+                } else if wifi_scene_is_enabled(&handle) || webdav_auto_sync_is_enabled(&handle) {
+                    5
+                } else {
+                    10
+                };
                 std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
             }
             return;
@@ -4069,6 +4135,13 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             }
 
             #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+            let sync_watching_network = webdav_auto_sync_is_enabled(&handle);
+            #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
+            if sync_watching_network && next_sleep > std::time::Duration::from_secs(5) {
+                next_sleep = std::time::Duration::from_secs(5);
+            }
+
+            #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
             {
                 if let Some(snapshot) = proxy_restored_snapshot {
                     if !shutdown::suppress_background_work() {
@@ -4078,7 +4151,9 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 }
                 let now_wall = std::time::SystemTime::now();
                 let now_mono = std::time::Instant::now();
-                if connected && !exited && !shutdown::suppress_background_work() {
+                if ((connected && !exited) || sync_watching_network)
+                    && !shutdown::suppress_background_work()
+                {
                     let event = if wake_detector.check(now_wall, now_mono) {
                         net_debouncer.reset(desktop_network_signature());
                         Some(diagnostics::NetworkRecoveryEvent::Resume)
@@ -4087,24 +4162,28 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                     } else {
                         None
                     };
-                    if let (Some(event), Some((endpoint, is_rust, instance))) =
-                        (event, desktop_recovery_target)
-                    {
-                        request_webdav_sync_check(&handle);
-                        if diagnostics::dispatch_network_recovery(
-                            &endpoint,
-                            event,
-                            is_rust,
-                            None,
-                            instance.as_deref(),
-                        ) {
-                            let message = i18n::tr_args(
-                                i18n::Key::DesktopNetworkRecovery,
-                                &[("event", event.as_str())],
-                            );
-                            with_profile(&handle, |session| {
-                                session.book.record_info_log(&message);
-                            });
+                    if let Some(event) = event {
+                        if sync_watching_network {
+                            request_webdav_sync_check(&handle);
+                        }
+                        if connected && !exited {
+                            if let Some((endpoint, is_rust, instance)) = desktop_recovery_target {
+                                if diagnostics::dispatch_network_recovery(
+                                    &endpoint,
+                                    event,
+                                    is_rust,
+                                    None,
+                                    instance.as_deref(),
+                                ) {
+                                    let message = i18n::tr_args(
+                                        i18n::Key::DesktopNetworkRecovery,
+                                        &[("event", event.as_str())],
+                                    );
+                                    with_profile(&handle, |session| {
+                                        session.book.record_info_log(&message);
+                                    });
+                                }
+                            }
                         }
                     }
                 } else {
@@ -4495,6 +4574,9 @@ fn run_tray_quick_action(app: &AppHandle, action: BackendAction) {
                 }
             }
             let total = ids.len();
+            if ok > 0 {
+                notify_sync_local_change(app);
+            }
             refresh_tray(app, &snapshot);
             let _ = app.emit("profile-changed", snapshot);
             let message = if failed == 0 {
@@ -5684,7 +5766,7 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChang
         _ => return,
     };
     let Some(app) = android_app() else { return; };
-    if kind == 3 || kind == 4 {
+    if kind == 1 || kind == 3 || kind == 4 {
         request_webdav_sync_check(&app);
     }
     pump_android_network(&app, |queue, now| {
@@ -5846,6 +5928,15 @@ impl SyncStore {
         cvar.notify_one();
     }
 
+    fn reset_backoff(&self) {
+        let mut cursor = lock_mutex(&self.cursor);
+        if cursor.next_retry_after_ms.is_some() || cursor.consecutive_failures > 0 {
+            cursor.next_retry_after_ms = None;
+            cursor.consecutive_failures = 0;
+            let _ = sync::write_cursor(&self.cursor_path, &cursor);
+        }
+    }
+
     fn request_check(&self) {
         self.check_requested.store(true, Ordering::Release);
         self.wake_worker();
@@ -5859,11 +5950,13 @@ enum SyncWaitPlan {
     Wait(std::time::Duration),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_sync_wait(
     enabled: bool,
     has_url: bool,
     has_conflict: bool,
     check_requested: bool,
+    backoff_remaining: Option<std::time::Duration>,
     debounce_remaining: Option<std::time::Duration>,
     last_check: Option<std::time::Instant>,
     interval: std::time::Duration,
@@ -5871,6 +5964,9 @@ fn plan_sync_wait(
 ) -> SyncWaitPlan {
     if !enabled || !has_url || has_conflict {
         return SyncWaitPlan::Park;
+    }
+    if let Some(backoff) = backoff_remaining.filter(|delay| !delay.is_zero()) {
+        return SyncWaitPlan::Wait(backoff);
     }
     if check_requested || last_check.is_none() {
         return SyncWaitPlan::RunNow;
@@ -5990,17 +6086,19 @@ fn prepare_sync(app: &tauri::App) {
     });
 }
 
+fn webdav_auto_sync_is_enabled(app: &AppHandle) -> bool {
+    app.try_state::<Store>().is_some_and(|store| {
+        let state = lock(&store.state);
+        state.webdav_auto_sync && !state.webdav_url.trim().is_empty()
+    })
+}
+
 fn request_webdav_sync_check(app: &AppHandle) {
-    let enabled = app
-        .try_state::<Store>()
-        .is_some_and(|store| {
-            let state = lock(&store.state);
-            state.webdav_auto_sync && !state.webdav_url.trim().is_empty()
-        });
-    if !enabled {
+    if !webdav_auto_sync_is_enabled(app) {
         return;
     }
     if let Some(sync_store) = app.try_state::<SyncStore>() {
+        sync_store.reset_backoff();
         sync_store.request_check();
     }
 }
@@ -6016,12 +6114,16 @@ fn spawn_webdav_sync_worker(app: &AppHandle) {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let mut last_check: Option<std::time::Instant> = None;
         loop {
-            if shutdown::is_system_shutting_down() {
-                break;
-            }
             let Some(sync_store) = handle.try_state::<SyncStore>() else {
                 break;
             };
+            // Capture the wake sequence BEFORE checking shutdown or reading any
+            // Store/cursor/debouncer state so a concurrent wake_worker() cannot
+            // be lost between state inspection and entering wait_while (TOCTOU fix).
+            let observed = *lock_mutex(&sync_store.wake.0);
+            if shutdown::is_system_shutting_down() {
+                break;
+            }
             let (enabled, has_url, interval_mins) = {
                 let store = handle.state::<Store>();
                 let state = lock(&store.state);
@@ -6031,7 +6133,16 @@ fn spawn_webdav_sync_worker(app: &AppHandle) {
                     shell::resolve_sync_interval_mins(state.webdav_sync_interval_mins),
                 )
             };
-            let has_conflict = lock_mutex(&sync_store.cursor).conflict.is_some();
+            let now_ms = diagnostics::now_ms();
+            let (has_conflict, backoff_remaining) = {
+                let cursor = lock_mutex(&sync_store.cursor);
+                let backoff = cursor
+                    .next_retry_after_ms
+                    .and_then(|retry_at| retry_at.checked_sub(now_ms))
+                    .filter(|&ms| ms > 0)
+                    .map(std::time::Duration::from_millis);
+                (cursor.conflict.is_some(), backoff)
+            };
             let check_requested = sync_store.check_requested.load(Ordering::Acquire);
             let now = std::time::Instant::now();
             let debounce_remaining = lock_mutex(&sync_store.debouncer).remaining(now);
@@ -6042,6 +6153,7 @@ fn spawn_webdav_sync_worker(app: &AppHandle) {
                 has_url,
                 has_conflict,
                 check_requested,
+                backoff_remaining,
                 debounce_remaining,
                 last_check,
                 interval,
@@ -6050,7 +6162,6 @@ fn spawn_webdav_sync_worker(app: &AppHandle) {
                 SyncWaitPlan::Park => {
                     let (lock, cvar) = &sync_store.wake;
                     let seq_guard = lock_mutex(lock);
-                    let observed = *seq_guard;
                     drop(
                         cvar.wait_while(seq_guard, |s| {
                             *s == observed && !shutdown::is_system_shutting_down()
@@ -6061,7 +6172,6 @@ fn spawn_webdav_sync_worker(app: &AppHandle) {
                 SyncWaitPlan::Wait(delay) => {
                     let (lock, cvar) = &sync_store.wake;
                     let seq_guard = lock_mutex(lock);
-                    let observed = *seq_guard;
                     drop(
                         cvar.wait_timeout_while(seq_guard, delay, |s| {
                             *s == observed && !shutdown::is_system_shutting_down()
@@ -6075,9 +6185,34 @@ fn spawn_webdav_sync_worker(app: &AppHandle) {
                         continue;
                     }
                     sync_store.check_requested.store(false, Ordering::Release);
-                    let _ = lock_mutex(&sync_store.debouncer).take_if_ready(std::time::Instant::now());
-                    let _ = run_webdav_sync_once(&handle, false, None);
-                    last_check = Some(std::time::Instant::now());
+                    match run_webdav_sync_once(&handle, false, None) {
+                        Ok((_, sync::SyncOutcome::BackoffSkipped)) => {
+                            // Keep debouncer & last_check intact; if skipped due to an
+                            // in-flight manual sync rather than cursor backoff, yield briefly.
+                            let has_backoff =
+                                lock_mutex(&sync_store.cursor).next_retry_after_ms.is_some();
+                            if !has_backoff {
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                            }
+                        }
+                        Ok(_) => {
+                            let _ = lock_mutex(&sync_store.debouncer)
+                                .take_if_ready(std::time::Instant::now());
+                            last_check = Some(std::time::Instant::now());
+                        }
+                        Err(_) => {
+                            let has_backoff =
+                                lock_mutex(&sync_store.cursor).next_retry_after_ms.is_some();
+                            if has_backoff {
+                                // Retry immediately when exponential backoff expires or recovery resets it.
+                                last_check = None;
+                            } else {
+                                let _ = lock_mutex(&sync_store.debouncer)
+                                    .take_if_ready(std::time::Instant::now());
+                                last_check = Some(std::time::Instant::now());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7699,6 +7834,12 @@ mod tests {
         // After >= 3s stable -> fires once and updates baseline.
         assert!(debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(13)));
         assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(20)));
+        // Offline -> back online on the same IP still triggers recovery after 3s debounce.
+        assert!(!debouncer.poll(None, t0 + Duration::from_secs(25)));
+        assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(30)));
+        assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(32)));
+        assert!(debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(33)));
+        assert!(!debouncer.poll(Some("v4:10.0.0.5".into()), t0 + Duration::from_secs(40)));
     }
 
     #[test]
@@ -8137,25 +8278,57 @@ rules:
 
         // Disabled, unconfigured, or conflicted -> parks with zero polling.
         assert_eq!(
-            plan_sync_wait(false, true, false, false, None, None, interval, now),
+            plan_sync_wait(false, true, false, false, None, None, None, interval, now),
             SyncWaitPlan::Park
         );
         assert_eq!(
-            plan_sync_wait(true, false, false, false, None, None, interval, now),
+            plan_sync_wait(true, false, false, false, None, None, None, interval, now),
             SyncWaitPlan::Park
         );
         assert_eq!(
-            plan_sync_wait(true, true, true, true, Some(Duration::ZERO), None, interval, now),
+            plan_sync_wait(true, true, true, true, None, Some(Duration::ZERO), None, interval, now),
             SyncWaitPlan::Park
+        );
+
+        // Active backoff sleeps for the remaining backoff duration instead of spinning
+        // or falling through to the full periodic interval.
+        assert_eq!(
+            plan_sync_wait(
+                true,
+                true,
+                false,
+                true,
+                Some(Duration::from_secs(30)),
+                Some(Duration::ZERO),
+                None,
+                interval,
+                now
+            ),
+            SyncWaitPlan::Wait(Duration::from_secs(30))
+        );
+        // Once backoff expires (or is reset to None), pending check runs immediately.
+        assert_eq!(
+            plan_sync_wait(
+                true,
+                true,
+                false,
+                true,
+                Some(Duration::ZERO),
+                None,
+                Some(now),
+                interval,
+                now
+            ),
+            SyncWaitPlan::RunNow
         );
 
         // Initial check or explicit check request runs immediately.
         assert_eq!(
-            plan_sync_wait(true, true, false, false, None, None, interval, now),
+            plan_sync_wait(true, true, false, false, None, None, None, interval, now),
             SyncWaitPlan::RunNow
         );
         assert_eq!(
-            plan_sync_wait(true, true, false, true, None, Some(now), interval, now),
+            plan_sync_wait(true, true, false, true, None, None, Some(now), interval, now),
             SyncWaitPlan::RunNow
         );
 
@@ -8166,6 +8339,7 @@ rules:
                 true,
                 false,
                 false,
+                None,
                 Some(Duration::from_secs(4)),
                 Some(now),
                 interval,
@@ -8180,6 +8354,7 @@ rules:
                 true,
                 false,
                 false,
+                None,
                 Some(Duration::ZERO),
                 Some(now),
                 interval,
@@ -8195,6 +8370,7 @@ rules:
                 false,
                 false,
                 None,
+                None,
                 Some(now),
                 interval,
                 now + Duration::from_secs(300)
@@ -8209,11 +8385,58 @@ rules:
                 false,
                 false,
                 None,
+                None,
                 Some(now),
                 interval,
                 now + Duration::from_secs(900)
             ),
             SyncWaitPlan::RunNow
+        );
+    }
+
+    #[test]
+    fn sync_store_reset_backoff_and_pre_sampled_wake_sequence_prevent_lost_wakeups() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_path = sync::cursor_path(dir.path());
+        let store = SyncStore {
+            cursor_path: cursor_path.clone(),
+            cursor: Mutex::new(sync::SyncCursor {
+                consecutive_failures: 3,
+                next_retry_after_ms: Some(9_999_999_999_999),
+                ..Default::default()
+            }),
+            debouncer: Mutex::new(sync::SyncDebouncer::new(sync::LOCAL_DEBOUNCE)),
+            syncing: AtomicBool::new(false),
+            check_requested: AtomicBool::new(false),
+            wake: (Mutex::new(0), std::sync::Condvar::new()),
+        };
+
+        // Pre-sample wake sequence BEFORE simulating a concurrent wake between inspection and wait.
+        let observed = *lock_mutex(&store.wake.0);
+        store.reset_backoff();
+        store.request_check();
+
+        // Cursor backoff cleared & persisted.
+        {
+            let cursor = lock_mutex(&store.cursor);
+            assert_eq!(cursor.next_retry_after_ms, None);
+            assert_eq!(cursor.consecutive_failures, 0);
+        }
+        let persisted = sync::read_cursor(&cursor_path);
+        assert_eq!(persisted.next_retry_after_ms, None);
+        assert_eq!(persisted.consecutive_failures, 0);
+        assert!(store.check_requested.load(Ordering::Acquire));
+
+        // Entering wait_timeout_while with pre-sampled `observed` returns immediately (not timed out).
+        let (lock, cvar) = &store.wake;
+        let guard = lock_mutex(lock);
+        let (_guard, wait_res) = cvar
+            .wait_timeout_while(guard, Duration::from_secs(5), |s| *s == observed)
+            .unwrap();
+        assert!(
+            !wait_res.timed_out(),
+            "concurrent wake_worker() between state check and wait must not be lost"
         );
     }
 
