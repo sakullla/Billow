@@ -88,6 +88,37 @@ watch(sourceOptions, (options) => {
 })
 const visible = computed(() => filterOverview(sections.value, query.value, sourceFilter.value))
 
+const activeLibraryOverrides = computed(() => {
+  if (store.customProfileActive.value) return []
+  const current = store.current.value
+  const boundSet = new Set(current?.override_ids ?? [])
+  const globals = store.overrideLibrary.value.filter(
+    (item) => item.enabled && item.global && !item.needs_script_confirmation,
+  )
+  const bound = (current?.override_ids ?? [])
+    .map((id) => store.overrideLibrary.value.find((item) => item.id === id))
+    .filter((item): item is NonNullable<typeof item> =>
+      Boolean(item && item.enabled && !item.global && !item.needs_script_confirmation && boundSet.has(item.id)),
+    )
+  return [...globals, ...bound]
+})
+
+const activeVisualRulesCount = computed(() => {
+  const activeId = snap.value.active_id
+  return store.visualRules.value.rules.filter(
+    (rule) =>
+      rule.enabled &&
+      (rule.scope.kind === 'global' || (activeId && rule.scope.kind === 'profile' && rule.scope.profile_id === activeId)),
+  ).length
+})
+
+const showPipelineSummary = computed(
+  () =>
+    activeLibraryOverrides.value.length > 0 ||
+    activeVisualRulesCount.value > 0 ||
+    store.visualRuleWarnings.value.length > 0,
+)
+
 const subtitle = computed(() =>
   (overview.value?.running ?? snap.value.kernel_running)
     ? tr('内核正在运行的配置：订阅内容、覆写与 Billow 设置合并后的结果，只读')
@@ -153,6 +184,24 @@ const yamlFindHint = computed(() => {
           class="cfg-sources"
           data-testid="config-sources"
         />
+        <div
+          v-if="showPipelineSummary"
+          class="cfg-pipeline-summary small"
+          data-testid="config-pipeline-summary"
+        >
+          <span v-if="activeLibraryOverrides.length > 0" class="tag sm">
+            <Icon name="layers" :size="12" />
+            {{ tr('覆写库 {0} 项', { 0: activeLibraryOverrides.length }) }}
+          </span>
+          <span v-if="activeVisualRulesCount > 0" class="tag accent sm">
+            <Icon name="route" :size="12" />
+            {{ tr('可视化规则 {0} 条', { 0: activeVisualRulesCount }) }}
+          </span>
+          <span v-if="store.visualRuleWarnings.value.length > 0" class="tag warn sm">
+            <Icon name="alert" :size="12" />
+            {{ tr('{0} 条规则目标缺失已跳过', { 0: store.visualRuleWarnings.value.length }) }}
+          </span>
+        </div>
         <p v-if="!visible.length" class="cfg-empty muted small">{{ tr('没有匹配的配置项') }}</p>
         <div class="cfg-overview" data-testid="config-overview">
           <component
@@ -222,3 +271,13 @@ const yamlFindHint = computed(() => {
     </template>
   </Modal>
 </template>
+
+<style scoped>
+.cfg-pipeline-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+</style>

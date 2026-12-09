@@ -6,6 +6,7 @@ import { createStore, STORE } from '../lib/store'
 import { CUSTOM_PROFILE_ID } from '../lib/types'
 import App from '../App.vue'
 import AppsView from '../views/AppsView.vue'
+import ConnectionsView from '../views/ConnectionsView.vue'
 import ProfilesView from '../views/ProfilesView.vue'
 import ResourcesView from '../views/ResourcesView.vue'
 import RulesView from '../views/RulesView.vue'
@@ -524,6 +525,11 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click(`[data-testid="edit-custom-node-${node.id}"]`)
     await waitDemo(120)
 
+    // AnyTLS now opens in the 9-protocol visual form and switches cleanly to CodeMirror YamlEditor
+    expect(find<HTMLInputElement>('[data-testid="custom-node-sni"]').value).toBe('edit.example.com')
+    await click('[data-testid="custom-node-edit-mode"] [data-value="yaml"]')
+    await waitDemo(120)
+
     const yamlWrap = find('[data-testid="custom-node-yaml-input"]')
     expect(yamlWrap.querySelector('[data-testid="yaml-editor"]')).not.toBeNull()
     expect(yamlWrap.querySelector('textarea.custom-yaml-textarea')).toBeNull()
@@ -775,10 +781,16 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(submittedLines.some((line) => line.startsWith('  ip-version:'))).toBe(false)
     saveSpy.mockRestore()
 
-    // 3. Non-SOCKS5/HTTP node hides quick form mode switcher
-    await finishDemo(store.importCustomNodes('anytls://pw@any.example.com:443#Pure-AnyTLS', { kind: 'direct' }))
-    const anyNode = store.customNodes.value.nodes.find((n) => n.name === 'Pure-AnyTLS')!
-    await click(`[data-testid="edit-custom-node-${anyNode.id}"]`)
+    // 3. Unsupported protocol (e.g. wireguard) hides visual form switcher; AnyTLS supports visual form
+    await finishDemo(store.saveCustomNode({
+      name: 'WG-Tunnel',
+      enabled: true,
+      note: '',
+      dialer: { kind: 'direct' },
+      raw_yaml: 'name: WG-Tunnel\ntype: wireguard\nserver: 198.51.100.9\nport: 51820\nip: 10.0.0.2/32\nprivate-key: abc\npublic-key: def',
+    }))
+    const wgNode = store.customNodes.value.nodes.find((n) => n.name === 'WG-Tunnel')!
+    await click(`[data-testid="edit-custom-node-${wgNode.id}"]`)
     expect(document.querySelector('[data-testid="custom-node-edit-mode"]')).toBeNull()
     await click('.modal-head .icon-btn')
 
@@ -1284,5 +1296,280 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(submittedLines).toContain('  path: /ws')
     expect(submittedLines.some((line) => line.startsWith('  ip-version:'))).toBe(false)
     saveSpy.mockRestore()
+  })
+
+  it('T7: edits VLESS Reality node via 9-protocol visual form while losslessly preserving extension YAML keys', async () => {
+    const { store } = await setupProfiles()
+    const vlessYaml = [
+      'name: VLESS-Reality-JP',
+      'type: vless',
+      'server: jp.example.com',
+      'port: 443',
+      'uuid: 11111111-1111-1111-1111-111111111111',
+      'flow: xtls-rprx-vision',
+      'tls: true',
+      'servername: www.microsoft.com',
+      'client-fingerprint: chrome',
+      'reality-opts:',
+      '  public-key: pubkey123',
+      '  short-id: abcd',
+      '  support-x25519mlkem768: true',
+      'tfo: true',
+      'smux:',
+      '  enabled: true',
+    ].join('\n')
+
+    await finishDemo(store.saveCustomNode({
+      name: 'VLESS-Reality-JP',
+      enabled: true,
+      note: '',
+      dialer: { kind: 'direct' },
+      raw_yaml: vlessYaml,
+    }))
+    // Preserve exact indented YAML (matching Rust backend output; demo stripDialerFromYaml trims indentation)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      custom_nodes: {
+        ...store.snapshot.value.custom_nodes,
+        nodes: store.snapshot.value.custom_nodes.nodes.map((n) =>
+          n.name === 'VLESS-Reality-JP' ? { ...n, raw_yaml: vlessYaml } : n,
+        ),
+      },
+    }
+    await flushPromises()
+    const node = store.customNodes.value.nodes[0]!
+    const saveSpy = vi.spyOn(store, 'saveCustomNode')
+    await click(`[data-testid="edit-custom-node-${node.id}"]`)
+
+    expect(find<HTMLInputElement>('[data-testid="custom-node-uuid"]').value).toBe('11111111-1111-1111-1111-111111111111')
+    expect(find<HTMLInputElement>('[data-testid="custom-node-sni"]').value).toBe('www.microsoft.com')
+    expect(find<HTMLInputElement>('[data-testid="custom-node-reality-public-key"]').value).toBe('pubkey123')
+    expect(find('[data-testid="custom-node-extra-keys-hint"]').textContent).toContain('3')
+
+    await setInput('[data-testid="custom-node-sni"]', 'cdn.microsoft.com')
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+
+    const submittedYaml = saveSpy.mock.calls.at(-1)?.[0]?.raw_yaml ?? ''
+    expect(submittedYaml).toContain('servername: cdn.microsoft.com')
+    expect(submittedYaml).toContain('public-key: pubkey123')
+    expect(submittedYaml).toContain('support-x25519mlkem768: true')
+    expect(submittedYaml).toContain('tfo: true')
+    expect(submittedYaml).toContain('smux:')
+    saveSpy.mockRestore()
+  })
+
+  it('T7: supports drag-and-drop & keyboard button reordering for Profiles and CustomNodes isolated from file drop', async () => {
+    const { store } = await setupProfiles()
+    expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p2', 'p3'])
+
+    // Move p1 down via accessible button -> persisted order becomes [p2, p1, p3]
+    await click('[data-testid="move-profile-down-p1"]')
+    await waitDemo()
+    expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p2', 'p1', 'p3'])
+    const cardsAfterMove = [...document.querySelectorAll<HTMLElement>('[data-profile]')].map((el) => el.dataset.profile)
+    expect(cardsAfterMove).toEqual(['p2', 'p1', 'p3'])
+
+    // Internal reorder drag on ProfilesView must NOT trigger file-drop banner
+    const pageEl = find('.page.profiles')
+    const p1Card = find('[data-profile="p1"]')
+    const dataStore: Record<string, string> = {}
+    const dt = {
+      types: ['application/x-billow-reorder'],
+      effectAllowed: 'move',
+      files: [],
+      setData: (k: string, v: string) => { dataStore[k] = v },
+      getData: (k: string) => dataStore[k] ?? '',
+    }
+    const dragStart = new Event('dragstart', { bubbles: true })
+    Object.defineProperty(dragStart, 'dataTransfer', { value: dt })
+    p1Card.dispatchEvent(dragStart)
+    const dragOver = new Event('dragover', { bubbles: true, cancelable: true })
+    Object.defineProperty(dragOver, 'dataTransfer', { value: dt })
+    pageEl.dispatchEvent(dragOver)
+    await flushPromises()
+    expect(document.querySelector('.drop-banner')).toBeNull()
+
+    // Drop p1 onto p2 restores [p1, p2, p3]
+    const p2Card = find('[data-profile="p2"]')
+    const dropEvt = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvt, 'dataTransfer', { value: dt })
+    p2Card.dispatchEvent(dropEvt)
+    await waitDemo()
+    expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p2', 'p3'])
+
+    // Custom nodes Up/Down reordering
+    await finishDemo(store.importCustomNodes(
+      ['socks5://1.1.1.1:1080#Node-1', 'socks5://2.2.2.2:1080#Node-2'].join('\n'),
+      { kind: 'direct' },
+    ))
+    const [n1, n2] = store.customNodes.value.nodes
+    await click(`[data-testid="move-custom-node-down-${n1!.id}"]`)
+    await waitDemo()
+    expect(store.customNodes.value.nodes.map((n) => n.id)).toEqual([n2!.id, n1!.id])
+  })
+
+  it('T7: manages OverrideLibraryModal local/remote overrides, remote JS SHA-256 confirmation, and profile binding', async () => {
+    const { store } = await setupProfiles()
+
+    await click('[data-testid="open-override-library"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(100)
+    expect(find('[data-testid="override-library-modal"]')).toBeTruthy()
+
+    // Create a local global YAML override
+    await click('[data-testid="add-local-override"]')
+    await setInput('[data-testid="override-item-name"]', 'Global DNS')
+    await click('[data-testid="override-item-save"]')
+    await waitDemo(100)
+    expect(store.overrideLibrary.value.some((o) => o.name === 'Global DNS' && o.global)).toBe(true)
+
+    // Create a remote JS override (non-global), fetch & confirm SHA-256 via preview
+    await click('[data-testid="add-remote-override"]')
+    await setInput('[data-testid="override-item-name"]', 'Remote Script')
+    await click('[data-testid="override-item-global"]')
+    await setInput('[data-testid="override-item-url"]', 'https://example.com/override-script.js')
+    await click('[data-testid="override-item-save"]')
+    await waitDemo(250)
+
+    const remoteItem = store.overrideLibrary.value.find((o) => o.name === 'Remote Script')!
+    expect(remoteItem).toBeTruthy()
+    expect(remoteItem.kind).toBe('script')
+    expect(remoteItem.needs_script_confirmation).toBe(true)
+
+    // Bind to current profile
+    await click(`[data-testid="override-bind-${remoteItem.id}"]`)
+    await waitDemo(100)
+    expect(store.snapshot.value.profiles[0]?.override_ids).toContain(remoteItem.id)
+
+    // Review & confirm remote JS script
+    await click(`[data-testid="override-review-script-${remoteItem.id}"]`)
+    await waitDemo(200)
+    expect(find('[data-testid="override-script-confirm-banner"]')).toBeTruthy()
+    expect(find('[data-testid="override-step-traces"]')).toBeTruthy()
+
+    await click('[data-testid="override-confirm-script-btn"]')
+    await waitDemo(250)
+    const confirmed = store.overrideLibrary.value.find((o) => o.id === remoteItem.id)!
+    expect(confirmed.needs_script_confirmation).toBe(false)
+  })
+
+  it('T7: supports VisualRulesModal offline in RulesView, validates CIDR, warns missing policy, and links from ConnectionsView', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await finishDemo(store.start())
+    expect(store.connected.value).toBe(false)
+
+    // Mount RulesView while disconnected -> VisualRulesModal must still be usable
+    const RulesHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(RulesView)
+      },
+    })
+    const rulesWrapper = mount(RulesHarness, { attachTo: document.body })
+    cleanups.push(() => {
+      rulesWrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    await click('[data-testid="open-visual-rules"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(100)
+    expect(find('[data-testid="visual-rules-modal"]')).toBeTruthy()
+
+    // Apply LAN preset template
+    await click('[data-testid="visual-rule-preset-lan-direct"]')
+    expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]').length).toBe(3)
+
+    // Invalid CIDR is rejected inline without closing modal
+    await click('[data-testid="visual-rule-type"]')
+    find<HTMLElement>('[role="option"][data-option-value="IP-CIDR"]').click()
+    await flushPromises()
+    await setInput('[data-testid="visual-rule-value"]', 'not-a-cidr')
+    await click('[data-testid="visual-rule-add"]')
+    expect(find('[data-testid="visual-rule-error"]').textContent).toContain('IP-CIDR')
+
+    // Valid DOMAIN-SUFFIX rule with missing policy target triggers warning
+    await click('[data-testid="visual-rule-type"]')
+    find<HTMLElement>('[role="option"][data-option-value="DOMAIN-SUFFIX"]').click()
+    await flushPromises()
+    await setInput('[data-testid="visual-rule-value"]', 'missing-target.example')
+    await click('[data-testid="visual-rule-policy"]')
+    find<HTMLElement>('[role="option"][data-option-value="__manual__"]').click()
+    await flushPromises()
+    await setInput('[data-testid="visual-rule-policy-manual"]', 'NonExistentGroup')
+    await click('[data-testid="visual-rule-add"]')
+    expect(find('[data-testid="visual-rules-missing-warning"]')).toBeTruthy()
+
+    // Save rules
+    await click('[data-testid="visual-rules-save"]')
+    await waitDemo(120)
+    expect(store.visualRules.value.rules.some((r) => r.value === 'missing-target.example')).toBe(true)
+
+    // ConnectionsView one-click add to visual rules
+    await Promise.all([store.connect(), waitDemo(700)])
+    await finishDemo(backend.state(true))
+    const ConnHarness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => h(ConnectionsView)
+      },
+    })
+    const connWrapper = mount(ConnHarness, { attachTo: document.body })
+    cleanups.push(() => connWrapper.unmount())
+    await waitDemo(200)
+
+    const firstRow = document.querySelector<HTMLElement>('[data-testid="connection-row"]')
+    expect(firstRow).not.toBeNull()
+    firstRow!.click()
+    await flushPromises()
+    const addVisualBtn = document.querySelector<HTMLButtonElement>('[data-testid^="add-visual-rule-"]')
+    expect(addVisualBtn).not.toBeNull()
+    const beforeCount = store.visualRules.value.rules.length
+    addVisualBtn!.click()
+    await waitDemo(120)
+    expect(store.visualRules.value.rules.length).toBe(beforeCount + 1)
+  })
+
+  it('T7: lists auto snapshots, renders line diff, and performs reversible rollback in SnapshotsModal', async () => {
+    const { store } = await setupProfiles()
+
+    // Trigger an automatic snapshot via saving visual rules
+    await finishDemo(store.addVisualRule({
+      id: '',
+      enabled: true,
+      scope: { kind: 'global' },
+      rule_type: 'DOMAIN-SUFFIX',
+      value: 'snap-test.example',
+      policy: 'DIRECT',
+      no_resolve: false,
+      note: '',
+    }))
+    expect(store.visualRules.value.rules.some((r) => r.value === 'snap-test.example')).toBe(true)
+
+    await click('[data-testid="open-snapshots"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(120)
+    expect(find('[data-testid="snapshots-modal"]')).toBeTruthy()
+
+    const firstSnap = document.querySelector<HTMLElement>('[data-snapshot-id]')
+    expect(firstSnap).not.toBeNull()
+    const snapId = firstSnap!.dataset.snapshotId!
+
+    // View diff against current state
+    await click(`[data-testid="snapshot-diff-${snapId}"]`)
+    await waitDemo(100)
+    expect(find('[data-testid="snapshot-diff-view"]').textContent).toContain('snap-test.example')
+
+    // Reversible rollback restores state before the rule was added and records a manual_rollback snapshot
+    const countBeforeRollback = document.querySelectorAll('[data-snapshot-id]').length
+    await click(`[data-testid="snapshot-rollback-${snapId}"]`)
+    await click('[data-testid="confirm-rollback-snapshot"]')
+    await waitDemo(150)
+
+    expect(store.visualRules.value.rules.some((r) => r.value === 'snap-test.example')).toBe(false)
+    expect(document.querySelectorAll('[data-snapshot-id]').length).toBeGreaterThanOrEqual(countBeforeRollback)
   })
 })

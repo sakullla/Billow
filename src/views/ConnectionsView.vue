@@ -28,7 +28,14 @@ import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
 import { overlayDepth, registerLayer } from '../lib/ui/focus'
 import { useVirtualList } from '../lib/ui/virtual'
-import type { ClosedConnectionRow, ConnectionRow } from '../lib/types'
+import {
+  VISUAL_RULE_TYPES,
+  visualRuleSupportsNoResolve,
+  type ClosedConnectionRow,
+  type ConnectionRow,
+  type VisualRule,
+  type VisualRuleType,
+} from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -1575,6 +1582,43 @@ async function copyRule(rule: string) {
   await store.copyText(rule, tr('已复制规则：{0}', { 0: rule }))
 }
 
+function parseGeneratedVisualRule(ruleText: string): VisualRule | null {
+  const parts = ruleText.split(',').map((part) => part.trim()).filter(Boolean)
+  if (parts.length < 3) return null
+  const rawType = parts[0]!.toUpperCase()
+  if (!(VISUAL_RULE_TYPES as readonly string[]).includes(rawType)) return null
+  const ruleType = rawType as VisualRuleType
+  const value = parts[1]!
+  const policy = parts[2]!
+  const noResolve =
+    visualRuleSupportsNoResolve(ruleType) &&
+    parts.slice(3).some((flag) => flag.toLowerCase() === 'no-resolve')
+  const activeId = snap.value.active_id
+  const scope =
+    activeId && !store.customProfileActive.value
+      ? ({ kind: 'profile', profile_id: activeId } as const)
+      : ({ kind: 'global' } as const)
+  return {
+    id: '',
+    enabled: true,
+    scope,
+    rule_type: ruleType,
+    value,
+    policy,
+    no_resolve: noResolve,
+    note: tr('来自连接详情'),
+  }
+}
+
+async function addRuleToVisualRules(ruleText: string) {
+  const parsed = parseGeneratedVisualRule(ruleText)
+  if (!parsed) {
+    store.toast(tr('无法识别该规则类型'), 'error')
+    return
+  }
+  await store.addVisualRule(parsed, true)
+}
+
 function writeRuleToOverride(rule: string) {
   const id = snap.value.active_id
   if (!id) {
@@ -2850,6 +2894,16 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
               <span class="tag sm">{{ item.label }}</span>
               <code class="mono ellipsis">{{ item.rule }}</code>
               <Icon name="copy" :size="13" class="muted" />
+            </button>
+            <button
+              type="button"
+              class="btn tonal sm conn-rule-write"
+              :disabled="Boolean(store.busy['visualRules:add'])"
+              :data-testid="`add-visual-rule-${item.id}`"
+              :title="tr('直接添加到可视化分流规则顶部')"
+              @click="addRuleToVisualRules(item.rule)"
+            >
+              <Icon name="plus" :size="12" />{{ tr('加入规则') }}
             </button>
             <button
               v-if="snap.active_id"

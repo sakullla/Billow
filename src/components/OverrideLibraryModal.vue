@@ -1,0 +1,1494 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, watch } from 'vue'
+import { formatRelative, hostOf } from '../lib/format'
+import { tr } from '../lib/i18n'
+import { computeLineDiff } from '../lib/lineDiff'
+import { useStore } from '../lib/store'
+import type {
+  OverrideItemView,
+  OverridePreview,
+  OverrideSourceKind,
+  SaveOverrideItemInput,
+} from '../lib/types'
+import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
+import Icon from './Icon.vue'
+import Modal from './Modal.vue'
+import Segmented from './Segmented.vue'
+import SelectField, { type SelectOption } from './SelectField.vue'
+import Toggle from './Toggle.vue'
+import YamlEditor from './YamlEditor.vue'
+
+const REORDER_MIME = 'application/x-billow-reorder'
+
+const props = defineProps<{
+  open: boolean
+  profileId?: string | null
+  compact?: boolean
+}>()
+
+const emit = defineEmits<{
+  close: []
+}>()
+
+const store = useStore()
+const isBusy = (key: string): boolean => Boolean(store.busy[key])
+const customProfileActive = computed(() => store.customProfileActive.value)
+const snap = computed(() => store.snapshot.value)
+const items = computed(() => store.overrideLibrary.value)
+const profiles = computed(() => snap.value.profiles)
+
+const selectedProfileId = ref<string>('')
+const targetProfile = computed(
+  () => profiles.value.find((p) => p.id === selectedProfileId.value) ?? null,
+)
+const profileOptions = computed<SelectOption[]>(() =>
+  profiles.value.map((p) => ({
+    value: p.id,
+    label: p.current ? `${p.name}（${tr('使用中')}）` : p.name,
+    hint: p.kind === 'local' ? tr('本地') : hostOf(p.source),
+  })),
+)
+
+const boundIds = computed<string[]>(() => {
+  const raw = targetProfile.value?.override_ids ?? []
+  const byId = new Map(items.value.map((item) => [item.id, item]))
+  return raw.filter((id) => {
+    const item = byId.get(id)
+    return Boolean(item && !item.global)
+  })
+})
+
+const boundItems = computed<OverrideItemView[]>(() => {
+  const byId = new Map(items.value.map((item) => [item.id, item]))
+  return boundIds.value.map((id) => byId.get(id)).filter((item): item is OverrideItemView => Boolean(item))
+})
+
+const INTERVALS = [
+  { value: 0, get label() { return tr('不自动更新') } },
+  { value: 6, get label() { return tr('每 6 小时') } },
+  { value: 12, get label() { return tr('每 12 小时') } },
+  { value: 24, get label() { return tr('每天') } },
+  { value: 72, get label() { return tr('每 3 天') } },
+  { value: 168, get label() { return tr('每周') } },
+]
+
+const SOURCE_OPTIONS = computed((): readonly { id: OverrideSourceKind; label: string }[] => [
+  { id: 'local', label: tr('本地内容') },
+  { id: 'remote', label: tr('远程 URL') },
+])
+
+const LANGUAGE_OPTIONS: readonly { id: OverrideLanguage; label: string }[] = [
+  { id: 'yaml', label: 'YAML' },
+  { id: 'javascript', label: 'JavaScript' },
+]
+
+const PREVIEW_MODE_OPTIONS = computed((): readonly { id: 'diff' | 'full'; label: string }[] => [
+  { id: 'diff', label: tr('差异') },
+  { id: 'full', label: tr('完整 YAML') },
+])
+
+interface ItemDraft {
+  id: string | null
+  name: string
+  source_kind: OverrideSourceKind
+  global: boolean
+  enabled: boolean
+  content: string
+  url: string
+  user_agent: string
+  interval_hours: number
+  language: OverrideLanguage
+}
+
+const editing = ref<ItemDraft | null>(null)
+const initialDraftSnapshot = ref('')
+const editorError = ref<string | null>(null)
+const discardOpen = ref(false)
+const deleting = ref<OverrideItemView | null>(null)
+
+const previewItem = ref<OverrideItemView | null>(null)
+const previewResult = ref<(OverridePreview & { error: string | null }) | null>(null)
+const previewBaseYaml = ref<string | null>(null)
+const previewMode = ref<'diff' | 'full'>('diff')
+const previewLoading = ref(false)
+const confirmingScript = ref(false)
+
+const draggingId = ref<string | null>(null)
+const dragOverId = ref<string | null>(null)
+const draggingBoundId = ref<string | null>(null)
+const dragOverBoundId = ref<string | null>(null)
+
+const previewDiff = computed(() => {
+  if (!previewResult.value || previewResult.value.error || previewBaseYaml.value == null) return null
+  return computeLineDiff(previewBaseYaml.value, previewResult.value.yaml)
+})
+
+const livePreviewItem = computed(() => {
+  if (!previewItem.value) return null
+  return items.value.find((item) => item.id === previewItem.value!.id) ?? previewItem.value
+})
+
+const knownNames = computed(() => {
+  const catalog = snap.value.node_catalog
+  return {
+    groups: catalog.map((group) => group.name),
+    proxies: [...new Set(catalog.flatMap((group) => group.nodes.map((node) => node.name)))],
+  }
+})
+
+function draftSnapshot(draft: ItemDraft | null): string {
+  if (!draft) return ''
+  return JSON.stringify({
+    id: draft.id,
+    name: draft.name,
+    source_kind: draft.source_kind,
+    global: draft.global,
+    enabled: draft.enabled,
+    content: draft.content,
+    url: draft.url,
+    user_agent: draft.user_agent,
+    interval_hours: draft.interval_hours,
+  })
+}
+
+const isEditorDirty = computed(
+  () => Boolean(editing.value) && draftSnapshot(editing.value) !== initialDraftSnapshot.value,
+)
+
+function shortHash(hex: string): string {
+  const clean = hex.trim()
+  if (clean.length <= 16) return clean
+  return `${clean.slice(0, 10)}…${clean.slice(-6)}`
+}
+
+function resetTargetProfile() {
+  const preferred = props.profileId && profiles.value.some((p) => p.id === props.profileId)
+    ? props.profileId
+    : store.current.value?.id ?? profiles.value[0]?.id ?? ''
+  selectedProfileId.value = preferred
+}
+
+watch(
+  () => [props.open, props.profileId] as const,
+  ([open]) => {
+    if (!open) {
+      discardOpen.value = false
+      deleting.value = null
+      draggingId.value = null
+      dragOverId.value = null
+      draggingBoundId.value = null
+      dragOverBoundId.value = null
+      return
+    }
+    editing.value = null
+    editorError.value = null
+    previewItem.value = null
+    previewResult.value = null
+    previewBaseYaml.value = null
+    resetTargetProfile()
+  },
+  { immediate: true },
+)
+
+watch(profiles, (list) => {
+  if (selectedProfileId.value && !list.some((p) => p.id === selectedProfileId.value)) {
+    resetTargetProfile()
+  }
+})
+
+function startCreate(sourceKind: OverrideSourceKind = 'local') {
+  editorError.value = null
+  previewItem.value = null
+  previewResult.value = null
+  const draft: ItemDraft = {
+    id: null,
+    name: '',
+    source_kind: sourceKind,
+    global: true,
+    enabled: true,
+    content: '',
+    url: '',
+    user_agent: '',
+    interval_hours: sourceKind === 'remote' ? 24 : 0,
+    language: 'yaml',
+  }
+  editing.value = draft
+  initialDraftSnapshot.value = draftSnapshot(draft)
+}
+
+function startEdit(item: OverrideItemView) {
+  editorError.value = null
+  previewItem.value = null
+  previewResult.value = null
+  const draft: ItemDraft = {
+    id: item.id,
+    name: item.name,
+    source_kind: item.source_kind,
+    global: item.global,
+    enabled: item.enabled,
+    content: item.content,
+    url: item.url,
+    user_agent: item.user_agent,
+    interval_hours: item.interval_hours,
+    language: overrideLanguage(item.content),
+  }
+  editing.value = draft
+  initialDraftSnapshot.value = draftSnapshot(draft)
+}
+
+function cancelEdit() {
+  if (isEditorDirty.value) {
+    discardOpen.value = true
+    return
+  }
+  editing.value = null
+  editorError.value = null
+}
+
+function beforeClose(): boolean {
+  if (store.busy['overrideLibrary:save']) return false
+  if (isEditorDirty.value) {
+    discardOpen.value = true
+    return false
+  }
+  return true
+}
+
+function requestClose() {
+  if (store.busy['overrideLibrary:save']) return
+  if (isEditorDirty.value) {
+    discardOpen.value = true
+    return
+  }
+  emit('close')
+}
+
+async function confirmDiscard() {
+  discardOpen.value = false
+  editing.value = null
+  editorError.value = null
+  await nextTick()
+}
+
+function chooseDraftLanguage(next: OverrideLanguage) {
+  const draft = editing.value
+  if (!draft || draft.language === next) return
+  draft.language = next
+  if (!draft.content.trim()) {
+    draft.content = next === 'javascript' ? scriptTemplate() : yamlTemplate()
+  }
+}
+
+function insertDraftTemplate() {
+  const draft = editing.value
+  if (!draft) return
+  draft.content = draft.language === 'javascript' ? scriptTemplate() : yamlTemplate()
+}
+
+function onDraftContentInput(value: string) {
+  if (!editing.value) return
+  editing.value.content = value
+  if (overrideLanguage(value) === 'javascript') {
+    editing.value.language = 'javascript'
+  }
+  editorError.value = null
+}
+
+async function saveDraft() {
+  const draft = editing.value
+  if (!draft || store.busy['overrideLibrary:save']) return
+  editorError.value = null
+
+  const name = draft.name.trim()
+  if (!name) {
+    editorError.value = tr('请填写覆写名称')
+    return
+  }
+  if (draft.source_kind === 'remote') {
+    const url = draft.url.trim()
+    if (!/^https?:\/\//i.test(url)) {
+      editorError.value = tr('远程覆写地址需要以 http:// 或 https:// 开头')
+      return
+    }
+  }
+
+  const input: SaveOverrideItemInput = {
+    id: draft.id,
+    name,
+    source_kind: draft.source_kind,
+    global: draft.global,
+    enabled: draft.enabled,
+    content: draft.content,
+    url: draft.source_kind === 'remote' ? draft.url.trim() : '',
+    user_agent: draft.source_kind === 'remote' ? draft.user_agent.trim() : '',
+    interval_hours: draft.source_kind === 'remote' ? draft.interval_hours : 0,
+  }
+
+  const result = await store.saveOverrideItem(input)
+  if (!result) {
+    editorError.value = store.lastRunError.value ?? tr('保存覆写失败')
+    return
+  }
+
+  const savedItem = draft.id
+    ? result.override_library.find((item) => item.id === draft.id)
+    : result.override_library[result.override_library.length - 1]
+  editing.value = null
+  editorError.value = null
+
+  // For newly created remote overrides with empty cache, fetch immediately so user sees status.
+  if (savedItem && savedItem.source_kind === 'remote' && !savedItem.content.trim()) {
+    await store.refreshOverrideItem(savedItem.id)
+  }
+}
+
+async function toggleItemEnabled(item: OverrideItemView, enabled: boolean) {
+  if (enabled && item.needs_script_confirmation) {
+    await openPreview(item, true)
+    return
+  }
+  await store.setOverrideItemEnabled(item.id, enabled)
+}
+
+function isBoundToTarget(itemId: string): boolean {
+  return boundIds.value.includes(itemId)
+}
+
+async function toggleBindItem(item: OverrideItemView) {
+  const profile = targetProfile.value
+  if (!profile || item.global) return
+  const current = boundIds.value
+  const next = current.includes(item.id)
+    ? current.filter((id) => id !== item.id)
+    : [...current, item.id]
+  await store.setProfileOverrides(profile.id, next)
+}
+
+async function moveLibraryItem(index: number, delta: -1 | 1) {
+  const list = items.value
+  const nextIndex = index + delta
+  if (nextIndex < 0 || nextIndex >= list.length) return
+  const ids = list.map((item) => item.id)
+  const [moved] = ids.splice(index, 1)
+  ids.splice(nextIndex, 0, moved!)
+  await store.reorderOverrideItems(ids)
+}
+
+async function moveBoundItem(index: number, delta: -1 | 1) {
+  const profile = targetProfile.value
+  if (!profile) return
+  const ids = [...boundIds.value]
+  const nextIndex = index + delta
+  if (nextIndex < 0 || nextIndex >= ids.length) return
+  const [moved] = ids.splice(index, 1)
+  ids.splice(nextIndex, 0, moved!)
+  await store.setProfileOverrides(profile.id, ids)
+}
+
+function onLibraryDragStart(event: DragEvent, id: string) {
+  draggingId.value = id
+  event.dataTransfer?.setData(REORDER_MIME, `override-item:${id}`)
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+function onLibraryDragOver(event: DragEvent, targetId: string) {
+  if (!draggingId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
+  event.preventDefault()
+  dragOverId.value = targetId
+}
+
+async function onLibraryDrop(event: DragEvent, targetId: string) {
+  event.preventDefault()
+  const payload = event.dataTransfer?.getData(REORDER_MIME) || ''
+  const sourceId = draggingId.value || (payload.startsWith('override-item:') ? payload.slice('override-item:'.length) : '')
+  draggingId.value = null
+  dragOverId.value = null
+  if (!sourceId || sourceId === targetId) return
+  const ids = items.value.map((item) => item.id)
+  const from = ids.indexOf(sourceId)
+  const to = ids.indexOf(targetId)
+  if (from < 0 || to < 0) return
+  const [moved] = ids.splice(from, 1)
+  ids.splice(to, 0, moved!)
+  await store.reorderOverrideItems(ids)
+}
+
+function onLibraryDragEnd() {
+  draggingId.value = null
+  dragOverId.value = null
+}
+
+function onBoundDragStart(event: DragEvent, id: string) {
+  draggingBoundId.value = id
+  event.dataTransfer?.setData(REORDER_MIME, `profile-override:${id}`)
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+function onBoundDragOver(event: DragEvent, targetId: string) {
+  if (!draggingBoundId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
+  event.preventDefault()
+  dragOverBoundId.value = targetId
+}
+
+async function onBoundDrop(event: DragEvent, targetId: string) {
+  event.preventDefault()
+  const payload = event.dataTransfer?.getData(REORDER_MIME) || ''
+  const sourceId =
+    draggingBoundId.value || (payload.startsWith('profile-override:') ? payload.slice('profile-override:'.length) : '')
+  draggingBoundId.value = null
+  dragOverBoundId.value = null
+  const profile = targetProfile.value
+  if (!profile || !sourceId || sourceId === targetId) return
+  const ids = [...boundIds.value]
+  const from = ids.indexOf(sourceId)
+  const to = ids.indexOf(targetId)
+  if (from < 0 || to < 0) return
+  const [moved] = ids.splice(from, 1)
+  ids.splice(to, 0, moved!)
+  await store.setProfileOverrides(profile.id, ids)
+}
+
+function onBoundDragEnd() {
+  draggingBoundId.value = null
+  dragOverBoundId.value = null
+}
+
+async function refreshRemote(item: OverrideItemView) {
+  await store.refreshOverrideItem(item.id)
+  if (previewItem.value?.id === item.id) {
+    const refreshed = items.value.find((entry) => entry.id === item.id)
+    if (refreshed) {
+      await openPreview(refreshed, refreshed.needs_script_confirmation)
+    }
+  }
+}
+
+async function openPreview(item: OverrideItemView, allowUnconfirmed = false) {
+  previewItem.value = item
+  previewResult.value = null
+  previewBaseYaml.value = null
+  previewMode.value = 'diff'
+  const profile = targetProfile.value
+  if (!profile) {
+    previewResult.value = {
+      yaml: item.content,
+      logs: [],
+      steps: [],
+      error: null,
+    }
+    previewMode.value = 'full'
+    return
+  }
+  previewLoading.value = true
+  try {
+    const [result, base] = await Promise.all([
+      store.previewOverrideItem(profile.id, item.id, allowUnconfirmed || item.needs_script_confirmation),
+      store.backend.content(profile.id).catch(() => null),
+    ])
+    previewBaseYaml.value = base
+    previewResult.value = { ...result, error: null }
+    if (base == null) previewMode.value = 'full'
+  } catch (error) {
+    previewResult.value = {
+      yaml: '',
+      logs: [],
+      steps: [],
+      error: error instanceof Error ? error.message : String(error),
+    }
+  } finally {
+    previewLoading.value = false
+  }
+}
+
+async function confirmRemoteScript() {
+  const item = livePreviewItem.value
+  if (!item || !item.needs_script_confirmation || confirmingScript.value) return
+  confirmingScript.value = true
+  try {
+    const res = await store.confirmOverrideScript(item.id, item.content_sha256)
+    if (res) {
+      const updated = res.override_library.find((entry) => entry.id === item.id)
+      if (updated) {
+        if (!updated.enabled) {
+          await store.setOverrideItemEnabled(updated.id, true)
+        }
+        await openPreview(updated, false)
+      }
+    }
+  } finally {
+    confirmingScript.value = false
+  }
+}
+
+async function confirmDelete() {
+  const target = deleting.value
+  if (!target) return
+  const res = await store.deleteOverrideItem(target.id)
+  if (res) {
+    if (previewItem.value?.id === target.id) {
+      previewItem.value = null
+      previewResult.value = null
+    }
+    deleting.value = null
+  }
+}
+
+async function copyPreviewYaml() {
+  if (!previewResult.value?.yaml) return
+  await store.copyText(previewResult.value.yaml, tr('已复制预览结果'))
+}
+</script>
+
+<template>
+  <Modal
+    :open="open"
+    wide
+    :title="editing ? (editing.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库')"
+    :subtitle="editing
+      ? tr('支持 YAML 深度合并或沙盒 JavaScript main(config, profileName) 脚本')
+      : tr('按序链式叠加：原配置 → 全局覆写 → 当前配置关联覆写 → 单配置覆写 → 可视化规则')"
+    :before-close="beforeClose"
+    @close="emit('close')"
+  >
+    <div class="ov-lib" data-testid="override-library-modal">
+      <!-- Editor Sub-view -->
+      <form
+        v-if="editing"
+        id="override-item-form"
+        class="stack"
+        novalidate
+        data-testid="override-item-editor"
+        @submit.prevent="saveDraft"
+      >
+        <div class="ov-edit-top">
+          <label class="field grow">
+            <span>{{ tr('名称') }}</span>
+            <input
+              v-model="editing.name"
+              type="text"
+              maxlength="80"
+              :placeholder="tr('例如：全局 DNS 优化 / 公司分流脚本')"
+              data-testid="override-item-name"
+              @input="editorError = null"
+            />
+          </label>
+          <div class="field">
+            <span>{{ tr('来源') }}</span>
+            <Segmented
+              :model-value="editing.source_kind"
+              :options="SOURCE_OPTIONS"
+              size="sm"
+              :label="tr('覆写来源')"
+              data-testid="override-item-source"
+              @update:model-value="(val) => { editing!.source_kind = val === 'remote' ? 'remote' : 'local'; editorError = null }"
+            />
+          </div>
+        </div>
+
+        <div class="ov-edit-switches">
+          <div class="ov-switch-item">
+            <Toggle
+              v-model="editing.global"
+              :label="tr('全局生效')"
+              data-testid="override-item-global"
+            />
+            <div>
+              <strong class="small">{{ tr('全局生效') }}</strong>
+              <p class="muted small">{{ tr('开启后自动作用于全部订阅配置；关闭后由各配置按需勾选关联') }}</p>
+            </div>
+          </div>
+          <div class="ov-switch-item">
+            <Toggle
+              v-model="editing.enabled"
+              :label="tr('启用')"
+              data-testid="override-item-enabled"
+            />
+            <div>
+              <strong class="small">{{ tr('启用') }}</strong>
+              <p class="muted small">{{ tr('停用时保留条目，不参与配置叠加') }}</p>
+            </div>
+          </div>
+        </div>
+
+        <template v-if="editing.source_kind === 'remote'">
+          <label class="field">
+            <span>{{ tr('远程覆写 URL') }}</span>
+            <input
+              v-model="editing.url"
+              type="url"
+              spellcheck="false"
+              placeholder="https://example.com/override.yaml"
+              data-testid="override-item-url"
+              @input="editorError = null"
+            />
+            <span class="muted small">{{ tr('支持远程 YAML 或 JavaScript 文件；远程 JS 脚本首次启用或变更后需预览确认才会执行。') }}</span>
+          </label>
+          <div class="ov-remote-grid">
+            <div class="field">
+              <span>{{ tr('定时刷新') }}</span>
+              <SelectField
+                :model-value="editing.interval_hours"
+                :options="INTERVALS"
+                :sheet="compact"
+                :label="tr('定时刷新')"
+                class="field-select"
+                data-testid="override-item-interval"
+                @update:model-value="(val) => { editing!.interval_hours = Number(val) }"
+              />
+            </div>
+            <label class="field">
+              <span>{{ tr('自定义 User-Agent（可选）') }}</span>
+              <input
+                v-model="editing.user_agent"
+                type="text"
+                maxlength="256"
+                spellcheck="false"
+                :placeholder="tr('留空使用默认 User-Agent')"
+                data-testid="override-item-ua"
+              />
+            </label>
+          </div>
+          <div v-if="editing.content.trim()" class="field">
+            <span>{{ tr('当前已缓存内容（只读）') }}</span>
+            <YamlEditor
+              class="editor ov-editor-box readonly"
+              :model-value="editing.content"
+              :language="editing.language"
+              readonly
+              :label="tr('远程覆写缓存内容')"
+            />
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="override-bar">
+            <Segmented
+              :model-value="editing.language"
+              :options="LANGUAGE_OPTIONS"
+              size="sm"
+              :label="tr('覆写类型')"
+              data-testid="override-item-language"
+              @update:model-value="chooseDraftLanguage"
+            />
+            <button
+              v-if="!editing.content.trim()"
+              type="button"
+              class="btn ghost sm"
+              data-testid="override-item-template"
+              @click="insertDraftTemplate"
+            >
+              <Icon name="plus" :size="14" />{{ tr('插入示例') }}
+            </button>
+          </div>
+          <div data-testid="override-item-content-wrap">
+            <YamlEditor
+              class="editor ov-editor-box"
+              :model-value="editing.content"
+              :names="knownNames"
+              override
+              :language="editing.language"
+              :label="tr('覆写内容')"
+              :placeholder="editing.language === 'yaml'
+                ? tr('# 示例：\n+rules:\n  - DOMAIN-SUFFIX,corp.example,DIRECT')
+                : '// function main(config, profileName) { return config }'"
+              @update:model-value="onDraftContentInput"
+              @save="saveDraft"
+            />
+          </div>
+        </template>
+
+        <p v-if="editorError" class="field-error small" role="alert" data-testid="override-item-error">
+          <Icon name="alert" :size="13" /> {{ editorError }}
+        </p>
+      </form>
+
+      <!-- Main Library View -->
+      <div v-else class="stack">
+        <div class="ov-toolbar">
+          <div v-if="profiles.length > 0" class="ov-profile-picker grow min0">
+            <span class="small muted">{{ tr('关联与预览配置') }}</span>
+            <SelectField
+              :model-value="selectedProfileId"
+              :options="profileOptions"
+              :sheet="compact"
+              size="sm"
+              :label="tr('目标配置')"
+              class="ov-profile-select"
+              data-testid="override-target-profile"
+              @update:model-value="(val) => { selectedProfileId = String(val) }"
+            />
+          </div>
+          <div v-else class="muted small grow">
+            {{ tr('纯自建节点模式暂不应用订阅覆写库条目（仅应用全局可视化分流规则）') }}
+          </div>
+          <div class="ov-toolbar-actions">
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-testid="add-remote-override"
+              @click="startCreate('remote')"
+            >
+              <Icon name="link" :size="14" />{{ tr('添加远程覆写') }}
+            </button>
+            <button
+              type="button"
+              class="btn primary sm"
+              data-testid="add-local-override"
+              @click="startCreate('local')"
+            >
+              <Icon name="plus" :size="14" />{{ tr('新建本地覆写') }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="customProfileActive"
+          class="banner small"
+          role="status"
+          data-testid="override-custom-scope-note"
+        >
+          <Icon name="info" :size="14" />
+          <span>{{ tr('当前正在使用纯自建节点模式，订阅覆写库仅对订阅/本地 YAML 配置生效。') }}</span>
+        </div>
+
+        <!-- Per-profile bound override execution order -->
+        <section
+          v-if="targetProfile && boundItems.length > 0"
+          class="ov-bound-card stack-xs"
+          data-testid="override-bound-order"
+        >
+          <header class="ov-bound-head">
+            <strong class="small">{{ tr('「{0}」关联覆写执行顺序', { 0: targetProfile.name }) }}</strong>
+            <span class="muted small">{{ tr('在全局覆写之后按序叠加') }}</span>
+          </header>
+          <ul class="ov-bound-list">
+            <li
+              v-for="(item, idx) in boundItems"
+              :key="item.id"
+              class="ov-bound-row"
+              :class="{ 'drag-over': dragOverBoundId === item.id, disabled: !item.enabled }"
+              draggable="true"
+              :data-testid="`bound-override-${item.id}`"
+              @dragstart="onBoundDragStart($event, item.id)"
+              @dragover="onBoundDragOver($event, item.id)"
+              @drop="onBoundDrop($event, item.id)"
+              @dragend="onBoundDragEnd"
+            >
+              <span class="ov-order-num mono muted">{{ idx + 1 }}</span>
+              <span class="ellipsis grow small">{{ item.name }}</span>
+              <span class="tag sm">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
+              <button
+                type="button"
+                class="icon-btn xs"
+                :disabled="idx === 0 || isBusy(`overrideLibrary:bind:${targetProfile.id}`)"
+                :aria-label="tr('上移 {0}', { 0: item.name })"
+                :title="tr('上移')"
+                :data-testid="`bound-override-up-${item.id}`"
+                @click="moveBoundItem(idx, -1)"
+              >
+                <Icon name="up" :size="12" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn xs"
+                :disabled="idx === boundItems.length - 1 || isBusy(`overrideLibrary:bind:${targetProfile.id}`)"
+                :aria-label="tr('下移 {0}', { 0: item.name })"
+                :title="tr('下移')"
+                :data-testid="`bound-override-down-${item.id}`"
+                @click="moveBoundItem(idx, 1)"
+              >
+                <Icon name="down" :size="12" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn xs"
+                :aria-label="tr('取消关联 {0}', { 0: item.name })"
+                :title="tr('取消关联')"
+                :data-testid="`bound-override-remove-${item.id}`"
+                @click="toggleBindItem(item)"
+              >
+                <Icon name="x" :size="12" />
+              </button>
+            </li>
+          </ul>
+        </section>
+
+        <!-- Library Items List -->
+        <div v-if="!items.length" class="ov-empty" data-testid="override-library-empty">
+          <Icon name="layers" :size="24" class="muted" />
+          <strong>{{ tr('覆写库为空') }}</strong>
+          <p class="muted small">{{ tr('创建可复用的 YAML 或 JavaScript 覆写，设为全局或按配置按序叠加。') }}</p>
+        </div>
+
+        <ul v-else class="ov-list" data-testid="override-library-list">
+          <li
+            v-for="(item, index) in items"
+            :key="item.id"
+            class="ov-card"
+            :class="{
+              disabled: !item.enabled,
+              'needs-confirm': item.needs_script_confirmation,
+              'has-error': Boolean(item.failure),
+              'drag-over': dragOverId === item.id,
+            }"
+            draggable="true"
+            :data-override-id="item.id"
+            :data-testid="`override-item-${item.id}`"
+            @dragstart="onLibraryDragStart($event, item.id)"
+            @dragover="onLibraryDragOver($event, item.id)"
+            @drop="onLibraryDrop($event, item.id)"
+            @dragend="onLibraryDragEnd"
+          >
+            <div class="ov-card-top">
+              <div class="ov-card-main grow min0">
+                <div class="ov-card-title-row">
+                  <strong class="ellipsis" :title="item.name">{{ item.name }}</strong>
+                  <span class="tag sm" :class="item.global ? 'accent' : ''">
+                    {{ item.global ? tr('全局') : tr('按配置') }}
+                  </span>
+                  <span class="tag sm">{{ item.source_kind === 'remote' ? tr('远程') : tr('本地') }}</span>
+                  <span class="tag sm mono">{{ item.kind === 'script' ? 'JS' : 'YAML' }}</span>
+                  <span
+                    v-if="item.needs_script_confirmation"
+                    class="tag warn sm"
+                    :data-testid="`override-unconfirmed-${item.id}`"
+                  >
+                    {{ tr('待确认脚本') }}
+                  </span>
+                </div>
+                <div class="ov-card-meta small muted">
+                  <span v-if="item.source_kind === 'remote' && item.url" class="ellipsis mono" :title="item.url">
+                    {{ item.url }}
+                  </span>
+                  <span v-if="item.updated_ms">
+                    {{ tr('更新于 {0}', { 0: formatRelative(item.updated_ms) }) }}
+                  </span>
+                  <span v-if="item.source_kind === 'remote' && item.interval_hours > 0">
+                    {{ tr('每 {0} 小时', { 0: item.interval_hours }) }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="ov-card-actions">
+                <button
+                  v-if="items.length > 1"
+                  type="button"
+                  class="icon-btn xs"
+                  :disabled="index === 0 || isBusy('overrideLibrary:reorder')"
+                  :aria-label="tr('上移 {0}', { 0: item.name })"
+                  :title="tr('上移')"
+                  :data-testid="`override-up-${item.id}`"
+                  @click="moveLibraryItem(index, -1)"
+                >
+                  <Icon name="up" :size="13" />
+                </button>
+                <button
+                  v-if="items.length > 1"
+                  type="button"
+                  class="icon-btn xs"
+                  :disabled="index === items.length - 1 || isBusy('overrideLibrary:reorder')"
+                  :aria-label="tr('下移 {0}', { 0: item.name })"
+                  :title="tr('下移')"
+                  :data-testid="`override-down-${item.id}`"
+                  @click="moveLibraryItem(index, 1)"
+                >
+                  <Icon name="down" :size="13" />
+                </button>
+                <Toggle
+                  :model-value="item.enabled"
+                  :busy="isBusy(`overrideLibrary:toggle:${item.id}`)"
+                  :label="item.name"
+                  :data-testid="`override-toggle-${item.id}`"
+                  @update:model-value="(val) => toggleItemEnabled(item, val)"
+                />
+              </div>
+            </div>
+
+            <p v-if="item.failure" class="field-error small ov-card-alert" role="alert" :data-testid="`override-failure-${item.id}`">
+              <Icon name="alert" :size="13" />
+              <span>{{ item.failure }}</span>
+            </p>
+
+            <div class="ov-card-foot">
+              <button
+                v-if="!item.global && targetProfile"
+                type="button"
+                class="chip-btn"
+                :class="{ active: isBoundToTarget(item.id) }"
+                :disabled="isBusy(`overrideLibrary:bind:${targetProfile.id}`)"
+                :data-testid="`override-bind-${item.id}`"
+                @click="toggleBindItem(item)"
+              >
+                <Icon :name="isBoundToTarget(item.id) ? 'check' : 'plus'" :size="12" />
+                {{ isBoundToTarget(item.id) ? tr('已关联当前配置') : tr('关联当前配置') }}
+              </button>
+
+              <button
+                v-if="item.needs_script_confirmation"
+                type="button"
+                class="btn tonal sm"
+                :data-testid="`override-review-script-${item.id}`"
+                @click="openPreview(item, true)"
+              >
+                <Icon name="shield" :size="13" />{{ tr('预览并确认脚本') }}
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn ghost sm"
+                :data-testid="`override-preview-${item.id}`"
+                @click="openPreview(item, false)"
+              >
+                <Icon name="play" :size="13" />{{ tr('预览') }}
+              </button>
+
+              <button
+                v-if="item.source_kind === 'remote'"
+                type="button"
+                class="btn ghost sm"
+                :disabled="isBusy(`overrideLibrary:refresh:${item.id}`)"
+                :data-testid="`override-refresh-${item.id}`"
+                @click="refreshRemote(item)"
+              >
+                <span v-if="isBusy(`overrideLibrary:refresh:${item.id}`)" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="refresh" :size="13" />
+                {{ tr('刷新') }}
+              </button>
+
+              <span class="grow" />
+
+              <button
+                type="button"
+                class="icon-btn sm"
+                :title="tr('编辑')"
+                :aria-label="tr('编辑 {0}', { 0: item.name })"
+                :data-testid="`override-edit-${item.id}`"
+                @click="startEdit(item)"
+              >
+                <Icon name="edit" :size="14" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn sm danger"
+                :title="tr('删除')"
+                :aria-label="tr('删除 {0}', { 0: item.name })"
+                :data-testid="`override-delete-${item.id}`"
+                @click="deleting = item"
+              >
+                <Icon name="trash" :size="14" />
+              </button>
+            </div>
+          </li>
+        </ul>
+
+        <!-- Preview & Remote JS Confirmation Panel -->
+        <section
+          v-if="livePreviewItem"
+          class="override-preview ov-preview-panel"
+          data-testid="override-item-preview-panel"
+          aria-live="polite"
+        >
+          <header>
+            <strong class="small">{{ tr('预览 · {0}', { 0: livePreviewItem.name }) }}</strong>
+            <span class="tag sm mono">{{ livePreviewItem.kind === 'script' ? 'JavaScript' : 'YAML' }}</span>
+            <span
+              v-if="livePreviewItem.content_sha256"
+              class="muted small mono"
+              :title="`SHA-256: ${livePreviewItem.content_sha256}`"
+              data-testid="override-preview-sha"
+            >
+              SHA-256: {{ shortHash(livePreviewItem.content_sha256) }}
+            </span>
+            <span class="grow" />
+            <Segmented
+              v-if="previewResult && !previewResult.error && previewBaseYaml != null"
+              v-model="previewMode"
+              :options="PREVIEW_MODE_OPTIONS"
+              size="sm"
+              :label="tr('预览视图')"
+              data-testid="override-item-preview-mode"
+            />
+            <button
+              v-if="previewResult?.yaml"
+              type="button"
+              class="btn ghost xs"
+              @click="copyPreviewYaml"
+            >
+              <Icon name="copy" :size="13" />{{ tr('复制') }}
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              :aria-label="tr('关闭预览')"
+              @click="previewItem = null; previewResult = null"
+            >
+              <Icon name="x" :size="14" />
+            </button>
+          </header>
+
+          <div
+            v-if="livePreviewItem.needs_script_confirmation"
+            class="banner warn small ov-script-confirm-banner"
+            role="status"
+            data-testid="override-script-confirm-banner"
+          >
+            <Icon name="shield" :size="15" />
+            <div class="grow stack-xs">
+              <strong>{{ tr('远程 JavaScript 脚本需手动确认后才会执行') }}</strong>
+              <span v-if="livePreviewItem.url" class="mono ellipsis">{{ tr('来源地址：') }}{{ livePreviewItem.url }}</span>
+              <span class="muted">{{ tr('确认将绑定当前内容 SHA-256 摘要；若远程脚本后续变更，将再次要求确认。') }}</span>
+            </div>
+            <button
+              type="button"
+              class="btn primary sm"
+              :disabled="confirmingScript"
+              data-testid="override-confirm-script-btn"
+              @click="confirmRemoteScript"
+            >
+              <span v-if="confirmingScript" class="spinner xs" aria-hidden="true" />
+              {{ tr('确认执行此脚本') }}
+            </button>
+          </div>
+
+          <div v-if="previewLoading" class="ov-preview-loading muted small">
+            <span class="spinner xs" /> {{ tr('正在生成预览…') }}
+          </div>
+          <template v-else-if="previewResult">
+            <p v-if="previewResult.error" class="field-error small" role="alert" data-testid="override-item-preview-error">
+              <Icon name="alert" :size="13" /> {{ previewResult.error }}
+            </p>
+
+            <!-- Per-step trace -->
+            <ul v-if="previewResult.steps?.length" class="ov-steps-list" data-testid="override-step-traces">
+              <li v-for="(step, idx) in previewResult.steps" :key="`${step.source_id}-${idx}`" class="ov-step-item small">
+                <div class="ov-step-head">
+                  <strong>{{ step.name }}</strong>
+                  <span class="tag sm mono">{{ step.kind }}</span>
+                  <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
+                  <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
+                </div>
+                <ol v-if="step.logs.length" class="override-logs mono small">
+                  <li v-for="(line, lIdx) in step.logs" :key="lIdx">{{ line }}</li>
+                </ol>
+              </li>
+            </ul>
+
+            <ol v-else-if="previewResult.logs.length" class="override-logs mono small" :aria-label="tr('脚本输出')">
+              <li v-for="(line, idx) in previewResult.logs" :key="idx">{{ line }}</li>
+            </ol>
+
+            <template v-if="!previewResult.error">
+              <div v-if="previewMode === 'diff' && previewDiff" class="override-diff" data-testid="override-item-preview-diff">
+                <div v-if="!previewDiff.lines.length" class="override-diff-empty muted small">
+                  {{ tr('合并结果与原配置一致，没有行级变更。') }}
+                </div>
+                <template v-else>
+                  <div class="override-diff-stats small mono">
+                    <span class="diff-stat-add">+{{ previewDiff.added }}</span>
+                    <span class="diff-stat-del">-{{ previewDiff.removed }}</span>
+                  </div>
+                  <pre class="override-diff-lines mono small"><div
+                    v-for="(line, idx) in previewDiff.lines"
+                    :key="idx"
+                    class="diff-line"
+                    :class="line.kind"
+                  ><span class="diff-sign" aria-hidden="true">{{ line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'hunk' ? '⋮' : ' ' }}</span><span class="diff-text">{{ line.text }}</span></div></pre>
+                  <p v-if="previewDiff.truncated" class="muted small override-diff-truncated">
+                    {{ tr('差异较长，已截断显示；可切换至「完整 YAML」查看全部内容。') }}
+                  </p>
+                </template>
+              </div>
+              <YamlEditor
+                v-else
+                class="editor preview-editor readonly"
+                :model-value="previewResult.yaml"
+                readonly
+                :label="tr('合并结果')"
+              />
+            </template>
+          </template>
+        </section>
+      </div>
+    </div>
+
+    <template #footer>
+      <template v-if="editing">
+        <button type="button" class="btn ghost" @click="cancelEdit">{{ tr('返回列表') }}</button>
+        <span class="grow" />
+        <button
+          type="submit"
+          form="override-item-form"
+          class="btn primary"
+          :disabled="isBusy('overrideLibrary:save')"
+          data-testid="override-item-save"
+          @click.prevent="saveDraft"
+        >
+          <span v-if="isBusy('overrideLibrary:save')" class="spinner xs" aria-hidden="true" />
+          {{ tr('保存') }}
+        </button>
+      </template>
+      <template v-else>
+        <span class="muted small grow">
+          {{ tr('共 {0} 份覆写条目', { 0: items.length }) }}
+        </span>
+        <button type="button" class="btn primary" @click="requestClose">{{ tr('完成') }}</button>
+      </template>
+    </template>
+  </Modal>
+
+  <Modal :open="discardOpen" :title="tr('放弃未保存的修改？')" @close="discardOpen = false">
+    <p>{{ tr('关闭后，这次对覆写条目的编辑不会保存。') }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="discardOpen = false">{{ tr('继续编辑') }}</button>
+      <button type="button" class="btn danger" data-testid="discard-override-item" @click="confirmDiscard">{{ tr('放弃修改') }}</button>
+    </template>
+  </Modal>
+
+  <Modal :open="Boolean(deleting)" :title="tr('删除覆写条目')" @close="deleting = null">
+    <p v-if="deleting">
+      {{ tr('确定删除覆写「{0}」？同时会从所有关联配置中移除。', { 0: deleting.name }) }}
+    </p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="deleting = null">{{ tr('取消') }}</button>
+      <button
+        type="button"
+        class="btn danger"
+        data-testid="confirm-delete-override-item"
+        @click="confirmDelete"
+      >
+        {{ tr('删除') }}
+      </button>
+    </template>
+  </Modal>
+</template>
+
+<style scoped>
+.ov-lib {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ov-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ov-profile-picker {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-profile-select {
+  min-width: 170px;
+  max-width: 280px;
+}
+
+.ov-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ov-bound-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 38%, var(--surface));
+}
+
+.ov-bound-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ov-bound-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-bound-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: grab;
+}
+
+.ov-bound-row.disabled {
+  opacity: 0.65;
+}
+
+.ov-bound-row.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+.ov-order-num {
+  width: 20px;
+  text-align: center;
+  font-size: 12px;
+  flex: none;
+}
+
+.ov-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  padding: 28px 16px;
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border);
+  background: var(--sunken);
+}
+
+.ov-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ov-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: grab;
+}
+
+.ov-card.disabled {
+  opacity: 0.72;
+}
+
+.ov-card.needs-confirm {
+  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
+}
+
+.ov-card.has-error {
+  border-color: color-mix(in srgb, var(--poor) 55%, var(--border));
+}
+
+.ov-card.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.ov-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ov-card-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ov-card-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.ov-card-alert {
+  margin: 0;
+}
+
+.ov-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+
+.ov-edit-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.ov-edit-switches {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.ov-switch-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+}
+
+.ov-switch-item p {
+  margin: 2px 0 0;
+}
+
+.ov-remote-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.ov-editor-box {
+  height: min(36vh, 260px);
+  min-height: 170px;
+}
+
+.ov-preview-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ov-preview-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+}
+
+.ov-script-confirm-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ov-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ov-step-item {
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+}
+
+.ov-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.override-diff {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  overflow: hidden;
+}
+
+.override-diff-stats {
+  display: flex;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.diff-stat-add {
+  color: var(--good-ink);
+  font-weight: 600;
+}
+
+.diff-stat-del {
+  color: var(--poor-ink);
+  font-weight: 600;
+}
+
+.override-diff-lines {
+  margin: 0;
+  padding: 6px 0;
+  max-height: 240px;
+  overflow: auto;
+  line-height: 1.55;
+}
+
+.diff-line {
+  display: flex;
+  gap: 6px;
+  padding: 0 10px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.diff-line.add {
+  background: color-mix(in srgb, var(--good) 14%, transparent);
+  color: var(--good-ink);
+}
+
+.diff-line.remove {
+  background: color-mix(in srgb, var(--poor) 14%, transparent);
+  color: var(--poor-ink);
+}
+
+.diff-line.hunk {
+  color: var(--text-3);
+  justify-content: center;
+  padding: 2px 10px;
+}
+
+.diff-sign {
+  flex: none;
+  width: 12px;
+  user-select: none;
+  opacity: 0.78;
+}
+
+.override-diff-empty,
+.override-diff-truncated {
+  padding: 10px 12px;
+  margin: 0;
+  text-align: center;
+}
+</style>

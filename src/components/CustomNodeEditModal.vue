@@ -1,5 +1,28 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import {
+  CLIENT_FINGERPRINTS,
+  countPreservedExtras,
+  defaultCustomNodeForm,
+  defaultPortForProtocol,
+  emptyPreservedNested,
+  isSupportedFormProtocol,
+  normalizeFormProtocol,
+  parseCustomNodeYaml,
+  PROTOCOL_OPTIONS,
+  serializeCustomNodeForm,
+  SS_CIPHERS,
+  toSimpleProxyForm,
+  TRANSPORT_NETWORKS,
+  TUIC_CONGESTION_CONTROLLERS,
+  TUIC_UDP_RELAY_MODES,
+  validateCustomNodeForm,
+  VLESS_FLOWS,
+  VMESS_CIPHERS,
+  type CustomNodeForm,
+  type CustomNodeProtocol,
+  type PreservedNestedBlocks,
+} from '../lib/customNodeForm'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
@@ -7,7 +30,6 @@ import {
   type CustomNode,
   type DialerTarget,
   type SaveCustomNodeInput,
-  type SimpleProxyForm,
 } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -39,41 +61,105 @@ const error = ref<string | null>(null)
 const discardOpen = ref(false)
 const initialSnapshot = ref('')
 const preservedExtraLines = ref<string[]>([])
+const preservedExtraNested = ref<PreservedNestedBlocks>(emptyPreservedNested())
 
 const MANUAL_FIXED_PROXY = '__manual__'
-const SIMPLE_YAML_KEYS = new Set([
-  'name',
-  'type',
-  'server',
-  'port',
-  'username',
-  'password',
-  'tls',
-  'skip-cert-verify',
-  'udp',
-  'dialer-proxy',
-])
 
-const simple = ref<SimpleProxyForm>({
-  name: '',
-  protocol: 'socks5',
-  server: '',
-  port: 1080,
-  username: '',
-  password: '',
-  tls: false,
-  skip_cert_verify: false,
-  udp: true,
-})
-
+const form = ref<CustomNodeForm>(defaultCustomNodeForm('socks5'))
 const yamlName = ref('')
 const yamlText = ref('')
 
 const hasSubscription = computed(() => store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value)
 const isChainedMode = computed(() => dialerChoice.value !== 'direct')
 const canUseSimpleMode = computed(
-  () => !props.node || ['socks5', 'http'].includes(props.node.protocol.toLowerCase()),
+  () => !props.node || isSupportedFormProtocol(props.node.protocol),
 )
+const extraFieldCount = computed(() =>
+  countPreservedExtras(preservedExtraLines.value, preservedExtraNested.value),
+)
+
+const proto = computed<CustomNodeProtocol>(() => form.value.protocol)
+const supportsAuthUserPass = computed(() => proto.value === 'socks5' || proto.value === 'http')
+const supportsPassword = computed(() =>
+  ['socks5', 'http', 'ss', 'trojan', 'hysteria2', 'tuic', 'anytls'].includes(proto.value),
+)
+const supportsUuid = computed(() => ['vmess', 'vless', 'tuic'].includes(proto.value))
+const supportsCipher = computed(() => proto.value === 'ss' || proto.value === 'vmess')
+const supportsTlsToggle = computed(() => ['socks5', 'http', 'vmess', 'vless'].includes(proto.value))
+const tlsAlwaysOn = computed(() => ['trojan', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
+const supportsSni = computed(() => ['trojan', 'vmess', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
+const supportsFingerprint = computed(() => ['trojan', 'vmess', 'vless', 'anytls'].includes(proto.value))
+const supportsAlpn = computed(() => ['trojan', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
+const supportsTransport = computed(() => ['trojan', 'vmess', 'vless'].includes(proto.value))
+const supportsUdp = computed(() => ['socks5', 'ss', 'trojan', 'vmess', 'vless', 'anytls'].includes(proto.value))
+const showTlsFields = computed(() => tlsAlwaysOn.value || form.value.tls)
+
+const cipherOptions = computed<SelectOption[]>(() => {
+  const list = proto.value === 'vmess' ? VMESS_CIPHERS : SS_CIPHERS
+  const opts: SelectOption[] = list.map((c) => ({ value: c, label: c }))
+  const current = form.value.cipher.trim()
+  if (current && !list.includes(current as never)) {
+    opts.unshift({ value: current, label: current })
+  }
+  return opts
+})
+
+const flowOptions = computed<SelectOption[]>(() => {
+  const opts: SelectOption[] = VLESS_FLOWS.map((f) => ({ value: f, label: f || tr('无') }))
+  const current = form.value.flow.trim()
+  if (current && !VLESS_FLOWS.includes(current as never)) {
+    opts.push({ value: current, label: current })
+  }
+  return opts
+})
+
+const transportOptions = computed<SelectOption[]>(() => {
+  const opts: SelectOption[] = TRANSPORT_NETWORKS.map((n) => ({ value: n, label: n.toUpperCase() }))
+  const current = form.value.network.trim().toLowerCase()
+  if (current && !TRANSPORT_NETWORKS.includes(current as never)) {
+    opts.push({ value: current, label: current.toUpperCase() })
+  }
+  return opts
+})
+
+const fingerprintOptions = computed<SelectOption[]>(() => {
+  const opts: SelectOption[] = CLIENT_FINGERPRINTS.map((fp) => ({ value: fp, label: fp || tr('默认') }))
+  const current = form.value.client_fingerprint.trim()
+  if (current && !CLIENT_FINGERPRINTS.includes(current as never)) {
+    opts.push({ value: current, label: current })
+  }
+  return opts
+})
+
+const tuicCongestionOptions: SelectOption[] = TUIC_CONGESTION_CONTROLLERS.map((c) => ({ value: c, label: c }))
+const tuicUdpRelayOptions: SelectOption[] = TUIC_UDP_RELAY_MODES.map((m) => ({ value: m, label: m }))
+const obfsOptions = computed<SelectOption[]>(() => [
+  { value: '', label: tr('无') },
+  { value: 'salamander', label: 'salamander' },
+])
+
+function onProtocolChange(value: string | number) {
+  const next = normalizeFormProtocol(String(value))
+  if (!next || next === form.value.protocol) return
+  const prev = form.value.protocol
+  const prevDefaultPort = defaultPortForProtocol(prev)
+  form.value.protocol = next
+  if (Number(form.value.port) === prevDefaultPort) {
+    form.value.port = defaultPortForProtocol(next)
+  }
+  if (['trojan', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(next)) {
+    form.value.tls = true
+  } else if (['socks5', 'http', 'ss'].includes(next) && ['trojan', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(prev)) {
+    form.value.tls = false
+  }
+  if (next === 'ss' && (!form.value.cipher || VMESS_CIPHERS.includes(form.value.cipher as never))) {
+    form.value.cipher = 'aes-256-gcm'
+  } else if (next === 'vmess' && (!form.value.cipher || SS_CIPHERS.includes(form.value.cipher as never))) {
+    form.value.cipher = 'auto'
+  }
+  error.value = null
+}
+
 const knownNames = computed(() => {
   const catalog = store.snapshot.value.node_catalog
   return {
@@ -130,8 +216,8 @@ function onFixedProxySelect(value: string | number) {
 }
 
 const modalSubtitle = computed(() => {
-  if (!props.node) return tr('填写节点参数或直接粘贴单节点 YAML')
-  const proto = props.node.protocol.toUpperCase()
+  if (!props.node) return tr('填写主流协议参数或直接粘贴单节点 YAML')
+  const p = props.node.protocol.toUpperCase()
   let server = ''
   let port = ''
   for (const line of props.node.raw_yaml.split(/\r?\n/)) {
@@ -145,7 +231,7 @@ const modalSubtitle = computed(() => {
     else if (key === 'port' && !port) port = val
     if (server && port) break
   }
-  return server ? `${proto} · ${port ? `${server}:${port}` : server}` : proto
+  return server ? `${p} · ${port ? `${server}:${port}` : server}` : p
 })
 
 function selectRouteMode(routeMode: 'chain' | 'direct') {
@@ -158,14 +244,9 @@ function selectRouteMode(routeMode: 'chain' | 'direct') {
 }
 
 const modeOptions = computed((): readonly { id: 'simple' | 'yaml'; label: string }[] => [
-  { id: 'simple', label: t('customNodes.quickForm') },
+  { id: 'simple', label: tr('可视化表单') },
   { id: 'yaml', label: t('customNodes.yamlEdit') },
 ])
-
-const protocolOptions = [
-  { value: 'socks5', label: 'SOCKS5' },
-  { value: 'http', label: 'HTTP / HTTPS' },
-]
 
 const dialerOptions = computed<SelectOption[]>(() => {
   const options: SelectOption[] = hasSubscription.value
@@ -245,164 +326,43 @@ const dialerWarning = computed(() => {
   return null
 })
 
-function unquoteYamlScalar(raw: string): string {
-  const trimmed = raw.trim()
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
-}
-
-function quoteYamlScalar(value: string): string {
-  if (!value) return '""'
-  if (
-    /^[\s]|[\s]$/.test(value) ||
-    /[:#{}[\],&*?|<>=!%@`'"\\]/.test(value) ||
-    /^(true|false|null|~|-?\d+(\.\d+)?)$/i.test(value)
-  ) {
-    return JSON.stringify(value)
-  }
-  return value
-}
-
-function dedentLine(line: string, amount: number): string {
-  if (amount <= 0) return line
-  let strip = 0
-  while (strip < amount && strip < line.length && line[strip] === ' ') strip++
-  return line.slice(strip)
-}
-
-function parseSimpleFromYaml(
-  rawYaml: string,
-  fallbackName = '',
-  fallbackProto = '',
-): { form: SimpleProxyForm | null; extraLines: string[]; protocol: string } {
-  const fields: Record<string, string> = {}
-  const extraLines: string[] = []
-  const lines = rawYaml.split(/\r?\n/)
-  let skippingNested = false
-  let capturingExtraBlock = false
-  let baseIndent = 0
-  let itemIndent: number | null = null
-
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!
-    const trimmed = rawLine.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const indent = rawLine.length - rawLine.trimStart().length
-    const isListHead: boolean = itemIndent === null && trimmed.startsWith('- ')
-    if (itemIndent === null) {
-      itemIndent = isListHead ? indent + 2 : indent
-    }
-    const normalized = isListHead ? trimmed.slice(2).trim() : trimmed
-
-    if (capturingExtraBlock && indent > baseIndent) {
-      extraLines.push(dedentLine(rawLine, itemIndent))
-      continue
-    }
-    if (skippingNested && indent > baseIndent) {
-      continue
-    }
-    capturingExtraBlock = false
-    skippingNested = false
-
-    const idx = normalized.indexOf(':')
-    if (idx <= 0) {
-      extraLines.push(dedentLine(rawLine, itemIndent))
-      continue
-    }
-    const key = normalized.slice(0, idx).trim()
-    const rawVal = normalized.slice(idx + 1).trim()
-    baseIndent = isListHead ? itemIndent : indent
-    if (SIMPLE_YAML_KEYS.has(key)) {
-      fields[key] = unquoteYamlScalar(rawVal)
-      skippingNested = rawVal === ''
-    } else {
-      extraLines.push(isListHead ? normalized : dedentLine(rawLine, itemIndent))
-      capturingExtraBlock = rawVal === ''
-    }
-  }
-
-  const proto = (fields.type || fallbackProto).toLowerCase()
-  if (proto !== 'socks5' && proto !== 'http') {
-    return { form: null, extraLines, protocol: proto }
-  }
-  const server = fields.server ?? ''
-  const port = Number(fields.port)
-  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
-    return { form: null, extraLines, protocol: proto }
-  }
-  return {
-    protocol: proto,
-    extraLines,
-    form: {
-      name: fields.name || fallbackName || '',
-      protocol: proto,
-      server,
-      port,
-      username: fields.username ?? '',
-      password: fields.password ?? '',
-      tls: fields.tls === 'true',
-      skip_cert_verify: fields['skip-cert-verify'] === 'true',
-      udp: fields.udp !== 'false',
-    },
-  }
-}
-
-function serializeSimpleToYaml(f: SimpleProxyForm, extraLines: string[] = []): string {
-  const out: string[] = []
-  const name = f.name.trim()
-  if (name) out.push(`name: ${quoteYamlScalar(name)}`)
-  out.push(`type: ${f.protocol}`)
-  const server = f.server.trim()
-  if (server) out.push(`server: ${quoteYamlScalar(server)}`)
-  if (Number.isInteger(Number(f.port)) && Number(f.port) >= 1 && Number(f.port) <= 65535) {
-    out.push(`port: ${Number(f.port)}`)
-  }
-  const username = f.username.trim()
-  if (username) out.push(`username: ${quoteYamlScalar(username)}`)
-  if (f.password) out.push(`password: ${quoteYamlScalar(f.password)}`)
-  if (f.tls) {
-    out.push('tls: true')
-    if (f.skip_cert_verify) out.push('skip-cert-verify: true')
-  }
-  if (f.protocol === 'socks5') {
-    out.push(`udp: ${f.udp ? 'true' : 'false'}`)
-  }
-  for (const line of extraLines) out.push(line)
-  return out.join('\n')
-}
-
 function switchEditMode(next: 'simple' | 'yaml') {
   if (next === mode.value) return
   error.value = null
   if (next === 'yaml') {
-    const hasSimpleContent = Boolean(
-      simple.value.name.trim() ||
-        simple.value.server.trim() ||
-        simple.value.username.trim() ||
-        simple.value.password ||
-        preservedExtraLines.value.length,
+    const hasFormContent = Boolean(
+      form.value.name.trim() ||
+        form.value.server.trim() ||
+        form.value.username.trim() ||
+        form.value.password ||
+        form.value.uuid.trim() ||
+        extraFieldCount.value > 0,
     )
-    if (hasSimpleContent) {
-      yamlName.value = simple.value.name
-      yamlText.value = serializeSimpleToYaml(simple.value, preservedExtraLines.value)
+    if (hasFormContent) {
+      yamlName.value = form.value.name
+      yamlText.value = serializeCustomNodeForm(
+        form.value,
+        preservedExtraLines.value,
+        preservedExtraNested.value,
+      )
     }
     mode.value = 'yaml'
     return
   }
   if (!yamlText.value.trim()) {
     preservedExtraLines.value = []
+    preservedExtraNested.value = emptyPreservedNested()
     mode.value = 'simple'
     return
   }
-  const parsed = parseSimpleFromYaml(yamlText.value, yamlName.value)
+  const parsed = parseCustomNodeYaml(yamlText.value, yamlName.value)
   if (!parsed.form) {
-    error.value = tr('当前 YAML 不是 SOCKS5/HTTP 节点或缺少有效服务器与端口，请继续使用 YAML 编辑')
+    error.value = tr('当前 YAML 不是表单支持的协议或缺少有效服务器与端口，请继续使用 YAML 编辑')
     return
   }
-  simple.value = parsed.form
+  form.value = parsed.form
   preservedExtraLines.value = parsed.extraLines
+  preservedExtraNested.value = parsed.extraNested
   mode.value = 'simple'
 }
 
@@ -413,7 +373,7 @@ function currentDraftSnapshot(): string {
     note: note.value,
     dialerChoice: dialerChoice.value,
     fixedProxyName: fixedProxyName.value,
-    simple: simple.value,
+    form: form.value,
     yamlName: yamlName.value,
     yamlText: yamlText.value,
   })
@@ -490,17 +450,8 @@ watch(
       dialerChoice.value = hasSubscription.value ? 'profile_group:' : 'direct'
       fixedProxyName.value = ''
       preservedExtraLines.value = []
-      simple.value = {
-        name: '',
-        protocol: 'socks5',
-        server: '',
-        port: 1080,
-        username: '',
-        password: '',
-        tls: false,
-        skip_cert_verify: false,
-        udp: true,
-      }
+      preservedExtraNested.value = emptyPreservedNested()
+      form.value = defaultCustomNodeForm('socks5')
       yamlName.value = ''
       yamlText.value = ''
       initialSnapshot.value = currentDraftSnapshot()
@@ -513,24 +464,17 @@ watch(
     fixedProxyName.value = encoded.fixedName
     yamlName.value = node.name
     yamlText.value = node.raw_yaml
-    const parsed = parseSimpleFromYaml(node.raw_yaml, node.name, node.protocol)
+    const parsed = parseCustomNodeYaml(node.raw_yaml, node.name, node.protocol)
     if (parsed.form) {
-      simple.value = { ...parsed.form, name: node.name || parsed.form.name }
+      form.value = { ...parsed.form, name: node.name || parsed.form.name }
       preservedExtraLines.value = parsed.extraLines
+      preservedExtraNested.value = parsed.extraNested
       mode.value = 'simple'
     } else {
       preservedExtraLines.value = []
-      simple.value = {
-        name: node.name,
-        protocol: 'socks5',
-        server: '',
-        port: 1080,
-        username: '',
-        password: '',
-        tls: false,
-        skip_cert_verify: false,
-        udp: true,
-      }
+      preservedExtraNested.value = emptyPreservedNested()
+      form.value = defaultCustomNodeForm('socks5')
+      form.value.name = node.name
       mode.value = 'yaml'
     }
     initialSnapshot.value = currentDraftSnapshot()
@@ -549,34 +493,30 @@ async function submit() {
 
   let input: SaveCustomNodeInput
   if (mode.value === 'simple') {
-    const server = simple.value.server.trim()
-    const port = Number(simple.value.port)
-    if (!server) {
-      error.value = tr('请填写服务器地址')
+    const validationErr = validateCustomNodeForm(form.value)
+    if (validationErr) {
+      error.value = validationErr
       return
     }
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      error.value = tr('端口需在 1 到 65535 之间')
-      return
-    }
-    const name = simple.value.name.trim() || `${server}:${port}`
-    const normalizedSimple: SimpleProxyForm = {
-      ...simple.value,
+    const server = form.value.server.trim()
+    const port = Number(form.value.port)
+    const name = form.value.name.trim() || `${server}:${port}`
+    const normalizedForm: CustomNodeForm = {
+      ...form.value,
       name,
       server,
       port,
-      username: simple.value.username.trim(),
-      password: simple.value.password,
     }
-    if (preservedExtraLines.value.length > 0) {
+    const simplePayload = extraFieldCount.value === 0 ? toSimpleProxyForm(normalizedForm) : null
+    if (simplePayload) {
       input = {
         id: props.node?.id ?? null,
         name,
         enabled: enabled.value,
         note: note.value.trim(),
         dialer,
-        simple: null,
-        raw_yaml: serializeSimpleToYaml(normalizedSimple, preservedExtraLines.value),
+        simple: simplePayload,
+        raw_yaml: null,
       }
     } else {
       input = {
@@ -585,8 +525,12 @@ async function submit() {
         enabled: enabled.value,
         note: note.value.trim(),
         dialer,
-        simple: normalizedSimple,
-        raw_yaml: null,
+        simple: null,
+        raw_yaml: serializeCustomNodeForm(
+          normalizedForm,
+          preservedExtraLines.value,
+          preservedExtraNested.value,
+        ),
       }
     }
   } else {
@@ -643,7 +587,7 @@ async function submit() {
             <label class="field">
               <span>{{ t('customNodes.edit.name') }}</span>
               <input
-                v-model="simple.name"
+                v-model="form.name"
                 type="text"
                 :placeholder="tr('例如：美国住宅落地')"
                 data-testid="custom-node-name"
@@ -654,20 +598,20 @@ async function submit() {
               <div class="field">
                 <span>{{ t('customNodes.edit.protocol') }}</span>
                 <SelectField
-                  :model-value="simple.protocol"
-                  :options="protocolOptions"
+                  :model-value="form.protocol"
+                  :options="PROTOCOL_OPTIONS"
                   :sheet="compact"
                   :label="t('customNodes.edit.protocol')"
                   class="field-select"
                   data-testid="custom-node-protocol"
-                  @update:model-value="(value) => { simple.protocol = String(value) }"
+                  @update:model-value="onProtocolChange"
                 />
               </div>
 
               <label class="field">
                 <span>{{ t('customNodes.edit.server') }}</span>
                 <input
-                  v-model="simple.server"
+                  v-model="form.server"
                   type="text"
                   spellcheck="false"
                   placeholder="1.2.3.4"
@@ -678,7 +622,7 @@ async function submit() {
               <label class="field">
                 <span>{{ t('customNodes.edit.port') }}</span>
                 <input
-                  v-model.number="simple.port"
+                  v-model.number="form.port"
                   type="number"
                   min="1"
                   max="65535"
@@ -687,11 +631,12 @@ async function submit() {
               </label>
             </div>
 
-            <div class="custom-form-grid">
+            <!-- Auth fields by protocol -->
+            <div v-if="supportsAuthUserPass" class="custom-form-grid">
               <label class="field">
                 <span>{{ t('customNodes.edit.username') }}</span>
                 <input
-                  v-model="simple.username"
+                  v-model="form.username"
                   type="text"
                   spellcheck="false"
                   autocomplete="off"
@@ -702,7 +647,7 @@ async function submit() {
                 <span>{{ t('customNodes.edit.password') }}</span>
                 <div class="input-with-action">
                   <input
-                    v-model="simple.password"
+                    v-model="form.password"
                     class="input"
                     :type="showPassword ? 'text' : 'password'"
                     autocomplete="off"
@@ -722,26 +667,289 @@ async function submit() {
               </label>
             </div>
 
-            <div class="custom-inline-toggles">
-              <div class="custom-inline-toggle" :title="tr('服务端启用 TLS/HTTPS 时开启')">
-                <span class="custom-inline-toggle-label">{{ t('customNodes.edit.tls') }}</span>
-                <Toggle v-model="simple.tls" :label="t('customNodes.edit.tls')" data-testid="custom-node-tls" />
+            <div v-else class="custom-form-grid">
+              <label v-if="supportsUuid" class="field">
+                <span>UUID</span>
+                <input
+                  v-model="form.uuid"
+                  type="text"
+                  class="mono"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="11111111-1111-1111-1111-111111111111"
+                  data-testid="custom-node-uuid"
+                />
+              </label>
+
+              <div v-if="supportsCipher" class="field">
+                <span>{{ tr('加密方式') }}</span>
+                <SelectField
+                  :model-value="form.cipher"
+                  :options="cipherOptions"
+                  :sheet="compact"
+                  :label="tr('加密方式')"
+                  class="field-select"
+                  data-testid="custom-node-cipher"
+                  @update:model-value="(val) => { form.cipher = String(val) }"
+                />
               </div>
-              <div v-if="simple.tls" class="custom-inline-toggle" :title="tr('仅自签证书时开启')">
+
+              <label v-if="proto === 'vmess'" class="field">
+                <span>AlterId</span>
+                <input
+                  v-model.number="form.alterId"
+                  type="number"
+                  min="0"
+                  max="65535"
+                  data-testid="custom-node-alter-id"
+                />
+              </label>
+
+              <div v-if="proto === 'vless'" class="field">
+                <span>Flow</span>
+                <SelectField
+                  :model-value="form.flow"
+                  :options="flowOptions"
+                  :sheet="compact"
+                  label="Flow"
+                  class="field-select"
+                  data-testid="custom-node-flow"
+                  @update:model-value="(val) => { form.flow = String(val) }"
+                />
+              </div>
+
+              <label v-if="supportsPassword" class="field">
+                <span>{{ t('customNodes.edit.password') }}</span>
+                <div class="input-with-action">
+                  <input
+                    v-model="form.password"
+                    class="input"
+                    :type="showPassword ? 'text' : 'password'"
+                    autocomplete="off"
+                    data-testid="custom-node-password"
+                  />
+                  <button
+                    type="button"
+                    class="icon-btn xs"
+                    :title="showPassword ? tr('隐藏密码') : tr('显示密码')"
+                    :aria-label="showPassword ? tr('隐藏密码') : tr('显示密码')"
+                    :aria-pressed="showPassword"
+                    @click="showPassword = !showPassword"
+                  >
+                    <Icon :name="showPassword ? 'eye-off' : 'eye'" :size="15" />
+                  </button>
+                </div>
+              </label>
+            </div>
+
+            <!-- TLS / Reality / Fingerprint / ALPN -->
+            <div v-if="supportsSni && showTlsFields" class="custom-form-grid">
+              <label class="field">
+                <span>SNI / ServerName</span>
+                <input
+                  v-model="form.sni"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="example.com"
+                  data-testid="custom-node-sni"
+                />
+              </label>
+
+              <div v-if="supportsFingerprint" class="field">
+                <span>{{ tr('客户端指纹') }}</span>
+                <SelectField
+                  :model-value="form.client_fingerprint"
+                  :options="fingerprintOptions"
+                  :sheet="compact"
+                  :label="tr('客户端指纹')"
+                  class="field-select"
+                  data-testid="custom-node-fingerprint"
+                  @update:model-value="(val) => { form.client_fingerprint = String(val) }"
+                />
+              </div>
+
+              <label v-if="supportsAlpn" class="field">
+                <span>ALPN</span>
+                <input
+                  v-model="form.alpn"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="h2, http/1.1"
+                  data-testid="custom-node-alpn"
+                />
+              </label>
+            </div>
+
+            <!-- VLESS Reality -->
+            <div v-if="proto === 'vless' && showTlsFields" class="custom-form-grid">
+              <label class="field">
+                <span>Reality Public Key</span>
+                <input
+                  v-model="form.reality_public_key"
+                  type="text"
+                  class="mono"
+                  spellcheck="false"
+                  :placeholder="tr('留空不使用 Reality')"
+                  data-testid="custom-node-reality-public-key"
+                />
+              </label>
+              <label class="field">
+                <span>Reality Short ID</span>
+                <input
+                  v-model="form.reality_short_id"
+                  type="text"
+                  class="mono"
+                  spellcheck="false"
+                  placeholder="0123456789abcdef"
+                  data-testid="custom-node-reality-short-id"
+                />
+              </label>
+            </div>
+
+            <!-- Transport (Trojan / VMess / VLESS) -->
+            <div v-if="supportsTransport" class="custom-form-grid">
+              <div class="field">
+                <span>{{ tr('传输协议') }}</span>
+                <SelectField
+                  :model-value="form.network"
+                  :options="transportOptions"
+                  :sheet="compact"
+                  :label="tr('传输协议')"
+                  class="field-select"
+                  data-testid="custom-node-network"
+                  @update:model-value="(val) => { form.network = String(val) }"
+                />
+              </div>
+              <template v-if="form.network === 'ws'">
+                <label class="field">
+                  <span>WebSocket Path</span>
+                  <input
+                    v-model="form.ws_path"
+                    type="text"
+                    class="mono"
+                    spellcheck="false"
+                    placeholder="/ws"
+                    data-testid="custom-node-ws-path"
+                  />
+                </label>
+                <label class="field">
+                  <span>WebSocket Host</span>
+                  <input
+                    v-model="form.ws_host"
+                    type="text"
+                    spellcheck="false"
+                    placeholder="cdn.example.com"
+                    data-testid="custom-node-ws-host"
+                  />
+                </label>
+              </template>
+              <label v-else-if="form.network === 'grpc'" class="field">
+                <span>gRPC Service Name</span>
+                <input
+                  v-model="form.grpc_service_name"
+                  type="text"
+                  class="mono"
+                  spellcheck="false"
+                  placeholder="grpc"
+                  data-testid="custom-node-grpc-service"
+                />
+              </label>
+            </div>
+
+            <!-- Hysteria2 options -->
+            <div v-if="proto === 'hysteria2'" class="custom-form-grid">
+              <div class="field">
+                <span>{{ tr('混淆') }} (obfs)</span>
+                <SelectField
+                  :model-value="form.obfs"
+                  :options="obfsOptions"
+                  :sheet="compact"
+                  :label="tr('混淆')"
+                  class="field-select"
+                  data-testid="custom-node-obfs"
+                  @update:model-value="(val) => { form.obfs = String(val) }"
+                />
+              </div>
+              <label v-if="form.obfs" class="field">
+                <span>{{ tr('混淆密码') }}</span>
+                <input
+                  v-model="form.obfs_password"
+                  type="text"
+                  spellcheck="false"
+                  data-testid="custom-node-obfs-password"
+                />
+              </label>
+              <label class="field">
+                <span>{{ tr('上行带宽 (up)') }}</span>
+                <input
+                  v-model="form.up"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="50 Mbps"
+                  data-testid="custom-node-up"
+                />
+              </label>
+              <label class="field">
+                <span>{{ tr('下行带宽 (down)') }}</span>
+                <input
+                  v-model="form.down"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="200 Mbps"
+                  data-testid="custom-node-down"
+                />
+              </label>
+            </div>
+
+            <!-- TUIC options -->
+            <div v-if="proto === 'tuic'" class="custom-form-grid">
+              <div class="field">
+                <span>{{ tr('拥塞控制') }}</span>
+                <SelectField
+                  :model-value="form.congestion_controller"
+                  :options="tuicCongestionOptions"
+                  :sheet="compact"
+                  :label="tr('拥塞控制')"
+                  class="field-select"
+                  data-testid="custom-node-congestion"
+                  @update:model-value="(val) => { form.congestion_controller = String(val) }"
+                />
+              </div>
+              <div class="field">
+                <span>UDP Relay Mode</span>
+                <SelectField
+                  :model-value="form.udp_relay_mode"
+                  :options="tuicUdpRelayOptions"
+                  :sheet="compact"
+                  label="UDP Relay Mode"
+                  class="field-select"
+                  data-testid="custom-node-udp-relay"
+                  @update:model-value="(val) => { form.udp_relay_mode = String(val) }"
+                />
+              </div>
+            </div>
+
+            <div class="custom-inline-toggles">
+              <div v-if="supportsTlsToggle" class="custom-inline-toggle" :title="tr('服务端启用 TLS/HTTPS 时开启')">
+                <span class="custom-inline-toggle-label">{{ t('customNodes.edit.tls') }}</span>
+                <Toggle v-model="form.tls" :label="t('customNodes.edit.tls')" data-testid="custom-node-tls" />
+              </div>
+              <div v-if="showTlsFields" class="custom-inline-toggle" :title="tr('仅自签证书时开启')">
                 <span class="custom-inline-toggle-label">{{ t('customNodes.edit.skipCert') }}</span>
                 <Toggle
-                  v-model="simple.skip_cert_verify"
+                  v-model="form.skip_cert_verify"
                   :label="t('customNodes.edit.skipCert')"
                   data-testid="custom-node-skip-cert"
                 />
               </div>
-              <div v-if="simple.protocol === 'socks5'" class="custom-inline-toggle" :title="tr('允许 DNS 与 QUIC/UDP 流量经此节点转发')">
+              <div v-if="supportsUdp" class="custom-inline-toggle" :title="tr('允许 DNS 与 QUIC/UDP 流量经此节点转发')">
                 <span class="custom-inline-toggle-label">{{ t('customNodes.edit.udp') }}</span>
-                <Toggle v-model="simple.udp" :label="t('customNodes.edit.udp')" data-testid="custom-node-udp" />
+                <Toggle v-model="form.udp" :label="t('customNodes.edit.udp')" data-testid="custom-node-udp" />
               </div>
             </div>
-            <p v-if="preservedExtraLines.length > 0" class="muted small" data-testid="custom-node-extra-keys-hint">
-              {{ tr('已保留 {0} 项扩展 YAML 字段，保存时不会丢失', { 0: preservedExtraLines.length }) }}
+
+            <p v-if="extraFieldCount > 0" class="muted small" data-testid="custom-node-extra-keys-hint">
+              {{ tr('已保留 {0} 项扩展 YAML 字段，保存时不会丢失', { 0: extraFieldCount }) }}
             </p>
           </div>
         </div>

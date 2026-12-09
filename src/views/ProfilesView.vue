@@ -4,7 +4,7 @@ const refreshResultWindow = new WeakMap<object, number>()
 
 <script setup lang="ts">import { t, tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import CustomNodeEditModal from '../components/CustomNodeEditModal.vue'
 import CustomNodeImportModal from '../components/CustomNodeImportModal.vue'
@@ -18,6 +18,7 @@ import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import YamlEditor from '../components/YamlEditor.vue'
 import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent } from '../lib/format'
+import { computeLineDiff } from '../lib/lineDiff'
 import { looksLikeCustomNodeInput } from '../lib/links'
 import {
   canScanNativeQr,
@@ -36,6 +37,11 @@ import { shortcutKeyLabel } from '../lib/ui/shortcuts'
 import { mergeOverrideAppend } from '../lib/yaml/mergeOverride'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
 
+const OverrideLibraryModal = defineAsyncComponent(() => import('../components/OverrideLibraryModal.vue'))
+const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
+const SnapshotsModal = defineAsyncComponent(() => import('../components/SnapshotsModal.vue'))
+const REORDER_MIME = 'application/x-billow-reorder'
+
 const findShortcut = shortcutKeyLabel('mod+f').replace(/\s+/g, '')
 const saveShortcut = shortcutKeyLabel('mod+s').replace(/\s+/g, '')
 
@@ -43,9 +49,7 @@ const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
-const ordered = computed(() =>
-  [...snap.value.profiles].sort((a, b) => Number(b.current) - Number(a.current)),
-)
+const ordered = computed(() => snap.value.profiles)
 const profileQuery = ref('')
 const profileNeedle = computed(() => profileQuery.value.trim().toLowerCase())
 const profileQueryTokens = computed(() => splitQueryTokens(profileQuery.value))
@@ -56,6 +60,109 @@ const filteredProfiles = computed(() => {
     return matchesTokens(`${profile.name} ${host}`, profileQueryTokens.value)
   })
 })
+const canReorderProfiles = computed(() => snap.value.profiles.length > 1 && !profileNeedle.value)
+const draggingProfileId = ref<string | null>(null)
+const dragOverProfileId = ref<string | null>(null)
+
+const overrideLibraryOpen = ref(false)
+const overrideLibraryProfileId = ref<string | null>(null)
+const visualRulesOpen = ref(false)
+const visualRulesProfileId = ref<string | null>(null)
+const snapshotsOpen = ref(false)
+const snapshotsProfileId = ref<string | null>(null)
+
+const enabledOverrideLibraryCount = computed(
+  () => store.overrideLibrary.value.filter((item) => item.enabled).length,
+)
+const overrideLibraryAttention = computed(() =>
+  store.overrideLibrary.value.some((item) => item.needs_script_confirmation || Boolean(item.failure)),
+)
+const enabledVisualRulesCount = computed(
+  () => store.visualRules.value.rules.filter((rule) => rule.enabled).length,
+)
+
+function openOverrideLibrary(profileId?: string | null) {
+  menuFor.value = null
+  overrideLibraryProfileId.value = profileId ?? store.current.value?.id ?? null
+  overrideLibraryOpen.value = true
+}
+
+function openVisualRules(profileId?: string | null) {
+  menuFor.value = null
+  visualRulesProfileId.value = profileId ?? store.current.value?.id ?? null
+  visualRulesOpen.value = true
+}
+
+function openSnapshots(profileId?: string | null) {
+  menuFor.value = null
+  snapshotsProfileId.value = profileId ?? null
+  snapshotsOpen.value = true
+}
+
+function boundOverrideCount(profile: ProfileItem): number {
+  const ids = profile.override_ids ?? []
+  if (!ids.length) return 0
+  const valid = new Set(store.overrideLibrary.value.filter((item) => !item.global).map((item) => item.id))
+  return ids.filter((id) => valid.has(id)).length
+}
+
+async function moveProfile(index: number, delta: -1 | 1) {
+  if (!canReorderProfiles.value || store.busy['reorder:profiles']) return
+  const ids = snap.value.profiles.map((p) => p.id)
+  const nextIndex = index + delta
+  if (nextIndex < 0 || nextIndex >= ids.length) return
+  const [moved] = ids.splice(index, 1)
+  ids.splice(nextIndex, 0, moved!)
+  await store.reorderProfiles(ids)
+}
+
+function isReorderDrag(event: DragEvent): boolean {
+  if (draggingProfileId.value !== null) return true
+  const types = event.dataTransfer?.types
+  if (!types) return false
+  return Array.from(types).includes(REORDER_MIME)
+}
+
+function onProfileDragStart(event: DragEvent, id: string) {
+  if (!canReorderProfiles.value) return
+  draggingProfileId.value = id
+  event.dataTransfer?.setData(REORDER_MIME, `profile:${id}`)
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+function onProfileDragOver(event: DragEvent, targetId: string) {
+  if (!canReorderProfiles.value || !isReorderDrag(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  dragOverProfileId.value = targetId
+}
+
+async function onProfileDrop(event: DragEvent, targetId: string) {
+  if (!canReorderProfiles.value || !isReorderDrag(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  const payload = event.dataTransfer?.getData(REORDER_MIME) || ''
+  const sourceId =
+    draggingProfileId.value ||
+    (payload.startsWith('profile:') ? payload.slice('profile:'.length) : '')
+  draggingProfileId.value = null
+  dragOverProfileId.value = null
+  pageDragging.value = false
+  if (!sourceId || sourceId === targetId) return
+  const ids = snap.value.profiles.map((p) => p.id)
+  const from = ids.indexOf(sourceId)
+  const to = ids.indexOf(targetId)
+  if (from < 0 || to < 0) return
+  const [moved] = ids.splice(from, 1)
+  ids.splice(to, 0, moved!)
+  await store.reorderProfiles(ids)
+}
+
+function onProfileDragEnd() {
+  draggingProfileId.value = null
+  dragOverProfileId.value = null
+  pageDragging.value = false
+}
 const subscriptions = computed(() => snap.value.profiles.filter((item) => item.kind === 'subscription').length)
 
 const DUPLICATE_HINT = computed(() => tr('该订阅已存在'))
@@ -181,6 +288,12 @@ function onQuickFile(event: Event) {
   input.value = ''
 }
 
+function onPageDragOver(event: DragEvent) {
+  if (isReorderDrag(event)) return
+  event.preventDefault()
+  pageDragging.value = true
+}
+
 function onPageDragLeave(event: DragEvent) {
   const current = event.currentTarget as HTMLElement | null
   const next = event.relatedTarget as Node | null
@@ -191,6 +304,7 @@ function onPageDragLeave(event: DragEvent) {
 
 function onPageDrop(event: DragEvent) {
   pageDragging.value = false
+  if (isReorderDrag(event)) return
   const file = event.dataTransfer?.files?.[0]
   if (!file) return
   if (file.type.startsWith('image/')) {
@@ -399,6 +513,9 @@ function menuItems(profile: ProfileItem): MenuItem[] {
     { id: 'edit', get label() { return tr('编辑信息') }, icon: 'edit' },
     { id: 'content', get label() { return tr('编辑配置文件') }, icon: 'code' },
     { id: 'override', get label() { return tr('覆写') }, icon: 'layers' },
+    { id: 'override-library', get label() { return tr('覆写库关联') }, icon: 'sliders' },
+    { id: 'visual-rules', get label() { return tr('可视化分流规则') }, icon: 'route' },
+    { id: 'snapshots', get label() { return tr('配置快照') }, icon: 'clock' },
   )
   // Quiet entry: only the profile that runs has a final config worth reading.
   if (profile.current) items.push({ id: 'effective', get label() { return tr('查看生效配置') }, icon: 'file' })
@@ -413,6 +530,9 @@ function selectMenuItem(profile: ProfileItem, item: MenuItem) {
   else if (item.id === 'edit') openEdit(profile)
   else if (item.id === 'content') void openYaml(profile, 'content')
   else if (item.id === 'override') void openYaml(profile, 'override')
+  else if (item.id === 'override-library') openOverrideLibrary(profile.id)
+  else if (item.id === 'visual-rules') openVisualRules(profile.id)
+  else if (item.id === 'snapshots') openSnapshots(profile.id)
   else if (item.id === 'effective') openEffective()
   else if (item.id === 'copy') void copyLink(profile)
   else if (item.id === 'remove') removing.value = profile
@@ -833,129 +953,6 @@ const TEMPLATES = computed<Record<OverrideLanguage, string>>(() => ({
   javascript: scriptTemplate(),
 }))
 
-interface DiffLine {
-  kind: 'context' | 'add' | 'remove' | 'hunk'
-  text: string
-  oldLine?: number
-  newLine?: number
-}
-
-function computeLineDiff(beforeText: string, afterText: string): { lines: DiffLine[]; added: number; removed: number; truncated: boolean } {
-  if (beforeText === afterText) return { lines: [], added: 0, removed: 0, truncated: false }
-  const a = beforeText.split('\n')
-  const b = afterText.split('\n')
-
-  let prefix = 0
-  const minLen = Math.min(a.length, b.length)
-  while (prefix < minLen && a[prefix] === b[prefix]) prefix++
-
-  let suffix = 0
-  while (
-    suffix < minLen - prefix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  ) {
-    suffix++
-  }
-
-  const aMid = a.slice(prefix, a.length - suffix)
-  const bMid = b.slice(prefix, b.length - suffix)
-  const ops: DiffLine[] = []
-  let added = 0
-  let removed = 0
-
-  for (let i = 0; i < prefix; i++) {
-    ops.push({ kind: 'context', text: a[i]!, oldLine: i + 1, newLine: i + 1 })
-  }
-
-  if (aMid.length * bMid.length <= 250_000) {
-    const m = aMid.length
-    const n = bMid.length
-    const dp = new Uint32Array((m + 1) * (n + 1))
-    const stride = n + 1
-    for (let i = m - 1; i >= 0; i--) {
-      for (let j = n - 1; j >= 0; j--) {
-        if (aMid[i] === bMid[j]) {
-          dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)]! + 1
-        } else {
-          const down = dp[(i + 1) * stride + j]!
-          const right = dp[i * stride + (j + 1)]!
-          dp[i * stride + j] = down >= right ? down : right
-        }
-      }
-    }
-    let i = 0
-    let j = 0
-    while (i < m && j < n) {
-      if (aMid[i] === bMid[j]) {
-        ops.push({ kind: 'context', text: aMid[i]!, oldLine: prefix + i + 1, newLine: prefix + j + 1 })
-        i++
-        j++
-      } else if (dp[(i + 1) * stride + j]! >= dp[i * stride + (j + 1)]!) {
-        ops.push({ kind: 'remove', text: aMid[i]!, oldLine: prefix + i + 1 })
-        removed++
-        i++
-      } else {
-        ops.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
-        added++
-        j++
-      }
-    }
-    while (i < m) {
-      ops.push({ kind: 'remove', text: aMid[i]!, oldLine: prefix + i + 1 })
-      removed++
-      i++
-    }
-    while (j < n) {
-      ops.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
-      added++
-      j++
-    }
-  } else {
-    for (let i = 0; i < aMid.length; i++) {
-      ops.push({ kind: 'remove', text: aMid[i]!, oldLine: prefix + i + 1 })
-      removed++
-    }
-    for (let j = 0; j < bMid.length; j++) {
-      ops.push({ kind: 'add', text: bMid[j]!, newLine: prefix + j + 1 })
-      added++
-    }
-  }
-
-  for (let i = 0; i < suffix; i++) {
-    const oldIdx = a.length - suffix + i
-    const newIdx = b.length - suffix + i
-    ops.push({ kind: 'context', text: a[oldIdx]!, oldLine: oldIdx + 1, newLine: newIdx + 1 })
-  }
-
-  const CONTEXT = 2
-  const keep = new Uint8Array(ops.length)
-  for (let idx = 0; idx < ops.length; idx++) {
-    if (ops[idx]!.kind !== 'context') {
-      const lo = Math.max(0, idx - CONTEXT)
-      const hi = Math.min(ops.length - 1, idx + CONTEXT)
-      for (let k = lo; k <= hi; k++) keep[k] = 1
-    }
-  }
-
-  const MAX_LINES = 400
-  const lines: DiffLine[] = []
-  let truncated = false
-  let prevKept = -1
-  for (let idx = 0; idx < ops.length; idx++) {
-    if (!keep[idx]) continue
-    if (prevKept >= 0 && idx > prevKept + 1) {
-      lines.push({ kind: 'hunk', text: `…` })
-    }
-    if (lines.length >= MAX_LINES) {
-      truncated = true
-      break
-    }
-    lines.push(ops[idx]!)
-    prevKept = idx
-  }
-  return { lines, added, removed, truncated }
-}
-
 const yaml = ref<YamlDraft | null>(null)
 const syntaxOpen = ref(false)
 const languageSwitch = ref<OverrideLanguage | null>(null)
@@ -1359,7 +1356,7 @@ const showRefreshBanner = computed(() => {
   <div
     class="page profiles"
     :class="{ 'drop-active': pageDragging }"
-    @dragover.prevent="pageDragging = true"
+    @dragover="onPageDragOver"
     @dragleave="onPageDragLeave"
     @drop.prevent="onPageDrop"
   >
@@ -1384,6 +1381,37 @@ const showRefreshBanner = computed(() => {
         </p>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
+        <button
+          type="button"
+          class="btn ghost sm"
+          :class="{ 'has-warn': overrideLibraryAttention }"
+          data-testid="open-override-library"
+          @click="openOverrideLibrary()"
+        >
+          <Icon name="layers" :size="14" />
+          {{ tr('覆写库') }}
+          <span v-if="enabledOverrideLibraryCount > 0" class="profiles-mini-badge mono">{{ enabledOverrideLibraryCount }}</span>
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
+          data-testid="open-visual-rules"
+          @click="openVisualRules()"
+        >
+          <Icon name="route" :size="14" />
+          {{ tr('分流规则') }}
+          <span v-if="enabledVisualRulesCount > 0" class="profiles-mini-badge mono">{{ enabledVisualRulesCount }}</span>
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="open-snapshots"
+          @click="openSnapshots()"
+        >
+          <Icon name="clock" :size="14" />
+          {{ tr('快照') }}
+        </button>
         <button
           v-if="failedSubscriptionIds.length && !store.busy.refreshAll"
           type="button"
@@ -1512,6 +1540,21 @@ const showRefreshBanner = computed(() => {
     </div>
 
     <template v-if="activeTab === 'profiles'">
+
+    <div
+      v-if="store.visualRuleWarnings.value.length > 0"
+      class="banner warn small profiles-vr-warning"
+      role="status"
+      data-testid="profiles-visual-rule-warnings"
+    >
+      <Icon name="alert" :size="15" />
+      <span class="grow">
+        {{ tr('有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。', { 0: store.visualRuleWarnings.value.length }) }}
+      </span>
+      <button type="button" class="btn ghost sm" @click="openVisualRules()">
+        {{ tr('查看规则') }}
+      </button>
+    </div>
 
     <div
       v-if="showRefreshBanner"
@@ -1668,16 +1711,26 @@ const showRefreshBanner = computed(() => {
 
     <div v-else-if="filteredProfiles.length" class="profile-grid">
       <article
-        v-for="profile in filteredProfiles"
+        v-for="(profile, index) in filteredProfiles"
         :key="profile.id"
         class="card profile"
-        :class="{ current: profile.current, failed: profile.failure || profile.override_error, busy: store.busy[`enable:${profile.id}`] }"
+        :class="{
+          current: profile.current,
+          failed: profile.failure || profile.override_error,
+          busy: store.busy[`enable:${profile.id}`],
+          'drag-over': dragOverProfileId === profile.id,
+        }"
+        :draggable="canReorderProfiles"
         :data-profile="profile.id"
         tabindex="0"
         :aria-current="profile.current ? 'true' : undefined"
         @click="onCardClick(profile)"
         @keydown="onCardKeydown($event, profile)"
         @contextmenu="openProfileContextMenu($event, profile)"
+        @dragstart="onProfileDragStart($event, profile.id)"
+        @dragover="onProfileDragOver($event, profile.id)"
+        @drop="onProfileDrop($event, profile.id)"
+        @dragend="onProfileDragEnd"
       >
         <header class="profile-head">
           <span class="sub-icon"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" /></span>
@@ -1693,6 +1746,30 @@ const showRefreshBanner = computed(() => {
             </p>
           </div>
           <span v-if="store.busy[`enable:${profile.id}`]" class="spinner sm" />
+          <template v-if="canReorderProfiles">
+            <button
+              type="button"
+              class="icon-btn xs profile-reorder-btn"
+              :disabled="index === 0 || Boolean(store.busy['reorder:profiles'])"
+              :title="tr('上移')"
+              :aria-label="tr('上移 {0}', { 0: profile.name })"
+              :data-testid="`move-profile-up-${profile.id}`"
+              @click.stop="moveProfile(index, -1)"
+            >
+              <Icon name="up" :size="13" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn xs profile-reorder-btn"
+              :disabled="index === filteredProfiles.length - 1 || Boolean(store.busy['reorder:profiles'])"
+              :title="tr('下移')"
+              :aria-label="tr('下移 {0}', { 0: profile.name })"
+              :data-testid="`move-profile-down-${profile.id}`"
+              @click.stop="moveProfile(index, 1)"
+            >
+              <Icon name="down" :size="13" />
+            </button>
+          </template>
           <button
             v-if="profile.kind === 'subscription'"
             type="button"
@@ -1775,6 +1852,16 @@ const showRefreshBanner = computed(() => {
             data-testid="quick-override"
             @click.stop="openYaml(profile, 'override')"
           > {{ tr('覆写') }} </button>
+          <button
+            v-if="boundOverrideCount(profile) > 0"
+            type="button"
+            class="tag tag-btn accent"
+            :title="tr('点击管理此配置关联的覆写库条目')"
+            data-testid="profile-override-library-badge"
+            @click.stop="openOverrideLibrary(profile.id)"
+          >
+            {{ tr('覆写库 +{0}', { 0: boundOverrideCount(profile) }) }}
+          </button>
           <span v-if="profile.age_recipients.length" class="tag" :title="tr('订阅内容使用 age 私钥解密')"><Icon name="shield" :size="11" />age</span>
           <span
             v-if="profile.current && overlayActiveCount > 0"
@@ -2218,7 +2305,20 @@ const showRefreshBanner = computed(() => {
           </button>
         </header>
         <p v-if="preview.error" class="field-error small" role="alert"><Icon name="alert" :size="13" /> {{ tr(preview.error) }}</p>
-        <ol v-if="preview.logs.length" class="override-logs mono small" :aria-label="tr('脚本输出')">
+        <ul v-if="preview.steps?.length" class="preview-steps-list" data-testid="override-preview-steps">
+          <li v-for="(step, idx) in preview.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
+            <div class="preview-step-head">
+              <strong>{{ step.name }}</strong>
+              <span class="tag sm mono">{{ step.kind }}</span>
+              <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
+              <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
+            </div>
+            <ol v-if="step.logs.length" class="override-logs mono small">
+              <li v-for="(line, lIdx) in step.logs" :key="lIdx">{{ line }}</li>
+            </ol>
+          </li>
+        </ul>
+        <ol v-else-if="preview.logs.length" class="override-logs mono small" :aria-label="tr('脚本输出')">
           <li v-for="(line, index) in preview.logs" :key="index">{{ line }}</li>
         </ol>
         <template v-if="!preview.error">
@@ -2358,6 +2458,30 @@ const showRefreshBanner = computed(() => {
       :open="landingRulesOpen"
       :compact="compact"
       @close="landingRulesOpen = false"
+    />
+
+    <OverrideLibraryModal
+      v-if="overrideLibraryOpen"
+      :open="overrideLibraryOpen"
+      :profile-id="overrideLibraryProfileId"
+      :compact="compact"
+      @close="overrideLibraryOpen = false"
+    />
+
+    <VisualRulesModal
+      v-if="visualRulesOpen"
+      :open="visualRulesOpen"
+      :profile-id="visualRulesProfileId"
+      :compact="compact"
+      @close="visualRulesOpen = false"
+    />
+
+    <SnapshotsModal
+      v-if="snapshotsOpen"
+      :open="snapshotsOpen"
+      :profile-id="snapshotsProfileId"
+      :compact="compact"
+      @close="snapshotsOpen = false"
     />
   </div>
 </template>
@@ -2512,5 +2636,58 @@ const showRefreshBanner = computed(() => {
   padding: 10px 12px;
   margin: 0;
   text-align: center;
+}
+
+.profiles-mini-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.head-actions .btn.has-warn {
+  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
+}
+
+.profile[draggable="true"] {
+  cursor: grab;
+}
+
+.profile.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.profile-reorder-btn {
+  flex: none;
+}
+
+.preview-steps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.preview-step-row {
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+}
+
+.preview-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 </style>

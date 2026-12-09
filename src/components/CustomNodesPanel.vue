@@ -44,10 +44,71 @@ const query = ref('')
 type RouteFilter = 'all' | 'chain' | 'direct' | 'disabled'
 const routeFilter = ref<RouteFilter>('all')
 const sortBy = ref<'default' | 'delay'>('default')
+const REORDER_MIME = 'application/x-billow-reorder'
+
 const batchMode = ref(false)
 const selectedIds = ref<Set<string>>(new Set())
 const batchBusy = ref(false)
 const batchDeleteConfirm = ref(false)
+const draggingNodeId = ref<string | null>(null)
+const dragOverNodeId = ref<string | null>(null)
+
+const canReorder = computed(
+  () =>
+    nodes.value.length > 1 &&
+    sortBy.value === 'default' &&
+    routeFilter.value === 'all' &&
+    !query.value.trim(),
+)
+
+async function moveCustomNode(index: number, delta: -1 | 1) {
+  if (!canReorder.value || store.busy['reorder:customNodes']) return
+  const ids = nodes.value.map((n) => n.id)
+  const nextIndex = index + delta
+  if (nextIndex < 0 || nextIndex >= ids.length) return
+  const [moved] = ids.splice(index, 1)
+  ids.splice(nextIndex, 0, moved!)
+  await store.reorderCustomNodes(ids)
+}
+
+function onNodeDragStart(event: DragEvent, id: string) {
+  if (!canReorder.value) return
+  draggingNodeId.value = id
+  event.dataTransfer?.setData(REORDER_MIME, `custom-node:${id}`)
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
+}
+
+function onNodeDragOver(event: DragEvent, targetId: string) {
+  if (!canReorder.value) return
+  if (!draggingNodeId.value && !event.dataTransfer?.types.includes(REORDER_MIME)) return
+  event.preventDefault()
+  dragOverNodeId.value = targetId
+}
+
+async function onNodeDrop(event: DragEvent, targetId: string) {
+  if (!canReorder.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  const payload = event.dataTransfer?.getData(REORDER_MIME) || ''
+  const sourceId =
+    draggingNodeId.value ||
+    (payload.startsWith('custom-node:') ? payload.slice('custom-node:'.length) : '')
+  draggingNodeId.value = null
+  dragOverNodeId.value = null
+  if (!sourceId || sourceId === targetId) return
+  const ids = nodes.value.map((n) => n.id)
+  const from = ids.indexOf(sourceId)
+  const to = ids.indexOf(targetId)
+  if (from < 0 || to < 0) return
+  const [moved] = ids.splice(from, 1)
+  ids.splice(to, 0, moved!)
+  await store.reorderCustomNodes(ids)
+}
+
+function onNodeDragEnd() {
+  draggingNodeId.value = null
+  dragOverNodeId.value = null
+}
 
 watch([disabledCount, totalChainedCount, totalDirectCount], ([dis, ch, dir]) => {
   if (routeFilter.value === 'disabled' && dis === 0) routeFilter.value = 'all'
@@ -686,15 +747,21 @@ async function confirmDelete() {
       :class="{ 'overlay-paused': overlayPaused }"
     >
       <li
-        v-for="node in filteredNodes"
+        v-for="(node, index) in filteredNodes"
         :key="node.id"
         class="custom-node-card"
         :class="{
           disabled: !node.enabled,
           chained: node.enabled && dialerMeta(node.dialer).kind === 'chain',
           'has-warn': node.enabled && dialerMeta(node.dialer).kind === 'warn',
+          'drag-over': dragOverNodeId === node.id,
         }"
+        :draggable="canReorder"
         :data-custom-node="node.id"
+        @dragstart="onNodeDragStart($event, node.id)"
+        @dragover="onNodeDragOver($event, node.id)"
+        @drop="onNodeDrop($event, node.id)"
+        @dragend="onNodeDragEnd"
       >
         <div class="custom-node-card-top">
           <button
@@ -742,6 +809,30 @@ async function confirmDelete() {
             </span>
           </div>
           <div class="custom-node-actions">
+            <template v-if="canReorder && !batchMode">
+              <button
+                type="button"
+                class="icon-btn xs custom-node-tool"
+                :disabled="index === 0 || Boolean(store.busy['reorder:customNodes'])"
+                :title="tr('上移')"
+                :aria-label="tr('上移 {0}', { 0: node.name })"
+                :data-testid="`move-custom-node-up-${node.id}`"
+                @click="moveCustomNode(index, -1)"
+              >
+                <Icon name="up" :size="13" />
+              </button>
+              <button
+                type="button"
+                class="icon-btn xs custom-node-tool"
+                :disabled="index === filteredNodes.length - 1 || Boolean(store.busy['reorder:customNodes'])"
+                :title="tr('下移')"
+                :aria-label="tr('下移 {0}', { 0: node.name })"
+                :data-testid="`move-custom-node-down-${node.id}`"
+                @click="moveCustomNode(index, 1)"
+              >
+                <Icon name="down" :size="13" />
+              </button>
+            </template>
             <Toggle
               :model-value="node.enabled"
               :busy="Boolean(store.busy[`customNodes:toggle:${node.id}`])"
@@ -1092,5 +1183,14 @@ async function confirmDelete() {
 .custom-batch-check.checked {
   background: var(--accent);
   border-color: var(--accent);
+}
+
+.custom-node-card[draggable="true"] {
+  cursor: grab;
+}
+
+.custom-node-card.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 </style>

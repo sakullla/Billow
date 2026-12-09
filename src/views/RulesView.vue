@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
@@ -15,9 +15,21 @@ import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
 import type { RuleMatchResult, RuleRow } from '../lib/types'
 
+const VisualRulesModal = defineAsyncComponent(() => import('../components/VisualRulesModal.vue'))
+
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const visualRulesOpen = ref(false)
+const enabledVisualRulesCount = computed(
+  () => store.visualRules.value.rules.filter((rule) => rule.enabled).length,
+)
+
+function onVisualRulesSaved() {
+  if (snap.value.kernel_running) {
+    void load(true)
+  }
+}
 
 type SortKey = 'order' | 'hits'
 
@@ -747,6 +759,17 @@ onBeforeUnmount(() => {
       <div class="head-actions">
         <button
           type="button"
+          class="btn ghost sm"
+          :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
+          data-testid="open-visual-rules"
+          @click="visualRulesOpen = true"
+        >
+          <Icon name="sliders" :size="14" />
+          {{ tr('分流规则') }}
+          <span v-if="enabledVisualRulesCount > 0" class="rules-mini-badge mono">{{ enabledVisualRulesCount }}</span>
+        </button>
+        <button
+          type="button"
           class="btn ghost sm rule-matcher-toggle"
           :class="{ active: matcherOpen }"
           :disabled="!snap.kernel_running"
@@ -781,6 +804,21 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </header>
+
+    <div
+      v-if="store.visualRuleWarnings.value.length > 0"
+      class="banner warn small"
+      role="status"
+      data-testid="rules-visual-warnings"
+    >
+      <Icon name="alert" :size="15" />
+      <span class="grow">
+        {{ tr('有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。', { 0: store.visualRuleWarnings.value.length }) }}
+      </span>
+      <button type="button" class="btn ghost sm" @click="visualRulesOpen = true">
+        {{ tr('修改规则') }}
+      </button>
+    </div>
 
     <Skeleton v-if="loading && !rules.length && snap.kernel_running" variant="list" :rows="8" />
 
@@ -1114,6 +1152,15 @@ onBeforeUnmount(() => {
           <Icon v-else :name="store.hasProfiles.value ? 'power' : 'plus'" :size="14" />
           {{ store.hasProfiles.value ? (store.connecting.value ? tr('连接中') : tr('立即连接')) : tr('添加配置') }}
         </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="empty-open-visual-rules"
+          @click="visualRulesOpen = true"
+        >
+          <Icon name="sliders" :size="14" />
+          {{ tr('编辑分流规则') }}
+        </button>
       </template>
     </EmptyState>
     <EmptyState v-else-if="loaded && error && !rules.length" variant="error" :title="tr('读取失败')" :description="error">
@@ -1362,6 +1409,15 @@ onBeforeUnmount(() => {
       @select="onContextSelect"
       @close="closeCtxMenu"
     />
+
+    <VisualRulesModal
+      v-if="visualRulesOpen"
+      :open="visualRulesOpen"
+      :profile-id="snap.active_id"
+      :compact="compact"
+      @close="visualRulesOpen = false"
+      @saved="onVisualRulesSaved"
+    />
   </div>
 </template>
 
@@ -1563,5 +1619,22 @@ onBeforeUnmount(() => {
   word-break: break-word;
   overflow: visible;
   text-overflow: clip;
+}
+
+.rules-mini-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.head-actions .btn.has-warn {
+  border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
 }
 </style>
