@@ -379,6 +379,16 @@ jobs:
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           set -euo pipefail
+          # Build with the newest installed Xcode. App Store Connect requires
+          # the iOS 26 SDK; the packer rejects SDKs older than 26.2.
+          xcode=$(for app in /Applications/Xcode*.app; do
+            version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null) || continue
+            printf '%s %s\n' "$version" "$app"
+          done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 | cut -d' ' -f2-)
+          test -n "$xcode"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           packer=tool/ios/release-ipa.sh
           if [ "$IOS_PACKAGING_RECOVERY" = true ]; then

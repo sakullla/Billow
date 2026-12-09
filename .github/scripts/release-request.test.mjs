@@ -7,6 +7,7 @@ test('matching version tag builds every supported installer', () => {
   const result = releaseRequest({ eventName: 'push', ref: 'refs/tags/v0.1.16', version: '0.1.16' })
   assert.equal(result.tag, 'v0.1.16')
   assert.deepEqual([...new Set(result.matrix.map(target => target.platform))], ['windows', 'macos', 'linux', 'android', 'ios'])
+  assert.equal(result.matrix.find(target => target.platform === 'ios').os, 'macos-26')
   assert.equal(result.matrix.length, 5)
   assert.ok(result.matrix.every(target => target.edition === 'mihomo'))
   for (const target of result.matrix) {

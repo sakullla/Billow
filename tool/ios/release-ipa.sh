@@ -11,6 +11,14 @@ case "$edition" in
   *) echo "Invalid iOS edition" >&2; exit 1 ;;
 esac
 
+# App Store Connect rejects apps built with an older iOS SDK.
+minimum_sdk=26.2
+sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+if [[ $(printf '%s\n%s\n' "$minimum_sdk" "$sdk" | sort -t. -k1,1n -k2,2n | head -1) != "$minimum_sdk" ]]; then
+  echo "iOS SDK $sdk is older than $minimum_sdk; select a newer Xcode" >&2
+  exit 1
+fi
+
 scratch=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/billow-ios.XXXXXX")
 cp src-tauri/Cargo.toml "$scratch/Cargo.toml"
 cleanup() {
@@ -53,6 +61,7 @@ version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -o - "$app/Inf
 build=$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$app/Info.plist")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$version" == "${RELEASE_VERSION:-$version}" ]]
 [[ $($plist -c 'Print :CFBundleIdentifier' "$app/Info.plist") == "$host_id" ]]
+[[ $($plist -c 'Print :DTSDKName' "$app/Info.plist") == "iphoneos$sdk" ]]
 [[ $($plist -c 'Print :CFBundleIdentifier' "$tunnel/Info.plist") == "$host_id.$edition" ]]
 point=com.apple.networkextension.packet-tunnel
 principal="$tunnel_name.${tunnel_name#Billow}TunnelProvider"

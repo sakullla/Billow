@@ -6,7 +6,8 @@ const targets = [
   { os: 'macos-15', platform: 'macos', target: 'aarch64-apple-darwin', mobile: '', args: `--target aarch64-apple-darwin --bundles app,dmg ${desktopCargoArgs}` },
   { os: 'ubuntu-22.04', platform: 'linux', target: 'x86_64-unknown-linux-gnu', mobile: '', args: `--verbose --verbose --target x86_64-unknown-linux-gnu --bundles deb,appimage ${desktopCargoArgs}` },
   { os: 'ubuntu-22.04', platform: 'android', target: 'aarch64-linux-android', mobile: 'android', args: '--target aarch64 --apk --split-per-abi' },
-  { os: 'macos-15', platform: 'ios', target: 'aarch64-apple-ios', mobile: 'ios', args: '' },
+  // App Store Connect only accepts builds from the iOS 26+ SDK.
+  { os: 'macos-26', platform: 'ios', target: 'aarch64-apple-ios', mobile: 'ios', args: '' },
 ]
 
 function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion, sha }) {
