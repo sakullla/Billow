@@ -28,6 +28,7 @@ export interface ProfileItem {
   current: boolean
   failure: string | null
   override_text: string
+  override_ids?: string[]
   override_error: string | null
   used: number | null
   total: number | null
@@ -326,10 +327,269 @@ export interface ConfigValues {
   tun_route_exclude_address: string[] | null
 }
 
+export type OverrideSourceKind = 'local' | 'remote'
+export type OverrideKind = 'yaml' | 'script'
+
+export interface OverrideItemView {
+  id: string
+  name: string
+  source_kind: OverrideSourceKind
+  global: boolean
+  enabled: boolean
+  content: string
+  url: string
+  user_agent: string
+  interval_hours: number
+  updated_ms: number | null
+  last_success_ms: number | null
+  failure: string | null
+  kind: OverrideKind
+  content_sha256: string
+  confirmed_script_sha256: string | null
+  needs_script_confirmation: boolean
+}
+
+export interface SaveOverrideItemInput {
+  id?: string | null
+  name: string
+  source_kind?: OverrideSourceKind
+  global?: boolean
+  enabled?: boolean
+  content?: string
+  url?: string
+  user_agent?: string
+  interval_hours?: number
+  confirm_script_sha256?: string | null
+}
+
+export interface OverrideStepTrace {
+  source_id: string
+  name: string
+  kind: string
+  logs: string[]
+  error: string | null
+  skipped_reason: string | null
+}
+
 /** A 覆写 applied to its profile without saving. */
 export interface OverridePreview {
   yaml: string
   logs: string[]
+  steps?: OverrideStepTrace[]
+}
+
+export const VISUAL_RULE_TYPES = [
+  'DOMAIN',
+  'DOMAIN-SUFFIX',
+  'DOMAIN-KEYWORD',
+  'IP-CIDR',
+  'IP-CIDR6',
+  'GEOIP',
+  'GEOSITE',
+  'RULE-SET',
+  'PROCESS-NAME',
+  'DST-PORT',
+] as const
+
+export type VisualRuleType = (typeof VISUAL_RULE_TYPES)[number]
+
+export type VisualRuleScope =
+  | { kind: 'global' }
+  | { kind: 'profile'; profile_id: string }
+
+export interface VisualRule {
+  id: string
+  enabled: boolean
+  scope: VisualRuleScope
+  rule_type: VisualRuleType
+  value: string
+  policy: string
+  no_resolve: boolean
+  note: string
+}
+
+export interface VisualRulesState {
+  next_id: number
+  rules: VisualRule[]
+}
+
+export interface VisualRuleWarning {
+  rule_id: string
+  policy: string
+  reason: string
+}
+
+export interface VisualRulesPreview {
+  lines: string[]
+  warnings: VisualRuleWarning[]
+}
+
+export function emptyVisualRulesState(): VisualRulesState {
+  return { next_id: 1, rules: [] }
+}
+
+export function visualRuleSupportsNoResolve(ruleType: VisualRuleType): boolean {
+  return ruleType === 'IP-CIDR' || ruleType === 'IP-CIDR6' || ruleType === 'GEOIP'
+}
+
+export function formatVisualRuleLine(
+  rule: Pick<VisualRule, 'rule_type' | 'value' | 'policy' | 'no_resolve'>,
+): string {
+  const value = rule.value.trim()
+  const policy = rule.policy.trim()
+  if (rule.no_resolve && visualRuleSupportsNoResolve(rule.rule_type)) {
+    return `${rule.rule_type},${value},${policy},no-resolve`
+  }
+  return `${rule.rule_type},${value},${policy}`
+}
+
+export type SnapshotTrigger =
+  | 'subscription_update'
+  | 'yaml_edit'
+  | 'override_save'
+  | 'visual_rules_save'
+  | 'auto_sync_pull'
+  | 'manual_rollback'
+
+export type SnapshotScope =
+  | { kind: 'profile'; profile_id: string; profile_name: string }
+  | { kind: 'workspace' }
+
+export interface SnapshotMeta {
+  id: string
+  created_ms: number
+  trigger: SnapshotTrigger
+  scope: SnapshotScope
+  content_sha256: string
+  byte_size: number
+  proxy_count: number
+  rule_count: number
+  summary: string
+}
+
+export interface SnapshotDiffView {
+  meta: SnapshotMeta
+  snapshot_text: string
+  current_text: string
+}
+
+export type WinServiceState =
+  | 'not_installed'
+  | 'running'
+  | 'stopped'
+  | 'needs_repair'
+  | 'unsupported'
+
+export interface WinServiceStatus {
+  supported: boolean
+  state: WinServiceState
+  service_name: string
+  installed_version: string | null
+  expected_version: string
+  active_kernel_pid: number | null
+  detail: string | null
+}
+
+export function defaultWinServiceStatus(): WinServiceStatus {
+  return {
+    supported: false,
+    state: 'unsupported',
+    service_name: 'BillowKernelService',
+    installed_version: null,
+    expected_version: '',
+    active_kernel_pid: null,
+    detail: null,
+  }
+}
+
+export type WifiSceneAction = 'direct' | 'disconnect'
+export type WifiPermissionState = 'granted' | 'denied' | 'restricted' | 'unknown'
+export type WifiScenePlatformMode = 'desktop' | 'android' | 'ios_on_demand'
+
+export interface WifiSceneSettings {
+  enabled: boolean
+  trusted_ssids: string[]
+  action: WifiSceneAction
+}
+
+export interface WifiSceneStatus {
+  enabled: boolean
+  trusted_ssids: string[]
+  action: WifiSceneAction
+  current_ssid: string | null
+  permission: WifiPermissionState
+  active: boolean
+  active_ssid: string | null
+  overridden: boolean
+  platform_mode: WifiScenePlatformMode | string
+}
+
+export function defaultWifiSceneSettings(): WifiSceneSettings {
+  return { enabled: false, trusted_ssids: [], action: 'direct' }
+}
+
+export function defaultWifiSceneStatus(): WifiSceneStatus {
+  return {
+    enabled: false,
+    trusted_ssids: [],
+    action: 'direct',
+    current_ssid: null,
+    permission: 'unknown',
+    active: false,
+    active_ssid: null,
+    overridden: false,
+    platform_mode: 'desktop',
+  }
+}
+
+export type SyncPhase = 'idle' | 'syncing' | 'synced' | 'conflict' | 'error'
+export type SyncConflictResolution = 'keep_local' | 'use_remote'
+
+export interface SyncConflictInfo {
+  detected_ms: number
+  local_hash: string
+  remote_rev: number
+  remote_file: string
+  remote_device: string
+  remote_updated_ms: number
+  remote_encrypted: boolean
+  remote_hash: string
+}
+
+export interface SyncStatus {
+  enabled: boolean
+  interval_mins: number
+  max_remote: number
+  encrypted: boolean
+  passphrase_stored: boolean
+  secret_store_available: boolean
+  secret_store_backend: string
+  secret_store_reason: string | null
+  phase: SyncPhase
+  last_synced_ms: number | null
+  last_synced_rev: number
+  conflict: SyncConflictInfo | null
+  last_error: string | null
+  local_dirty: boolean
+}
+
+export function defaultSyncStatus(): SyncStatus {
+  return {
+    enabled: false,
+    interval_mins: 15,
+    max_remote: 10,
+    encrypted: false,
+    passphrase_stored: false,
+    secret_store_available: false,
+    secret_store_backend: 'none',
+    secret_store_reason: null,
+    phase: 'idle',
+    last_synced_ms: null,
+    last_synced_rev: 0,
+    conflict: null,
+    last_error: null,
+    local_dirty: false,
+  }
 }
 
 /**
@@ -715,6 +975,9 @@ export interface Snapshot {
   custom_nodes_warnings: CustomNodeWarning[]
   custom_profile_active: boolean
   landing_presets: LandingPresetInfo[]
+  override_library: OverrideItemView[]
+  visual_rules: VisualRulesState
+  visual_rule_warnings: VisualRuleWarning[]
 }
 
 export interface KernelStatus {
@@ -933,6 +1196,10 @@ export interface ShellState {
   language: LanguagePreference
   /** Effective locale after `system` is resolved by the backend. */
   locale: Locale
+  /** Favorited node names per proxy group (R7), synced via ShellBackup. */
+  favorite_nodes: Record<string, string[]>
+  /** Pinned proxy group names on the Home page (R7), synced via ShellBackup. */
+  home_pinned_groups: string[]
 }
 
 /** A backup file the WebDAV listing reports (R38). */
@@ -986,7 +1253,7 @@ export interface WebdavTestResult {
   error: string | null
 }
 
-/** One thing a desktop global shortcut can do (R39); the ids are stored as is. */
+/** One thing a desktop global shortcut can do (R39, R7); the ids are stored as is. */
 export type HotkeyAction =
   | 'connect'
   | 'proxy'
@@ -994,6 +1261,10 @@ export type HotkeyAction =
   | 'mode-rule'
   | 'mode-global'
   | 'mode-direct'
+  | 'mode-cycle'
+  | 'test-all'
+  | 'refresh-all'
+  | 'copy-proxy-env'
   | 'window'
 
 export const HOTKEY_ACTIONS: readonly HotkeyAction[] = [
@@ -1003,6 +1274,10 @@ export const HOTKEY_ACTIONS: readonly HotkeyAction[] = [
   'mode-rule',
   'mode-global',
   'mode-direct',
+  'mode-cycle',
+  'test-all',
+  'refresh-all',
+  'copy-proxy-env',
   'window',
 ]
 
@@ -1341,6 +1616,9 @@ export function emptySnapshot(): Snapshot {
     custom_nodes_warnings: [],
     custom_profile_active: false,
     landing_presets: defaultLandingPresets(),
+    override_library: [],
+    visual_rules: emptyVisualRulesState(),
+    visual_rule_warnings: [],
   }
 }
 
@@ -1804,6 +2082,252 @@ export function normalizeRuntimeLogLevelResult(raw: unknown): RuntimeLogLevelRes
   }
 }
 
+export function normalizeOverrideStepTrace(raw: unknown): OverrideStepTrace {
+  const value = obj(raw)
+  return {
+    source_id: str(value.source_id),
+    name: str(value.name),
+    kind: str(value.kind, 'yaml'),
+    logs: strings(value.logs),
+    error: optStr(value.error),
+    skipped_reason: optStr(value.skipped_reason),
+  }
+}
+
+export function normalizeOverridePreview(raw: unknown): OverridePreview {
+  const value = obj(raw)
+  return {
+    yaml: str(value.yaml),
+    logs: strings(value.logs),
+    steps: list(value.steps).map(normalizeOverrideStepTrace),
+  }
+}
+
+export function normalizeOverrideItemView(raw: unknown): OverrideItemView | null {
+  const value = obj(raw)
+  const id = str(value.id).trim()
+  if (!id) return null
+  return {
+    id,
+    name: str(value.name),
+    source_kind: value.source_kind === 'remote' ? 'remote' : 'local',
+    global: Boolean(value.global),
+    enabled: value.enabled !== false,
+    content: str(value.content),
+    url: str(value.url),
+    user_agent: str(value.user_agent),
+    interval_hours: num(value.interval_hours) ?? 0,
+    updated_ms: num(value.updated_ms) || null,
+    last_success_ms: num(value.last_success_ms) || null,
+    failure: optStr(value.failure),
+    kind: value.kind === 'script' ? 'script' : 'yaml',
+    content_sha256: str(value.content_sha256),
+    confirmed_script_sha256: optStr(value.confirmed_script_sha256),
+    needs_script_confirmation: Boolean(value.needs_script_confirmation),
+  }
+}
+
+function normalizeVisualRuleType(raw: unknown): VisualRuleType | null {
+  const text = str(raw).trim().toUpperCase()
+  return (VISUAL_RULE_TYPES as readonly string[]).includes(text) ? (text as VisualRuleType) : null
+}
+
+function normalizeVisualRuleScope(raw: unknown): VisualRuleScope {
+  const value = obj(raw)
+  if (value.kind === 'profile') {
+    const profileId = str(value.profile_id).trim()
+    if (profileId) return { kind: 'profile', profile_id: profileId }
+  }
+  return { kind: 'global' }
+}
+
+export function normalizeVisualRule(raw: unknown): VisualRule | null {
+  const value = obj(raw)
+  const ruleType = normalizeVisualRuleType(value.rule_type)
+  if (!ruleType) return null
+  return {
+    id: str(value.id).trim(),
+    enabled: value.enabled !== false,
+    scope: normalizeVisualRuleScope(value.scope),
+    rule_type: ruleType,
+    value: str(value.value),
+    policy: str(value.policy),
+    no_resolve: visualRuleSupportsNoResolve(ruleType) ? Boolean(value.no_resolve) : false,
+    note: str(value.note),
+  }
+}
+
+export function normalizeVisualRulesState(raw: unknown): VisualRulesState {
+  if (!raw || typeof raw !== 'object') return emptyVisualRulesState()
+  const value = obj(raw)
+  return {
+    next_id: Math.max(1, num(value.next_id) ?? 1),
+    rules: list(value.rules)
+      .map(normalizeVisualRule)
+      .filter((item): item is VisualRule => item !== null),
+  }
+}
+
+export function normalizeVisualRuleWarning(raw: unknown): VisualRuleWarning | null {
+  const value = obj(raw)
+  const reason = str(value.reason).trim()
+  if (!reason) return null
+  return {
+    rule_id: str(value.rule_id),
+    policy: str(value.policy),
+    reason,
+  }
+}
+
+export function normalizeVisualRulesPreview(raw: unknown): VisualRulesPreview {
+  const value = obj(raw)
+  return {
+    lines: strings(value.lines),
+    warnings: list(value.warnings)
+      .map(normalizeVisualRuleWarning)
+      .filter((item): item is VisualRuleWarning => item !== null),
+  }
+}
+
+const SNAPSHOT_TRIGGERS = new Set<SnapshotTrigger>([
+  'subscription_update',
+  'yaml_edit',
+  'override_save',
+  'visual_rules_save',
+  'auto_sync_pull',
+  'manual_rollback',
+])
+
+export function normalizeSnapshotMeta(raw: unknown): SnapshotMeta | null {
+  const value = obj(raw)
+  const id = str(value.id).trim()
+  if (!id) return null
+  const triggerRaw = str(value.trigger) as SnapshotTrigger
+  const trigger: SnapshotTrigger = SNAPSHOT_TRIGGERS.has(triggerRaw) ? triggerRaw : 'yaml_edit'
+  const scopeObj = obj(value.scope)
+  const scope: SnapshotScope =
+    scopeObj.kind === 'profile' && str(scopeObj.profile_id).trim()
+      ? {
+          kind: 'profile',
+          profile_id: str(scopeObj.profile_id).trim(),
+          profile_name: str(scopeObj.profile_name),
+        }
+      : { kind: 'workspace' }
+  return {
+    id,
+    created_ms: num(value.created_ms) ?? 0,
+    trigger,
+    scope,
+    content_sha256: str(value.content_sha256),
+    byte_size: num(value.byte_size) ?? 0,
+    proxy_count: num(value.proxy_count) ?? 0,
+    rule_count: num(value.rule_count) ?? 0,
+    summary: str(value.summary),
+  }
+}
+
+export function normalizeSnapshotDiffView(raw: unknown): SnapshotDiffView {
+  const value = obj(raw)
+  const meta = normalizeSnapshotMeta(value.meta) ?? {
+    id: '',
+    created_ms: 0,
+    trigger: 'yaml_edit',
+    scope: { kind: 'workspace' },
+    content_sha256: '',
+    byte_size: 0,
+    proxy_count: 0,
+    rule_count: 0,
+    summary: '',
+  }
+  return {
+    meta,
+    snapshot_text: str(value.snapshot_text),
+    current_text: str(value.current_text),
+  }
+}
+
+const WIN_SERVICE_STATES = new Set<WinServiceState>([
+  'not_installed',
+  'running',
+  'stopped',
+  'needs_repair',
+  'unsupported',
+])
+
+export function normalizeWinServiceStatus(raw: unknown): WinServiceStatus {
+  const value = obj(raw)
+  const stateRaw = str(value.state) as WinServiceState
+  return {
+    supported: Boolean(value.supported),
+    state: WIN_SERVICE_STATES.has(stateRaw) ? stateRaw : 'unsupported',
+    service_name: str(value.service_name, 'BillowKernelService'),
+    installed_version: optStr(value.installed_version),
+    expected_version: str(value.expected_version),
+    active_kernel_pid: num(value.active_kernel_pid),
+    detail: optStr(value.detail),
+  }
+}
+
+const WIFI_PERMISSIONS = new Set<WifiPermissionState>(['granted', 'denied', 'restricted', 'unknown'])
+
+export function normalizeWifiSceneStatus(raw: unknown): WifiSceneStatus {
+  const value = obj(raw)
+  const permRaw = str(value.permission).toLowerCase() as WifiPermissionState
+  return {
+    enabled: Boolean(value.enabled),
+    trusted_ssids: strings(value.trusted_ssids)
+      .map((item) => item.trim())
+      .filter(Boolean),
+    action: value.action === 'disconnect' ? 'disconnect' : 'direct',
+    current_ssid: optStr(value.current_ssid),
+    permission: WIFI_PERMISSIONS.has(permRaw) ? permRaw : 'unknown',
+    active: Boolean(value.active),
+    active_ssid: optStr(value.active_ssid),
+    overridden: Boolean(value.overridden),
+    platform_mode: str(value.platform_mode, 'desktop'),
+  }
+}
+
+const SYNC_PHASES = new Set<SyncPhase>(['idle', 'syncing', 'synced', 'conflict', 'error'])
+
+export function normalizeSyncConflictInfo(raw: unknown): SyncConflictInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const value = obj(raw)
+  const remoteFile = str(value.remote_file).trim()
+  if (!remoteFile) return null
+  return {
+    detected_ms: num(value.detected_ms) ?? 0,
+    local_hash: str(value.local_hash),
+    remote_rev: num(value.remote_rev) ?? 0,
+    remote_file: remoteFile,
+    remote_device: str(value.remote_device),
+    remote_updated_ms: num(value.remote_updated_ms) ?? 0,
+    remote_encrypted: Boolean(value.remote_encrypted),
+    remote_hash: str(value.remote_hash),
+  }
+}
+
+export function normalizeSyncStatus(raw: unknown): SyncStatus {
+  const value = obj(raw)
+  const phaseRaw = str(value.phase) as SyncPhase
+  return {
+    enabled: Boolean(value.enabled),
+    interval_mins: num(value.interval_mins) ?? 15,
+    max_remote: num(value.max_remote) ?? 10,
+    encrypted: Boolean(value.encrypted),
+    passphrase_stored: Boolean(value.passphrase_stored),
+    secret_store_available: Boolean(value.secret_store_available),
+    secret_store_backend: str(value.secret_store_backend, 'none'),
+    secret_store_reason: optStr(value.secret_store_reason),
+    phase: SYNC_PHASES.has(phaseRaw) ? phaseRaw : 'idle',
+    last_synced_ms: num(value.last_synced_ms) || null,
+    last_synced_rev: num(value.last_synced_rev) ?? 0,
+    conflict: normalizeSyncConflictInfo(value.conflict),
+    last_error: optStr(value.last_error),
+    local_dirty: Boolean(value.local_dirty),
+  }
+}
+
 export function normalizeLinuxTunStatus(raw: unknown): LinuxTunStatus {
   const value = obj(raw)
   return {
@@ -1846,6 +2370,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
         current: Boolean(profile.current),
         failure: optStr(profile.failure),
         override_text: str(profile.override_text),
+        override_ids: strings(profile.override_ids).filter((item) => item.trim().length > 0),
         override_error: optStr(profile.override_error),
         used: num(profile.used),
         total: num(profile.total) || null,
@@ -1982,6 +2507,13 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
           .map(normalizeLandingPresetInfo)
           .filter((item): item is LandingPresetInfo => item !== null)
       : defaultLandingPresets(),
+    override_library: list(source.override_library)
+      .map(normalizeOverrideItemView)
+      .filter((item): item is OverrideItemView => item !== null),
+    visual_rules: normalizeVisualRulesState(source.visual_rules),
+    visual_rule_warnings: list(source.visual_rule_warnings)
+      .map(normalizeVisualRuleWarning)
+      .filter((item): item is VisualRuleWarning => item !== null),
   }
 }
 

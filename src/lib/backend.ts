@@ -9,13 +9,20 @@ import {
   normalizeKernel,
   normalizeIosEngines,
   normalizeLinuxTunStatus,
+  normalizeOverridePreview,
   normalizePalette,
   normalizeParseNodesResult,
   normalizeRuleMatchResult,
   normalizeRuleRow,
   normalizeRuntimeLogLevelResult,
   normalizeSnapshot,
+  normalizeSnapshotDiffView,
+  normalizeSnapshotMeta,
+  normalizeSyncStatus,
   normalizeTrafficHistory,
+  normalizeVisualRulesPreview,
+  normalizeWifiSceneStatus,
+  normalizeWinServiceStatus,
   HOTKEY_ACTIONS,
   type AppInfo,
   type ConfigOverview,
@@ -56,16 +63,31 @@ import {
   type RuntimeLogLevel,
   type RuntimeLogLevelResult,
   type SaveCustomNodeInput,
+  type SaveOverrideItemInput,
   type ShellState,
   type Snapshot,
+  type SnapshotDiffView,
+  type SnapshotMeta,
+  type SyncConflictResolution,
+  type SyncStatus,
   type ThemePreference,
   type TrafficHistoryView,
   type TrafficRange,
   type UwpApp,
+  type VisualRule,
+  type VisualRulesPreview,
   type WebdavSettings,
   type WebdavTestResult,
+  type WifiSceneSettings,
+  type WifiSceneStatus,
+  type WinServiceStatus,
 } from './types'
 import { normalizeLanguage, normalizeLocale, t } from './i18n'
+import {
+  normalizeFavoriteNodes,
+  normalizeHomePinnedGroups,
+  toPlainFavoriteNodes,
+} from './proxyFilters'
 import { createDemoBackend } from './demo'
 
 /** Rule rows plus the runtime-disabled keys; the keys are never persisted. */
@@ -93,7 +115,13 @@ export interface Backend {
   /** Store the language preference and return the effective locale (R42). */
   setLanguage(language: LanguagePreference): Promise<ShellState>
   setEntry(entry: string): Promise<void>
+  /** Persist per-group favorited node names and refresh the desktop tray (R7). */
+  setFavoriteNodes(favoriteNodes: Record<string, string[]>): Promise<ShellState>
+  /** Persist Home pinned proxy group names (R7). */
+  setHomePinnedGroups(groups: string[]): Promise<ShellState>
   appInfo(): Promise<AppInfo>
+  /** Open the local data directory on desktop and return its resolved path (R7). */
+  openDataDir(): Promise<string>
   setAutostart(enabled: boolean): Promise<AppInfo>
   setAppBehavior(
     closeToTray: boolean,
@@ -159,6 +187,57 @@ export interface Backend {
   saveOverride(id: string, text: string): Promise<Snapshot>
   /** Apply an unsaved 覆写 to the profile: merged YAML plus script `console` output. Rejects with the reason. */
   previewOverride(id: string, text: string): Promise<OverridePreview>
+  /** Persist profile display ordering (R7). */
+  reorderProfiles(ids: string[]): Promise<Snapshot>
+  /** Persist custom-node display ordering (R7). */
+  reorderCustomNodes(ids: string[]): Promise<Snapshot>
+
+  /** Create or update a local/remote reusable override library item (R1). */
+  saveOverrideItem(input: SaveOverrideItemInput): Promise<Snapshot>
+  /** Remove an override library item and detach it from profiles (R1). */
+  deleteOverrideItem(id: string): Promise<Snapshot>
+  /** Toggle an override library item on or off (R1). */
+  setOverrideItemEnabled(id: string, enabled: boolean): Promise<Snapshot>
+  /** Reorder override library items (R1). */
+  reorderOverrideItems(ids: string[]): Promise<Snapshot>
+  /** Attach ordered non-global override items to a profile (R1). */
+  setProfileOverrides(profileId: string, overrideIds: string[]): Promise<Snapshot>
+  /** Explicitly confirm a remote JS override's SHA-256 digest after preview (R1). */
+  confirmOverrideScript(id: string, sha256: string): Promise<Snapshot>
+  /** Preview applying one override library item (optionally allowing unconfirmed remote JS) (R1). */
+  previewOverrideItem(profileId: string, itemId: string, allowUnconfirmed?: boolean): Promise<OverridePreview>
+  /** Manually refresh one remote override library item (R1). */
+  refreshOverrideItem(id: string): Promise<Snapshot>
+
+  /** Replace all visual routing rules with validation (R2). */
+  saveVisualRules(rules: VisualRule[]): Promise<Snapshot>
+  /** Add one visual routing rule (defaults to prepend) (R2). */
+  addVisualRule(rule: VisualRule, prepend?: boolean): Promise<Snapshot>
+  /** Preview compiled rule lines and missing-target warnings for a profile (R2). */
+  previewVisualRules(profileId: string | null, rules: VisualRule[]): Promise<VisualRulesPreview>
+
+  /** List bounded local configuration snapshots (optionally filtered by profile id) (R3). */
+  listSnapshots(profileId?: string | null): Promise<SnapshotMeta[]>
+  /** Read snapshot text vs current text for diff comparison (R3). */
+  snapshotDiff(id: string): Promise<SnapshotDiffView>
+  /** Reversibly roll back to a snapshot (captures a ManualRollback snapshot first) (R3). */
+  rollbackSnapshot(id: string): Promise<Snapshot>
+  /** Delete one snapshot by id (R3). */
+  deleteSnapshot(id: string): Promise<boolean>
+  /** Clear snapshots globally or for one scope (R3). */
+  clearSnapshots(scope?: string | null): Promise<number>
+
+  /** Windows optional background service mode status & lifecycle (R4). */
+  winServiceStatus(): Promise<WinServiceStatus>
+  installWinService(): Promise<WinServiceStatus>
+  repairWinService(): Promise<WinServiceStatus>
+  restartWinService(): Promise<WinServiceStatus>
+  uninstallWinService(): Promise<WinServiceStatus>
+
+  /** Cross-platform Wi-Fi / SSID scene automation status & controls (R5). */
+  wifiSceneStatus(): Promise<WifiSceneStatus>
+  setWifiSceneSettings(settings: WifiSceneSettings): Promise<WifiSceneStatus>
+  requestWifiScenePermission(openSettings?: boolean): Promise<WifiSceneStatus>
 
   /** Preview URI/Base64/YAML custom-node input without persisting. */
   previewCustomNodesImport(raw: string): Promise<ParseNodesResult>
@@ -281,9 +360,31 @@ export interface Backend {
   /** Delete every Billow backup in the cloud folder; resolves to how many went. */
   deleteAllRemoteBackups(): Promise<number>
 
+  /** WebDAV bidirectional automatic cloud sync status, settings, OS keystore passphrase & conflict resolution (R6). */
+  webdavSyncStatus(): Promise<SyncStatus>
+  setWebdavSyncSettings(
+    enabled: boolean,
+    intervalMins: number,
+    maxRemote: number,
+    encrypted: boolean,
+  ): Promise<SyncStatus>
+  setWebdavSyncPassphrase(passphrase: string): Promise<SyncStatus>
+  clearWebdavSyncPassphrase(): Promise<SyncStatus>
+  triggerWebdavSync(passphrase?: string | null): Promise<SyncStatus>
+  resolveWebdavSyncConflict(
+    resolution: SyncConflictResolution,
+    passphrase?: string | null,
+  ): Promise<SyncStatus>
+
   onChange(handler: (snapshot: Snapshot) => void): Promise<() => void>
   /** Desktop tray asks the window to open a page or the add-profile dialog. */
   onTrayNavigate?(handler: (target: string) => void): Promise<() => void>
+  /** Wi-Fi scene status push event (R5). */
+  onWifiSceneChanged?(handler: (status: WifiSceneStatus) => void): Promise<() => void>
+  /** WebDAV auto-sync status / conflict push event (R6). */
+  onSyncStateChanged?(handler: (status: SyncStatus) => void): Promise<() => void>
+  /** Shell state push event (e.g. after auto-sync pull restores favorites/pinned groups) (R6, R7). */
+  onShellChanged?(handler: (shell: ShellState) => void): Promise<() => void>
 }
 
 export function normalizeNodeTest(raw: unknown): NodeTestEvent {
@@ -421,12 +522,16 @@ function createTauriBackend(): Backend {
     last_entry?: unknown
     language?: unknown
     locale?: unknown
+    favorite_nodes?: unknown
+    home_pinned_groups?: unknown
   }): ShellState => ({
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
     palette: normalizePalette(raw.palette),
     last_entry: typeof raw.last_entry === 'string' ? raw.last_entry : 'home',
     language: normalizeLanguage(raw.language),
     locale: normalizeLocale(raw.locale),
+    favorite_nodes: toPlainFavoriteNodes(normalizeFavoriteNodes(raw.favorite_nodes)),
+    home_pinned_groups: normalizeHomePinnedGroups(raw.home_pinned_groups),
   })
 
   return {
@@ -446,7 +551,18 @@ function createTauriBackend(): Backend {
     async setEntry(entry) {
       await call('set_last_entry', { entry })
     },
+    async setFavoriteNodes(favoriteNodes) {
+      return shellInfo(
+        await call<Record<string, unknown>>('set_favorite_nodes', { favoriteNodes }),
+      )
+    },
+    async setHomePinnedGroups(groups) {
+      return shellInfo(
+        await call<Record<string, unknown>>('set_home_pinned_groups', { groups }),
+      )
+    },
     appInfo: () => call<AppInfo>('app_info'),
+    openDataDir: () => call<string>('open_data_dir'),
     setAutostart: (enabled) => call<AppInfo>('set_autostart', { enabled }),
     setAppBehavior: (closeToTray, silentStart, releaseUiOnClose, showTraySpeed) =>
       call<AppInfo>('set_app_behavior', {
@@ -520,7 +636,71 @@ function createTauriBackend(): Backend {
     configOverview: async () => normalizeConfigOverview(await call<unknown>('config_overview')),
     lanAddress: async () => (await call<string | null>('lan_address')) ?? null,
     saveOverride: (id, text) => snap('save_profile_override', { id, text }),
-    previewOverride: (id, text) => call<OverridePreview>('preview_profile_override', { id, text }),
+    previewOverride: async (id, text) =>
+      normalizeOverridePreview(await call<unknown>('preview_profile_override', { id, text })),
+    reorderProfiles: (ids) => snap('reorder_profiles', { ids }),
+    reorderCustomNodes: (ids) => snap('reorder_custom_nodes', { ids }),
+
+    saveOverrideItem: (input) => snap('save_override_item', { input }),
+    deleteOverrideItem: (id) => snap('delete_override_item', { id }),
+    setOverrideItemEnabled: (id, enabled) => snap('set_override_item_enabled', { id, enabled }),
+    reorderOverrideItems: (ids) => snap('reorder_override_items', { ids }),
+    setProfileOverrides: (profileId, overrideIds) =>
+      snap('set_profile_overrides', { profileId, overrideIds }),
+    confirmOverrideScript: (id, sha256) => snap('confirm_override_script', { id, sha256 }),
+    previewOverrideItem: async (profileId, itemId, allowUnconfirmed) =>
+      normalizeOverridePreview(
+        await call<unknown>('preview_override_item', {
+          profileId,
+          itemId,
+          allowUnconfirmed: allowUnconfirmed ?? false,
+        }),
+      ),
+    refreshOverrideItem: (id) => snap('refresh_override_item', { id }),
+
+    saveVisualRules: (rules) => snap('save_visual_rules', { rules }),
+    addVisualRule: (rule, prepend) => snap('add_visual_rule', { rule, prepend: prepend ?? true }),
+    previewVisualRules: async (profileId, rules) =>
+      normalizeVisualRulesPreview(
+        await call<unknown>('preview_visual_rules', { profileId: profileId ?? null, rules }),
+      ),
+
+    listSnapshots: async (profileId) => {
+      const raw = await call<unknown>('list_snapshots', { profileId: profileId ?? null })
+      return Array.isArray(raw)
+        ? raw.map(normalizeSnapshotMeta).filter((item): item is SnapshotMeta => item !== null)
+        : []
+    },
+    snapshotDiff: async (id) =>
+      normalizeSnapshotDiffView(await call<unknown>('snapshot_diff', { id })),
+    rollbackSnapshot: (id) => snap('rollback_snapshot', { id }),
+    deleteSnapshot: async (id) => Boolean(await call<unknown>('delete_snapshot', { id })),
+    clearSnapshots: async (scope) => {
+      const count = await call<unknown>('clear_snapshots', { scope: scope ?? null })
+      return typeof count === 'number' ? count : 0
+    },
+
+    winServiceStatus: async () =>
+      normalizeWinServiceStatus(await call<unknown>('win_service_status')),
+    installWinService: async () =>
+      normalizeWinServiceStatus(await call<unknown>('install_win_service')),
+    repairWinService: async () =>
+      normalizeWinServiceStatus(await call<unknown>('repair_win_service')),
+    restartWinService: async () =>
+      normalizeWinServiceStatus(await call<unknown>('restart_win_service')),
+    uninstallWinService: async () =>
+      normalizeWinServiceStatus(await call<unknown>('uninstall_win_service')),
+
+    wifiSceneStatus: async () =>
+      normalizeWifiSceneStatus(await call<unknown>('wifi_scene_status')),
+    setWifiSceneSettings: async (settings) =>
+      normalizeWifiSceneStatus(await call<unknown>('set_wifi_scene_settings', { settings })),
+    requestWifiScenePermission: async (openSettings) =>
+      normalizeWifiSceneStatus(
+        await call<unknown>('request_wifi_scene_permission', {
+          openSettings: openSettings ?? false,
+        }),
+      ),
 
     previewCustomNodesImport: async (raw) =>
       normalizeParseNodesResult(await call<unknown>('preview_custom_nodes_import', { raw })),
@@ -659,6 +839,33 @@ function createTauriBackend(): Backend {
       return typeof count === 'number' ? count : 0
     },
 
+    webdavSyncStatus: async () =>
+      normalizeSyncStatus(await call<unknown>('webdav_sync_status')),
+    setWebdavSyncSettings: async (enabled, intervalMins, maxRemote, encrypted) =>
+      normalizeSyncStatus(
+        await call<unknown>('set_webdav_sync_settings', {
+          enabled,
+          intervalMins,
+          maxRemote,
+          encrypted,
+        }),
+      ),
+    setWebdavSyncPassphrase: async (passphrase) =>
+      normalizeSyncStatus(await call<unknown>('set_webdav_sync_passphrase', { passphrase })),
+    clearWebdavSyncPassphrase: async () =>
+      normalizeSyncStatus(await call<unknown>('clear_webdav_sync_passphrase')),
+    triggerWebdavSync: async (passphrase) =>
+      normalizeSyncStatus(
+        await call<unknown>('trigger_webdav_sync', { passphrase: passphrase ?? null }),
+      ),
+    resolveWebdavSyncConflict: async (resolution, passphrase) =>
+      normalizeSyncStatus(
+        await call<unknown>('resolve_webdav_sync_conflict', {
+          resolution,
+          passphrase: passphrase ?? null,
+        }),
+      ),
+
     async onChange(handler) {
       const { listen } = await import('@tauri-apps/api/event')
       return listen<unknown>('profile-changed', (event) => handler(normalizeSnapshot(event.payload)))
@@ -668,6 +875,29 @@ function createTauriBackend(): Backend {
       const { listen } = await import('@tauri-apps/api/event')
       return listen<unknown>('tray-navigate', (event) => {
         if (typeof event.payload === 'string') handler(event.payload)
+      })
+    },
+
+    async onWifiSceneChanged(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('wifi-scene-changed', (event) =>
+        handler(normalizeWifiSceneStatus(event.payload)),
+      )
+    },
+
+    async onSyncStateChanged(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('sync-state-changed', (event) =>
+        handler(normalizeSyncStatus(event.payload)),
+      )
+    },
+
+    async onShellChanged(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('shell-changed', (event) => {
+        if (event.payload && typeof event.payload === 'object') {
+          handler(shellInfo(event.payload as Record<string, unknown>))
+        }
       })
     },
   }

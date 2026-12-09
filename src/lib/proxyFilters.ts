@@ -264,11 +264,93 @@ export function collectNodeRegions(
 }
 
 export const FAVORITE_NODES_STORAGE_KEY = 'billow:favorite-nodes'
+export const FAVORITE_NODES_MIGRATED_KEY = 'billow:favorite-nodes-migrated-v1'
 export const MAX_FAVORITE_GROUPS = 200
 export const MAX_FAVORITES_PER_GROUP = 200
 
-/** Per-group favorited node names persisted in `localStorage['billow:favorite-nodes']`. */
+export const HOME_PINNED_GROUPS_STORAGE_KEY = 'billow:home-pinned-groups'
+export const HOME_PINNED_GROUPS_MIGRATED_KEY = 'billow:home-pinned-groups-migrated-v1'
+export const MAX_HOME_PINNED_GROUPS = 64
+
+/** Per-group favorited node names persisted in backend shell state and mirrored locally. */
 export type FavoriteNodesMap = Record<string, string[]>
+
+export function hasAnyFavoriteNodes(map: FavoriteNodesMap): boolean {
+  for (const key of Object.keys(map)) {
+    if (Array.isArray(map[key]) && map[key]!.length > 0) return true
+  }
+  return false
+}
+
+/** Converts a null-prototype FavoriteNodesMap into a plain JSON-safe object for IPC calls. */
+export function toPlainFavoriteNodes(map: FavoriteNodesMap): Record<string, string[]> {
+  const normalized = normalizeFavoriteNodes(map)
+  const plain: Record<string, string[]> = {}
+  for (const key of Object.keys(normalized)) {
+    plain[key] = [...normalized[key]!]
+  }
+  return plain
+}
+
+export function normalizeHomePinnedGroups(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (out.length >= MAX_HOME_PINNED_GROUPS) break
+    if (typeof item !== 'string') continue
+    const clean = item.trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
+}
+
+export function loadHomePinnedGroups(
+  storage: Pick<Storage, 'getItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null,
+): string[] {
+  if (!storage) return []
+  try {
+    const raw = storage.getItem(HOME_PINNED_GROUPS_STORAGE_KEY)
+    if (!raw) return []
+    return normalizeHomePinnedGroups(JSON.parse(raw))
+  } catch {
+    return []
+  }
+}
+
+export function saveHomePinnedGroups(
+  groups: readonly string[],
+  storage: Pick<Storage, 'setItem' | 'removeItem'> | null = typeof localStorage !== 'undefined' ? localStorage : null,
+): void {
+  if (!storage) return
+  const normalized = normalizeHomePinnedGroups(groups)
+  try {
+    if (normalized.length === 0) {
+      if (typeof storage.removeItem === 'function') {
+        storage.removeItem(HOME_PINNED_GROUPS_STORAGE_KEY)
+      } else {
+        storage.setItem(HOME_PINNED_GROUPS_STORAGE_KEY, '[]')
+      }
+      return
+    }
+    storage.setItem(HOME_PINNED_GROUPS_STORAGE_KEY, JSON.stringify(normalized))
+  } catch {
+    /* storage unavailable or quota exceeded */
+  }
+}
+
+export function toggleHomePinnedGroup(groups: readonly string[], groupName: string): string[] {
+  const clean = groupName.trim()
+  const normalized = normalizeHomePinnedGroups(groups)
+  if (!clean) return normalized
+  if (normalized.includes(clean)) {
+    return normalized.filter((item) => item !== clean)
+  }
+  if (normalized.length >= MAX_HOME_PINNED_GROUPS) return normalized
+  return [...normalized, clean]
+}
 
 const FORBIDDEN_FAVORITE_GROUP_KEYS = new Set(['__proto__', 'prototype'])
 

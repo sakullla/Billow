@@ -5,16 +5,27 @@ import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
 import {
+  FAVORITE_NODES_MIGRATED_KEY,
+  HOME_PINNED_GROUPS_MIGRATED_KEY,
   collectFailedNodeNames,
   getGroupFavorites,
+  hasAnyFavoriteNodes,
   isFavoriteNode as isFavoriteNodeInMap,
   loadFavoriteNodes,
+  loadHomePinnedGroups,
+  normalizeFavoriteNodes,
+  normalizeHomePinnedGroups,
   saveFavoriteNodes,
+  saveHomePinnedGroups,
+  toPlainFavoriteNodes,
   toggleFavoriteNode as toggleFavoriteNodeInMap,
+  toggleHomePinnedGroup as toggleHomePinnedGroupInList,
   type FavoriteNodesMap,
 } from './proxyFilters'
 import { haptic } from './ui/haptics'
 import {
+  defaultSyncStatus,
+  defaultWifiSceneStatus,
   emptySnapshot,
   normalizePalette,
   PALETTES,
@@ -44,12 +55,23 @@ import {
   type RuntimeLogLevel,
   type RuntimeLogLevelResult,
   type SaveCustomNodeInput,
+  type SaveOverrideItemInput,
+  type ShellState,
   type Snapshot,
+  type SnapshotDiffView,
+  type SnapshotMeta,
+  type SyncConflictResolution,
+  type SyncStatus,
   type ThemePreference,
   type LanguagePreference,
   type AppMode,
   type TrafficHistoryView,
   type TrafficRange,
+  type VisualRule,
+  type VisualRulesPreview,
+  type WifiSceneSettings,
+  type WifiSceneStatus,
+  type WinServiceStatus,
 } from './types'
 
 export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'settings' | 'apps'
@@ -393,15 +415,24 @@ export function createStore(backend: Backend) {
   const dnsQueryPrefill = ref<string | null>(null)
   /** Bounded session-only DNS query history (R8, R10); never persisted to disk. */
   const dnsQueryHistory = ref<DnsHistoryItem[]>([])
-  /** Per-group favorited node names synchronized across ProxiesView and NodePickerModal (R6). */
+  /** Per-group favorited node names synchronized across ProxiesView, NodePickerModal, and backend shell state (R6, R7). */
   const favoriteNodes = ref<FavoriteNodesMap>(loadFavoriteNodes())
+  /** Pinned proxy group names on HomeView persisted in backend shell state (R7). */
+  const homePinnedGroups = ref<string[]>(loadHomePinnedGroups())
   /** Latest direct latency test result per custom node id (R7). */
   const customNodeDelays = ref<Record<string, CustomNodeDelayResult>>({})
-  /** Exit IP lookup result, stale mark, in-flight flag and last failure (R40, R5). */
+  /** Windows optional background service status (R4). */
+  const winService = ref<WinServiceStatus | null>(null)
+  /** Cross-platform Wi-Fi / SSID scene automation status (R5). */
+  const wifiScene = ref<WifiSceneStatus>(defaultWifiSceneStatus())
+  /** WebDAV bidirectional automatic cloud sync & conflict status (R6). */
+  const syncStatus = ref<SyncStatus>(defaultSyncStatus())
+  /** Exit IP lookup result, stale mark, manual flag, in-flight flag and last failure (R40, R5, R7). */
   const exitIp = shallowRef<ExitIpInfo | null>(null)
   const exitIpStale = ref(false)
   const exitIpBusy = ref(false)
   const exitIpError = ref<string | null>(null)
+  const exitIpManual = ref(false)
   /** Traffic stats dialog and its last read (R43). */
   const trafficStatsOpen = ref(false)
   const trafficStats = shallowRef<TrafficHistoryView | null>(null)
@@ -466,6 +497,9 @@ export function createStore(backend: Backend) {
   let queue: Promise<unknown> = Promise.resolve()
   let unlisten: (() => void) | null = null
   let unlistenNodeTest: (() => void) | null = null
+  let unlistenWifiScene: (() => void) | null = null
+  let unlistenSyncState: (() => void) | null = null
+  let unlistenShell: (() => void) | null = null
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
@@ -485,8 +519,12 @@ export function createStore(backend: Backend) {
   const customNodesFeatureEnabled = ref<boolean>(readCustomNodesEnabled())
   const customNodesVisible = computed(() => customNodesFeatureEnabled.value || customProfileActive.value)
   const landingPresets = computed(() => snapshot.value.landing_presets)
+  const overrideLibrary = computed(() => snapshot.value.override_library)
+  const visualRules = computed(() => snapshot.value.visual_rules)
+  const visualRuleWarnings = computed(() => snapshot.value.visual_rule_warnings)
   const isAndroid = computed(() => snapshot.value.platform === 'android')
-  /** Desktop OS from `AppInfo.platform` (Rust `std::env::consts::OS`); gates Linux / macOS-only options. */
+  /** Desktop OS from `AppInfo.platform` (Rust `std::env::consts::OS`); gates Windows / Linux / macOS-only options. */
+  const isWindows = computed(() => !isAndroid.value && !isIos.value && app.value?.platform === 'windows')
   const isLinux = computed(() => !isAndroid.value && app.value?.platform === 'linux')
   const isMac = computed(() => !isAndroid.value && app.value?.platform === 'macos')
   const isIos = computed(() => snapshot.value.platform === 'ios' || app.value?.platform === 'ios')
@@ -521,6 +559,63 @@ export function createStore(backend: Backend) {
     return `${snapshot.value.active_id ?? ''}|${mode ?? ''}|${chain}`
   })
 
+  function readMigratedFlag(key: string): boolean {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(key) === '1'
+    } catch {
+      return false
+    }
+  }
+
+  function writeMigratedFlag(key: string) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(key, '1')
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  function applyShellPreferences(shell: ShellState, allowMigration: boolean) {
+    const backendFavs = normalizeFavoriteNodes(shell.favorite_nodes)
+    const backendPinned = normalizeHomePinnedGroups(shell.home_pinned_groups)
+
+    if (hasAnyFavoriteNodes(backendFavs)) {
+      favoriteNodes.value = backendFavs
+      saveFavoriteNodes(backendFavs)
+      writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
+    } else if (allowMigration && !readMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)) {
+      const localFavs = loadFavoriteNodes()
+      writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
+      if (hasAnyFavoriteNodes(localFavs)) {
+        favoriteNodes.value = localFavs
+        void backend.setFavoriteNodes(toPlainFavoriteNodes(localFavs)).catch(console.error)
+      } else {
+        favoriteNodes.value = backendFavs
+      }
+    } else {
+      favoriteNodes.value = backendFavs
+      if (!allowMigration) saveFavoriteNodes(backendFavs)
+    }
+
+    if (backendPinned.length > 0) {
+      homePinnedGroups.value = backendPinned
+      saveHomePinnedGroups(backendPinned)
+      writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
+    } else if (allowMigration && !readMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)) {
+      const localPinned = loadHomePinnedGroups()
+      writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
+      if (localPinned.length > 0) {
+        homePinnedGroups.value = localPinned
+        void backend.setHomePinnedGroups(localPinned).catch(console.error)
+      } else {
+        homePinnedGroups.value = []
+      }
+    } else {
+      homePinnedGroups.value = backendPinned
+      if (!allowMigration) saveHomePinnedGroups(backendPinned)
+    }
+  }
+
   function isFavoriteNode(groupName: string, nodeName: string): boolean {
     return isFavoriteNodeInMap(favoriteNodes.value, groupName, nodeName)
   }
@@ -533,7 +628,27 @@ export function createStore(backend: Backend) {
     const next = toggleFavoriteNodeInMap(favoriteNodes.value, groupName, nodeName)
     favoriteNodes.value = next
     saveFavoriteNodes(next)
+    writeMigratedFlag(FAVORITE_NODES_MIGRATED_KEY)
+    void backend.setFavoriteNodes(toPlainFavoriteNodes(next)).catch(console.error)
     return isFavoriteNodeInMap(next, groupName, nodeName)
+  }
+
+  function isHomeGroupPinned(groupName: string): boolean {
+    return homePinnedGroups.value.includes(groupName)
+  }
+
+  function setHomePinnedGroups(groups: readonly string[]) {
+    const next = normalizeHomePinnedGroups(groups)
+    homePinnedGroups.value = next
+    saveHomePinnedGroups(next)
+    writeMigratedFlag(HOME_PINNED_GROUPS_MIGRATED_KEY)
+    void backend.setHomePinnedGroups(next).catch(console.error)
+  }
+
+  function toggleHomePinnedGroup(groupName: string): boolean {
+    const next = toggleHomePinnedGroupInList(homePinnedGroups.value, groupName)
+    setHomePinnedGroups(next)
+    return next.includes(groupName.trim())
   }
 
   function openDnsQuery(domain?: string) {
@@ -685,8 +800,15 @@ export function createStore(backend: Backend) {
     trafficSamples.value = Math.min(HISTORY, trafficSamples.value + 1)
   }
 
+  function clearExitIp() {
+    exitIp.value = null
+    exitIpStale.value = false
+    exitIpError.value = null
+    exitIpManual.value = false
+  }
+
   /**
-   * Ask the backend for the exit IP through the local mixed port (R40, R5).
+   * Ask the backend for the exit IP through the local mixed port (R40, R5, R7).
    * Manual clicks (`{ manual: true }`) always work while connected even when
    * `auto_exit_ip` is off; automatic watchers stay gated on `autoExitIp`.
    * A failed lookup keeps the previous result and only reports the reason.
@@ -707,12 +829,14 @@ export function createStore(backend: Backend) {
       // drops the answer instead of keeping a result nobody asked for (R40).
       if (!manual && !autoExitIp.value) return result
       exitIp.value = result
+      exitIpManual.value = manual
       // A switch while the request was in flight already makes this answer old.
       exitIpStale.value = signature !== exitIpSignature.value
       return result
     } catch (error) {
       if (isCurrent(session) && snapshot.value.connected && (manual || autoExitIp.value)) {
         exitIpError.value = error instanceof Error ? error.message : String(error)
+        if (manual) exitIpManual.value = true
       }
       return undefined
     } finally {
@@ -1385,22 +1509,20 @@ export function createStore(backend: Backend) {
     (connected, was) => {
       if (connected && !was && autoExitIp.value) void queryExitIp()
       if (!connected && was) {
-        exitIp.value = null
-        exitIpStale.value = false
-        exitIpError.value = null
+        clearExitIp()
       }
     },
   )
 
   // App settings can arrive after the first snapshot, e.g. a released window
   // reopening on a live connection or a launch auto-connect that finished first
-  // (R44). Disabling automatic lookup clears any previously auto-fetched result;
-  // enabling again queries the current connection (R40, R5).
+  // (R44). Disabling automatic lookup stops background queries and clears only
+  // auto-fetched results while preserving manually triggered results (R40, R7).
   watch(autoExitIp, (enabled) => {
     if (!enabled) {
-      exitIp.value = null
-      exitIpStale.value = false
-      exitIpError.value = null
+      if (!exitIpManual.value) {
+        clearExitIp()
+      }
       return
     }
     if (snapshot.value.connected && exitIp.value === null) void queryExitIp()
@@ -1519,6 +1641,7 @@ export function createStore(backend: Backend) {
       language.value = normalizeLanguage(shell.language)
       applyLocale(normalizeLocale(shell.locale))
       page.value = resolvePage(shell.last_entry)
+      applyShellPreferences(shell, true)
     } catch (error) {
       console.error(error)
     }
@@ -1543,6 +1666,11 @@ export function createStore(backend: Backend) {
     void backend.appInfo().then((value) => {
       if (isCurrent(session)) {
         app.value = value
+        if (value.platform === 'windows') {
+          void backend.winServiceStatus().then((status) => {
+            if (isCurrent(session)) winService.value = status
+          }).catch(console.error)
+        }
         if (value.platform === 'ios') {
           void backend.iosSelected().then((selected) => {
             if (isCurrent(session) && !connecting.value) iosSelected.value = selected
@@ -1551,6 +1679,12 @@ export function createStore(backend: Backend) {
         }
         if (backend.live) void appUpdate.checkAutomatically()
       }
+    }).catch(console.error)
+    void backend.wifiSceneStatus().then((status) => {
+      if (isCurrent(session)) wifiScene.value = status
+    }).catch(console.error)
+    void backend.webdavSyncStatus().then((status) => {
+      if (isCurrent(session)) syncStatus.value = status
     }).catch(console.error)
     try {
       const release = await backend.onChange((next) => {
@@ -1580,6 +1714,58 @@ export function createStore(backend: Backend) {
       unlistenNodeTest = release
     } catch (error) {
       console.error(error)
+    }
+    if (!isCurrent(session)) return
+    if (backend.onWifiSceneChanged) {
+      try {
+        const release = await backend.onWifiSceneChanged((status) => {
+          if (isCurrent(session)) wifiScene.value = status
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenWifiScene = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onSyncStateChanged) {
+      try {
+        const release = await backend.onSyncStateChanged((status) => {
+          if (isCurrent(session)) syncStatus.value = status
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenSyncState = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onShellChanged) {
+      try {
+        const release = await backend.onShellChanged((shell) => {
+          if (!isCurrent(session)) return
+          theme.value = shell.theme
+          palette.value = normalizePalette(shell.palette)
+          language.value = normalizeLanguage(shell.language)
+          applyLocale(normalizeLocale(shell.locale))
+          applyTheme(theme.value)
+          applyPalette(palette.value)
+          applyShellPreferences(shell, false)
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenShell = release
+      } catch (error) {
+        console.error(error)
+      }
     }
     if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
@@ -1620,6 +1806,12 @@ export function createStore(backend: Backend) {
     unlisten = null
     unlistenNodeTest?.()
     unlistenNodeTest = null
+    unlistenWifiScene?.()
+    unlistenWifiScene = null
+    unlistenSyncState?.()
+    unlistenSyncState = null
+    unlistenShell?.()
+    unlistenShell = null
     toastTimers.forEach((timer) => clearTimeout(timer))
     toastTimers.clear()
     toastMeta.clear()
@@ -1756,7 +1948,7 @@ export function createStore(backend: Backend) {
     }
   }
 
-  /** Re-read the app-level settings a restore may have replaced (R38). */
+  /** Re-read the app-level settings a restore may have replaced (R38, R5, R6, R7). */
   async function refreshShell() {
     try {
       const shell = await backend.shell()
@@ -1766,11 +1958,22 @@ export function createStore(backend: Backend) {
       applyLocale(normalizeLocale(shell.locale))
       applyTheme(theme.value)
       applyPalette(palette.value)
+      applyShellPreferences(shell, false)
     } catch (error) {
       console.error(error)
     }
     try {
       app.value = await backend.appInfo()
+    } catch (error) {
+      console.error(error)
+    }
+    try {
+      wifiScene.value = await backend.wifiSceneStatus()
+    } catch (error) {
+      console.error(error)
+    }
+    try {
+      syncStatus.value = await backend.webdavSyncStatus()
     } catch (error) {
       console.error(error)
     }
@@ -1990,7 +2193,17 @@ export function createStore(backend: Backend) {
     isFavoriteNode,
     groupFavorites,
     toggleFavoriteNode,
+    homePinnedGroups,
+    isHomeGroupPinned,
+    setHomePinnedGroups,
+    toggleHomePinnedGroup,
     customNodeDelays,
+    overrideLibrary,
+    visualRules,
+    visualRuleWarnings,
+    winService,
+    wifiScene,
+    syncStatus,
     openSettings,
     loaded,
     busy,
@@ -2028,6 +2241,7 @@ export function createStore(backend: Backend) {
     customNodesVisible,
     landingPresets,
     isAndroid,
+    isWindows,
     isLinux,
     isMac,
     isIos,
@@ -2122,6 +2336,317 @@ export function createStore(backend: Backend) {
     saveOverride: (id: string, text: string) => act('override', () => backend.saveOverride(id, text)),
     /** Re-apply the active profile so a saved 覆写 takes effect without a manual re-enable. */
     applyOverride: (id: string) => act('override', () => backend.enable(id)),
+    reorderProfiles: (ids: string[]) => act('reorder:profiles', () => backend.reorderProfiles(ids)),
+    reorderCustomNodes: (ids: string[]) => act('reorder:customNodes', () => backend.reorderCustomNodes(ids)),
+
+    /** Reusable override library actions (R1). */
+    saveOverrideItem: (input: SaveOverrideItemInput) =>
+      act('overrideLibrary:save', () => backend.saveOverrideItem(input), tr('已保存覆写')),
+    deleteOverrideItem: (id: string) =>
+      act(`overrideLibrary:delete:${id}`, () => backend.deleteOverrideItem(id), tr('已删除覆写')),
+    setOverrideItemEnabled: (id: string, enabled: boolean) =>
+      act(`overrideLibrary:toggle:${id}`, () => backend.setOverrideItemEnabled(id, enabled)),
+    reorderOverrideItems: (ids: string[]) =>
+      act('overrideLibrary:reorder', () => backend.reorderOverrideItems(ids)),
+    setProfileOverrides: (profileId: string, overrideIds: string[]) =>
+      act(`overrideLibrary:bind:${profileId}`, () => backend.setProfileOverrides(profileId, overrideIds)),
+    confirmOverrideScript: (id: string, sha256: string) =>
+      act(`overrideLibrary:confirm:${id}`, () => backend.confirmOverrideScript(id, sha256), tr('已确认远程脚本')),
+    previewOverrideItem: (profileId: string, itemId: string, allowUnconfirmed = false) =>
+      backend.previewOverrideItem(profileId, itemId, allowUnconfirmed),
+    refreshOverrideItem: (id: string) =>
+      act(`overrideLibrary:refresh:${id}`, () => backend.refreshOverrideItem(id), tr('远程覆写已更新')),
+
+    /** Visual routing rules actions (R2). */
+    saveVisualRules: (rules: VisualRule[]) =>
+      act('visualRules:save', () => backend.saveVisualRules(rules), tr('已保存分流规则')),
+    addVisualRule: (rule: VisualRule, prepend = true) =>
+      act('visualRules:add', () => backend.addVisualRule(rule, prepend), tr('已添加分流规则')),
+    previewVisualRules: (profileId: string | null, rules: VisualRule[]): Promise<VisualRulesPreview> =>
+      backend.previewVisualRules(profileId, rules),
+
+    /** Bounded local snapshots & reversible rollback (R3). */
+    listSnapshots: (profileId?: string | null): Promise<SnapshotMeta[]> =>
+      backend.listSnapshots(profileId ?? null),
+    snapshotDiff: (id: string): Promise<SnapshotDiffView> => backend.snapshotDiff(id),
+    async rollbackSnapshot(id: string) {
+      if (testing.value) invalidateNodeTest(true)
+      const result = await act(
+        `snapshots:rollback:${id}`,
+        () => backend.rollbackSnapshot(id),
+        tr('已回滚到选定快照'),
+      )
+      return result
+    },
+    deleteSnapshot: (id: string) => backend.deleteSnapshot(id),
+    clearSnapshots: (scope?: string | null) => backend.clearSnapshots(scope ?? null),
+
+    /** Windows optional background service mode (R4). */
+    async refreshWinServiceStatus(): Promise<WinServiceStatus | undefined> {
+      try {
+        const status = await backend.winServiceStatus()
+        winService.value = status
+        return status
+      } catch (error) {
+        console.error(error)
+        return undefined
+      }
+    },
+    async installWinService(): Promise<WinServiceStatus | undefined> {
+      if (busy.winService) return undefined
+      busy.winService = true
+      lastRunError.value = null
+      try {
+        const status = await backend.installWinService()
+        winService.value = status
+        toast(tr('后台服务已安装并启动'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.winService
+      }
+    },
+    async repairWinService(): Promise<WinServiceStatus | undefined> {
+      if (busy.winService) return undefined
+      busy.winService = true
+      lastRunError.value = null
+      try {
+        const status = await backend.repairWinService()
+        winService.value = status
+        toast(tr('后台服务已修复'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.winService
+      }
+    },
+    async restartWinService(): Promise<WinServiceStatus | undefined> {
+      if (busy.winService) return undefined
+      busy.winService = true
+      lastRunError.value = null
+      try {
+        const status = await backend.restartWinService()
+        winService.value = status
+        toast(tr('后台服务已重启'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.winService
+      }
+    },
+    async uninstallWinService(): Promise<WinServiceStatus | undefined> {
+      if (busy.winService) return undefined
+      busy.winService = true
+      lastRunError.value = null
+      try {
+        const status = await backend.uninstallWinService()
+        winService.value = status
+        toast(tr('后台服务已卸载'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.winService
+      }
+    },
+
+    /** Cross-platform Wi-Fi / SSID scene automation (R5). */
+    async refreshWifiSceneStatus(): Promise<WifiSceneStatus | undefined> {
+      try {
+        const status = await backend.wifiSceneStatus()
+        wifiScene.value = status
+        return status
+      } catch (error) {
+        console.error(error)
+        return undefined
+      }
+    },
+    async saveWifiSceneSettings(settings: WifiSceneSettings): Promise<WifiSceneStatus | undefined> {
+      if (busy.wifiScene) return undefined
+      busy.wifiScene = true
+      lastRunError.value = null
+      try {
+        const status = await backend.setWifiSceneSettings(settings)
+        wifiScene.value = status
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.wifiScene
+      }
+    },
+    async requestWifiScenePermission(openSettings = false): Promise<WifiSceneStatus | undefined> {
+      if (busy.wifiScenePermission) return undefined
+      busy.wifiScenePermission = true
+      lastRunError.value = null
+      try {
+        const status = await backend.requestWifiScenePermission(openSettings)
+        wifiScene.value = status
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.wifiScenePermission
+      }
+    },
+
+    /** WebDAV bidirectional automatic cloud sync & conflict resolution (R6). */
+    async refreshSyncStatus(): Promise<SyncStatus | undefined> {
+      try {
+        const status = await backend.webdavSyncStatus()
+        syncStatus.value = status
+        return status
+      } catch (error) {
+        console.error(error)
+        return undefined
+      }
+    },
+    async setWebdavSyncSettings(
+      enabled: boolean,
+      intervalMins: number,
+      maxRemote: number,
+      encrypted: boolean,
+    ): Promise<SyncStatus | undefined> {
+      if (busy.webdavSync) return undefined
+      busy.webdavSync = true
+      lastRunError.value = null
+      try {
+        const status = await backend.setWebdavSyncSettings(enabled, intervalMins, maxRemote, encrypted)
+        syncStatus.value = status
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.webdavSync
+      }
+    },
+    async setWebdavSyncPassphrase(passphrase: string): Promise<SyncStatus | undefined> {
+      if (busy.webdavSync) return undefined
+      busy.webdavSync = true
+      lastRunError.value = null
+      try {
+        const status = await backend.setWebdavSyncPassphrase(passphrase)
+        syncStatus.value = status
+        toast(tr('已保存加密同步口令到系统凭据库'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.webdavSync
+      }
+    },
+    async clearWebdavSyncPassphrase(): Promise<SyncStatus | undefined> {
+      if (busy.webdavSync) return undefined
+      busy.webdavSync = true
+      lastRunError.value = null
+      try {
+        const status = await backend.clearWebdavSyncPassphrase()
+        syncStatus.value = status
+        toast(tr('已清除加密同步口令'), 'success')
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.webdavSync
+      }
+    },
+    async triggerWebdavSync(passphrase?: string | null): Promise<SyncStatus | undefined> {
+      if (busy.webdavSync) return undefined
+      busy.webdavSync = true
+      lastRunError.value = null
+      try {
+        const status = await backend.triggerWebdavSync(passphrase ?? null)
+        syncStatus.value = status
+        if (status.phase === 'synced') {
+          await refreshShell()
+          const next = await backend.state()
+          apply(next)
+          toast(tr('云端同步完成'), 'success')
+        } else if (status.phase === 'conflict') {
+          toast(tr('检测到云端与本机同步冲突，请手动选择保留版本'), 'info')
+        }
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.webdavSync
+      }
+    },
+    async resolveWebdavSyncConflict(
+      resolution: SyncConflictResolution,
+      passphrase?: string | null,
+    ): Promise<SyncStatus | undefined> {
+      if (busy.webdavSync) return undefined
+      busy.webdavSync = true
+      lastRunError.value = null
+      try {
+        const status = await backend.resolveWebdavSyncConflict(resolution, passphrase ?? null)
+        syncStatus.value = status
+        await refreshShell()
+        const next = await backend.state()
+        apply(next)
+        toast(
+          resolution === 'keep_local'
+            ? tr('已保留本机版本并同步至云端')
+            : tr('已采用云端版本（本机快照已保留）'),
+          'success',
+        )
+        return status
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      } finally {
+        delete busy.webdavSync
+      }
+    },
+
+    /** Open local data directory on desktop and return its path (R7). */
+    async openDataDir(): Promise<string | undefined> {
+      lastRunError.value = null
+      try {
+        return await backend.openDataDir()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        lastRunError.value = message
+        toast(message, 'error')
+        return undefined
+      }
+    },
 
     /** Preview custom-node input outside the action queue so typing never blocks mutations. */
     previewCustomNodesImport: (raw: string) => backend.previewCustomNodesImport(raw),
@@ -2335,15 +2860,17 @@ export function createStore(backend: Backend) {
     dnsQuery: (name: string, qtype: DnsQueryType) => backend.dnsQuery(name, qtype),
     /** Read-only static rule match evaluation outside the mutating action queue (R2). */
     matchRule: (input: RuleMatchInput) => backend.matchRule(input),
-    /** Exit IP lookup, its stale mark, signature and last failure (R40, R4). */
+    /** Exit IP lookup, its stale mark, manual flag, signature and last failure (R40, R4, R7). */
     exitIp,
     exitIpStale,
     exitIpBusy,
     exitIpError,
+    exitIpManual,
     exitIpSignature,
     autoExitIp,
     showTraySpeed,
     queryExitIp,
+    clearExitIp,
     setAutoExitIp,
     /** Traffic stats dialog, recording switch and clear-all (R43). */
     trafficStatsOpen,

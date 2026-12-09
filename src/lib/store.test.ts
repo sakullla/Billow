@@ -12,7 +12,12 @@ import {
 import { createDemoBackend, encryptDemoBackupText } from './demo'
 import { applyLocale, t, tr } from './i18n'
 import { looksLikeCustomNodeInput } from './links'
-import { FAVORITE_NODES_STORAGE_KEY } from './proxyFilters'
+import {
+  FAVORITE_NODES_MIGRATED_KEY,
+  FAVORITE_NODES_STORAGE_KEY,
+  HOME_PINNED_GROUPS_MIGRATED_KEY,
+  HOME_PINNED_GROUPS_STORAGE_KEY,
+} from './proxyFilters'
 import { entryById, searchSettings } from './settings/catalog'
 import { classifySettingsEffect, settingsEffectMessage, useSettingsSave } from './settings/save'
 import { STORE, createStore, type Store } from './store'
@@ -1762,5 +1767,274 @@ describe('T2 decoupled node tests, exit IP signature, settings catalog/save, and
     await p3
     expect(api.lastFeedback.value?.effect).toBe('hot-reload')
     expect(store.toasts.value.some((toast) => toast.text === settingsEffectMessage('hot-reload'))).toBe(true)
+  })
+})
+
+describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)', () => {
+  it('migrates favorite_nodes and home_pinned_groups once from localStorage to backend and syncs updates', async () => {
+    localStorage.setItem(FAVORITE_NODES_STORAGE_KEY, JSON.stringify({ 节点选择: ['香港 01', '日本 01'] }))
+    localStorage.setItem(HOME_PINNED_GROUPS_STORAGE_KEY, JSON.stringify(['节点选择', '流媒体']))
+
+    const backend = createDemoBackend()
+    const setFavSpy = vi.spyOn(backend, 'setFavoriteNodes')
+    const setPinSpy = vi.spyOn(backend, 'setHomePinnedGroups')
+    const scope = effectScope()
+    const store = scope.run(() => createStore(backend))!
+    cleanup.push(() => {
+      store.stop()
+      scope.stop()
+    })
+
+    await store.start()
+    await flushPromises()
+
+    expect(setFavSpy).toHaveBeenCalledTimes(1)
+    expect(setPinSpy).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem(FAVORITE_NODES_MIGRATED_KEY)).toBe('1')
+    expect(localStorage.getItem(HOME_PINNED_GROUPS_MIGRATED_KEY)).toBe('1')
+    expect((await backend.shell()).favorite_nodes).toEqual({ 节点选择: ['香港 01', '日本 01'] })
+    expect((await backend.shell()).home_pinned_groups).toEqual(['节点选择', '流媒体'])
+    expect(store.isHomeGroupPinned('流媒体')).toBe(true)
+
+    // Subsequent toggle updates backend immediately.
+    store.toggleHomePinnedGroup('流媒体')
+    await flushPromises()
+    expect(store.homePinnedGroups.value).toEqual(['节点选择'])
+    expect((await backend.shell()).home_pinned_groups).toEqual(['节点选择'])
+
+    // Second start with an empty backend MUST NOT re-migrate once migration flag is set.
+    const emptyBackend = createDemoBackend()
+    const emptyFavSpy = vi.spyOn(emptyBackend, 'setFavoriteNodes')
+    const emptyPinSpy = vi.spyOn(emptyBackend, 'setHomePinnedGroups')
+    const scope2 = effectScope()
+    const store2 = scope2.run(() => createStore(emptyBackend))!
+    cleanup.push(() => {
+      store2.stop()
+      scope2.stop()
+    })
+    await store2.start()
+    await flushPromises()
+    expect(emptyFavSpy).not.toHaveBeenCalled()
+    expect(emptyPinSpy).not.toHaveBeenCalled()
+    expect(store2.favoriteNodes.value).toEqual({})
+    expect(store2.homePinnedGroups.value).toEqual([])
+  })
+
+  it('preserves manual exit IP results when turning off auto_exit_ip and supports explicit clearExitIp', async () => {
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+
+    const conn = store.connect()
+    await vi.advanceTimersByTimeAsync(700)
+    await conn
+    await flushPromises()
+
+    // Trigger manual query while auto_exit_ip is off.
+    const lookup = store.queryExitIp({ manual: true })
+    await vi.advanceTimersByTimeAsync(400)
+    await lookup
+    expect(store.exitIp.value?.ip).toBe('203.0.113.42')
+    expect(store.exitIpManual.value).toBe(true)
+
+    // Toggle auto_exit_ip on then off: manual result must NOT be wiped.
+    await store.setAutoExitIp(true)
+    await flushPromises()
+    await store.setAutoExitIp(false)
+    await flushPromises()
+    expect(store.exitIp.value?.ip).toBe('203.0.113.42')
+
+    // Explicit dismiss clears it.
+    store.clearExitIp()
+    expect(store.exitIp.value).toBeNull()
+    expect(store.exitIpManual.value).toBe(false)
+  })
+
+  it('exercises R1 override library, remote JS SHA-256 confirmation, R2 visual rules, and R3 snapshots/rollback', async () => {
+    const { store } = setupLiveDemo(true)
+    await store.start()
+    await flushPromises()
+
+    // R1: add local global override & remote JS override.
+    const saveLocal = store.saveOverrideItem({
+      name: 'Global DNS',
+      source_kind: 'local',
+      global: true,
+      enabled: true,
+      content: 'dns:\n  ipv6: true',
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    await saveLocal
+    expect(store.overrideLibrary.value).toHaveLength(1)
+
+    const saveRemote = store.saveOverrideItem({
+      name: 'Remote Script',
+      source_kind: 'remote',
+      global: false,
+      enabled: true,
+      url: 'https://example.com/override.js',
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    await saveRemote
+    const remoteItem = store.overrideLibrary.value.find((item) => item.name === 'Remote Script')!
+    expect(remoteItem.source_kind).toBe('remote')
+
+    // Refresh remote JS -> requires explicit SHA-256 confirmation before execution.
+    const refreshP = store.refreshOverrideItem(remoteItem.id)
+    await vi.advanceTimersByTimeAsync(200)
+    await refreshP
+    const refreshed = store.overrideLibrary.value.find((item) => item.id === remoteItem.id)!
+    expect(refreshed.kind).toBe('script')
+    expect(refreshed.needs_script_confirmation).toBe(true)
+
+    // Preview without allowUnconfirmed skips the remote JS step.
+    const skippedPreviewP = store.previewOverrideItem('p1', refreshed.id, false)
+    await vi.advanceTimersByTimeAsync(150)
+    const skippedPreview = await skippedPreviewP
+    expect(skippedPreview.steps?.[0]?.skipped_reason).toBeTruthy()
+
+    // Confirm script SHA-256 -> needs_script_confirmation clears.
+    const confirmP = store.confirmOverrideScript(refreshed.id, refreshed.content_sha256)
+    await vi.advanceTimersByTimeAsync(100)
+    await confirmP
+    const confirmed = store.overrideLibrary.value.find((item) => item.id === refreshed.id)!
+    expect(confirmed.needs_script_confirmation).toBe(false)
+
+    // Attach to profile & reorder library.
+    const bindP = store.setProfileOverrides('p1', [refreshed.id])
+    await vi.advanceTimersByTimeAsync(100)
+    await bindP
+    expect(store.snapshot.value.profiles[0]?.override_ids).toEqual([refreshed.id])
+
+    // R2: visual rules with missing target policy produce warning without crashing.
+    const addRuleP = store.addVisualRule({
+      id: '',
+      enabled: true,
+      scope: { kind: 'global' },
+      rule_type: 'DOMAIN-SUFFIX',
+      value: 'example.org',
+      policy: 'NonExistentGroup',
+      no_resolve: false,
+      note: 'test',
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    await addRuleP
+    expect(store.visualRules.value.rules).toHaveLength(1)
+    expect(store.visualRuleWarnings.value).toHaveLength(1)
+
+    // R3: edit profile YAML -> automatic yaml_edit snapshot -> diff -> reversible rollback.
+    const originalContent = await store.backend.content('p1')
+    const saveYamlP = store.saveContent('p1', `${originalContent}\n# edited`)
+    await vi.advanceTimersByTimeAsync(150)
+    await saveYamlP
+    const snaps = await store.listSnapshots('p1')
+    const yamlSnap = snaps.find((s) => s.trigger === 'yaml_edit')
+    expect(yamlSnap).toBeTruthy()
+
+    const diffView = await store.snapshotDiff(yamlSnap!.id)
+    expect(diffView.current_text).toContain('# edited')
+    expect(diffView.snapshot_text).not.toContain('# edited')
+
+    const rollbackP = store.rollbackSnapshot(yamlSnap!.id)
+    await vi.advanceTimersByTimeAsync(150)
+    await rollbackP
+    expect(await store.backend.content('p1')).toBe(originalContent)
+    const snapsAfter = await store.listSnapshots('p1')
+    expect(snapsAfter.some((s) => s.trigger === 'manual_rollback')).toBe(true)
+
+    // R7: reorder profiles & openDataDir.
+    const initialIds = store.snapshot.value.profiles.map((p) => p.id)
+    const reversed = [...initialIds].reverse()
+    const reorderP = store.reorderProfiles(reversed)
+    await vi.advanceTimersByTimeAsync(100)
+    await reorderP
+    expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(reversed)
+    expect(await store.openDataDir()).toBeTruthy()
+  })
+
+  it('exercises R4 Windows service, R5 Wi-Fi scene, R6 WebDAV auto-sync & conflict, and catalog platform gating', async () => {
+    // R4 Windows service on Windows demo
+    const winBackend = createDemoBackend({
+      os: 'windows',
+      winServiceState: 'needs_repair',
+      wifiCurrentSsid: 'Home-5G',
+      syncConflict: true,
+    })
+    const scope = effectScope()
+    const winStore = scope.run(() => createStore(winBackend))!
+    cleanup.push(() => {
+      winStore.stop()
+      scope.stop()
+    })
+    await winStore.start()
+    await flushPromises()
+
+    expect(winStore.isWindows.value).toBe(true)
+    expect(winStore.winService.value?.state).toBe('needs_repair')
+    const repairP = winStore.repairWinService()
+    await vi.advanceTimersByTimeAsync(150)
+    await repairP
+    expect(winStore.winService.value?.state).toBe('running')
+
+    const uninstallP = winStore.uninstallWinService()
+    await vi.advanceTimersByTimeAsync(150)
+    await uninstallP
+    expect(winStore.winService.value?.state).toBe('not_installed')
+
+    // R5 Wi-Fi scene activates on matching trusted SSID and yields to manual mode override.
+    await winStore.saveWifiSceneSettings({
+      enabled: true,
+      trusted_ssids: ['Home-5G'],
+      action: 'direct',
+    })
+    expect(winStore.wifiScene.value.active).toBe(true)
+    expect(winStore.wifiScene.value.active_ssid).toBe('Home-5G')
+    expect(winStore.snapshot.value.mode).toBe('direct')
+
+    const manualModeP = winStore.setMode('rule')
+    await vi.advanceTimersByTimeAsync(150)
+    await manualModeP
+    expect(winStore.wifiScene.value.overridden).toBe(true)
+    expect(winStore.wifiScene.value.active).toBe(false)
+
+    // R6 WebDAV auto-sync conflict resolution
+    expect(winStore.syncStatus.value.phase).toBe('conflict')
+    expect(winStore.syncStatus.value.conflict?.remote_rev).toBe(4)
+    const resolveP = winStore.resolveWebdavSyncConflict('use_remote')
+    await vi.advanceTimersByTimeAsync(200)
+    await resolveP
+    expect(winStore.syncStatus.value.phase).toBe('synced')
+    expect(winStore.syncStatus.value.conflict).toBeNull()
+
+    // R6: Headless Linux without secret store rejects encrypted auto-sync.
+    const linuxBackend = createDemoBackend({ os: 'linux', secretStoreAvailable: false })
+    const scope2 = effectScope()
+    const linuxStore = scope2.run(() => createStore(linuxBackend))!
+    cleanup.push(() => {
+      linuxStore.stop()
+      scope2.stop()
+    })
+    await linuxStore.start()
+    await flushPromises()
+    expect(linuxStore.syncStatus.value.secret_store_available).toBe(false)
+    const refused = await linuxStore.setWebdavSyncSettings(true, 15, 10, true)
+    expect(refused).toBeUndefined()
+    expect(linuxStore.lastRunError.value).toContain('安全凭据库')
+
+    // Settings catalog platform gating (R4–R7).
+    const winCtx = { android: false, ios: false, windows: true, linux: false, mac: false }
+    const macCtx = { android: false, ios: false, windows: false, linux: false, mac: true }
+    const iosCtx = { android: false, ios: true, windows: false, linux: false, mac: false }
+    expect(searchSettings('后台服务', winCtx).some((e) => e.id === 'win-service')).toBe(true)
+    expect(searchSettings('后台服务', macCtx).some((e) => e.id === 'win-service')).toBe(false)
+    expect(searchSettings('后台服务', iosCtx).some((e) => e.id === 'win-service')).toBe(false)
+    expect(searchSettings('Wi-Fi', macCtx).some((e) => e.id === 'wifi-scene')).toBe(true)
+    expect(searchSettings('Wi-Fi', iosCtx).some((e) => e.id === 'wifi-scene')).toBe(true)
+    expect(searchSettings('自动云同步', macCtx).some((e) => e.id === 'webdav-auto-sync')).toBe(true)
+    expect(searchSettings('数据目录', macCtx).some((e) => e.id === 'data-dir')).toBe(true)
+    expect(entryById('win-service')?.tab).toBe('tun')
+    expect(entryById('wifi-scene')?.tab).toBe('network')
+    expect(entryById('webdav-auto-sync')?.tab).toBe('backup')
+    expect(entryById('data-dir')?.tab).toBe('about')
   })
 })

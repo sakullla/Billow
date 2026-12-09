@@ -179,6 +179,14 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'uwp', tab: 'proxy', title: () => tr('UWP 工具'), keywords: 'uwp loopback windows store 回环', when: windowsTakeover },
   // TUN
   { id: 'tun', tab: 'tun', title: () => tr('启用 TUN'), keywords: 'tun vpn 虚拟网卡', when: desktopTakeover },
+  {
+    id: 'win-service',
+    tab: 'tun',
+    title: () => tr('后台服务模式'),
+    description: () => tr('安装 Windows 系统服务托管内核，开启 TUN 免反复 UAC 弹窗'),
+    keywords: 'windows service mode uac scm tun 后台 服务 免提权 弹窗',
+    when: windowsTakeover,
+  },
   { id: 'tun-linux-auth', tab: 'tun', title: () => tr('Linux TUN 权限授权'), description: () => tr('检查 /dev/net/tun 与内核网络能力，支持图形授权或复制终端命令'), keywords: 'linux tun pkexec setcap getcap cap_net_admin 权限 授权 提权', when: linuxTakeover },
   { id: 'tun-stack', tab: 'tun', title: () => tr('协议栈'), keywords: 'stack gvisor system mixed mips', when: desktopTakeover },
   { id: 'tun-auto-route', tab: 'tun', title: () => tr('自动设置路由'), keywords: 'auto-route route 路由', when: desktopTakeover },
@@ -204,6 +212,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'ipv6', tab: 'network', title: () => 'IPv6', keywords: 'ipv6' },
   { id: 'tcp-concurrent', tab: 'network', title: () => tr('TCP 并发'), keywords: 'tcp-concurrent' },
   { id: 'keep-alive', tab: 'network', title: () => tr('TCP 保活'), keywords: 'keep-alive-interval 保活 省电', when: desktop },
+  {
+    id: 'wifi-scene',
+    tab: 'network',
+    title: () => tr('Wi-Fi 场景自动化'),
+    description: () => tr('接入受信任 Wi-Fi（SSID）时自动切直连或断开代理，离开自动恢复'),
+    keywords: 'wifi ssid trusted scene automation on-demand 场景 自动化 受信任 旁路由 软路由 按需',
+  },
   // 代理与测速
   { id: 'node-switch', tab: 'behavior', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections 断开' },
   { id: 'test-url', tab: 'behavior', title: () => tr('测速地址'), keywords: 'url test delay latency 延迟 测速' },
@@ -283,8 +298,22 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 备份与同步
   { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password 备份 导出 导入 恢复 加密 口令' },
   { id: 'webdav', tab: 'backup', title: () => 'WebDAV', keywords: 'webdav cloud sync encrypt passphrase 云端 同步 加密 口令' },
+  {
+    id: 'webdav-auto-sync',
+    tab: 'backup',
+    title: () => tr('WebDAV 自动云同步'),
+    description: () => tr('定时双向同步配置、覆写库、规则与收藏，双端冲突自动暂停保护'),
+    keywords: 'webdav auto sync cloud conflict keystore keychain 自动 同步 双向 冲突 凭据',
+  },
   // 关于
   { id: 'app-update', tab: 'about', title: () => tr('应用更新'), keywords: 'update version 更新 版本' },
+  {
+    id: 'data-dir',
+    tab: 'about',
+    title: () => tr('数据目录'),
+    description: () => tr('打开或复制 Billow 本地配置与数据存储目录'),
+    keywords: 'data dir folder path config directory 数据 目录 文件夹 路径 配置',
+  },
   { id: 'about', tab: 'about', title: () => tr('关于 Billow'), keywords: 'about github license 版本' },
 ]
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   CUSTOM_PROFILE_ID,
+  HOTKEY_ACTIONS,
+  formatVisualRuleLine,
   isCidrEntry,
   isPortEntry,
   isValidDnsName,
@@ -8,9 +10,17 @@ import {
   normalizeDnsQueryResult,
   normalizeIcon,
   normalizeKernel,
+  normalizeOverridePreview,
   normalizeParseNodesResult,
   normalizeRuleRow,
   normalizeSnapshot,
+  normalizeSnapshotDiffView,
+  normalizeSnapshotMeta,
+  normalizeSyncStatus,
+  normalizeVisualRulesPreview,
+  normalizeWifiSceneStatus,
+  normalizeWinServiceStatus,
+  visualRuleSupportsNoResolve,
 } from './types'
 import { resolvePage } from './store'
 
@@ -398,5 +408,121 @@ describe('settings for TUN routes, sniffing and extra listeners (R32–R34)', ()
     })
     expect(imported.snapshot.custom_profile_active).toBe(true)
     expect(imported.imported[0]?.name).toBe('Node A')
+  })
+
+  it('normalizes R1–R7 override library, visual rules, snapshots, service, wifi scene, sync, and hotkeys', () => {
+    const snap = normalizeSnapshot({
+      profiles: [{ id: 'p1', name: 'Main', kind: 'subscription', override_ids: ['ov1', ''] }],
+      override_library: [
+        {
+          id: 'ov1',
+          name: 'Remote JS',
+          source_kind: 'remote',
+          global: true,
+          enabled: true,
+          content: 'function main(c) { return c }',
+          url: 'https://example.com/o.js',
+          kind: 'script',
+          content_sha256: 'abc',
+          needs_script_confirmation: true,
+        },
+        { id: '', name: 'dropped' },
+      ],
+      visual_rules: {
+        next_id: 4,
+        rules: [
+          {
+            id: 'vr1',
+            enabled: true,
+            scope: { kind: 'global' },
+            rule_type: 'IP-CIDR',
+            value: '10.0.0.0/8',
+            policy: 'DIRECT',
+            no_resolve: true,
+            note: 'LAN',
+          },
+          {
+            id: 'vr2',
+            enabled: true,
+            scope: { kind: 'profile', profile_id: 'p1' },
+            rule_type: 'DOMAIN-SUFFIX',
+            value: 'example.com',
+            policy: 'Proxy',
+            no_resolve: true, // stripped for non-IP rules
+          },
+          { id: 'vr3', rule_type: 'INVALID' },
+        ],
+      },
+      visual_rule_warnings: [{ rule_id: 'vr2', policy: 'Proxy', reason: '目标策略不存在' }],
+    })
+
+    expect(snap.profiles[0]?.override_ids).toEqual(['ov1'])
+    expect(snap.override_library).toHaveLength(1)
+    expect(snap.override_library[0]?.needs_script_confirmation).toBe(true)
+    expect(snap.visual_rules.rules).toHaveLength(2)
+    expect(snap.visual_rules.rules[0]?.no_resolve).toBe(true)
+    expect(snap.visual_rules.rules[1]?.no_resolve).toBe(false)
+    expect(snap.visual_rule_warnings).toHaveLength(1)
+    expect(visualRuleSupportsNoResolve('IP-CIDR')).toBe(true)
+    expect(visualRuleSupportsNoResolve('DOMAIN-SUFFIX')).toBe(false)
+    expect(formatVisualRuleLine(snap.visual_rules.rules[0]!)).toBe('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve')
+    expect(formatVisualRuleLine(snap.visual_rules.rules[1]!)).toBe('DOMAIN-SUFFIX,example.com,Proxy')
+
+    const preview = normalizeOverridePreview({
+      yaml: 'mode: rule',
+      logs: ['ok'],
+      steps: [{ source_id: 'ov1', name: 'Remote JS', kind: 'script', logs: [], skipped_reason: 'unconfirmed' }],
+    })
+    expect(preview.steps?.[0]?.skipped_reason).toBe('unconfirmed')
+
+    const vrPreview = normalizeVisualRulesPreview({
+      lines: ['DOMAIN-SUFFIX,example.com,DIRECT'],
+      warnings: [{ rule_id: 'vr2', policy: 'Missing', reason: 'missing' }],
+    })
+    expect(vrPreview.lines).toEqual(['DOMAIN-SUFFIX,example.com,DIRECT'])
+    expect(vrPreview.warnings).toHaveLength(1)
+
+    const meta = normalizeSnapshotMeta({
+      id: 'snap-1',
+      created_ms: 1000,
+      trigger: 'yaml_edit',
+      scope: { kind: 'profile', profile_id: 'p1', profile_name: 'Main' },
+      content_sha256: 'deadbeef',
+      byte_size: 256,
+      proxy_count: 10,
+      rule_count: 20,
+      summary: 'Main',
+    })
+    expect(meta?.scope).toEqual({ kind: 'profile', profile_id: 'p1', profile_name: 'Main' })
+    const diffView = normalizeSnapshotDiffView({ meta, snapshot_text: 'a', current_text: 'b' })
+    expect(diffView.snapshot_text).toBe('a')
+    expect(diffView.current_text).toBe('b')
+
+    expect(normalizeWinServiceStatus({ supported: true, state: 'needs_repair', service_name: 'BillowKernelService' })).toMatchObject({
+      supported: true,
+      state: 'needs_repair',
+    })
+    expect(normalizeWifiSceneStatus({ enabled: true, trusted_ssids: ['Home'], action: 'disconnect', permission: 'denied', active: false, platform_mode: 'desktop' })).toMatchObject({
+      enabled: true,
+      trusted_ssids: ['Home'],
+      action: 'disconnect',
+      permission: 'denied',
+    })
+    expect(
+      normalizeSyncStatus({
+        enabled: true,
+        phase: 'conflict',
+        conflict: { remote_file: 'billow-sync-r000002-mac-20261209-000000.json', remote_rev: 2, local_hash: 'a', remote_hash: 'b' },
+      }),
+    ).toMatchObject({
+      enabled: true,
+      phase: 'conflict',
+      conflict: { remote_rev: 2 },
+    })
+
+    expect(HOTKEY_ACTIONS).toContain('mode-cycle')
+    expect(HOTKEY_ACTIONS).toContain('test-all')
+    expect(HOTKEY_ACTIONS).toContain('refresh-all')
+    expect(HOTKEY_ACTIONS).toContain('copy-proxy-env')
   })
 })

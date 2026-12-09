@@ -2,26 +2,35 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { applyLocale } from './i18n'
 import {
   FAVORITE_NODES_STORAGE_KEY,
+  HOME_PINNED_GROUPS_STORAGE_KEY,
   MAX_FAVORITES_PER_GROUP,
   MAX_FAVORITE_GROUPS,
+  MAX_HOME_PINNED_GROUPS,
   buildFrozenNodeOrder,
   classifyNodeRegion,
   collectFailedNodeNames,
   collectNodeRegions,
   getGroupFavorites,
+  hasAnyFavoriteNodes,
   isFavoriteNode,
   loadFavoriteNodes,
+  loadHomePinnedGroups,
   matchesNodeRegion,
   nodeRegionLabel,
   normalizeFavoriteNodes,
+  normalizeHomePinnedGroups,
   saveFavoriteNodes,
+  saveHomePinnedGroups,
   sortProxyNodes,
+  toPlainFavoriteNodes,
   toggleFavoriteNode,
+  toggleHomePinnedGroup,
   type FavoriteNodesMap,
 } from './proxyFilters'
 
 afterEach(() => {
   localStorage.removeItem(FAVORITE_NODES_STORAGE_KEY)
+  localStorage.removeItem(HOME_PINNED_GROUPS_STORAGE_KEY)
   applyLocale('zh-CN')
 })
 
@@ -195,6 +204,32 @@ describe('favorite nodes persistence', () => {
     expect(isFavoriteNode(added, 'toString', 'HK-01')).toBe(true)
     expect(toggleFavoriteNode(added, 'toString', 'HK-01')).toEqual({})
     expect(toggleFavoriteNode(empty, '__proto__', 'evil')).toEqual({})
+    expect(hasAnyFavoriteNodes(empty)).toBe(false)
+    expect(hasAnyFavoriteNodes(added)).toBe(true)
+    expect(toPlainFavoriteNodes(added)).toEqual({ toString: ['HK-01'] })
+  })
+
+  it('reads, normalizes, toggles, and caps home pinned groups cleanly', () => {
+    expect(loadHomePinnedGroups()).toEqual([])
+    localStorage.setItem(HOME_PINNED_GROUPS_STORAGE_KEY, '{bad')
+    expect(loadHomePinnedGroups()).toEqual([])
+
+    const many = Array.from({ length: MAX_HOME_PINNED_GROUPS + 10 }, (_, i) => `G-${i}`)
+    expect(normalizeHomePinnedGroups(['  节点选择  ', '节点选择', '', 123, ...many])).toHaveLength(
+      MAX_HOME_PINNED_GROUPS,
+    )
+
+    let groups: string[] = []
+    groups = toggleHomePinnedGroup(groups, '节点选择')
+    groups = toggleHomePinnedGroup(groups, '流媒体')
+    expect(groups).toEqual(['节点选择', '流媒体'])
+    saveHomePinnedGroups(groups)
+    expect(loadHomePinnedGroups()).toEqual(['节点选择', '流媒体'])
+
+    groups = toggleHomePinnedGroup(groups, '节点选择')
+    expect(groups).toEqual(['流媒体'])
+    saveHomePinnedGroups([])
+    expect(localStorage.getItem(HOME_PINNED_GROUPS_STORAGE_KEY)).toBeNull()
   })
 })
 

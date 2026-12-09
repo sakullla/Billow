@@ -1,5 +1,10 @@
 import type { Backend, NodeTestEvent } from './backend'
 import { locale, resolveLanguage, translate } from './i18n'
+import {
+  normalizeFavoriteNodes,
+  normalizeHomePinnedGroups,
+  toPlainFavoriteNodes,
+} from './proxyFilters'
 import { ruleKeys } from './rule-keys'
 import {
   CUSTOM_PROFILE_ID,
@@ -7,18 +12,25 @@ import {
   DNS_QUERY_TYPES,
   LANDING_GROUP_NAME,
   RUNTIME_LOG_LEVELS,
+  VISUAL_RULE_TYPES,
   defaultLandingPresets,
+  defaultWifiSceneSettings,
   emptyConfigValues,
   emptyCustomNodesState,
   emptyKernelSettings,
+  emptyVisualRulesState,
+  formatVisualRuleLine,
   isCidrEntry,
   isPortEntry,
   isValidDnsName,
   emptySnapshot,
   localDateKey,
   normalizeCustomNodesState,
+  normalizeOverrideItemView,
   normalizePalette,
+  normalizeVisualRulesState,
   shiftDateKey,
+  visualRuleSupportsNoResolve,
   type AppInfo,
   type CustomNode,
   type CustomNodeDelayResult,
@@ -40,6 +52,10 @@ import {
   type Locale,
   type LogLine,
   type NodeGroup,
+  type OverrideItemView,
+  type OverridePreview,
+  type OverrideSourceKind,
+  type OverrideStepTrace,
   type PalettePreference,
   type ParseItemError,
   type ParseNodesResult,
@@ -55,13 +71,31 @@ import {
   type RuleRow,
   type RuntimeLogLevel,
   type SaveCustomNodeInput,
+  type SaveOverrideItemInput,
+  type ShellState,
   type SimpleProxyForm,
   type Snapshot,
+  type SnapshotDiffView,
+  type SnapshotMeta,
+  type SnapshotScope,
+  type SnapshotTrigger,
+  type SyncConflictInfo,
+  type SyncConflictResolution,
+  type SyncPhase,
+  type SyncStatus,
   type ThemePreference,
   type TrafficHistoryEntry,
   type TrafficHistoryView,
   type TrafficRange,
   type UwpApp,
+  type VisualRule,
+  type VisualRuleWarning,
+  type VisualRulesPreview,
+  type WifiPermissionState,
+  type WifiSceneSettings,
+  type WifiSceneStatus,
+  type WinServiceState,
+  type WinServiceStatus,
 } from './types'
 
 /**
@@ -143,6 +177,16 @@ interface DemoOptions {
   linuxTunReady?: boolean
   /** Whether `pkexec` is reported available on Linux demo (R4). */
   linuxPkexecAvailable?: boolean
+  /** Initial Windows background service state when `os === 'windows'` (R4). */
+  winServiceState?: WinServiceState
+  /** Initial current Wi-Fi SSID reported by the OS in demo mode (R5). */
+  wifiCurrentSsid?: string | null
+  /** Initial Wi-Fi location/SSID permission state in demo mode (R5). */
+  wifiPermission?: WifiPermissionState
+  /** Whether the OS secure credential store is available for encrypted auto-sync (R6). */
+  secretStoreAvailable?: boolean
+  /** Pre-seed a WebDAV bidirectional auto-sync conflict state for UI/tests (R6). */
+  syncConflict?: boolean
 }
 
 /** Fixed `/dns/query` answers the demo returns per record type (R31). */
@@ -302,6 +346,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let palette: PalettePreference = 'teal'
   let entry = 'home'
   let language: LanguagePreference = 'system'
+  let favoriteNodes: Record<string, string[]> = {}
+  let homePinnedGroups: string[] = []
   /** WebDAV account, the last connection test and the backups in the cloud (R38). */
   let webdav = { url: '', username: '', password: '' }
   let webdavVerified = false
@@ -309,9 +355,20 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   /** Pretend the OS reports this language; tests pin the default to Chinese. */
   const systemLocale: Locale = options.systemLocale ?? 'zh-CN'
   let kernel: KernelStatus = { channel: 'stable', failure: null, ready: true, version: 'v1.19.17' }
+  const demoPlatform = options.platform === 'android' ? 'android' : (options.os ?? 'demo')
+  const demoDataDir =
+    demoPlatform === 'android'
+      ? '/data/user/0/app.billow.client/files'
+      : demoPlatform === 'windows'
+        ? 'C:\\Users\\demo\\AppData\\Roaming\\app.billow.client'
+        : demoPlatform === 'macos'
+          ? '/Users/demo/Library/Application Support/app.billow.client'
+          : demoPlatform === 'ios'
+            ? '/var/mobile/Containers/Data/Application/Billow/Library/Application Support'
+            : '/home/demo/.config/app.billow.client'
   let app: AppInfo = {
     version: '0.2.0',
-    platform: options.platform === 'android' ? 'android' : (options.os ?? 'demo'),
+    platform: demoPlatform,
     // Android has no autostart or tray; the real shell reports null there.
     autostart: options.platform === 'android' ? null : false,
     close_to_tray: true,
@@ -320,11 +377,87 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     auto_exit_ip: false,
     traffic_history: false,
     show_tray_speed: false,
-    data_dir: null,
+    data_dir: demoDataDir,
   }
   let linuxTunReady = Boolean(options.linuxTunReady)
   const linuxPkexecAvailable = options.linuxPkexecAvailable !== false
-  /** Desktop global shortcuts (R39): nothing is bound until the user records one. */
+  /** Windows optional background service state (R4). */
+  let winServiceState: WinServiceState =
+    app.platform === 'windows' ? (options.winServiceState ?? 'not_installed') : 'unsupported'
+  /** Cross-platform Wi-Fi scene state (R5). */
+  let wifiSettings: WifiSceneSettings = defaultWifiSceneSettings()
+  const wifiCurrentSsid: string | null = options.wifiCurrentSsid ?? null
+  let wifiPermission: WifiPermissionState =
+    options.wifiPermission ?? (app.platform === 'ios' ? 'granted' : 'granted')
+  let wifiOverridden = false
+  let wifiPreTrust: { wasConnected: boolean; mode: Snapshot['mode'] } | null = null
+  const wifiListeners = new Set<(status: WifiSceneStatus) => void>()
+  /** WebDAV bidirectional auto-sync state (R6). */
+  let syncEnabled = false
+  let syncIntervalMins = 15
+  let syncMaxRemote = 10
+  let syncEncrypted = false
+  let syncPassphrase: string | null = null
+  const secretStoreAvailable = options.secretStoreAvailable !== false
+  let syncPhase: SyncPhase = options.syncConflict ? 'conflict' : 'idle'
+  let syncLastSyncedMs: number | null = options.syncConflict ? Date.now() - 120_000 : null
+  let syncLastSyncedRev = options.syncConflict ? 3 : 0
+  let syncConflict: SyncConflictInfo | null = options.syncConflict
+    ? {
+        detected_ms: Date.now(),
+        local_hash: 'demo-local-hash',
+        remote_rev: 4,
+        remote_file: 'billow-sync-r000004-other-20261209-120000.json',
+        remote_device: 'other-device',
+        remote_updated_ms: Date.now() - 30_000,
+        remote_encrypted: false,
+        remote_hash: 'demo-remote-hash',
+      }
+    : null
+  let syncLastError: string | null = null
+  let syncLocalDirty = Boolean(options.syncConflict)
+  const syncListeners = new Set<(status: SyncStatus) => void>()
+  const shellListeners = new Set<(shell: ShellState) => void>()
+  /** Reusable override library items (R1). */
+  interface DemoOverrideRecord {
+    id: string
+    name: string
+    source_kind: OverrideSourceKind
+    global: boolean
+    enabled: boolean
+    content: string
+    url: string
+    user_agent: string
+    interval_hours: number
+    updated_ms: number | null
+    last_success_ms: number | null
+    failure: string | null
+    confirmed_script_sha256: string | null
+  }
+  let nextOverrideId = 1
+  let overrideItems: DemoOverrideRecord[] = []
+  /** Bounded local snapshots (R3), excluded from backups/sync. */
+  interface DemoSnapshotRecord {
+    meta: SnapshotMeta
+    text: string
+    profilePayload?: {
+      profile_id: string
+      content: string
+      override_text: string
+      override_ids: string[]
+      profile_visual_rules: VisualRule[]
+    }
+    workspacePayload?: {
+      override_items: DemoOverrideRecord[]
+      visual_rules: Snapshot['visual_rules']
+      profile_override_ids: Record<string, string[]>
+    }
+  }
+  let nextSnapshotId = 1
+  let demoSnapshots: DemoSnapshotRecord[] = []
+  const MAX_PROFILE_SNAPSHOTS = 15
+  const MAX_WORKSPACE_SNAPSHOTS = 10
+  /** Desktop global shortcuts (R39, R7): nothing is bound until the user records one. */
   const hotkeys = new Map<HotkeyAction, string>()
   const HOTKEY_LABELS: Record<HotkeyAction, string> = {
     connect: '连接 / 断开',
@@ -333,6 +466,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     'mode-rule': '规则',
     'mode-global': '全局',
     'mode-direct': '直连',
+    'mode-cycle': '循环切换出站模式',
+    'test-all': '全部节点测速',
+    'refresh-all': '更新全部订阅',
+    'copy-proxy-env': '复制终端代理环境变量',
     window: '显示 / 隐藏主窗口',
   }
   function hotkeySettings(): HotkeySettings {
@@ -545,6 +682,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       current: false,
       failure: null,
       override_text: '',
+      override_ids: [],
       override_error: null,
       used: null,
       total: null,
@@ -1006,8 +1144,372 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.custom_profile_active = state.active_id === CUSTOM_PROFILE_ID
     state.custom_nodes_warnings = computeCustomNodeWarnings()
     state.landing_presets = defaultLandingPresets()
+    state.override_library = overrideItems.map(toOverrideView)
+    state.visual_rule_warnings = computeVisualRuleWarnings(state.active_id, state.visual_rules.rules)
     const result = structuredClone(state)
     return options.latin ? latinize(result) : result
+  }
+
+  function currentShellState(): ShellState {
+    return {
+      theme,
+      palette,
+      last_entry: entry,
+      language,
+      locale: resolveLanguage(language, systemLocale),
+      favorite_nodes: structuredClone(favoriteNodes),
+      home_pinned_groups: [...homePinnedGroups],
+    }
+  }
+
+  function emitShellChanged() {
+    const next = currentShellState()
+    shellListeners.forEach((handler) => handler(next))
+  }
+
+  function detectOverrideKind(text: string): 'yaml' | 'script' {
+    return /^\s*(?:export\s+)?(?:function\s+main\b|(?:const|let|var)\s+main\s*=)/m.test(text)
+      ? 'script'
+      : 'yaml'
+  }
+
+  function demoSha256Hex(text: string): string {
+    const bytes = new TextEncoder().encode(text)
+    const h1 = fnv1a32(bytes)
+    const h2 = fnv1a32(new TextEncoder().encode(`b:${text}`))
+    const h3 = fnv1a32(new TextEncoder().encode(`c:${text.length}:${text}`))
+    const h4 = fnv1a32(new TextEncoder().encode(`d:${text}:billow`))
+    const part = (v: number) => (v >>> 0).toString(16).padStart(8, '0')
+    return `${part(h1)}${part(h2)}${part(h3)}${part(h4)}${part(h1 ^ h3)}${part(h2 ^ h4)}${part(h1 ^ h2)}${part(h3 ^ h4)}`
+  }
+
+  function toOverrideView(item: DemoOverrideRecord): OverrideItemView {
+    const kind = detectOverrideKind(item.content)
+    const sha = demoSha256Hex(item.content)
+    const needsConfirm =
+      item.source_kind === 'remote' &&
+      item.content.trim().length > 0 &&
+      kind === 'script' &&
+      item.confirmed_script_sha256 !== sha
+    return {
+      id: item.id,
+      name: item.name,
+      source_kind: item.source_kind,
+      global: item.global,
+      enabled: item.enabled,
+      content: item.content,
+      url: item.url,
+      user_agent: item.user_agent,
+      interval_hours: item.interval_hours,
+      updated_ms: item.updated_ms,
+      last_success_ms: item.last_success_ms,
+      failure: item.failure,
+      kind,
+      content_sha256: sha,
+      confirmed_script_sha256: item.confirmed_script_sha256,
+      needs_script_confirmation: needsConfirm,
+    }
+  }
+
+  function validVisualRuleTargets(profileId: string | null): Set<string> {
+    const targets = new Set<string>([
+      'DIRECT',
+      'REJECT',
+      'REJECT-DROP',
+      'PASS',
+      'COMPATIBLE',
+      'GLOBAL',
+    ])
+    const defs =
+      profileId === CUSTOM_PROFILE_ID || (!profileId && state.active_id === CUSTOM_PROFILE_ID)
+        ? catalogGroupsDef()
+        : groupsDef()
+    for (const group of defs) targets.add(group.name)
+    for (const node of names) targets.add(node)
+    if (state.custom_nodes.overlay_enabled && enabledCustomNodes().length > 0) {
+      targets.add(LANDING_GROUP_NAME)
+      for (const node of enabledCustomNodes()) targets.add(node.name)
+    }
+    return targets
+  }
+
+  function validateDemoVisualRules(rulesList: VisualRule[]): VisualRule[] {
+    const seen = new Set<string>()
+    const cleaned: VisualRule[] = []
+    for (const raw of rulesList) {
+      const ruleType = raw.rule_type
+      if (!(VISUAL_RULE_TYPES as readonly string[]).includes(ruleType)) {
+        throw new Error(`不支持的规则类型：${ruleType}`)
+      }
+      const value = raw.value.trim()
+      const policy = raw.policy.trim()
+      if (!value) throw new Error('规则匹配值不能为空')
+      if (!policy) throw new Error('规则目标策略不能为空')
+      if ((ruleType === 'IP-CIDR' || ruleType === 'IP-CIDR6') && !isCidrEntry(value)) {
+        throw new Error(`无效的 CIDR：${value}`)
+      }
+      if (ruleType === 'DST-PORT' && !isPortEntry(value)) {
+        throw new Error(`无效的端口表达式：${value}`)
+      }
+      const scopeKey =
+        raw.scope.kind === 'profile' ? `profile:${raw.scope.profile_id}` : 'global'
+      const dupKey = `${scopeKey}|${ruleType}|${value.toLowerCase()}`
+      if (raw.enabled && seen.has(dupKey)) {
+        throw new Error(`存在重复的启用规则：${ruleType},${value}`)
+      }
+      if (raw.enabled) seen.add(dupKey)
+      cleaned.push({
+        id: raw.id.trim() || `vr${state.visual_rules.next_id++}`,
+        enabled: raw.enabled !== false,
+        scope:
+          raw.scope.kind === 'profile'
+            ? { kind: 'profile', profile_id: raw.scope.profile_id }
+            : { kind: 'global' },
+        rule_type: ruleType,
+        value,
+        policy,
+        no_resolve: visualRuleSupportsNoResolve(ruleType) ? Boolean(raw.no_resolve) : false,
+        note: raw.note.trim(),
+      })
+    }
+    return cleaned
+  }
+
+  function compileVisualRulesForProfile(
+    profileId: string | null,
+    rulesList: readonly VisualRule[],
+  ): VisualRulesPreview {
+    const targets = validVisualRuleTargets(profileId)
+    const lines: string[] = []
+    const warnings: VisualRuleWarning[] = []
+    for (const rule of rulesList) {
+      if (!rule.enabled) continue
+      const applies =
+        rule.scope.kind === 'global' ||
+        (profileId !== null && rule.scope.kind === 'profile' && rule.scope.profile_id === profileId)
+      if (!applies) continue
+      if (!targets.has(rule.policy)) {
+        warnings.push({
+          rule_id: rule.id,
+          policy: rule.policy,
+          reason: `目标策略「${rule.policy}」在当前配置中不存在，已安全跳过`,
+        })
+        continue
+      }
+      lines.push(formatVisualRuleLine(rule))
+    }
+    return { lines, warnings }
+  }
+
+  function computeVisualRuleWarnings(
+    profileId: string | null,
+    rulesList: readonly VisualRule[],
+  ): VisualRuleWarning[] {
+    return compileVisualRulesForProfile(profileId, rulesList).warnings
+  }
+
+  function snapshotScopeKey(scope: SnapshotScope): string {
+    return scope.kind === 'profile' ? `profile:${scope.profile_id}` : 'workspace'
+  }
+
+  function snapshotTextForProfile(p: ProfileItem): string {
+    const content = contents.get(p.id) ?? ''
+    const parts = [content.trim()]
+    if (p.override_text.trim()) parts.push(`# override\n${p.override_text.trim()}`)
+    if (p.override_ids?.length) parts.push(`# override_ids: ${p.override_ids.join(', ')}`)
+    const pRules = state.visual_rules.rules.filter(
+      (r) => r.scope.kind === 'profile' && r.scope.profile_id === p.id,
+    )
+    if (pRules.length) {
+      parts.push(`# visual_rules\n${pRules.map((r) => `${r.enabled ? '' : '# '}${formatVisualRuleLine(r)}`).join('\n')}`)
+    }
+    return parts.filter(Boolean).join('\n\n')
+  }
+
+  function snapshotTextForWorkspace(): string {
+    const ovLines = overrideItems.map(
+      (item) => `${item.enabled ? '+' : '-'} [${item.global ? 'global' : 'local'}] ${item.name} (${item.source_kind})`,
+    )
+    const vrLines = state.visual_rules.rules.map(
+      (rule) => `${rule.enabled ? '+' : '-'} ${formatVisualRuleLine(rule)}`,
+    )
+    return ['# overrides', ...ovLines, '', '# visual-rules', ...vrLines].join('\n')
+  }
+
+  function captureProfileSnapshot(profileId: string, trigger: SnapshotTrigger) {
+    const p = profile(profileId)
+    if (!p) return
+    const text = snapshotTextForProfile(p)
+    const sha = demoSha256Hex(text)
+    const scope: SnapshotScope = { kind: 'profile', profile_id: p.id, profile_name: p.name }
+    const key = snapshotScopeKey(scope)
+    const latest = demoSnapshots.find((entry) => snapshotScopeKey(entry.meta.scope) === key)
+    if (latest && latest.meta.content_sha256 === sha) return
+    const id = `snap-${Date.now()}-${nextSnapshotId++}`
+    demoSnapshots.unshift({
+      meta: {
+        id,
+        created_ms: Date.now(),
+        trigger,
+        scope,
+        content_sha256: sha,
+        byte_size: new TextEncoder().encode(text).length,
+        proxy_count: p.proxy_count,
+        rule_count: rules.length + state.visual_rules.rules.length,
+        summary: p.name,
+      },
+      text,
+      profilePayload: {
+        profile_id: p.id,
+        content: contents.get(p.id) ?? '',
+        override_text: p.override_text,
+        override_ids: [...(p.override_ids ?? [])],
+        profile_visual_rules: structuredClone(
+          state.visual_rules.rules.filter(
+            (r) => r.scope.kind === 'profile' && r.scope.profile_id === p.id,
+          ),
+        ),
+      },
+    })
+    // Enforce per-profile cap (15)
+    let count = 0
+    demoSnapshots = demoSnapshots.filter((entry) => {
+      if (snapshotScopeKey(entry.meta.scope) !== key) return true
+      count += 1
+      return count <= MAX_PROFILE_SNAPSHOTS
+    })
+  }
+
+  function captureWorkspaceSnapshot(trigger: SnapshotTrigger) {
+    const text = snapshotTextForWorkspace()
+    const sha = demoSha256Hex(text)
+    const scope: SnapshotScope = { kind: 'workspace' }
+    const latest = demoSnapshots.find((entry) => entry.meta.scope.kind === 'workspace')
+    if (latest && latest.meta.content_sha256 === sha) return
+    const id = `snap-${Date.now()}-${nextSnapshotId++}`
+    demoSnapshots.unshift({
+      meta: {
+        id,
+        created_ms: Date.now(),
+        trigger,
+        scope,
+        content_sha256: sha,
+        byte_size: new TextEncoder().encode(text).length,
+        proxy_count: names.length,
+        rule_count: state.visual_rules.rules.length,
+        summary: `${overrideItems.length} 份覆写 · ${state.visual_rules.rules.length} 条规则`,
+      },
+      text,
+      workspacePayload: {
+        override_items: structuredClone(overrideItems),
+        visual_rules: structuredClone(state.visual_rules),
+        profile_override_ids: Object.fromEntries(
+          state.profiles.map((p) => [p.id, [...(p.override_ids ?? [])]]),
+        ),
+      },
+    })
+    let count = 0
+    demoSnapshots = demoSnapshots.filter((entry) => {
+      if (entry.meta.scope.kind !== 'workspace') return true
+      count += 1
+      return count <= MAX_WORKSPACE_SNAPSHOTS
+    })
+  }
+
+  function currentWinServiceStatus(): WinServiceStatus {
+    const supported = app.platform === 'windows'
+    const serviceName =
+      state.engine === 'rust' ? 'BillowRustKernelService' : 'BillowKernelService'
+    return {
+      supported,
+      state: supported ? winServiceState : 'unsupported',
+      service_name: serviceName,
+      installed_version:
+        supported && winServiceState !== 'not_installed' && winServiceState !== 'unsupported'
+          ? winServiceState === 'needs_repair'
+            ? '0.1.0'
+            : app.version
+          : null,
+      expected_version: app.version,
+      active_kernel_pid: supported && winServiceState === 'running' && state.kernel_running ? 4242 : null,
+      detail:
+        !supported
+          ? '仅 Windows 平台支持后台服务模式'
+          : winServiceState === 'needs_repair'
+            ? '服务版本与当前主程序不一致，请点击修复服务'
+            : null,
+    }
+  }
+
+  function currentWifiSceneStatus(): WifiSceneStatus {
+    const platformMode =
+      app.platform === 'ios'
+        ? 'ios_on_demand'
+        : state.platform === 'android'
+          ? 'android'
+          : 'desktop'
+    const matched =
+      wifiSettings.enabled &&
+      wifiPermission === 'granted' &&
+      wifiCurrentSsid !== null &&
+      wifiSettings.trusted_ssids.includes(wifiCurrentSsid)
+    const active = matched && !wifiOverridden
+    return {
+      enabled: wifiSettings.enabled,
+      trusted_ssids: [...wifiSettings.trusted_ssids],
+      action: wifiSettings.action,
+      current_ssid: wifiPermission === 'granted' ? wifiCurrentSsid : null,
+      permission: wifiPermission,
+      active,
+      active_ssid: active ? wifiCurrentSsid : null,
+      overridden: matched && wifiOverridden,
+      platform_mode: platformMode,
+    }
+  }
+
+  function emitWifiSceneChanged() {
+    const status = currentWifiSceneStatus()
+    wifiListeners.forEach((handler) => handler(status))
+  }
+
+  function currentSyncStatus(): SyncStatus {
+    return {
+      enabled: syncEnabled,
+      interval_mins: syncIntervalMins,
+      max_remote: syncMaxRemote,
+      encrypted: syncEncrypted,
+      passphrase_stored: Boolean(syncPassphrase),
+      secret_store_available: secretStoreAvailable,
+      secret_store_backend: secretStoreAvailable
+        ? app.platform === 'windows'
+          ? 'windows_credential_manager'
+          : app.platform === 'android'
+            ? 'android_keystore'
+            : app.platform === 'linux'
+              ? 'secret_service'
+              : 'keychain'
+        : 'none',
+      secret_store_reason: secretStoreAvailable
+        ? null
+        : '当前系统没有可用的安全凭据库，无法保存加密同步口令',
+      phase: syncPhase,
+      last_synced_ms: syncLastSyncedMs,
+      last_synced_rev: syncLastSyncedRev,
+      conflict: syncConflict ? { ...syncConflict } : null,
+      last_error: syncLastError,
+      local_dirty: syncLocalDirty,
+    }
+  }
+
+  function emitSyncStateChanged() {
+    const status = currentSyncStatus()
+    syncListeners.forEach((handler) => handler(status))
+  }
+
+  function markSyncDirty() {
+    if (syncEnabled) {
+      syncLocalDirty = true
+    }
   }
 
   /** Fold one simulated sample into today's buckets, with the same deltas as Rust. */
@@ -1156,6 +1658,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
             user_agent: item.user_agent,
             content: '',
             override_text: item.override_text,
+            override_ids: item.override_ids ?? [],
             applied_override: '',
             selected: Object.fromEntries(selections),
             fixed: Object.fromEntries(fixed),
@@ -1170,6 +1673,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           app_mode: state.app_mode,
           chosen_mode: state.mode,
           custom_nodes: state.custom_nodes,
+          override_library: { next_id: nextOverrideId, items: overrideItems },
+          visual_rules: state.visual_rules,
         },
         shell: {
           theme,
@@ -1179,6 +1684,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           release_ui_on_close: app.release_ui_on_close,
           show_tray_speed: app.show_tray_speed,
           language,
+          favorite_nodes: favoriteNodes,
+          home_pinned_groups: homePinnedGroups,
+          wifi_scene: wifiSettings,
         },
       },
       null,
@@ -1324,6 +1832,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         current: false,
         failure: null,
         override_text: typeof entry.override_text === 'string' ? entry.override_text : '',
+        override_ids: Array.isArray(entry.override_ids)
+          ? entry.override_ids.filter((id): id is string => typeof id === 'string')
+          : [],
         override_error: null,
         used: null,
         total: null,
@@ -1340,6 +1851,36 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.custom_nodes = profiles.custom_nodes
       ? normalizeCustomNodesState(profiles.custom_nodes)
       : emptyCustomNodesState()
+    if (profiles.override_library && typeof profiles.override_library === 'object') {
+      const lib = profiles.override_library as Record<string, unknown>
+      const items = Array.isArray(lib.items)
+        ? lib.items
+            .map(normalizeOverrideItemView)
+            .filter((item): item is OverrideItemView => item !== null)
+            .map((view): DemoOverrideRecord => ({
+              id: view.id,
+              name: view.name,
+              source_kind: view.source_kind,
+              global: view.global,
+              enabled: view.enabled,
+              content: view.content,
+              url: view.url,
+              user_agent: view.user_agent,
+              interval_hours: view.interval_hours,
+              updated_ms: view.updated_ms,
+              last_success_ms: view.last_success_ms,
+              failure: view.failure,
+              confirmed_script_sha256: view.confirmed_script_sha256,
+            }))
+        : []
+      overrideItems = items
+      nextOverrideId = Math.max(nextOverrideId, items.length + 1)
+    } else {
+      overrideItems = []
+    }
+    state.visual_rules = profiles.visual_rules
+      ? normalizeVisualRulesState(profiles.visual_rules)
+      : emptyVisualRulesState()
     state.active_id =
       active === CUSTOM_PROFILE_ID && state.custom_nodes.nodes.some((node) => node.enabled)
         ? CUSTOM_PROFILE_ID
@@ -1362,6 +1903,24 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     if (shell.theme === 'light' || shell.theme === 'dark' || shell.theme === 'system') theme = shell.theme
     if (shell.palette !== undefined) palette = normalizePalette(shell.palette)
     if (shell.language === 'en' || shell.language === 'zh-CN') language = shell.language
+    if (shell.favorite_nodes !== undefined) {
+      favoriteNodes = toPlainFavoriteNodes(normalizeFavoriteNodes(shell.favorite_nodes))
+    }
+    if (shell.home_pinned_groups !== undefined) {
+      homePinnedGroups = normalizeHomePinnedGroups(shell.home_pinned_groups)
+    }
+    if (shell.wifi_scene && typeof shell.wifi_scene === 'object') {
+      const ws = shell.wifi_scene as Record<string, unknown>
+      wifiSettings = {
+        enabled: Boolean(ws.enabled),
+        trusted_ssids: Array.isArray(ws.trusted_ssids)
+          ? ws.trusted_ssids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          : [],
+        action: ws.action === 'disconnect' ? 'disconnect' : 'direct',
+      }
+      emitWifiSceneChanged()
+    }
+    emitShellChanged()
     if (
       typeof shell.close_to_tray === 'boolean' ||
       typeof shell.silent_start === 'boolean' ||
@@ -1445,8 +2004,24 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   function rulesSnapshot() {
     const disabled = [...disabledRules]
     if (!state.kernel_running) return { rules: [], error: '内核没有运行', disabled }
+    const visualCompiled = compileVisualRulesForProfile(state.active_id, state.visual_rules.rules)
+    const visualRows: RuleRow[] = visualCompiled.lines.map((line) => {
+      const parts = line.split(',')
+      return {
+        kind: parts[0] ?? 'DOMAIN',
+        payload: parts[1] ?? '',
+        proxy: parts[2] ?? 'DIRECT',
+        hit_count: rulesExtra ? 0 : null,
+        last_hit: null,
+        key: null,
+        disabled: false,
+      }
+    })
     return {
-      rules: rules.map((row) => ({ ...row, disabled: row.key !== null && disabledRules.has(row.key) })),
+      rules: [
+        ...visualRows,
+        ...rules.map((row) => ({ ...row, disabled: row.key !== null && disabledRules.has(row.key) })),
+      ],
       error: null,
       disabled,
     }
@@ -1499,23 +2074,41 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   return {
     live: false,
     async shell() {
-      return { theme, palette, last_entry: entry, language, locale: resolveLanguage(language, systemLocale) }
+      return currentShellState()
     },
     async setTheme(next) {
       theme = next
+      markSyncDirty()
     },
     async setPalette(next) {
       palette = normalizePalette(next)
+      markSyncDirty()
     },
     async setLanguage(next) {
       language = next
-      return { theme, palette, last_entry: entry, language, locale: resolveLanguage(language, systemLocale) }
+      markSyncDirty()
+      return currentShellState()
     },
     async setEntry(next) {
       entry = next
     },
+    async setFavoriteNodes(next) {
+      favoriteNodes = toPlainFavoriteNodes(normalizeFavoriteNodes(next))
+      markSyncDirty()
+      emitShellChanged()
+      return currentShellState()
+    },
+    async setHomePinnedGroups(groups) {
+      homePinnedGroups = normalizeHomePinnedGroups(groups)
+      markSyncDirty()
+      emitShellChanged()
+      return currentShellState()
+    },
     async appInfo() {
       return app
+    },
+    async openDataDir() {
+      return app.data_dir ?? '/demo/billow-data'
     },
     async setAutostart(enabled) {
       app = { ...app, autostart: enabled }
@@ -1804,6 +2397,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async update(id) {
       const item = profile(id)
       if (item) {
+        captureProfileSnapshot(id, 'subscription_update')
         await wait(900)
         item.updated_ms = Date.now()
         if (failRefreshId === id) item.failure = '订阅没有取回'
@@ -1895,7 +2489,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return contents.get(id) ?? ''
     },
     async saveContent(id, content) {
+      captureProfileSnapshot(id, 'yaml_edit')
       contents.set(id, content)
+      markSyncDirty()
       return done()
     },
     async effectiveConfig() {
@@ -1963,16 +2559,472 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const item = profile(id)
       if (!item) throw new Error('配置不存在')
       if (/^\s*-/.test(text)) throw new Error('YAML 覆写需要是键值对，例如 mixed-port: 7890')
-      const logs = [...text.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((match) => match[2])
-      return { yaml: `# 预览环境：仅示意合并结果\n${text.trim()}\n`, logs }
+      const logs = [...text.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((match) => match[2]!)
+      const steps: OverrideStepTrace[] = []
+      const chunks: string[] = []
+      const seenIds = new Set<string>()
+      const chain: DemoOverrideRecord[] = []
+      for (const ov of overrideItems) {
+        if (ov.enabled && ov.global) {
+          seenIds.add(ov.id)
+          chain.push(ov)
+        }
+      }
+      for (const oid of item.override_ids ?? []) {
+        if (seenIds.has(oid)) continue
+        const found = overrideItems.find((ov) => ov.id === oid && ov.enabled)
+        if (found) {
+          seenIds.add(oid)
+          chain.push(found)
+        }
+      }
+      for (const ov of chain) {
+        const view = toOverrideView(ov)
+        if (view.needs_script_confirmation) {
+          steps.push({
+            source_id: ov.id,
+            name: ov.name,
+            kind: view.kind,
+            logs: [],
+            error: null,
+            skipped_reason: '远程 JS 脚本尚未预览确认，已跳过执行',
+          })
+          continue
+        }
+        const ovLogs = [...ov.content.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((m) => m[2]!)
+        logs.push(...ovLogs)
+        steps.push({
+          source_id: ov.id,
+          name: ov.name,
+          kind: view.kind,
+          logs: ovLogs,
+          error: null,
+          skipped_reason: null,
+        })
+        if (ov.content.trim()) chunks.push(`# [${ov.name}]\n${ov.content.trim()}`)
+      }
+      if (text.trim()) {
+        steps.push({
+          source_id: 'inline',
+          name: '单配置覆写',
+          kind: detectOverrideKind(text),
+          logs: [...text.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((m) => m[2]!),
+          error: null,
+          skipped_reason: null,
+        })
+        chunks.push(text.trim())
+      }
+      return {
+        yaml: `# 预览环境：仅示意合并结果\n${chunks.join('\n')}\n`,
+        logs,
+        steps,
+      }
     },
     async saveOverride(id, text) {
       const item = profile(id)
       if (item) {
+        captureProfileSnapshot(id, 'override_save')
         item.override_text = text
         item.override_error = /^\s*-/.test(text) ? '覆写无法应用' : null
+        markSyncDirty()
       }
       return done()
+    },
+    async reorderProfiles(ids) {
+      const seen = new Set<string>()
+      for (const id of ids) {
+        if (seen.has(id)) throw new Error('配置排序列表包含重复条目')
+        if (!state.profiles.some((p) => p.id === id)) throw new Error(`未知的配置：${id}`)
+        seen.add(id)
+      }
+      const byId = new Map(state.profiles.map((p) => [p.id, p]))
+      const reordered: ProfileItem[] = []
+      for (const id of ids) {
+        const found = byId.get(id)
+        if (found) {
+          reordered.push(found)
+          byId.delete(id)
+        }
+      }
+      for (const remaining of byId.values()) reordered.push(remaining)
+      state.profiles = reordered
+      markSyncDirty()
+      return done(60)
+    },
+    async reorderCustomNodes(ids) {
+      const seen = new Set<string>()
+      for (const id of ids) {
+        if (seen.has(id)) throw new Error('自建节点排序列表包含重复条目')
+        if (!state.custom_nodes.nodes.some((n) => n.id === id)) throw new Error(`未知的自建节点：${id}`)
+        seen.add(id)
+      }
+      const byId = new Map(state.custom_nodes.nodes.map((n) => [n.id, n]))
+      const reordered: CustomNode[] = []
+      for (const id of ids) {
+        const found = byId.get(id)
+        if (found) {
+          reordered.push(found)
+          byId.delete(id)
+        }
+      }
+      for (const remaining of byId.values()) reordered.push(remaining)
+      state.custom_nodes.nodes = reordered
+      markSyncDirty()
+      return done(60)
+    },
+    async saveOverrideItem(input: SaveOverrideItemInput) {
+      const name = input.name.trim()
+      if (!name) throw new Error('请填写覆写名称')
+      const sourceKind: OverrideSourceKind = input.source_kind === 'remote' ? 'remote' : 'local'
+      const url = (input.url ?? '').trim()
+      if (sourceKind === 'remote' && !/^https?:\/\//i.test(url)) {
+        throw new Error('远程覆写地址需要以 http:// 或 https:// 开头')
+      }
+      captureWorkspaceSnapshot('override_save')
+      const content = input.content ?? ''
+      const editingId = input.id?.trim() || null
+      if (editingId) {
+        const existing = overrideItems.find((item) => item.id === editingId)
+        if (!existing) throw new Error('找不到对应的覆写条目')
+        existing.name = name
+        existing.source_kind = sourceKind
+        existing.global = Boolean(input.global)
+        existing.enabled = input.enabled !== false
+        existing.content = content
+        existing.url = url
+        existing.user_agent = (input.user_agent ?? '').trim()
+        existing.interval_hours = Math.max(0, Math.floor(input.interval_hours ?? 0))
+        existing.updated_ms = Date.now()
+        if (input.confirm_script_sha256 !== undefined) {
+          existing.confirmed_script_sha256 = input.confirm_script_sha256
+        }
+      } else {
+        overrideItems.push({
+          id: `ov${nextOverrideId++}`,
+          name,
+          source_kind: sourceKind,
+          global: Boolean(input.global),
+          enabled: input.enabled !== false,
+          content,
+          url,
+          user_agent: (input.user_agent ?? '').trim(),
+          interval_hours: Math.max(0, Math.floor(input.interval_hours ?? 0)),
+          updated_ms: Date.now(),
+          last_success_ms: sourceKind === 'local' ? Date.now() : null,
+          failure: null,
+          confirmed_script_sha256: input.confirm_script_sha256 ?? null,
+        })
+      }
+      markSyncDirty()
+      return done(60)
+    },
+    async deleteOverrideItem(id) {
+      const idx = overrideItems.findIndex((item) => item.id === id)
+      if (idx === -1) throw new Error('找不到对应的覆写条目')
+      captureWorkspaceSnapshot('override_save')
+      overrideItems.splice(idx, 1)
+      for (const p of state.profiles) {
+        if (p.override_ids) {
+          p.override_ids = p.override_ids.filter((oid) => oid !== id)
+        }
+      }
+      markSyncDirty()
+      return done(60)
+    },
+    async setOverrideItemEnabled(id, enabled) {
+      const item = overrideItems.find((entry) => entry.id === id)
+      if (!item) throw new Error('找不到对应的覆写条目')
+      item.enabled = enabled
+      markSyncDirty()
+      return done(60)
+    },
+    async reorderOverrideItems(ids) {
+      const seen = new Set<string>()
+      for (const id of ids) {
+        if (seen.has(id)) throw new Error('覆写排序列表包含重复条目')
+        if (!overrideItems.some((item) => item.id === id)) throw new Error(`覆写排序列表包含未知条目：${id}`)
+        seen.add(id)
+      }
+      const byId = new Map(overrideItems.map((item) => [item.id, item]))
+      const reordered: DemoOverrideRecord[] = []
+      for (const id of ids) {
+        const found = byId.get(id)
+        if (found) {
+          reordered.push(found)
+          byId.delete(id)
+        }
+      }
+      for (const remaining of byId.values()) reordered.push(remaining)
+      overrideItems = reordered
+      markSyncDirty()
+      return done(60)
+    },
+    async setProfileOverrides(profileId, overrideIds) {
+      const item = profile(profileId)
+      if (!item) throw new Error('配置不存在')
+      captureProfileSnapshot(profileId, 'override_save')
+      const valid = new Set(overrideItems.map((ov) => ov.id))
+      const seen = new Set<string>()
+      item.override_ids = overrideIds.filter((oid) => valid.has(oid) && !seen.has(oid) && (seen.add(oid), true))
+      markSyncDirty()
+      return done(60)
+    },
+    async confirmOverrideScript(id, sha256) {
+      const item = overrideItems.find((entry) => entry.id === id)
+      if (!item) throw new Error('找不到对应的覆写条目')
+      const actual = demoSha256Hex(item.content)
+      if (sha256.trim() !== actual) throw new Error('远程脚本摘要已变更，请重新预览后再确认')
+      item.confirmed_script_sha256 = actual
+      markSyncDirty()
+      return done(60)
+    },
+    async previewOverrideItem(profileId, itemId, allowUnconfirmed = false): Promise<OverridePreview> {
+      await wait(120)
+      const item = overrideItems.find((entry) => entry.id === itemId)
+      if (!item) throw new Error('找不到对应的覆写条目')
+      const target = profile(profileId)
+      if (!target) throw new Error('配置不存在')
+      const view = toOverrideView(item)
+      const logs = [...item.content.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((m) => m[2]!)
+      if (view.needs_script_confirmation && !allowUnconfirmed) {
+        return {
+          yaml: contents.get(target.id) ?? '',
+          logs: [],
+          steps: [
+            {
+              source_id: item.id,
+              name: item.name,
+              kind: view.kind,
+              logs: [],
+              error: null,
+              skipped_reason: '远程 JS 脚本尚未预览确认，已跳过执行',
+            },
+          ],
+        }
+      }
+      return {
+        yaml: `# 预览覆写条目：${item.name}\n${item.content.trim()}\n`,
+        logs,
+        steps: [
+          {
+            source_id: item.id,
+            name: item.name,
+            kind: view.kind,
+            logs,
+            error: null,
+            skipped_reason: null,
+          },
+        ],
+      }
+    },
+    async refreshOverrideItem(id) {
+      await wait(150)
+      const item = overrideItems.find((entry) => entry.id === id)
+      if (!item || item.source_kind !== 'remote') throw new Error('找不到对应的远程覆写条目')
+      if (/fail|error/i.test(item.url)) {
+        item.failure = '远程覆写拉取失败'
+        item.updated_ms = Date.now()
+        const snap = snapshot()
+        listeners.forEach((handler) => handler(snap))
+        throw new Error(item.failure)
+      }
+      if (/\.js\b|script/i.test(item.url)) {
+        item.content = `function main(config, profileName) {\n  console.log("remote:" + profileName);\n  return config;\n}`
+      } else if (!item.content.trim()) {
+        item.content = `dns:\n  enable: true`
+      }
+      item.failure = null
+      item.updated_ms = Date.now()
+      item.last_success_ms = item.updated_ms
+      markSyncDirty()
+      return done(0)
+    },
+    async saveVisualRules(rulesList) {
+      const cleaned = validateDemoVisualRules(rulesList)
+      captureWorkspaceSnapshot('visual_rules_save')
+      state.visual_rules = {
+        next_id: state.visual_rules.next_id,
+        rules: cleaned,
+      }
+      markSyncDirty()
+      return done(60)
+    },
+    async addVisualRule(rule, prepend = true) {
+      const next = prepend
+        ? [rule, ...state.visual_rules.rules]
+        : [...state.visual_rules.rules, rule]
+      const cleaned = validateDemoVisualRules(next)
+      captureWorkspaceSnapshot('visual_rules_save')
+      state.visual_rules = {
+        next_id: state.visual_rules.next_id,
+        rules: cleaned,
+      }
+      markSyncDirty()
+      return done(60)
+    },
+    async previewVisualRules(profileId, rulesList) {
+      const cleaned = validateDemoVisualRules(rulesList)
+      return compileVisualRulesForProfile(profileId ?? state.active_id, cleaned)
+    },
+    async listSnapshots(profileId) {
+      const filter = profileId?.trim() || null
+      return demoSnapshots
+        .filter((entry) => {
+          if (!filter) return true
+          if (entry.meta.scope.kind === 'workspace') return filter === 'workspace'
+          return (
+            entry.meta.scope.profile_id === filter ||
+            `profile:${entry.meta.scope.profile_id}` === filter
+          )
+        })
+        .map((entry) => structuredClone(entry.meta))
+    },
+    async snapshotDiff(id): Promise<SnapshotDiffView> {
+      const entry = demoSnapshots.find((item) => item.meta.id === id)
+      if (!entry) throw new Error('找不到对应的快照')
+      let currentText = ''
+      if (entry.meta.scope.kind === 'profile') {
+        const p = profile(entry.meta.scope.profile_id)
+        currentText = p ? snapshotTextForProfile(p) : ''
+      } else {
+        currentText = snapshotTextForWorkspace()
+      }
+      return {
+        meta: structuredClone(entry.meta),
+        snapshot_text: entry.text,
+        current_text: currentText,
+      }
+    },
+    async rollbackSnapshot(id) {
+      const entry = demoSnapshots.find((item) => item.meta.id === id)
+      if (!entry) throw new Error('找不到对应的快照')
+      if (entry.profilePayload) {
+        const payload = entry.profilePayload
+        captureProfileSnapshot(payload.profile_id, 'manual_rollback')
+        const p = profile(payload.profile_id)
+        if (!p) throw new Error('快照对应的配置已不存在')
+        contents.set(p.id, payload.content)
+        p.override_text = payload.override_text
+        p.override_ids = [...payload.override_ids]
+        state.visual_rules.rules = [
+          ...state.visual_rules.rules.filter(
+            (r) => !(r.scope.kind === 'profile' && r.scope.profile_id === p.id),
+          ),
+          ...structuredClone(payload.profile_visual_rules),
+        ]
+      } else if (entry.workspacePayload) {
+        const payload = entry.workspacePayload
+        captureWorkspaceSnapshot('manual_rollback')
+        overrideItems = structuredClone(payload.override_items)
+        state.visual_rules = structuredClone(payload.visual_rules)
+        for (const p of state.profiles) {
+          if (payload.profile_override_ids[p.id]) {
+            p.override_ids = [...payload.profile_override_ids[p.id]!]
+          }
+        }
+      }
+      markSyncDirty()
+      return done(80)
+    },
+    async deleteSnapshot(id) {
+      const before = demoSnapshots.length
+      demoSnapshots = demoSnapshots.filter((entry) => entry.meta.id !== id)
+      return demoSnapshots.length < before
+    },
+    async clearSnapshots(scope) {
+      const filter = scope?.trim() || null
+      const before = demoSnapshots.length
+      if (!filter) {
+        demoSnapshots = []
+      } else {
+        demoSnapshots = demoSnapshots.filter((entry) => {
+          if (entry.meta.scope.kind === 'workspace') return filter !== 'workspace'
+          return (
+            entry.meta.scope.profile_id !== filter &&
+            `profile:${entry.meta.scope.profile_id}` !== filter
+          )
+        })
+      }
+      return before - demoSnapshots.length
+    },
+    async winServiceStatus() {
+      return currentWinServiceStatus()
+    },
+    async installWinService() {
+      if (app.platform !== 'windows') throw new Error('仅 Windows 平台支持后台服务模式')
+      await wait(120)
+      winServiceState = 'running'
+      return currentWinServiceStatus()
+    },
+    async repairWinService() {
+      if (app.platform !== 'windows') throw new Error('仅 Windows 平台支持后台服务模式')
+      await wait(120)
+      winServiceState = 'running'
+      return currentWinServiceStatus()
+    },
+    async restartWinService() {
+      if (app.platform !== 'windows') throw new Error('仅 Windows 平台支持后台服务模式')
+      if (winServiceState === 'not_installed') throw new Error('后台服务尚未安装')
+      await wait(120)
+      winServiceState = 'running'
+      return currentWinServiceStatus()
+    },
+    async uninstallWinService() {
+      if (app.platform !== 'windows') throw new Error('仅 Windows 平台支持后台服务模式')
+      await wait(120)
+      winServiceState = 'not_installed'
+      return currentWinServiceStatus()
+    },
+    async wifiSceneStatus() {
+      return currentWifiSceneStatus()
+    },
+    async setWifiSceneSettings(next) {
+      const seen = new Set<string>()
+      const trusted_ssids = next.trusted_ssids
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && !seen.has(s) && (seen.add(s), true))
+      wifiSettings = {
+        enabled: Boolean(next.enabled),
+        trusted_ssids,
+        action: next.action === 'disconnect' ? 'disconnect' : 'direct',
+      }
+      wifiOverridden = false
+      const matched =
+        wifiSettings.enabled &&
+        wifiPermission === 'granted' &&
+        wifiCurrentSsid !== null &&
+        wifiSettings.trusted_ssids.includes(wifiCurrentSsid)
+      if (matched) {
+        if (!wifiPreTrust) {
+          wifiPreTrust = { wasConnected: state.connected, mode: state.mode }
+        }
+        if (wifiSettings.action === 'direct') {
+          state.mode = 'direct'
+        } else if (state.connected) {
+          state.connected = false
+          state.kernel_running = false
+          state.system_proxy = false
+          state.tun = false
+          state.vpn = false
+        }
+        const snap = snapshot()
+        listeners.forEach((handler) => handler(snap))
+      } else if (wifiPreTrust) {
+        state.mode = wifiPreTrust.mode
+        wifiPreTrust = null
+        const snap = snapshot()
+        listeners.forEach((handler) => handler(snap))
+      }
+      markSyncDirty()
+      const status = currentWifiSceneStatus()
+      emitWifiSceneChanged()
+      return status
+    },
+    async requestWifiScenePermission() {
+      wifiPermission = 'granted'
+      const status = currentWifiSceneStatus()
+      emitWifiSceneChanged()
+      return status
     },
 
     async previewCustomNodesImport(raw) {
@@ -2250,6 +3302,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return done(400)
     },
     async setMode(mode) {
+      if (wifiSettings.enabled && wifiCurrentSsid && wifiSettings.trusted_ssids.includes(wifiCurrentSsid)) {
+        wifiOverridden = true
+        emitWifiSceneChanged()
+      }
       state.mode = mode
       log('info', `出站模式切换为 ${mode}`)
       return done()
@@ -2688,6 +3744,87 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       remoteBackups = []
       return count
     },
+    async webdavSyncStatus() {
+      return currentSyncStatus()
+    },
+    async setWebdavSyncSettings(enabled, intervalMins, maxRemote, encrypted) {
+      if (enabled && encrypted && !secretStoreAvailable) {
+        throw new Error('当前系统没有可用的安全凭据库，无法保存加密同步口令')
+      }
+      syncEnabled = Boolean(enabled)
+      syncIntervalMins = [5, 15, 30, 60].includes(intervalMins) ? intervalMins : 15
+      syncMaxRemote = Math.min(30, Math.max(3, Math.floor(maxRemote || 10)))
+      syncEncrypted = Boolean(encrypted)
+      const status = currentSyncStatus()
+      emitSyncStateChanged()
+      return status
+    },
+    async setWebdavSyncPassphrase(passphrase) {
+      if (!secretStoreAvailable) {
+        throw new Error('当前系统没有可用的安全凭据库，无法保存加密同步口令')
+      }
+      syncPassphrase = passphrase.length > 0 ? passphrase : null
+      const status = currentSyncStatus()
+      emitSyncStateChanged()
+      return status
+    },
+    async clearWebdavSyncPassphrase() {
+      syncPassphrase = null
+      const status = currentSyncStatus()
+      emitSyncStateChanged()
+      return status
+    },
+    async triggerWebdavSync(passphrase) {
+      await wait(120)
+      if (!/^https?:\/\//i.test(webdav.url.trim())) {
+        syncPhase = 'error'
+        syncLastError = '请先配置并测试 WebDAV 连接'
+        emitSyncStateChanged()
+        throw new Error(syncLastError)
+      }
+      if (syncConflict) {
+        syncPhase = 'conflict'
+        const status = currentSyncStatus()
+        emitSyncStateChanged()
+        return status
+      }
+      const effectivePass = passphrase || syncPassphrase
+      if (syncEncrypted && !effectivePass) {
+        syncPhase = 'error'
+        syncLastError = '已开启加密自动同步，请先设置加密同步口令'
+        emitSyncStateChanged()
+        throw new Error(syncLastError)
+      }
+      syncLastSyncedRev += 1
+      syncLastSyncedMs = Date.now()
+      syncPhase = 'synced'
+      syncLastError = null
+      syncLocalDirty = false
+      const status = currentSyncStatus()
+      emitSyncStateChanged()
+      return status
+    },
+    async resolveWebdavSyncConflict(resolution: SyncConflictResolution, passphrase) {
+      await wait(120)
+      if (!syncConflict) {
+        return currentSyncStatus()
+      }
+      if (resolution === 'use_remote') {
+        if (syncConflict.remote_encrypted && !(passphrase || syncPassphrase)) {
+          throw new Error(PASSPHRASE_REQUIRED)
+        }
+        captureWorkspaceSnapshot('auto_sync_pull')
+      }
+      syncLastSyncedRev = Math.max(syncLastSyncedRev + 1, syncConflict.remote_rev + (resolution === 'keep_local' ? 1 : 0))
+      syncLastSyncedMs = Date.now()
+      syncConflict = null
+      syncPhase = 'synced'
+      syncLastError = null
+      syncLocalDirty = false
+      const status = currentSyncStatus()
+      emitSyncStateChanged()
+      return status
+    },
     async saveSettings(settings) {
       const refused = demoSettingsError(settings, settings.mixed_port || state.config_values.mixed_port || 7890)
       if (refused) {
@@ -2696,6 +3833,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       state.input_error = null
       state.settings = JSON.parse(JSON.stringify({ ...emptyKernelSettings(), ...settings }))
+      markSyncDirty()
       return done(300)
     },
     async syncTray() {},
@@ -2703,6 +3841,18 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async onChange(handler) {
       listeners.add(handler)
       return () => listeners.delete(handler)
+    },
+    async onWifiSceneChanged(handler) {
+      wifiListeners.add(handler)
+      return () => wifiListeners.delete(handler)
+    },
+    async onSyncStateChanged(handler) {
+      syncListeners.add(handler)
+      return () => syncListeners.delete(handler)
+    },
+    async onShellChanged(handler) {
+      shellListeners.add(handler)
+      return () => shellListeners.delete(handler)
     },
   }
 }
