@@ -389,13 +389,22 @@ pub fn validate_remote_override_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChainApplyOptions<'a> {
+    /// When set, forces this specific library item to participate in the dry-run
+    /// chain even if `item.enabled` is currently `false` (for pre-enable preview).
+    pub preview_item_id: Option<&'a str>,
+    /// When set, allows dry-run sandbox execution of one specific unconfirmed remote JS item.
+    pub allow_unconfirmed_id: Option<&'a str>,
+}
+
 /// Apply the ordered override chain onto `base`:
 /// 1. Enabled global library items (in library list order)
 /// 2. Enabled profile-associated library items (in `profile_override_ids` order, deduplicated)
 /// 3. Inline single-profile override (`inline_override`)
 ///
 /// Unconfirmed remote JS scripts are safely skipped and recorded in `steps` unless
-/// explicitly dry-run previewed via `allow_unconfirmed_id`.
+/// explicitly dry-run previewed via `options.allow_unconfirmed_id`.
 pub fn apply_override_chain(
     base: &mut Value,
     library: &OverrideLibraryState,
@@ -403,7 +412,7 @@ pub fn apply_override_chain(
     inline_override: &str,
     profile_name: &str,
     parse: impl Fn(&str) -> Result<Value, serde_yaml::Error>,
-    allow_unconfirmed_id: Option<&str>,
+    options: ChainApplyOptions<'_>,
 ) -> Result<ChainApplyResult, ChainApplyError> {
     let mut result = ChainApplyResult::default();
     let mut seen_ids: HashSet<&str> = HashSet::new();
@@ -411,7 +420,8 @@ pub fn apply_override_chain(
     // Step 2 in ADR-1: Global enabled override library items in list order.
     let mut ordered_items: Vec<&OverrideItem> = Vec::new();
     for item in &library.items {
-        if item.global && item.enabled && seen_ids.insert(item.id.as_str()) {
+        let active = item.enabled || options.preview_item_id == Some(item.id.as_str());
+        if item.global && active && seen_ids.insert(item.id.as_str()) {
             ordered_items.push(item);
         }
     }
@@ -419,7 +429,8 @@ pub fn apply_override_chain(
     // Step 3 in ADR-1: Profile-bound enabled override library items in profile order (deduped).
     for id in profile_override_ids {
         if let Some(item) = library.find(id) {
-            if item.enabled && seen_ids.insert(item.id.as_str()) {
+            let active = item.enabled || options.preview_item_id == Some(item.id.as_str());
+            if active && seen_ids.insert(item.id.as_str()) {
                 ordered_items.push(item);
             }
         }
@@ -440,7 +451,9 @@ pub fn apply_override_chain(
             }
             continue;
         }
-        if item.needs_script_confirmation() && allow_unconfirmed_id != Some(item.id.as_str()) {
+        if item.needs_script_confirmation()
+            && options.allow_unconfirmed_id != Some(item.id.as_str())
+        {
             result.steps.push(OverrideStepTrace {
                 source_id: item.id.clone(),
                 name: item.name.clone(),
@@ -580,7 +593,7 @@ mod tests {
             "+rules:\n  - DOMAIN,inline.example,DIRECT\n",
             "Airport-A",
             parse,
-            None,
+            ChainApplyOptions::default(),
         )
         .unwrap();
 
@@ -628,7 +641,16 @@ mod tests {
             items: vec![item.clone()],
         };
         let mut base: Value = serde_yaml::from_str(BASE_YAML).unwrap();
-        let skipped = apply_override_chain(&mut base, &lib, &[], "", "Demo", parse, None).unwrap();
+        let skipped = apply_override_chain(
+            &mut base,
+            &lib,
+            &[],
+            "",
+            "Demo",
+            parse,
+            ChainApplyOptions::default(),
+        )
+        .unwrap();
         assert_eq!(base["mixed-port"], 7890, "unconfirmed remote JS must not execute");
         assert_eq!(skipped.steps.len(), 1);
         assert!(skipped.steps[0].skipped_reason.is_some());
@@ -639,7 +661,16 @@ mod tests {
         lib.items[0] = item.clone();
 
         let mut base2: Value = serde_yaml::from_str(BASE_YAML).unwrap();
-        let applied = apply_override_chain(&mut base2, &lib, &[], "", "Demo", parse, None).unwrap();
+        let applied = apply_override_chain(
+            &mut base2,
+            &lib,
+            &[],
+            "",
+            "Demo",
+            parse,
+            ChainApplyOptions::default(),
+        )
+        .unwrap();
         assert_eq!(base2["mixed-port"], 8888);
         assert!(applied.steps[0].skipped_reason.is_none());
 
@@ -647,7 +678,16 @@ mod tests {
         lib.items[0].content = "function main(config) { config['mixed-port'] = 9999; return config }\n".into();
         assert!(lib.items[0].needs_script_confirmation());
         let mut base3: Value = serde_yaml::from_str(BASE_YAML).unwrap();
-        let skipped_again = apply_override_chain(&mut base3, &lib, &[], "", "Demo", parse, None).unwrap();
+        let skipped_again = apply_override_chain(
+            &mut base3,
+            &lib,
+            &[],
+            "",
+            "Demo",
+            parse,
+            ChainApplyOptions::default(),
+        )
+        .unwrap();
         assert_eq!(base3["mixed-port"], 7890);
         assert!(skipped_again.steps[0].skipped_reason.is_some());
     }
@@ -673,7 +713,16 @@ mod tests {
         });
 
         let mut base: Value = serde_yaml::from_str(BASE_YAML).unwrap();
-        let err = apply_override_chain(&mut base, &lib, &[], "", "Demo", parse, None).unwrap_err();
+        let err = apply_override_chain(
+            &mut base,
+            &lib,
+            &[],
+            "",
+            "Demo",
+            parse,
+            ChainApplyOptions::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.source_id, "ov2");
         assert_eq!(err.source_name, "Broken Script");
         assert!(err.display_reason().contains("Broken Script"));
@@ -708,7 +757,16 @@ mod tests {
         });
 
         let mut base: Value = serde_yaml::from_str(BASE_YAML).unwrap();
-        let outcome = apply_override_chain(&mut base, &lib, &[], "", "Demo", parse, None).unwrap();
+        let outcome = apply_override_chain(
+            &mut base,
+            &lib,
+            &[],
+            "",
+            "Demo",
+            parse,
+            ChainApplyOptions::default(),
+        )
+        .unwrap();
         assert_eq!(base["mixed-port"], 7895);
         assert_eq!(outcome.steps.len(), 2);
         assert!(outcome.steps[0].skipped_reason.is_some());
@@ -746,5 +804,39 @@ mod tests {
         assert_eq!(lib.items[1].id, "ov1");
         assert!(lib.reorder(&["ov1".into(), "ov1".into()]).is_err());
         assert!(lib.reorder(&["missing".into()]).is_err());
+    }
+
+    #[test]
+    fn preview_options_execute_disabled_remote_js_when_explicitly_targeted() {
+        let mut lib = OverrideLibraryState::default();
+        lib.items.push(OverrideItem {
+            id: "ov1".into(),
+            name: "Disabled Remote JS".into(),
+            source_kind: OverrideSourceKind::Remote,
+            global: false,
+            enabled: false,
+            url: "https://example.com/disabled.js".into(),
+            content: "function main(config) { config['mixed-port'] = 8123; return config }\n".into(),
+            ..OverrideItem::default()
+        });
+
+        let mut base: Value = serde_yaml::from_str(BASE_YAML).unwrap();
+        let previewed = apply_override_chain(
+            &mut base,
+            &lib,
+            &["ov1".into()],
+            "",
+            "Demo",
+            parse,
+            ChainApplyOptions {
+                preview_item_id: Some("ov1"),
+                allow_unconfirmed_id: Some("ov1"),
+            },
+        )
+        .unwrap();
+        assert_eq!(base["mixed-port"], 8123);
+        assert_eq!(previewed.steps.len(), 1);
+        assert_eq!(previewed.steps[0].source_id, "ov1");
+        assert!(previewed.steps[0].skipped_reason.is_none());
     }
 }

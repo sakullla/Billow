@@ -95,6 +95,19 @@ pub fn apply(base: &mut Value, text: &str, profile_name: &str, parse: impl Fn(&s
     }
 }
 
+/// Validates that a YAML override parses cleanly and is a mapping (or empty/null).
+/// Rejects malformed YAML, HTML error pages (parsed as plain strings), and bare lists.
+pub fn validate_yaml_override(
+    text: &str,
+    parse: impl Fn(&str) -> Result<Value, serde_yaml::Error>,
+) -> Result<(), String> {
+    let overlay = parse(text).map_err(|error| yaml_error(&error))?;
+    match overlay {
+        Value::Null | Value::Mapping(_) => Ok(()),
+        _ => Err("YAML 覆写需要是键值对，例如 mixed-port: 7890".to_string()),
+    }
+}
+
 fn yaml_error(error: &serde_yaml::Error) -> String {
     match error.location() {
         Some(location) => format!("YAML 第 {} 行第 {} 列有误：{}", location.line(), location.column(), strip_location(&error.to_string())),

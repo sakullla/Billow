@@ -335,8 +335,7 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
             if trimmed.chars().any(char::is_whitespace) {
                 return Err(format!("域名后缀不能包含空格：「{trimmed}」"));
             }
-            let (_, cleaned) = custom_nodes::normalize_domain_pattern(trimmed)?;
-            Ok(cleaned)
+            normalize_domain_suffix(trimmed)
         }
         VisualRuleType::DomainKeyword => {
             if trimmed.chars().any(char::is_whitespace) || trimmed.len() > 253 {
@@ -380,6 +379,44 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
         }
         VisualRuleType::DstPort => normalize_port_expr(trimmed),
     }
+}
+
+fn normalize_domain_suffix(raw: &str) -> Result<String, String> {
+    let lower = raw.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &raw[8..]
+    } else if lower.starts_with("http://") {
+        &raw[7..]
+    } else {
+        raw
+    };
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let rest = match rest.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => rest,
+    };
+    let cleaned = rest
+        .trim_start_matches("*.")
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 253 {
+        return Err(format!("域名后缀格式无效：「{raw}」，例如 openai.com、local 或 cn"));
+    }
+    for label in cleaned.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(format!(
+                "域名后缀格式无效：「{raw}」，仅支持字母、数字、连字符和点号"
+            ));
+        }
+    }
+    Ok(cleaned)
 }
 
 fn normalize_ipv4_cidr(raw: &str) -> Result<String, String> {
@@ -689,6 +726,20 @@ mod tests {
         assert_eq!(normalized[7].format_rule_line(), "RULE-SET,ads_list,REJECT");
         assert_eq!(normalized[8].format_rule_line(), "PROCESS-NAME,curl,DIRECT");
         assert_eq!(normalized[9].format_rule_line(), "DST-PORT,80/443/8000-8080,DIRECT");
+
+        // Single-label LAN / TLD suffixes like `local`, `lan`, `cn` are valid DOMAIN-SUFFIX rules.
+        let single_labels = validate_and_normalize_rules(
+            vec![
+                rule(VisualRuleType::DomainSuffix, "local", "DIRECT", false, VisualRuleScope::Global),
+                rule(VisualRuleType::DomainSuffix, ".LAN", "DIRECT", false, VisualRuleScope::Global),
+                rule(VisualRuleType::DomainSuffix, "*.cn", "DIRECT", false, VisualRuleScope::Global),
+            ],
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(single_labels[0].format_rule_line(), "DOMAIN-SUFFIX,local,DIRECT");
+        assert_eq!(single_labels[1].format_rule_line(), "DOMAIN-SUFFIX,lan,DIRECT");
+        assert_eq!(single_labels[2].format_rule_line(), "DOMAIN-SUFFIX,cn,DIRECT");
     }
 
     #[test]
