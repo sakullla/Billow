@@ -395,3 +395,117 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(false)
   })
 })
+
+describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
+  it('offers an on-demand Exit IP trigger when auto_exit_ip is off, with dismiss and enable-auto controls', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+
+    // Disconnected + auto_exit_ip off: neither trigger nor card renders.
+    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+
+    // Connected + auto_exit_ip off: trigger renders, zero background requests.
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(exitSpy).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    const trigger = wrapper.find('[data-testid="home-exit-ip-trigger"]')
+    expect(trigger.exists()).toBe(true)
+
+    // Clicking trigger runs a single manual query and shows the temporary card with dismiss & auto-enable.
+    await trigger.trigger('click')
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(false)
+    const card = wrapper.find('[data-testid="exit-ip-card"]')
+    expect(card.exists()).toBe(true)
+    expect(card.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(card.find('[data-testid="exit-ip-auto-toggle"]').attributes('aria-pressed')).toBe('false')
+    expect(card.find('[data-testid="exit-ip-dismiss"]').exists()).toBe(true)
+
+    // Dismissing hides the temporary card and restores the lightweight trigger without extra requests.
+    await card.find('[data-testid="exit-ip-dismiss"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(true)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+
+    // Trigger again, then turn on auto_exit_ip directly from the card.
+    await wrapper.find('[data-testid="home-exit-ip-trigger"]').trigger('click')
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(2)
+    await wrapper.find('[data-testid="exit-ip-auto-toggle"]').trigger('click')
+    await flushPromises()
+    expect(store.autoExitIp.value).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-dismiss"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-auto-toggle"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('persists pinned groups through the store backend and reacts to store updates', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    const persistSpy = vi.spyOn(backend, 'setHomePinnedGroups')
+
+    await wrapper.find('[data-testid="pin-group-自动选择"]').trigger('click')
+    await flushPromises()
+    expect(store.homePinnedGroups.value).toEqual(['自动选择'])
+    expect(persistSpy).toHaveBeenCalledWith(['自动选择'])
+
+    // External state update (e.g. backup restore / sync) updates HomeView immediately.
+    store.setHomePinnedGroups(['流媒体'])
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pin-group-自动选择"]').attributes('aria-pressed')).toBe('false')
+    expect(wrapper.find('[data-testid="pin-group-流媒体"]').attributes('aria-pressed')).toBe('true')
+  })
+
+  it('renders Wi-Fi scene active badge and WebDAV sync conflict banner with deep-link actions', async () => {
+    const { wrapper, store } = await mountHome()
+
+    expect(wrapper.find('[data-testid="home-wifi-scene-badge"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-sync-conflict"]').exists()).toBe(false)
+
+    // Activate Wi-Fi scene status.
+    store.wifiScene.value = {
+      ...store.wifiScene.value,
+      enabled: true,
+      active: true,
+      active_ssid: 'HomeRouter-5G',
+      action: 'direct',
+    }
+    await flushPromises()
+    const badge = wrapper.find('[data-testid="home-wifi-scene-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('Wi-Fi 场景已生效')
+    expect(badge.text()).toContain('HomeRouter-5G')
+    await badge.trigger('click')
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('network')
+    expect(store.settingsFocus.value).toBe('wifi-scene')
+
+    // Trigger WebDAV sync conflict.
+    store.go('home')
+    store.syncStatus.value = {
+      ...store.syncStatus.value,
+      enabled: true,
+      phase: 'conflict',
+      conflict: {
+        detected_ms: Date.now(),
+        local_hash: 'aaa',
+        remote_rev: 4,
+        remote_file: 'billow-sync-r000004.json',
+        remote_device: 'MacBook-Pro',
+        remote_updated_ms: Date.now(),
+        remote_encrypted: true,
+        remote_hash: 'bbb',
+      },
+    }
+    await flushPromises()
+    const conflict = wrapper.find('[data-testid="home-sync-conflict"]')
+    expect(conflict.exists()).toBe(true)
+    expect(conflict.text()).toContain('MacBook-Pro')
+    await conflict.find('[data-testid="home-sync-conflict-open"]').trigger('click')
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('backup')
+    expect(store.settingsFocus.value).toBe('webdav-auto-sync')
+  })
+})

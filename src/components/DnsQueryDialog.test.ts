@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
@@ -436,6 +438,39 @@ describe('DnsQueryDialog', () => {
 
     expect(find('[data-testid="dns-query-result"]')).toBeNull()
     expect(find('[data-testid="dns-query-error"]')).toBeNull()
+
+    wrapper.unmount()
+  })
+
+  it('aligns record-type selector and submit button full-width in compact mobile layout', async () => {
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      status: 0,
+      answers: [],
+      elapsed_ms: 4,
+      error: null,
+    }))
+    const wrapper = mount(DnsQueryDialog, {
+      attachTo: body(),
+      props: { open: true, running: true, query, compact: true },
+    })
+    await flushPromises()
+
+    const row = find('.dns-query-row')!
+    expect(row.classList.contains('compact')).toBe(true)
+    const controls = row.querySelector('.dns-query-controls')!
+    const typeTrigger = controls.querySelector('[data-testid="dns-query-type"]')!
+    const submitBtn = controls.querySelector('[data-testid="dns-query-submit"]')!
+    expect(typeTrigger.classList.contains('dns-query-type')).toBe(true)
+    expect(typeTrigger.classList.contains('select-trigger')).toBe(true)
+    expect(submitBtn.classList.contains('dns-query-submit')).toBe(true)
+
+    // Verify full-width grid alignment style is present rather than right-aligned flex-end.
+    const source = readFileSync(join(__dirname, 'DnsQueryDialog.vue'), 'utf8')
+    expect(source).toContain('.dns-query-row.compact .dns-query-controls')
+    expect(source).toContain('grid-template-columns:')
+    expect(source).not.toContain('justify-content: flex-end')
 
     wrapper.unmount()
   })

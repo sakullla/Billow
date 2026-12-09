@@ -257,6 +257,20 @@
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
 }
+.diff-view,
+.qr-panel,
+.sync-status-card,
+.sync-conflict-box,
+.rule-editor-item,
+.override-trace-step,
+.snapshot-item {
+  border-color: var(--card-border);
+}
+.hero-scene-badge,
+.hero-exit-ip-btn,
+.wifi-ssid-chip {
+  border-radius: var(--radius-pill);
+}
 
 /* ───────────── Dark theme depth ───────────── */
 @media (prefers-color-scheme: dark) {
@@ -271,7 +285,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .btn:active:not(:disabled) {
+  .btn:active:not(:disabled),
+  .hero-scene-badge:active,
+  .hero-exit-ip-btn:active {
     transform: none;
+  }
+  .reorder-item {
+    transition: none;
   }
 }

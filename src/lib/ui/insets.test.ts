@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { haptic, postIosNativeMessage } from './haptics'
 import { applyTheme, setNativeSystemDark } from '../store'
@@ -23,9 +25,11 @@ describe('insets bridge', () => {
     expect(root().style.getPropertyValue('--native-bottom')).toBe('24px')
     expect(root().style.getPropertyValue('--native-left')).toBe('0px')
     expect(root().style.getPropertyValue('--native-ime')).toBe('280px')
+    expect(root().style.getPropertyValue('--ime-lift')).toBe('280px')
     expect(root().hasAttribute('data-keyboard')).toBe(true)
 
     applyInsets({ top: 32, bottom: 24, ime: 0 })
+    expect(root().style.getPropertyValue('--ime-lift')).toBe('0px')
     expect(root().hasAttribute('data-keyboard')).toBe(false)
   })
 
@@ -36,10 +40,80 @@ describe('insets bridge', () => {
 
     window.__billowInsets?.({ top: 40, bottom: 0, ime: 300 })
     expect(root().style.getPropertyValue('--native-bottom')).toBe('0px')
+    expect(root().style.getPropertyValue('--native-ime')).toBe('300px')
+    expect(root().style.getPropertyValue('--ime-lift')).toBe('0px')
     expect(root().hasAttribute('data-keyboard')).toBe(true)
 
     dispose()
     expect(window.__billowInsets).toBeUndefined()
+  })
+
+  it('sets --ime-lift to 0px on Android while keeping --native-ime and data-keyboard, and lifts on iOS and mobile web', () => {
+    // Android: native WebView already shrinks for IME, so --ime-lift stays 0px.
+    window.BillowInsets = { get: () => JSON.stringify({ top: 32, right: 0, bottom: 16, left: 0, ime: 0 }) }
+    let dispose = installInsets()
+    window.__billowInsets?.({ top: 32, bottom: 0, ime: 312 })
+    expect(root().style.getPropertyValue('--native-ime')).toBe('312px')
+    expect(root().style.getPropertyValue('--ime-lift')).toBe('0px')
+    expect(root().hasAttribute('data-keyboard')).toBe(true)
+
+    window.__billowInsets?.({ top: 32, bottom: 16, ime: 0 })
+    expect(root().style.getPropertyValue('--native-ime')).toBe('0px')
+    expect(root().style.getPropertyValue('--ime-lift')).toBe('0px')
+    expect(root().hasAttribute('data-keyboard')).toBe(false)
+    dispose()
+    delete window.BillowInsets
+
+    // iOS: WebView does not shrink natively, so --ime-lift matches --native-ime.
+    const postMessage = vi.fn()
+    window.webkit = { messageHandlers: { billowNative: { postMessage } } }
+    dispose = installInsets()
+    window.__billowInsets?.({ top: 47, bottom: 34, ime: 290 })
+    expect(root().style.getPropertyValue('--native-ime')).toBe('290px')
+    expect(root().style.getPropertyValue('--ime-lift')).toBe('290px')
+    expect(root().hasAttribute('data-keyboard')).toBe(true)
+    dispose()
+    delete window.webkit
+
+    // Mobile web fallback via visualViewport resize also sets --ime-lift equal to --native-ime.
+    const listeners = new Map<string, Set<EventListener>>()
+    const fakeVv = {
+      height: 500,
+      offsetTop: 0,
+      addEventListener: (type: string, fn: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type)!.add(fn)
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn)
+      },
+    }
+    const origInnerHeight = window.innerHeight
+    const origVv = window.visualViewport
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: fakeVv })
+    try {
+      dispose = installInsets()
+      listeners.get('resize')?.forEach((fn) => fn(new Event('resize')))
+      expect(root().style.getPropertyValue('--native-ime')).toBe('300px')
+      expect(root().style.getPropertyValue('--ime-lift')).toBe('300px')
+      expect(root().hasAttribute('data-keyboard')).toBe(true)
+
+      fakeVv.height = 800
+      listeners.get('resize')?.forEach((fn) => fn(new Event('resize')))
+      expect(root().style.getPropertyValue('--native-ime')).toBe('0px')
+      expect(root().style.getPropertyValue('--ime-lift')).toBe('0px')
+      expect(root().hasAttribute('data-keyboard')).toBe(false)
+      dispose()
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight })
+      Object.defineProperty(window, 'visualViewport', { configurable: true, value: origVv })
+    }
+
+    // Redesign stylesheet consumes --ime-lift instead of --native-ime so Android never double-lifts sheets.
+    const redesignCss = readFileSync(join(__dirname, '../../styles/redesign.css'), 'utf8')
+    expect(redesignCss).toContain('var(--ime-lift, 0px)')
+    expect(redesignCss).not.toContain('var(--native-ime, 0px)')
   })
 
   it('ignores a broken bridge payload and works without a native shell', () => {

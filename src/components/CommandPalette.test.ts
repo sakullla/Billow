@@ -145,6 +145,32 @@ describe('CommandPalette', () => {
     wrapper.unmount()
   })
 
+  it('exposes traffic-stats as a direct action and query-exit-ip gated on connection', async () => {
+    const offline = mountPalette({ connected: false })
+    await settle()
+    expect(option('setting:traffic-stats')).toBeNull()
+    const statsAction = option('action:traffic-stats')
+    expect(statsAction).not.toBeNull()
+    expect(statsAction?.getAttribute('aria-disabled')).not.toBe('true')
+    statsAction?.click()
+    expect(offline.wrapper.emitted('action')).toEqual([['traffic-stats']])
+
+    const offlineExit = option('action:query-exit-ip')
+    expect(offlineExit).not.toBeNull()
+    expect(offlineExit?.getAttribute('aria-disabled')).toBe('true')
+    expect(offlineExit?.textContent).toContain('连接后才能查询出口 IP')
+    offline.wrapper.unmount()
+
+    const online = mountPalette({ connected: true })
+    await settle()
+    const onlineExit = option('action:query-exit-ip')
+    expect(onlineExit).not.toBeNull()
+    expect(onlineExit?.getAttribute('aria-disabled')).not.toBe('true')
+    onlineExit?.click()
+    expect(online.wrapper.emitted('action')).toEqual([['query-exit-ip']])
+    online.wrapper.unmount()
+  })
+
   it('closes with Escape and returns focus to the previous element on unmount', async () => {
     const { wrapper, trigger } = mountPalette()
     await settle()
@@ -479,6 +505,51 @@ describe('App command palette Ctrl+K toggle', () => {
       input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
       await settle()
       expect(document.body.querySelector('.palette')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('opens TrafficStatsDialog directly and runs on-demand Exit IP lookup from the command palette', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+    const wrapper = mount(App, { props: { backend }, attachTo: document.body })
+    try {
+      await vi.advanceTimersByTimeAsync(100)
+      await settle()
+
+      // Open palette and trigger traffic-stats -> opens TrafficStatsDialog without navigating to settings.
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+      await settle()
+      option('action:traffic-stats')?.click()
+      await vi.advanceTimersByTimeAsync(100)
+      await settle()
+      expect(document.body.querySelector('[data-testid="traffic-stats"]')).not.toBeNull()
+      expect(wrapper.find('[data-page="home"].active').exists()).toBe(true)
+
+      // Close TrafficStatsDialog, connect with auto_exit_ip off, switch to profiles, then trigger query-exit-ip.
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await settle()
+      expect(document.body.querySelector('[data-testid="traffic-stats"]')).toBeNull()
+
+      await wrapper.find('[data-testid="power"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(1500)
+      await settle()
+      expect(exitSpy).not.toHaveBeenCalled()
+
+      await wrapper.find('[data-page="profiles"]').trigger('click')
+      await settle()
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+      await settle()
+      option('action:query-exit-ip')?.click()
+      await vi.advanceTimersByTimeAsync(600)
+      await settle()
+
+      expect(exitSpy).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
     } finally {
       wrapper.unmount()
       vi.useRealTimers()

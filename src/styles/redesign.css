@@ -865,12 +865,12 @@ body {
   padding-left: max(var(--space-2), var(--safe-left));
   padding-bottom: max(var(--space-3), var(--safe-bottom));
 }
-/* Mobile software keyboard lift: consume --native-ime across Android, iOS, and mobile web. */
+/* Mobile software keyboard lift: consume --ime-lift (0px on Android where the native WebView already shrinks; equals --native-ime on iOS/mobile web). */
 html[data-keyboard] .shell.compact .page {
-  padding-bottom: calc(var(--native-ime, 0px) + var(--space-5));
+  padding-bottom: calc(var(--ime-lift, 0px) + var(--space-5));
 }
 html[data-keyboard] .toasts {
-  bottom: calc(var(--native-ime, 0px) + var(--space-3));
+  bottom: calc(var(--ime-lift, 0px) + var(--space-3));
 }
 @media (max-width: 759px) {
   .modal {
@@ -878,20 +878,20 @@ html[data-keyboard] .toasts {
   }
   html[data-keyboard] .overlay,
   html[data-keyboard] .palette-overlay {
-    padding-bottom: var(--native-ime, 0px);
+    padding-bottom: var(--ime-lift, 0px);
   }
   html[data-keyboard] .modal,
   html[data-keyboard] .modal.wide {
-    max-height: calc(100dvh - var(--safe-top) - var(--native-ime, 0px) - var(--space-2));
+    max-height: calc(100dvh - var(--safe-top) - var(--ime-lift, 0px) - var(--space-2));
   }
 }
 html.compact[data-keyboard] .overlay,
 html.compact[data-keyboard] .palette-overlay {
-  padding-bottom: var(--native-ime, 0px);
+  padding-bottom: var(--ime-lift, 0px);
 }
 html.compact[data-keyboard] .modal,
 html.compact[data-keyboard] .modal.wide {
-  max-height: calc(100dvh - var(--safe-top) - var(--native-ime, 0px) - var(--space-2));
+  max-height: calc(100dvh - var(--safe-top) - var(--ime-lift, 0px) - var(--space-2));
 }
 
 /* Native iOS typography & touch target rhythm (Apple HIG) */
@@ -1152,7 +1152,11 @@ html.compact[data-keyboard] .modal.wide {
 .toast-close:focus-visible,
 .tabs-inline button:focus-visible,
 .dropzone:focus-within,
-.add-qr-file-btn:focus-within {
+.add-qr-file-btn:focus-within,
+.hero-exit-ip-btn:focus-visible,
+.hero-scene-badge:focus-visible,
+.drag-handle:focus-visible,
+.exit-ip-auto-chip:focus-visible {
   outline: 1.5px solid var(--accent-ring);
   outline-offset: 2px;
 }

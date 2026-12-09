@@ -117,19 +117,11 @@ const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const availablePages = computed(() =>
   props.pages.filter((page) => page.id !== 'apps' || props.platform === 'android'),
 )
-const settings = computed(() => [
-  ...props.settings.filter(
+const settings = computed(() =>
+  props.settings.filter(
     (item) => !((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')),
   ),
-  // Traffic stats live on the general settings page, where the switch and the
-  // stats button are; the palette jumps there so the entry always has a target (R43).
-  {
-    id: 'traffic-stats',
-    label: t('settings.traffic.title'),
-    description: t('traffic.subtitle'),
-    icon: 'activity',
-  },
-])
+)
 
 const defaultActions = computed<PaletteAction[]>(() => [
   {
@@ -235,6 +227,22 @@ const defaultActions = computed<PaletteAction[]>(() => [
   },
   // Opens even while the kernel is down: the dialog itself says why it cannot query (R31).
   { id: 'dns-query', get label() { return tr('DNS 查询') }, icon: 'search', hint: 'A / AAAA / MX' },
+  // Opens TrafficStatsDialog directly rather than jumping to settings (R7).
+  {
+    id: 'traffic-stats',
+    get label() { return t('traffic.title') },
+    icon: 'activity',
+    get hint() { return t('settings.traffic.title') },
+  },
+  // On-demand single exit IP query regardless of auto_exit_ip (R7).
+  {
+    id: 'query-exit-ip',
+    get label() { return t('exitIp.query') },
+    icon: 'globe',
+    hint: 'IP',
+    disabled: !props.connected,
+    reason: !props.connected ? t('exitIp.offline') : undefined,
+  },
   { id: 'toggle-theme', get label() { return tr('切换主题') }, icon: 'moon' },
   { id: 'cycle-palette', get label() { return tr('切换配色方案') }, icon: 'sparkles' },
   { id: 'open-logs', get label() { return tr('打开日志') }, icon: 'terminal' },
@@ -659,8 +667,6 @@ function choose(entry: PaletteEntry) {
   if (entry.disabled) return
   recordRecent(entry)
   if (entry.kind === 'page') emit('navigate', entry.id)
-  // Traffic stats are a dialog opened from the general settings section (R43).
-  else if (entry.kind === 'setting' && entry.id === 'traffic-stats') emit('open-settings', 'general', 'traffic-history')
   else if (entry.kind === 'setting') emit('open-settings', entry.id)
   else if (entry.kind === 'profile') emit('select-profile', entry.id)
   else if (entry.kind === 'group') emit('open-group', entry.id)

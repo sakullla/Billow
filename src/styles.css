@@ -324,6 +324,8 @@ code,
 .log-line,
 .log-msg,
 .override-logs,
+.diff-view,
+.diff-code,
 .detail dd,
 .detail-rules,
 .url-box,
@@ -1948,6 +1950,11 @@ button.delay:hover:not(:disabled) {
   background: var(--poor-soft);
   color: var(--poor-ink);
   border: 1px solid color-mix(in srgb, var(--poor) 26%, transparent);
+}
+.banner.warn {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+  border: 1px solid color-mix(in srgb, var(--fair) 30%, transparent);
 }
 .banner.paused-bar {
   padding: 7px 10px 7px 14px;
@@ -9823,4 +9830,226 @@ details.cfg-section[open] .cfg-fold-icon {
 .detail-more-row {
   justify-content: center;
   padding: 8px var(--space-3);
+}
+
+/* ───────────── Shared Diff Viewer, Reorder Handles, Rule/Override/Snapshot Modals & QR Panels ───────────── */
+.diff-view {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  overflow: auto;
+  max-height: 360px;
+  max-width: 100%;
+  overscroll-behavior: contain;
+}
+.diff-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-2);
+}
+.diff-summary .diff-added {
+  color: var(--good-ink);
+  font-weight: 640;
+}
+.diff-summary .diff-removed {
+  color: var(--poor-ink);
+  font-weight: 640;
+}
+.diff-line {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  padding: 1px 10px;
+  white-space: pre;
+  color: var(--text-2);
+}
+.diff-line.add {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+.diff-line.del {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
+}
+.diff-line.ctx {
+  background: transparent;
+}
+.diff-gutter {
+  user-select: none;
+  text-align: center;
+  opacity: 0.72;
+}
+.diff-code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.diff-truncated {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-family: var(--font);
+  font-size: var(--text-xs);
+}
+
+/* Drag-and-drop reorder handles & drop indicators */
+.drag-handle {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+  cursor: grab;
+  flex: none;
+  touch-action: none;
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.drag-handle:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.drag-handle:active {
+  cursor: grabbing;
+}
+.reorder-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.reorder-item {
+  position: relative;
+  transition: opacity var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.reorder-item.dragging {
+  opacity: 0.55;
+}
+.reorder-item.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.reorder-item.drag-over-before::before,
+.reorder-item.drag-over-after::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  pointer-events: none;
+}
+.reorder-item.drag-over-before::before {
+  top: -3px;
+}
+.reorder-item.drag-over-after::after {
+  bottom: -3px;
+}
+
+/* Visual rules, override traces & snapshots */
+.rule-editor-list,
+.override-trace-list,
+.snapshot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.rule-editor-item,
+.override-trace-step,
+.snapshot-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.rule-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.override-trace-step.error {
+  border-color: color-mix(in srgb, var(--poor) 34%, var(--border));
+  background: var(--poor-soft);
+}
+.override-trace-step.skipped {
+  border-color: color-mix(in srgb, var(--fair) 34%, var(--border));
+  background: var(--fair-soft);
+}
+.snapshot-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+
+/* QR code panels: white quiet zone guarantees scan reliability in all 6 dark themes */
+.qr-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  text-align: center;
+}
+.qr-box {
+  display: inline-grid;
+  place-items: center;
+  padding: 12px;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #111827;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: var(--shadow-sm);
+}
+.qr-svg {
+  display: block;
+  width: min(216px, 64vw);
+  height: auto;
+  aspect-ratio: 1;
+}
+.qr-caption {
+  font-size: var(--text-sm);
+  color: var(--text-2);
+}
+.qr-endpoints {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.compact .diff-view {
+  max-height: 260px;
+  font-size: 11px;
+}
+.compact .rule-editor-item,
+.compact .override-trace-step,
+.compact .snapshot-item {
+  padding: 10px 12px;
+}
+.compact .rule-editor-row {
+  align-items: stretch;
+}
+.compact .qr-panel {
+  padding: 14px 12px;
 }

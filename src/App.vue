@@ -632,6 +632,18 @@ function onPaletteAction(id: string) {
         store.openDnsQuery()
       })
       break
+    case 'traffic-stats':
+      // Opens TrafficStatsDialog directly after the palette releases focus (R7).
+      void nextTick(() => {
+        store.openTrafficStats()
+      })
+      break
+    case 'query-exit-ip':
+      if (store.connected.value) {
+        store.go('home')
+        void store.queryExitIp({ manual: true })
+      }
+      break
     case 'open-shortcuts':
       void nextTick(() => {
         helpOpen.value = true

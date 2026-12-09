@@ -93,50 +93,46 @@ const homeTestTitle = computed(() => {
 })
 const updateBusy = computed(() => (profile.value ? Boolean(store.busy[`update:${profile.value.id}`]) : false))
 
-const HOME_PINNED_GROUPS_KEY = 'billow:home-pinned-groups'
-
-function readPinnedGroups(): string[] {
-  try {
-    const raw = localStorage.getItem(HOME_PINNED_GROUPS_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    const seen = new Set<string>()
-    const result: string[] = []
-    for (const item of parsed) {
-      if (typeof item === 'string' && item.length > 0 && !seen.has(item)) {
-        seen.add(item)
-        result.push(item)
-      }
-    }
-    return result
-  } catch {
-    return []
-  }
-}
-
-function writePinnedGroups(names: string[]) {
-  try {
-    localStorage.setItem(HOME_PINNED_GROUPS_KEY, JSON.stringify(names))
-  } catch {
-    // Storage unavailable; keep in-memory state.
-  }
-}
-
-const pinnedGroups = ref<string[]>(readPinnedGroups())
-const pinnedGroupSet = computed(() => new Set(pinnedGroups.value))
+const pinnedGroups = computed(() => store.homePinnedGroups.value)
 
 function isGroupPinned(name: string): boolean {
-  return pinnedGroupSet.value.has(name)
+  return store.isHomeGroupPinned(name)
 }
 
 function togglePinGroup(name: string) {
-  const next = pinnedGroupSet.value.has(name)
-    ? pinnedGroups.value.filter((item) => item !== name)
-    : [...pinnedGroups.value, name]
-  pinnedGroups.value = next
-  writePinnedGroups(next)
+  store.toggleHomePinnedGroup(name)
 }
+
+const wifiSceneActive = computed(() => Boolean(store.wifiScene.value.active))
+const wifiSceneSsid = computed(() => store.wifiScene.value.active_ssid || store.wifiScene.value.current_ssid || '')
+const wifiSceneTitle = computed(() => {
+  const ssid = wifiSceneSsid.value
+  const actionLabel = store.wifiScene.value.action === 'disconnect' ? tr('自动断开') : tr('自动切直连')
+  if (store.wifiScene.value.overridden) {
+    return ssid
+      ? tr('Wi-Fi 场景已匹配「{0}」（已手动覆盖），点击管理', { 0: ssid })
+      : tr('Wi-Fi 场景已生效（已手动覆盖），点击管理')
+  }
+  return ssid
+    ? tr('Wi-Fi 场景已生效：{0}（{1}），点击管理', { 0: ssid, 1: actionLabel })
+    : tr('Wi-Fi 场景已生效（{0}），点击管理', { 0: actionLabel })
+})
+
+const hasSyncConflict = computed(
+  () => store.syncStatus.value.phase === 'conflict' || Boolean(store.syncStatus.value.conflict),
+)
+const syncConflictDevice = computed(() => store.syncStatus.value.conflict?.remote_device?.trim() || '')
+
+const showExitIpCard = computed(
+  () =>
+    store.autoExitIp.value ||
+    (snap.value.connected &&
+      (store.exitIpManual.value ||
+        store.exitIpBusy.value ||
+        Boolean(store.exitIp.value) ||
+        Boolean(store.exitIpError.value))),
+)
+const showExitIpTrigger = computed(() => snap.value.connected && !showExitIpCard.value)
 
 function onGroupCardKeydown(event: KeyboardEvent, groupName: string) {
   if (event.target !== event.currentTarget) return
@@ -209,9 +205,7 @@ function openNodePicker(groupName: string) {
 function closeNodePicker() {
   pickerGroupName.value = null
 }
-const orderedProfiles = computed(() =>
-  [...snap.value.profiles].sort((a, b) => Number(b.current) - Number(a.current)),
-)
+const orderedProfiles = computed(() => snap.value.profiles)
 
 function profileHost(url?: string | null): string {
   if (!url) return ''
@@ -623,6 +617,30 @@ onBeforeUnmount(() => {
       <button type="button" class="btn ghost sm" @click="store.go('logs')">{{ tr('查看日志') }}</button>
     </div>
 
+    <div
+      v-if="hasSyncConflict"
+      class="banner warn home-sync-conflict"
+      role="status"
+      data-testid="home-sync-conflict"
+    >
+      <Icon name="alert" :size="16" />
+      <span class="grow">
+        {{
+          syncConflictDevice
+            ? tr('WebDAV 自动同步检测到冲突（远端设备：{0}），已暂停自动同步', { 0: syncConflictDevice })
+            : tr('WebDAV 自动同步检测到冲突，已暂停自动同步')
+        }}
+      </span>
+      <button
+        type="button"
+        class="btn ghost sm"
+        data-testid="home-sync-conflict-open"
+        @click="store.openSettings('backup', 'webdav-auto-sync')"
+      >
+        {{ tr('前往处理') }}
+      </button>
+    </div>
+
     <section
       v-if="!store.hasProfiles.value"
       class="card welcome"
@@ -663,14 +681,40 @@ onBeforeUnmount(() => {
           </svg>
         </div>
         <div class="hero-topbar">
-          <span class="hero-status-pill">
-            <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" aria-hidden="true" />
-            <span v-else-if="takeoverOn && !store.connecting.value && !checkingVpn" class="live-dot" aria-hidden="true" />
-            <span v-else-if="store.connecting.value || checkingVpn" class="spinner xs" aria-hidden="true" />
-            <span v-else class="idle-dot" aria-hidden="true" />
-            <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
-          </span>
+          <div class="hero-status-group">
+            <span class="hero-status-pill">
+              <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" aria-hidden="true" />
+              <span v-else-if="takeoverOn && !store.connecting.value && !checkingVpn" class="live-dot" aria-hidden="true" />
+              <span v-else-if="store.connecting.value || checkingVpn" class="spinner xs" aria-hidden="true" />
+              <span v-else class="idle-dot" aria-hidden="true" />
+              <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
+            </span>
+            <button
+              v-if="wifiSceneActive"
+              type="button"
+              class="hero-scene-badge"
+              :title="wifiSceneTitle"
+              data-testid="home-wifi-scene-badge"
+              @click="store.openSettings('network', 'wifi-scene')"
+            >
+              <Icon name="network" :size="12" />
+              <span>{{ tr('Wi-Fi 场景已生效') }}</span>
+              <span v-if="wifiSceneSsid" class="hero-scene-ssid ellipsis">{{ wifiSceneSsid }}</span>
+            </button>
+          </div>
           <div class="hero-pills-right">
+            <button
+              v-if="showExitIpTrigger"
+              type="button"
+              class="hero-exit-ip-btn"
+              :title="t('exitIp.onDemandHint')"
+              :aria-label="t('exitIp.query')"
+              data-testid="home-exit-ip-trigger"
+              @click="store.queryExitIp({ manual: true })"
+            >
+              <Icon name="globe" :size="13" />
+              <span>{{ tr('查出口 IP') }}</span>
+            </button>
             <button
               v-if="trafficHistoryEnabled && !snap.connected"
               type="button"
@@ -1098,9 +1142,9 @@ onBeforeUnmount(() => {
             <p v-else class="empty-line muted">{{ tr('还没有启用配置，去配置页选择一份') }}</p>
           </section>
 
-          <!-- Exit IP (R40, R4): only shown on Home when auto exit IP lookup is enabled. -->
+          <!-- Exit IP (R40, R7): shown when auto_exit_ip is enabled, or temporarily after a manual on-demand query. -->
           <section
-            v-if="store.autoExitIp.value"
+            v-if="showExitIpCard"
             class="card exit-ip-card"
             :class="{ stale: store.exitIpStale.value }"
             data-testid="exit-ip-card"
@@ -1120,7 +1164,7 @@ onBeforeUnmount(() => {
                   data-testid="exit-ip-auto-toggle"
                   @click="store.setAutoExitIp(!store.autoExitIp.value)"
                 >
-                  {{ tr('自动查询') }}
+                  {{ store.autoExitIp.value ? tr('自动查询') : tr('开启自动查询') }}
                 </button>
                 <button
                   v-if="store.exitIp.value"
@@ -1130,11 +1174,22 @@ onBeforeUnmount(() => {
                   :disabled="!snap.connected || store.exitIpBusy.value"
                   :aria-busy="store.exitIpBusy.value || undefined"
                   data-testid="exit-ip-refresh"
-                  @click="store.queryExitIp({ manual: true })"
+                  @click="store.queryExitIp({ manual: !store.autoExitIp.value })"
                 >
                   <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
                   <Icon v-else name="refresh" :size="14" />
                   {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.refresh') }}
+                </button>
+                <button
+                  v-if="!store.autoExitIp.value"
+                  type="button"
+                  class="icon-btn sm"
+                  :title="tr('收起')"
+                  :aria-label="tr('收起')"
+                  data-testid="exit-ip-dismiss"
+                  @click="store.clearExitIp()"
+                >
+                  <Icon name="x" :size="14" />
                 </button>
               </div>
             </header>
@@ -1174,7 +1229,7 @@ onBeforeUnmount(() => {
               :disabled="!snap.connected || store.exitIpBusy.value"
               :aria-busy="store.exitIpBusy.value || undefined"
               data-testid="exit-ip-query"
-              @click="store.queryExitIp({ manual: true })"
+              @click="store.queryExitIp({ manual: !store.autoExitIp.value })"
             >
               <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
               <Icon v-else name="globe" :size="14" />

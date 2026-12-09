@@ -255,6 +255,7 @@ onBeforeUnmount(() => {
         />
         <div class="dns-query-controls">
           <SelectField
+            class="dns-query-type"
             :model-value="qtype"
             :options="typeOptions"
             :sheet="compact"
@@ -263,7 +264,7 @@ onBeforeUnmount(() => {
             data-testid="dns-query-type"
             @update:model-value="setType"
           />
-          <button type="submit" class="btn primary sm" :disabled="!canQuery" data-testid="dns-query-submit">
+          <button type="submit" class="btn primary sm dns-query-submit" :disabled="!canQuery" data-testid="dns-query-submit">
             <Icon name="search" :size="14" />{{ pending ? tr('查询中') : tr('查询') }}
           </button>
         </div>
@@ -399,8 +400,20 @@ onBeforeUnmount(() => {
 }
 
 .dns-query-row.compact .dns-query-controls {
+  display: grid;
+  grid-template-columns: minmax(108px, 1fr) minmax(0, 1.35fr);
+  align-items: stretch;
   width: 100%;
-  justify-content: flex-end;
+}
+
+.dns-query-row.compact .dns-query-controls :deep(.select-trigger),
+.dns-query-row.compact .dns-query-submit {
+  width: 100%;
+  min-width: 0;
+}
+
+.dns-query-row.compact .dns-query-submit {
+  justify-content: center;
 }
 
 @media (max-width: 560px) {
@@ -412,8 +425,18 @@ onBeforeUnmount(() => {
     width: 100%;
   }
   .dns-query-row .dns-query-controls {
+    display: grid;
+    grid-template-columns: minmax(108px, 1fr) minmax(0, 1.35fr);
+    align-items: stretch;
     width: 100%;
-    justify-content: flex-end;
+  }
+  .dns-query-row .dns-query-controls :deep(.select-trigger),
+  .dns-query-row .dns-query-submit {
+    width: 100%;
+    min-width: 0;
+  }
+  .dns-query-row .dns-query-submit {
+    justify-content: center;
   }
 }
 

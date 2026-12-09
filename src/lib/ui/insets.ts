@@ -7,8 +7,12 @@ import { postIosNativeMessage } from './haptics'
  * - iOS (`BillowIOSWebShell`): exposes `window.webkit.messageHandlers.billowNative`
  *   for theme/status-bar sync and inset requests, and pushes safe-area + keyboard
  *   metrics through the same `window.__billowInsets` callback.
- * Values land as CSS custom properties consumed by `--safe-*` and `--native-ime` in styles.css;
- * browsers and desktop shells never define either bridge and keep `env()`.
+ * Values land as CSS custom properties consumed by `--safe-*`, `--native-ime`, and `--ime-lift`
+ * in styles.css / redesign.css. Android natively resizes its WebView container when the soft
+ * keyboard opens, so `--ime-lift` stays `0px` whenever `window.BillowInsets` is present while
+ * keeping `data-keyboard` and `--native-ime` intact; iOS and mobile web keep a full viewport
+ * and receive `--ime-lift` equal to `--native-ime`.
+ * Browsers and desktop shells never define either bridge and keep `env()`.
  */
 export interface Insets {
   top: number
@@ -45,6 +49,9 @@ export function applyInsets(insets: Partial<Insets>, root: HTMLElement = documen
   for (const side of SIDES) root.style.setProperty(`--native-${side}`, `${px(insets[side])}px`)
   const ime = px(insets.ime)
   root.style.setProperty('--native-ime', `${ime}px`)
+  // Android (`window.BillowInsets`) shrinks the WebView container natively for the IME,
+  // so CSS must not apply a second bottom lift; iOS/mobile web need the full IME offset.
+  root.style.setProperty('--ime-lift', `${bridge() ? 0 : ime}px`)
   if (ime > 0) root.setAttribute('data-keyboard', '')
   else root.removeAttribute('data-keyboard')
 }
@@ -81,6 +88,7 @@ export function installInsets(): () => void {
     const ime = delta > 100 ? delta : 0
     const root = document.documentElement
     root.style.setProperty('--native-ime', `${ime}px`)
+    root.style.setProperty('--ime-lift', `${bridge() ? 0 : ime}px`)
     if (ime > 0) root.setAttribute('data-keyboard', '')
     else root.removeAttribute('data-keyboard')
   }
