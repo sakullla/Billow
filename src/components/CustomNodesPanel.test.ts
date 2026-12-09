@@ -1661,7 +1661,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('.drop-banner')).toBeNull()
     expect(store.snapshot.value.profiles.length).toBe(beforeProfiles + 1)
 
-    // SnapshotsModal opened with profileId via profile card menu calls listSnapshots only once
+    // SnapshotsModal opened with profileId via profile card menu calls listSnapshots only once,
+    // and the user's very first scope filter switch immediately reloads snapshots
     await click('[data-testid="profiles-tab-subscriptions"]')
     const listSpy = vi.spyOn(backend, 'listSnapshots')
     await click('[data-menu-trigger="p1"]')
@@ -1669,6 +1670,39 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await vi.dynamicImportSettled()
     await waitDemo(120)
     expect(listSpy).toHaveBeenCalledTimes(1)
+    expect(listSpy).toHaveBeenLastCalledWith('p1')
+
+    await click('[data-testid="snapshots-scope-filter"]')
+    find<HTMLElement>('[role="option"][data-option-value="all"]').click()
+    await waitDemo(120)
+    expect(listSpy).toHaveBeenCalledTimes(2)
+    expect(listSpy).toHaveBeenLastCalledWith(null)
     listSpy.mockRestore()
+    find<HTMLButtonElement>('.modal-head .icon-btn').click()
+    await flushPromises()
+
+    // Editing a rule whose stored warning referenced a missing policy clears the warning immediately upon fixing to DIRECT
+    await finishDemo(store.saveVisualRules([
+      {
+        id: '',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'fix-warn.example',
+        policy: 'MissingPolicyX',
+        no_resolve: false,
+        note: '',
+      },
+    ]))
+    await click('[data-testid="open-visual-rules"]')
+    await vi.dynamicImportSettled()
+    await waitDemo(100)
+    expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).not.toBeNull()
+    await click('[data-testid="visual-rule-edit-0"]')
+    await click('[data-testid="visual-rule-policy"]')
+    find<HTMLElement>('[role="option"][data-option-value="DIRECT"]').click()
+    await flushPromises()
+    await click('[data-testid="visual-rule-add"]')
+    expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).toBeNull()
   })
 })

@@ -100,7 +100,6 @@ const lineDiff = computed(() => {
 
 let listSeq = 0
 let diffSeq = 0
-let skipNextScopeWatch = false
 
 async function loadList() {
   const seq = ++listSeq
@@ -126,17 +125,12 @@ watch(
     if (!open) {
       ++listSeq
       ++diffSeq
-      skipNextScopeWatch = false
       rollbackTarget.value = null
       clearConfirmOpen.value = false
       return
     }
     ++diffSeq
-    const nextScope = pid && profiles.value.some((p) => p.id === pid) ? pid : 'all'
-    if (scopeFilter.value !== nextScope) {
-      skipNextScopeWatch = true
-      scopeFilter.value = nextScope
-    }
+    scopeFilter.value = pid && profiles.value.some((p) => p.id === pid) ? pid : 'all'
     diffTarget.value = null
     diffView.value = null
     diffError.value = null
@@ -146,11 +140,10 @@ watch(
   { immediate: true },
 )
 
-watch(scopeFilter, () => {
-  if (skipNextScopeWatch) {
-    skipNextScopeWatch = false
-    return
-  }
+function onScopeFilterChange(value: string | number) {
+  const next = String(value)
+  if (next === scopeFilter.value) return
+  scopeFilter.value = next
   if (!props.open) return
   ++diffSeq
   diffTarget.value = null
@@ -158,7 +151,7 @@ watch(scopeFilter, () => {
   diffError.value = null
   diffLoading.value = false
   void loadList()
-})
+}
 
 async function openDiff(meta: SnapshotMeta) {
   const seq = ++diffSeq
@@ -255,7 +248,7 @@ async function confirmClear() {
           :label="tr('筛选范围')"
           class="snap-scope-select"
           data-testid="snapshots-scope-filter"
-          @update:model-value="(val) => { scopeFilter = String(val) }"
+          @update:model-value="onScopeFilterChange"
         />
         <span class="grow" />
         <button

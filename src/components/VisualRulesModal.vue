@@ -378,11 +378,14 @@ function rulePolicyMissing(rule: VisualRule): string | null {
       : targetProfileId.value === null || targetProfileId.value === activeId)
 
   if (appliesToActive) {
-    const warningFromStore = store.visualRuleWarnings.value.find((w) => w.rule_id === rule.id)
+    const policy = rule.policy.trim()
+    const warningFromStore = store.visualRuleWarnings.value.find(
+      (w) => w.rule_id === rule.id && w.policy === policy,
+    )
     if (warningFromStore) {
       return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: warningFromStore.policy })
     }
-    if (hasActiveCatalog.value && !validPolicyTargets.value.has(rule.policy.trim())) {
+    if (hasActiveCatalog.value && !validPolicyTargets.value.has(policy)) {
       return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: rule.policy })
     }
   }
