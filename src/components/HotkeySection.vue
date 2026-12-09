@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from './Icon.vue'
-import { t } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { comboFromEvent, inWindowShortcut, shortcutKeyLabel } from '../lib/ui/shortcuts'
 import { type HotkeyAction, type HotkeySettings } from '../lib/types'
@@ -27,6 +27,10 @@ const ACTIONS: { id: HotkeyAction; label: () => string }[] = [
   { id: 'mode-rule', label: () => t('hotkey.modeRule') },
   { id: 'mode-global', label: () => t('hotkey.modeGlobal') },
   { id: 'mode-direct', label: () => t('hotkey.modeDirect') },
+  { id: 'mode-cycle', label: () => tr('循环切换出站模式') },
+  { id: 'test-all', label: () => tr('全部节点测速') },
+  { id: 'refresh-all', label: () => tr('更新全部订阅') },
+  { id: 'copy-proxy-env', label: () => tr('复制终端代理环境变量') },
   { id: 'window', label: () => t('hotkey.window') },
 ]
 

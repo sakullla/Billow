@@ -55,11 +55,50 @@ const CTRL_ALT_P = { key: 'p', code: 'KeyP', ctrlKey: true, altKey: true }
 describe('HotkeySection', () => {
   it('binds nothing until the user records a combination', async () => {
     await setup()
-    for (const action of ['connect', 'proxy', 'tun', 'mode-rule', 'mode-global', 'mode-direct', 'window']) {
+    for (const action of [
+      'connect',
+      'proxy',
+      'tun',
+      'mode-rule',
+      'mode-global',
+      'mode-direct',
+      'mode-cycle',
+      'test-all',
+      'refresh-all',
+      'copy-proxy-env',
+      'window',
+    ]) {
       expect(find(`[data-testid="hotkey-combo-${action}"]`).textContent).toBe('未绑定')
       expect(document.querySelector(`[data-testid="hotkey-clear-${action}"]`)).toBeNull()
     }
     expect(find('[data-testid="hotkey-hint"]').textContent).toContain('Ctrl、Alt 或 Shift')
+  })
+
+  it('records and clears newly added global hotkey actions (mode-cycle, test-all, refresh-all, copy-proxy-env)', async () => {
+    const { backend } = await setup()
+    expect(find('[data-testid="hotkey-row-mode-cycle"]').textContent).toContain('循环切换出站模式')
+    expect(find('[data-testid="hotkey-row-test-all"]').textContent).toContain('全部节点测速')
+    expect(find('[data-testid="hotkey-row-refresh-all"]').textContent).toContain('更新全部订阅')
+    expect(find('[data-testid="hotkey-row-copy-proxy-env"]').textContent).toContain('复制终端代理环境变量')
+
+    await click('hotkey-record-mode-cycle')
+    await press({ key: 'm', code: 'KeyM', ctrlKey: true, altKey: true })
+    expect(find('[data-testid="hotkey-combo-mode-cycle"]').textContent).toBe('Ctrl + Alt + M')
+
+    await click('hotkey-record-copy-proxy-env')
+    await press({ key: 'c', code: 'KeyC', ctrlKey: true, altKey: true })
+    expect(find('[data-testid="hotkey-combo-copy-proxy-env"]').textContent).toBe('Ctrl + Alt + C')
+
+    const saved = await backend.hotkeySettings()
+    expect(saved.bindings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ action: 'mode-cycle', combo: 'Ctrl+Alt+M' }),
+        expect.objectContaining({ action: 'copy-proxy-env', combo: 'Ctrl+Alt+C' }),
+      ]),
+    )
+
+    await click('hotkey-clear-mode-cycle')
+    expect(find('[data-testid="hotkey-combo-mode-cycle"]').textContent).toBe('未绑定')
   })
 
   it('records Ctrl+Alt+P for system proxy and shows it in the row', async () => {
@@ -221,7 +260,7 @@ describe('hotkey settings placement (R39)', () => {
     expect(section).not.toBeNull()
     expect(section!.textContent).toContain('全局快捷键')
     expect(document.querySelector('[data-testid="hotkey-combo-proxy"]')!.textContent).toBe('未绑定')
-    expect(document.querySelectorAll('[data-testid^="hotkey-row-"]')).toHaveLength(7)
+    expect(document.querySelectorAll('[data-testid^="hotkey-row-"]')).toHaveLength(11)
   })
 
   it('hides the secondary hotkey section on Android', async () => {

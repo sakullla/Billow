@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import SelectField from './SelectField.vue'
 import Toggle from './Toggle.vue'
 import SettingsRow from './settings/SettingsRow.vue'
 import SettingsSection from './settings/SettingsSection.vue'
 import { formatRelative } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
-import type { RemoteBackup, RemoteBackupDetail, WebdavSettings } from '../lib/types'
+import type { RemoteBackup, RemoteBackupDetail, SyncConflictResolution, WebdavSettings } from '../lib/types'
 
 /**
  * 备份与恢复 (R38, R7): a local file next to the other exports, and a WebDAV
@@ -239,11 +240,216 @@ const draftDirty = computed(
     form.value.password !== savedAccount.value.password,
 )
 
+// ── WebDAV bidirectional auto-sync & conflict resolution (R6)
+const sync = computed(() => store.syncStatus.value)
+const syncBusy = computed(() => Boolean(store.busy.webdavSync))
+const SYNC_INTERVALS = computed(() => [
+  { value: '5', label: tr('5 分钟') },
+  { value: '15', label: tr('15 分钟') },
+  { value: '30', label: tr('30 分钟') },
+  { value: '60', label: tr('60 分钟') },
+])
+const syncMaxRemoteDraft = ref(String(sync.value.max_remote || 10))
+watch(
+  () => sync.value.max_remote,
+  (next) => {
+    syncMaxRemoteDraft.value = String(next || 10)
+  },
+)
+const syncPassphraseInput = ref('')
+const showSyncPassphrase = ref(false)
+const syncPassphraseError = ref<string | null>(null)
+const conflictModalOpen = ref(false)
+const conflictPassphrase = ref('')
+const showConflictPassphrase = ref(false)
+const conflictError = ref<string | null>(null)
+
+const secretStoreBackendLabel = computed(() => {
+  switch (sync.value.secret_store_backend) {
+    case 'keychain':
+      return tr('系统钥匙串 (Keychain)')
+    case 'windows_credential_manager':
+      return tr('Windows 凭据管理器')
+    case 'android_keystore':
+      return 'Android KeyStore'
+    case 'secret_service':
+      return tr('系统 Secret Service')
+    default:
+      return tr('系统凭据库')
+  }
+})
+
+const syncPhaseLabel = computed(() => {
+  switch (sync.value.phase) {
+    case 'syncing':
+      return tr('同步中…')
+    case 'synced':
+      return tr('已同步')
+    case 'conflict':
+      return tr('存在冲突')
+    case 'error':
+      return tr('同步异常')
+    default:
+      return sync.value.enabled ? tr('待同步') : tr('已关闭')
+  }
+})
+
+const syncPhaseClass = computed(() => {
+  if (sync.value.phase === 'synced') return 'ok'
+  if (sync.value.phase === 'conflict') return 'warn'
+  if (sync.value.phase === 'error') return 'bad'
+  return ''
+})
+
+const syncMasterDescription = computed(() => {
+  if (!available.value && !sync.value.enabled) {
+    return tr('请先在上方配置并测试可用的 WebDAV 连接')
+  }
+  if (sync.value.phase === 'conflict') {
+    return tr('检测到本机与云端同时变更，自动同步已暂停，请手动选择保留版本')
+  }
+  if (sync.value.last_synced_ms) {
+    return tr('上次同步：{0}（版本 r{1}）', {
+      0: formatRelative(sync.value.last_synced_ms),
+      1: sync.value.last_synced_rev,
+    })
+  }
+  if (sync.value.enabled) {
+    return tr('本机配置变更后自动去抖上传，并按周期检查云端更新')
+  }
+  return tr('开启后将在多设备间自动双向同步，不包含 WebDAV 密码、流量历史与本地快照')
+})
+
+const secretStoreBadge = computed(() => {
+  if (!sync.value.secret_store_available) return tr('无系统凭据库')
+  if (sync.value.passphrase_stored) return tr('口令已托管')
+  if (sync.value.encrypted) return tr('待设置口令')
+  return undefined
+})
+
+const secretStoreDescription = computed(() => {
+  if (!sync.value.secret_store_available) {
+    return (
+      sync.value.secret_store_reason ||
+      tr('当前系统没有可用的安全凭据库，无法无值守保存加密同步口令；请改用手动加密备份')
+    )
+  }
+  return tr('加密同步口令由 {0} 安全托管，绝不明文落盘或写入日志', {
+    0: secretStoreBackendLabel.value,
+  })
+})
+
+async function onToggleAutoSync(enabled: boolean) {
+  await store.setWebdavSyncSettings(
+    enabled,
+    sync.value.interval_mins || 15,
+    sync.value.max_remote || 10,
+    sync.value.encrypted,
+  )
+}
+
+async function onChangeSyncInterval(raw: string | number) {
+  const mins = Number(raw) || 15
+  await store.setWebdavSyncSettings(
+    sync.value.enabled,
+    mins,
+    sync.value.max_remote || 10,
+    sync.value.encrypted,
+  )
+}
+
+async function commitSyncMaxRemote() {
+  const parsed = Number(syncMaxRemoteDraft.value)
+  const clamped = Number.isFinite(parsed) ? Math.min(30, Math.max(3, Math.floor(parsed))) : 10
+  syncMaxRemoteDraft.value = String(clamped)
+  if (clamped === sync.value.max_remote) return
+  await store.setWebdavSyncSettings(
+    sync.value.enabled,
+    sync.value.interval_mins || 15,
+    clamped,
+    sync.value.encrypted,
+  )
+}
+
+async function onToggleAutoSyncEncrypt(encrypted: boolean) {
+  syncPassphraseError.value = null
+  await store.setWebdavSyncSettings(
+    sync.value.enabled,
+    sync.value.interval_mins || 15,
+    sync.value.max_remote || 10,
+    encrypted,
+  )
+}
+
+async function saveSyncPassphrase() {
+  const value = syncPassphraseInput.value
+  if (!value) {
+    syncPassphraseError.value = tr('请输入加密同步口令')
+    return
+  }
+  syncPassphraseError.value = null
+  const updated = await store.setWebdavSyncPassphrase(value)
+  if (updated) {
+    syncPassphraseInput.value = ''
+    showSyncPassphrase.value = false
+  }
+}
+
+async function clearSyncPassphrase() {
+  syncPassphraseError.value = null
+  await store.clearWebdavSyncPassphrase()
+}
+
+async function onTriggerSyncNow() {
+  const status = await store.triggerWebdavSync()
+  if (status?.phase === 'conflict') {
+    openConflictModal()
+  }
+}
+
+function openConflictModal() {
+  conflictError.value = null
+  conflictPassphrase.value = ''
+  showConflictPassphrase.value = false
+  conflictModalOpen.value = true
+}
+
+function closeConflictModal() {
+  if (syncBusy.value) return
+  conflictModalOpen.value = false
+  conflictPassphrase.value = ''
+  showConflictPassphrase.value = false
+  conflictError.value = null
+}
+
+async function resolveConflict(resolution: SyncConflictResolution) {
+  const info = sync.value.conflict
+  if (!info || syncBusy.value) return
+  if (resolution === 'use_remote' && info.remote_encrypted && !sync.value.passphrase_stored && !conflictPassphrase.value) {
+    conflictError.value = tr('云端同步副本已加密，请先输入解密口令')
+    return
+  }
+  conflictError.value = null
+  const updated = await store.resolveWebdavSyncConflict(
+    resolution,
+    conflictPassphrase.value ? conflictPassphrase.value : null,
+  )
+  if (updated && updated.phase !== 'conflict') {
+    conflictModalOpen.value = false
+    conflictPassphrase.value = ''
+    showConflictPassphrase.value = false
+  } else if (store.lastRunError.value) {
+    conflictError.value = store.lastRunError.value
+  }
+}
+
 onBeforeUnmount(() => {
   encryptPassphrase.value = ''
   encryptConfirm.value = ''
   decryptPassphrase.value = ''
   detailUnlockPassphrase.value = ''
+  syncPassphraseInput.value = ''
+  conflictPassphrase.value = ''
   if (copiedPathTimer) {
     clearTimeout(copiedPathTimer)
     copiedPathTimer = null
@@ -255,6 +461,7 @@ function reason(error: unknown): string {
 }
 
 onMounted(async () => {
+  void store.refreshSyncStatus()
   try {
     const info = await store.backend.webdavSettings()
     savedAccount.value = { ...info }
@@ -1261,6 +1468,307 @@ function backupTitle(item: RemoteBackup): string {
     </template>
   </SettingsSection>
 
+  <SettingsSection
+    :title="tr('WebDAV 自动云同步')"
+    :description="tr('定时双向同步配置、覆写库、规则与收藏，双端冲突自动暂停保护')"
+    data-testid="webdav-auto-sync-section"
+  >
+    <template #action>
+      <span
+        class="tag backup-status"
+        :class="syncPhaseClass"
+        aria-live="polite"
+        data-testid="webdav-sync-phase"
+      >{{ syncPhaseLabel }}</span>
+    </template>
+
+    <SettingsRow
+      :title="tr('启用 WebDAV 自动同步')"
+      :description="syncMasterDescription"
+      setting="webdav-auto-sync"
+      data-testid="webdav-auto-sync-row"
+    >
+      <Toggle
+        :model-value="sync.enabled"
+        :disabled="(!available && !sync.enabled) || syncBusy"
+        :busy="syncBusy"
+        :label="tr('启用 WebDAV 自动同步')"
+        data-testid="webdav-sync-toggle"
+        @update:model-value="onToggleAutoSync"
+      />
+    </SettingsRow>
+
+    <div
+      v-if="sync.phase === 'conflict' && sync.conflict"
+      class="srow srow-info backup-feedback-row"
+      data-testid="webdav-sync-conflict-banner"
+    >
+      <div class="backup-encrypt-inline">
+        <p class="backup-note warn small grow" role="alert">
+          <Icon name="alert" :size="14" />
+          <span>{{ tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: sync.conflict.remote_device || tr('其他设备'), 1: sync.conflict.remote_rev }) }}</span>
+        </p>
+        <button
+          type="button"
+          class="btn primary sm"
+          data-testid="webdav-sync-open-conflict"
+          @click="openConflictModal"
+        >
+          {{ tr('解决冲突') }}
+        </button>
+      </div>
+    </div>
+
+    <div v-else-if="sync.last_error" class="srow srow-info backup-feedback-row">
+      <p class="field-error small backup-note" role="alert" data-testid="webdav-sync-error">
+        <Icon name="alert" :size="14" /><span>{{ sync.last_error }}</span>
+      </p>
+    </div>
+
+    <template v-if="available || sync.enabled">
+      <SettingsRow
+        :title="tr('检查周期')"
+        :description="tr('后台定期检查云端更新的时间间隔')"
+        data-testid="webdav-sync-interval-row"
+      >
+        <SelectField
+          :model-value="String(sync.interval_mins || 15)"
+          :options="SYNC_INTERVALS"
+          :sheet="compact"
+          size="sm"
+          :disabled="syncBusy"
+          :label="tr('检查周期')"
+          data-testid="webdav-sync-interval"
+          @update:model-value="onChangeSyncInterval"
+        />
+      </SettingsRow>
+
+      <SettingsRow
+        :title="tr('云端保留份数')"
+        :description="tr('自动同步副本保留上限（3–30 份），超限自动清理最旧副本，不影响手动备份')"
+        data-testid="webdav-sync-max-row"
+      >
+        <input
+          v-model="syncMaxRemoteDraft"
+          class="input sm mono srow-input short"
+          type="number"
+          min="3"
+          max="30"
+          inputmode="numeric"
+          :disabled="syncBusy"
+          :aria-label="tr('云端保留份数')"
+          data-testid="webdav-sync-max-remote"
+          @change="commitSyncMaxRemote"
+          @blur="commitSyncMaxRemote"
+        />
+      </SettingsRow>
+
+      <SettingsRow
+        :title="tr('加密自动同步')"
+        :description="secretStoreDescription"
+        :badge="secretStoreBadge"
+        :stacked="compact"
+        data-testid="webdav-sync-encrypt-row"
+      >
+        <template #below>
+          <p
+            v-if="!sync.secret_store_available"
+            class="backup-note warn small sync-sub-note"
+            data-testid="webdav-sync-no-keystore"
+          >
+            <Icon name="alert" :size="13" />
+            <span>{{ tr('当前系统无可用安全凭据库，Billow 拒绝明文保存同步口令；请使用手动加密备份。') }}</span>
+          </p>
+          <div
+            v-else-if="sync.encrypted"
+            class="sync-passphrase-box"
+            data-testid="webdav-sync-passphrase-box"
+          >
+            <form class="backup-unlock-row" @submit.prevent="saveSyncPassphrase">
+              <div class="input-with-action grow">
+                <input
+                  v-model="syncPassphraseInput"
+                  class="input sm"
+                  :type="showSyncPassphrase ? 'text' : 'password'"
+                  autocomplete="new-password"
+                  :placeholder="sync.passphrase_stored ? tr('输入新口令以更新系统凭据') : tr('输入自动同步加密口令')"
+                  :aria-label="tr('自动同步加密口令')"
+                  data-testid="webdav-sync-passphrase-input"
+                  @input="syncPassphraseError = null"
+                />
+                <button
+                  type="button"
+                  class="icon-btn xs"
+                  :title="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                  :aria-label="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                  @click="showSyncPassphrase = !showSyncPassphrase"
+                >
+                  <Icon :name="showSyncPassphrase ? 'eye-off' : 'eye'" :size="14" />
+                </button>
+              </div>
+              <button
+                type="submit"
+                class="btn sm"
+                :disabled="syncBusy"
+                data-testid="webdav-sync-passphrase-save"
+              >
+                <Icon name="lock" :size="13" />{{ sync.passphrase_stored ? tr('更新口令') : tr('保存口令') }}
+              </button>
+              <button
+                v-if="sync.passphrase_stored"
+                type="button"
+                class="btn ghost sm danger-text"
+                :disabled="syncBusy"
+                data-testid="webdav-sync-passphrase-clear"
+                @click="clearSyncPassphrase"
+              >
+                {{ tr('清除口令') }}
+              </button>
+            </form>
+            <p v-if="syncPassphraseError" class="field-error small backup-note" role="alert" data-testid="webdav-sync-passphrase-error">
+              <Icon name="alert" :size="13" /><span>{{ syncPassphraseError }}</span>
+            </p>
+          </div>
+        </template>
+        <Toggle
+          :model-value="sync.encrypted"
+          :disabled="(!sync.secret_store_available && !sync.encrypted) || syncBusy"
+          :label="tr('加密自动同步')"
+          data-testid="webdav-sync-encrypt-toggle"
+          @update:model-value="onToggleAutoSyncEncrypt"
+        />
+      </SettingsRow>
+
+      <SettingsRow
+        :title="tr('立即双向同步')"
+        :description="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('立即比对本机与云端状态并执行同步')"
+        data-testid="webdav-sync-actions-row"
+      >
+        <div class="backup-summary-actions">
+          <button
+            v-if="sync.phase === 'conflict' && sync.conflict"
+            type="button"
+            class="btn sm"
+            data-testid="webdav-sync-resolve-btn"
+            @click="openConflictModal"
+          >
+            {{ tr('处理冲突') }}
+          </button>
+          <button
+            type="button"
+            class="btn sm primary"
+            :disabled="!available || syncBusy"
+            data-testid="webdav-sync-now"
+            @click="onTriggerSyncNow"
+          >
+            <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="refresh" :size="14" />{{ syncBusy ? tr('同步中…') : tr('立即同步') }}
+          </button>
+        </div>
+      </SettingsRow>
+    </template>
+  </SettingsSection>
+
+  <Modal
+    :open="conflictModalOpen && Boolean(sync.conflict)"
+    :title="tr('解决 WebDAV 同步冲突')"
+    :subtitle="tr('本机与云端同时发生变更，请选择保留哪一侧版本')"
+    :before-close="() => !syncBusy"
+    @close="closeConflictModal"
+  >
+    <div v-if="sync.conflict" class="backup-confirm" data-testid="webdav-sync-conflict-modal">
+      <p class="small">{{ tr('为避免覆盖未同步更改，自动同步已暂停。请选择以本机版本覆盖云端，或采用云端版本。') }}</p>
+      <dl class="backup-detail-list">
+        <div>
+          <dt>{{ tr('云端设备') }}</dt>
+          <dd data-testid="webdav-conflict-device">{{ sync.conflict.remote_device || '—' }}</dd>
+        </div>
+        <div>
+          <dt>{{ tr('云端版本') }}</dt>
+          <dd class="mono" data-testid="webdav-conflict-rev">r{{ sync.conflict.remote_rev }}</dd>
+        </div>
+        <div>
+          <dt>{{ tr('云端文件') }}</dt>
+          <dd>
+            <span class="mono backup-detail-value">{{ sync.conflict.remote_file }}</span>
+            <span v-if="sync.conflict.remote_encrypted" class="srow-badge accent">{{ t('backup.encrypt.badge') }}</span>
+          </dd>
+        </div>
+        <div>
+          <dt>{{ tr('更新时间') }}</dt>
+          <dd>{{ formatCreated(sync.conflict.remote_updated_ms) }}</dd>
+        </div>
+        <div>
+          <dt>{{ tr('内容指纹') }}</dt>
+          <dd class="mono small">
+            {{ tr('本机') }} {{ sync.conflict.local_hash.slice(0, 8) }} · {{ tr('云端') }} {{ sync.conflict.remote_hash.slice(0, 8) }}
+          </dd>
+        </div>
+      </dl>
+
+      <label
+        v-if="sync.conflict.remote_encrypted && !sync.passphrase_stored"
+        class="field"
+      >
+        <span>{{ tr('云端解密口令（采用云端时需要）') }}</span>
+        <div class="input-with-action">
+          <input
+            v-model="conflictPassphrase"
+            class="input"
+            :type="showConflictPassphrase ? 'text' : 'password'"
+            autocomplete="off"
+            :placeholder="t('backup.encrypt.passphrasePlaceholder')"
+            data-testid="webdav-conflict-passphrase"
+            @input="conflictError = null"
+          />
+          <button
+            type="button"
+            class="icon-btn xs"
+            :title="showConflictPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            :aria-label="showConflictPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+            @click="showConflictPassphrase = !showConflictPassphrase"
+          >
+            <Icon :name="showConflictPassphrase ? 'eye-off' : 'eye'" :size="15" />
+          </button>
+        </div>
+      </label>
+
+      <p class="backup-note small muted">
+        <Icon name="shield" :size="14" />
+        <span>{{ tr('选择「采用云端」前会自动为本机配置拍摄快照，之后可随时一键回滚。') }}</span>
+      </p>
+      <p v-if="conflictError" class="field-error small backup-note" role="alert" data-testid="webdav-conflict-error">
+        <Icon name="alert" :size="14" /><span>{{ conflictError }}</span>
+      </p>
+    </div>
+    <template #footer>
+      <button type="button" class="btn ghost" :disabled="syncBusy" @click="closeConflictModal">
+        {{ t('backup.confirm.cancel') }}
+      </button>
+      <span class="grow" />
+      <button
+        type="button"
+        class="btn"
+        :disabled="syncBusy"
+        data-testid="webdav-conflict-use-remote"
+        @click="resolveConflict('use_remote')"
+      >
+        <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+        {{ tr('采用云端（先留本机快照）') }}
+      </button>
+      <button
+        type="button"
+        class="btn primary"
+        :disabled="syncBusy"
+        data-testid="webdav-conflict-keep-local"
+        @click="resolveConflict('keep_local')"
+      >
+        <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+        {{ tr('保留本机并覆盖云端') }}
+      </button>
+    </template>
+  </Modal>
+
   <Modal
     :open="dialog?.kind === 'account'"
     :title="t('backup.webdav.accountTitle')"
@@ -1927,6 +2435,23 @@ function backupTitle(item: RemoteBackup): string {
 .srow-badge.accent {
   background: var(--accent-soft);
   color: var(--accent-ink);
+}
+.sync-sub-note {
+  margin-top: 8px;
+}
+.sync-passphrase-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.tag.warn {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+.tag.bad {
+  background: var(--bad-soft);
+  color: var(--bad-ink);
 }
 @media (max-width: 560px) {
   .backup-grid {

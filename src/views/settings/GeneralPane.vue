@@ -67,6 +67,15 @@ function confirmDisableCustomNodesAction() {
   confirmDisableCustomNodes.value = false
   void store.setCustomNodesFeatureEnabled(false)
 }
+
+function queryExitIpNow() {
+  if (!store.connected.value) {
+    store.toast(t('exitIp.offline'), 'info')
+    return
+  }
+  store.go('home')
+  void store.queryExitIp({ manual: true })
+}
 </script>
 
 <template>
@@ -212,13 +221,31 @@ function confirmDisableCustomNodesAction() {
   </SettingsSection>
 
   <SettingsSection v-if="app" :title="tr('首页与统计')" data-testid="settings-network">
-    <SettingsRow :title="t('settings.exitIp.auto')" :description="t('settings.exitIp.detail')" setting="exit-ip" data-testid="auto-exit-ip-setting">
-      <Toggle
-        :model-value="app.auto_exit_ip"
-        :label="t('settings.exitIp.auto')"
-        data-testid="auto-exit-ip-toggle"
-        @update:model-value="store.setAutoExitIp"
-      />
+    <SettingsRow
+      :title="t('settings.exitIp.auto')"
+      :description="t('settings.exitIp.detail')"
+      setting="exit-ip"
+      :stacked="compact"
+      data-testid="auto-exit-ip-setting"
+    >
+      <div class="traffic-row-actions">
+        <button
+          type="button"
+          class="btn ghost sm"
+          :disabled="!store.connected.value || store.exitIpBusy.value"
+          :title="store.connected.value ? t('exitIp.query') : t('exitIp.offline')"
+          data-testid="manual-exit-ip-btn"
+          @click="queryExitIpNow"
+        >
+          <Icon name="locate" :size="14" />{{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
+        </button>
+        <Toggle
+          :model-value="app.auto_exit_ip"
+          :label="t('settings.exitIp.auto')"
+          data-testid="auto-exit-ip-toggle"
+          @update:model-value="store.setAutoExitIp"
+        />
+      </div>
     </SettingsRow>
     <SettingsRow
       :title="t('settings.traffic.title')"

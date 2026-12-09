@@ -484,4 +484,245 @@ describe('SettingsView & panes (T7)', () => {
       iosStore.stop()
     }
   })
+
+  it('shows Windows background service controls in TunPane only on Windows and supports install/repair/restart/uninstall (R4)', async () => {
+    // Non-Windows (macOS): completely hidden from TunPane and settings search.
+    const macBackend = createDemoBackend({ os: 'macos' })
+    const macStore = createStore(macBackend)
+    const macWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: macStore } },
+    })
+    try {
+      macStore.start()
+      await flushPromises()
+      await macWrapper.get('[data-testid="settings-search"]').setValue('后台服务')
+      expect(macWrapper.find('[data-result="win-service"]').exists()).toBe(false)
+      await macWrapper.get('[data-testid="clear-settings-search"]').trigger('click')
+      await macWrapper.get('[data-testid="open-proxy"]').trigger('click')
+      await flushPromises()
+      macStore.settingsTab.value = 'tun'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="win-service-row"]').exists()).toBe(false)
+    } finally {
+      macWrapper.unmount()
+      macStore.stop()
+    }
+
+    // Windows: shows service status and lifecycle buttons.
+    const winBackend = createDemoBackend({ os: 'windows', winServiceState: 'needs_repair' })
+    const repairSpy = vi.spyOn(winBackend, 'repairWinService')
+    const restartSpy = vi.spyOn(winBackend, 'restartWinService')
+    const uninstallSpy = vi.spyOn(winBackend, 'uninstallWinService')
+    const installSpy = vi.spyOn(winBackend, 'installWinService')
+    const winStore = createStore(winBackend)
+    const winWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: winStore } },
+    })
+    try {
+      winStore.start()
+      await flushPromises()
+      winStore.settingsTab.value = 'tun'
+      await flushPromises()
+
+      const row = winWrapper.get('[data-testid="win-service-row"]')
+      expect(row.attributes('data-setting')).toBe('win-service')
+      expect(row.text()).toContain('需要修复')
+      expect(winWrapper.find('[data-testid="win-service-repair-hint"]').exists()).toBe(true)
+
+      await winWrapper.get('[data-testid="win-service-repair"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(repairSpy).toHaveBeenCalledTimes(1)
+        expect(winStore.busy.winService).toBeFalsy()
+        expect(winWrapper.get('[data-testid="win-service-row"]').text()).toContain('运行中')
+      })
+
+      await winWrapper.get('[data-testid="win-service-restart"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(restartSpy).toHaveBeenCalledTimes(1)
+        expect(winStore.busy.winService).toBeFalsy()
+      })
+
+      await winWrapper.get('[data-testid="win-service-uninstall"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(uninstallSpy).toHaveBeenCalledTimes(1)
+        expect(winStore.busy.winService).toBeFalsy()
+        expect(winWrapper.get('[data-testid="win-service-row"]').text()).toContain('未安装')
+      })
+
+      await winWrapper.get('[data-testid="win-service-install"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(installSpy).toHaveBeenCalledTimes(1)
+        expect(winStore.busy.winService).toBeFalsy()
+        expect(winWrapper.get('[data-testid="win-service-row"]').text()).toContain('运行中')
+      })
+    } finally {
+      winWrapper.unmount()
+      winStore.stop()
+    }
+  })
+
+  it('supports Wi-Fi scene automation, permission prompts, iOS On-Demand info, and LAN proxy QR code modal in NetworkPane (R5, R7)', async () => {
+    // Desktop: permission denied -> request permission -> add current Wi-Fi -> toggle enabled & switch action -> LAN QR modal.
+    const backend = createDemoBackend({
+      os: 'macos',
+      wifiCurrentSsid: 'Home-5G',
+      wifiPermission: 'denied',
+    })
+    const permSpy = vi.spyOn(backend, 'requestWifiScenePermission')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+
+      // Permission denied banner + request button.
+      expect(wrapper.find('[data-testid="wifi-scene-permission"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="wifi-scene-request-permission"]').trigger('click')
+      await flushPromises()
+      expect(permSpy).toHaveBeenCalledWith(true)
+      expect(wrapper.find('[data-testid="wifi-scene-permission"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="wifi-current-ssid"]').text()).toContain('Home-5G')
+
+      // Add current Wi-Fi and another manual SSID, then enable scene & change action.
+      await wrapper.get('[data-testid="wifi-scene-add-current"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Home-5G"]').exists()).toBe(true)
+
+      await wrapper.get('[data-testid="wifi-ssid-input"]').setValue('Office-WiFi')
+      await wrapper.get('[data-testid="wifi-ssid-add"]').trigger('submit')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Office-WiFi"]').exists()).toBe(true)
+
+      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="wifi-scene-active"]').text()).toContain('Home-5G')
+
+      await wrapper.get('[data-testid="wifi-scene-action"] [data-value="disconnect"]').trigger('click')
+      await flushPromises()
+      expect(store.wifiScene.value.action).toBe('disconnect')
+
+      // Remove manual SSID.
+      await wrapper.get('[data-testid="wifi-ssid-remove"][data-ssid="Office-WiFi"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Office-WiFi"]').exists()).toBe(false)
+
+      // Enable allow_lan and open LAN proxy QR code modal.
+      await wrapper.get('[data-setting="allow-lan"] [role="switch"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="lan-qr-open"]').exists()).toBe(true)
+      })
+      await wrapper.get('[data-testid="lan-qr-open"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[data-testid="lan-qr-modal"]')).not.toBeNull()
+        expect(document.body.querySelector('[data-testid="lan-qr-svg"] svg')).not.toBeNull()
+      })
+      expect(document.body.querySelector('[data-testid="lan-qr-uri"]')?.textContent).toMatch(/^http:\/\/.+:\d+$/)
+
+      // Switch QR scheme to SOCKS5 and confirm URI updates.
+      document.body.querySelector<HTMLElement>('[data-testid="lan-qr-scheme"] [data-value="socks5"]')?.click()
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[data-testid="lan-qr-uri"]')?.textContent).toMatch(/^socks5:\/\/.+:\d+$/)
+      })
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+
+    // iOS: hides desktop/Android action toggle and displays NEOnDemandRule note.
+    const iosBackend = createDemoBackend({ os: 'ios' })
+    const iosStore = createStore(iosBackend)
+    const iosWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: iosStore } },
+    })
+    try {
+      iosStore.start()
+      await flushPromises()
+      await iosWrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      expect(iosWrapper.find('[data-testid="wifi-scene-action-row"]').exists()).toBe(false)
+      expect(iosWrapper.get('[data-testid="wifi-scene-ios-note"]').text()).toContain('NEOnDemandRule')
+    } finally {
+      iosWrapper.unmount()
+      iosStore.stop()
+    }
+  })
+
+  it('shows open/copy data directory in AboutPane and mobile exit-IP quick tool in SettingsView (R7)', async () => {
+    // Desktop AboutPane: both open-data-dir and copy-data-dir available.
+    const deskBackend = createDemoBackend({ os: 'macos' })
+    const openDirSpy = vi.spyOn(deskBackend, 'openDataDir')
+    const deskStore = createStore(deskBackend)
+    const deskWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: deskStore } },
+    })
+    try {
+      deskStore.start()
+      await flushPromises()
+      await deskWrapper.get('[data-testid="open-backup"]').trigger('click')
+      await flushPromises()
+
+      expect(deskWrapper.get('[data-testid="data-dir-row"]').attributes('data-setting')).toBe('data-dir')
+      expect(deskWrapper.find('[data-testid="data-dir-path"]').text()).toBeTruthy()
+      await deskWrapper.get('[data-testid="open-data-dir"]').trigger('click')
+      await flushPromises()
+      expect(openDirSpy).toHaveBeenCalledTimes(1)
+      expect(deskWrapper.find('[data-testid="copy-data-dir"]').exists()).toBe(true)
+    } finally {
+      deskWrapper.unmount()
+      deskStore.stop()
+    }
+
+    // Mobile SettingsView: tool-exit-ip requires connection when offline, triggers manual exitIp & navigates home when connected; AboutPane hides open-data-dir on mobile.
+    const mobileBackend = createDemoBackend({ platform: 'android' })
+    const exitIpSpy = vi.spyOn(mobileBackend, 'exitIp')
+    const mobileStore = createStore(mobileBackend)
+    const mobileWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: mobileStore } },
+    })
+    try {
+      mobileStore.start()
+      await flushPromises()
+      // Disconnected: clicking exit-ip tool shows offline toast and does not query.
+      await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
+      await flushPromises()
+      expect(exitIpSpy).not.toHaveBeenCalled()
+      expect(mobileStore.toasts.value.some((toast) => toast.text.includes('连接后'))).toBe(true)
+
+      // Connected with auto_exit_ip off: clicking exit-ip tool navigates home and triggers manual query.
+      await mobileStore.connect()
+      await flushPromises()
+      await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(exitIpSpy).toHaveBeenCalledTimes(1)
+        expect(mobileStore.exitIpManual.value).toBe(true)
+        expect(mobileStore.exitIp.value?.ip).toBeTruthy()
+      })
+      expect(mobileStore.page.value).toBe('home')
+
+      // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
+      await mobileWrapper.get('[data-testid="open-backup"]').trigger('click')
+      await flushPromises()
+      expect(mobileWrapper.find('[data-testid="open-data-dir"]').exists()).toBe(false)
+      expect(mobileWrapper.find('[data-testid="copy-data-dir"]').exists()).toBe(true)
+    } finally {
+      mobileWrapper.unmount()
+      mobileStore.stop()
+    }
+  })
 })

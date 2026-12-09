@@ -21,8 +21,8 @@ async function remoteBackups(backend: ReturnType<typeof createDemoBackend>) {
   return list
 }
 
-async function setup() {
-  const backend = createDemoBackend()
+async function setup(options?: Parameters<typeof createDemoBackend>[0]) {
+  const backend = createDemoBackend(options)
   const store = createStore(backend)
   const Harness = defineComponent({
     setup() {
@@ -664,5 +664,115 @@ describe('BackupSection', () => {
       expect(document.querySelectorAll('[data-testid="webdav-item"]')).toHaveLength(2)
     })
     expect(document.querySelector('[data-testid="webdav-error"]')).toBeNull()
+  })
+
+  it('configures WebDAV bidirectional auto-sync, interval/max cap, OS keystore passphrase, and manual trigger (R6)', async () => {
+    localStorage.clear()
+    const { backend, store } = await setup({ secretStoreAvailable: true })
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+
+    // Turn on WebDAV auto-sync.
+    await click('webdav-sync-toggle')
+    expect(store.syncStatus.value.enabled).toBe(true)
+    expect(find('[data-testid="webdav-sync-phase"]').textContent).toContain('待同步')
+
+    // Change check interval to 30 mins.
+    find('[data-testid="webdav-sync-interval"]').click()
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-option-value="30"]')?.click()
+    await vi.advanceTimersByTimeAsync(200)
+    await flushPromises()
+    expect(store.syncStatus.value.interval_mins).toBe(30)
+
+    // Change max remote copies to 15.
+    const maxInput = find<HTMLInputElement>('[data-testid="webdav-sync-max-remote"]')
+    maxInput.value = '15'
+    maxInput.dispatchEvent(new Event('input', { bubbles: true }))
+    maxInput.dispatchEvent(new Event('change', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(200)
+    await flushPromises()
+    expect(store.syncStatus.value.max_remote).toBe(15)
+
+    // Enable encrypted auto-sync and store passphrase in OS keystore without touching localStorage.
+    await click('webdav-sync-encrypt-toggle')
+    expect(store.syncStatus.value.encrypted).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-sync-passphrase-box"]')).not.toBeNull()
+
+    await type('webdav-sync-passphrase-input', 'sync-keystore-pass')
+    await click('webdav-sync-passphrase-save')
+    expect(store.syncStatus.value.passphrase_stored).toBe(true)
+    expect(JSON.stringify(localStorage)).not.toContain('sync-keystore-pass')
+
+    // Manual bidirectional sync succeeds and transitions to 已同步.
+    await click('webdav-sync-now')
+    await vi.waitFor(() => {
+      expect(find('[data-testid="webdav-sync-phase"]').textContent).toContain('已同步')
+    })
+    expect((await backend.webdavSyncStatus()).last_synced_rev).toBeGreaterThan(0)
+
+    // Clear stored passphrase cleanly.
+    await click('webdav-sync-passphrase-clear')
+    expect(store.syncStatus.value.passphrase_stored).toBe(false)
+  })
+
+  it('refuses unattended encrypted auto-sync when OS credential store is unavailable (R6)', async () => {
+    await setup({ secretStoreAvailable: false })
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await type('webdav-username', 'me')
+    await type('webdav-password', 'pw')
+    await click('webdav-test')
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
+    })
+
+    expect(find('[data-testid="webdav-sync-no-keystore"]').textContent).toContain('凭据库')
+    const toggle = find<HTMLButtonElement>('[data-testid="webdav-sync-encrypt-toggle"]')
+    expect(toggle.disabled).toBe(true)
+  })
+
+  it('pauses on WebDAV sync conflict and resolves with keep_local or use_remote modal (R6)', async () => {
+    const { backend, store } = await setup({ syncConflict: true })
+    const resolveSpy = vi.spyOn(backend, 'resolveWebdavSyncConflict')
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-sync-conflict-banner"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="webdav-sync-phase"]').textContent).toContain('存在冲突')
+
+    // Open conflict resolution modal and inspect conflict metadata.
+    await click('webdav-sync-open-conflict')
+    expect(document.querySelector('[data-testid="webdav-sync-conflict-modal"]')).not.toBeNull()
+    expect(find('[data-testid="webdav-conflict-device"]').textContent).toContain('other-device')
+    expect(find('[data-testid="webdav-conflict-rev"]').textContent).toContain('r')
+
+    // Choose use_remote: resolves conflict and returns to 已同步.
+    await click('webdav-conflict-use-remote')
+    await vi.waitFor(() => {
+      expect(resolveSpy).toHaveBeenCalledWith('use_remote', null)
+      expect(store.syncStatus.value.phase).toBe('synced')
+    })
+    expect(document.querySelector('[data-testid="webdav-sync-conflict-modal"]')).toBeNull()
+    expect(document.querySelector('[data-testid="webdav-sync-conflict-banner"]')).toBeNull()
+  })
+
+  it('resolves WebDAV sync conflict with keep_local option (R6)', async () => {
+    const { backend, store } = await setup({ syncConflict: true })
+    const resolveSpy = vi.spyOn(backend, 'resolveWebdavSyncConflict')
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-sync-conflict-banner"]')).not.toBeNull()
+    })
+    await click('webdav-sync-open-conflict')
+    await click('webdav-conflict-keep-local')
+    await vi.waitFor(() => {
+      expect(resolveSpy).toHaveBeenCalledWith('keep_local', null)
+      expect(store.syncStatus.value.phase).toBe('synced')
+    })
   })
 })

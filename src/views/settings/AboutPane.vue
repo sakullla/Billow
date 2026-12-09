@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import AppUpdateCard from '../../components/AppUpdateCard.vue'
 import BrandMark from '../../components/BrandMark.vue'
 import Icon from '../../components/Icon.vue'
+import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { REPO_LABEL, REPO_URL, openExternal } from '../../lib/links'
@@ -12,6 +13,10 @@ defineProps<{ compact?: boolean }>()
 const store = useStore()
 const app = computed(() => store.app.value)
 const product = computed(() => app.value?.edition === 'rust' ? 'Billow Rust' : 'Billow')
+const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
+const resolvedDataDir = ref<string | null>(null)
+const openingDataDir = ref(false)
+const dataDir = computed(() => app.value?.data_dir?.trim() || resolvedDataDir.value || null)
 const kernel = store.displayedKernel
 const distinctKernelVersion = computed(() => {
   const kVer = kernel.value.version?.trim()
@@ -23,6 +28,22 @@ const distinctKernelVersion = computed(() => {
 
 function openRepo() {
   openExternal(REPO_URL).catch(() => store.toast(tr('无法打开浏览器，请访问 ') + REPO_URL, 'error'))
+}
+
+async function openDataDir() {
+  if (openingDataDir.value) return
+  openingDataDir.value = true
+  try {
+    const path = await store.openDataDir()
+    if (path) resolvedDataDir.value = path
+  } finally {
+    openingDataDir.value = false
+  }
+}
+
+async function copyDataDir() {
+  if (!dataDir.value) return
+  await store.copyText(dataDir.value, tr('已复制数据目录路径'))
 }
 </script>
 
@@ -47,4 +68,53 @@ function openRepo() {
       <AppUpdateCard variant="row" hide-brand />
     </div>
   </SettingsSection>
+
+  <SettingsSection :title="tr('本地数据')">
+    <SettingsRow
+      :title="tr('数据目录')"
+      setting="data-dir"
+      :stacked="compact"
+      data-testid="data-dir-row"
+    >
+      <template #description>
+        <span v-if="dataDir" class="mono about-data-path" data-testid="data-dir-path">{{ dataDir }}</span>
+        <span v-else>{{ tr('存放订阅配置、覆写库、规则与本地快照') }}</span>
+      </template>
+      <div class="about-data-actions">
+        <button
+          v-if="!isMobile"
+          type="button"
+          class="btn sm"
+          :disabled="openingDataDir"
+          data-testid="open-data-dir"
+          @click="openDataDir"
+        >
+          <span v-if="openingDataDir" class="spinner xs" aria-hidden="true" />
+          <Icon v-else name="external" :size="14" />{{ tr('打开目录') }}
+        </button>
+        <button
+          v-if="dataDir"
+          type="button"
+          class="btn ghost sm"
+          data-testid="copy-data-dir"
+          @click="copyDataDir"
+        >
+          <Icon name="copy" :size="14" />{{ tr('复制路径') }}
+        </button>
+      </div>
+    </SettingsRow>
+  </SettingsSection>
 </template>
+
+<style scoped>
+.about-data-path {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.about-data-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+</style>

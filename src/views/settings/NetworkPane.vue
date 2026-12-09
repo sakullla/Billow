@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
+import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import SelectField from '../../components/SelectField.vue'
 import Toggle from '../../components/Toggle.vue'
@@ -10,6 +11,7 @@ import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
+import type { WifiSceneAction } from '../../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -130,6 +132,181 @@ async function copyLanAddress() {
   if (!lanAddress.value) return
   await store.copyText(`${lanAddress.value}:${lanPort.value}`, tr('已复制局域网代理地址'))
 }
+
+// ── LAN proxy QR code modal (R7): lazily loads qrEncode.ts only when opened.
+type LanQrScheme = 'http' | 'socks5'
+const LAN_QR_SCHEMES: { id: LanQrScheme; label: string }[] = [
+  { id: 'http', label: 'HTTP' },
+  { id: 'socks5', label: 'SOCKS5' },
+]
+const lanQrOpen = ref(false)
+const lanQrScheme = ref<LanQrScheme>('http')
+const lanQrSize = ref(0)
+const lanQrPath = ref('')
+const lanQrBusy = ref(false)
+const lanQrError = ref<string | null>(null)
+let lanQrSeq = 0
+
+function matrixToSvgPath(matrix: boolean[][]): string {
+  const parts: string[] = []
+  for (let y = 0; y < matrix.length; y += 1) {
+    const row = matrix[y]!
+    let x = 0
+    while (x < row.length) {
+      if (!row[x]) {
+        x += 1
+        continue
+      }
+      const start = x
+      while (x < row.length && row[x]) x += 1
+      parts.push(`M${start} ${y}h${x - start}v1h-${x - start}z`)
+    }
+  }
+  return parts.join('')
+}
+
+const lanQrUri = computed(() => {
+  if (!lanAddress.value) return ''
+  return `${lanQrScheme.value}://${lanAddress.value}:${lanPort.value}`
+})
+
+async function renderLanQr() {
+  const seq = ++lanQrSeq
+  const uri = lanQrUri.value
+  lanQrError.value = null
+  if (!lanQrOpen.value || !uri) {
+    lanQrSize.value = 0
+    lanQrPath.value = ''
+    lanQrBusy.value = false
+    return
+  }
+  lanQrBusy.value = true
+  try {
+    const { encodeQrMatrix } = await import('../../lib/qrEncode')
+    const matrix = await encodeQrMatrix(uri, { border: 2 })
+    if (seq !== lanQrSeq) return
+    lanQrSize.value = matrix.size
+    lanQrPath.value = matrixToSvgPath(matrix.data)
+  } catch (error) {
+    if (seq !== lanQrSeq) return
+    lanQrSize.value = 0
+    lanQrPath.value = ''
+    lanQrError.value = error instanceof Error ? error.message : tr('二维码生成失败')
+  } finally {
+    if (seq === lanQrSeq) lanQrBusy.value = false
+  }
+}
+
+function openLanQr() {
+  lanQrOpen.value = true
+  if (!lanAddress.value) void refreshLanAddress()
+}
+
+async function copyLanQrUri() {
+  if (!lanQrUri.value) return
+  await store.copyText(lanQrUri.value, tr('已复制局域网代理链接'))
+}
+
+watch([lanQrOpen, lanQrUri], ([open]) => {
+  if (!open) {
+    lanQrSeq += 1
+    lanQrSize.value = 0
+    lanQrPath.value = ''
+    lanQrError.value = null
+    lanQrBusy.value = false
+    return
+  }
+  void renderLanQr()
+})
+
+// ── Cross-platform Wi-Fi / SSID scene automation (R5)
+const wifi = computed(() => store.wifiScene.value)
+const wifiBusy = computed(() => Boolean(store.busy.wifiScene))
+const wifiRefreshing = ref(false)
+const ssidDraft = ref('')
+const isIosOnDemand = computed(() => store.isIos.value || wifi.value.platform_mode === 'ios_on_demand')
+
+const WIFI_ACTIONS = computed<{ id: WifiSceneAction; label: string }[]>(() => [
+  { id: 'direct', label: tr('切换直连') },
+  { id: 'disconnect', label: tr('断开连接') },
+])
+
+const wifiStatusBadge = computed(() => {
+  if (wifi.value.active) return tr('场景生效中')
+  if (wifi.value.overridden) return tr('已手动覆盖')
+  if (wifi.value.enabled) return tr('已开启')
+  return undefined
+})
+
+const wifiMasterDescription = computed(() =>
+  isIosOnDemand.value
+    ? tr('通过系统 NEOnDemandRule 按需规则，连入受信任 Wi-Fi 时自动断开 VPN，离开后自动恢复')
+    : tr('连入受信任 Wi-Fi（如旁路由 / 软路由网络）时自动切换直连或断开代理，离开后自动恢复原状态'),
+)
+
+const wifiPermissionHint = computed(() => {
+  if (wifi.value.permission === 'restricted') {
+    return tr('当前系统环境暂无法探测 Wi-Fi 名称（如缺少 nmcli / iwgetid），Wi-Fi 场景将保持待命')
+  }
+  if (store.isMac.value) {
+    return tr('macOS 14+ 需要为 Billow 开启定位权限才能读取当前 Wi-Fi 名称（SSID），授权前不会误判切换')
+  }
+  if (store.isAndroid.value) {
+    return tr('读取当前 Wi-Fi 名称（SSID）需要定位权限，仅在开启 Wi-Fi 场景自动化时按需申请')
+  }
+  return tr('缺少读取 Wi-Fi 名称（SSID）的权限，授权前保持当前代理状态不变')
+})
+
+const currentSsidTrusted = computed(() => {
+  const ssid = wifi.value.current_ssid
+  return Boolean(ssid && wifi.value.trusted_ssids.includes(ssid))
+})
+
+async function refreshWifiScene() {
+  if (wifiRefreshing.value) return
+  wifiRefreshing.value = true
+  try {
+    await store.refreshWifiSceneStatus()
+  } finally {
+    wifiRefreshing.value = false
+  }
+}
+
+async function saveWifi(patch: Partial<{ enabled: boolean; trusted_ssids: string[]; action: WifiSceneAction }>) {
+  await store.saveWifiSceneSettings({
+    enabled: patch.enabled ?? wifi.value.enabled,
+    trusted_ssids: patch.trusted_ssids ?? wifi.value.trusted_ssids,
+    action: patch.action ?? wifi.value.action,
+  })
+}
+
+function addTrustedSsid(raw: string) {
+  const cleaned = raw.trim()
+  if (!cleaned) return
+  if (wifi.value.trusted_ssids.includes(cleaned)) {
+    ssidDraft.value = ''
+    return
+  }
+  ssidDraft.value = ''
+  void saveWifi({ trusted_ssids: [...wifi.value.trusted_ssids, cleaned] })
+}
+
+function removeTrustedSsid(ssid: string) {
+  void saveWifi({ trusted_ssids: wifi.value.trusted_ssids.filter((item) => item !== ssid) })
+}
+
+function addCurrentWifiSsid() {
+  if (!wifi.value.current_ssid || currentSsidTrusted.value) return
+  addTrustedSsid(wifi.value.current_ssid)
+}
+
+function requestWifiPermission() {
+  void store.requestWifiScenePermission(!store.isAndroid.value)
+}
+
+onMounted(() => {
+  void refreshWifiScene()
+})
 
 function splitAuth(entry: string | undefined): [string, string] {
   if (!entry) return ['', '']
@@ -429,6 +606,13 @@ void props
               data-testid="lan-refresh"
               @click="refreshLanAddress"
             ><Icon name="refresh" :size="12" />{{ tr('刷新地址') }}</button>
+            <button
+              type="button"
+              class="copy-chip lan-qr-btn"
+              :title="tr('扫码配置局域网代理')"
+              data-testid="lan-qr-open"
+              @click="openLanQr"
+            ><Icon name="grid" :size="12" />{{ tr('扫码配置') }}</button>
             <span v-for="extra in lanExtraPorts" :key="extra.label" class="copy-chip static mono" data-testid="lan-extra-address">
               {{ extra.label }} {{ lanAddress ?? tr('本机局域网 IP') }}:{{ extra.port }}
             </span>
@@ -466,6 +650,169 @@ void props
         @open="openLan"
       />
     </template>
+  </SettingsSection>
+
+  <SettingsSection :title="tr('Wi-Fi 场景自动化')" data-testid="wifi-scene-section">
+    <SettingsRow
+      :title="tr('启用 Wi-Fi 场景自动化')"
+      :description="wifiMasterDescription"
+      :badge="wifiStatusBadge"
+      setting="wifi-scene"
+      data-testid="wifi-scene-row"
+    >
+      <Toggle
+        :model-value="wifi.enabled"
+        :busy="wifiBusy"
+        :label="tr('启用 Wi-Fi 场景自动化')"
+        data-testid="wifi-scene-toggle"
+        @update:model-value="(on) => saveWifi({ enabled: on })"
+      />
+    </SettingsRow>
+
+    <SettingsRow
+      v-if="!isIosOnDemand"
+      :title="tr('接入受信任 Wi-Fi 时的动作')"
+      :description="wifi.action === 'direct' ? tr('自动切换为直连模式，保持内核运行') : tr('自动断开代理连接，离开后自动恢复')"
+      :stacked="compact"
+      data-testid="wifi-scene-action-row"
+    >
+      <Segmented
+        :model-value="wifi.action"
+        :options="WIFI_ACTIONS"
+        size="sm"
+        :disabled="wifiBusy"
+        :label="tr('接入受信任 Wi-Fi 时的动作')"
+        data-testid="wifi-scene-action"
+        @update:model-value="(action) => saveWifi({ action })"
+      />
+    </SettingsRow>
+    <div v-else class="srow srow-info wifi-scene-info-row" data-testid="wifi-scene-ios-note">
+      <p class="wifi-scene-note muted small">
+        <Icon name="info" :size="14" />
+        <span>{{ tr('iOS 使用系统按需连接（NEOnDemandRule）：连入受信任 Wi-Fi 时自动断开 VPN，离开后自动重连；在应用内手动断开时会暂停按需规则，避免系统自动拉起。') }}</span>
+      </p>
+    </div>
+
+    <div
+      v-if="!isIosOnDemand && (wifi.permission === 'denied' || wifi.permission === 'restricted')"
+      class="srow srow-info wifi-scene-info-row"
+      data-testid="wifi-scene-permission"
+    >
+      <div class="wifi-perm-banner">
+        <p class="wifi-scene-note warn small grow">
+          <Icon name="alert" :size="14" />
+          <span>{{ wifiPermissionHint }}</span>
+        </p>
+        <button
+          v-if="wifi.permission === 'denied'"
+          type="button"
+          class="btn sm"
+          :disabled="Boolean(store.busy.wifiScenePermission)"
+          data-testid="wifi-scene-request-permission"
+          @click="requestWifiPermission"
+        >
+          <span v-if="store.busy.wifiScenePermission" class="spinner xs" aria-hidden="true" />
+          <Icon v-else name="shield" :size="14" />
+          {{ store.isAndroid.value ? tr('申请定位权限') : tr('打开权限设置') }}
+        </button>
+      </div>
+    </div>
+
+    <div class="srow srow-form wifi-ssid-block" data-testid="wifi-scene-ssids">
+      <div class="wifi-current-bar">
+        <span class="small wifi-current-label" data-testid="wifi-current-ssid">
+          <template v-if="wifi.current_ssid">
+            {{ tr('当前 Wi-Fi：') }}<strong class="mono">{{ wifi.current_ssid }}</strong>
+          </template>
+          <template v-else-if="isIosOnDemand">
+            {{ tr('受信任 Wi-Fi 名称（区分大小写）') }}
+          </template>
+          <template v-else>
+            <span class="muted">{{ tr('当前未检测到 Wi-Fi 名称') }}</span>
+          </template>
+        </span>
+        <div class="wifi-current-actions">
+          <button
+            v-if="wifi.current_ssid"
+            type="button"
+            class="btn sm"
+            :disabled="currentSsidTrusted || wifiBusy"
+            data-testid="wifi-scene-add-current"
+            @click="addCurrentWifiSsid"
+          >
+            <Icon :name="currentSsidTrusted ? 'check' : 'plus'" :size="13" />
+            {{ currentSsidTrusted ? tr('已在列表中') : tr('添加当前 Wi-Fi') }}
+          </button>
+          <button
+            v-if="!isIosOnDemand"
+            type="button"
+            class="icon-btn sm"
+            :disabled="wifiRefreshing || wifiBusy"
+            :title="tr('刷新当前 Wi-Fi')"
+            :aria-label="tr('刷新当前 Wi-Fi')"
+            data-testid="wifi-scene-refresh"
+            @click="refreshWifiScene"
+          >
+            <Icon name="refresh" :size="14" :class="{ spin: wifiRefreshing }" />
+          </button>
+        </div>
+      </div>
+
+      <form class="wifi-ssid-form" @submit.prevent="addTrustedSsid(ssidDraft)">
+        <input
+          v-model="ssidDraft"
+          class="input sm grow"
+          spellcheck="false"
+          autocomplete="off"
+          :placeholder="tr('输入受信任 Wi-Fi 名称（SSID），按回车添加')"
+          :aria-label="tr('受信任 Wi-Fi 名称')"
+          data-testid="wifi-ssid-input"
+        />
+        <button
+          type="submit"
+          class="btn sm"
+          :disabled="!ssidDraft.trim() || wifiBusy"
+          data-testid="wifi-ssid-add"
+        >
+          <Icon name="plus" :size="14" />{{ tr('添加') }}
+        </button>
+      </form>
+
+      <div v-if="wifi.trusted_ssids.length" class="wifi-ssid-chips" data-testid="wifi-ssid-list">
+        <span
+          v-for="ssid in wifi.trusted_ssids"
+          :key="ssid"
+          class="wifi-ssid-chip"
+          :class="{ active: wifi.active_ssid === ssid }"
+          data-testid="wifi-ssid-item"
+          :data-ssid="ssid"
+        >
+          <span class="mono">{{ ssid }}</span>
+          <button
+            type="button"
+            class="icon-btn xs"
+            :disabled="wifiBusy"
+            :title="tr('移除')"
+            :aria-label="tr('移除 {0}', { 0: ssid })"
+            data-testid="wifi-ssid-remove"
+            :data-ssid="ssid"
+            @click="removeTrustedSsid(ssid)"
+          >
+            <Icon name="x" :size="12" />
+          </button>
+        </span>
+      </div>
+      <p v-else class="muted small" data-testid="wifi-ssid-empty">{{ tr('尚未添加受信任 Wi-Fi') }}</p>
+
+      <p v-if="wifi.active && wifi.active_ssid" class="wifi-scene-note ok small" data-testid="wifi-scene-active">
+        <Icon name="check" :size="13" />
+        <span>{{ tr('已连入受信任 Wi-Fi「{0}」，场景规则生效中', { 0: wifi.active_ssid }) }}</span>
+      </p>
+      <p v-else-if="wifi.overridden" class="wifi-scene-note muted small" data-testid="wifi-scene-overridden">
+        <Icon name="info" :size="13" />
+        <span>{{ tr('检测到手动操作，当前 Wi-Fi 停留期间不再自动覆盖代理状态') }}</span>
+      </p>
+    </div>
   </SettingsSection>
 
   <SettingsSection :title="tr('连接')">
@@ -631,4 +978,230 @@ void props
       </p>
     </div>
   </EditorDialog>
+
+  <Modal
+    :open="lanQrOpen"
+    :title="tr('局域网代理扫码配置')"
+    :subtitle="tr('同一局域网或热点下的其他设备可扫码快速填入代理地址')"
+    @close="lanQrOpen = false"
+  >
+    <div class="lan-qr-body" data-testid="lan-qr-modal">
+      <div class="lan-qr-scheme">
+        <Segmented
+          v-model="lanQrScheme"
+          :options="LAN_QR_SCHEMES"
+          size="sm"
+          :label="tr('代理协议')"
+          data-testid="lan-qr-scheme"
+        />
+      </div>
+
+      <div v-if="!lanAddress" class="lan-qr-empty" data-testid="lan-qr-no-address">
+        <p class="muted small">{{ tr('暂未获取到本机局域网 IP，请确认已连入 Wi-Fi 或开启热点后刷新。') }}</p>
+        <button type="button" class="btn sm" :disabled="lanRefreshing" @click="refreshLanAddress">
+          <Icon name="refresh" :size="14" :class="{ spin: lanRefreshing }" />{{ tr('刷新地址') }}
+        </button>
+      </div>
+      <div v-else-if="lanQrError" class="field-error small" role="alert" data-testid="lan-qr-error">
+        <Icon name="alert" :size="14" /><span>{{ lanQrError }}</span>
+      </div>
+      <div v-else class="lan-qr-stage">
+        <div class="lan-qr-frame" data-testid="lan-qr-svg">
+          <span v-if="lanQrBusy" class="spinner sm" aria-hidden="true" />
+          <svg
+            v-else-if="lanQrSize > 0 && lanQrPath"
+            class="lan-qr-code"
+            :viewBox="`0 0 ${lanQrSize} ${lanQrSize}`"
+            shape-rendering="crispEdges"
+            role="img"
+            :aria-label="lanQrUri"
+          >
+            <rect width="100%" height="100%" fill="#ffffff" />
+            <path :d="lanQrPath" fill="#000000" />
+          </svg>
+        </div>
+        <div class="lan-qr-uri-row">
+          <code class="mono small lan-qr-uri" data-testid="lan-qr-uri">{{ lanQrUri }}</code>
+          <button
+            type="button"
+            class="btn sm"
+            data-testid="lan-qr-copy"
+            @click="copyLanQrUri"
+          >
+            <Icon name="copy" :size="13" />{{ tr('复制') }}
+          </button>
+        </div>
+        <dl class="lan-qr-params small">
+          <div>
+            <dt>{{ tr('服务器') }}</dt>
+            <dd class="mono">{{ lanAddress }}</dd>
+          </div>
+          <div>
+            <dt>{{ tr('端口') }}</dt>
+            <dd class="mono">{{ lanPort }}</dd>
+          </div>
+          <div>
+            <dt>{{ tr('协议') }}</dt>
+            <dd class="mono">{{ lanQrScheme.toUpperCase() }}</dd>
+          </div>
+        </dl>
+        <p v-if="settings.lan_auth.length" class="wifi-scene-note muted small" data-testid="lan-qr-auth-note">
+          <Icon name="lock" :size="13" /><span>{{ tr('已开启局域网访问认证，其他设备连接时请同时填写用户名与密码。') }}</span>
+        </p>
+      </div>
+    </div>
+    <template #footer>
+      <button type="button" class="btn primary" @click="lanQrOpen = false">{{ tr('完成') }}</button>
+    </template>
+  </Modal>
 </template>
+
+<style scoped>
+.wifi-scene-info-row {
+  padding-top: 8px;
+  padding-bottom: 10px;
+}
+.wifi-perm-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  width: 100%;
+}
+.wifi-scene-note {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+}
+.wifi-scene-note > svg {
+  flex: none;
+  margin-top: 2px;
+}
+.wifi-scene-note.ok {
+  color: var(--good-ink);
+}
+.wifi-scene-note.warn {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+.wifi-ssid-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wifi-current-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wifi-current-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wifi-ssid-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wifi-ssid-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wifi-ssid-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px 3px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+.wifi-ssid-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.lan-qr-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.lan-qr-scheme {
+  display: flex;
+  justify-content: center;
+}
+.lan-qr-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 8px;
+  text-align: center;
+}
+.lan-qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.lan-qr-frame {
+  display: grid;
+  place-items: center;
+  width: 212px;
+  height: 212px;
+  padding: 10px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+}
+.lan-qr-code {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.lan-qr-uri-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  border: 1px solid var(--border);
+}
+.lan-qr-uri {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.lan-qr-params {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+}
+.lan-qr-params dt {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+.lan-qr-params dd {
+  margin: 2px 0 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+</style>

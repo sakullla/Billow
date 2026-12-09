@@ -106,6 +106,23 @@ function openTrafficStatsTool() {
   store.openTrafficStats()
 }
 
+const exitIpToolSummary = computed(() => {
+  if (!snap.value.connected) return tr('连接后可用')
+  if (store.exitIpBusy.value) return tr('查询中…')
+  if (store.exitIp.value?.ip) return store.exitIp.value.ip
+  return tr('按需检测出口')
+})
+
+function openExitIpTool() {
+  if (store.isIos.value) haptic('light')
+  if (!snap.value.connected) {
+    store.toast(tr('连接后才能查询出口 IP'), 'info')
+    return
+  }
+  store.go('home')
+  void store.queryExitIp({ manual: true })
+}
+
 function toggleSubSearch() {
   if (subSearchOpen.value) {
     subSearchOpen.value = false
@@ -489,6 +506,11 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
             <span class="tool-icon green"><Icon name="activity" /></span>
             <strong>{{ tr('流量统计') }}</strong>
             <span class="muted small">{{ tr('历史用量与趋势') }}</span>
+          </button>
+          <button type="button" class="tool-tile" data-tool="exit-ip" data-testid="tool-exit-ip" @click="openExitIpTool">
+            <span class="tool-icon blue"><Icon name="locate" /></span>
+            <strong>{{ tr('出口 IP') }}</strong>
+            <span class="muted small">{{ exitIpToolSummary }}</span>
           </button>
         </nav>
 

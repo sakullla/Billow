@@ -169,6 +169,77 @@ async function resetTun() {
   await save({ tun: defaultTun() }, tr('已恢复默认设置'))
 }
 
+// ── Windows optional background service mode (R4)
+const showWinService = computed(() => store.isWindows.value && !store.snapshot.value.packet_tunnel)
+const winServiceStatus = computed(() => store.winService.value)
+const winServiceChecking = ref(false)
+const winServiceBusy = computed(() => Boolean(store.busy.winService))
+
+async function refreshWinService() {
+  if (!showWinService.value || winServiceChecking.value) return
+  winServiceChecking.value = true
+  try {
+    await store.refreshWinServiceStatus()
+  } finally {
+    winServiceChecking.value = false
+  }
+}
+
+const winServiceBadge = computed(() => {
+  const state = winServiceStatus.value?.state
+  if (!state) return undefined
+  switch (state) {
+    case 'running':
+      return tr('运行中')
+    case 'stopped':
+      return tr('已停止')
+    case 'needs_repair':
+      return tr('需要修复')
+    case 'not_installed':
+      return tr('未安装')
+    default:
+      return tr('不支持')
+  }
+})
+
+const winServiceDescription = computed(() => {
+  const status = winServiceStatus.value
+  if (!status) {
+    return tr('安装 Windows 系统服务托管内核，开启 TUN 免反复 UAC 弹窗；未安装时自动回退 UAC 提权')
+  }
+  if (status.detail) return tr(status.detail)
+  switch (status.state) {
+    case 'running':
+      return tr('已由 {0} 后台托管内核，开启 TUN 免反复 UAC 弹窗', { 0: status.service_name })
+    case 'stopped':
+      return tr('后台服务已安装但未运行，可点击重启恢复免 UAC 托管')
+    case 'needs_repair':
+      return tr('后台服务版本与当前主程序不一致，建议点击修复服务')
+    case 'not_installed':
+      return tr('安装 Windows 系统服务托管内核，开启 TUN 免反复 UAC 弹窗；未安装时自动回退 UAC 提权')
+    default:
+      return tr('仅 Windows 平台支持后台服务模式')
+  }
+})
+
+const winServiceMeta = computed(() => {
+  const status = winServiceStatus.value
+  if (!status || status.state === 'not_installed' || status.state === 'unsupported') return null
+  const parts: string[] = [status.service_name]
+  if (status.installed_version) {
+    parts.push(`v${status.installed_version}`)
+  }
+  if (status.active_kernel_pid != null) {
+    parts.push(`PID ${status.active_kernel_pid}`)
+  }
+  return parts.join(' · ')
+})
+
+const winServiceInstalled = computed(() => {
+  const state = winServiceStatus.value?.state
+  return state === 'running' || state === 'stopped' || state === 'needs_repair'
+})
+
 // ── Linux TUN permissions & graphical pkexec elevation (R4)
 const linuxStatus = ref<LinuxTunStatus | null>(null)
 const linuxChecking = ref(false)
@@ -227,8 +298,19 @@ const tunDeniedHint = computed(() => {
 })
 
 onMounted(() => {
+  if (showWinService.value) void refreshWinService()
   if (showLinuxAuth.value) void refreshLinuxTunStatus()
 })
+
+watch(
+  () => [showWinService.value, snap.value.engine] as const,
+  ([visible], [wasVisible, prevEngine]) => {
+    if (!visible) return
+    if (!wasVisible || snap.value.engine !== prevEngine) {
+      void refreshWinService()
+    }
+  },
+)
 
 watch(
   () => [showLinuxAuth.value, snap.value.engine, snap.value.failure_hint, snap.value.failure] as const,
@@ -250,6 +332,97 @@ watch(
       <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master" :class="{ on: snap.tun }">
         <template #description>{{ statusText }}</template>
         <Toggle :model-value="snap.tun" :busy="store.busy.tun" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
+      </SettingsRow>
+      <SettingsRow
+        v-if="showWinService"
+        :title="tr('后台服务模式')"
+        :description="winServiceDescription"
+        :badge="winServiceBadge"
+        setting="win-service"
+        :stacked="compact"
+        data-testid="win-service-row"
+      >
+        <template #below>
+          <p
+            v-if="winServiceStatus?.state === 'needs_repair'"
+            class="field-error small linux-tun-note"
+            role="alert"
+            data-testid="win-service-repair-hint"
+          >
+            <Icon name="alert" :size="13" />
+            <span>{{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}</span>
+          </p>
+          <p v-if="winServiceMeta" class="muted small mono win-service-meta" data-testid="win-service-meta">
+            {{ winServiceMeta }}
+          </p>
+        </template>
+        <div class="linux-tun-actions" data-testid="win-service-actions">
+          <button
+            v-if="!winServiceInstalled"
+            type="button"
+            class="btn primary sm"
+            :disabled="winServiceBusy || winServiceChecking"
+            data-testid="win-service-install"
+            @click="store.installWinService()"
+          >
+            <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="shield" :size="14" />{{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
+          </button>
+          <template v-else>
+            <button
+              v-if="winServiceStatus?.state === 'needs_repair'"
+              type="button"
+              class="btn primary sm"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-repair"
+              @click="store.repairWinService()"
+            >
+              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="shield" :size="14" />{{ tr('修复服务') }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn sm"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-restart"
+              @click="store.restartWinService()"
+            >
+              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
+            </button>
+            <button
+              v-if="winServiceStatus?.state !== 'needs_repair'"
+              type="button"
+              class="btn ghost sm"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-repair"
+              @click="store.repairWinService()"
+            >
+              {{ tr('修复') }}
+            </button>
+            <button
+              type="button"
+              class="btn ghost sm danger-text"
+              :disabled="winServiceBusy || winServiceChecking"
+              data-testid="win-service-uninstall"
+              @click="store.uninstallWinService()"
+            >
+              <Icon name="trash" :size="14" />{{ tr('卸载') }}
+            </button>
+          </template>
+          <button
+            type="button"
+            class="icon-btn sm"
+            :disabled="winServiceChecking || winServiceBusy"
+            :title="tr('刷新状态')"
+            :aria-label="tr('刷新状态')"
+            data-testid="win-service-refresh"
+            @click="refreshWinService"
+          >
+            <Icon name="refresh" :size="14" :class="{ spin: winServiceChecking }" />
+          </button>
+        </div>
       </SettingsRow>
       <SettingsRow
         v-if="showLinuxAuth"
@@ -480,6 +653,10 @@ watch(
   background: var(--sunken);
   border: 1px solid var(--border);
   overflow-wrap: anywhere;
+  user-select: text;
+}
+.win-service-meta {
+  margin-top: 6px;
   user-select: text;
 }
 </style>
