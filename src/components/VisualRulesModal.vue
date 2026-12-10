@@ -13,6 +13,7 @@ import {
   type VisualRuleType,
 } from '../lib/types'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
@@ -53,6 +54,9 @@ const discardOpen = ref(false)
 const formError = ref<string | null>(null)
 const formErrorField = ref<'value' | 'policy' | 'general' | null>(null)
 const editingRuleId = ref<string | null>(null)
+const formOpen = ref(false)
+const presetsOpen = ref(false)
+const openRuleMenuId = ref<string | null>(null)
 
 // Form state
 const formScope = ref<'global' | 'profile'>('global')
@@ -330,8 +334,7 @@ const isDirty = computed(
   () =>
     props.open &&
     (currentDraftSignature.value !== initialSnapshot.value ||
-      Boolean(formValue.value.trim()) ||
-      editingRuleId.value !== null),
+      (formOpen.value && (Boolean(formValue.value.trim()) || editingRuleId.value !== null))),
 )
 
 const visibleRules = computed(() =>
@@ -422,6 +425,7 @@ watch(
     if (!open) {
       ++previewSeq
       discardOpen.value = false
+      openRuleMenuId.value = null
       draggingRuleId.value = null
       dragOverRuleId.value = null
       return
@@ -433,6 +437,9 @@ watch(
     }))
     initialSnapshot.value = serializeRules(draftRules.value)
     scopeFilter.value = 'all'
+    formOpen.value = false
+    presetsOpen.value = false
+    openRuleMenuId.value = null
     previewOpen.value = false
     previewData.value = null
     previewSignature.value = null
@@ -457,6 +464,26 @@ function buildScope(): VisualRuleScope {
     if (pid) return { kind: 'profile', profile_id: pid }
   }
   return { kind: 'global' }
+}
+
+function openNewRuleForm() {
+  openRuleMenuId.value = null
+  if (formOpen.value && editingRuleId.value === null) {
+    closeRuleForm()
+    return
+  }
+  resetForm()
+  formOpen.value = true
+}
+
+function closeRuleForm() {
+  resetForm()
+  formOpen.value = false
+}
+
+function togglePresets() {
+  openRuleMenuId.value = null
+  presetsOpen.value = !presetsOpen.value
 }
 
 function submitRuleForm() {
@@ -488,12 +515,14 @@ function submitRuleForm() {
     draftRules.value = [candidate, ...draftRules.value]
   }
   resetForm()
+  formOpen.value = false
   if (previewOpen.value) void runPreview()
 }
 
 function startEditRule(ruleId: string) {
   const target = draftRules.value.find((r) => r.id === ruleId)
   if (!target) return
+  openRuleMenuId.value = null
   formError.value = null
   formErrorField.value = null
   editingRuleId.value = target.id
@@ -510,6 +539,7 @@ function startEditRule(ruleId: string) {
   formPolicyManual.value = false
   formNoResolve.value = target.no_resolve
   formNote.value = target.note
+  formOpen.value = true
 }
 
 function toggleRuleEnabled(ruleId: string, enabled: boolean) {
@@ -529,9 +559,47 @@ function toggleRuleEnabled(ruleId: string, enabled: boolean) {
 }
 
 function removeRule(ruleId: string) {
-  if (editingRuleId.value === ruleId) resetForm()
+  openRuleMenuId.value = null
+  if (editingRuleId.value === ruleId) closeRuleForm()
   draftRules.value = draftRules.value.filter((r) => r.id !== ruleId)
   if (previewOpen.value) void runPreview()
+}
+
+function ruleMenuItems(index: number): MenuItem[] {
+  const items: MenuItem[] = []
+  if (canReorderVisible.value) {
+    items.push(
+      {
+        id: 'up',
+        label: tr('上移'),
+        icon: 'up',
+        disabled: index === 0,
+        testId: `visual-rule-up-${index}`,
+      },
+      {
+        id: 'down',
+        label: tr('下移'),
+        icon: 'down',
+        disabled: index === draftRules.value.length - 1,
+        testId: `visual-rule-down-${index}`,
+      },
+    )
+  }
+  items.push({
+    id: 'delete',
+    label: tr('删除'),
+    icon: 'trash',
+    danger: true,
+    testId: `visual-rule-delete-${index}`,
+  })
+  return items
+}
+
+function onRuleMenuSelect(rule: VisualRule, index: number, menuItem: MenuItem) {
+  openRuleMenuId.value = null
+  if (menuItem.id === 'up') moveRule(index, -1)
+  else if (menuItem.id === 'down') moveRule(index, 1)
+  else if (menuItem.id === 'delete') removeRule(rule.id)
 }
 
 function moveRule(index: number, delta: -1 | 1) {
@@ -734,7 +802,7 @@ async function saveAll() {
   formError.value = null
   formErrorField.value = null
 
-  if (formValue.value.trim()) {
+  if (formOpen.value && formValue.value.trim()) {
     submitRuleForm()
     if (formError.value) return
   }
@@ -778,9 +846,69 @@ async function saveAll() {
         </span>
       </div>
 
-      <!-- Quick Presets -->
-      <section class="vr-presets">
-        <span class="small muted">{{ tr('常用模板') }}</span>
+      <!-- Primary Toolbar -->
+      <div class="vr-list-toolbar" data-testid="visual-rules-toolbar">
+        <Segmented
+          v-model="scopeFilter"
+          :options="SCOPE_FILTER_OPTIONS"
+          size="sm"
+          :label="tr('按作用域筛选')"
+          data-testid="visual-rules-scope-filter"
+        />
+        <span class="grow" />
+        <div class="vr-toolbar-actions">
+          <button
+            type="button"
+            class="btn ghost sm"
+            :class="{ active: presetsOpen }"
+            :aria-expanded="presetsOpen"
+            data-testid="visual-rules-presets-toggle"
+            @click="togglePresets"
+          >
+            <Icon name="sparkles" :size="14" />
+            {{ tr('常用模板') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :class="{ active: previewOpen }"
+            data-testid="visual-rules-preview-toggle"
+            @click="togglePreview"
+          >
+            <Icon name="code" :size="14" />
+            {{ previewOpen ? tr('收起预览') : tr('预览规则') }}
+          </button>
+          <button
+            type="button"
+            class="btn primary sm"
+            :aria-expanded="formOpen"
+            data-testid="visual-rules-add-toggle"
+            @click="openNewRuleForm"
+          >
+            <Icon name="plus" :size="14" />
+            {{ tr('添加规则') }}
+          </button>
+        </div>
+      </div>
+
+      <p v-if="!formOpen && formError" class="field-error small" role="alert" data-testid="visual-rule-error">
+        <Icon name="alert" :size="13" />
+        <span>{{ formError }}</span>
+      </p>
+
+      <!-- On-demand Quick Presets -->
+      <section v-if="presetsOpen" class="vr-presets" data-testid="visual-rules-presets-panel">
+        <div class="vr-presets-head">
+          <strong class="small">{{ tr('常用模板') }}</strong>
+          <button
+            type="button"
+            class="icon-btn xs"
+            :aria-label="tr('关闭')"
+            @click="presetsOpen = false"
+          >
+            <Icon name="x" :size="13" />
+          </button>
+        </div>
         <div class="vr-preset-chips">
           <button
             v-for="tpl in QUICK_TEMPLATES"
@@ -795,8 +923,8 @@ async function saveAll() {
         </div>
       </section>
 
-      <!-- Add / Edit Form -->
-      <form class="vr-form-card stack-sm" novalidate data-testid="visual-rule-form" @submit.prevent="submitRuleForm">
+      <!-- On-demand Add / Edit Form -->
+      <form v-if="formOpen" class="vr-form-card stack-sm" novalidate data-testid="visual-rule-form" @submit.prevent="submitRuleForm">
         <div class="vr-form-head">
           <strong class="small">{{ editingRuleId !== null ? tr('编辑分流规则') : tr('添加分流规则') }}</strong>
           <Segmented
@@ -893,13 +1021,12 @@ async function saveAll() {
           </div>
           <div class="vr-form-submit-row">
             <button
-              v-if="editingRuleId !== null"
               type="button"
               class="btn ghost sm"
               data-testid="visual-rule-cancel-edit"
-              @click="resetForm"
+              @click="closeRuleForm"
             >
-              {{ tr('取消编辑') }}
+              {{ editingRuleId !== null ? tr('取消编辑') : tr('取消') }}
             </button>
             <button
               type="submit"
@@ -927,31 +1054,29 @@ async function saveAll() {
         </p>
       </form>
 
-      <!-- Rules List Toolbar -->
-      <div class="vr-list-toolbar">
-        <Segmented
-          v-model="scopeFilter"
-          :options="SCOPE_FILTER_OPTIONS"
-          size="sm"
-          :label="tr('按作用域筛选')"
-          data-testid="visual-rules-scope-filter"
-        />
-        <span class="grow" />
-        <button
-          type="button"
-          class="btn ghost sm"
-          :class="{ active: previewOpen }"
-          data-testid="visual-rules-preview-toggle"
-          @click="togglePreview"
-        >
-          <Icon name="code" :size="14" />
-          {{ previewOpen ? tr('收起预览') : tr('预览标准规则') }}
-        </button>
-      </div>
-
       <!-- Rules List -->
-      <div v-if="!visibleRules.length" class="vr-empty muted small" data-testid="visual-rules-empty">
-        {{ tr('还没有可视化分流规则，可在上方填写或点击常用模板快速添加。') }}
+      <div v-if="!visibleRules.length" class="vr-empty" data-testid="visual-rules-empty">
+        <Icon name="route" :size="22" class="muted" />
+        <strong>{{ tr('还没有可视化分流规则') }}</strong>
+        <p class="muted small">{{ tr('按需添加自定义规则，或从常用模板快速导入。') }}</p>
+        <div v-if="!formOpen && !presetsOpen" class="vr-empty-actions">
+          <button
+            type="button"
+            class="btn primary sm"
+            data-testid="visual-rules-empty-add"
+            @click="openNewRuleForm"
+          >
+            <Icon name="plus" :size="14" />{{ tr('添加规则') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="visual-rules-empty-presets"
+            @click="presetsOpen = true"
+          >
+            <Icon name="sparkles" :size="14" />{{ tr('常用模板') }}
+          </button>
+        </div>
       </div>
 
       <ul v-else class="vr-list" data-testid="visual-rules-list">
@@ -1002,30 +1127,6 @@ async function saveAll() {
           </div>
 
           <div class="vr-row-actions">
-            <button
-              v-if="canReorderVisible"
-              type="button"
-              class="icon-btn xs"
-              :disabled="index === 0"
-              :aria-label="tr('上移规则')"
-              :title="tr('上移')"
-              :data-testid="`visual-rule-up-${index}`"
-              @click="moveRule(index, -1)"
-            >
-              <Icon name="up" :size="12" />
-            </button>
-            <button
-              v-if="canReorderVisible"
-              type="button"
-              class="icon-btn xs"
-              :disabled="index === draftRules.length - 1"
-              :aria-label="tr('下移规则')"
-              :title="tr('下移')"
-              :data-testid="`visual-rule-down-${index}`"
-              @click="moveRule(index, 1)"
-            >
-              <Icon name="down" :size="12" />
-            </button>
             <Toggle
               :model-value="rule.enabled"
               :label="formatVisualRuleLine(rule)"
@@ -1042,16 +1143,27 @@ async function saveAll() {
             >
               <Icon name="edit" :size="14" />
             </button>
-            <button
-              type="button"
-              class="icon-btn sm danger"
-              :title="tr('删除')"
-              :aria-label="tr('删除规则')"
-              :data-testid="`visual-rule-delete-${index}`"
-              @click="removeRule(rule.id)"
-            >
-              <Icon name="trash" :size="14" />
-            </button>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class="icon-btn sm menu-trigger"
+                :aria-label="tr('更多操作')"
+                :title="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="openRuleMenuId === rule.id"
+                :data-testid="`visual-rule-more-${index}`"
+                @click="openRuleMenuId = openRuleMenuId === rule.id ? null : rule.id"
+              >
+                <Icon name="more" :size="14" />
+              </button>
+              <Menu
+                :open="openRuleMenuId === rule.id"
+                :items="ruleMenuItems(index)"
+                :label="tr('更多操作')"
+                @select="(menuItem) => onRuleMenuSelect(rule, index, menuItem)"
+                @close="openRuleMenuId = null"
+              />
+            </div>
           </div>
         </li>
       </ul>
@@ -1124,14 +1236,31 @@ async function saveAll() {
 
 .vr-presets {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+}
+
+.vr-presets-head {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
 }
 
 .vr-preset-chips {
   display: flex;
   flex-wrap: wrap;
+  gap: 6px;
+}
+
+.vr-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 
@@ -1191,11 +1320,23 @@ async function saveAll() {
 }
 
 .vr-empty {
-  padding: 20px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 26px 16px;
   text-align: center;
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-card);
   border: 1px dashed var(--border);
   background: var(--sunken);
+}
+
+.vr-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 6px;
 }
 
 .vr-list {
@@ -1208,6 +1349,7 @@ async function saveAll() {
 }
 
 .vr-row {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1217,6 +1359,10 @@ async function saveAll() {
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
   background: var(--surface);
+}
+
+.vr-row:has(.menu) {
+  z-index: 20;
 }
 
 .vr-row[draggable="true"] {

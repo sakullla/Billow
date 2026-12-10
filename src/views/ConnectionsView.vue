@@ -5,7 +5,7 @@ import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
-import type { MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
@@ -1117,7 +1117,7 @@ let releaseInspectorLayer: (() => void) | null = null
 function onInspectorGlobalKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.isComposing || overlayDepth() > 0) return
   if (props.compact || selecting.value === null) return
-  if (confirmAll.value || confirmClearClosed.value || ctxMenu.value) return
+  if (confirmAll.value || confirmClearClosed.value || ctxMenu.value || moreOpen.value) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -1895,6 +1895,62 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
   const r = rateOf(row)
   return formatBidirectionalSpeed(r.down, r.up)
 }
+
+const moreOpen = ref(false)
+const moreItems = computed<MenuItem[]>(() => {
+  const items: MenuItem[] = []
+  if (!props.compact && connCols.customized.value) {
+    items.push({
+      id: 'reset-cols',
+      label: tr('恢复列宽'),
+      icon: 'refresh',
+      testId: 'reset-conn-cols',
+    })
+  }
+  if (tab.value === 'closed') {
+    items.push({
+      id: 'clear-closed',
+      label: tr('清空记录'),
+      icon: 'trash',
+      danger: true,
+      disabled: !closedRows.value.length,
+      reason: tr('暂无已关闭连接'),
+      testId: 'clear-closed-connections',
+    })
+  } else {
+    items.push({
+      id: 'disconnect-all',
+      label: isFiltered.value ? tr('关闭筛选结果') : tr('全部关闭'),
+      icon: 'x',
+      danger: true,
+      disabled: !rows.value.length,
+      reason: isFiltered.value ? tr('没有匹配的连接') : tr('没有当前连接'),
+      testId: 'disconnect-all',
+    })
+    if (closedRows.value.length > 0) {
+      items.push({
+        id: 'clear-closed',
+        label: tr('清空记录'),
+        icon: 'trash',
+        badge: closedRows.value.length,
+        danger: true,
+        testId: 'clear-closed-connections',
+      })
+    }
+  }
+  return items
+})
+
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'reset-cols') connCols.resetAll()
+  else if (item.id === 'clear-closed') confirmClearClosed.value = true
+  else if (item.id === 'disconnect-all') askCloseAll()
+}
+
+watch([() => snap.value.connected, tab], () => {
+  moreOpen.value = false
+})
 </script>
 
 <template>
@@ -1923,45 +1979,32 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
       <!-- Nothing to pause or close while disconnected; the empty state owns the next step. -->
       <div v-if="snap.connected" class="head-actions">
         <button
-          v-if="!compact && connCols.customized.value"
+          v-if="tab === 'active'"
           type="button"
           class="btn ghost sm"
-          :title="tr('恢复默认列宽')"
-          data-testid="reset-conn-cols"
-          @click="connCols.resetAll()"
-        > {{ tr('恢复列宽') }} </button>
-        <template v-if="tab === 'closed'">
+          :class="{ active: paused }"
+          :disabled="!snap.connected"
+          :aria-pressed="paused"
+          data-testid="pause-connections"
+          @click="togglePause"
+        >
+          <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
+        </button>
+        <div v-if="moreItems.length" class="menu-anchor">
           <button
             type="button"
-            class="btn ghost sm"
-            :disabled="!closedRows.length"
-            data-testid="clear-closed-connections"
-            @click="confirmClearClosed = true"
+            class="icon-btn menu-trigger"
+            :aria-label="tr('更多操作')"
+            :title="tr('更多操作')"
+            aria-haspopup="menu"
+            :aria-expanded="moreOpen"
+            data-testid="connections-more-trigger"
+            @click="moreOpen = !moreOpen"
           >
-            <Icon name="trash" :size="14" />{{ tr('清空记录') }} </button>
-        </template>
-        <template v-else>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :class="{ active: paused }"
-            :disabled="!snap.connected"
-            :aria-pressed="paused"
-            data-testid="pause-connections"
-            @click="togglePause"
-          >
-            <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
+            <Icon name="more" />
           </button>
-          <button
-            type="button"
-            class="btn ghost sm danger-text"
-            :disabled="!rows.length"
-            data-testid="disconnect-all"
-            @click="askCloseAll"
-          >
-            <Icon name="x" :size="15" />{{ isFiltered ? tr('关闭筛选结果') : tr('全部关闭') }}
-          </button>
-        </template>
+          <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+        </div>
       </div>
     </header>
 

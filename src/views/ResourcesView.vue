@@ -838,28 +838,28 @@ onMounted(() => {
             <button
               v-if="section.kind === 'proxy'"
               type="button"
-              class="btn ghost sm"
+              class="btn ghost sm res-head-action"
               :disabled="sectionBusy('proxy')"
               :aria-busy="(batchState.proxy.running && batchState.proxy.action === 'healthcheck') || undefined"
               data-testid="healthcheck-all-proxy"
               @click="runBatch(section.all, 'proxy', 'healthcheck')"
             >
               <span v-if="batchState.proxy.running && batchState.proxy.action === 'healthcheck'" class="spinner sm" aria-hidden="true" />
-              <Icon v-else name="zap" :size="15" />
+              <Icon v-else name="zap" :size="14" />
               {{ batchState.proxy.running && batchState.proxy.action === 'healthcheck'
                 ? tr('检查中 {0}/{1}', { 0: batchState.proxy.done, 1: batchState.proxy.total })
                 : tr('全部健康检查') }}
             </button>
             <button
               type="button"
-              class="btn ghost sm"
+              class="btn ghost sm res-head-action"
               :disabled="sectionBusy(section.kind)"
               :aria-busy="(batchState[section.kind].running && batchState[section.kind].action === 'update') || undefined"
               :data-testid="`update-all-${section.kind}`"
               @click="runBatch(section.all, section.kind, 'update')"
             >
               <span v-if="batchState[section.kind].running && batchState[section.kind].action === 'update'" class="spinner sm" aria-hidden="true" />
-              <Icon v-else name="refresh" :size="15" />
+              <Icon v-else name="refresh" :size="14" />
               {{ batchState[section.kind].running && batchState[section.kind].action === 'update'
                 ? tr('更新中 {0}/{1}', { 0: batchState[section.kind].done, 1: batchState[section.kind].total })
                 : tr('全部更新') }}
@@ -979,7 +979,7 @@ onMounted(() => {
         </button>
         <button
           type="button"
-          class="btn sm"
+          class="btn ghost sm res-geo-action"
           :disabled="geoBusy"
           :aria-busy="geoBusy || undefined"
           :title="tr('下载并更新全部 GEO 数据库')"
@@ -987,7 +987,7 @@ onMounted(() => {
           @click="upgradeGeo()"
         >
           <span v-if="geoBusy" class="spinner sm" aria-hidden="true" />
-          <Icon v-else name="download" :size="15" />
+          <Icon v-else name="download" :size="14" />
           {{ geoBusy ? tr('更新中') : tr('更新') }}
         </button>
       </div>
@@ -1409,6 +1409,24 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.res-toolbar {
+  align-items: center;
+  gap: 8px;
+}
+
+.res-head-action {
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.res-head-action:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.res-geo-action {
+  color: var(--text-2);
+}
+
 .geo-modal-alert {
   margin-bottom: 2px;
 }

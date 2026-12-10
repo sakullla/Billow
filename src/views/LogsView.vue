@@ -8,7 +8,6 @@ import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
-import Toggle from '../components/Toggle.vue'
 import { formatClock } from '../lib/format'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
@@ -296,37 +295,26 @@ const filterOptions = computed(() =>
 const emptyActionReason = computed(() =>
   source.value.length ? tr('当前筛选无匹配日志') : tr('没有日志'),
 )
-const copyButtonLabel = computed(() =>
-  isFiltered.value ? tr('复制筛选 ({0})', { 0: lines.value.length }) : tr('复制'),
-)
-const exportButtonLabel = computed(() =>
-  isFiltered.value ? tr('导出筛选 ({0})', { 0: lines.value.length }) : tr('导出'),
-)
-const copyButtonTitle = computed(() => {
-  if (!lines.value.length) return emptyActionReason.value
-  return isFiltered.value
-    ? tr('复制当前筛选出的 {0} 行日志', { 0: lines.value.length })
-    : tr('复制当前 {0} 行日志', { 0: lines.value.length })
-})
-const exportButtonTitle = computed(() => {
-  if (!lines.value.length) return emptyActionReason.value
-  return isFiltered.value
-    ? tr('导出当前筛选出的 {0} 行日志', { 0: lines.value.length })
-    : tr('导出当前 {0} 行日志', { 0: lines.value.length })
-})
 
-/** Phones keep pause in reach and fold the rarer actions into one menu so the head stays one row. */
+/** Keep pause in reach and fold secondary log actions into one unified menu across desktop and mobile. */
 const moreOpen = ref(false)
 const moreItems = computed<MenuItem[]>(() => [
-  { id: 'wrap', label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'), icon: 'list' },
+  {
+    id: 'wrap',
+    label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'),
+    icon: 'list',
+    checked: wrap.value,
+  },
   {
     id: 'copy',
     label: isFiltered.value
       ? tr('复制筛选 ({0})', { 0: lines.value.length })
       : tr('复制 {0} 行', { 0: lines.value.length }),
     icon: 'copy',
+    divider: true,
     disabled: !lines.value.length,
     reason: emptyActionReason.value,
+    testId: 'copy-logs',
   },
   {
     id: 'export',
@@ -336,6 +324,7 @@ const moreItems = computed<MenuItem[]>(() => [
     icon: 'download',
     disabled: !lines.value.length,
     reason: emptyActionReason.value,
+    testId: 'export-logs',
   },
   {
     id: 'clear',
@@ -344,6 +333,7 @@ const moreItems = computed<MenuItem[]>(() => [
     danger: true,
     disabled: !snap.value.logs.length,
     reason: tr('没有日志'),
+    testId: 'clear-logs',
   },
 ])
 function onMore(item: MenuItem) {
@@ -707,11 +697,12 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
         >
           <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
         </button>
-        <div v-if="props.compact" class="menu-anchor">
+        <div class="menu-anchor">
           <button
             type="button"
-            class="icon-btn"
+            class="icon-btn menu-trigger"
             :aria-label="tr('更多日志操作')"
+            :title="tr('更多日志操作')"
             aria-haspopup="menu"
             :aria-expanded="moreOpen"
             data-testid="log-more"
@@ -721,39 +712,6 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           </button>
           <Menu :open="moreOpen" :items="moreItems" :label="tr('日志操作')" @select="onMore" @close="moreOpen = false" />
         </div>
-        <template v-else>
-          <label class="wrap-field small muted" data-testid="wrap-field">
-            <Toggle v-model="wrap" :label="tr('自动换行')" /> {{ tr('自动换行') }} </label>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="!lines.length"
-            :title="copyButtonTitle"
-            :aria-label="copyButtonTitle"
-            data-testid="copy-logs"
-            @click="copyFiltered"
-          >
-            <Icon name="copy" :size="15" />{{ copyButtonLabel }} </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="!lines.length"
-            :title="exportButtonTitle"
-            :aria-label="exportButtonTitle"
-            data-testid="export-logs"
-            @click="exportLogs"
-          >
-            <Icon name="download" :size="15" />{{ exportButtonLabel }} </button>
-          <button
-            type="button"
-            class="btn ghost sm danger-text"
-            :disabled="!snap.logs.length"
-            :title="!snap.logs.length ? tr('没有日志') : tr('清空日志')"
-            data-testid="clear-logs"
-            @click="confirmClear = true"
-          >
-            <Icon name="trash" :size="15" />{{ tr('清空') }} </button>
-        </template>
       </div>
     </header>
 

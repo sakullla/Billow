@@ -12,6 +12,7 @@ import type {
 } from '../lib/types'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
@@ -105,6 +106,7 @@ const initialDraftSnapshot = ref('')
 const editorError = ref<string | null>(null)
 const discardOpen = ref(false)
 const deleting = ref<OverrideItemView | null>(null)
+const openMenuId = ref<string | null>(null)
 
 const previewItem = ref<OverrideItemView | null>(null)
 const previewResult = ref<(OverridePreview & { error: string | null }) | null>(null)
@@ -176,6 +178,7 @@ watch(
       ++previewSeq
       discardOpen.value = false
       deleting.value = null
+      openMenuId.value = null
       draggingId.value = null
       dragOverId.value = null
       draggingBoundId.value = null
@@ -183,6 +186,7 @@ watch(
       return
     }
     ++previewSeq
+    openMenuId.value = null
     editing.value = null
     editorError.value = null
     previewItem.value = null
@@ -206,6 +210,7 @@ watch(selectedProfileId, (next, prev) => {
 })
 
 function startCreate(sourceKind: OverrideSourceKind = 'local') {
+  openMenuId.value = null
   editorError.value = null
   previewItem.value = null
   previewResult.value = null
@@ -226,6 +231,7 @@ function startCreate(sourceKind: OverrideSourceKind = 'local') {
 }
 
 function startEdit(item: OverrideItemView) {
+  openMenuId.value = null
   editorError.value = null
   previewItem.value = null
   previewResult.value = null
@@ -558,6 +564,76 @@ async function copyPreviewYaml() {
   if (!previewResult.value?.yaml) return
   await store.copyText(previewResult.value.yaml, tr('已复制预览结果'))
 }
+
+function remoteIntervalLabel(hours: number): string {
+  return INTERVALS.find((opt) => opt.value === hours)?.label ?? tr('不自动更新')
+}
+
+function itemMenuItems(item: OverrideItemView, index: number): MenuItem[] {
+  const menu: MenuItem[] = [
+    {
+      id: 'preview',
+      label: item.needs_script_confirmation ? tr('预览并确认脚本') : tr('预览'),
+      icon: item.needs_script_confirmation ? 'shield' : 'play',
+      warn: item.needs_script_confirmation,
+      testId: `override-preview-${item.id}`,
+    },
+  ]
+  if (item.source_kind === 'remote') {
+    const refreshing = isBusy(`overrideLibrary:refresh:${item.id}`)
+    menu.push({
+      id: 'refresh',
+      label: refreshing ? tr('刷新中') : tr('刷新'),
+      icon: 'refresh',
+      disabled: refreshing,
+      reason: tr('刷新中'),
+      testId: `override-refresh-${item.id}`,
+    })
+  }
+  if (items.value.length > 1) {
+    const reordering = isBusy('overrideLibrary:reorder')
+    menu.push(
+      {
+        id: 'up',
+        label: tr('上移'),
+        icon: 'up',
+        divider: true,
+        disabled: index === 0 || reordering,
+        testId: `override-up-${item.id}`,
+      },
+      {
+        id: 'down',
+        label: tr('下移'),
+        icon: 'down',
+        disabled: index === items.value.length - 1 || reordering,
+        testId: `override-down-${item.id}`,
+      },
+    )
+  }
+  menu.push({
+    id: 'delete',
+    label: tr('删除'),
+    icon: 'trash',
+    danger: true,
+    testId: `override-delete-${item.id}`,
+  })
+  return menu
+}
+
+function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuItem) {
+  openMenuId.value = null
+  if (menuItem.id === 'preview') {
+    void openPreview(item, item.needs_script_confirmation)
+  } else if (menuItem.id === 'refresh') {
+    void refreshRemote(item)
+  } else if (menuItem.id === 'up') {
+    void moveLibraryItem(index, -1)
+  } else if (menuItem.id === 'down') {
+    void moveLibraryItem(index, 1)
+  } else if (menuItem.id === 'delete') {
+    deleting.value = item
+  }
+}
 </script>
 
 <template>
@@ -566,8 +642,8 @@ async function copyPreviewYaml() {
     wide
     :title="editing ? (editing.id ? tr('编辑覆写条目') : tr('新建覆写条目')) : tr('覆写库')"
     :subtitle="editing
-      ? tr('支持 YAML 深度合并或沙盒 JavaScript main(config, profileName) 脚本')
-      : tr('按序链式叠加：原配置 → 全局覆写 → 当前配置关联覆写 → 单配置覆写 → 可视化规则')"
+      ? tr('支持 YAML 合并或 JavaScript 脚本')
+      : tr('管理可复用的 YAML 与 JS 覆写，支持全局或按配置按序叠加')"
     :before-close="beforeClose"
     @close="emit('close')"
   >
@@ -644,31 +720,40 @@ async function copyPreviewYaml() {
             />
             <span class="muted small">{{ tr('支持远程 YAML 或 JavaScript 文件；远程 JS 脚本首次启用或变更后需预览确认才会执行。') }}</span>
           </label>
-          <div class="ov-remote-grid">
-            <div class="field">
-              <span>{{ tr('定时刷新') }}</span>
-              <SelectField
-                :model-value="editing.interval_hours"
-                :options="INTERVALS"
-                :sheet="compact"
-                :label="tr('定时刷新')"
-                class="field-select"
-                data-testid="override-item-interval"
-                @update:model-value="(val) => { editing!.interval_hours = Number(val) }"
-              />
+          <details class="ov-remote-advanced" data-testid="override-remote-advanced">
+            <summary class="ov-advanced-summary">
+              <Icon name="chevron-right" :size="14" class="ov-advanced-chevron" />
+              <span class="grow small">{{ tr('高级选项') }}</span>
+              <span class="muted small">
+                {{ remoteIntervalLabel(editing.interval_hours) }}<template v-if="editing.user_agent.trim()"> · UA</template>
+              </span>
+            </summary>
+            <div class="ov-remote-grid">
+              <div class="field">
+                <span>{{ tr('定时刷新') }}</span>
+                <SelectField
+                  :model-value="editing.interval_hours"
+                  :options="INTERVALS"
+                  :sheet="compact"
+                  :label="tr('定时刷新')"
+                  class="field-select"
+                  data-testid="override-item-interval"
+                  @update:model-value="(val) => { editing!.interval_hours = Number(val) }"
+                />
+              </div>
+              <label class="field">
+                <span>{{ tr('自定义 User-Agent（可选）') }}</span>
+                <input
+                  v-model="editing.user_agent"
+                  type="text"
+                  maxlength="256"
+                  spellcheck="false"
+                  :placeholder="tr('留空使用默认 User-Agent')"
+                  data-testid="override-item-ua"
+                />
+              </label>
             </div>
-            <label class="field">
-              <span>{{ tr('自定义 User-Agent（可选）') }}</span>
-              <input
-                v-model="editing.user_agent"
-                type="text"
-                maxlength="256"
-                spellcheck="false"
-                :placeholder="tr('留空使用默认 User-Agent')"
-                data-testid="override-item-ua"
-              />
-            </label>
-          </div>
+          </details>
           <div v-if="editing.content.trim()" class="field">
             <span>{{ tr('当前已缓存内容（只读）') }}</span>
             <YamlEditor
@@ -892,28 +977,25 @@ async function copyPreviewYaml() {
 
               <div class="ov-card-actions">
                 <button
-                  v-if="items.length > 1"
+                  v-if="!item.global && targetProfile"
                   type="button"
-                  class="icon-btn xs"
-                  :disabled="index === 0 || isBusy('overrideLibrary:reorder')"
-                  :aria-label="tr('上移 {0}', { 0: item.name })"
-                  :title="tr('上移')"
-                  :data-testid="`override-up-${item.id}`"
-                  @click="moveLibraryItem(index, -1)"
+                  class="chip-btn"
+                  :class="{ active: isBoundToTarget(item.id) }"
+                  :disabled="isBusy(`overrideLibrary:bind:${targetProfile.id}`)"
+                  :data-testid="`override-bind-${item.id}`"
+                  @click="toggleBindItem(item)"
                 >
-                  <Icon name="up" :size="13" />
+                  <Icon :name="isBoundToTarget(item.id) ? 'check' : 'plus'" :size="12" />
+                  {{ isBoundToTarget(item.id) ? tr('已关联当前配置') : tr('关联当前配置') }}
                 </button>
                 <button
-                  v-if="items.length > 1"
+                  v-if="item.needs_script_confirmation"
                   type="button"
-                  class="icon-btn xs"
-                  :disabled="index === items.length - 1 || isBusy('overrideLibrary:reorder')"
-                  :aria-label="tr('下移 {0}', { 0: item.name })"
-                  :title="tr('下移')"
-                  :data-testid="`override-down-${item.id}`"
-                  @click="moveLibraryItem(index, 1)"
+                  class="btn tonal sm"
+                  :data-testid="`override-review-script-${item.id}`"
+                  @click="openPreview(item, true)"
                 >
-                  <Icon name="down" :size="13" />
+                  <Icon name="shield" :size="13" />{{ tr('预览并确认脚本') }}
                 </button>
                 <Toggle
                   :model-value="item.enabled"
@@ -922,6 +1004,37 @@ async function copyPreviewYaml() {
                   :data-testid="`override-toggle-${item.id}`"
                   @update:model-value="(val) => toggleItemEnabled(item, val)"
                 />
+                <button
+                  type="button"
+                  class="icon-btn sm"
+                  :title="tr('编辑')"
+                  :aria-label="tr('编辑 {0}', { 0: item.name })"
+                  :data-testid="`override-edit-${item.id}`"
+                  @click="startEdit(item)"
+                >
+                  <Icon name="edit" :size="14" />
+                </button>
+                <div class="menu-anchor">
+                  <button
+                    type="button"
+                    class="icon-btn sm menu-trigger"
+                    :aria-label="tr('更多操作')"
+                    :title="tr('更多操作')"
+                    aria-haspopup="menu"
+                    :aria-expanded="openMenuId === item.id"
+                    :data-testid="`override-more-${item.id}`"
+                    @click="openMenuId = openMenuId === item.id ? null : item.id"
+                  >
+                    <Icon name="more" :size="14" />
+                  </button>
+                  <Menu
+                    :open="openMenuId === item.id"
+                    :items="itemMenuItems(item, index)"
+                    :label="tr('更多操作')"
+                    @select="(menuItem) => onItemMenuSelect(item, index, menuItem)"
+                    @close="openMenuId = null"
+                  />
+                </div>
               </div>
             </div>
 
@@ -929,76 +1042,6 @@ async function copyPreviewYaml() {
               <Icon name="alert" :size="13" />
               <span>{{ item.failure }}</span>
             </p>
-
-            <div class="ov-card-foot">
-              <button
-                v-if="!item.global && targetProfile"
-                type="button"
-                class="chip-btn"
-                :class="{ active: isBoundToTarget(item.id) }"
-                :disabled="isBusy(`overrideLibrary:bind:${targetProfile.id}`)"
-                :data-testid="`override-bind-${item.id}`"
-                @click="toggleBindItem(item)"
-              >
-                <Icon :name="isBoundToTarget(item.id) ? 'check' : 'plus'" :size="12" />
-                {{ isBoundToTarget(item.id) ? tr('已关联当前配置') : tr('关联当前配置') }}
-              </button>
-
-              <button
-                v-if="item.needs_script_confirmation"
-                type="button"
-                class="btn tonal sm"
-                :data-testid="`override-review-script-${item.id}`"
-                @click="openPreview(item, true)"
-              >
-                <Icon name="shield" :size="13" />{{ tr('预览并确认脚本') }}
-              </button>
-              <button
-                v-else
-                type="button"
-                class="btn ghost sm"
-                :data-testid="`override-preview-${item.id}`"
-                @click="openPreview(item, false)"
-              >
-                <Icon name="play" :size="13" />{{ tr('预览') }}
-              </button>
-
-              <button
-                v-if="item.source_kind === 'remote'"
-                type="button"
-                class="btn ghost sm"
-                :disabled="isBusy(`overrideLibrary:refresh:${item.id}`)"
-                :data-testid="`override-refresh-${item.id}`"
-                @click="refreshRemote(item)"
-              >
-                <span v-if="isBusy(`overrideLibrary:refresh:${item.id}`)" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="refresh" :size="13" />
-                {{ tr('刷新') }}
-              </button>
-
-              <span class="grow" />
-
-              <button
-                type="button"
-                class="icon-btn sm"
-                :title="tr('编辑')"
-                :aria-label="tr('编辑 {0}', { 0: item.name })"
-                :data-testid="`override-edit-${item.id}`"
-                @click="startEdit(item)"
-              >
-                <Icon name="edit" :size="14" />
-              </button>
-              <button
-                type="button"
-                class="icon-btn sm danger"
-                :title="tr('删除')"
-                :aria-label="tr('删除 {0}', { 0: item.name })"
-                :data-testid="`override-delete-${item.id}`"
-                @click="deleting = item"
-              >
-                <Icon name="trash" :size="14" />
-              </button>
-            </div>
           </li>
         </ul>
 
@@ -1288,14 +1331,19 @@ async function copyPreviewYaml() {
 }
 
 .ov-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px;
+  padding: 10px 12px;
   border-radius: var(--radius-card);
   border: 1px solid var(--border);
   background: var(--surface);
   cursor: grab;
+}
+
+.ov-card:has(.menu) {
+  z-index: 20;
 }
 
 .ov-card.disabled {
@@ -1317,7 +1365,8 @@ async function copyPreviewYaml() {
 
 .ov-card-top {
   display: flex;
-  align-items: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
 }
@@ -1344,8 +1393,9 @@ async function copyPreviewYaml() {
 
 .ov-card-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   flex: none;
 }
 
@@ -1353,13 +1403,38 @@ async function copyPreviewYaml() {
   margin: 0;
 }
 
-.ov-card-foot {
+.ov-remote-advanced {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  padding: 8px 12px;
+}
+
+.ov-advanced-summary {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding-top: 6px;
-  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  cursor: pointer;
+  list-style: none;
+  font-weight: 500;
+}
+
+.ov-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.ov-advanced-chevron {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.ov-remote-advanced[open] .ov-advanced-chevron {
+  transform: rotate(90deg);
+}
+
+.ov-remote-advanced[open] .ov-remote-grid {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
 }
 
 .ov-edit-top {

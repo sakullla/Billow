@@ -4,7 +4,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
-import type { MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuItem } from '../components/Menu.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import Skeleton from '../components/Skeleton.vue'
@@ -737,6 +737,46 @@ onBeforeUnmount(() => {
   clearHighlight()
   clearObservedRows()
 })
+
+const moreOpen = ref(false)
+const moreItems = computed<MenuItem[]>(() => {
+  const items: MenuItem[] = [
+    {
+      id: 'matcher',
+      label: matcherOpen.value ? tr('收起匹配测试') : tr('匹配测试'),
+      icon: 'locate',
+      checked: matcherOpen.value,
+      disabled: !snap.value.kernel_running,
+      reason: tr('内核未运行'),
+      testId: 'rule-match-toggle',
+    },
+    {
+      id: 'refresh',
+      label: loading.value ? tr('刷新中') : tr('刷新'),
+      icon: 'refresh',
+      disabled: loading.value,
+      reason: tr('刷新中'),
+      testId: 'refresh-rules',
+    },
+  ]
+  if (!props.compact && ruleCols.customized.value) {
+    items.push({
+      id: 'reset-cols',
+      label: tr('恢复列宽'),
+      icon: 'refresh',
+      divider: true,
+      testId: 'reset-rule-cols',
+    })
+  }
+  return items
+})
+
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'matcher') toggleMatcher()
+  else if (item.id === 'refresh') void load()
+  else if (item.id === 'reset-cols') ruleCols.resetAll()
+}
 </script>
 
 <template>
@@ -759,49 +799,41 @@ onBeforeUnmount(() => {
       <div class="head-actions">
         <button
           type="button"
-          class="btn ghost sm"
+          class="btn ghost sm menu-trigger"
           :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
           data-testid="open-visual-rules"
           @click="visualRulesOpen = true"
         >
           <Icon name="sliders" :size="14" />
           {{ tr('分流规则') }}
-          <span v-if="enabledVisualRulesCount > 0" class="rules-mini-badge mono">{{ enabledVisualRulesCount }}</span>
+          <span
+            v-if="enabledVisualRulesCount > 0"
+            class="rules-mini-badge mono"
+            :class="{ warn: store.visualRuleWarnings.value.length > 0 }"
+          >{{ enabledVisualRulesCount }}</span>
+          <span
+            v-if="store.visualRuleWarnings.value.length > 0"
+            class="menu-trigger-dot warn"
+            aria-hidden="true"
+          />
         </button>
-        <button
-          type="button"
-          class="btn ghost sm rule-matcher-toggle"
-          :class="{ active: matcherOpen }"
-          :disabled="!snap.kernel_running"
-          :aria-expanded="matcherOpen"
-          aria-controls="rule-matcher-panel"
-          :title="!snap.kernel_running ? tr('内核未运行，连接后可测试规则匹配') : tr('测试域名或 IP 会命中哪条规则')"
-          data-testid="rule-match-toggle"
-          @click="toggleMatcher()"
-        >
-          <Icon name="locate" :size="14" />
-          {{ tr('匹配测试') }}
-        </button>
-        <button
-          v-if="!compact && ruleCols.customized.value"
-          type="button"
-          class="btn ghost sm"
-          :title="tr('恢复默认列宽')"
-          data-testid="reset-rule-cols"
-          @click="ruleCols.resetAll()"
-        > {{ tr('恢复列宽') }} </button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          :disabled="loading"
-          :aria-busy="loading || undefined"
-          data-testid="refresh-rules"
-          @click="load()"
-        >
-          <span v-if="loading" class="spinner sm" aria-hidden="true" />
-          <Icon v-else name="refresh" :size="15" />
-          {{ loading ? tr('刷新中') : tr('刷新') }}
-        </button>
+        <div class="menu-anchor">
+          <button
+            type="button"
+            class="icon-btn menu-trigger"
+            :class="{ active: matcherOpen }"
+            :aria-label="tr('更多操作')"
+            :title="tr('更多操作')"
+            aria-haspopup="menu"
+            :aria-expanded="moreOpen"
+            data-testid="rules-more-trigger"
+            @click="moreOpen = !moreOpen"
+          >
+            <Icon name="more" />
+            <span v-if="matcherOpen" class="menu-trigger-dot accent" aria-hidden="true" />
+          </button>
+          <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+        </div>
       </div>
     </header>
 
@@ -1632,6 +1664,11 @@ onBeforeUnmount(() => {
   font-size: 11px;
   background: var(--accent-soft);
   color: var(--accent-ink);
+}
+
+.rules-mini-badge.warn {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
 }
 
 .head-actions .btn.has-warn {

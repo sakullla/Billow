@@ -6,6 +6,7 @@ import { computeLineDiff } from '../lib/lineDiff'
 import { useStore } from '../lib/store'
 import type { SnapshotDiffView, SnapshotMeta, SnapshotTrigger } from '../lib/types'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import SelectField, { type SelectOption } from './SelectField.vue'
@@ -38,8 +39,40 @@ const diffTab = ref<'diff' | 'snapshot'>('diff')
 
 const rollbackTarget = ref<SnapshotMeta | null>(null)
 const rollingBack = ref(false)
+const deleteTarget = ref<SnapshotMeta | null>(null)
+const deleting = ref(false)
 const clearConfirmOpen = ref(false)
 const clearing = ref(false)
+const moreOpen = ref(false)
+
+const moreItems = computed<MenuItem[]>(() => {
+  const items: MenuItem[] = [
+    {
+      id: 'refresh',
+      label: loading.value ? tr('刷新中') : tr('刷新'),
+      icon: 'refresh',
+      disabled: loading.value,
+      reason: tr('刷新中'),
+      testId: 'snapshots-refresh',
+    },
+  ]
+  if (snapshots.value.length > 0) {
+    items.push({
+      id: 'clear',
+      label: tr('清理快照'),
+      icon: 'trash',
+      danger: true,
+      testId: 'snapshots-clear',
+    })
+  }
+  return items
+})
+
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'refresh') void loadList()
+  else if (item.id === 'clear') clearConfirmOpen.value = true
+}
 
 const scopeOptions = computed<SelectOption[]>(() => {
   const options: SelectOption[] = [
@@ -125,11 +158,14 @@ watch(
     if (!open) {
       ++listSeq
       ++diffSeq
+      moreOpen.value = false
       rollbackTarget.value = null
+      deleteTarget.value = null
       clearConfirmOpen.value = false
       return
     }
     ++diffSeq
+    moreOpen.value = false
     scopeFilter.value = pid && profiles.value.some((p) => p.id === pid) ? pid : 'all'
     diffTarget.value = null
     diffView.value = null
@@ -195,11 +231,15 @@ async function confirmRollback() {
   }
 }
 
-async function removeSnapshot(meta: SnapshotMeta) {
+async function confirmDeleteSnapshot() {
+  const target = deleteTarget.value
+  if (!target || deleting.value) return
+  deleting.value = true
   try {
-    const removed = await store.deleteSnapshot(meta.id)
+    const removed = await store.deleteSnapshot(target.id)
     if (removed) {
-      if (diffTarget.value?.id === meta.id) {
+      deleteTarget.value = null
+      if (diffTarget.value?.id === target.id) {
         diffTarget.value = null
         diffView.value = null
       }
@@ -208,6 +248,8 @@ async function removeSnapshot(meta: SnapshotMeta) {
     }
   } catch (error) {
     store.toast(error instanceof Error ? error.message : String(error), 'error')
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -235,7 +277,7 @@ async function confirmClear() {
     :open="open"
     wide
     :title="tr('配置快照与回滚')"
-    :subtitle="tr('在订阅更新、编辑配置、保存覆写/规则与自动同步拉取前自动保留本地有界快照，支持对比与可逆回滚')"
+    :subtitle="tr('配置变更前自动留存本地快照，支持差异对比与可逆回滚')"
     @close="emit('close')"
   >
     <div class="snap-modal stack" data-testid="snapshots-modal">
@@ -251,26 +293,21 @@ async function confirmClear() {
           @update:model-value="onScopeFilterChange"
         />
         <span class="grow" />
-        <button
-          type="button"
-          class="btn ghost sm"
-          :disabled="loading"
-          data-testid="snapshots-refresh"
-          @click="loadList"
-        >
-          <span v-if="loading" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="refresh" :size="14" />
-          {{ tr('刷新') }}
-        </button>
-        <button
-          v-if="snapshots.length > 0"
-          type="button"
-          class="btn ghost sm danger-text"
-          data-testid="snapshots-clear"
-          @click="clearConfirmOpen = true"
-        >
-          <Icon name="trash" :size="14" />{{ tr('清理快照') }}
-        </button>
+        <div class="menu-anchor">
+          <button
+            type="button"
+            class="icon-btn sm menu-trigger"
+            :aria-label="tr('更多操作')"
+            :title="tr('更多操作')"
+            aria-haspopup="menu"
+            :aria-expanded="moreOpen"
+            data-testid="snapshots-more-trigger"
+            @click="moreOpen = !moreOpen"
+          >
+            <Icon name="more" :size="15" />
+          </button>
+          <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
+        </div>
       </div>
 
       <p v-if="loadError" class="field-error small" role="alert" data-testid="snapshots-error">
@@ -334,11 +371,11 @@ async function confirmClear() {
             </button>
             <button
               type="button"
-              class="icon-btn sm danger"
+              class="icon-btn sm snap-delete-btn"
               :title="tr('删除快照')"
               :aria-label="tr('删除快照')"
               :data-testid="`snapshot-delete-${meta.id}`"
-              @click="removeSnapshot(meta)"
+              @click="deleteTarget = meta"
             >
               <Icon name="trash" :size="14" />
             </button>
@@ -465,6 +502,29 @@ async function confirmClear() {
     </template>
   </Modal>
 
+  <!-- Delete single snapshot confirmation modal -->
+  <Modal :open="Boolean(deleteTarget)" :title="tr('删除快照')" @close="deleteTarget = null">
+    <p v-if="deleteTarget">
+      {{ tr('确定删除「{0}」在「{1}」保存的快照？此操作无法撤销。', {
+        0: scopeBadgeLabel(deleteTarget),
+        1: triggerLabel(deleteTarget.trigger),
+      }) }}
+    </p>
+    <template #footer>
+      <button type="button" class="btn ghost" :disabled="deleting" @click="deleteTarget = null">{{ tr('取消') }}</button>
+      <button
+        type="button"
+        class="btn danger"
+        :disabled="deleting"
+        data-testid="confirm-delete-snapshot"
+        @click="confirmDeleteSnapshot"
+      >
+        <span v-if="deleting" class="spinner xs" aria-hidden="true" />
+        {{ tr('确认删除') }}
+      </button>
+    </template>
+  </Modal>
+
   <!-- Clear snapshots confirmation modal -->
   <Modal :open="clearConfirmOpen" :title="tr('清理本地快照')" @close="clearConfirmOpen = false">
     <p>
@@ -569,6 +629,16 @@ async function confirmClear() {
   align-items: center;
   gap: 6px;
   flex: none;
+}
+
+.snap-delete-btn {
+  color: var(--text-3);
+}
+
+.snap-delete-btn:hover,
+.snap-delete-btn:focus-visible {
+  color: var(--poor-ink);
+  background: var(--poor-soft);
 }
 
 .snap-diff-panel {
