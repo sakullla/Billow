@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
 import { nextTick } from 'vue'
@@ -157,6 +159,153 @@ describe('Menu', () => {
     } finally {
       HTMLElement.prototype.getBoundingClientRect = original
     }
+  })
+
+  it('renders badge, warn, checked, divider, and custom testId while preserving data-menu-item', async () => {
+    const richItems: MenuItem[] = [
+      { id: 'overrides', label: '覆写库', icon: 'layers', badge: 2, warn: true, divider: true, testId: 'menu-overrides' },
+      { id: 'rules', label: '分流规则', icon: 'route', badge: '3', checked: false },
+      { id: 'wrap', label: '自动换行', icon: 'wrap-text', checked: true, testId: 'menu-wrap' },
+      { id: 'zero', label: '未启用计数', badge: 0, warn: true },
+      { id: 'qr', label: '扫码导入', icon: 'link', divider: true, testId: 'menu-qr' },
+    ]
+    const wrapper = mount(Menu, { attachTo: document.body, props: { items: richItems, label: '更多操作' } })
+    await settle()
+
+    const overrides = document.body.querySelector<HTMLElement>('[data-testid="menu-overrides"]')
+    expect(overrides?.getAttribute('data-menu-item')).toBe('overrides')
+    // divider on index 0 is ignored so the top item has no stray line above it.
+    expect(overrides?.classList.contains('has-divider')).toBe(false)
+    expect(overrides?.classList.contains('warn')).toBe(true)
+    expect(overrides?.querySelector('.menu-warn-dot')).not.toBeNull()
+    expect(overrides?.querySelector('.menu-badge.warn')?.textContent).toBe('2')
+    expect(overrides?.getAttribute('aria-checked')).toBeNull()
+
+    const rules = document.body.querySelector<HTMLElement>('[data-menu-item="rules"]')
+    expect(rules?.getAttribute('data-testid')).toBeNull()
+    expect(rules?.classList.contains('checked')).toBe(false)
+    expect(rules?.getAttribute('aria-checked')).toBe('false')
+    expect(rules?.querySelector('.menu-check')).toBeNull()
+    expect(rules?.querySelector('.menu-badge')?.textContent).toBe('3')
+
+    const wrap = document.body.querySelector<HTMLElement>('[data-testid="menu-wrap"]')
+    expect(wrap?.getAttribute('data-menu-item')).toBe('wrap')
+    expect(wrap?.classList.contains('checked')).toBe(true)
+    expect(wrap?.getAttribute('aria-checked')).toBe('true')
+    expect(wrap?.querySelector('.menu-check')).not.toBeNull()
+
+    const zero = document.body.querySelector<HTMLElement>('[data-menu-item="zero"]')
+    expect(zero?.querySelector('.menu-badge')?.textContent).toBe('0')
+    expect(zero?.querySelector('.menu-warn-dot')).not.toBeNull()
+
+    const qr = document.body.querySelector<HTMLElement>('[data-testid="menu-qr"]')
+    expect(qr?.getAttribute('data-menu-item')).toBe('qr')
+    expect(qr?.classList.contains('has-divider')).toBe(true)
+
+    qr?.click()
+    expect(wrapper.emitted('select')?.[0]?.[0]).toMatchObject({ id: 'qr', testId: 'menu-qr' })
+    wrapper.unmount()
+  })
+
+  it('clamps horizontal offset and max-width on a 390px narrow viewport when neither side fits', async () => {
+    const rect = (left: number, width: number, top: number, height: number) =>
+      ({ top, bottom: top + height, height, left, right: left + width, width, x: left, y: top, toJSON() {} }) as DOMRect
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    const trigger = document.createElement('button')
+    trigger.getBoundingClientRect = () => rect(160, 34, 60, 32)
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const originalRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.getAttribute('role') === 'menu' ? rect(-56, 250, 98, 160) : originalRect.call(this)
+    }
+    try {
+      const longItems: MenuItem[] = [
+        { id: 'retest', label: 'Retest Timed-Out Nodes Only', icon: 'zap', badge: 12 },
+        { id: 'smart', label: 'Clear Smart Group Latency History', icon: 'trash', divider: true, danger: true },
+      ]
+      const wrapper = mount(Menu, { attachTo: document.body, props: { items: longItems, align: 'end' } })
+      await settle()
+
+      const menuEl = document.body.querySelector<HTMLElement>('[role="menu"]')
+      // Flipping to start has less overflow (28px vs 64px) and shifts left by -28px to land inside [8, 382].
+      expect(menuEl?.classList.contains('start')).toBe(true)
+      expect(menuEl?.style.getPropertyValue('--menu-max-w')).toBe('260px')
+      expect(menuEl?.style.getPropertyValue('--menu-shift-x')).toBe('-28px')
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalRect
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+    }
+  })
+
+  it('constrains width to viewport safe band and shifts right when long copy overflows the left edge', async () => {
+    const rect = (left: number, width: number, top: number, height: number) =>
+      ({ top, bottom: top + height, height, left, right: left + width, width, x: left, y: top, toJSON() {} }) as DOMRect
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    const trigger = document.createElement('button')
+    trigger.getBoundingClientRect = () => rect(186, 34, 60, 32)
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const originalRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      // Unconstrained mock width 340px > 260px max; right edge at 220 -> clamped left edge is -40 (< 8).
+      return this.getAttribute('role') === 'menu' ? rect(-120, 340, 98, 140) : originalRect.call(this)
+    }
+    try {
+      const wrapper = mount(Menu, { attachTo: document.body, props: { items, align: 'end' } })
+      await settle()
+
+      const menuEl = document.body.querySelector<HTMLElement>('[role="menu"]')
+      expect(menuEl?.classList.contains('end')).toBe(true)
+      expect(menuEl?.style.getPropertyValue('--menu-max-w')).toBe('260px')
+      expect(menuEl?.style.getPropertyValue('--menu-shift-x')).toBe('48px')
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalRect
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+    }
+  })
+
+  it('caps --menu-max-w below 260px on ultra-narrow viewports and shifts within safe margins', async () => {
+    const rect = (left: number, width: number, top: number, height: number) =>
+      ({ top, bottom: top + height, height, left, right: left + width, width, x: left, y: top, toJSON() {} }) as DOMRect
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 220 })
+    const trigger = document.createElement('button')
+    trigger.getBoundingClientRect = () => rect(176, 34, 48, 28)
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const originalRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.getAttribute('role') === 'menu' ? rect(-30, 240, 82, 120) : originalRect.call(this)
+    }
+    try {
+      const wrapper = mount(Menu, { attachTo: document.body, props: { items, align: 'end' } })
+      await settle()
+
+      const menuEl = document.body.querySelector<HTMLElement>('[role="menu"]')
+      expect(menuEl?.style.getPropertyValue('--menu-max-w')).toBe('204px')
+      expect(menuEl?.style.getPropertyValue('--menu-shift-x')).toBe('2px')
+      wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalRect
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
+    }
+  })
+
+  it('provides global trigger indicator and enhanced menu item styles in src/styles.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
+    expect(css).toContain('.menu-trigger-dot')
+    expect(css).toContain('.menu-trigger-badge')
+    expect(css).toContain('.menu-badge')
+    expect(css).toContain('.menu-warn-dot')
+    expect(css).toContain('.menu-check')
+    expect(css).toContain('.menu-item.has-divider')
+    expect(css).toMatch(/\.menu\s*\{[^}]*max-width:\s*var\(--menu-max-w,\s*min\(260px,\s*calc\(100vw - 16px\)\)\)/)
+    expect(css).toMatch(/\.menu\s*\{[^}]*--menu-shift-x/)
   })
 })
 

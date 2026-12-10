@@ -12,6 +12,16 @@ export interface MenuItem {
   disabled?: boolean
   /** Visible reason shown next to a disabled item (never a tooltip-only hint). */
   reason?: string
+  /** Optional compact count or status badge shown at the trailing edge. */
+  badge?: string | number
+  /** Highlights the item as needing attention (warning dot + warning-tinted badge/icon). */
+  warn?: boolean
+  /** Marks an active/selected toggle menu item. */
+  checked?: boolean
+  /** Renders an explicit divider line immediately before this item (ignored on the first item). */
+  divider?: boolean
+  /** Optional custom data-testid attribute in addition to data-menu-item. */
+  testId?: string
 }
 
 const props = withDefaults(
@@ -83,8 +93,13 @@ function activateMenu() {
     if (!mounted || !props.open) return
     const el = root.value
     if (el && typeof window !== 'undefined') {
+      const nextStyle: Record<string, string> = {}
       const rect = el.getBoundingClientRect()
       const anchorRect = (trigger ?? anchorEl)?.getBoundingClientRect()
+      const hasAnchorBox = Boolean(
+        anchorRect &&
+          (anchorRect.width > 0 || anchorRect.height > 0 || anchorRect.left !== 0 || anchorRect.right !== 0),
+      )
       const band = visibleBand(el)
       if (rect.height > 0 && anchorRect) {
         const roomAbove = Math.max(0, anchorRect.top - band.top)
@@ -94,17 +109,73 @@ function activateMenu() {
         }
         const available = Math.floor((above.value ? roomAbove : roomBelow) - 12)
         if (available > 0) {
-          menuStyle.value = { '--menu-max-h': `${Math.max(120, Math.min(320, available))}px` }
+          nextStyle['--menu-max-h'] = `${Math.max(120, Math.min(320, available))}px`
         }
       }
-      if (rect.width > 0) {
-        const vw = window.innerWidth || 1024
-        if (effectiveAlign.value === 'end' && rect.left < 8 && (anchorRect?.left ?? 0) + rect.width <= vw - 8) {
-          effectiveAlign.value = 'start'
-        } else if (effectiveAlign.value === 'start' && rect.right > vw - 8 && (anchorRect?.right ?? vw) - rect.width >= 8) {
-          effectiveAlign.value = 'end'
+      const vw = window.innerWidth || 1024
+      const pad = 8
+      const maxW = Math.max(0, Math.min(260, vw - pad * 2))
+      if (maxW > 0) {
+        nextStyle['--menu-max-w'] = `${maxW}px`
+      }
+      if (rect.width > 0 && maxW > 0) {
+        const effectiveWidth = Math.min(rect.width, maxW)
+        const overflowFor = (left: number, right: number) =>
+          Math.max(0, pad - left) + Math.max(0, right - (vw - pad))
+
+        let boxLeft: number
+        let boxRight: number
+        if (effectiveAlign.value === 'end') {
+          const endRight = rect.right
+          const endLeft = endRight - effectiveWidth
+          const endOverflow = overflowFor(endLeft, endRight)
+          if (endOverflow > 0 && hasAnchorBox && anchorRect) {
+            const startLeft = anchorRect.left
+            const startRight = startLeft + effectiveWidth
+            if (overflowFor(startLeft, startRight) < endOverflow) {
+              effectiveAlign.value = 'start'
+              boxLeft = startLeft
+              boxRight = startRight
+            } else {
+              boxLeft = endLeft
+              boxRight = endRight
+            }
+          } else {
+            boxLeft = endLeft
+            boxRight = endRight
+          }
+        } else {
+          const startLeft = rect.left
+          const startRight = startLeft + effectiveWidth
+          const startOverflow = overflowFor(startLeft, startRight)
+          if (startOverflow > 0 && hasAnchorBox && anchorRect) {
+            const endRight = anchorRect.right
+            const endLeft = endRight - effectiveWidth
+            if (overflowFor(endLeft, endRight) < startOverflow) {
+              effectiveAlign.value = 'end'
+              boxLeft = endLeft
+              boxRight = endRight
+            } else {
+              boxLeft = startLeft
+              boxRight = startRight
+            }
+          } else {
+            boxLeft = startLeft
+            boxRight = startRight
+          }
+        }
+
+        let shiftX = 0
+        if (boxLeft < pad) {
+          shiftX = Math.ceil(pad - boxLeft)
+        } else if (boxRight > vw - pad) {
+          shiftX = Math.floor(vw - pad - boxRight)
+        }
+        if (shiftX !== 0) {
+          nextStyle['--menu-shift-x'] = `${shiftX}px`
         }
       }
+      menuStyle.value = nextStyle
     }
     focusItem(active.value)
   })
@@ -120,6 +191,14 @@ function reasonId(index: number): string {
 
 function reasonText(item: MenuItem): string | undefined {
   return item.disabled ? (item.reason ?? tr('当前不可用')) : undefined
+}
+
+function hasBadge(item: MenuItem): boolean {
+  return item.badge !== undefined && item.badge !== null && String(item.badge).length > 0
+}
+
+function hasTrail(item: MenuItem): boolean {
+  return Boolean(reasonText(item) || item.warn || hasBadge(item) || item.checked)
 }
 
 function focusItem(index: number) {
@@ -238,17 +317,30 @@ onBeforeUnmount(() => {
         type="button"
         role="menuitem"
         class="menu-item"
-        :class="{ danger: item.danger, disabled: item.disabled }"
+        :class="{
+          danger: item.danger,
+          disabled: item.disabled,
+          warn: item.warn,
+          checked: item.checked,
+          'has-divider': item.divider && index > 0,
+        }"
         :tabindex="index === active ? 0 : -1"
         :aria-disabled="item.disabled ? 'true' : undefined"
+        :aria-checked="typeof item.checked === 'boolean' ? (item.checked ? 'true' : 'false') : undefined"
         :aria-describedby="reasonText(item) ? reasonId(index) : undefined"
         :data-menu-item="item.id"
+        :data-testid="item.testId || undefined"
         @click="choose(item)"
         @focus="active = index"
       >
         <Icon v-if="item.icon" :name="item.icon" :size="15" />
         <span class="menu-label">{{ item.label }}</span>
-        <span v-if="reasonText(item)" :id="reasonId(index)" class="menu-reason">{{ reasonText(item) }}</span>
+        <span v-if="hasTrail(item)" class="menu-trail">
+          <span v-if="reasonText(item)" :id="reasonId(index)" class="menu-reason">{{ reasonText(item) }}</span>
+          <span v-if="item.warn" class="menu-warn-dot" aria-hidden="true" />
+          <span v-if="hasBadge(item)" class="menu-badge" :class="{ warn: item.warn }">{{ item.badge }}</span>
+          <Icon v-if="item.checked" name="check" :size="14" class="menu-check" />
+        </span>
       </button>
     </div>
   </Transition>
