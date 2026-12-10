@@ -1010,8 +1010,8 @@ describe('UI/UX polish', () => {
       await flushPromises()
 
       expect(document.documentElement.getAttribute('data-col-resizing')).toBeNull()
-      expect(hostCol()).toContain('354px')
-      expect(JSON.parse(localStorage.getItem('billow:cols:connections') ?? '{}').host).toBe(354)
+      expect(hostCol()).toContain('396px')
+      expect(JSON.parse(localStorage.getItem('billow:cols:connections') ?? '{}').host).toBe(396)
 
       // Double-click resets the column back to its default (fluid) layout.
       await resizer.trigger('dblclick')

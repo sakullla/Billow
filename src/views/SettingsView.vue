@@ -18,6 +18,7 @@ import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
+import ToolsView from './ToolsView.vue'
 
 /**
  * Settings shell (v4):
@@ -60,6 +61,7 @@ const phoneGroups = computed(() => [
 
 /** Phone root is the category list; desktop always shows a category. */
 const atRoot = computed(() => props.compact && store.settingsTab.value === 'home')
+const atTools = computed(() => props.compact && store.settingsTab.value === 'tools')
 const active = computed<SettingsCategory>(() => {
   const cat = categoryOf(store.settingsTab.value)
   if (!cat.when || cat.when(platform.value)) return cat
@@ -91,36 +93,18 @@ function openCategory(id: CategoryId) {
   void nextTick(scrollToTop)
 }
 
-function openTool(page: 'connections' | 'logs' | 'rules' | 'resources' | 'apps') {
-  if (store.isIos.value) haptic('light')
-  store.go(page)
+function openTools() {
+  if (props.compact && store.isIos.value) haptic('light')
+  query.value = ''
+  subSearchOpen.value = false
+  store.settingsFocus.value = null
+  store.settingsTab.value = 'tools'
+  void nextTick(scrollToTop)
 }
 
-function openDnsQueryTool() {
+function openApps() {
   if (store.isIos.value) haptic('light')
-  store.openDnsQuery()
-}
-
-function openTrafficStatsTool() {
-  if (store.isIos.value) haptic('light')
-  store.openTrafficStats()
-}
-
-const exitIpToolSummary = computed(() => {
-  if (!snap.value.connected) return tr('连接后可用')
-  if (store.exitIpBusy.value) return tr('查询中…')
-  if (store.exitIp.value?.ip) return store.exitIp.value.ip
-  return tr('按需检测出口')
-})
-
-function openExitIpTool() {
-  if (store.isIos.value) haptic('light')
-  if (!snap.value.connected) {
-    store.toast(tr('连接后才能查询出口 IP'), 'info')
-    return
-  }
-  store.go('home')
-  void store.queryExitIp({ manual: true })
+  store.go('apps')
 }
 
 function toggleSubSearch() {
@@ -424,10 +408,8 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
   <div v-if="compact" class="page settings settings-phone" :class="{ 'settings-root': atRoot }">
     <template v-if="atRoot">
       <header class="page-head settings-phone-head">
-        <div>
-          <h1>{{ tr('设置') }}</h1>
-          <p class="muted small">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="distinctKernelVersion"> · {{ distinctKernelVersion }}</template></p>
-        </div>
+        <h1>{{ tr('设置') }}</h1>
+        <p class="settings-version-pill mono">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="distinctKernelVersion"> · {{ distinctKernelVersion }}</template></p>
       </header>
       <label class="settings-search">
         <Icon name="search" :size="16" />
@@ -489,43 +471,24 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </div>
 
       <template v-else>
-        <nav class="tool-grid" :aria-label="tr('工具')" data-testid="tool-grid">
-          <button type="button" class="tool-tile" data-tool="connections" @click="openTool('connections')">
-            <span class="tool-icon blue"><Icon name="activity" /></span>
-            <strong>{{ tr('连接') }}</strong>
-            <span class="muted small">{{ snap.connected ? tr('{0} 个活动', { 0: snap.connection_total }) : tr('未连接') }}</span>
-          </button>
-          <button type="button" class="tool-tile" data-tool="logs" @click="openTool('logs')">
-            <span class="tool-icon amber"><Icon name="terminal" /></span>
-            <strong>{{ tr('日志') }}</strong>
-            <span class="muted small">{{ snap.logs.length ? tr('{0} 条', { 0: snap.logs.length }) : tr('暂无') }}</span>
-          </button>
-          <button type="button" class="tool-tile" data-tool="rules" @click="openTool('rules')">
-            <span class="tool-icon violet"><Icon name="route" /></span>
-            <strong>{{ tr('规则') }}</strong>
-            <span class="muted small">{{ tr('分流规则与命中') }}</span>
-          </button>
-          <button type="button" class="tool-tile" data-tool="resources" @click="openTool('resources')">
-            <span class="tool-icon green"><Icon name="database" /></span>
-            <strong>{{ tr('外部资源') }}</strong>
-            <span class="muted small">{{ tr('规则集与代理集') }}</span>
-          </button>
-          <button type="button" class="tool-tile" data-tool="dns-query" data-testid="tool-dns-query" @click="openDnsQueryTool">
-            <span class="tool-icon blue"><Icon name="search" /></span>
-            <strong>{{ tr('DNS 查询') }}</strong>
-            <span class="muted small">{{ snap.kernel_running ? tr('解析域名与记录') : tr('连接后可用') }}</span>
-          </button>
-          <button type="button" class="tool-tile" data-tool="traffic-stats" data-testid="tool-traffic-stats" @click="openTrafficStatsTool">
-            <span class="tool-icon green"><Icon name="activity" /></span>
-            <strong>{{ tr('流量统计') }}</strong>
-            <span class="muted small">{{ tr('历史用量与趋势') }}</span>
-          </button>
-          <button type="button" class="tool-tile" data-tool="exit-ip" data-testid="tool-exit-ip" @click="openExitIpTool">
-            <span class="tool-icon blue"><Icon name="locate" /></span>
-            <strong>{{ tr('出口 IP') }}</strong>
-            <span class="muted small">{{ exitIpToolSummary }}</span>
-          </button>
-        </nav>
+        <section class="sgroup">
+          <div class="sgroup-card">
+            <button
+              type="button"
+              class="srow srow-nav srow-tool-entry"
+              data-testid="open-tools"
+              @click="openTools()"
+            >
+              <span class="cat-icon blue"><Icon name="grid" :size="16" /></span>
+              <div class="srow-main">
+                <span class="srow-title">{{ tr('工具') }}</span>
+                <span class="srow-desc">{{ tr('连接、日志、规则、资源与诊断') }}</span>
+              </div>
+              <span class="srow-value">{{ snap.connected ? tr('{0} 个活动', { 0: snap.connection_total }) : '' }}</span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
+          </div>
+        </section>
 
         <section v-for="group in phoneGroups" :key="group.id" class="sgroup">
           <header class="sgroup-head"><h3>{{ group.label }}</h3></header>
@@ -551,7 +514,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 type="button"
                 class="srow srow-nav srow-cat"
                 data-testid="open-apps"
-                @click="openTool('apps')"
+                @click="openApps()"
               >
                 <span class="cat-icon green"><Icon name="apps" :size="16" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
@@ -570,7 +533,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
           <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ tr('设置') }}</span>
         </button>
-        <h1 class="ellipsis">{{ active.label() }}</h1>
+        <h1 class="ellipsis">{{ atTools ? tr('工具') : active.label() }}</h1>
         <button
           type="button"
           class="icon-btn sm settings-subhead-search"
@@ -642,7 +605,9 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         </EmptyState>
       </div>
       <div v-else ref="content">
+        <ToolsView v-if="atTools" embedded :compact="compact" />
         <PaneStack
+          v-else
           :key="active.id"
           :panes="activePanes"
           :layout="active.layout"

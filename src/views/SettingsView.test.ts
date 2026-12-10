@@ -108,7 +108,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('adds DNS query & traffic stats to mobile tool grid and keeps search accessible on mobile sub-pages', async () => {
+  it('places tools behind a Settings Tools sub-page and keeps search accessible on mobile settings sub-pages', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -120,7 +120,11 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Mobile tool grid exposes DNS query and traffic stats shortcuts.
+      // Settings root stays clean without 7 inline tool tiles; tapping Tools drills into the sub-page.
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="open-tools"]').trigger('click')
+      await flushPromises()
+
       await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
       expect(store.dnsQueryOpen.value).toBe(true)
       store.dnsQueryOpen.value = false
@@ -128,6 +132,9 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="tool-traffic-stats"]').trigger('click')
       expect(store.trafficStatsOpen.value).toBe(true)
       store.trafficStatsOpen.value = false
+
+      await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      await flushPromises()
 
       // Drill into a sub-page and search from the sub-page header.
       await wrapper.get('[data-testid="open-network"]').trigger('click')
@@ -739,7 +746,7 @@ describe('SettingsView & panes (T7)', () => {
       deskStore.stop()
     }
 
-    // Mobile SettingsView: tool-exit-ip requires connection when offline, triggers manual exitIp & navigates home when connected; AboutPane hides open-data-dir on mobile.
+    // Mobile SettingsView -> Tools sub-page: tool-exit-ip requires connection when offline, triggers manual exitIp & navigates home when connected; AboutPane hides open-data-dir on mobile.
     const mobileBackend = createDemoBackend({ platform: 'android' })
     const exitIpSpy = vi.spyOn(mobileBackend, 'exitIp')
     const mobileStore = createStore(mobileBackend)
@@ -750,6 +757,8 @@ describe('SettingsView & panes (T7)', () => {
     })
     try {
       mobileStore.start()
+      await flushPromises()
+      await mobileWrapper.get('[data-testid="open-tools"]').trigger('click')
       await flushPromises()
       // Disconnected: clicking exit-ip tool shows offline toast and does not query.
       await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
@@ -769,6 +778,8 @@ describe('SettingsView & panes (T7)', () => {
       expect(mobileStore.page.value).toBe('home')
 
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
+      await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
+      await flushPromises()
       await mobileWrapper.get('[data-testid="open-backup"]').trigger('click')
       await flushPromises()
       expect(mobileWrapper.find('[data-testid="open-data-dir"]').exists()).toBe(false)

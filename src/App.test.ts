@@ -198,7 +198,7 @@ describe('App', () => {
 
     const narrow = await mountApp({}, 390)
     expect(narrow.wrapper.find('.sidebar').exists()).toBe(false)
-    // Phones keep four tabs; connections moves behind Settings with the other tools.
+    // Phones keep four tabs; tools sit inside Settings -> Tools sub-page.
     expect(narrow.wrapper.findAll('.tabbar [data-page]').map((item) => item.attributes('data-page'))).toEqual([
       'home',
       'proxies',
@@ -871,13 +871,18 @@ describe('App', () => {
     expect(order[order.length - 1]).toBe('settings')
   })
 
-  it('marks the mobile settings tab current while a tools page is open', async () => {
+  it('marks the mobile settings tab current while a tools page is open and keeps settings root clean behind a Tools entry', async () => {
     const { wrapper } = await mountApp({}, 390)
     const settingsTab = () => wrapper.find('.tabbar [data-page="settings"]')
     expect(settingsTab().attributes('aria-current')).toBeUndefined()
     await settingsTab().trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
+    // Settings root has a single clean Tools entry instead of 7 tiles.
+    expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await flushPromises()
+
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
     expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip'])
     await wrapper.find('[data-tool="rules"]').trigger('click')
@@ -886,12 +891,13 @@ describe('App', () => {
     expect(settingsTab().attributes('aria-current')).toBe('page')
     expect(wrapper.find('.main .page').exists()).toBe(true)
 
-    // A visible back control returns to the page the tool was opened from.
+    // A visible back control returns to the Tools sub-page inside Settings.
     const back = wrapper.find('[data-testid="page-back"]')
-    expect(back.text()).toBe('设置')
+    expect(back.text()).toBe('工具')
     await back.trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
+    expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="page-back"]').exists()).toBe(false)
   })
 
@@ -2166,6 +2172,8 @@ describe('App', () => {
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-tool="connections"]').trigger('click')
     await settle(1100)

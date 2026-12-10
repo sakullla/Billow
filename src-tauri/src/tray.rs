@@ -196,10 +196,10 @@ fn render_template_state(out: &mut [u8], width: u32, height: u32, state: TrayVis
         return;
     }
     let min_dim = width.min(height) as f32;
-    let radius = min_dim * 0.2;
-    let gap = radius + min_dim * 0.075;
-    let cx = width as f32 - radius - 0.5;
-    let cy = height as f32 - radius - 0.5;
+    let radius = (min_dim * 0.13).max(2.5);
+    let gap = radius + (min_dim * 0.055).max(1.5);
+    let cx = width as f32 - radius - (min_dim * 0.045).max(1.0);
+    let cy = height as f32 - radius - (min_dim * 0.065).max(1.5);
     let coverage = |distance: f32, edge: f32| (edge + 0.5 - distance).clamp(0.0, 1.0);
     for y in 0..height {
         for x in 0..width {
@@ -214,15 +214,16 @@ fn render_template_state(out: &mut [u8], width: u32, height: u32, state: TrayVis
             // Clear the glyph around the badge so the two never touch.
             let keep = 1.0 - coverage(distance, gap);
             let mut alpha = f32::from(px[3]) / 255.0 * keep;
-            let stroke = (min_dim * 0.075).max(1.5);
+            let stroke = (min_dim * 0.052).max(1.3);
             let badge = match state {
                 TrayVisualState::ConnectedBare => {
                     coverage(distance, radius) * (1.0 - coverage(distance, radius - stroke))
                 }
                 TrayVisualState::SystemProxy => coverage(distance, radius),
                 _ => {
-                    let ring = coverage(distance, radius) * (1.0 - coverage(distance, radius - stroke));
-                    ring.max(coverage(distance, radius - stroke * 2.0))
+                    let tun_stroke = (min_dim * 0.042).max(1.1);
+                    let ring = coverage(distance, radius) * (1.0 - coverage(distance, radius - tun_stroke));
+                    ring.max(coverage(distance, (radius - tun_stroke * 1.9).max(0.9)))
                 }
             };
             alpha = alpha.max(badge);
@@ -970,7 +971,8 @@ mod tests {
         assert_ne!(shapes[0], shapes[1]);
         assert_ne!(shapes[1], shapes[2]);
         let glyph = render_tray_rgba(&sample, 32, 32, TrayVisualState::SystemProxy, true);
-        let gap_pixel = ((32 - 1) * 32 + (32 - 12)) * 4 + 3;
+        // Pixel sitting directly inside the cutout halo just left of the badge.
+        let gap_pixel = ((32 - 6) * 32 + (32 - 11)) * 4 + 3;
         assert!(glyph[gap_pixel] < 255, "the glyph is cleared around the badge");
     }
 

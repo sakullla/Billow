@@ -1,125 +1,166 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   Billow 5 — "Tide"
-   Loaded last. Builds on the palette tokens: a little more depth behind the
-   content, softer and rounder surfaces, pill-shaped secondary controls, a
-   floating glass dock on phones and clearer type hierarchy. Page-specific
-   layouts live with their pages (home.css, settings.css).
+   Billow 6 — "Calm Precision / 静澜"
+   Loaded last. Unifies design tokens, tonal elevation, radii, typography,
+   desktop shell, floating mobile glass dock + bottom scrim, and cross-page
+   visual craft while inheriting all 6 color palettes and light/dark themes.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 :root {
-  --radius-card: 20px;
-  --radius-panel: 24px;
-  --radius-sheet: 28px;
+  --radius-xs: 7px;
   --radius-control: 12px;
-  --card-border: color-mix(in srgb, var(--text) 7%, transparent);
-  --glass: color-mix(in srgb, var(--surface) 76%, transparent);
-  --glass-border: color-mix(in srgb, var(--text) 9%, transparent);
+  --radius-card: 20px;
+  --radius-panel: 22px;
+  --radius-sheet: 26px;
+  --card-border: color-mix(in srgb, var(--text) 6.5%, transparent);
+  --card-border-subtle: color-mix(in srgb, var(--text) 4.5%, transparent);
+  --surface-tint: color-mix(in srgb, var(--surface) 88%, var(--bg));
+  --glass: color-mix(in srgb, var(--surface) 82%, transparent);
+  --glass-border: color-mix(in srgb, var(--text) 8.5%, transparent);
   --page-wash:
-    radial-gradient(1200px 520px at 0% -10%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 60%),
-    radial-gradient(900px 480px at 110% 0%, color-mix(in srgb, var(--data-down) 5%, transparent), transparent 62%);
-  --dock-shadow: 0 18px 40px -16px rgba(12, 22, 26, 0.32), 0 2px 8px -2px rgba(12, 22, 26, 0.08);
+    radial-gradient(960px 440px at 0% -12%, color-mix(in srgb, var(--accent) 7.5%, transparent), transparent 62%),
+    radial-gradient(760px 420px at 105% -6%, color-mix(in srgb, var(--data-down) 5%, transparent), transparent 64%);
+  --card-shadow: 0 1px 2px rgba(12, 22, 26, 0.03), 0 8px 24px -16px rgba(12, 22, 26, 0.14);
+  --dock-shadow: 0 14px 34px -12px rgba(12, 22, 26, 0.24), 0 2px 8px -2px rgba(12, 22, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  --dock-clearance: calc(64px + max(12px, var(--safe-bottom)));
 }
 
-/* ───────────── Surfaces ───────────── */
+/* ───────────── Surfaces & Elevation ───────────── */
 :root .shell:not(.compact) .main {
+  border-radius: var(--radius-panel);
   background-image: var(--page-wash);
+  box-shadow:
+    0 1px 2px rgba(12, 22, 26, 0.04),
+    0 16px 40px -24px rgba(12, 22, 26, 0.18),
+    inset 0 0 0 1px var(--card-border);
 }
 .compact .main {
   background-image: var(--page-wash);
   background-attachment: local;
 }
 .card {
+  border-radius: var(--radius-card);
   border-color: var(--card-border);
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.035), 0 10px 28px -18px rgba(12, 22, 26, 0.16), var(--card-highlight);
+  box-shadow: var(--card-shadow), var(--card-highlight);
 }
-.compact .card {
-  --radius-card: 22px;
+.compact {
+  --radius-card: 20px;
+  --page-pad: 14px;
+  --page-pad-x: 16px;
+  --row-gap: 12px;
+}
+.compact .card,
+.compact .page.proxies .group {
+  border-radius: var(--radius-card);
+  border-color: var(--card-border);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.03), var(--card-highlight);
 }
 .card-head h2 {
-  font-size: 17px;
-  font-weight: 720;
+  font-size: 15.5px;
+  font-weight: 680;
+  letter-spacing: -0.015em;
 }
 
-/* ───────────── Page heads ───────────── */
-.page-head h1 {
-  font-size: 30px;
-  font-weight: 790;
-  letter-spacing: -0.04em;
+/* ───────────── Typography & Page Headers ───────────── */
+.page-head {
+  align-items: center;
+  gap: 12px;
 }
-.compact .page-head h1 {
-  font-size: 32px;
+.page-head h1 {
+  font-size: 26px;
+  font-weight: 760;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+.compact .page-head h1,
+[data-ios-compact] .compact .page-head h1 {
+  font-size: 25px;
+  font-weight: 760;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
 }
 .page-head h1 + p,
 .page-head > div > p {
   color: var(--text-3);
-  font-weight: 520;
+  font-size: 13px;
+  font-weight: 500;
+  margin-top: 3px;
 }
 
-/* ───────────── Controls ───────────── */
+/* ───────────── Unified Controls ───────────── */
 .btn {
   border-radius: var(--radius-control);
+  font-weight: 580;
 }
 .btn.primary {
-  box-shadow: 0 8px 18px -10px var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  box-shadow: 0 6px 16px -8px color-mix(in srgb, var(--accent) 72%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 .btn.primary:hover:not(:disabled) {
-  box-shadow: 0 10px 22px -10px var(--accent), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  box-shadow: 0 9px 20px -8px color-mix(in srgb, var(--accent) 82%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 .btn:active:not(:disabled) {
   transform: scale(0.97);
 }
-.search {
-  border-radius: var(--radius-pill);
-  padding-left: 14px;
-  background: var(--glass);
-  border-color: var(--glass-border);
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.04);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-}
-.segmented {
-  padding: 4px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--sunken) 88%, transparent);
-  border-color: transparent;
-}
-.segment {
-  border-radius: var(--radius-pill);
-}
-.segment.active {
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.08), 0 4px 12px -4px rgba(12, 22, 26, 0.16);
-}
-.segment.active .icon {
-  color: var(--accent-ink);
+.icon-btn {
+  border-radius: var(--radius-control);
 }
 .tag {
   border-radius: var(--radius-pill);
   padding-left: 8px;
   padding-right: 8px;
 }
-.icon-btn {
-  border-radius: 11px;
-}
 
+/* Consistent rounded-rect search across desktop & mobile (harmonious with adjacent controls) */
 :root .shell .search,
 :root .shell .proxies-toolbar .search,
-:root .shell .settings-search {
-  border-radius: var(--radius-pill);
-  background: var(--glass);
-  border-color: var(--glass-border);
+:root .shell .settings-search,
+:root .shell .profiles-search,
+:root .shell .apps-toolbar .search {
+  height: 38px;
+  border-radius: var(--radius-control);
+  padding: 0 10px 0 12px;
+  background: color-mix(in srgb, var(--surface) 86%, var(--sunken));
+  border: 1px solid var(--card-border);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root .shell.compact .search,
+:root .shell.compact .proxies-toolbar .search,
+:root .shell.compact .settings-search,
+:root .shell.compact .profiles-search,
+:root .shell.compact .apps-toolbar .search {
+  height: 40px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  border-color: transparent;
 }
 :root .shell .search:focus-within,
 :root .shell .settings-search:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 4px var(--accent-soft);
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
+
+/* Unified sleek segmented controls */
 :root .shell .segmented {
-  border-radius: var(--radius-pill);
-  padding: 4px;
+  padding: 3px;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  border-color: transparent;
 }
 :root .shell .segmented .segment {
-  border-radius: var(--radius-pill);
+  border-radius: 10px;
+  font-weight: 560;
 }
+:root .shell .segmented .segment.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 640;
+  box-shadow: 0 1px 3px rgba(12, 22, 26, 0.08), 0 4px 10px -4px rgba(12, 22, 26, 0.14);
+}
+:root .shell .segmented .segment.active .icon {
+  color: var(--accent-ink);
+}
+
 /* Quantities read in the interface font with tabular digits, not as code. */
 .usage-text .mono,
 .profile-usage .mono,
@@ -130,57 +171,132 @@
   letter-spacing: 0;
 }
 
-/* ───────────── Desktop sidebar ───────────── */
+/* ───────────── Desktop Sidebar ───────────── */
+.sidebar {
+  padding: 16px 12px 12px;
+  gap: 8px;
+}
+.brand {
+  padding: 4px 6px 8px;
+}
+.side-search {
+  height: 36px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--surface) 64%, transparent);
+  border: 1px solid var(--card-border);
+  box-shadow: none;
+  margin-bottom: 4px;
+}
+.side-search:hover {
+  background: var(--surface);
+  border-color: var(--border-input);
+}
+.nav-group-label {
+  font-size: 11px;
+  font-weight: 640;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+  opacity: 0.78;
+}
 .nav-item {
-  border-radius: 12px;
+  position: relative;
+  border-radius: 11px;
+  min-height: 36px;
+  font-weight: 540;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
+.nav-item:hover:not(.active) {
+  background: color-mix(in srgb, var(--text) 4.5%, transparent);
+}
 .nav-item.active {
-  background: var(--surface);
+  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
   color: var(--text);
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.06), 0 6px 14px -10px rgba(12, 22, 26, 0.3), inset 0 0 0 1px var(--card-border);
+  font-weight: 640;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, var(--card-border));
 }
 .nav-item.active .icon {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 .sidebar:not(.collapsed) .nav-item.active::before {
   content: '';
   position: absolute;
   left: -6px;
-  top: 10px;
-  bottom: 10px;
+  top: 9px;
+  bottom: 9px;
   width: 3px;
   border-radius: var(--radius-pill);
   background: var(--accent);
 }
+.sidebar.collapsed .nav-item.active::before {
+  display: none;
+}
+.sidebar.collapsed .side-search,
+.sidebar.collapsed .nav-item {
+  width: 40px;
+  height: 40px;
+  min-height: 40px;
+  border-radius: 12px;
+}
+.sidebar.collapsed .side-status {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-pill);
+}
+.sidebar.collapsed .nav-count {
+  top: 2px;
+  right: 2px;
+}
 .side-status {
   border-radius: 16px;
   border: 1px solid var(--card-border);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
   box-shadow: none;
 }
 .side-status.on {
-  background-image:
-    radial-gradient(120% 120% at 0% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%);
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.04);
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--card-border));
+  background:
+    radial-gradient(120% 120% at 0% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 72%),
+    var(--surface);
+  box-shadow: 0 2px 8px -4px color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
-/* ───────────── Phone dock: a floating glass bar ───────────── */
+/* ───────────── Mobile Dock & Bottom Edge Scrim ───────────── */
 .compact .page {
-  padding-bottom: calc(var(--tabbar-h) + max(14px, var(--safe-bottom)) + 34px);
+  padding-bottom: calc(var(--dock-clearance) + 28px);
+}
+.mobile-bottom-veil {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: calc(var(--dock-clearance) + 34px);
+  z-index: 18;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    transparent 0%,
+    color-mix(in srgb, var(--bg) 74%, transparent) 44%,
+    color-mix(in srgb, var(--bg) 96%, transparent) 78%,
+    var(--bg) 100%
+  );
+}
+html[data-keyboard] .mobile-bottom-veil {
+  display: none;
 }
 .compact .tabbar {
+  z-index: 20;
   left: calc(14px + var(--safe-left));
   right: calc(14px + var(--safe-right));
-  bottom: max(12px, calc(var(--safe-bottom) - 6px));
+  bottom: max(12px, calc(var(--safe-bottom) + 4px));
   min-height: 0;
-  padding: 6px;
-  border-radius: 28px;
+  padding: 5px;
+  border-radius: 26px;
   border: 1px solid var(--glass-border);
-  background: color-mix(in srgb, var(--surface) 72%, transparent);
-  backdrop-filter: saturate(180%) blur(26px);
-  -webkit-backdrop-filter: saturate(180%) blur(26px);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  backdrop-filter: saturate(190%) blur(28px);
+  -webkit-backdrop-filter: saturate(190%) blur(28px);
   box-shadow: var(--dock-shadow);
-  gap: 4px;
+  gap: 3px;
 }
 @media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
   .compact .tabbar {
@@ -188,15 +304,19 @@
   }
 }
 .compact .tab {
-  min-height: 50px;
-  border-radius: 22px;
-  gap: 1px;
+  min-height: 48px;
+  border-radius: 21px;
+  gap: 2px;
   font-size: 10.5px;
-  font-weight: 600;
-  transition: background var(--dur-base) var(--ease), color var(--dur-fast) var(--ease);
+  font-weight: 580;
+  color: var(--text-3);
+  transition: background var(--dur-base) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.compact .tab:active {
+  transform: scale(0.96);
 }
 .compact .tab.active {
-  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent-ink);
   font-weight: 700;
 }
@@ -204,60 +324,154 @@
   transform: none;
 }
 
-/* ───────────── Lists and rows shared across pages ───────────── */
+/* Keep mobile toasts and floating save bars cleanly above the floating dock */
+.compact .toasts {
+  bottom: calc(var(--dock-clearance) + 12px);
+}
+.settings-phone .save-bar,
+.settings-phone .floating-save-bar {
+  bottom: calc(var(--dock-clearance) + 12px);
+}
+
+/* ───────────── Lists and Rows Shared Across Pages ───────────── */
 .delay,
 .home-group-delay {
   border-radius: var(--radius-pill);
-  font-weight: 680;
+  font-weight: 660;
 }
 
-/* ───────────── Proxies: node cards ───────────── */
+/* ───────────── Proxies: Tonal Node Cards & Mobile Mode Bar ───────────── */
+.proxies-mobile-mode .segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+}
+.proxies-mobile-mode .segmented .segment {
+  justify-content: center;
+  min-width: 0;
+}
+:root .shell.compact .proxies-toolbar .options-btn,
+:root .shell.compact .proxies-toolbar .locate-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-control);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  box-shadow: none;
+}
+:root .shell.compact .proxies-toolbar .options-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.proxies-connect-bar {
+  padding: 9px 12px 9px 14px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--card-border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.proxies-connect-bar.direct-bar {
+  border-color: color-mix(in srgb, var(--fair) 28%, var(--card-border));
+  background: color-mix(in srgb, var(--fair) 7%, var(--surface));
+}
 .shell:not(.compact) .nodes:not(.list) {
-  gap: 10px;
+  gap: 8px;
+  padding: 10px 12px 12px;
   background: transparent;
 }
 .shell:not(.compact) .nodes:not(.dense):not(.list) .node {
-  border-radius: 16px;
-  padding: 12px 12px 12px 16px;
-  border-color: var(--card-border);
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.03);
+  border-radius: 14px;
+  padding: 11px 12px 11px 14px;
+  background: color-mix(in srgb, var(--surface-2) 64%, var(--surface));
+  border: 1px solid var(--card-border-subtle);
+  box-shadow: none;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .shell:not(.compact) .node:hover:not(.selected):not(.locked) {
   transform: translateY(-1px);
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
-  box-shadow: 0 10px 20px -14px rgba(12, 22, 26, 0.35);
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--card-border));
+  box-shadow: 0 8px 18px -12px rgba(12, 22, 26, 0.28);
+}
+/* Quieter desktop node cards: keep fav & single-test understated until hovered or active */
+@media (hover: hover) {
+  .shell:not(.compact) .node:not(:hover):not(:focus-within) .node-fav:not(.on) {
+    opacity: 0.22;
+  }
+  .shell:not(.compact) .node:not(:hover):not(:focus-within) .delay.none {
+    opacity: 0.45;
+  }
 }
 .node.selected {
-  border-color: color-mix(in srgb, var(--accent) 70%, transparent);
-  background: linear-gradient(140deg, color-mix(in srgb, var(--accent) 13%, var(--surface)), var(--surface) 80%);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent), 0 10px 22px -16px var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 13%, var(--surface)), var(--surface) 84%);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent), 0 8px 18px -14px var(--accent);
 }
 .node.selected::before {
   left: 5px;
-  top: 12px;
-  bottom: 12px;
+  top: 11px;
+  bottom: 11px;
 }
 .node-type {
   border-radius: 6px;
 }
 .compact .nodes:not(.dense) .node.selected {
-  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
   box-shadow: none;
+}
+.compact .nodes.dense .node {
+  padding: 10px 8px 10px 11px;
+  gap: 4px;
+}
+.compact .nodes.dense .node-fav {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  opacity: 0.48;
+}
+.compact .nodes.dense .node-fav.on {
+  opacity: 1;
 }
 .group-card,
 .proxy-group {
   overflow: hidden;
 }
 
-/* ───────────── Overlays ───────────── */
+/* ───────────── Profiles Polish ───────────── */
+.profiles-nav-row:not(:has(.profiles-tabs)) {
+  justify-content: flex-start;
+}
+.profiles-nav-row:not(:has(.profiles-tabs)) .profiles-search-wrap {
+  margin-left: 0;
+  width: min(320px, 100%);
+}
+.card.profile {
+  border-color: var(--card-border);
+}
+.card.profile.active {
+  border-color: color-mix(in srgb, var(--accent) 56%, var(--card-border));
+  background:
+    radial-gradient(120% 100% at 0% 0%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 64%),
+    var(--surface);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent), var(--card-shadow);
+}
+.card.custom-nodes-entry {
+  background: var(--surface-tint);
+  border-style: dashed;
+  border-color: var(--border-input);
+  box-shadow: none;
+}
+
+/* ───────────── Overlays & Dialogs ───────────── */
 .modal {
   border: 1px solid var(--card-border);
-  box-shadow: 0 30px 80px -24px rgba(12, 22, 26, 0.45), 0 4px 18px -6px rgba(12, 22, 26, 0.12);
+  border-radius: var(--radius-panel);
+  box-shadow: 0 28px 72px -20px rgba(12, 22, 26, 0.42), 0 4px 16px -6px rgba(12, 22, 26, 0.12);
 }
-.toast {
+.toast,
+.compact .toast {
   border-radius: var(--radius-pill);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
 }
 .diff-view,
 .qr-panel,
@@ -267,20 +481,26 @@
 .snapshot-item {
   border-color: var(--card-border);
 }
-/* ───────────── Home focal hierarchy ───────────── */
+
+/* ───────────── Home Focal Hierarchy ───────────── */
 .page.home .hero {
-  box-shadow: 0 2px 4px rgba(12, 22, 26, 0.04), 0 14px 32px -18px rgba(12, 22, 26, 0.2), var(--card-highlight);
+  border-radius: calc(var(--radius-card) + 4px);
+  border-color: color-mix(in srgb, var(--accent) 14%, var(--card-border));
+  box-shadow: 0 2px 4px rgba(12, 22, 26, 0.04), 0 16px 36px -20px rgba(12, 22, 26, 0.22), var(--card-highlight);
+}
+.page.home .hero.on:not(.bare) {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--card-border));
 }
 .page.home .home-columns .home-aux-card {
-  background: color-mix(in srgb, var(--surface) 82%, var(--bg));
-  border-color: color-mix(in srgb, var(--card-border) 88%, transparent);
-  box-shadow: none;
+  background: var(--surface);
+  border-color: var(--card-border);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.025), var(--card-highlight);
 }
 .page.home .home-columns .home-aux-card .card-head h2,
 .page.home .home-columns .home-aux-card .control-head h2 {
-  font-size: var(--text-base);
-  font-weight: 640;
-  color: var(--text-2);
+  font-size: 14.5px;
+  font-weight: 660;
+  color: var(--text);
 }
 
 .hero-mode-badge,
@@ -290,20 +510,94 @@
   border-radius: var(--radius-pill);
 }
 
-/* ───────────── Dark theme depth ───────────── */
+/* ───────────── Tables & Tool Pages Polish ───────────── */
+.table-card {
+  border-color: var(--card-border);
+}
+.shell:not(.compact) .table-card thead th {
+  font-size: 11.5px;
+  font-weight: 620;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+}
+.shell:not(.compact) .conn-table tbody tr,
+.shell:not(.compact) .rules-table tbody tr {
+  transition: background var(--dur-fast) var(--ease);
+}
+@media (hover: hover) {
+  .shell:not(.compact) .rules-table tbody tr:not(:hover):not(:focus-within) .rule-row-actions {
+    opacity: 0.4;
+  }
+}
+:root[lang^='en'] .compact .rule-hit::before {
+  content: 'Hits ';
+}
+.conn-stat-item,
+.conn-rule-box {
+  border-color: var(--card-border-subtle);
+  background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
+}
+.compact .res-toolbar .toolbar-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.compact .res-toolbar .toolbar-options .segmented {
+  flex: 1 1 auto;
+}
+.compact .log-toolbar .segmented {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+
+/* ───────────── Dark Theme Depth ───────────── */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
+    --card-border: rgba(255, 255, 255, 0.068);
+    --card-border-subtle: rgba(255, 255, 255, 0.045);
+    --glass: color-mix(in srgb, var(--surface) 84%, transparent);
+    --glass-border: rgba(255, 255, 255, 0.09);
     --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-    --dock-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.03);
+    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -18px rgba(0, 0, 0, 0.56);
+    --dock-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  }
+  :root:not([data-theme='light']) .shell .segmented {
+    background: rgba(255, 255, 255, 0.055);
+  }
+  :root:not([data-theme='light']) .shell .segmented .segment.active {
+    background: var(--segment-active-bg, var(--surface-2));
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  }
+  :root:not([data-theme='light']) .shell.compact .search,
+  :root:not([data-theme='light']) .shell.compact .settings-search {
+    background: rgba(255, 255, 255, 0.06);
   }
 }
 :root[data-theme='dark'] {
+  --card-border: rgba(255, 255, 255, 0.068);
+  --card-border-subtle: rgba(255, 255, 255, 0.045);
+  --glass: color-mix(in srgb, var(--surface) 84%, transparent);
+  --glass-border: rgba(255, 255, 255, 0.09);
   --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --dock-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -18px rgba(0, 0, 0, 0.56);
+  --dock-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+:root[data-theme='dark'] .shell .segmented {
+  background: rgba(255, 255, 255, 0.055);
+}
+:root[data-theme='dark'] .shell .segmented .segment.active {
+  background: var(--segment-active-bg, var(--surface-2));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+:root[data-theme='dark'] .shell.compact .search,
+:root[data-theme='dark'] .shell.compact .settings-search {
+  background: rgba(255, 255, 255, 0.06);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled),
+  .compact .tab:active,
   .hero-scene-badge:active,
   .hero-exit-ip-btn:active {
     transform: none;

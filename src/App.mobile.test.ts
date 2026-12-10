@@ -690,6 +690,8 @@ describe('phone layout', () => {
 
     store.go('settings')
     await flushPromises()
+    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await flushPromises()
 
     // Mobile tool grid opens DNS query dialog while keeping [data-toast-layer] non-inert.
     await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')

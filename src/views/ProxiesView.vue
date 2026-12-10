@@ -2103,12 +2103,12 @@ onBeforeUnmount(() => {
 .btn.filter-drawer-toggle {
   flex: none;
   gap: 5px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  height: 38px;
+  padding: 0 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--card-border, var(--border));
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
   color: var(--text-2);
   font-size: var(--text-sm);
   font-weight: 560;
@@ -2129,14 +2129,23 @@ onBeforeUnmount(() => {
 
 .btn.locate-btn {
   flex: none;
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   padding: 0;
-  border-radius: 10px;
-  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--card-border, var(--border));
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
   color: var(--text-2);
+}
+
+:global(.compact .btn.filter-drawer-toggle),
+:global(.compact .btn.locate-btn) {
+  height: 40px;
+}
+
+:global(.compact .btn.locate-btn) {
+  width: 40px;
 }
 
 .btn.locate-btn:hover:not(:disabled) {
@@ -2201,7 +2210,8 @@ onBeforeUnmount(() => {
 /* The whole selector stays inside the global wrapper: Vue drops anything after
    it, which once turned this into a page-wide `.compact` pill radius. */
 :global(.compact .proxy-active-filter-pill) {
-  height: 30px;
+  order: 3;
+  height: 28px;
   border-radius: var(--radius-pill);
 }
 
@@ -2414,11 +2424,11 @@ onBeforeUnmount(() => {
 
 @media (hover: none) {
   .node-fav {
-    width: 32px;
-    height: 32px;
-    min-width: 32px;
-    min-height: 32px;
-    opacity: 0.56;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    min-height: 28px;
+    opacity: 0.38;
   }
   .node-fav.active {
     opacity: 1;
@@ -2426,10 +2436,10 @@ onBeforeUnmount(() => {
 }
 
 :global(.compact .node-fav) {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
 }
 
 :global(.nodes.dense .node-fav) {
@@ -2438,10 +2448,10 @@ onBeforeUnmount(() => {
 }
 
 :global(.compact .nodes.dense .node-fav) {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
 }
 
 @media (prefers-reduced-motion: reduce) {

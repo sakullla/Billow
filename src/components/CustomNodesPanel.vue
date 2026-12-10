@@ -1192,7 +1192,27 @@ async function confirmDelete() {
 
 :global(.compact .custom-nodes-workspace .custom-node-card-top),
 .custom-nodes-workspace.is-compact .custom-node-card-top {
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 10px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-filter-chips),
+.custom-nodes-workspace.is-compact .custom-filter-chips {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-filter-chips::-webkit-scrollbar),
+.custom-nodes-workspace.is-compact .custom-filter-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.custom-node-title-wrap {
   flex-wrap: wrap;
+  row-gap: 4px;
 }
 
 .custom-batch-bar {

@@ -513,11 +513,13 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     wrapper.unmount()
 
-    // Mobile settings tool grid exposes on-demand Exit IP tile
+    // Mobile settings -> Tools sub-page exposes on-demand Exit IP row
     const mobile = await mountApp({}, 390)
     const mobileExitSpy = vi.spyOn(mobile.backend, 'exitIp')
     await connect(mobile.wrapper)
     await mobile.wrapper.get('.tabbar [data-page="settings"]').trigger('click')
+    await flushPromises()
+    await mobile.wrapper.get('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
     const exitTile = mobile.wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]')
     expect(exitTile.exists()).toBe(true)
@@ -676,6 +678,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     const { wrapper } = await mountApp({ platform: 'android' }, 390)
     await connect(wrapper)
     await wrapper.get('.tabbar [data-page="settings"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
     await settle(80)

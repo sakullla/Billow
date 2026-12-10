@@ -1470,8 +1470,8 @@ function onMore(item: MenuItem) {
 
 .rule-matcher-title {
   margin: 0;
-  font-size: var(--text-md, 15px);
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 660;
 }
 
 .rule-matcher-form {
@@ -1538,9 +1538,9 @@ function onMore(item: MenuItem) {
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-sm, 8px);
+  border-radius: var(--radius-control);
   background: var(--surface-2, rgba(127, 127, 127, 0.08));
-  border: 1px solid var(--border);
+  border: 1px solid var(--card-border-subtle, var(--border));
 }
 
 .rule-matcher-hit-main {
@@ -1597,8 +1597,8 @@ function onMore(item: MenuItem) {
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
-  border-radius: var(--radius-sm, 8px);
-  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--card-border-subtle, var(--border));
 }
 
 .rule-matcher-item-body {

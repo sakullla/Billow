@@ -211,14 +211,14 @@ function writeConnFiltersOpen(open: boolean) {
 }
 
 const connCols = useColumnResize('connections', [
-  { id: 'host', defaultWidth: 214, minWidth: 120, maxWidth: 680 },
-  { id: 'process', defaultWidth: 96, minWidth: 68, maxWidth: 360 },
-  { id: 'rule', defaultWidth: 142, minWidth: 84, maxWidth: 480 },
-  { id: 'chain', defaultWidth: 192, minWidth: 110, maxWidth: 640 },
-  { id: 'speed', defaultWidth: 104, minWidth: 76, maxWidth: 220 },
-  { id: 'download', defaultWidth: 74, minWidth: 60, maxWidth: 180 },
-  { id: 'upload', defaultWidth: 74, minWidth: 60, maxWidth: 180 },
-  { id: 'time', defaultWidth: 64, minWidth: 54, maxWidth: 180 },
+  { id: 'host', defaultWidth: 256, minWidth: 150, maxWidth: 680 },
+  { id: 'process', defaultWidth: 88, minWidth: 64, maxWidth: 360 },
+  { id: 'rule', defaultWidth: 136, minWidth: 84, maxWidth: 480 },
+  { id: 'chain', defaultWidth: 172, minWidth: 110, maxWidth: 640 },
+  { id: 'speed', defaultWidth: 96, minWidth: 74, maxWidth: 220 },
+  { id: 'download', defaultWidth: 68, minWidth: 58, maxWidth: 180 },
+  { id: 'upload', defaultWidth: 68, minWidth: 58, maxWidth: 180 },
+  { id: 'time', defaultWidth: 56, minWidth: 48, maxWidth: 180 },
 ], {
   measure: () => {
     const head = tableScroll.value
@@ -238,8 +238,8 @@ const connCols = useColumnResize('connections', [
  */
 const connColStyle = (id: 'host' | 'rule' | 'chain') => {
   if (connCols.customized.value) return { width: `${connCols.widths[id]}px` }
-  if (id === 'rule') return { width: '19%' }
-  if (id === 'chain') return { width: '27%' }
+  if (id === 'rule') return { width: '14%' }
+  if (id === 'chain') return { width: '18%' }
   return undefined
 }
 
@@ -3153,7 +3153,10 @@ watch([() => snap.value.connected, tab], () => {
 
 :global(.conn-inspector-layer) {
   position: fixed;
-  inset: 0;
+  top: var(--titlebar-h, 0px);
+  right: 0;
+  bottom: 0;
+  left: 0;
   z-index: 40;
   display: flex;
   justify-content: flex-end;

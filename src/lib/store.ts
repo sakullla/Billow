@@ -76,11 +76,12 @@ import {
 
 export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'settings' | 'apps'
 /**
- * Settings categories. `home` is the phone's category list; desktop shows the
- * general page for it, so it is always a valid landing tab.
+ * Settings categories. `home` is the phone's category list; `tools` is the
+ * phone's grouped tools sub-page; desktop shows the general page for both.
  */
 export type SettingsTab =
   | 'home'
+  | 'tools'
   | 'general'
   | 'proxy'
   | 'tun'

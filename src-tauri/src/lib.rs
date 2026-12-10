@@ -4780,16 +4780,17 @@ fn macos_tray_speed_active(show_tray_speed: bool, connected: bool) -> bool {
 
 /// Icon plus two stacked rate lines; the longest line is "999 KB/s ↑".
 #[cfg(target_os = "macos")]
-const MACOS_TRAY_SPEED_WIDTH: f64 = 88.0;
+const MACOS_TRAY_SPEED_WIDTH: f64 = 70.0;
 
-/// Two 9 pt lines fit the 22 pt menu bar with a 9.5 pt line height, raised
-/// 3 pt so the pair is centered (measured with AppKit's status bar button).
+/// Two 8.5 pt lines with a 9.0 pt line height (18 pt total) match the 18 pt
+/// menu bar icon height; a -3.0 pt baseline offset aligns the pair vertically
+/// with the status bar icon and neighbouring menu bar items in AppKit.
 #[cfg(target_os = "macos")]
-const MACOS_TRAY_SPEED_FONT_SIZE: f64 = 9.0;
+const MACOS_TRAY_SPEED_FONT_SIZE: f64 = 8.5;
 #[cfg(target_os = "macos")]
-const MACOS_TRAY_SPEED_LINE_HEIGHT: f64 = 9.5;
+const MACOS_TRAY_SPEED_LINE_HEIGHT: f64 = 9.0;
 #[cfg(target_os = "macos")]
-const MACOS_TRAY_SPEED_BASELINE: f64 = 3.0;
+const MACOS_TRAY_SPEED_BASELINE: f64 = -3.0;
 
 /// The stacked speed title: tabular system digits, right-aligned, fixed lines.
 #[cfg(target_os = "macos")]
@@ -4797,14 +4798,14 @@ fn macos_tray_speed_title(text: &str) -> objc2::rc::Retained<objc2_foundation::N
     use objc2::runtime::AnyObject;
     use objc2::AllocAnyThread;
     use objc2_app_kit::{
-        NSBaselineOffsetAttributeName, NSColor, NSFont, NSFontAttributeName, NSFontWeightSemibold,
+        NSBaselineOffsetAttributeName, NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium,
         NSForegroundColorAttributeName, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
         NSTextAlignment,
     };
     use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber, NSString};
 
-    // SAFETY: `NSFontWeightSemibold` is an AppKit extern constant initialized by the framework.
-    let weight = unsafe { NSFontWeightSemibold };
+    // SAFETY: `NSFontWeightMedium` is an AppKit extern constant initialized by the framework.
+    let weight = unsafe { NSFontWeightMedium };
     let font = NSFont::monospacedDigitSystemFontOfSize_weight(MACOS_TRAY_SPEED_FONT_SIZE, weight);
     let style = NSMutableParagraphStyle::new();
     style.setAlignment(NSTextAlignment::Right);

@@ -2608,9 +2608,26 @@ const showRefreshBanner = computed(() => {
 }
 
 .profiles-more-btn {
-  min-width: 32px;
-  padding: 0 8px;
+  position: relative;
+  min-width: 34px;
+  padding: 0 9px;
   gap: 5px;
+}
+
+.profiles-more-btn .menu-trigger-dot {
+  top: -2px;
+  right: -2px;
+  box-shadow: 0 0 0 2px var(--bg);
+}
+
+:global(.compact .page.profiles .page-head) {
+  align-items: flex-start;
+  row-gap: 10px;
+}
+
+:global(.compact .page.profiles .page-head .head-actions) {
+  width: 100%;
+  justify-content: flex-end;
 }
 
 .profiles-qr-error {

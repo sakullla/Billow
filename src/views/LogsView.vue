@@ -1045,7 +1045,11 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 .log-runtime-level.is-compact {
   flex: 1 1 auto;
   min-width: 0;
-  justify-content: flex-end;
+  justify-content: space-between;
+}
+:global(.compact .log-toolbar > .btn.ghost.sm) {
+  align-self: flex-start;
+  width: auto;
 }
 .log-runtime-label {
   white-space: nowrap;

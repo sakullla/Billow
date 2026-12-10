@@ -119,7 +119,7 @@ function navTitle(item: { id: PageId; label: string }): string {
 }
 const TOOL_PAGES: readonly PageId[] = ['connections', 'rules', 'resources', 'logs', 'apps']
 
-/** Connections/rules/resources/logs live behind Settings on mobile, so Settings is the current tab there. */
+/** Connections/rules/resources/logs/apps live behind Settings on mobile, so Settings is the current tab there. */
 function isTabCurrent(id: PageId): boolean {
   return store.page.value === id || (id === 'settings' && TOOL_PAGES.includes(store.page.value))
 }
@@ -142,6 +142,9 @@ const backTo = ref<PageId | null>(null)
 const backLabel = computed(() => {
   if (hasConnectionReturn.value) return tr('返回连接')
   if (hasRuleReturn.value) return tr('返回规则')
+  if ((backTo.value ?? 'settings') === 'settings' && store.settingsTab.value === 'tools' && store.page.value !== 'apps') {
+    return tr('工具')
+  }
   return PAGES.find((page) => page.id === backTo.value)?.label ?? tr('设置')
 })
 const backTitle = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
@@ -1043,6 +1046,7 @@ defineExpose({ store })
     ]"
   >
     <div v-if="compact" class="mobile-status-veil" aria-hidden="true" />
+    <div v-if="compact" class="mobile-bottom-veil" aria-hidden="true" />
     <div
       v-if="compact && iosSwipeProgress > 0"
       class="ios-edge-back"

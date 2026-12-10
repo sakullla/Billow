@@ -446,5 +446,24 @@ watch(
 
 .app-sys-tag {
   flex: none;
+  margin-left: 0;
+}
+
+:global(.compact .apps-toolbar) {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+:global(.compact .apps-toolbar .search) {
+  flex: 1 1 180px;
+}
+
+:global(.apps-toolbar .chip-btn),
+:global(.apps-toolbar .icon-btn) {
+  height: 38px;
+}
+
+:global(.app-row:hover) {
+  background: var(--hover);
 }
 </style>

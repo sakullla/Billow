@@ -9,7 +9,7 @@ import type { KernelEngine } from '../types'
  * banners and the effective-config viewer can all jump to the exact row.
  */
 
-export type CategoryId = Exclude<SettingsTab, 'home'>
+export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
 export type CategoryTone = 'slate' | 'blue' | 'indigo' | 'teal' | 'amber' | 'violet' | 'orange' | 'green' | 'gray'
 
 export interface PlatformContext {
@@ -101,7 +101,7 @@ export function visiblePanes(category: SettingsCategory, ctx: PlatformContext): 
 
 /** The page that shows a tab. Pane ids (`dns`, `tun`, `about`...) resolve to their page. */
 export function categoryOf(tab: SettingsTab): SettingsCategory {
-  if (tab === 'home') return SETTINGS_CATEGORIES[0]!
+  if (tab === 'home' || tab === 'tools') return SETTINGS_CATEGORIES[0]!
   return (
     SETTINGS_CATEGORIES.find((category) => category.id === tab || category.panes.includes(tab)) ?? SETTINGS_CATEGORIES[0]!
   )
