@@ -509,3 +509,55 @@ describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
     expect(store.settingsFocus.value).toBe('webdav-auto-sync')
   })
 })
+
+describe('HomeView visual decluttering & Hero focus (R4)', () => {
+  it('surfaces active outbound mode in the Hero headline alongside status, node and live traffic while decluttering auxiliary cards', async () => {
+    const { wrapper, store, backend } = await mountHome()
+
+    // Hero surfaces status + outbound mode badge + active node pill.
+    expect(wrapper.find('[data-testid="status"]').text()).toBe('未连接')
+    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('规则')
+    expect(wrapper.find('[data-testid="hero-node-pill"]').exists()).toBe(true)
+
+    // Secondary topbar utilities are styled as quiet inline actions while profile selector remains reachable.
+    expect(wrapper.find('[data-testid="copy-proxy-cmd"]').classes()).toContain('hero-util-btn')
+    expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
+
+    // Auxiliary cards adopt the calmer secondary tier while preserving all core actions.
+    for (const id of ['control-card', 'profile-card', 'groups-card']) {
+      expect(wrapper.find(`[data-testid="${id}"]`).classes()).toContain('home-aux-card')
+    }
+
+    // Switching mode updates the Hero mode badge immediately and preserves direct-mode shortcut.
+    await wrapper.find('[data-testid="mode-segmented"] [data-value="global"]').trigger('click')
+    await settle(300)
+    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('全局')
+
+    await wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').trigger('click')
+    await settle(300)
+    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('直连')
+    expect(wrapper.find('[data-testid="home-switch-rule"]').exists()).toBe(true)
+
+    await wrapper.find('[data-testid="home-switch-rule"]').trigger('click')
+    await settle(300)
+    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('规则')
+
+    // Connecting activates live traffic, runtime strip, and quiet on-demand Exit IP utility without background queries.
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(store.connected.value).toBe(true)
+    expect(wrapper.find('[data-testid="rates"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(true)
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    const exitTrigger = wrapper.find('[data-testid="home-exit-ip-trigger"]')
+    expect(exitTrigger.exists()).toBe(true)
+    expect(exitTrigger.classes()).toContain('hero-util-btn')
+    await exitTrigger.trigger('click')
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="exit-ip-card"]').classes()).toContain('home-aux-card')
+  })
+})

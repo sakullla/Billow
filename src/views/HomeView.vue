@@ -706,7 +706,7 @@ onBeforeUnmount(() => {
             <button
               v-if="showExitIpTrigger"
               type="button"
-              class="hero-exit-ip-btn"
+              class="hero-exit-ip-btn hero-util-btn"
               :title="t('exitIp.onDemandHint')"
               :aria-label="t('exitIp.query')"
               data-testid="home-exit-ip-trigger"
@@ -718,7 +718,7 @@ onBeforeUnmount(() => {
             <button
               v-if="trafficHistoryEnabled && !snap.connected"
               type="button"
-              class="hero-stats-btn"
+              class="hero-stats-btn hero-util-btn"
               :title="t('settings.traffic.viewButton')"
               :aria-label="t('settings.traffic.viewButton')"
               data-testid="home-traffic-stats"
@@ -730,7 +730,7 @@ onBeforeUnmount(() => {
             <button
               v-if="desktop && snap.mixed_port"
               type="button"
-              class="hero-port-btn mono"
+              class="hero-port-btn hero-util-btn mono"
               :class="{ copied: portCopied }"
               :title="tr('点击复制终端环境变量 (127.0.0.1:{0})', { 0: snap.mixed_port })"
               data-testid="copy-proxy-cmd"
@@ -778,6 +778,10 @@ onBeforeUnmount(() => {
           <div class="hero-state">
             <div class="hero-headline">
               <h1 class="status-word" data-testid="status">{{ status.word }}</h1>
+              <span v-if="activeMode" class="hero-mode-badge" data-testid="hero-mode-badge">
+                <Icon :name="activeMode.icon" :size="12" aria-hidden="true" />
+                <span>{{ activeMode.label }}</span>
+              </span>
             </div>
             <p v-if="store.connectStage.value" class="hero-sub muted" role="status">{{ store.connectStage.value }}</p>
             <div v-else class="hero-context">
@@ -931,7 +935,7 @@ onBeforeUnmount(() => {
       <div class="home-columns">
         <div class="home-col">
           <!-- Control Center: Outbound Mode + Tactile Traffic Takeover Bento Tiles -->
-          <section class="card control-card" data-testid="control-card">
+          <section class="card home-aux-card control-card" data-testid="control-card">
             <div class="control-block" data-testid="mode-card">
               <header class="control-head">
                 <h2>{{ tr('出站模式') }}</h2>
@@ -1026,7 +1030,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <section class="card home-subscription" data-testid="profile-card">
+          <section class="card home-aux-card home-subscription" data-testid="profile-card">
             <header class="card-head">
               <h2>{{ tr('当前配置') }}</h2>
               <button type="button" class="btn ghost sm" @click="store.go('profiles')">{{ tr('管理') }}<Icon name="chevron-right" :size="14" /></button>
@@ -1145,7 +1149,7 @@ onBeforeUnmount(() => {
           <!-- Exit IP (R40, R7): shown when auto_exit_ip is enabled, or temporarily after a manual on-demand query. -->
           <section
             v-if="showExitIpCard"
-            class="card exit-ip-card"
+            class="card home-aux-card exit-ip-card"
             :class="{ stale: store.exitIpStale.value }"
             data-testid="exit-ip-card"
           >
@@ -1245,7 +1249,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="home-col">
-          <section class="card home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
+          <section class="card home-aux-card home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
             <header class="card-head">
               <h2> {{ tr('代理组') }}<span v-if="allPickableGroups.length" class="card-count">{{ allPickableGroups.length }}</span>
                 <span v-if="snap.mode === 'direct' && manualGroups.length" class="tag sm">{{ tr('直连中') }}</span>
@@ -1528,13 +1532,13 @@ onBeforeUnmount(() => {
   gap: 5px;
   height: 28px;
   flex: none;
-  padding: 0 10px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--text-2);
+  color: var(--text-3);
   font-size: var(--text-xs);
-  font-weight: 600;
+  font-weight: 580;
   -webkit-tap-highlight-color: transparent;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
@@ -1546,8 +1550,11 @@ onBeforeUnmount(() => {
 
 .hero-stats-btn:hover {
   background: var(--hover);
-  border-color: var(--border-input);
   color: var(--text);
+}
+
+.hero-stats-btn:hover .icon {
+  color: var(--text-2);
 }
 
 .hero-stats-btn:focus-visible {
@@ -1564,6 +1571,15 @@ onBeforeUnmount(() => {
   padding: 0 8px;
   font-size: 11px;
   border-radius: var(--radius-pill);
+  color: var(--text-3);
+  border-color: var(--border);
+  background: transparent;
+}
+
+.exit-ip-auto-chip.active {
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: var(--accent-soft);
 }
 
 .exit-ip-result {

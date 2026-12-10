@@ -83,11 +83,6 @@ const sideMetaText = computed(() => {
   const profileName = activeProfileName.value
   return profileName ? `${sideModeLabel.value} · ${profileName}` : sideModeLabel.value
 })
-const themeMeta = computed(() => {
-  if (store.theme.value === 'light') return { icon: 'sun', label: tr('浅色主题') }
-  if (store.theme.value === 'dark') return { icon: 'moon', label: tr('深色主题') }
-  return { icon: 'laptop', label: tr('跟随系统') }
-})
 
 const views = {
   home: HomeView,
@@ -1066,17 +1061,6 @@ defineExpose({ store })
         <span class="brand-name">Billow</span>
         <div class="brand-actions" @mousedown.stop>
           <button
-            v-if="!sidebarCollapsed"
-            type="button"
-            class="icon-btn sm theme-quick-btn"
-            :aria-label="tr('切换主题（当前：{0}）', { 0: themeMeta.label })"
-            :title="tr('切换主题（当前：{0}）', { 0: themeMeta.label })"
-            data-testid="sidebar-theme-toggle"
-            @click="store.cycleTheme()"
-          >
-            <Icon :name="themeMeta.icon" :size="15" />
-          </button>
-          <button
             type="button"
             class="icon-btn sm sidebar-toggle"
             :aria-expanded="!sidebarCollapsed"
@@ -1102,7 +1086,14 @@ defineExpose({ store })
         <kbd class="palette-kbd">{{ paletteKey }}</kbd>
       </button>
       <nav class="nav" :aria-label="tr('主导航')">
-        <div v-for="group in navGroups" :key="group.id" class="nav-group" role="group" :aria-label="group.label">
+        <div
+          v-for="group in navGroups"
+          :key="group.id"
+          class="nav-group"
+          :class="`nav-group-${group.id}`"
+          role="group"
+          :aria-label="group.label"
+        >
           <p class="nav-group-label">{{ group.label }}</p>
           <button
             v-for="item in group.pages"
@@ -1123,17 +1114,6 @@ defineExpose({ store })
         </div>
       </nav>
       <div class="side-foot">
-        <button
-          v-if="sidebarCollapsed"
-          type="button"
-          class="nav-item side-theme-btn"
-          :aria-label="tr('切换主题（当前：{0}）', { 0: themeMeta.label })"
-          :title="tr('切换主题（当前：{0}）', { 0: themeMeta.label })"
-          data-testid="sidebar-theme-toggle"
-          @click="store.cycleTheme()"
-        >
-          <Icon :name="themeMeta.icon" :size="16" />
-        </button>
         <button
           type="button"
           class="nav-item"

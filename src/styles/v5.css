@@ -154,12 +154,14 @@
   background: var(--accent);
 }
 .side-status {
-  border-radius: 18px;
+  border-radius: 16px;
   border: 1px solid var(--card-border);
+  box-shadow: none;
 }
 .side-status.on {
   background-image:
-    radial-gradient(120% 120% at 0% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%);
+    radial-gradient(120% 120% at 0% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 70%);
+  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.04);
 }
 
 /* ───────────── Phone dock: a floating glass bar ───────────── */
@@ -265,6 +267,23 @@
 .snapshot-item {
   border-color: var(--card-border);
 }
+/* ───────────── Home focal hierarchy ───────────── */
+.page.home .hero {
+  box-shadow: 0 2px 4px rgba(12, 22, 26, 0.04), 0 14px 32px -18px rgba(12, 22, 26, 0.2), var(--card-highlight);
+}
+.page.home .home-columns .home-aux-card {
+  background: color-mix(in srgb, var(--surface) 82%, var(--bg));
+  border-color: color-mix(in srgb, var(--card-border) 88%, transparent);
+  box-shadow: none;
+}
+.page.home .home-columns .home-aux-card .card-head h2,
+.page.home .home-columns .home-aux-card .control-head h2 {
+  font-size: var(--text-base);
+  font-weight: 640;
+  color: var(--text-2);
+}
+
+.hero-mode-badge,
 .hero-scene-badge,
 .hero-exit-ip-btn,
 .wifi-ssid-chip {
