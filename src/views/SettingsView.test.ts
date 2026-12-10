@@ -532,6 +532,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(row.attributes('data-setting')).toBe('win-service')
       expect(row.text()).toContain('需要修复')
       expect(winWrapper.get('[data-testid="win-service-repair-hint"]').text()).toContain('当前服务版本为')
+      expect(winWrapper.find('[data-testid="win-service-meta"]').exists()).toBe(true)
 
       // Policy/binary needs_repair with matching versions must not quote identical versions as a mismatch.
       winStore.winService.value = {
@@ -552,12 +553,22 @@ describe('SettingsView & panes (T7)', () => {
         expect(winWrapper.get('[data-testid="win-service-row"]').text()).toContain('运行中')
       })
 
+      // Healthy running state hides raw service metadata and exposes 1 primary button + overflow menu.
+      expect(winWrapper.find('[data-testid="win-service-meta"]').exists()).toBe(false)
+      expect(winWrapper.find('[data-testid="win-service-uninstall"]').exists()).toBe(false)
+      expect(winWrapper.find('[data-testid="win-service-more"]').exists()).toBe(true)
+
       await winWrapper.get('[data-testid="win-service-restart"]').trigger('click')
       await vi.waitFor(() => {
         expect(restartSpy).toHaveBeenCalledTimes(1)
         expect(winStore.busy.winService).toBeFalsy()
       })
 
+      // Uninstall lives inside the overflow menu.
+      await winWrapper.get('[data-testid="win-service-more"]').trigger('click')
+      await flushPromises()
+      expect(winWrapper.find('[data-testid="win-service-repair"]').exists()).toBe(true)
+      expect(winWrapper.find('[data-testid="win-service-refresh"]').exists()).toBe(true)
       await winWrapper.get('[data-testid="win-service-uninstall"]').trigger('click')
       await vi.waitFor(() => {
         expect(uninstallSpy).toHaveBeenCalledTimes(1)
@@ -597,6 +608,16 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="open-network"]').trigger('click')
       await flushPromises()
 
+      // Default disabled state collapses to a single master switch row without action/permission/SSID blocks.
+      expect(wrapper.find('[data-testid="wifi-scene-row"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="wifi-scene-action-row"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="wifi-scene-permission"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="wifi-scene-ssids"]').exists()).toBe(false)
+
+      // Enable Wi-Fi scene automation to expand compact configuration & permission banner.
+      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+
       // Permission denied banner + request button.
       expect(wrapper.find('[data-testid="wifi-scene-permission"]').exists()).toBe(true)
       await wrapper.get('[data-testid="wifi-scene-request-permission"]').trigger('click')
@@ -605,10 +626,11 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="wifi-scene-permission"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="wifi-current-ssid"]').text()).toContain('Home-5G')
 
-      // Add current Wi-Fi and another manual SSID, then enable scene & change action.
+      // Add current Wi-Fi and another manual SSID, then change action.
       await wrapper.get('[data-testid="wifi-scene-add-current"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Home-5G"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="wifi-scene-active"]').text()).toContain('Home-5G')
 
       await wrapper.get('[data-testid="wifi-ssid-input"]').setValue('Office-WiFi')
       await wrapper.get('[data-testid="wifi-ssid-add"]').trigger('submit')
@@ -629,10 +651,6 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Pending-WiFi"]').exists()).toBe(true)
 
-      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
-      await flushPromises()
-      expect(wrapper.get('[data-testid="wifi-scene-active"]').text()).toContain('Home-5G')
-
       await wrapper.get('[data-testid="wifi-scene-action"] [data-value="disconnect"]').trigger('click')
       await flushPromises()
       expect(store.wifiScene.value.action).toBe('disconnect')
@@ -641,6 +659,12 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="wifi-ssid-remove"][data-ssid="Office-WiFi"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="wifi-ssid-item"][data-ssid="Office-WiFi"]').exists()).toBe(false)
+
+      // Turning off collapses back to single row and shows saved SSID count badge.
+      await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wifi-scene-ssids"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="wifi-scene-row"]').text()).toContain('已保存 2 个')
 
       // Enable allow_lan and open LAN proxy QR code modal.
       await wrapper.get('[data-setting="allow-lan"] [role="switch"]').trigger('click')
@@ -664,7 +688,7 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
 
-    // iOS: hides desktop/Android action toggle and displays NEOnDemandRule note.
+    // iOS: collapsed when off; once enabled, hides desktop/Android action toggle and displays NEOnDemandRule note.
     const iosBackend = createDemoBackend({ os: 'ios' })
     const iosStore = createStore(iosBackend)
     const iosWrapper = mount(SettingsView, {
@@ -676,6 +700,9 @@ describe('SettingsView & panes (T7)', () => {
       iosStore.start()
       await flushPromises()
       await iosWrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      expect(iosWrapper.find('[data-testid="wifi-scene-ios-note"]').exists()).toBe(false)
+      await iosWrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
       await flushPromises()
       expect(iosWrapper.find('[data-testid="wifi-scene-action-row"]').exists()).toBe(false)
       expect(iosWrapper.get('[data-testid="wifi-scene-ios-note"]').text()).toContain('NEOnDemandRule')
@@ -749,6 +776,116 @@ describe('SettingsView & panes (T7)', () => {
     } finally {
       mobileWrapper.unmount()
       mobileStore.stop()
+    }
+  })
+
+  it('merges settings into 6 desktop / 5 mobile groups, routes legacy tabs, and auto-expands collapsible advanced sections on search (R7)', async () => {
+    // Desktop: 6 top tabs; legacy openSettings('behavior', ...) lands in merged network category; search unfolds <details>.
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+
+      const desktopTabs = wrapper.findAll('[data-testid="settings-tabs"] .settings-tab').map((el) => el.attributes('data-value'))
+      expect(desktopTabs).toEqual(['general', 'proxy', 'network', 'dns', 'kernel', 'backup'])
+      expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
+
+      // Legacy deep link to 'behavior' activates merged 'network' category with both panes stacked.
+      store.openSettings('behavior', 'test-url')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(wrapper.get('[data-testid="open-network"]').classes()).toContain('active')
+      expect(wrapper.findAll('.settings-pane-block').map((el) => el.attributes('data-pane'))).toEqual(['network', 'behavior'])
+      expect(wrapper.get('[data-setting="test-url"]').classes()).toContain('srow-flash')
+
+      // Collapsible advanced sections start closed by default.
+      const netAdv = wrapper.get('[data-testid="network-advanced"] details').element as HTMLDetailsElement
+      const behAdv = wrapper.get('[data-testid="behavior-advanced"] details').element as HTMLDetailsElement
+      expect(netAdv.open).toBe(false)
+      expect(behAdv.open).toBe(false)
+
+      // Searching an item inside BehaviorPane's collapsed advanced section auto-opens <details> and flashes it.
+      const search = wrapper.get('[data-testid="settings-search"]')
+      await search.setValue('域名嗅探')
+      await wrapper.get('[data-result="sniffer"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const openedBehAdv = wrapper.get('[data-testid="behavior-advanced"] details').element as HTMLDetailsElement
+      expect(openedBehAdv.open).toBe(true)
+      expect(wrapper.get('[data-setting="sniffer"]').classes()).toContain('srow-flash')
+
+      // Modifying an advanced setting surfaces custom count in the fold title.
+      await wrapper.get('[data-setting="sniffer"] [role="switch"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="behavior-advanced"] summary').text()).toContain('已自定义 1 项')
+      })
+
+      // Searching Fake-IP inside DnsPane's collapsed advanced section navigates to DNS and auto-opens dns-advanced.
+      await search.setValue('Fake-IP 地址段')
+      await wrapper.get('[data-result="dns-fake-ip-range"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const dnsAdv = wrapper.get('[data-testid="dns-advanced"] details').element as HTMLDetailsElement
+      expect(dnsAdv.open).toBe(true)
+      expect(wrapper.get('[data-setting="dns-fake-ip-range"]').classes()).toContain('srow-flash')
+
+      // Searching MTU inside TunPane's collapsed advanced section navigates to TUN subtab and auto-opens tun-advanced.
+      await search.setValue('MTU')
+      await wrapper.get('[data-result="tun-mtu"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const tunAdv = wrapper.get('[data-testid="tun-advanced"] details').element as HTMLDetailsElement
+      expect(tunAdv.open).toBe(true)
+      expect(wrapper.get('[data-setting="tun-mtu"]').classes()).toContain('srow-flash')
+
+      // Searching proxy-host inside ProxyPane's collapsed advanced section navigates to Proxy subtab and auto-opens proxy-advanced.
+      await search.setValue('代理主机')
+      await wrapper.get('[data-result="proxy-host"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const proxyAdv = wrapper.get('[data-testid="proxy-advanced"] details').element as HTMLDetailsElement
+      expect(proxyAdv.open).toBe(true)
+      expect(wrapper.get('[data-setting="proxy-host"]').classes()).toContain('srow-flash')
+
+      // Searching kernel-reset inside KernelPane's collapsed advanced section navigates to Kernel and auto-opens kernel-advanced.
+      await search.setValue('全部跟随配置')
+      await wrapper.get('[data-result="kernel-reset"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const kernelAdv = wrapper.get('[data-testid="kernel-advanced"] details').element as HTMLDetailsElement
+      expect(kernelAdv.open).toBe(true)
+      expect(wrapper.get('[data-setting="kernel-reset"]').classes()).toContain('srow-flash')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+
+    // Mobile (Android): hides desktopTakeover proxy category -> 5 categories (plus Android apps entry).
+    const androidBackend = createDemoBackend({ platform: 'android' })
+    const androidStore = createStore(androidBackend)
+    const androidWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: androidStore } },
+    })
+    try {
+      androidStore.start()
+      await flushPromises()
+      const mobileCats = ['open-general', 'open-network', 'open-dns', 'open-kernel', 'open-backup']
+      for (const id of mobileCats) {
+        expect(androidWrapper.find(`[data-testid="${id}"]`).exists()).toBe(true)
+      }
+      expect(androidWrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
+      expect(androidWrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
+    } finally {
+      androidWrapper.unmount()
+      androidStore.stop()
     }
   })
 })

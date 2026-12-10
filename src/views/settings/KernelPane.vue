@@ -139,6 +139,16 @@ const overrideCount = computed(() => {
   ].filter(Boolean).length
 })
 const confirmReset = ref(false)
+const kernelAdvancedTitle = computed(() =>
+  overrideCount.value
+    ? `${tr('高级与维护')} · ${tr('已自定义 {0} 项', { 0: overrideCount.value })}`
+    : tr('高级与维护'),
+)
+const kernelAdvancedSummary = computed(() =>
+  debugLogging.value
+    ? tr('回收内存与全部恢复为跟随配置')
+    : tr('将已覆盖的内核选项恢复为跟随配置'),
+)
 function resetOverrides() {
   confirmReset.value = false
   void save({
@@ -315,6 +325,15 @@ function resetOverrides() {
         <Icon name="refresh" :size="15" :class="{ spin: store.restarting.value }" />{{ tr('重启') }}
       </button>
     </SettingsRow>
+  </SettingsSection>
+
+  <SettingsSection
+    collapsible
+    :title="kernelAdvancedTitle"
+    :summary="kernelAdvancedSummary"
+    :footnote="tr('Billow 的设置会覆盖每份配置里的同名项；标有“已覆盖”的选项可以在这里一次恢复为跟随配置。')"
+    data-testid="kernel-advanced"
+  >
     <SettingsRow
       v-if="debugLogging"
       :title="tr('回收内存')"
@@ -330,12 +349,6 @@ function resetOverrides() {
         @click="store.gcKernel()"
       >{{ tr('回收') }}</button>
     </SettingsRow>
-  </SettingsSection>
-
-  <SettingsSection
-    :title="tr('覆盖配置')"
-    :footnote="tr('Billow 的设置会覆盖每份配置里的同名项；标有“已覆盖”的选项可以在这里一次恢复为跟随配置。')"
-  >
     <SettingsRow
       :title="tr('全部跟随配置')"
       :description="overrideCount ? tr('当前覆盖了 {0} 项内核选项', { 0: overrideCount }) : tr('所有内核选项都在跟随配置文件')"

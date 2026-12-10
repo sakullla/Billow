@@ -56,6 +56,12 @@ watch(() => proxy.value.host, (value) => {
   if (!hostFocused.value && !hostError.value) host.value = value
 })
 const hostDirty = computed(() => host.value.trim() !== proxy.value.host)
+const proxyAdvancedCount = computed(() => (proxy.value.host.trim() ? 1 : 0))
+const proxyAdvancedTitle = computed(() =>
+  proxyAdvancedCount.value
+    ? `${tr('高级设置')} · ${tr('已自定义 {0} 项', { 0: proxyAdvancedCount.value })}`
+    : tr('高级设置'),
+)
 function onHostInput() {
   if (hostError.value) hostError.value = null
 }
@@ -255,6 +261,30 @@ const uwpOpen = ref(false)
         data-testid="open-pac"
         @open="openPac"
       />
+    </SettingsSection>
+
+    <SettingsSection :title="tr('例外')">
+      <SettingsRow
+        nav
+        :title="tr('代理绕过列表')"
+        :description="tr('访问这些地址时不经过代理，例如局域网与本机')"
+        :value="tr('{0} 条', { 0: proxy.bypass.length })"
+        setting="proxy-bypass"
+        data-testid="open-bypass"
+        @open="openBypass"
+      />
+      <SettingsRow
+        v-if="isWindows"
+        nav
+        :title="tr('UWP 工具')"
+        :description="tr('解除 Windows 商店（UWP）应用的本地回环代理限制')"
+        setting="uwp"
+        data-testid="open-uwp-tool"
+        @open="uwpOpen = true"
+      />
+    </SettingsSection>
+
+    <SettingsSection collapsible :title="proxyAdvancedTitle" :summary="tr('代理主机')" data-testid="proxy-advanced">
       <SettingsRow :title="tr('代理主机')" :description="tr('一般无需修改；留空使用 127.0.0.1')" setting="proxy-host">
         <template #below>
           <span v-if="hostError" id="proxy-host-error" class="field-error small" role="alert" data-testid="proxy-host-error">
@@ -287,27 +317,6 @@ const uwpOpen = ref(false)
           >{{ tr('保存') }}</button>
         </div>
       </SettingsRow>
-    </SettingsSection>
-
-    <SettingsSection :title="tr('例外')">
-      <SettingsRow
-        nav
-        :title="tr('代理绕过列表')"
-        :description="tr('访问这些地址时不经过代理，例如局域网与本机')"
-        :value="tr('{0} 条', { 0: proxy.bypass.length })"
-        setting="proxy-bypass"
-        data-testid="open-bypass"
-        @open="openBypass"
-      />
-      <SettingsRow
-        v-if="isWindows"
-        nav
-        :title="tr('UWP 工具')"
-        :description="tr('解除 Windows 商店（UWP）应用的本地回环代理限制')"
-        setting="uwp"
-        data-testid="open-uwp-tool"
-        @open="uwpOpen = true"
-      />
     </SettingsSection>
 
     <div class="settings-pane-foot">

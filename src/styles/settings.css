@@ -274,8 +274,14 @@
   background: var(--surface);
   box-shadow: var(--shadow-sm), var(--card-highlight);
 }
+.sgroup-card:has(.menu) {
+  position: relative;
+  z-index: 30;
+  overflow: visible;
+}
 .sgroup-card > * + *,
-.sgroup-card ul > li + li {
+.sgroup-card ul > li + li,
+.sync-options-fold > * + * {
   border-top: 1px solid var(--border);
 }
 .sgroup-foot {
@@ -285,10 +291,12 @@
   line-height: 1.5;
   color: var(--text-3);
 }
-.sgroup-fold > summary {
+.sgroup-fold > summary,
+.sync-options-fold > summary {
   list-style: none;
 }
-.sgroup-fold > summary::-webkit-details-marker {
+.sgroup-fold > summary::-webkit-details-marker,
+.sync-options-fold > summary::-webkit-details-marker {
   display: none;
 }
 .sgroup-fold-chevron {
@@ -296,10 +304,12 @@
   color: var(--text-3);
   transition: transform var(--dur-base) var(--ease);
 }
-.sgroup-fold[open] > summary .sgroup-fold-chevron {
+.sgroup-fold[open] > summary .sgroup-fold-chevron,
+.sync-options-fold[open] > summary .sgroup-fold-chevron {
   transform: rotate(90deg);
 }
-.sgroup-fold[open] > summary .srow-desc {
+.sgroup-fold[open] > summary .srow-desc,
+.sync-options-fold[open] > summary .srow-desc {
   display: none;
 }
 

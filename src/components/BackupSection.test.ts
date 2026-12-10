@@ -677,10 +677,21 @@ describe('BackupSection', () => {
       expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
     })
 
+    // While auto-sync is disabled, only the master toggle row is shown (no options or sync-now row).
+    expect(document.querySelector('[data-testid="webdav-sync-actions-row"]')).toBeNull()
+    expect(document.querySelector('[data-testid="webdav-sync-options"]')).toBeNull()
+
     // Turn on WebDAV auto-sync.
     await click('webdav-sync-toggle')
     expect(store.syncStatus.value.enabled).toBe(true)
     expect(find('[data-testid="webdav-sync-phase"]').textContent).toContain('待同步')
+    expect(document.querySelector('[data-testid="webdav-sync-actions-row"]')).not.toBeNull()
+
+    // Sync options start collapsed when keystore is available and encryption is off; expand to configure.
+    const optionsFold = find<HTMLDetailsElement>('[data-testid="webdav-sync-options"]')
+    expect(optionsFold.open).toBe(false)
+    await click('webdav-sync-options-summary')
+    expect(optionsFold.open).toBe(true)
 
     // Change check interval to 30 mins.
     find('[data-testid="webdav-sync-interval"]').click()
@@ -731,9 +742,43 @@ describe('BackupSection', () => {
       expect(document.querySelector('[data-testid="webdav-summary"]')).not.toBeNull()
     })
 
+    // While auto-sync is off, options stay collapsed/hidden.
+    expect(document.querySelector('[data-testid="webdav-sync-options"]')).toBeNull()
+
+    // Turning on auto-sync when OS keystore is unavailable automatically opens sync options with warning.
+    await click('webdav-sync-toggle')
+    const optionsFold = find<HTMLDetailsElement>('[data-testid="webdav-sync-options"]')
+    expect(optionsFold.open).toBe(true)
     expect(find('[data-testid="webdav-sync-no-keystore"]').textContent).toContain('凭据库')
     const toggle = find<HTMLButtonElement>('[data-testid="webdav-sync-encrypt-toggle"]')
     expect(toggle.disabled).toBe(true)
+  })
+
+  it('keeps conflict/error banners visible when auto-sync is disabled and auto-expands sync options when encrypted passphrase is missing (R8)', async () => {
+    const { store } = await setup({ secretStoreAvailable: true })
+    store.syncStatus.value = {
+      ...store.syncStatus.value,
+      enabled: false,
+      phase: 'error',
+      last_error: '云端同步失败：超时',
+    }
+    await flushPromises()
+    expect(find('[data-testid="webdav-sync-error"]').textContent).toContain('超时')
+    expect(document.querySelector('[data-testid="webdav-sync-options"]')).toBeNull()
+
+    // Enabling encrypted auto-sync without a stored passphrase auto-expands sync options to guide setup.
+    store.syncStatus.value = {
+      ...store.syncStatus.value,
+      enabled: true,
+      encrypted: true,
+      passphrase_stored: false,
+      phase: 'idle',
+      last_error: null,
+    }
+    await flushPromises()
+    const optionsFold = find<HTMLDetailsElement>('[data-testid="webdav-sync-options"]')
+    expect(optionsFold.open).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-sync-passphrase-box"]')).not.toBeNull()
   })
 
   it('pauses on WebDAV sync conflict and resolves with keep_local or use_remote modal (R6)', async () => {

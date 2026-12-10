@@ -235,13 +235,14 @@ const wifiStatusBadge = computed(() => {
   if (wifi.value.active) return tr('场景生效中')
   if (wifi.value.overridden) return tr('已手动覆盖')
   if (wifi.value.enabled) return tr('已开启')
+  if (wifi.value.trusted_ssids.length) return tr('已保存 {0} 个', { 0: wifi.value.trusted_ssids.length })
   return undefined
 })
 
 const wifiMasterDescription = computed(() =>
   isIosOnDemand.value
-    ? tr('通过系统 NEOnDemandRule 按需规则，连入受信任 Wi-Fi 时自动断开 VPN，离开后自动恢复')
-    : tr('连入受信任 Wi-Fi（如旁路由 / 软路由网络）时自动切换直连或断开代理，离开后自动恢复原状态'),
+    ? tr('连入受信任 Wi-Fi 时按系统按需规则自动断开 VPN，离开自动恢复')
+    : tr('连入受信任 Wi-Fi 时自动切直连或断开代理，离开后自动恢复'),
 )
 
 const wifiPermissionHint = computed(() => {
@@ -477,6 +478,21 @@ const portClashes = computed(() => {
   return out
 })
 const clashCount = computed(() => Object.keys(portClashes.value).length)
+const networkAdvancedCount = computed(() => {
+  let count = showNetBlock.value ? netCustomCount.value : 0
+  if (settings.value.ipv6 != null) count += 1
+  if (settings.value.tcp_concurrent != null) count += 1
+  if (!isMobile.value && settings.value.keep_alive_interval != null) count += 1
+  return count
+})
+const networkAdvancedTitle = computed(() =>
+  networkAdvancedCount.value
+    ? `${tr('网络高级设置')} · ${tr('已自定义 {0} 项', { 0: networkAdvancedCount.value })}`
+    : tr('网络高级设置'),
+)
+const networkAdvancedSummary = computed(() =>
+  showNetBlock.value ? tr('更多端口与出口、IPv6、TCP 并发与保活') : tr('IPv6 与 TCP 并发'),
+)
 function configPort(key: PortKey): string {
   const c = config.value
   const value = { socks_port: c.socks_port, http_port: c.http_port, redir_port: c.redir_port, tproxy_port: c.tproxy_port }[key]
@@ -563,17 +579,6 @@ void props
         >{{ tr('保存') }}</button>
       </div>
     </SettingsRow>
-    <SettingsRow
-      v-if="showNetBlock"
-      nav
-      :title="tr('更多端口与出口')"
-      :description="tr('SOCKS / HTTP 端口、出口网卡与路由标记')"
-      :value="clashCount ? tr('端口冲突') : netCustomCount ? tr('已自定义 {0} 项', { 0: netCustomCount }) : tr('跟随配置')"
-      :class="{ 'srow-warn': clashCount > 0 }"
-      setting="extra-ports"
-      data-testid="open-extra-ports"
-      @open="openNet"
-    />
   </SettingsSection>
 
   <SettingsSection :title="tr('局域网共享')">
@@ -671,153 +676,173 @@ void props
       />
     </SettingsRow>
 
-    <SettingsRow
-      v-if="!isIosOnDemand"
-      :title="tr('接入受信任 Wi-Fi 时的动作')"
-      :description="wifi.action === 'direct' ? tr('自动切换为直连模式，保持内核运行') : tr('自动断开代理连接，离开后自动恢复')"
-      :stacked="compact"
-      data-testid="wifi-scene-action-row"
-    >
-      <Segmented
-        :model-value="wifi.action"
-        :options="WIFI_ACTIONS"
-        size="sm"
-        :disabled="wifiBusy"
-        :label="tr('接入受信任 Wi-Fi 时的动作')"
-        data-testid="wifi-scene-action"
-        @update:model-value="(action) => saveWifi({ action })"
-      />
-    </SettingsRow>
-    <div v-else class="srow srow-info wifi-scene-info-row" data-testid="wifi-scene-ios-note">
-      <p class="wifi-scene-note muted small">
-        <Icon name="info" :size="14" />
-        <span>{{ tr('iOS 使用系统按需连接（NEOnDemandRule）：连入受信任 Wi-Fi 时自动断开 VPN，离开后自动重连；在应用内手动断开时会暂停按需规则，避免系统自动拉起。') }}</span>
-      </p>
-    </div>
-
-    <div
-      v-if="!isIosOnDemand && (wifi.permission === 'denied' || wifi.permission === 'restricted')"
-      class="srow srow-info wifi-scene-info-row"
-      data-testid="wifi-scene-permission"
-    >
-      <div class="wifi-perm-banner">
-        <p class="wifi-scene-note warn small grow">
-          <Icon name="alert" :size="14" />
-          <span>{{ wifiPermissionHint }}</span>
+    <template v-if="wifi.enabled">
+      <SettingsRow
+        v-if="!isIosOnDemand"
+        nested
+        :title="tr('接入受信任 Wi-Fi 时的动作')"
+        :description="wifi.action === 'direct' ? tr('自动切换为直连模式，保持内核运行') : tr('自动断开代理连接，离开后自动恢复')"
+        :stacked="compact"
+        data-testid="wifi-scene-action-row"
+      >
+        <Segmented
+          :model-value="wifi.action"
+          :options="WIFI_ACTIONS"
+          size="sm"
+          :disabled="wifiBusy"
+          :label="tr('接入受信任 Wi-Fi 时的动作')"
+          data-testid="wifi-scene-action"
+          @update:model-value="(action) => saveWifi({ action })"
+        />
+      </SettingsRow>
+      <div v-else class="srow srow-info wifi-scene-info-row" data-testid="wifi-scene-ios-note">
+        <p class="wifi-scene-note muted small">
+          <Icon name="info" :size="14" />
+          <span>{{ tr('iOS 使用系统 NEOnDemandRule 按需规则，在受信任 Wi-Fi 下自动断开并在离开后重连。') }}</span>
         </p>
-        <button
-          v-if="wifi.permission === 'denied'"
-          type="button"
-          class="btn sm"
-          :disabled="Boolean(store.busy.wifiScenePermission)"
-          data-testid="wifi-scene-request-permission"
-          @click="requestWifiPermission"
-        >
-          <span v-if="store.busy.wifiScenePermission" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="shield" :size="14" />
-          {{ store.isAndroid.value ? tr('申请定位权限') : tr('打开权限设置') }}
-        </button>
       </div>
-    </div>
 
-    <div class="srow srow-form wifi-ssid-block" data-testid="wifi-scene-ssids">
-      <div class="wifi-current-bar">
-        <span class="small wifi-current-label" data-testid="wifi-current-ssid">
-          <template v-if="wifi.current_ssid">
-            {{ tr('当前 Wi-Fi：') }}<strong class="mono">{{ wifi.current_ssid }}</strong>
-          </template>
-          <template v-else-if="isIosOnDemand">
-            {{ tr('受信任 Wi-Fi 名称（区分大小写）') }}
-          </template>
-          <template v-else>
-            <span class="muted">{{ tr('当前未检测到 Wi-Fi 名称') }}</span>
-          </template>
-        </span>
-        <div class="wifi-current-actions">
+      <div
+        v-if="!isIosOnDemand && (wifi.permission === 'denied' || wifi.permission === 'restricted')"
+        class="srow srow-info wifi-scene-info-row"
+        data-testid="wifi-scene-permission"
+      >
+        <div class="wifi-perm-banner">
+          <p class="wifi-scene-note warn small grow">
+            <Icon name="alert" :size="14" />
+            <span>{{ wifiPermissionHint }}</span>
+          </p>
           <button
-            v-if="wifi.current_ssid"
+            v-if="wifi.permission === 'denied'"
             type="button"
             class="btn sm"
-            :disabled="currentSsidTrusted || wifiBusy"
-            data-testid="wifi-scene-add-current"
-            @click="addCurrentWifiSsid"
+            :disabled="Boolean(store.busy.wifiScenePermission)"
+            data-testid="wifi-scene-request-permission"
+            @click="requestWifiPermission"
           >
-            <Icon :name="currentSsidTrusted ? 'check' : 'plus'" :size="13" />
-            {{ currentSsidTrusted ? tr('已在列表中') : tr('添加当前 Wi-Fi') }}
-          </button>
-          <button
-            v-if="!isIosOnDemand"
-            type="button"
-            class="icon-btn sm"
-            :disabled="wifiRefreshing || wifiBusy"
-            :title="tr('刷新当前 Wi-Fi')"
-            :aria-label="tr('刷新当前 Wi-Fi')"
-            data-testid="wifi-scene-refresh"
-            @click="refreshWifiScene"
-          >
-            <Icon name="refresh" :size="14" :class="{ spin: wifiRefreshing }" />
+            <span v-if="store.busy.wifiScenePermission" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="shield" :size="14" />
+            {{ store.isAndroid.value ? tr('申请定位权限') : tr('打开权限设置') }}
           </button>
         </div>
       </div>
 
-      <form class="wifi-ssid-form" @submit.prevent="addTrustedSsid(ssidDraft)">
-        <input
-          v-model="ssidDraft"
-          class="input sm grow"
-          spellcheck="false"
-          autocomplete="off"
-          :placeholder="tr('输入受信任 Wi-Fi 名称（SSID），按回车添加')"
-          :aria-label="tr('受信任 Wi-Fi 名称')"
-          data-testid="wifi-ssid-input"
-        />
-        <button
-          type="submit"
-          class="btn sm"
-          :disabled="!ssidDraft.trim() || wifiBusy"
-          data-testid="wifi-ssid-add"
-        >
-          <Icon name="plus" :size="14" />{{ tr('添加') }}
-        </button>
-      </form>
+      <div class="srow srow-form wifi-ssid-block" data-testid="wifi-scene-ssids">
+        <div class="wifi-current-bar">
+          <span class="small wifi-current-label" data-testid="wifi-current-ssid">
+            <template v-if="wifi.current_ssid">
+              {{ tr('当前 Wi-Fi：') }}<strong class="mono">{{ wifi.current_ssid }}</strong>
+            </template>
+            <template v-else-if="isIosOnDemand">
+              {{ tr('受信任 Wi-Fi 名称（区分大小写）') }}
+            </template>
+            <template v-else>
+              <span class="muted">{{ tr('当前未检测到 Wi-Fi 名称') }}</span>
+            </template>
+          </span>
+          <div class="wifi-current-actions">
+            <button
+              v-if="wifi.current_ssid"
+              type="button"
+              class="btn sm"
+              :disabled="currentSsidTrusted || wifiBusy"
+              data-testid="wifi-scene-add-current"
+              @click="addCurrentWifiSsid"
+            >
+              <Icon :name="currentSsidTrusted ? 'check' : 'plus'" :size="13" />
+              {{ currentSsidTrusted ? tr('已在列表中') : tr('添加当前 Wi-Fi') }}
+            </button>
+            <button
+              v-if="!isIosOnDemand"
+              type="button"
+              class="icon-btn sm"
+              :disabled="wifiRefreshing || wifiBusy"
+              :title="tr('刷新当前 Wi-Fi')"
+              :aria-label="tr('刷新当前 Wi-Fi')"
+              data-testid="wifi-scene-refresh"
+              @click="refreshWifiScene"
+            >
+              <Icon name="refresh" :size="14" :class="{ spin: wifiRefreshing }" />
+            </button>
+          </div>
+        </div>
 
-      <div v-if="wifi.trusted_ssids.length" class="wifi-ssid-chips" data-testid="wifi-ssid-list">
-        <span
-          v-for="ssid in wifi.trusted_ssids"
-          :key="ssid"
-          class="wifi-ssid-chip"
-          :class="{ active: wifi.active_ssid === ssid }"
-          data-testid="wifi-ssid-item"
-          :data-ssid="ssid"
-        >
-          <span class="mono">{{ ssid }}</span>
+        <form class="wifi-ssid-form" @submit.prevent="addTrustedSsid(ssidDraft)">
+          <input
+            v-model="ssidDraft"
+            class="input sm grow"
+            spellcheck="false"
+            autocomplete="off"
+            :placeholder="tr('输入受信任 Wi-Fi 名称（SSID），按回车添加')"
+            :aria-label="tr('受信任 Wi-Fi 名称')"
+            data-testid="wifi-ssid-input"
+          />
           <button
-            type="button"
-            class="icon-btn xs"
-            :disabled="wifiBusy"
-            :title="tr('移除')"
-            :aria-label="tr('移除 {0}', { 0: ssid })"
-            data-testid="wifi-ssid-remove"
-            :data-ssid="ssid"
-            @click="removeTrustedSsid(ssid)"
+            type="submit"
+            class="btn sm"
+            :disabled="!ssidDraft.trim() || wifiBusy"
+            data-testid="wifi-ssid-add"
           >
-            <Icon name="x" :size="12" />
+            <Icon name="plus" :size="14" />{{ tr('添加') }}
           </button>
-        </span>
-      </div>
-      <p v-else class="muted small" data-testid="wifi-ssid-empty">{{ tr('尚未添加受信任 Wi-Fi') }}</p>
+        </form>
 
-      <p v-if="wifi.active && wifi.active_ssid" class="wifi-scene-note ok small" data-testid="wifi-scene-active">
-        <Icon name="check" :size="13" />
-        <span>{{ tr('已连入受信任 Wi-Fi「{0}」，场景规则生效中', { 0: wifi.active_ssid }) }}</span>
-      </p>
-      <p v-else-if="wifi.overridden" class="wifi-scene-note muted small" data-testid="wifi-scene-overridden">
-        <Icon name="info" :size="13" />
-        <span>{{ tr('检测到手动操作，当前 Wi-Fi 停留期间不再自动覆盖代理状态') }}</span>
-      </p>
-    </div>
+        <div v-if="wifi.trusted_ssids.length" class="wifi-ssid-chips" data-testid="wifi-ssid-list">
+          <span
+            v-for="ssid in wifi.trusted_ssids"
+            :key="ssid"
+            class="wifi-ssid-chip"
+            :class="{ active: wifi.active_ssid === ssid }"
+            data-testid="wifi-ssid-item"
+            :data-ssid="ssid"
+          >
+            <span class="mono">{{ ssid }}</span>
+            <button
+              type="button"
+              class="icon-btn xs"
+              :disabled="wifiBusy"
+              :title="tr('移除')"
+              :aria-label="tr('移除 {0}', { 0: ssid })"
+              data-testid="wifi-ssid-remove"
+              :data-ssid="ssid"
+              @click="removeTrustedSsid(ssid)"
+            >
+              <Icon name="x" :size="12" />
+            </button>
+          </span>
+        </div>
+        <p v-else class="muted small" data-testid="wifi-ssid-empty">{{ tr('尚未添加受信任 Wi-Fi') }}</p>
+
+        <p v-if="wifi.active && wifi.active_ssid" class="wifi-scene-note ok small" data-testid="wifi-scene-active">
+          <Icon name="check" :size="13" />
+          <span>{{ tr('已连入受信任 Wi-Fi「{0}」，场景规则生效中', { 0: wifi.active_ssid }) }}</span>
+        </p>
+        <p v-else-if="wifi.overridden" class="wifi-scene-note muted small" data-testid="wifi-scene-overridden">
+          <Icon name="info" :size="13" />
+          <span>{{ tr('检测到手动操作，当前 Wi-Fi 停留期间不再自动覆盖代理状态') }}</span>
+        </p>
+      </div>
+    </template>
   </SettingsSection>
 
-  <SettingsSection :title="tr('连接')">
+  <SettingsSection
+    collapsible
+    :open="clashCount > 0"
+    :title="networkAdvancedTitle"
+    :summary="networkAdvancedSummary"
+    data-testid="network-advanced"
+  >
+    <SettingsRow
+      v-if="showNetBlock"
+      nav
+      :title="tr('更多端口与出口')"
+      :description="tr('SOCKS / HTTP 端口、出口网卡与路由标记')"
+      :value="clashCount ? tr('端口冲突') : netCustomCount ? tr('已自定义 {0} 项', { 0: netCustomCount }) : tr('跟随配置')"
+      :class="{ 'srow-warn': clashCount > 0 }"
+      setting="extra-ports"
+      data-testid="open-extra-ports"
+      @open="openNet"
+    />
     <SettingsRow :title="'IPv6'" :description="tr('解析并连接 IPv6 地址')" :badge="settings.ipv6 != null ? overridden : undefined" setting="ipv6">
       <Toggle :model-value="effective('ipv6')" :busy="busy" label="IPv6" @update:model-value="(on) => save({ ipv6: on })" />
     </SettingsRow>

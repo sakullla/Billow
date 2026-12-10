@@ -61,9 +61,11 @@ interface ListDef {
   hint: () => string
   empty: () => string
 }
-const SERVER_LISTS: ListDef[] = [
+const PRIMARY_SERVER_LISTS: ListDef[] = [
   { key: 'nameserver', setting: 'dns-nameserver', title: () => tr('主 DNS 服务器'), hint: () => tr('默认用于解析所有域名，支持 DoH / DoT / DoQ'), empty: () => tr('未设置') },
   { key: 'default_nameserver', setting: 'dns-default-nameserver', title: () => tr('引导 DNS'), hint: () => tr('只用 IP 形式，用于解析 DoH 等服务器自身的域名'), empty: () => tr('未设置') },
+]
+const SECONDARY_SERVER_LISTS: ListDef[] = [
   { key: 'proxy_server_nameserver', setting: 'dns-proxy-nameserver', title: () => tr('节点域名解析'), hint: () => tr('解析代理节点服务器地址'), empty: () => tr('用主 DNS') },
   { key: 'direct_nameserver', setting: 'dns-direct-nameserver', title: () => tr('直连域名解析'), hint: () => tr('直连出站使用；留空则用主 DNS'), empty: () => tr('用主 DNS') },
   { key: 'fallback', setting: 'dns-fallback', title: () => tr('备用 DNS'), hint: () => tr('可选，海外服务器；留空则不启用'), empty: () => tr('不启用') },
@@ -361,6 +363,41 @@ async function saveKv() {
 const policyCount = computed(() => Object.keys(dns.value.nameserver_policy).length)
 const hostsCount = computed(() => Object.keys(dns.value.hosts).length)
 
+const dnsDefaults = defaultDns()
+const dnsAdvancedCount = computed(() => {
+  const d = dns.value
+  let count = 0
+  if (JSON.stringify(d.proxy_server_nameserver) !== JSON.stringify(dnsDefaults.proxy_server_nameserver)) count += 1
+  if (d.direct_nameserver.length > 0) count += 1
+  if (d.fallback.length > 0) count += 1
+  if (policyCount.value > 0) count += 1
+  if (d.respect_rules !== dnsDefaults.respect_rules) count += 1
+  if (d.direct_nameserver_follow_policy !== dnsDefaults.direct_nameserver_follow_policy) count += 1
+  if (d.use_hosts !== dnsDefaults.use_hosts) count += 1
+  if (d.use_system_hosts !== dnsDefaults.use_system_hosts) count += 1
+  if (hostsCount.value > 0) count += 1
+  if (d.enhanced_mode === 'fake-ip') {
+    if (d.fake_ip_range !== dnsDefaults.fake_ip_range) count += 1
+    if (d.fake_ip_filter_mode !== dnsDefaults.fake_ip_filter_mode) count += 1
+    if (JSON.stringify(d.fake_ip_filter) !== JSON.stringify(dnsDefaults.fake_ip_filter)) count += 1
+  }
+  if (d.listen.trim() !== '') count += 1
+  if (d.ipv6 !== dnsDefaults.ipv6) count += 1
+  if (d.prefer_h3 !== dnsDefaults.prefer_h3) count += 1
+  if (d.cache_algorithm !== dnsDefaults.cache_algorithm) count += 1
+  return count
+})
+const dnsAdvancedTitle = computed(() =>
+  dnsAdvancedCount.value
+    ? `${tr('高级设置')} · ${tr('已自定义 {0} 项', { 0: dnsAdvancedCount.value })}`
+    : tr('高级设置'),
+)
+const dnsAdvancedSummary = computed(() =>
+  dns.value.enhanced_mode === 'fake-ip'
+    ? tr('辅助上游、分流策略、Hosts、Fake-IP 与底层参数')
+    : tr('辅助上游、分流策略、Hosts 与底层参数'),
+)
+
 const confirmReset = ref(false)
 async function resetDns() {
   confirmReset.value = false
@@ -406,7 +443,7 @@ async function resetDns() {
 
     <SettingsSection :title="tr('上游服务器')">
       <SettingsRow
-        v-for="list in SERVER_LISTS"
+        v-for="list in PRIMARY_SERVER_LISTS"
         :key="list.key"
         nav
         :title="list.title()"
@@ -418,7 +455,23 @@ async function resetDns() {
       />
     </SettingsSection>
 
-    <SettingsSection :title="tr('分流解析')">
+    <SettingsSection
+      collapsible
+      :title="dnsAdvancedTitle"
+      :summary="dnsAdvancedSummary"
+      data-testid="dns-advanced"
+    >
+      <SettingsRow
+        v-for="list in SECONDARY_SERVER_LISTS"
+        :key="list.key"
+        nav
+        :title="list.title()"
+        :description="list.hint()"
+        :value="listSummary(dns[list.key], list.empty())"
+        :setting="list.setting"
+        :data-testid="`open-${list.setting}`"
+        @open="openList(list)"
+      />
       <SettingsRow
         nav
         :title="tr('域名解析策略')"
@@ -440,9 +493,6 @@ async function resetDns() {
           @update:model-value="(on) => saveDns({ direct_nameserver_follow_policy: on })"
         />
       </SettingsRow>
-    </SettingsSection>
-
-    <SettingsSection title="Hosts" data-testid="dns-hosts-card">
       <SettingsRow :title="tr('使用 hosts')" :description="tr('启用配置与自定义的静态域名映射（use-hosts）')" setting="dns-use-hosts">
         <Toggle :model-value="dns.use_hosts" :label="tr('使用 hosts')" :disabled="busy" @update:model-value="(on) => saveDns({ use_hosts: on })" />
       </SettingsRow>
@@ -464,13 +514,6 @@ async function resetDns() {
         data-testid="open-dns-hosts"
         @open="openKv('hosts')"
       />
-    </SettingsSection>
-
-    <SettingsSection
-      collapsible
-      :title="tr('高级')"
-      :summary="dns.enhanced_mode === 'fake-ip' ? tr('Fake-IP 地址池与过滤、监听地址、IPv6、HTTP/3 与缓存') : tr('监听地址、IPv6、HTTP/3 与缓存')"
-    >
       <template v-if="dns.enhanced_mode === 'fake-ip'">
         <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('虚拟地址池，不要与本地网络冲突')" setting="dns-fake-ip-range">
           <template #below>

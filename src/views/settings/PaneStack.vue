@@ -17,7 +17,7 @@ import TunPane from './TunPane.vue'
  * Renders the panes belonging to one settings category:
  * - Single pane: rendered directly.
  * - `layout === 'tabs'` (System Proxy & TUN): crisp segmented switcher with live status pills, zero accordions.
- * - `layout === 'stack'` (Backup & About): flat vertical sections, everything immediately visible.
+ * - `layout === 'stack'` (Network & Speed Test, Backup & About): flat vertical sections, everything immediately visible.
  */
 const props = defineProps<{
   panes: readonly CategoryId[]

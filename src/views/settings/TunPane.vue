@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
+import Menu, { type MenuItem } from '../../components/Menu.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
@@ -169,11 +170,38 @@ async function resetTun() {
   await save({ tun: defaultTun() }, tr('已恢复默认设置'))
 }
 
+const tunDefaults = defaultTun()
+const tunAdvancedCount = computed(() => {
+  const t = tun.value
+  let count = 0
+  if (!rustKernel.value && t.stack !== tunDefaults.stack) count += 1
+  if (t.strict_route !== tunDefaults.strict_route) count += 1
+  if (!store.isAndroid.value && t.route_exclude_address != null) count += 1
+  if (!store.isAndroid.value && t.route_address != null) count += 1
+  if (t.auto_detect_interface !== tunDefaults.auto_detect_interface) count += 1
+  if (JSON.stringify(t.dns_hijack) !== JSON.stringify(tunDefaults.dns_hijack)) count += 1
+  if (t.mtu !== tunDefaults.mtu && t.mtu !== 0) count += 1
+  if (t.device.trim() !== '') count += 1
+  return count
+})
+const tunAdvancedTitle = computed(() =>
+  tunAdvancedCount.value
+    ? `${tr('高级设置')} · ${tr('已自定义 {0} 项', { 0: tunAdvancedCount.value })}`
+    : tr('高级设置'),
+)
+const tunAdvancedSummary = computed(() =>
+  store.isAndroid.value
+    ? tr('协议栈、严格路由、出口网卡、DNS 劫持、MTU 与网卡名称')
+    : tr('协议栈、严格路由、路由范围、出口网卡、DNS 劫持、MTU 与网卡名称'),
+)
+
 // ── Windows optional background service mode (R4)
 const showWinService = computed(() => store.isWindows.value && !store.snapshot.value.packet_tunnel)
 const winServiceStatus = computed(() => store.winService.value)
 const winServiceChecking = ref(false)
 const winServiceBusy = computed(() => Boolean(store.busy.winService))
+const winServiceMenuOpen = ref(false)
+const winServiceMenuAnchor = ref<HTMLElement | null>(null)
 
 async function refreshWinService() {
   if (!showWinService.value || winServiceChecking.value) return
@@ -239,6 +267,58 @@ const winServiceInstalled = computed(() => {
   const state = winServiceStatus.value?.state
   return state === 'running' || state === 'stopped' || state === 'needs_repair'
 })
+
+const showWinServiceMeta = computed(() =>
+  Boolean(winServiceMeta.value && winServiceStatus.value?.state !== 'running'),
+)
+
+const winServiceMenuItems = computed<MenuItem[]>(() => {
+  const disabled = winServiceBusy.value || winServiceChecking.value
+  const items: MenuItem[] = []
+  if (winServiceInstalled.value) {
+    if (winServiceStatus.value?.state !== 'needs_repair') {
+      items.push({
+        id: 'repair',
+        label: tr('修复'),
+        icon: 'shield',
+        disabled,
+        testId: 'win-service-repair',
+      })
+    }
+    items.push({
+      id: 'refresh',
+      label: tr('刷新状态'),
+      icon: 'refresh',
+      disabled,
+      testId: 'win-service-refresh',
+    })
+    items.push({
+      id: 'uninstall',
+      label: tr('卸载'),
+      icon: 'trash',
+      danger: true,
+      divider: true,
+      disabled,
+      testId: 'win-service-uninstall',
+    })
+  } else {
+    items.push({
+      id: 'refresh',
+      label: tr('刷新状态'),
+      icon: 'refresh',
+      disabled,
+      testId: 'win-service-refresh',
+    })
+  }
+  return items
+})
+
+function onWinServiceMenuSelect(item: MenuItem) {
+  winServiceMenuOpen.value = false
+  if (item.id === 'repair') void store.repairWinService()
+  else if (item.id === 'uninstall') void store.uninstallWinService()
+  else if (item.id === 'refresh') void refreshWinService()
+}
 
 const winServiceVersionMismatch = computed(() => {
   const status = winServiceStatus.value
@@ -365,7 +445,7 @@ watch(
             </span>
             <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
           </p>
-          <p v-if="winServiceMeta" class="muted small mono win-service-meta" data-testid="win-service-meta">
+          <p v-if="showWinServiceMeta" class="muted small mono win-service-meta" data-testid="win-service-meta">
             {{ winServiceMeta }}
           </p>
         </template>
@@ -381,60 +461,51 @@ watch(
             <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
             <Icon v-else name="shield" :size="14" />{{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
           </button>
-          <template v-else>
-            <button
-              v-if="winServiceStatus?.state === 'needs_repair'"
-              type="button"
-              class="btn primary sm"
-              :disabled="winServiceBusy || winServiceChecking"
-              data-testid="win-service-repair"
-              @click="store.repairWinService()"
-            >
-              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="shield" :size="14" />{{ tr('修复服务') }}
-            </button>
-            <button
-              v-else
-              type="button"
-              class="btn sm"
-              :disabled="winServiceBusy || winServiceChecking"
-              data-testid="win-service-restart"
-              @click="store.restartWinService()"
-            >
-              <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
-            </button>
-            <button
-              v-if="winServiceStatus?.state !== 'needs_repair'"
-              type="button"
-              class="btn ghost sm"
-              :disabled="winServiceBusy || winServiceChecking"
-              data-testid="win-service-repair"
-              @click="store.repairWinService()"
-            >
-              {{ tr('修复') }}
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm danger-text"
-              :disabled="winServiceBusy || winServiceChecking"
-              data-testid="win-service-uninstall"
-              @click="store.uninstallWinService()"
-            >
-              <Icon name="trash" :size="14" />{{ tr('卸载') }}
-            </button>
-          </template>
           <button
+            v-else-if="winServiceStatus?.state === 'needs_repair'"
             type="button"
-            class="icon-btn sm"
-            :disabled="winServiceChecking || winServiceBusy"
-            :title="tr('刷新状态')"
-            :aria-label="tr('刷新状态')"
-            data-testid="win-service-refresh"
-            @click="refreshWinService"
+            class="btn primary sm"
+            :disabled="winServiceBusy || winServiceChecking"
+            data-testid="win-service-repair"
+            @click="store.repairWinService()"
           >
-            <Icon name="refresh" :size="14" :class="{ spin: winServiceChecking }" />
+            <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="shield" :size="14" />{{ tr('修复服务') }}
           </button>
+          <button
+            v-else
+            type="button"
+            class="btn sm"
+            :disabled="winServiceBusy || winServiceChecking"
+            data-testid="win-service-restart"
+            @click="store.restartWinService()"
+          >
+            <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
+          </button>
+          <div ref="winServiceMenuAnchor" class="menu-anchor">
+            <button
+              type="button"
+              class="icon-btn sm menu-trigger"
+              :disabled="winServiceBusy"
+              :title="tr('更多操作')"
+              :aria-label="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="winServiceMenuOpen"
+              data-testid="win-service-more"
+              @click="winServiceMenuOpen = !winServiceMenuOpen"
+            >
+              <Icon name="more" :size="15" />
+            </button>
+            <Menu
+              :open="winServiceMenuOpen"
+              :items="winServiceMenuItems"
+              :anchor="winServiceMenuAnchor"
+              :label="tr('后台服务模式')"
+              @select="onWinServiceMenuSelect"
+              @close="winServiceMenuOpen = false"
+            />
+          </div>
         </div>
       </SettingsRow>
       <SettingsRow
@@ -494,7 +565,13 @@ watch(
       </SettingsRow>
     </SettingsSection>
 
-    <SettingsSection :title="tr('网卡与路由')">
+    <SettingsSection :title="tr('路由')">
+      <SettingsRow :title="tr('自动设置路由')" :description="rustKernel ? tr('按路由范围安装系统路由；关闭后需自行配置') : tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
+        <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
+      </SettingsRow>
+    </SettingsSection>
+
+    <SettingsSection collapsible :title="tunAdvancedTitle" :summary="tunAdvancedSummary" data-testid="tun-advanced">
       <SettingsRow v-if="rustKernel" :title="tr('协议栈')" :description="tr('Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包')" setting="tun-stack" />
       <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
         <Segmented
@@ -507,30 +584,23 @@ watch(
           @update:model-value="(stack) => saveTun({ stack })"
         />
       </SettingsRow>
-      <SettingsRow :title="tr('自动设置路由')" :description="rustKernel ? tr('按路由范围安装系统路由；关闭后需自行配置') : tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
-        <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
-      </SettingsRow>
       <SettingsRow :title="tr('严格路由')" :description="strictRouteHint" setting="tun-strict-route">
         <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
       </SettingsRow>
-    </SettingsSection>
-
-    <SettingsSection v-if="!store.isAndroid.value" :title="tr('路由范围')" :description="tr('留空跟随配置文件')">
-      <SettingsRow
-        v-for="route in ROUTES"
-        :key="route.key"
-        nav
-        :title="route.title"
-        :description="route.hint"
-        :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
-        :value="routeValue(route.key, route.config)"
-        :setting="route.setting"
-        :data-testid="`open-${route.setting}`"
-        @open="editing = route.key"
-      />
-    </SettingsSection>
-
-    <SettingsSection collapsible :title="tr('高级')" :summary="tr('出口网卡、DNS 劫持、MTU 与网卡名称')">
+      <template v-if="!store.isAndroid.value">
+        <SettingsRow
+          v-for="route in ROUTES"
+          :key="route.key"
+          nav
+          :title="route.title"
+          :description="route.hint"
+          :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
+          :value="routeValue(route.key, route.config)"
+          :setting="route.setting"
+          :data-testid="`open-${route.setting}`"
+          @open="editing = route.key"
+        />
+      </template>
       <SettingsRow :title="tr('自动选择出口网卡')" :description="tr('避免代理流量绕回 TUN 造成回环')" setting="tun-auto-detect">
         <Toggle
           :model-value="tun.auto_detect_interface"

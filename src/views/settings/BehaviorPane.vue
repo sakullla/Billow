@@ -187,10 +187,28 @@ onBeforeUnmount(() => {
   if (timeoutDirty.value) commitTimeout(true)
   if (uaDirty.value) commitUa(true)
 })
+
+const behaviorAdvancedCount = computed(() => {
+  let count = 0
+  if (settings.value.unified_delay != null) count += 1
+  if (settings.value.sniffer != null || sniffOverridden.value) count += 1
+  if (!store.isAndroid.value && !store.isIos.value && settings.value.find_process_mode) count += 1
+  return count
+})
+const behaviorAdvancedTitle = computed(() =>
+  behaviorAdvancedCount.value
+    ? `${tr('测速与识别高级设置')} · ${tr('已自定义 {0} 项', { 0: behaviorAdvancedCount.value })}`
+    : tr('测速与识别高级设置'),
+)
+const behaviorAdvancedSummary = computed(() =>
+  !store.isAndroid.value && !store.isIos.value
+    ? tr('统一延迟、域名嗅探与进程匹配')
+    : tr('统一延迟与域名嗅探'),
+)
 </script>
 
 <template>
-  <SettingsSection :title="tr('切换节点')">
+  <SettingsSection :title="tr('代理与测速')">
     <SettingsRow
       :title="tr('切换节点后重连')"
       :description="tr('让旧连接立即改走新节点，下载或通话可能中断')"
@@ -204,9 +222,6 @@ onBeforeUnmount(() => {
         @update:model-value="(on) => save({ close_connections_on_switch: on })"
       />
     </SettingsRow>
-  </SettingsSection>
-
-  <SettingsSection :title="tr('延迟测试')">
     <SettingsRow :title="tr('测速地址')" :description="tr('测试节点延迟时请求的网址')" setting="test-url" :stacked="compact">
       <template #below>
         <span v-if="testUrlError" id="test-url-error" class="field-error small" role="alert" data-testid="test-url-error"><Icon name="alert" :size="13" />{{ testUrlError }}</span>
@@ -269,57 +284,6 @@ onBeforeUnmount(() => {
       </div>
     </SettingsRow>
     <SettingsRow
-      :title="tr('统一延迟')"
-      :description="tr('测速时去除握手耗时，结果更接近真实体验')"
-      :badge="settings.unified_delay != null ? overridden : undefined"
-      setting="unified-delay"
-    >
-      <Toggle :model-value="effective('unified_delay')" :busy="busy" :label="tr('统一延迟')" @update:model-value="(on) => save({ unified_delay: on })" />
-    </SettingsRow>
-  </SettingsSection>
-
-  <SettingsSection :title="tr('流量识别')">
-    <SettingsRow
-      :title="tr('域名嗅探')"
-      :description="tr('从 HTTP / TLS / QUIC 流量中识别域名，让按域名分流在 IP 直连时也生效')"
-      :badge="settings.sniffer != null ? overridden : undefined"
-      setting="sniffer"
-    >
-      <Toggle :model-value="snifferOn" :busy="busy" :label="tr('域名嗅探')" @update:model-value="(on) => save({ sniffer: on })" />
-    </SettingsRow>
-    <!-- Details layer on whichever sniffer block is on; while it is off they stay saved but hidden (R33). -->
-    <SettingsRow
-      v-if="snifferOn"
-      nav
-      nested
-      :title="tr('嗅探选项')"
-      :description="tr('嗅探端口、强制与跳过的域名')"
-      :value="sniffOverridden ? tr('已自定义') : tr('跟随配置')"
-      setting="sniffer-options"
-      data-testid="sniff-advanced"
-      @open="openSniff"
-    />
-    <SettingsRow
-      v-if="!store.isAndroid.value && !store.isIos.value"
-      :title="tr('进程匹配')"
-      :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
-      :badge="settings.find_process_mode ? overridden : undefined"
-      setting="process-mode"
-    >
-      <SelectField
-        :model-value="settings.find_process_mode ?? ''"
-        :options="PROCESS_MODES"
-        :sheet="compact"
-        size="sm"
-        :label="tr('进程匹配')"
-        data-testid="process-mode-select"
-        @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
-      />
-    </SettingsRow>
-  </SettingsSection>
-
-  <SettingsSection :title="tr('订阅')">
-    <SettingsRow
       :title="tr('订阅 User-Agent')"
       :description="tr('更新订阅时使用；留空用默认值，单个订阅可在「编辑信息」中覆盖')"
       :badge="settings.subscription_user_agent ? tr('已自定义') : undefined"
@@ -360,6 +324,59 @@ onBeforeUnmount(() => {
           @click="commitUa()"
         >{{ tr('保存') }}</button>
       </div>
+    </SettingsRow>
+  </SettingsSection>
+
+  <SettingsSection
+    collapsible
+    :title="behaviorAdvancedTitle"
+    :summary="behaviorAdvancedSummary"
+    data-testid="behavior-advanced"
+  >
+    <SettingsRow
+      :title="tr('统一延迟')"
+      :description="tr('测速时去除握手耗时，结果更接近真实体验')"
+      :badge="settings.unified_delay != null ? overridden : undefined"
+      setting="unified-delay"
+    >
+      <Toggle :model-value="effective('unified_delay')" :busy="busy" :label="tr('统一延迟')" @update:model-value="(on) => save({ unified_delay: on })" />
+    </SettingsRow>
+    <SettingsRow
+      :title="tr('域名嗅探')"
+      :description="tr('从 HTTP / TLS / QUIC 流量中识别域名，让按域名分流在 IP 直连时也生效')"
+      :badge="settings.sniffer != null ? overridden : undefined"
+      setting="sniffer"
+    >
+      <Toggle :model-value="snifferOn" :busy="busy" :label="tr('域名嗅探')" @update:model-value="(on) => save({ sniffer: on })" />
+    </SettingsRow>
+    <!-- Details layer on whichever sniffer block is on; while it is off they stay saved but hidden (R33). -->
+    <SettingsRow
+      v-if="snifferOn"
+      nav
+      nested
+      :title="tr('嗅探选项')"
+      :description="tr('嗅探端口、强制与跳过的域名')"
+      :value="sniffOverridden ? tr('已自定义') : tr('跟随配置')"
+      setting="sniffer-options"
+      data-testid="sniff-advanced"
+      @open="openSniff"
+    />
+    <SettingsRow
+      v-if="!store.isAndroid.value && !store.isIos.value"
+      :title="tr('进程匹配')"
+      :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
+      :badge="settings.find_process_mode ? overridden : undefined"
+      setting="process-mode"
+    >
+      <SelectField
+        :model-value="settings.find_process_mode ?? ''"
+        :options="PROCESS_MODES"
+        :sheet="compact"
+        size="sm"
+        :label="tr('进程匹配')"
+        data-testid="process-mode-select"
+        @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
+      />
     </SettingsRow>
   </SettingsSection>
 

@@ -395,8 +395,21 @@ async function revealSetting(id: string) {
 }
 watch(
   () => [store.settingsFocus.value, store.settingsTab.value] as const,
-  ([focus]) => {
-    if (focus) void revealSetting(focus)
+  ([focus, tab]) => {
+    if (focus) {
+      void revealSetting(focus)
+    } else if (
+      active.value.layout === 'stack' &&
+      tab !== 'home' &&
+      tab !== active.value.id &&
+      tab !== activePanes.value[0] &&
+      activePanes.value.includes(tab as CategoryId)
+    ) {
+      void nextTick(() => {
+        const block = content.value?.querySelector<HTMLElement>(`[data-pane="${CSS.escape(tab)}"]`)
+        block?.scrollIntoView?.({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+      })
+    }
   },
   { immediate: true },
 )
