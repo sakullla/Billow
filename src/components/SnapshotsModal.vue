@@ -237,13 +237,13 @@ async function confirmDeleteSnapshot() {
   deleting.value = true
   try {
     const removed = await store.deleteSnapshot(target.id)
+    deleteTarget.value = null
+    if (diffTarget.value?.id === target.id) {
+      diffTarget.value = null
+      diffView.value = null
+    }
+    await loadList()
     if (removed) {
-      deleteTarget.value = null
-      if (diffTarget.value?.id === target.id) {
-        diffTarget.value = null
-        diffView.value = null
-      }
-      await loadList()
       store.toast(tr('已删除快照'), 'success')
     }
   } catch (error) {

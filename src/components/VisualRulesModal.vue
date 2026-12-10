@@ -458,10 +458,24 @@ watch(formType, (next) => {
   }
 })
 
+watch(scopeFilter, (next) => {
+  if (formOpen.value) return
+  formScopeProfileId.value = targetProfileId.value
+  formScope.value = next === 'profile' && targetProfile.value ? 'profile' : 'global'
+})
+
 function buildScope(): VisualRuleScope {
   if (formScope.value === 'profile') {
     const pid = formScopeProfileId.value ?? targetProfileId.value
     if (pid) return { kind: 'profile', profile_id: pid }
+  }
+  return { kind: 'global' }
+}
+
+function templateScope(): VisualRuleScope {
+  if (formOpen.value) return buildScope()
+  if (scopeFilter.value === 'profile' && targetProfileId.value) {
+    return { kind: 'profile', profile_id: targetProfileId.value }
   }
   return { kind: 'global' }
 }
@@ -704,7 +718,7 @@ const QUICK_TEMPLATES = computed<QuickTemplate[]>(() => {
 
 function applyTemplate(tpl: QuickTemplate) {
   formError.value = null
-  const scope = buildScope()
+  const scope = templateScope()
   const sk = scopeKey(scope)
   const additions: VisualRule[] = []
   for (const item of tpl.rules()) {
