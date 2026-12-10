@@ -828,6 +828,7 @@ async function confirmDelete() {
           chained: node.enabled && dialerMeta(node.dialer).kind === 'chain',
           'has-warn': node.enabled && dialerMeta(node.dialer).kind === 'warn',
           'drag-over': dragOverNodeId === node.id,
+          'menu-open': nodeMenuFor === node.id,
         }"
         :draggable="canReorder"
         :data-custom-node="node.id"
@@ -1225,9 +1226,16 @@ async function confirmDelete() {
   border-color: var(--accent);
 }
 
-.custom-node-card:has(.menu) {
+.custom-node-card:has(.menu),
+.custom-node-card.menu-open {
   position: relative;
+  overflow: visible;
   z-index: 40;
+}
+
+.custom-node-card.disabled:has(.menu),
+.custom-node-card.disabled.menu-open {
+  opacity: 1;
 }
 
 .custom-node-card[draggable="true"] {

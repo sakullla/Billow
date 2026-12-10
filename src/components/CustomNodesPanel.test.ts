@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, nextTick, provide } from 'vue'
 import { createDemoBackend } from '../lib/demo'
+import * as qrImport from '../lib/qrImport'
 import { createStore, STORE } from '../lib/store'
 import { CUSTOM_PROFILE_ID } from '../lib/types'
 import App from '../App.vue'
@@ -1926,5 +1929,95 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="toggle-dense"]')
     await click('[data-testid="proxies-more-trigger"]')
     expect(find('[data-testid="toggle-dense"]').getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('T3-A2: supports image-only clipboard QR paste on ProfilesView without blocking text paste or modals, and prevents card menu clipping in CustomNodesPanel', async () => {
+    // 1. Verify CustomNodesPanel card menu CSS avoids overflow: hidden clipping and disabled opacity dimming
+    const panelSource = readFileSync(resolve(process.cwd(), 'src/components/CustomNodesPanel.vue'), 'utf8')
+    expect(panelSource).toMatch(/\.custom-node-card:has\(\.menu\)[\s\S]*overflow:\s*visible/)
+    expect(panelSource).toMatch(/\.custom-node-card\.disabled:has\(\.menu\)[\s\S]*opacity:\s*1/)
+
+    const { store } = await setupProfiles()
+
+    const makePasteEvent = (clipboardData: unknown) => {
+      const event = new Event('paste', { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'clipboardData', { value: clipboardData })
+      return event
+    }
+    const fakePng = new File(['png-bytes'], 'qr.png', { type: 'image/png' })
+    const imageClipboard = {
+      items: [{ type: 'image/png', getAsFile: () => fakePng }],
+      files: [fakePng],
+    }
+
+    const decodeSpy = vi.spyOn(qrImport, 'importQrFromClipboardEvent')
+
+    // 2. Plain text paste in profile-search must NOT be prevented or trigger QR decoding
+    const searchInput = find<HTMLInputElement>('[data-testid="profile-search"]')
+    const textPaste = makePasteEvent({
+      items: [{ type: 'text/plain', getAsFile: () => null }],
+      files: [],
+    })
+    searchInput.dispatchEvent(textPaste)
+    await flushPromises()
+    expect(textPaste.defaultPrevented).toBe(false)
+    expect(decodeSpy).not.toHaveBeenCalled()
+
+    // 3. Image paste on .page.profiles prevents default and routes decoded subscription QR once (window listener ignores defaultPrevented)
+    decodeSpy.mockResolvedValueOnce({
+      status: 'ok',
+      source: 'clipboard',
+      raw: 'https://pasted-qr.example.com/sub.yaml',
+      route: { kind: 'subscription', raw: 'https://pasted-qr.example.com/sub.yaml', url: 'https://pasted-qr.example.com/sub.yaml' },
+    })
+    const stageSpy = vi.spyOn(store, 'stageInstallLink')
+    const rootPaste = makePasteEvent(imageClipboard)
+    find('.page.profiles').dispatchEvent(rootPaste)
+    await waitDemo(120)
+    expect(rootPaste.defaultPrevented).toBe(true)
+    expect(decodeSpy).toHaveBeenCalledTimes(1)
+    expect(stageSpy).toHaveBeenCalledWith(
+      `billow://install-config?url=${encodeURIComponent('https://pasted-qr.example.com/sub.yaml')}`,
+    )
+
+    // 4. Image paste while a modal is open (e.g. Add Profile modal) is NOT intercepted by ProfilesView
+    store.adding.value = true
+    await flushPromises()
+    const modalPaste = makePasteEvent(imageClipboard)
+    window.dispatchEvent(modalPaste)
+    await flushPromises()
+    expect(modalPaste.defaultPrevented).toBe(false)
+    expect(decodeSpy).toHaveBeenCalledTimes(1)
+    store.adding.value = false
+    await flushPromises()
+
+    // 5. Window-level image paste when Profiles tab is active routes node QR links to CustomNodeImportModal
+    decodeSpy.mockResolvedValueOnce({
+      status: 'ok',
+      source: 'clipboard',
+      raw: 'vless://11111111-1111-1111-1111-111111111111@paste.example.com:443?security=tls#Pasted-QR',
+      route: {
+        kind: 'nodes',
+        raw: 'vless://11111111-1111-1111-1111-111111111111@paste.example.com:443?security=tls#Pasted-QR',
+      },
+    })
+    const winPaste = makePasteEvent(imageClipboard)
+    window.dispatchEvent(winPaste)
+    await waitDemo(160)
+    expect(winPaste.defaultPrevented).toBe(true)
+    expect(decodeSpy).toHaveBeenCalledTimes(2)
+    expect(find('[data-testid="custom-import-preview"]').textContent).toContain('Pasted-QR')
+    await click('.modal-head .icon-btn')
+
+    // 6. Opening card overflow menu on a disabled custom node marks .menu-open so menu renders unclipped & opaque
+    await finishDemo(store.importCustomNodes('socks5://1.2.3.4:1080#Disabled-Menu-Node', { kind: 'direct' }))
+    const node = store.customNodes.value.nodes[0]!
+    await finishDemo(store.setCustomNodeEnabled(node.id, false))
+    const card = find(`[data-custom-node="${node.id}"]`)
+    expect(card.classList.contains('disabled')).toBe(true)
+    expect(card.classList.contains('menu-open')).toBe(false)
+    await click(`[data-testid="custom-node-more-${node.id}"]`)
+    expect(card.classList.contains('menu-open')).toBe(true)
+    expect(card.querySelector('[role="menu"]')).not.toBeNull()
   })
 })

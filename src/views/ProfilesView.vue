@@ -4,7 +4,7 @@ const refreshResultWindow = new WeakMap<object, number>()
 
 <script setup lang="ts">import { t, tr } from '../lib/i18n'
 
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import CustomNodeEditModal from '../components/CustomNodeEditModal.vue'
 import CustomNodeImportModal from '../components/CustomNodeImportModal.vue'
@@ -21,8 +21,10 @@ import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent
 import { computeLineDiff } from '../lib/lineDiff'
 import {
   canScanNativeQr,
+  extractImageFromClipboardData,
   importQrFromCamera,
   importQrFromClipboard,
+  importQrFromClipboardEvent,
   importQrFromImage,
   type QrImportOutcome,
 } from '../lib/qrImport'
@@ -468,6 +470,42 @@ function onProfilesMoreSelect(item: MenuItem) {
   else if (item.id === 'camera') void scanQrCamera()
   else if (item.id === 'image') qrFileInput.value?.click()
   else if (item.id === 'clipboard') void scanQrClipboard()
+}
+
+function hasOpenModal(): boolean {
+  if (
+    store.adding.value ||
+    Boolean(editing.value) ||
+    Boolean(yaml.value) ||
+    Boolean(removing.value) ||
+    customImportOpen.value ||
+    customEditOpen.value ||
+    landingRulesOpen.value ||
+    overrideLibraryOpen.value ||
+    visualRulesOpen.value ||
+    snapshotsOpen.value ||
+    dismissCustomNodesOpen.value ||
+    discardOpen.value ||
+    editDiscardOpen.value ||
+    Boolean(languageSwitch.value)
+  ) {
+    return true
+  }
+  return typeof document !== 'undefined' && Boolean(document.querySelector('[role="dialog"]'))
+}
+
+async function onPagePaste(event: ClipboardEvent) {
+  if (event.defaultPrevented || qrBusy.value || activeTab.value !== 'profiles' || hasOpenModal()) return
+  if (!extractImageFromClipboardData(event.clipboardData)) return
+  event.preventDefault()
+  qrBusy.value = true
+  qrError.value = null
+  try {
+    const outcome = await importQrFromClipboardEvent(event)
+    if (outcome) await handleQrOutcome(outcome)
+  } finally {
+    qrBusy.value = false
+  }
 }
 
 // Card menu — the shared Menu owns keyboard navigation and focus restore (R27, R30).
@@ -1312,7 +1350,12 @@ watch(
   { immediate: true },
 )
 
+onMounted(() => {
+  window.addEventListener('paste', onPagePaste)
+})
+
 onBeforeUnmount(() => {
+  window.removeEventListener('paste', onPagePaste)
   clearRefreshResetTimer()
 })
 
@@ -1363,6 +1406,7 @@ const showRefreshBanner = computed(() => {
     @dragover="onPageDragOver"
     @dragleave="onPageDragLeave"
     @drop.prevent="onPageDrop"
+    @paste="onPagePaste"
   >
     <div v-if="pageDragging" class="drop-banner" aria-hidden="true">
       <Icon name="download" :size="16" />
