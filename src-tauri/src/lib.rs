@@ -5187,7 +5187,14 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
     match event {
         tauri::WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
             remember_window_size(app);
+            #[cfg(target_os = "windows")]
+            if DESKTOP_WINDOW_VISIBLE.load(Ordering::SeqCst) {
+                set_webview_memory_low(app, false);
+            }
         }
+        // Windows reports a minimized window as a zero-size resize.
+        #[cfg(target_os = "windows")]
+        tauri::WindowEvent::Resized(_) => set_webview_memory_low(app, true),
         tauri::WindowEvent::ScaleFactorChanged { .. } => remember_window_size(app),
         tauri::WindowEvent::Focused(true) => {
             #[cfg(desktop)]
@@ -5406,6 +5413,47 @@ fn set_desktop_window_visible(app: &AppHandle, visible: bool) {
     if DESKTOP_WINDOW_VISIBLE.swap(visible, Ordering::SeqCst) != visible {
         sync_desktop_controller_metrics(app);
     }
+    #[cfg(target_os = "windows")]
+    set_webview_memory_low(app, !visible);
+}
+
+#[cfg(target_os = "windows")]
+static WEBVIEW_MEMORY_LOW: AtomicBool = AtomicBool::new(false);
+
+/// A hidden or minimized window asks WebView2 to trim its renderer and GPU
+/// memory; showing it restores the normal target. A recreated webview starts
+/// at the normal target, so a released window resets the flag.
+#[cfg(target_os = "windows")]
+fn set_webview_memory_low(app: &AppHandle, low: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows_core::Interface;
+
+    let Some(window) = app.get_webview_window("main") else {
+        WEBVIEW_MEMORY_LOW.store(false, Ordering::SeqCst);
+        return;
+    };
+    if WEBVIEW_MEMORY_LOW.swap(low, Ordering::SeqCst) == low {
+        return;
+    }
+    let level = if low {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    } else {
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    };
+    let _ = window.with_webview(move |webview| {
+        // SAFETY: Tauri runs this on the UI thread that owns the controller.
+        // Runtimes older than ICoreWebView2_19 keep their default target.
+        unsafe {
+            if let Ok(core) = webview.controller().CoreWebView2() {
+                if let Ok(core) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        }
+    });
 }
 
 fn controller_metrics_requested() -> (Option<diagnostics::TrafficCadence>, bool) {
@@ -7351,9 +7399,10 @@ pub fn run() {
                 prepare_tray(app);
                 // Bindings from the previous run come back before the window loads (R39).
                 hotkeys::prepare(app.handle());
-                let silent = {
+                let (silent, release_ui) = {
                     let store = app.state::<Store>();
-                    lock(&store.state).silent_start
+                    let state = lock(&store.state);
+                    (state.silent_start, shell::releases_ui_on_close(&state))
                 };
                 let autostarted = std::env::args().any(|arg| arg == "--autostart");
                 #[cfg(target_os = "macos")]
@@ -7371,8 +7420,18 @@ pub fn run() {
                 }
                 if silent && autostarted {
                     if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.hide();
                         set_desktop_window_visible(app.handle(), false);
+                        // Lightweight mode keeps no webview in the background,
+                        // so a silent start releases it like a close does (R44).
+                        if release_ui && has_tray(app.handle()) {
+                            RELEASING_UI.store(true, Ordering::SeqCst);
+                            if window.destroy().is_err() {
+                                RELEASING_UI.store(false, Ordering::SeqCst);
+                                let _ = window.hide();
+                            }
+                        } else {
+                            let _ = window.hide();
+                        }
                     }
                 }
             }

@@ -225,8 +225,16 @@ enum PacketSocket {
 }
 
 impl PacketTransport {
-    pub(crate) fn is_direct(&self) -> bool {
-        matches!(self.0, PacketSocket::Direct { .. })
+    /// A pending read leaves no partial datagram in the caller's buffer, so
+    /// the TUN can lend per-thread scratch for a single poll instead of
+    /// keeping a full-size buffer per association. A direct socket keeps its
+    /// waker on the socket. A stream relay queues whole replies in a channel
+    /// and copies one into the buffer only after it is ready.
+    pub(crate) fn reads_whole_datagrams(&self) -> bool {
+        match &self.0 {
+            PacketSocket::Direct { .. } => true,
+            PacketSocket::Via { relay, .. } => matches!(relay.as_ref(), PacketRelay::Stream(_)),
+        }
     }
 
     async fn connect(
@@ -669,8 +677,8 @@ enum SsUdpCodec {
 }
 
 impl SsUdp {
-    pub(crate) fn is_socket_backed(&self) -> bool {
-        self.transport.is_direct()
+    pub(crate) fn shares_read_scratch(&self) -> bool {
+        self.transport.reads_whole_datagrams()
     }
 
     pub async fn connect(
@@ -2778,6 +2786,50 @@ mod tests {
             assert_eq!(&scratch[..usize::from(len)], data);
             if len < 1024 { assert!(scratch.capacity() < 1024); }
         }
+    }
+
+    #[tokio::test]
+    async fn a_stream_relay_read_can_release_its_buffer_while_pending() {
+        use std::future::{poll_fn, Future};
+        use std::pin::pin;
+        use std::task::{ready, Poll};
+
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let (read, write) = split_addressed_uot(Box::new(stream) as BoxStream);
+        let relay = StreamRelay::from_halves(
+            StreamReader::Bound(UotReader::SsUot(read)),
+            StreamWriter::Bound(UotWriter::SsUot(write)),
+        );
+        let server = Target { host: "127.0.0.1".into(), port: 8388 };
+        let mut transport = PacketTransport(PacketSocket::Via {
+            relay: Box::new(PacketRelay::Stream(relay)),
+            target: server.clone(),
+            server_addrs: vec![addr("127.0.0.1", 8388)],
+        });
+        // The TUN lends a per-thread buffer for one poll and drops the read
+        // when it is pending; the next poll must still receive the reply.
+        assert!(transport.reads_whole_datagrams());
+        let mut polls = 0;
+        let receive = poll_fn(|cx| {
+            polls += 1;
+            let mut scratch = vec![0u8; MAX_DATAGRAM];
+            let read = ready!(pin!(transport.recv(&mut scratch)).poll(cx));
+            Poll::Ready(read.map(|read| scratch[..read].to_vec()))
+        });
+        let reply = async {
+            tokio::task::yield_now().await;
+            let mut frame = Vec::new();
+            push_uot_address(&mut frame, &server);
+            peer.write_all(&frame).await.unwrap();
+            peer.write_u16(5).await.unwrap();
+            peer.write_all(b"reply").await.unwrap();
+        };
+        let (received, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), receive),
+            reply,
+        );
+        assert_eq!(received.expect("reply wakes the reader").unwrap(), b"reply");
+        assert!(polls >= 2, "the first read was pending");
     }
 
     fn addr(host: &str, port: u16) -> SocketAddr {

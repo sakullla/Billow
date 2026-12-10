@@ -17,8 +17,9 @@
 //! Memory is bounded: at most [`crate::tunnel::TunnelOptions::max_udp_flows`]
 //! tracked device flows. Each flow owns its DIRECT socket or at most one
 //! proxy association, so replies are delivered by the exact
-//! `(device src, device dst)` key. DIRECT, socket-backed SOCKS5 and
-//! Shadowsocks readers share receive scratch per worker thread.
+//! `(device src, device dst)` key. DIRECT readers, and SOCKS5 and
+//! Shadowsocks readers on a socket or a stream relay, share receive scratch
+//! per worker thread. Other proxy associations own one full-size buffer.
 //! Expired flows abort their reader and drop the association channel.
 
 use std::cell::RefCell;
@@ -452,10 +453,12 @@ enum Transport {
 }
 
 impl Transport {
-    fn is_socket_backed(&self) -> bool {
+    /// Whether a pending read can drop its borrowed buffer without losing a
+    /// partial datagram (see [`outbound::udp::PacketTransport::reads_whole_datagrams`]).
+    fn shares_read_scratch(&self) -> bool {
         match self {
-            Self::Socks5(transport) => transport.is_socket_backed(),
-            Self::Ss(transport) => transport.is_socket_backed(),
+            Self::Socks5(transport) => transport.shares_read_scratch(),
+            Self::Ss(transport) => transport.shares_read_scratch(),
             _ => false,
         }
     }
@@ -555,14 +558,15 @@ async fn forward_reply(
             .await
             .map(|reply| reply.map(|(source, len)| replies.send(source, &buffer[..len])));
     }
-    // A pending socket or SOCKS5 control read has consumed no partial
-    // datagram. Decode and enqueue a ready reply before releasing the scratch.
+    // A pending socket, stream relay channel or SOCKS5 control read has
+    // consumed no partial datagram. Decode and enqueue a ready reply before
+    // releasing the scratch.
     poll_fn(|cx| {
         with_udp_read_buffer(|buffer| loop {
             let packet = match transport {
                 Transport::Socks5(transport) => ready!(pin!(transport.recv(buffer)).poll(cx))?,
                 Transport::Ss(transport) => ready!(pin!(transport.recv(buffer)).poll(cx))?,
-                _ => unreachable!("only socket-backed SOCKS5 and Shadowsocks share scratch"),
+                _ => unreachable!("only SOCKS5 and Shadowsocks with whole-datagram reads share scratch"),
             };
             if let Some((target, len)) = packet {
                 if let Some(source) = reply_source(destination, fake_host, resolved_peer, &target) {
@@ -792,7 +796,8 @@ pub(super) async fn association_task(
         }
     };
     inner.note_udp_association_ready(name);
-    let mut buffer = (!transport.is_socket_backed()).then(|| vec![0u8; MAX_DATAGRAM]);
+    // Thousands of idle proxy flows must not each pin a 64 KiB buffer.
+    let mut buffer = (!transport.shares_read_scratch()).then(|| vec![0u8; MAX_DATAGRAM]);
     let mut resolved_peer = None;
     let idle_limit = inner.udp_idle();
     let mut idle = tokio::time::Instant::now() + idle_limit;

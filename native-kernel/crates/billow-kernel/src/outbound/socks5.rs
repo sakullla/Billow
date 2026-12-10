@@ -269,8 +269,8 @@ struct AssociationFeedback {
 }
 
 impl Socks5Udp {
-    pub(crate) fn is_socket_backed(&self) -> bool {
-        self.transport.is_direct()
+    pub(crate) fn shares_read_scratch(&self) -> bool {
+        self.transport.reads_whole_datagrams()
     }
 
     pub async fn connect(

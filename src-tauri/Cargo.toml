@@ -50,6 +50,11 @@ tauri-plugin-notification = "2"
 # One running Billow; a second launch shows it and forwards its deep link (R44).
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+# A hidden window asks WebView2 to trim its memory; versions match Tauri's wry.
+webview2-com = "0.39"
+windows-core = "0.62"
+
 [target.'cfg(target_os = "android")'.dependencies]
 # rquickjs ships no prebuilt Android bindings; generate them with the NDK sysroot.
 rquickjs = { version = "0.14", default-features = false, features = ["std", "bindgen"] }
