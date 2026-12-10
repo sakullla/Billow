@@ -105,44 +105,56 @@ describe('UI/UX polish', () => {
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(true)
   })
 
-  it('R3: desktop proxy view controls are labelled icon buttons with a pressed state', async () => {
+  it('R3: desktop proxy view controls live cleanly in toolbar and proxies-more menu with checked state', async () => {
     const { wrapper } = await mountApp()
     await openPage(wrapper, 'proxies')
     const locate = wrapper.find('[data-testid="locate-active-node"]')
-    expect(locate.text()).toContain('定位')
+    expect(locate.exists()).toBe(true)
     expect(locate.attributes('aria-label')).toBe('定位当前选中节点')
 
-    // A two-way switch: 卡片 and 列表, each an icon with an accessible name.
-    const view = () => wrapper.find('[data-testid="node-view"]')
-    const card = () => wrapper.find('[data-testid="node-view-card"]')
-    const list = () => wrapper.find('[data-testid="node-view-list"]')
-    expect(view().attributes('data-value')).toBe('card')
-    expect(card().attributes('aria-label')).toBe('卡片视图')
-    expect(card().attributes('aria-pressed')).toBe('true')
-    expect(list().attributes('aria-pressed')).toBe('false')
-    await list().trigger('click')
-    expect(view().attributes('data-value')).toBe('list')
-    expect(list().attributes('aria-pressed')).toBe('true')
+    const openMore = async () => {
+      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+      await flushPromises()
+    }
+
+    // Card and list view items live inside proxies-more menu with aria-checked state.
+    await openMore()
+    expect(wrapper.get('[data-testid="node-view-card"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('false')
+    await wrapper.get('[data-testid="node-view-list"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('.nodes').classes()).toContain('list')
-    await card().trigger('click')
+
+    await openMore()
+    expect(wrapper.get('[data-testid="node-view-list"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="node-view-card"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('.nodes').classes()).not.toContain('list')
 
-    const all = wrapper.find('[data-testid="toggle-all"]')
-    if (all.text() === '展开全部') await all.trigger('click')
-    expect(wrapper.find('[data-testid="toggle-all"]').text()).toBe('收起全部')
-    await wrapper.find('[data-testid="toggle-all"]').trigger('click')
-    expect(wrapper.find('[data-testid="toggle-all"]').text()).toBe('展开全部')
+    await openMore()
+    if (wrapper.get('[data-testid="toggle-all"]').text().includes('展开全部')) {
+      await wrapper.get('[data-testid="toggle-all"]').trigger('click')
+      await flushPromises()
+      await openMore()
+    }
+    expect(wrapper.get('[data-testid="toggle-all"]').text()).toContain('收起全部')
+    await wrapper.get('[data-testid="toggle-all"]').trigger('click')
+    await flushPromises()
+    await openMore()
+    expect(wrapper.get('[data-testid="toggle-all"]').text()).toContain('展开全部')
   })
 
-  it('R12: phones label every view control inside the options panel', async () => {
+  it('R12: phones label locate in options panel and view/expand controls in proxies-more menu', async () => {
     const { wrapper } = await mountApp({}, 390)
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
-    const labels = ['locate-active-node', 'toggle-dense', 'toggle-all'].map((id) =>
-      wrapper.find(`[data-testid="${id}"] .tool-btn-label`).text(),
-    )
-    expect(labels).toEqual(['定位', '双列', expect.stringMatching(/^(展开|收起)全部$/)])
+    expect(wrapper.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBe('定位当前选中节点')
+
+    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="toggle-dense"]').text()).toContain('双列视图')
+    expect(wrapper.get('[data-testid="toggle-all"]').text()).toMatch(/(展开|收起)全部/)
   })
 
   it('R13: automatic groups are not listed and no hide toggle is offered', async () => {
@@ -392,15 +404,17 @@ describe('UI/UX polish', () => {
     expect(store.page.value).toBe('settings')
   })
 
-  it('R21: the phone import field drops the desktop-only drag hint', async () => {
+  it('R21: removes redundant persistent quick-import bar on both phone and desktop while keeping add-profile modal unified', async () => {
     const phone = await mountApp({}, 390)
     storeOf(phone.wrapper).go('profiles')
     await flushPromises()
-    expect(phone.wrapper.find('.quick-import input').attributes('placeholder')).toBe('粘贴订阅链接')
+    expect(phone.wrapper.find('.quick-import').exists()).toBe(false)
+    expect(phone.wrapper.find('[data-testid="add-profile"]').exists()).toBe(true)
 
     const desktop = await mountApp()
     await openPage(desktop.wrapper, 'profiles')
-    expect(desktop.wrapper.find('.quick-import input').attributes('placeholder')).toContain('拖入 YAML 文件')
+    expect(desktop.wrapper.find('.quick-import').exists()).toBe(false)
+    expect(desktop.wrapper.find('[data-testid="add-profile"]').exists()).toBe(true)
   })
 
   it('R4: phones toggle rules with a labelled icon button', async () => {
@@ -583,10 +597,13 @@ describe('UI/UX polish', () => {
       const { wrapper } = await mountApp({ longNames: true })
       await openPage(wrapper, 'proxies')
       // The retired desktop 紧凑 view reads as cards.
-      expect(wrapper.find('[data-testid="node-view"]').attributes('data-value')).toBe('card')
       expect(wrapper.find('[data-group-card="节点选择"] .nodes').classes()).not.toContain('dense')
+      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="node-view-card"]').attributes('aria-checked')).toBe('true')
 
-      await wrapper.find('[data-testid="node-view-list"]').trigger('click')
+      await wrapper.get('[data-testid="node-view-list"]').trigger('click')
+      await flushPromises()
       const grid = wrapper.find('[data-group-card="节点选择"] .nodes')
       expect(grid.classes()).toContain('list')
       expect(grid.classes()).not.toContain('dense')
@@ -1074,11 +1091,15 @@ describe('UI/UX polish', () => {
       await settle(200)
       await wrapper.find('[data-testid="update-all-profiles"]').trigger('click')
       await settle(2500)
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
       const retrySub = wrapper.find('[data-testid="retry-failed-profiles"]')
       expect(retrySub.exists()).toBe(true)
       failSub = false
       await retrySub.trigger('click')
       await settle(2000)
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
       expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(false)
     })
 
@@ -1110,9 +1131,11 @@ describe('UI/UX polish', () => {
       expect(writeText).toHaveBeenLastCalledWith(DEMO_LONG_NAMES[0])
       await wrapper.find('[data-testid="clear-search"]').trigger('click')
 
-      // Speed test surfaces 隐藏超时 chip and hides timed-out nodes while keeping active selection visible.
+      // Speed test surfaces 隐藏超时 chip in filter drawer and hides timed-out nodes while keeping active selection visible.
       void store.testAll()
       await settle(4000)
+      await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+      await flushPromises()
       const hideChip = wrapper.find('[data-testid="hide-failed-nodes"]')
       expect(hideChip.exists()).toBe(true)
       await hideChip.trigger('click')
@@ -1714,11 +1737,14 @@ describe('UI/UX polish', () => {
       await wrapper.find('[data-testid="clear-search"]').trigger('click')
       await flushPromises()
 
-      // Quick actions (locate + toggle-all) live in a unified desktop capsule.
-      const quickPair = wrapper.find('.proxies-toolbar .toolbar-quick-pair')
-      expect(quickPair.exists()).toBe(true)
-      expect(quickPair.find('[data-testid="locate-active-node"]').exists()).toBe(true)
-      expect(quickPair.find('[data-testid="toggle-all"]').exists()).toBe(true)
+      // Desktop toolbar stays single-row with search, filter toggle, and locate; expand/collapse all lives in proxies-more menu.
+      expect(wrapper.find('.proxies-toolbar [data-testid="toggle-proxy-filters"]').exists()).toBe(true)
+      expect(wrapper.find('.proxies-toolbar [data-testid="locate-active-node"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="toggle-all"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+      await flushPromises()
 
       // Group header places .group-chevron at the far right after group-test, and clicking it toggles expansion.
       const mediaHead = wrapper.find('[data-group-card="流媒体"] .group-head')

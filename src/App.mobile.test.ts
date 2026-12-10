@@ -221,9 +221,9 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="open-dns"] .srow-value').text()).toBe('跟随配置')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
-    await wrapper.find('[data-testid="open-behavior"]').trigger('click')
+    await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('代理与测速')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与测速')
     // The subscription User-Agent is a row in the same grouped list, marked once customised.
     const row = wrapper.find('[data-testid="subscription-settings"]')
     expect(row.classes()).toContain('srow')
@@ -411,10 +411,15 @@ describe('phone layout', () => {
     await options.trigger('click')
     expect(options.attributes('aria-expanded')).toBe('true')
     expect(toolbar.findAll('.segment')).toHaveLength(3)
-    for (const id of ['locate-active-node', 'toggle-dense', 'toggle-all']) {
-      const button = toolbar.get(`[data-testid="${id}"]`)
-      expect(button.attributes('aria-label') ?? button.text()).toBeTruthy()
+    expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
+    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+    await flushPromises()
+    for (const id of ['toggle-dense', 'toggle-all']) {
+      const item = wrapper.get(`[data-testid="${id}"]`)
+      expect(item.text()).toBeTruthy()
     }
+    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
+    await flushPromises()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const buttons = head.findAll('button')
     expect(buttons).toHaveLength(2)
@@ -669,18 +674,12 @@ describe('phone layout', () => {
     // Mobile general category description omits desktop keyboard shortcuts
     expect(wrapper.get('[data-testid="open-general"]').text()).not.toContain('快捷键')
 
-    // Network pane omits desktop-only extra ports and TCP keep-alive on iOS
+    // Merged Network & Speed pane omits desktop-only extra ports, TCP keep-alive, and process matching on iOS
     await wrapper.get('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="open-extra-ports"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="keep-alive-select"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="mixed-port-effective"]').text()).not.toContain('系统代理')
-
-    // Behavior pane omits desktop-only process matching on iOS
-    await wrapper.get('[data-testid="settings-back"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="open-behavior"]').trigger('click')
-    await flushPromises()
     expect(wrapper.find('[data-testid="process-mode-select"]').exists()).toBe(false)
   })
 

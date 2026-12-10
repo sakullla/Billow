@@ -82,6 +82,13 @@ describe('frontend dictionary', () => {
     expect(tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: 'MacBook', 1: 4 })).toBe(
       'Sync conflict with cloud (MacBook · r4); auto-sync is paused',
     )
+    // UI/UX layered simplification copy spot-checks
+    expect(tr('网络与测速')).toBe('Network & Speed')
+    expect(tr('高级设置')).toBe('Advanced settings')
+    expect(tr('高级与维护')).toBe('Advanced & Maintenance')
+    expect(tr('同步选项')).toBe('Sync options')
+    expect(tr('添加规则')).toBe('Add rule')
+    expect(tr('预览规则')).toBe('Preview rules')
     const strayCjk = Object.entries(UI_EN).filter(([k, v]) => k !== '简体中文' && /[\u3400-\u9fff]/.test(v))
     expect(strayCjk).toEqual([])
   })

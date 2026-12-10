@@ -611,6 +611,8 @@ describe('Core workflow polish (R3–R4)', () => {
       store.snapshot.value = makeSnapshotWithFailures(false)
       await flushPromises()
 
+      await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+      await flushPromises()
       const hideChip = () => wrapper.find('[data-testid="hide-failed-nodes"]')
       expect(hideChip().exists()).toBe(true)
       expect(hideChip().attributes('aria-pressed')).toBe('false')
@@ -654,6 +656,10 @@ describe('Core workflow polish (R3–R4)', () => {
       await flushPromises()
       await openPage(wrapper, 'home')
       await openPage(wrapper, 'proxies')
+      if (!hideChip().exists()) {
+        await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+        await flushPromises()
+      }
       expect(hideChip().attributes('aria-pressed')).toBe('true')
 
       // Search for a timed-out node while hideFailed is active -> empty state with one-click reset
@@ -696,25 +702,31 @@ describe('Core workflow polish (R3–R4)', () => {
   })
 
   describe('R4: ProfilesView quick-import auto-enable, update-all label reset, card keyboard/context menu, and instant filter', () => {
-    it('auto-enables the first subscription added via quickImport when none is active, without preempting an active profile', async () => {
-      // First profile (no active_id): quickImport auto-enables it
+    it('auto-enables the first subscription added via Add Profile modal when none is active, without preempting an active profile', async () => {
+      // First profile (no active_id): Add Profile modal auto-enables it; duplicate quick-import bar stays removed (R2)
       const emptyApp = await mountApp({ profiles: false })
       const enableSpyEmpty = vi.spyOn(emptyApp.backend, 'enable')
       await openPage(emptyApp.wrapper, 'profiles')
-      const formEmpty = emptyApp.wrapper.find('.quick-import')
-      await formEmpty.find('input').setValue('https://first.example.com/sub.yaml')
+      expect(emptyApp.wrapper.find('.quick-import').exists()).toBe(false)
+      await emptyApp.wrapper.get('[data-testid="add-profile"]').trigger('click')
+      await flushPromises()
+      const formEmpty = body().get('[data-testid="add-url"]')
+      await formEmpty.get('input').setValue('https://first.example.com/sub.yaml')
       await formEmpty.trigger('submit')
       await settle(1000)
       expect(enableSpyEmpty).toHaveBeenCalledTimes(1)
       expect(storeOf(emptyApp.wrapper).snapshot.value.active_id).toBeTruthy()
 
-      // Existing active profile: quickImport adds without preempting active_id
+      // Existing active profile: adding a subscription does not preempt active_id
       const filledApp = await mountApp()
       const enableSpyFilled = vi.spyOn(filledApp.backend, 'enable')
       const prevActive = storeOf(filledApp.wrapper).snapshot.value.active_id
       await openPage(filledApp.wrapper, 'profiles')
-      const formFilled = filledApp.wrapper.find('.quick-import')
-      await formFilled.find('input').setValue('https://second.example.com/sub.yaml')
+      expect(filledApp.wrapper.find('.quick-import').exists()).toBe(false)
+      await filledApp.wrapper.get('[data-testid="add-profile"]').trigger('click')
+      await flushPromises()
+      const formFilled = body().get('[data-testid="add-url"]')
+      await formFilled.get('input').setValue('https://second.example.com/sub.yaml')
       await formFilled.trigger('submit')
       await settle(800)
       expect(enableSpyFilled).not.toHaveBeenCalled()
@@ -730,16 +742,26 @@ describe('Core workflow polish (R3–R4)', () => {
 
       await updateAllBtn().trigger('click')
       await settle(2200)
-      // Brief summary right after completion
+      // Brief summary right after completion; retry-failed stays reachable in the overflow menu & refresh banner
       expect(updateAllBtn().text()).toContain('已完成 2/2')
       expect(updateAllBtn().text()).toContain('1 个失败')
+      expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
       expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
 
-      // After brief feedback window, button returns to default label while retry-failed remains
+      // After brief feedback window, button returns to default label while retry-failed remains in menu & banner
       await settle(4200)
       expect(updateAllBtn().text()).toContain('全部更新')
       expect(updateAllBtn().text()).not.toContain('已完成')
+      expect(wrapper.find('[data-testid="refresh-banner-retry"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
       expect(wrapper.find('[data-testid="retry-failed-profiles"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+      await flushPromises()
 
       // Leaving and returning to Profiles MUST NOT replay the expired completion summary
       await openPage(wrapper, 'home')
@@ -871,35 +893,38 @@ describe('Core workflow polish (R5–R6)', () => {
       expect(wrapper.find('[data-testid="power"]').exists()).toBe(true)
     })
 
-    it('keeps sidebar theme toggle available when collapsed and shows status, speeds, outbound mode, and profile when connected', async () => {
+    it('removes standalone sidebar theme button in both expanded and collapsed states while keeping theme switching via CommandPalette and status meta visible', async () => {
       const { wrapper } = await mountApp({}, 1200)
       const store = storeOf(wrapper)
 
-      // Collapse sidebar -> theme toggle remains accessible in .side-foot and cycles light/dark themes
+      // Expanded and collapsed sidebar no longer render standalone sidebar-theme-toggle (R3)
+      expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
       await wrapper.find('[data-testid="sidebar-toggle"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('.sidebar').classes()).toContain('collapsed')
+      expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
-      const collapsedThemeBtns = wrapper.findAll('[data-testid="sidebar-theme-toggle"]')
-      expect(collapsedThemeBtns).toHaveLength(1)
-      expect(wrapper.find('.side-foot [data-testid="sidebar-theme-toggle"]').exists()).toBe(true)
+      // Theme switching remains available via CommandPalette action:toggle-theme
       expect(store.theme.value).toBe('system')
-
-      await collapsedThemeBtns[0]!.trigger('click')
+      await wrapper.find('[data-testid="open-palette"]').trigger('click')
+      await flushPromises()
+      await body().find('[data-command="action:toggle-theme"]').trigger('click')
       await flushPromises()
       expect(store.theme.value).toBe('light')
       expect(document.documentElement.getAttribute('data-theme')).toBe('light')
 
-      await wrapper.find('[data-testid="sidebar-theme-toggle"]').trigger('click')
+      await wrapper.find('[data-testid="open-palette"]').trigger('click')
+      await flushPromises()
+      await body().find('[data-command="action:toggle-theme"]').trigger('click')
       await flushPromises()
       expect(store.theme.value).toBe('dark')
       expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
 
-      // Expand sidebar again -> exactly one theme toggle in header
+      // Expand sidebar again -> still no standalone theme toggle
       await wrapper.find('[data-testid="sidebar-toggle"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('.sidebar').classes()).not.toContain('collapsed')
-      expect(wrapper.findAll('[data-testid="sidebar-theme-toggle"]')).toHaveLength(1)
+      expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
 
       // Disconnected: no side-status-meta row
       expect(wrapper.find('[data-testid="side-status-meta"]').exists()).toBe(false)
@@ -1321,7 +1346,7 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     resolveTest(store.snapshot.value)
     await settle(60)
 
-    // Inject a timed-out leaf node delay and verify retest-failed button calls testFailedNodes.
+    // Inject a timed-out leaf node delay and verify retest-failed inside proxies-more menu calls testFailedNodes.
     store.snapshot.value = {
       ...store.snapshot.value,
       node_catalog: store.snapshot.value.node_catalog.map((g) => ({
@@ -1329,6 +1354,9 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
         nodes: g.nodes.map((n) => (n.name === '新加坡 01' ? { ...n, failed: true, delay_ms: null } : n)),
       })),
     }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="proxies-more-failed-badge"]').text()).toBe('1')
+    await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
     const retestBtn = wrapper.find('[data-testid="retest-failed"]')
     expect(retestBtn.exists()).toBe(true)

@@ -434,19 +434,18 @@ describe('App', () => {
     expect(direct.profiles).toHaveLength(before)
     expect(direct.input_error).toBe('该订阅已存在')
 
-    const add = vi.spyOn(backend, 'addSubscription')
-    const form = wrapper.find('.quick-import')
+    expect(wrapper.find('.quick-import').exists()).toBe(false)
+    await wrapper.get('[data-testid="add-profile"]').trigger('click')
+    await flushPromises()
+    const form = new DOMWrapper(document.body).get('[data-testid="add-url"]')
     await form
-      .find('input')
+      .get('input')
       .setValue('  https://sub.example.com/api/v1/client/subscribe?token=demo  ')
     await form.trigger('submit')
-    await flushPromises()
-    await nextTick()
+    await settle(300)
 
-    expect(wrapper.find('.quick-import + .field-error').text()).toContain('该订阅已存在')
+    expect(new DOMWrapper(document.body).get('[data-testid="add-url"] .field-error').text()).toContain('该订阅已存在')
     expect(wrapper.findAll('[data-profile]')).toHaveLength(before)
-    expect(add).not.toHaveBeenCalled()
-    expect(document.activeElement).toBe(wrapper.find('[data-profile="p1"]').element)
   })
 
   it('shows update-all progress, keeps partial failures after a page switch, and retries', async () => {
@@ -635,8 +634,8 @@ describe('App', () => {
     const menu = wrapper.find('[role="menu"]')
     expect(menu.exists()).toBe(true)
     const items = () => menu.findAll('[role="menuitem"]')
-    // edit, content, override, override-library, visual-rules, snapshots, effective config (current profile only), copy, remove
-    expect(items().length).toBe(9)
+    // edit, content, override, override-library, visual-rules, snapshots, effective config (current profile only), copy, move-up, move-down, remove
+    expect(items().length).toBe(11)
     expect(document.activeElement).toBe(items()[0].element)
 
     press(menu.element, 'ArrowDown')
@@ -802,8 +801,8 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Seven grouped categories on desktop-compact (General, System & TUN, Ports & Network, Proxy & Speed, DNS, Kernel, Backup & About).
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(7)
+    // Six grouped categories on desktop-compact (General, System & TUN, Network & Speed, DNS, Kernel, Backup & About).
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(6)
     expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain(':7890')
     await wrapper.find('[data-testid="open-dns"]').trigger('click')
@@ -2187,8 +2186,10 @@ describe('App', () => {
     await settle(1100)
 
     const close = vi.spyOn(backend, 'closeConnections')
-    expect(wrapper.find('[data-testid="disconnect-all"]').text()).toBe('全部关闭')
-    await wrapper.find('[data-testid="disconnect-all"]').trigger('click')
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="disconnect-all"]').text()).toContain('全部关闭')
+    await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
     await flushPromises()
     expect(document.body.textContent).toContain('已建立的连接会立即中断')
     bodyClick('[data-testid="cancel-disconnect-all"]')
@@ -2196,7 +2197,9 @@ describe('App', () => {
     expect(close).not.toHaveBeenCalled()
     expect(wrapper.findAll('[data-testid="connection-row"]').length).toBeGreaterThan(0)
 
-    await wrapper.find('[data-testid="disconnect-all"]').trigger('click')
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
     await flushPromises()
     bodyClick('[data-testid="confirm-disconnect-all"]')
     await settle(200)
@@ -2218,8 +2221,10 @@ describe('App', () => {
     await flushPromises()
     const shown = wrapper.findAll('[data-testid="connection-row"]')
     expect(shown).toHaveLength(3)
-    const button = wrapper.find('[data-testid="disconnect-all"]')
-    expect(button.text()).toBe('关闭筛选结果')
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
+    const button = wrapper.get('[data-testid="disconnect-all"]')
+    expect(button.text()).toContain('关闭筛选结果')
 
     const close = vi.spyOn(backend, 'closeConnections')
     await button.trigger('click')
@@ -2236,21 +2241,33 @@ describe('App', () => {
 
     // The emptied filter leaves nothing to close; clearing it offers 全部关闭 again.
     expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(0)
-    expect(wrapper.find('[data-testid="disconnect-all"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="disconnect-all"]').attributes('aria-disabled')).toBe('true')
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
     await wrapper.find('[data-testid="connection-search"]').setValue('')
     await flushPromises()
-    expect(wrapper.find('[data-testid="disconnect-all"]').text()).toBe('全部关闭')
-    await wrapper.find('[data-testid="disconnect-all"]').trigger('click')
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="disconnect-all"]').text()).toContain('全部关闭')
+    await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
     await flushPromises()
     expect(document.body.querySelector('.modal')?.textContent).toContain('关闭 9 条连接')
     bodyClick('[data-testid="confirm-disconnect-all"]')
     await settle(200)
     expect(close).toHaveBeenLastCalledWith(null)
     expect(liveIds()).toHaveLength(0)
-    expect(wrapper.find('[data-testid="disconnect-all"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="disconnect-all"]').attributes('aria-disabled')).toBe('true')
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await flushPromises()
 
     // The closed list never offers the bulk close.
     await wrapper.find('[data-testid="connection-tab"]').findAll('button')[1]!.trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="disconnect-all"]').exists()).toBe(false)
   })
@@ -2272,7 +2289,9 @@ describe('App', () => {
     const closeFiltered = async (query: string) => {
       await wrapper.find('[data-testid="connection-search"]').setValue(query)
       await flushPromises()
-      await wrapper.find('[data-testid="disconnect-all"]').trigger('click')
+      await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
       await flushPromises()
       bodyClick('[data-testid="confirm-disconnect-all"]')
       await settle(200)
@@ -2480,7 +2499,9 @@ describe('App', () => {
     await flushPromises()
     const visibleErrors = wrapper.findAll('[data-testid="copy-log-line"]').length
     expect(visibleErrors).toBe(4)
-    await wrapper.find('[data-testid="copy-logs"]').trigger('click')
+    await wrapper.get('[data-testid="log-more"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="copy-logs"]').trigger('click')
     await flushPromises()
     const copied = String(clipboard.mock.calls.at(-1)?.[0])
     expect(copied.split('\n')).toHaveLength(visibleErrors)
@@ -2604,26 +2625,36 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.findAll('.log-line')).toHaveLength(20)
 
-    const wrapToggle = wrapper.find('[data-testid="wrap-field"] .toggle')
+    const openLogMore = async () => {
+      await wrapper.get('[data-testid="log-more"]').trigger('click')
+      await flushPromises()
+    }
+
+    await openLogMore()
+    const wrapToggle = wrapper.get('[data-menu-item="wrap"]')
     expect(wrapToggle.attributes('aria-checked')).toBe('true')
     expect(wrapper.find('[data-testid="log-scroll"]').classes()).not.toContain('no-wrap')
     await wrapToggle.trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-testid="log-scroll"]').classes()).toContain('no-wrap')
 
     const exported = vi.spyOn(demo, 'exportLogs')
-    await wrapper.find('[data-testid="export-logs"]').trigger('click')
+    await openLogMore()
+    await wrapper.get('[data-testid="export-logs"]').trigger('click')
     await settle(200)
     expect(exported).toHaveBeenCalled()
     expect(wrapper.findAll('.toast').at(-1)?.text()).toContain('billow-logs')
 
-    await wrapper.find('[data-testid="clear-logs"]').trigger('click')
+    await openLogMore()
+    await wrapper.get('[data-testid="clear-logs"]').trigger('click')
     await flushPromises()
     expect(document.body.textContent).toContain('操作无法撤销')
     bodyClick('[data-testid="cancel-clear-logs"]')
     await flushPromises()
     expect(wrapper.findAll('.log-line').length).toBeGreaterThan(0)
 
-    await wrapper.find('[data-testid="clear-logs"]').trigger('click')
+    await openLogMore()
+    await wrapper.get('[data-testid="clear-logs"]').trigger('click')
     await flushPromises()
     bodyClick('[data-testid="confirm-clear-logs"]')
     await settle(50)
@@ -3019,7 +3050,7 @@ describe('App', () => {
     expect(wrapper.find('[data-group-card="节点选择"]').classes()).toContain('open')
     expect(wrapper.find('[data-group-card="节点选择"] .node.located').exists()).toBe(true)
 
-    // Quick-import clipboard paste and inline clear on Profiles.
+    // Add-profile modal clipboard paste on Profiles (persistent quick-import bar removed in R2).
     Object.defineProperty(navigator, 'clipboard', {
       value: {
         readText: vi.fn(async () => 'https://sub.example.com/clash.yaml\n'),
@@ -3029,13 +3060,14 @@ describe('App', () => {
     })
     await openPage(wrapper, 'profiles')
     await flushPromises()
-    await wrapper.find('[data-testid="quick-paste"]').trigger('click')
+    expect(wrapper.find('.quick-import').exists()).toBe(false)
+    await wrapper.get('[data-testid="add-profile"]').trigger('click')
     await flushPromises()
-    const urlInput = wrapper.find('.quick-import input')
+    const bodyDom = new DOMWrapper(document.body)
+    await bodyDom.get('[data-testid="paste-url"]').trigger('click')
+    await flushPromises()
+    const urlInput = bodyDom.get('[data-testid="add-url"] input')
     expect((urlInput.element as HTMLInputElement).value).toBe('https://sub.example.com/clash.yaml')
-    await wrapper.find('[data-testid="quick-clear"]').trigger('click')
-    await flushPromises()
-    expect((urlInput.element as HTMLInputElement).value).toBe('')
   })
 
   it('sorts connections by table headers, filters from connection detail and highlights rule/log matches', async () => {
@@ -3464,19 +3496,24 @@ describe('App', () => {
     localStorage.clear()
   })
 
-  it('cycles theme in 1 click from the sidebar and switches profiles or nodes right from desktop home', async () => {
+  it('cycles theme via CommandPalette (without sidebar theme button) and switches profiles or nodes right from desktop home', async () => {
     const { wrapper, backend } = await mountApp({}, 1200)
     const enableSpy = vi.spyOn(backend, 'enable')
     const store = storeOf(wrapper)
 
-    // 1-click theme cycle in sidebar brand header
-    const themeBtn = wrapper.find('[data-testid="sidebar-theme-toggle"]')
-    expect(themeBtn.exists()).toBe(true)
+    // Sidebar no longer renders standalone theme toggle (R3); CommandPalette toggles theme cleanly
+    expect(wrapper.find('[data-testid="sidebar-theme-toggle"]').exists()).toBe(false)
     expect(store.theme.value).toBe('system')
-    await themeBtn.trigger('click')
+    await wrapper.get('[data-testid="open-palette"]').trigger('click')
+    await flushPromises()
+    bodyClick('[data-command="action:toggle-theme"]')
+    await flushPromises()
     expect(store.theme.value).toBe('light')
     expect(document.documentElement.getAttribute('data-theme')).toBe('light')
-    await themeBtn.trigger('click')
+    await wrapper.get('[data-testid="open-palette"]').trigger('click')
+    await flushPromises()
+    bodyClick('[data-command="action:toggle-theme"]')
+    await flushPromises()
     expect(store.theme.value).toBe('dark')
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark')
 
@@ -3618,5 +3655,86 @@ describe('App', () => {
     expect(document.body.querySelector('[data-testid="dns-query-error"]')).toBeNull()
     expect(document.body.querySelector<HTMLInputElement>('[data-testid="dns-query-name"]')!.value).toBe('')
     expect(document.body.querySelector('[data-testid="dns-history"]')?.textContent).toContain('api.github.com')
+  })
+
+  it('R1–R8: consolidates page overflow menus, surfaces warning cues, and confirms snapshot deletion', async () => {
+    const { wrapper, backend } = await mountApp({}, 1280)
+    const store = storeOf(wrapper)
+
+    // R1/R2: Profiles overflow menu aggregates warning dot when visual rules warn or overrides need attention
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      visual_rule_warnings: [
+        { rule_id: 'vr-warn-1', policy: 'MissingGroup', reason: '目标策略不存在' },
+      ],
+    }
+    await openProfiles(wrapper)
+    expect(wrapper.find('.quick-import').exists()).toBe(false)
+    const profilesMore = wrapper.get('[data-testid="profiles-more-trigger"]')
+    expect(profilesMore.find('.menu-trigger-dot').exists()).toBe(true)
+    await profilesMore.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-snapshots"]').exists()).toBe(true)
+
+    // R8: SnapshotsModal single-delete requires secondary confirmation dialog
+    const saveTask = store.saveVisualRules([
+      {
+        id: 'vr-del-snap',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'snap-del.example',
+        policy: 'DIRECT',
+        no_resolve: false,
+        note: 'snap delete check',
+      },
+    ])
+    await settle(600)
+    await saveTask
+    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(250)
+    const bodyDom = new DOMWrapper(document.body)
+    const snapItems = bodyDom.findAll('[data-testid^="snapshot-item-"]')
+    expect(snapItems.length).toBeGreaterThanOrEqual(1)
+    const snapId = snapItems[0]!.attributes('data-testid')!.replace('snapshot-item-', '')
+    const deleteSpy = vi.spyOn(backend, 'deleteSnapshot')
+
+    // Click trash -> confirmation modal opens; canceling does not delete
+    await bodyDom.get(`[data-testid="snapshot-delete-${snapId}"]`).trigger('click')
+    await flushPromises()
+    expect(bodyDom.find('[data-testid="confirm-delete-snapshot"]').exists()).toBe(true)
+    const cancelBtn = bodyDom.findAll('.modal-foot button').find((btn) => btn.text() === '取消')
+    expect(cancelBtn).toBeDefined()
+    await cancelBtn!.trigger('click')
+    await flushPromises()
+    expect(deleteSpy).not.toHaveBeenCalled()
+
+    // Confirming deletes the snapshot
+    await bodyDom.get(`[data-testid="snapshot-delete-${snapId}"]`).trigger('click')
+    await flushPromises()
+    await bodyDom.get('[data-testid="confirm-delete-snapshot"]').trigger('click')
+    await settle(250)
+    expect(deleteSpy).toHaveBeenCalledWith(snapId)
+    document.body.querySelector<HTMLElement>('.modal-close')?.click()
+    await settle(50)
+
+    // R5/R6: Proxies, Connections, Rules, and Logs each expose unified header overflow triggers
+    await openPage(wrapper, 'proxies')
+    expect(wrapper.find('[data-testid="proxies-more-trigger"]').exists()).toBe(true)
+    await openPage(wrapper, 'home')
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    await openPage(wrapper, 'connections')
+    await settle(200)
+    expect(wrapper.find('[data-testid="connections-more-trigger"]').exists()).toBe(true)
+    await openPage(wrapper, 'rules')
+    await settle(150)
+    expect(wrapper.find('[data-testid="rules-more-trigger"]').exists()).toBe(true)
+    await openPage(wrapper, 'logs')
+    await settle(100)
+    expect(wrapper.find('[data-testid="log-more"]').exists()).toBe(true)
   })
 })

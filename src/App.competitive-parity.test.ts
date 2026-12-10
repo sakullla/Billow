@@ -77,6 +77,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     store.go('profiles')
     await flushPromises()
 
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
     await wrapper.get('[data-testid="open-override-library"]').trigger('click')
     await settleAsync(200)
     expect(body().find('[data-testid="override-library-modal"]').exists()).toBe(true)
@@ -148,6 +150,12 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await settleAsync(200)
     expect(body().find('[data-testid="visual-rules-modal"]').exists()).toBe(true)
 
+    // Default view keeps the add form and presets folded until requested (R8)
+    expect(body().find('[data-testid="visual-rule-value"]').exists()).toBe(false)
+    expect(body().find('[data-testid="visual-rules-presets-panel"]').exists()).toBe(false)
+    await body().get('[data-testid="visual-rules-add-toggle"]').trigger('click')
+    await flushPromises()
+
     // Failure boundary: invalid IP-CIDR is rejected inline
     const typeSelect = body().get('[data-testid="visual-rule-type"]')
     await typeSelect.trigger('click')
@@ -186,6 +194,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(body().find('[data-testid="visual-rules-missing-warning"]').exists()).toBe(true)
 
     // Add a preset template and save
+    await body().get('[data-testid="visual-rules-presets-toggle"]').trigger('click')
+    await flushPromises()
     await body().get('[data-testid="visual-rule-preset-lan-direct"]').trigger('click')
     await flushPromises()
     await body().get('[data-testid="visual-rules-save"]').trigger('click')
@@ -247,6 +257,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     store.go('profiles')
     await flushPromises()
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
     await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
     await settleAsync(300)
 
@@ -281,15 +293,18 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(win.wrapper.find('[data-testid="win-service-row"]').exists()).toBe(true)
     expect(win.wrapper.find('[data-testid="win-service-install"]').exists()).toBe(true)
 
-    // Install service -> running with restart/repair/uninstall controls
+    // Install service -> running with primary restart button + overflow menu for repair/refresh/uninstall
     await win.wrapper.get('[data-testid="win-service-install"]').trigger('click')
     await settle(300)
     expect(win.wrapper.find('[data-testid="win-service-restart"]').exists()).toBe(true)
-    expect(win.wrapper.find('[data-testid="win-service-uninstall"]').exists()).toBe(true)
+    expect(win.wrapper.find('[data-testid="win-service-more"]').exists()).toBe(true)
 
-    // Restart & uninstall
+    // Restart & uninstall via overflow menu
     await win.wrapper.get('[data-testid="win-service-restart"]').trigger('click')
     await settle(300)
+    await win.wrapper.get('[data-testid="win-service-more"]').trigger('click')
+    await flushPromises()
+    expect(win.wrapper.find('[data-testid="win-service-uninstall"]').exists()).toBe(true)
     await win.wrapper.get('[data-testid="win-service-uninstall"]').trigger('click')
     await settle(300)
     expect(win.wrapper.find('[data-testid="win-service-install"]').exists()).toBe(true)
@@ -310,10 +325,17 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await settle(100)
 
     expect(wrapper.find('[data-testid="wifi-scene-section"]').exists()).toBe(true)
+    // Off state keeps the section to a single switch row (R8)
+    expect(wrapper.find('[data-testid="wifi-scene-action"]').exists()).toBe(false)
+
+    // Enable scene first to reveal configuration and permission feedback
+    await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+    await settle(80)
 
     // Permission-denied boundary: shows permission hint and action button without false switching
     const deniedStatus: WifiSceneStatus = {
       ...store.wifiScene.value,
+      enabled: true,
       permission: 'denied',
       current_ssid: null,
       active: false,
@@ -325,11 +347,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(wrapper.find('[data-testid="wifi-scene-permission"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="wifi-scene-request-permission"]').exists()).toBe(true)
 
-    // Grant permission, enable scene, add a trusted SSID
+    // Grant permission, add a trusted SSID
     await store.requestWifiScenePermission(false)
     await flushPromises()
-    await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
-    await settle(80)
     await wrapper.get('[data-testid="wifi-ssid-input"]').setValue('Home-Gateway')
     await wrapper.get('[data-testid="wifi-ssid-add"]').trigger('click')
     await settle(80)
@@ -358,10 +378,12 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     wrapper.unmount()
 
-    // iOS platform displays NEOnDemandRule guidance instead of desktop direct/disconnect segmented control
+    // iOS platform displays NEOnDemandRule guidance once enabled instead of desktop direct/disconnect segmented control
     const ios = await mountApp({ os: 'ios' }, 390)
     storeOf(ios.wrapper).openSettings('network')
     await settle(100)
+    await ios.wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
+    await settle(80)
     expect(ios.wrapper.find('[data-testid="wifi-scene-ios-note"]').exists()).toBe(true)
     expect(ios.wrapper.find('[data-testid="wifi-scene-ios-note"]').text()).toContain('NEOnDemandRule')
     expect(ios.wrapper.find('[data-testid="wifi-scene-action"]').exists()).toBe(false)
@@ -510,10 +532,12 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     const { wrapper, backend } = await mountApp()
     const store = storeOf(wrapper)
 
-    // 1. Profile keyboard reorder and drag-and-drop reorder (isolated MIME type)
+    // 1. Profile menu reorder and drag-and-drop reorder (isolated MIME type)
     store.go('profiles')
     await flushPromises()
     expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p1', 'p2', 'p3'])
+    await wrapper.get('[data-menu-trigger="p1"]').trigger('click')
+    await flushPromises()
     await wrapper.get('[data-testid="move-profile-down-p1"]').trigger('click')
     await settle(300)
     expect(wrapper.findAll('[data-profile]').map((c) => c.attributes('data-profile'))).toEqual(['p2', 'p1', 'p3'])
@@ -580,7 +604,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     const firstNode = store.snapshot.value.custom_nodes.nodes[0]!
     const secondNode = store.snapshot.value.custom_nodes.nodes[1]!
 
-    // Open VLESS node in visual form -> verify extra YAML keys notice -> change port -> save -> smux preserved!
+    // Open VLESS node in visual form via card overflow menu -> verify extra YAML keys notice -> change port -> save -> smux preserved!
+    await wrapper.get(`[data-testid="custom-node-more-${firstNode.id}"]`).trigger('click')
+    await flushPromises()
     await wrapper.get(`[data-testid="edit-custom-node-${firstNode.id}"]`).trigger('click')
     await settleAsync(200)
     expect(body().find('[data-testid="custom-node-simple-form"]').exists()).toBe(true)
@@ -594,7 +620,9 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     expect(updated.raw_yaml).toContain('smux:')
     expect(updated.raw_yaml).toContain('enabled: true')
 
-    // Reorder custom nodes via keyboard move-down button
+    // Reorder custom nodes via card overflow menu move-down item
+    await wrapper.get(`[data-testid="custom-node-more-${firstNode.id}"]`).trigger('click')
+    await flushPromises()
     await wrapper.get(`[data-testid="move-custom-node-down-${firstNode.id}"]`).trigger('click')
     await settle(300)
     expect(store.snapshot.value.custom_nodes.nodes.map((n) => n.id).slice(0, 2)).toEqual([secondNode.id, firstNode.id])

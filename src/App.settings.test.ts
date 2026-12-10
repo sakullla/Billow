@@ -41,7 +41,7 @@ describe('settings catalog', () => {
 
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
-    expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual(['general', 'proxy', 'network', 'behavior', 'dns', 'kernel', 'backup'])
+    expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual(['general', 'proxy', 'network', 'dns', 'kernel', 'backup'])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
     expect(new Set(SETTINGS_INDEX.map((entry) => entry.id)).size).toBe(SETTINGS_INDEX.length)
@@ -78,7 +78,7 @@ describe('settings page', () => {
     storeOf(wrapper).go('settings')
     await flushPromises()
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
-    expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual(['通用', '系统与 TUN', '端口与网络', '代理与测速', 'DNS', '内核', '备份与关于'])
+    expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual(['通用', '系统与 TUN', '网络与测速', 'DNS', '内核', '备份与关于'])
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
     await tabs.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
@@ -91,6 +91,7 @@ describe('settings page', () => {
     await tabs.find('[data-value="network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="network"] [data-testid="mixed-port-input"]').exists()).toBe(true)
+    expect(wrapper.find('[data-pane="behavior"]').exists()).toBe(true)
   })
 
   it('finds a folded row by search and opens its group to show it', async () => {
@@ -154,10 +155,11 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="open-tun"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(true)
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(7)
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(6)
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
+    expect(wrapper.find('[data-pane="behavior"]').exists()).toBe(true)
   })
 
   it('switches color palettes immediately, persists them across restarts, and resets to default teal', async () => {
@@ -225,5 +227,29 @@ describe('settings page', () => {
     await nav.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
     expect(store.settingsTab.value).not.toBe('proxy')
+  })
+
+  it('R7: routes legacy openSettings("behavior", ...) into merged Network & Speed and expands collapsed advanced sections on search', async () => {
+    const { wrapper } = await mountApp()
+    const store = storeOf(wrapper)
+
+    // Legacy tab id 'behavior' resolves cleanly into merged 'network' category with both panes rendered
+    store.openSettings('behavior', 'test-url')
+    await settle(100)
+    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('network')
+    expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
+    expect(wrapper.find('[data-pane="behavior"]').exists()).toBe(true)
+    expect(wrapper.find('[data-setting="test-url"]').classes()).toContain('srow-flash')
+
+    // Searching an advanced setting inside a collapsible SettingsSection auto-expands its ancestor <details>
+    const search = wrapper.find('[data-testid="settings-search"]')
+    await search.setValue('ipv6')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="settings-results"] [data-result="ipv6"]').exists()).toBe(true)
+    await search.trigger('keydown', { key: 'Enter' })
+    await settle(100)
+    const ipv6Row = wrapper.find('[data-setting="ipv6"]')
+    expect(ipv6Row.classes()).toContain('srow-flash')
+    expect((ipv6Row.element.closest('details') as HTMLDetailsElement).open).toBe(true)
   })
 })

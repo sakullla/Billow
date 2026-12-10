@@ -2813,4 +2813,50 @@ export const UI_EN: Record<string, string> = {
   '修复': 'Repair',
   '卸载': 'Uninstall',
   '刷新状态': 'Refresh status',
+
+  // UI/UX layered simplification (T1–T6)
+  '每 {0} 分钟': 'Every {0} min',
+  '保留 {0} 份': 'Keep {0}',
+  '同步选项': 'Sync options',
+  '支持 YAML 合并或 JavaScript 脚本': 'Supports YAML merge or JavaScript scripts',
+  '管理可复用的 YAML 与 JS 覆写，支持全局或按配置按序叠加':
+    'Manage reusable YAML and JS overrides, layered globally or per profile',
+  '配置变更前自动留存本地快照，支持差异对比与可逆回滚':
+    'Automatically saves local snapshots before config changes, with diff and reversible rollback',
+  '确定删除「{0}」在「{1}」保存的快照？此操作无法撤销。':
+    'Delete the snapshot of “{0}” saved at {1}? This cannot be undone.',
+  '预览规则': 'Preview rules',
+  '添加规则': 'Add rule',
+  '还没有可视化分流规则': 'No visual routing rules yet',
+  '按需添加自定义规则，或从常用模板快速导入。':
+    'Add custom rules as needed, or import quickly from common templates.',
+  '网络与测速': 'Network & Speed',
+  '端口、局域网、Wi-Fi 自动化、节点切换与测速':
+    'Ports, LAN, Wi-Fi automation, node switching, and latency tests',
+  '测速与识别高级设置': 'Advanced speed & detection settings',
+  '统一延迟、域名嗅探与进程匹配': 'Unified delay, domain sniffing, and process matching',
+  '统一延迟与域名嗅探': 'Unified delay and domain sniffing',
+  '高级设置': 'Advanced settings',
+  '辅助上游、分流策略、Hosts、Fake-IP 与底层参数':
+    'Fallback upstreams, policy, hosts, Fake-IP, and low-level options',
+  '辅助上游、分流策略、Hosts 与底层参数': 'Fallback upstreams, policy, hosts, and low-level options',
+  '高级与维护': 'Advanced & Maintenance',
+  '回收内存与全部恢复为跟随配置': 'Reclaim memory and reset all overrides to follow profile',
+  '将已覆盖的内核选项恢复为跟随配置': 'Reset overridden kernel options to follow profile',
+  '已保存 {0} 个': '{0} saved',
+  '连入受信任 Wi-Fi 时按系统按需规则自动断开 VPN，离开自动恢复':
+    'Disconnects VPN via system On-Demand rules on trusted Wi-Fi and restores when leaving',
+  '连入受信任 Wi-Fi 时自动切直连或断开代理，离开后自动恢复':
+    'Switches to direct or disconnects on trusted Wi-Fi and restores when leaving',
+  '网络高级设置': 'Advanced network settings',
+  '更多端口与出口、IPv6、TCP 并发与保活':
+    'Extra ports & outbound, IPv6, TCP concurrent, and keep-alive',
+  'IPv6 与 TCP 并发': 'IPv6 and TCP concurrent',
+  'iOS 使用系统 NEOnDemandRule 按需规则，在受信任 Wi-Fi 下自动断开并在离开后重连。':
+    'iOS uses system NEOnDemandRule to disconnect automatically on trusted Wi-Fi and reconnect when leaving.',
+  '协议栈、严格路由、出口网卡、DNS 劫持、MTU 与网卡名称':
+    'Stack, strict route, outbound interface, DNS hijack, MTU, and interface name',
+  '协议栈、严格路由、路由范围、出口网卡、DNS 劫持、MTU 与网卡名称':
+    'Stack, strict route, route ranges, outbound interface, DNS hijack, MTU, and interface name',
+  '路由': 'Routing',
 }
