@@ -267,8 +267,10 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
       节点选择: ['🇺🇸 美国 01'],
     })
 
-    // Switch to delay sort -> favorite stays pinned first; remaining sort by live testResults latency.
-    await wrapper.find('[data-value="delay"]').trigger('click')
+    // Open filter drawer and switch to delay sort -> favorite stays pinned first; remaining sort by live testResults latency.
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="proxy-sort"] [data-value="delay"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇺🇸 美国 01', '🇯🇵 日本 01', '🇭🇰 香港 01', '🇸🇬 新加坡 01'])
 
@@ -328,17 +330,23 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
   it('freezes delay sort and hide-failed during active latency tests, exposes cancel & retest-failed, and shows node switching state', async () => {
     const { wrapper, store } = await mountProxies()
 
-    // Switch to delay sort and hide failed -> SG (already failed) is hidden.
-    await wrapper.find('[data-value="delay"]').trigger('click')
+    // Open filter drawer, switch to delay sort and hide failed -> SG (already failed) is hidden.
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="proxy-sort"] [data-value="delay"]').trigger('click')
     await wrapper.find('[data-testid="hide-failed-nodes"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '节点选择')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01', '🇺🇸 美国 01'])
 
-    // Retest-failed button is available when failed nodes exist.
+    // Retest-failed item is available inside the proxies-more-trigger overflow menu when failed nodes exist.
+    expect(wrapper.find('[data-testid="proxies-more-failed-badge"]').text()).toBe('1')
+    await wrapper.find('[data-testid="proxies-more-trigger"]').trigger('click')
+    await flushPromises()
     const retestBtn = wrapper.find('[data-testid="retest-failed"]')
     expect(retestBtn.exists()).toBe(true)
     const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
     await retestBtn.trigger('click')
+    await flushPromises()
     expect(retestSpy).toHaveBeenCalledTimes(1)
 
     // Simulate active test -> order & hide-failed stay frozen even when streamed delays arrive or a node newly fails.
@@ -570,11 +578,13 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     await flushPromises()
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
 
-    // Switching sort to default then back to delay mid-test captures the current delay order and keeps it frozen.
-    await wrapper.find('[data-value="default"]').trigger('click')
+    // Open filter drawer; switching sort to default then back to delay mid-test captures the current delay order and keeps it frozen.
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="proxy-sort"] [data-value="default"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
-    await wrapper.find('[data-value="delay"]').trigger('click')
+    await wrapper.find('[data-testid="proxy-sort"] [data-value="delay"]').trigger('click')
     await flushPromises()
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇭🇰 香港 01', '🇯🇵 日本 01'])
     store.testResults.value = { '🇭🇰 香港 01': { delay: 15, failed: false }, '🇯🇵 日本 01': { delay: 5, failed: false } }
@@ -586,8 +596,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(groupNodeOrder(wrapper, '主力组')).toEqual(['🇯🇵 日本 01', '🇭🇰 香港 01'])
 
     // Apply a region filter and jump to AI 服务 via standalone group-jump-bar -> filter MUST stay active!
-    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
-    await flushPromises()
+    expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(true)
     await wrapper.find('[data-testid="region-filter-HK"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
