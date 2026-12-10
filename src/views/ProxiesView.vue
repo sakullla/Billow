@@ -7,7 +7,7 @@ import EmptyState from '../components/EmptyState.vue'
 import GroupIcon from '../components/GroupIcon.vue'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
 import Icon from '../components/Icon.vue'
-import type { MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuItem } from '../components/Menu.vue'
 import Segmented from '../components/Segmented.vue'
 import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, resolveChain, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
 import {
@@ -77,11 +77,10 @@ function writePref(key: string, value: unknown) {
 
 const query = ref('')
 const toolbarEl = ref<HTMLElement | null>(null)
-/** Phones fold sort and view options behind one button so the sticky bar stays one row. */
+/** Phones fold sort and filter options behind one button so the sticky bar stays one row. */
 const optionsOpen = ref<boolean>(readPref('proxy-options-open', false))
-const showOptions = computed(() => !props.compact || optionsOpen.value)
 watch(optionsOpen, (value) => writePref('proxy-options-open', value))
-/** Desktop keeps the sticky bar a calm single row by default; filter chips & group jump fold behind a persisted toggle. */
+/** Desktop keeps the sticky bar a calm single row by default; sort & filter chips fold behind a persisted toggle. */
 const filtersOpen = ref<boolean>(readPref<unknown>('proxy-filters-open', false) === true)
 watch(filtersOpen, (value) => writePref('proxy-filters-open', value))
 /** Open group headers stick under the toolbar; its height can change when options open. */
@@ -89,11 +88,6 @@ const toolbarHeight = ref(0)
 let toolbarObserver: ResizeObserver | null = null
 const sort = ref<Sort>(readPref('proxy-sort', 'default'))
 type NodeView = 'card' | 'dense' | 'list'
-/** Desktop offers a card grid and a one-row-per-node list; phones keep their two-column toggle. */
-const VIEWS: { id: NodeView; label: string; icon: string }[] = [
-  { id: 'card', get label() { return tr('卡片') }, icon: 'grid' },
-  { id: 'list', get label() { return tr('列表') }, icon: 'list' },
-]
 function readView(): NodeView {
   const stored = readPref<string>('proxy-view', '')
   if (stored === 'card' || stored === 'dense' || stored === 'list') return stored
@@ -341,13 +335,8 @@ const activeQuickFilter = computed(() =>
 const activeRegionFilter = computed(() =>
   activeRegion.value ? (regionFilters.value.find((region) => region.id === activeRegion.value) ?? null) : null,
 )
-const canToggleFilters = computed(
-  () =>
-    quickFilters.value.length > 0 ||
-    regionFilters.value.length > 0 ||
-    favoriteCount.value > 0,
-)
 const drawerExpanded = computed(() => (props.compact ? optionsOpen.value : filtersOpen.value))
+const hasHiddenSortCue = computed(() => !drawerExpanded.value && sort.value !== 'default')
 
 function resetFilters() {
   query.value = ''
@@ -1125,10 +1114,79 @@ onBeforeUnmount(() => {
   if (store.focusGroup.value) store.focusGroup.value = null
 })
 
-/** Phones list one node per row and offer a two-column grid as their only other view. */
-/** A pressed toggle keeps one stable name; aria-pressed carries the on/off state (R3). */
-const denseLabel = computed(() => tr('双列视图'))
-const denseIcon = 'grid'
+const moreMenuOpen = ref(false)
+const proxiesMoreItems = computed<MenuItem[]>(() => {
+  const items: MenuItem[] = []
+  if (snap.value.kernel_running && failedNodeCount.value > 0) {
+    items.push({
+      id: 'retest-failed',
+      label: tr('重测超时'),
+      icon: 'refresh',
+      badge: failedNodeCount.value,
+      warn: true,
+      disabled: store.testing.value,
+      testId: 'retest-failed',
+    })
+  }
+  if (showSmartHistory.value) {
+    items.push({
+      id: 'clear-smart-history',
+      label: store.busy['flush:smart'] ? tr('清除中…') : tr('清除本配置 Smart 历史'),
+      icon: 'trash',
+      disabled: Boolean(store.busy['flush:smart']),
+      testId: 'clear-smart-history',
+    })
+  }
+  if (listed.value.length > 0) {
+    const hasActions = items.length > 0
+    if (!props.compact) {
+      items.push(
+        {
+          id: 'view-card',
+          label: tr('{0}视图', { 0: tr('卡片') }),
+          icon: 'grid',
+          checked: desktopView.value === 'card',
+          divider: hasActions,
+          testId: 'node-view-card',
+        },
+        {
+          id: 'view-list',
+          label: tr('{0}视图', { 0: tr('列表') }),
+          icon: 'list',
+          checked: desktopView.value === 'list',
+          testId: 'node-view-list',
+        },
+      )
+    } else {
+      items.push({
+        id: 'toggle-dense',
+        label: tr('双列视图'),
+        icon: 'grid',
+        checked: dense.value,
+        divider: hasActions,
+        testId: 'toggle-dense',
+      })
+    }
+    items.push({
+      id: 'toggle-all',
+      label: allExpanded.value ? tr('收起全部') : tr('展开全部'),
+      icon: allExpanded.value ? 'collapse-all' : 'expand-all',
+      divider: true,
+      testId: 'toggle-all',
+    })
+  }
+  return items
+})
+
+function onProxiesMoreSelect(item: MenuItem) {
+  moreMenuOpen.value = false
+  if (item.id === 'retest-failed') void store.retestFailedNodes()
+  else if (item.id === 'clear-smart-history') void store.clearSmartHistory()
+  else if (item.id === 'view-card') view.value = 'card'
+  else if (item.id === 'view-list') view.value = 'list'
+  else if (item.id === 'toggle-dense') view.value = dense.value ? 'card' : 'dense'
+  else if (item.id === 'toggle-all') toggleAll()
+}
 
 const groupPillsEl = ref<HTMLElement | null>(null)
 const draggingPills = ref(false)
@@ -1271,14 +1329,6 @@ onBeforeUnmount(() => {
         </p>
       </div>
       <div class="head-actions">
-        <button
-          v-if="showSmartHistory"
-          type="button"
-          class="btn ghost sm"
-          :disabled="store.busy['flush:smart']"
-          data-testid="clear-smart-history"
-          @click="store.clearSmartHistory()"
-        >{{ store.busy['flush:smart'] ? tr('清除中…') : tr('清除本配置 Smart 历史') }}</button>
         <Segmented
           v-if="(snap.active_id || snap.custom_profile_active) && !compact"
           :model-value="snap.mode"
@@ -1294,6 +1344,12 @@ onBeforeUnmount(() => {
           data-testid="test-progress"
           aria-live="polite"
         >{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
+        <span
+          v-if="!snap.kernel_running && snap.node_catalog.length"
+          id="proxy-test-hint"
+          class="test-hint sr-only"
+          data-testid="test-hint"
+        > {{ tr('连接后可测速') }} </span>
         <button
           v-if="store.testing.value"
           type="button"
@@ -1305,38 +1361,51 @@ onBeforeUnmount(() => {
           <Icon name="x" :size="14" />
           {{ compact ? tr('取消') : tr('取消测速') }}
         </button>
-        <button
-          v-else-if="snap.kernel_running && failedNodeCount > 0"
-          type="button"
-          class="btn ghost sm"
-          :title="tr('仅重测当前超时的 {0} 个节点', { 0: failedNodeCount })"
-          data-testid="retest-failed"
-          @click="store.retestFailedNodes()"
-        >
-          <Icon name="refresh" :size="14" />
-          {{ compact ? tr('重测超时') : tr('重测超时 ({0})', { 0: failedNodeCount }) }}
-        </button>
-        <span
-          v-if="!snap.kernel_running && snap.node_catalog.length"
-          id="proxy-test-hint"
-          class="test-hint sr-only"
-          data-testid="test-hint"
-        > {{ tr('连接后可测速') }} </span>
         <!-- Without groups there is nothing to test; the empty state below owns the next step. -->
         <button
-          v-if="snap.node_catalog.length"
+          v-else-if="snap.node_catalog.length"
           type="button"
           class="btn primary sm"
-          :disabled="store.testing.value || !snap.kernel_running"
+          :disabled="!snap.kernel_running"
           :aria-describedby="snap.kernel_running ? undefined : 'proxy-test-hint'"
           :title="snap.kernel_running ? tr('测试全部节点延迟') : tr('连接后才能测速')"
           data-testid="test-all"
           @click="store.testAll()"
         >
-          <span v-if="store.busy.testAll || store.busy.testFailed" class="spinner sm" />
-          <Icon v-else name="zap" :size="15" />
+          <Icon name="zap" :size="15" />
           {{ compact ? tr('测速') : tr('全部测速') }}
         </button>
+        <div
+          v-if="proxiesMoreItems.length > 0"
+          class="menu-anchor"
+          @keydown.esc.stop.prevent="moreMenuOpen = false"
+        >
+          <button
+            type="button"
+            class="icon-btn sm menu-trigger"
+            :title="tr('更多操作')"
+            :aria-label="tr('更多操作')"
+            aria-haspopup="menu"
+            :aria-expanded="moreMenuOpen"
+            data-testid="proxies-more-trigger"
+            @click="moreMenuOpen = !moreMenuOpen"
+          >
+            <Icon name="more" :size="15" />
+            <span
+              v-if="snap.kernel_running && failedNodeCount > 0"
+              class="menu-trigger-badge warn mono"
+              data-testid="proxies-more-failed-badge"
+              aria-hidden="true"
+            >{{ failedNodeCount }}</span>
+          </button>
+          <Menu
+            :open="moreMenuOpen"
+            :items="proxiesMoreItems"
+            :label="tr('更多操作')"
+            @select="onProxiesMoreSelect"
+            @close="moreMenuOpen = false"
+          />
+        </div>
       </div>
     </header>
 
@@ -1406,21 +1475,6 @@ onBeforeUnmount(() => {
         </button>
       </div>
       <button
-        v-if="compact"
-        type="button"
-        class="icon-btn options-btn"
-        :class="{ active: optionsOpen }"
-        :aria-expanded="optionsOpen"
-        aria-controls="proxy-options"
-        :aria-label="tr('排序与视图')"
-        :title="tr('排序与视图')"
-        data-testid="toggle-options"
-        @click="optionsOpen = !optionsOpen"
-      >
-        <Icon name="sliders" />
-      </button>
-      <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
-      <button
         v-if="!drawerExpanded && activeQuickFilter"
         type="button"
         class="chip-btn active proxy-active-filter-pill"
@@ -1461,7 +1515,7 @@ onBeforeUnmount(() => {
         <Icon name="x" :size="12" />
       </button>
       <button
-        v-if="compact && !drawerExpanded && hideFailed && failedNodeCount > 0"
+        v-if="!drawerExpanded && hideFailed && failedNodeCount > 0"
         type="button"
         class="chip-btn active proxy-active-filter-pill"
         :aria-label="tr('显示超时节点')"
@@ -1474,109 +1528,74 @@ onBeforeUnmount(() => {
         <Icon name="x" :size="12" />
       </button>
       <button
-        v-if="!compact && failedNodeCount > 0"
+        v-if="compact"
         type="button"
-        class="chip-btn hide-failed-chip"
-        :class="{ active: hideFailed }"
-        :aria-pressed="hideFailed"
-        data-testid="hide-failed-nodes"
-        @click="hideFailed = !hideFailed"
+        class="icon-btn options-btn menu-trigger"
+        :class="{ active: optionsOpen }"
+        :aria-expanded="optionsOpen"
+        aria-controls="proxy-filter-drawer"
+        :aria-label="tr('筛选')"
+        :title="tr('筛选')"
+        data-testid="toggle-options"
+        @click="optionsOpen = !optionsOpen"
       >
-        <span>{{ tr('隐藏超时') }}</span>
-        <span class="proxy-quick-count mono">{{ failedNodeCount }}</span>
+        <Icon name="sliders" />
+        <span v-if="hasHiddenSortCue" class="menu-trigger-dot accent" aria-hidden="true" />
       </button>
-      <div v-if="showOptions" id="proxy-options" class="toolbar-options">
-        <button
-          v-if="!compact && canToggleFilters"
-          type="button"
-          class="btn ghost sm tool-btn filter-drawer-toggle"
-          :class="{ active: filtersOpen }"
-          :aria-expanded="filtersOpen"
-          :aria-pressed="filtersOpen"
-          aria-controls="proxy-filter-drawer"
-          :aria-label="filtersOpen ? tr('收起筛选与分组导航') : tr('展开筛选与分组导航')"
-          :title="filtersOpen ? tr('收起筛选与分组导航') : tr('展开筛选与分组导航')"
-          data-testid="toggle-proxy-filters"
-          @click="filtersOpen = !filtersOpen"
-        >
-          <Icon name="filter" :size="14" />
-          <span class="filter-toggle-label">{{ tr('筛选') }}</span>
-        </button>
-        <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
-        <!-- Desktop: quiet icon buttons with tooltips; phones lay them out as labelled chips (R3, R12). Auto groups need no toggle (R13). -->
-        <div
-          v-if="!compact"
-          class="view-switch"
-          role="group"
-          :aria-label="tr('节点视图')"
-          :data-value="desktopView"
-          data-testid="node-view"
-        >
-          <button
-            v-for="item in VIEWS"
-            :key="item.id"
-            type="button"
-            class="view-switch-btn"
-            :class="{ active: desktopView === item.id }"
-            :aria-pressed="desktopView === item.id"
-            :aria-label="tr('{0}视图', { 0: item.label })"
-            :title="tr('{0}视图', { 0: item.label })"
-            :data-testid="`node-view-${item.id}`"
-            @click="view = item.id"
-          >
-            <Icon :name="item.icon" :size="14" />
-          </button>
-        </div>
-        <div class="toolbar-quick-pair">
-          <button
-            type="button"
-            class="btn ghost sm tool-btn"
-            :class="{ 'icon-only': !compact }"
-            :disabled="!canLocateActive"
-            :aria-label="tr('定位当前选中节点')"
-            :title="canLocateActive ? tr('定位当前选中节点') : tr('当前没有已选中的节点')"
-            data-testid="locate-active-node"
-            @click="locateActiveNode"
-          >
-            <Icon name="locate" :size="15" />
-            <span class="tool-btn-label" :class="{ 'sr-only': !compact }">{{ tr('定位') }}</span>
-          </button>
-          <button
-            v-if="compact"
-            type="button"
-            class="btn ghost sm tool-btn"
-            :class="{ active: dense }"
-            :aria-pressed="dense"
-            :aria-label="denseLabel"
-            :title="denseLabel"
-            data-testid="toggle-dense"
-            @click="view = dense ? 'card' : 'dense'"
-          >
-            <Icon :name="denseIcon" :size="15" />
-            <span class="tool-btn-label">{{ tr('双列') }}</span>
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm tool-btn"
-            :class="{ 'icon-only': !compact }"
-            :title="allExpanded ? tr('收起全部代理组') : tr('展开全部代理组')"
-            data-testid="toggle-all"
-            @click="toggleAll"
-          >
-            <Icon :name="allExpanded ? 'collapse-all' : 'expand-all'" :size="15" />
-            <span class="tool-btn-label" :class="{ 'sr-only': !compact }">{{ allExpanded ? tr('收起全部') : tr('展开全部') }}</span>
-          </button>
-        </div>
-      </div>
+      <button
+        v-else
+        type="button"
+        class="btn ghost sm tool-btn filter-drawer-toggle menu-trigger"
+        :class="{ active: filtersOpen }"
+        :aria-expanded="filtersOpen"
+        :aria-pressed="filtersOpen"
+        aria-controls="proxy-filter-drawer"
+        :aria-label="filtersOpen ? tr('收起筛选') : tr('筛选')"
+        :title="filtersOpen ? tr('收起筛选') : tr('筛选')"
+        data-testid="toggle-proxy-filters"
+        @click="filtersOpen = !filtersOpen"
+      >
+        <Icon name="filter" :size="14" />
+        <span class="filter-toggle-label">{{ tr('筛选') }}</span>
+        <span v-if="hasHiddenSortCue" class="menu-trigger-dot accent" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        :class="compact ? 'icon-btn options-btn locate-btn' : 'btn ghost sm tool-btn icon-only locate-btn'"
+        :disabled="!canLocateActive"
+        :aria-label="tr('定位当前选中节点')"
+        :title="canLocateActive ? tr('定位当前选中节点') : tr('当前没有已选中的节点')"
+        data-testid="locate-active-node"
+        @click="locateActiveNode"
+      >
+        <Icon name="locate" :size="15" />
+      </button>
+      <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
 
       <div
-        v-if="drawerExpanded && (quickFilters.length || regionFilters.length || favoriteCount > 0 || (compact && failedNodeCount > 0))"
+        v-if="drawerExpanded"
         id="proxy-filter-drawer"
         class="proxy-filter-drawer"
         data-testid="proxy-filter-drawer"
       >
+        <div class="proxy-quick-row proxy-sort-row">
+          <span v-if="!compact" class="drawer-row-label">{{ tr('排序') }}</span>
+          <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
+          <button
+            v-if="!compact"
+            type="button"
+            class="icon-btn sm drawer-close-btn"
+            :aria-label="tr('收起筛选')"
+            :title="tr('收起筛选')"
+            data-testid="close-proxy-filters"
+            @click="filtersOpen = false"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+
         <div
-          v-if="quickFilters.length || favoriteCount > 0 || (compact && failedNodeCount > 0)"
+          v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0"
           class="proxy-quick-row"
         >
           <span v-if="!compact" class="drawer-row-label">{{ tr('标签') }}</span>
@@ -1590,7 +1609,7 @@ onBeforeUnmount(() => {
             @scroll.passive="onHorizontalScroll"
           >
             <button
-              v-if="compact && failedNodeCount > 0"
+              v-if="failedNodeCount > 0"
               type="button"
               class="chip-btn proxy-quick-chip hide-failed-chip"
               :class="{ active: hideFailed }"
@@ -1640,17 +1659,6 @@ onBeforeUnmount(() => {
               {{ tr('重置筛选') }}
             </button>
           </div>
-          <button
-            v-if="!compact"
-            type="button"
-            class="icon-btn sm drawer-close-btn"
-            :aria-label="tr('收起筛选')"
-            :title="tr('收起筛选')"
-            data-testid="close-proxy-filters"
-            @click="filtersOpen = false"
-          >
-            <Icon name="x" :size="14" />
-          </button>
         </div>
 
         <div v-if="regionFilters.length" class="proxy-quick-row proxy-region-row">
@@ -1679,7 +1687,7 @@ onBeforeUnmount(() => {
               <span class="proxy-quick-count mono">{{ region.count }}</span>
             </button>
             <button
-              v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && !(compact && failedNodeCount > 0)"
+              v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && failedNodeCount === 0"
               type="button"
               class="btn ghost sm proxy-quick-reset"
               data-testid="clear-proxy-quick-filters"
@@ -1689,17 +1697,6 @@ onBeforeUnmount(() => {
               {{ tr('重置筛选') }}
             </button>
           </div>
-          <button
-            v-if="!compact && !quickFilters.length && favoriteCount === 0"
-            type="button"
-            class="icon-btn sm drawer-close-btn"
-            :aria-label="tr('收起筛选')"
-            :title="tr('收起筛选')"
-            data-testid="close-proxy-filters"
-            @click="filtersOpen = false"
-          >
-            <Icon name="x" :size="14" />
-          </button>
         </div>
       </div>
 
@@ -2128,6 +2125,38 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
   border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   box-shadow: none;
+}
+
+.btn.locate-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-2);
+}
+
+.btn.locate-btn:hover:not(:disabled) {
+  border-color: var(--border-input);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.proxy-sort-row {
+  gap: 8px;
+}
+
+:global(.compact .proxy-sort-row .segmented) {
+  width: 100%;
+}
+
+:global(.compact .proxy-sort-row .segmented .segment) {
+  flex: 1 1 0;
+  justify-content: center;
+  text-align: center;
 }
 
 .search-match-count {

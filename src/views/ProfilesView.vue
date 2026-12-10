@@ -19,13 +19,10 @@ import SelectField from '../components/SelectField.vue'
 import YamlEditor from '../components/YamlEditor.vue'
 import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent } from '../lib/format'
 import { computeLineDiff } from '../lib/lineDiff'
-import { looksLikeCustomNodeInput } from '../lib/links'
 import {
   canScanNativeQr,
-  extractImageFromClipboardData,
   importQrFromCamera,
   importQrFromClipboard,
-  importQrFromClipboardEvent,
   importQrFromImage,
   type QrImportOutcome,
 } from '../lib/qrImport'
@@ -165,29 +162,90 @@ function onProfileDragEnd() {
 }
 const subscriptions = computed(() => snap.value.profiles.filter((item) => item.kind === 'subscription').length)
 
-const DUPLICATE_HINT = computed(() => tr('该订阅已存在'))
-const quickUrl = ref('')
-const quickError = ref<string | null>(null)
-const quickInputEl = ref<HTMLInputElement | null>(null)
+const qrError = ref<string | null>(null)
 const pageDragging = ref(false)
-const qrMenuOpen = ref(false)
+const moreMenuOpen = ref(false)
 const qrBusy = ref(false)
 const qrFileInput = ref<HTMLInputElement | null>(null)
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
-function buildQrMenuItems(): MenuItem[] {
+
+const profilesMoreWarn = computed(
+  () =>
+    overrideLibraryAttention.value ||
+    store.visualRuleWarnings.value.length > 0 ||
+    failedSubscriptionIds.value.length > 0,
+)
+const profilesMoreBadgeCount = computed(
+  () => enabledOverrideLibraryCount.value + enabledVisualRulesCount.value,
+)
+const profilesMoreItems = computed<MenuItem[]>(() => {
+  void moreMenuOpen.value
   const items: MenuItem[] = []
-  if (canScanNativeQr() || store.isAndroid.value || store.isIos.value) {
-    items.push({ id: 'camera', label: tr('相机扫码'), icon: 'locate' })
+  const hasRetry = failedSubscriptionIds.value.length > 0 && !store.busy.refreshAll
+  if (hasRetry) {
+    items.push({
+      id: 'retry-failed',
+      label: tr('重试失败'),
+      icon: 'refresh',
+      badge: failedSubscriptionIds.value.length,
+      warn: true,
+      testId: 'retry-failed-profiles',
+    })
   }
-  items.push({ id: 'image', label: tr('从图片识别'), icon: 'grid' })
+  items.push(
+    {
+      id: 'override-library',
+      label: tr('覆写库'),
+      icon: 'layers',
+      badge: enabledOverrideLibraryCount.value > 0 ? enabledOverrideLibraryCount.value : undefined,
+      warn: overrideLibraryAttention.value,
+      divider: hasRetry,
+      testId: 'open-override-library',
+    },
+    {
+      id: 'visual-rules',
+      label: tr('分流规则'),
+      icon: 'route',
+      badge: enabledVisualRulesCount.value > 0 ? enabledVisualRulesCount.value : undefined,
+      warn: store.visualRuleWarnings.value.length > 0,
+      testId: 'open-visual-rules',
+    },
+    {
+      id: 'snapshots',
+      label: tr('快照'),
+      icon: 'clock',
+      testId: 'open-snapshots',
+    },
+  )
+  const hasCamera = canScanNativeQr() || store.isAndroid.value || store.isIos.value
+  if (hasCamera) {
+    items.push({
+      id: 'camera',
+      label: tr('相机扫码'),
+      icon: 'locate',
+      disabled: qrBusy.value,
+      divider: true,
+      testId: 'profiles-qr-camera',
+    })
+  }
+  items.push({
+    id: 'image',
+    label: tr('从图片识别'),
+    icon: 'grid',
+    disabled: qrBusy.value,
+    divider: !hasCamera,
+    testId: 'profiles-qr-image',
+  })
   if (showClipboardScan.value) {
-    items.push({ id: 'clipboard', label: tr('从剪贴板识别二维码'), icon: 'clipboard' })
+    items.push({
+      id: 'clipboard',
+      label: tr('从剪贴板识别二维码'),
+      icon: 'clipboard',
+      disabled: qrBusy.value,
+      testId: 'profiles-qr-clipboard',
+    })
   }
   return items
-}
-const qrMenuItems = computed<MenuItem[]>(() => {
-  void qrMenuOpen.value
-  return buildQrMenuItems()
 })
 
 const customImportOpen = ref(false)
@@ -223,7 +281,6 @@ watch(
   },
 )
 
-const quickLooksLikeNode = computed(() => looksLikeCustomNodeInput(quickUrl.value))
 const overlayActiveCount = computed(() =>
   store.customNodes.value.overlay_enabled && !store.customProfileActive.value
     ? store.enabledCustomNodes.value.length
@@ -280,12 +337,6 @@ async function importLocalFile(file: File | undefined) {
     const added = snap.value.profiles[snap.value.profiles.length - 1]
     if (!snap.value.active_id && added) void store.enable(added.id)
   }
-}
-
-function onQuickFile(event: Event) {
-  const input = event.target as HTMLInputElement
-  void importLocalFile(input.files?.[0])
-  input.value = ''
 }
 
 function onPageDragOver(event: DragEvent) {
@@ -348,12 +399,12 @@ async function handleQrOutcome(outcome: QrImportOutcome) {
   if (outcome.status !== 'ok') {
     const message = formatQrOutcomeError(outcome)
     if (message) {
-      quickError.value = message
+      qrError.value = message
       store.toast(message, 'error')
     }
     return
   }
-  quickError.value = null
+  qrError.value = null
   if (outcome.route.kind === 'nodes') {
     openCustomImport(outcome.route.raw)
     return
@@ -364,14 +415,14 @@ async function handleQrOutcome(outcome: QrImportOutcome) {
       : `billow://install-config?url=${encodeURIComponent(outcome.route.url)}`
   const res = await store.stageInstallLink(installLink)
   if (!res?.pending_url && res?.input_error) {
-    quickError.value = tr(res.input_error)
+    qrError.value = tr(res.input_error)
   }
 }
 
 async function scanQrCamera() {
   if (qrBusy.value) return
   qrBusy.value = true
-  quickError.value = null
+  qrError.value = null
   try {
     await handleQrOutcome(await importQrFromCamera())
   } finally {
@@ -382,7 +433,7 @@ async function scanQrCamera() {
 async function scanQrImageFile(file: File) {
   if (qrBusy.value) return
   qrBusy.value = true
-  quickError.value = null
+  qrError.value = null
   try {
     await handleQrOutcome(await importQrFromImage(file))
   } finally {
@@ -400,7 +451,7 @@ function onQrFileChange(event: Event) {
 async function scanQrClipboard() {
   if (qrBusy.value) return
   qrBusy.value = true
-  quickError.value = null
+  qrError.value = null
   try {
     await handleQrOutcome(await importQrFromClipboard())
   } finally {
@@ -408,90 +459,15 @@ async function scanQrClipboard() {
   }
 }
 
-function onQrMenuSelect(item: MenuItem) {
-  qrMenuOpen.value = false
-  if (item.id === 'camera') void scanQrCamera()
+function onProfilesMoreSelect(item: MenuItem) {
+  moreMenuOpen.value = false
+  if (item.id === 'retry-failed') void store.refreshAll(failedSubscriptionIds.value)
+  else if (item.id === 'override-library') openOverrideLibrary()
+  else if (item.id === 'visual-rules') openVisualRules()
+  else if (item.id === 'snapshots') openSnapshots()
+  else if (item.id === 'camera') void scanQrCamera()
   else if (item.id === 'image') qrFileInput.value?.click()
   else if (item.id === 'clipboard') void scanQrClipboard()
-}
-
-async function onQuickPaste(event: ClipboardEvent) {
-  if (qrBusy.value) return
-  if (!extractImageFromClipboardData(event.clipboardData)) return
-  event.preventDefault()
-  qrBusy.value = true
-  quickError.value = null
-  try {
-    const outcome = await importQrFromClipboardEvent(event)
-    if (outcome) await handleQrOutcome(outcome)
-  } finally {
-    qrBusy.value = false
-  }
-}
-
-async function pasteQuickUrl() {
-  try {
-    const text = await navigator.clipboard.readText()
-    if (text && text.trim()) {
-      quickUrl.value = text.trim()
-      quickError.value = null
-      quickInputEl.value?.focus()
-    } else {
-      store.toast(tr('剪贴板为空'), 'info')
-    }
-  } catch {
-    store.toast(tr('无法读取剪贴板，请手动粘贴'), 'error')
-  }
-}
-
-/** Move focus and the viewport to the profile that already owns this link (R27). */
-async function focusProfileCard(id: string) {
-  if (profileQuery.value) profileQuery.value = ''
-  await nextTick()
-  const card = document.querySelector<HTMLElement>(`[data-profile="${id}"]`)
-  if (!card) return
-  card.scrollIntoView?.({ block: 'nearest' })
-  card.focus({ preventScroll: true })
-}
-
-async function quickImport() {
-  const value = quickUrl.value.trim()
-  if (!value) return
-  quickError.value = null
-  if (/^(billow|clash):\/\//i.test(value)) {
-    const res = await store.stageInstallLink(value)
-    if (res?.pending_url) {
-      quickUrl.value = ''
-    } else {
-      quickError.value = res?.input_error ? tr(res.input_error) : tr('导入链接格式无效')
-    }
-    return
-  }
-  if (looksLikeCustomNodeInput(value)) {
-    quickUrl.value = ''
-    openCustomImport(value)
-    return
-  }
-  // Trimmed comparison first, so a duplicate never creates a card or a request.
-  const existing = snap.value.profiles.find(
-    (item) => item.kind === 'subscription' && item.source.trim() === value,
-  )
-  if (existing) {
-    quickError.value = DUPLICATE_HINT.value
-    await focusProfileCard(existing.id)
-    return
-  }
-  const beforeIds = new Set(snap.value.profiles.map((item) => item.id))
-  const hadActive = Boolean(snap.value.active_id)
-  await store.addSubscription(value)
-  const added = snap.value.profiles.find((item) => !beforeIds.has(item.id))
-  if (added) {
-    quickUrl.value = ''
-    store.toast(tr('已添加订阅'), 'success')
-    if (!hadActive && !snap.value.active_id) void store.enable(added.id)
-  } else {
-    quickError.value = snap.value.input_error ?? tr('订阅没有添加')
-  }
 }
 
 // Card menu — the shared Menu owns keyboard navigation and focus restore (R27, R30).
@@ -520,6 +496,28 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   // Quiet entry: only the profile that runs has a final config worth reading.
   if (profile.current) items.push({ id: 'effective', get label() { return tr('查看生效配置') }, icon: 'file' })
   if (profile.kind === 'subscription') items.push({ id: 'copy', get label() { return tr('复制链接') }, icon: 'copy' })
+  if (canReorderProfiles.value) {
+    const index = snap.value.profiles.findIndex((item) => item.id === profile.id)
+    if (index >= 0) {
+      items.push(
+        {
+          id: 'move-up',
+          get label() { return tr('上移') },
+          icon: 'up',
+          disabled: index <= 0 || Boolean(store.busy['reorder:profiles']),
+          divider: true,
+          testId: `move-profile-up-${profile.id}`,
+        },
+        {
+          id: 'move-down',
+          get label() { return tr('下移') },
+          icon: 'down',
+          disabled: index >= snap.value.profiles.length - 1 || Boolean(store.busy['reorder:profiles']),
+          testId: `move-profile-down-${profile.id}`,
+        },
+      )
+    }
+  }
   items.push({ id: 'remove', get label() { return tr('删除') }, icon: 'trash', danger: true })
   return items
 }
@@ -535,7 +533,13 @@ function selectMenuItem(profile: ProfileItem, item: MenuItem) {
   else if (item.id === 'snapshots') openSnapshots(profile.id)
   else if (item.id === 'effective') openEffective()
   else if (item.id === 'copy') void copyLink(profile)
-  else if (item.id === 'remove') removing.value = profile
+  else if (item.id === 'move-up') {
+    const idx = snap.value.profiles.findIndex((p) => p.id === profile.id)
+    if (idx > 0) void moveProfile(idx, -1)
+  } else if (item.id === 'move-down') {
+    const idx = snap.value.profiles.findIndex((p) => p.id === profile.id)
+    if (idx >= 0 && idx < snap.value.profiles.length - 1) void moveProfile(idx, 1)
+  } else if (item.id === 'remove') removing.value = profile
 }
 
 // Edit info
@@ -1382,46 +1386,6 @@ const showRefreshBanner = computed(() => {
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
         <button
-          type="button"
-          class="btn ghost sm"
-          :class="{ 'has-warn': overrideLibraryAttention }"
-          data-testid="open-override-library"
-          @click="openOverrideLibrary()"
-        >
-          <Icon name="layers" :size="14" />
-          {{ tr('覆写库') }}
-          <span v-if="enabledOverrideLibraryCount > 0" class="profiles-mini-badge mono">{{ enabledOverrideLibraryCount }}</span>
-        </button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
-          data-testid="open-visual-rules"
-          @click="openVisualRules()"
-        >
-          <Icon name="route" :size="14" />
-          {{ tr('分流规则') }}
-          <span v-if="enabledVisualRulesCount > 0" class="profiles-mini-badge mono">{{ enabledVisualRulesCount }}</span>
-        </button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-testid="open-snapshots"
-          @click="openSnapshots()"
-        >
-          <Icon name="clock" :size="14" />
-          {{ tr('快照') }}
-        </button>
-        <button
-          v-if="failedSubscriptionIds.length && !store.busy.refreshAll"
-          type="button"
-          class="btn ghost sm danger-text"
-          data-testid="retry-failed-profiles"
-          @click="store.refreshAll(failedSubscriptionIds)"
-        >
-          <Icon name="refresh" :size="15" /> {{ tr('重试失败 (') }}{{ failedSubscriptionIds.length }})
-        </button>
-        <button
           v-if="subscriptions"
           type="button"
           class="btn ghost sm"
@@ -1434,27 +1398,41 @@ const showRefreshBanner = computed(() => {
           <Icon v-else name="refresh" :size="15" />
           {{ updateAllLabel }}
         </button>
-        <div class="menu-anchor" @keydown.esc.stop.prevent="qrMenuOpen = false">
+        <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
           <button
             type="button"
-            class="btn ghost sm"
-            :disabled="qrBusy"
+            class="btn ghost sm menu-trigger profiles-more-btn"
+            :class="{ 'has-warn': profilesMoreWarn }"
+            :title="qrBusy ? tr('正在识别二维码…') : tr('更多操作')"
+            :aria-label="qrBusy ? tr('正在识别二维码…') : tr('更多操作')"
             :aria-busy="qrBusy || undefined"
             aria-haspopup="menu"
-            :aria-expanded="qrMenuOpen"
-            data-testid="profiles-qr-trigger"
-            @click="qrMenuOpen = !qrMenuOpen"
+            :aria-expanded="moreMenuOpen"
+            data-testid="profiles-more-trigger"
+            @click="moreMenuOpen = !moreMenuOpen"
           >
             <span v-if="qrBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="locate" :size="15" />
-            {{ qrBusy ? tr('正在识别二维码…') : tr('扫码导入') }}
+            <Icon v-else name="more" :size="15" />
+            <span
+              v-if="profilesMoreBadgeCount > 0"
+              class="menu-trigger-badge mono"
+              :class="{ warn: profilesMoreWarn }"
+              data-testid="profiles-more-badge"
+              aria-hidden="true"
+            >{{ profilesMoreBadgeCount }}</span>
+            <span
+              v-if="profilesMoreWarn"
+              class="menu-trigger-dot"
+              data-testid="profiles-more-warn-dot"
+              aria-hidden="true"
+            />
           </button>
           <Menu
-            :open="qrMenuOpen"
-            :items="qrMenuItems"
-            :label="tr('扫码导入')"
-            @select="onQrMenuSelect"
-            @close="qrMenuOpen = false"
+            :open="moreMenuOpen"
+            :items="profilesMoreItems"
+            :label="tr('更多操作')"
+            @select="onProfilesMoreSelect"
+            @close="moreMenuOpen = false"
           />
           <input
             ref="qrFileInput"
@@ -1636,54 +1614,25 @@ const showRefreshBanner = computed(() => {
       </div>
     </div>
 
-    <form class="quick-import" :class="{ 'is-node-input': quickLooksLikeNode }" novalidate @submit.prevent="quickImport" @paste="onQuickPaste">
-      <Icon :name="quickLooksLikeNode ? 'layers' : 'link'" :size="16" :class="quickLooksLikeNode ? 'text-accent' : 'muted'" />
-      <input
-        ref="quickInputEl"
-        v-model="quickUrl"
-        type="text"
-        inputmode="url"
-        :placeholder="compact ? tr('粘贴订阅链接') : tr('粘贴订阅或节点链接回车导入，或直接拖入 YAML 文件')"
-        spellcheck="false"
-        :aria-invalid="quickError ? 'true' : undefined"
-        :aria-describedby="quickError ? 'quick-import-error' : undefined"
-        @input="quickError = null"
-      />
-      <span v-if="quickLooksLikeNode" class="tag accent sm quick-detect-tag" data-testid="quick-detect-node">
-        {{ tr('节点链接') }}
-      </span>
-      <template v-if="!quickUrl">
-        <button
-          type="button"
-          class="btn ghost sm"
-          :title="tr('从剪贴板粘贴订阅链接')"
-          data-testid="quick-paste"
-          @click="pasteQuickUrl"
-        >
-          <Icon name="clipboard" :size="14" />{{ tr('粘贴') }} </button>
-        <label v-if="!compact" class="btn ghost sm quick-file-btn" :title="tr('选择本地 YAML 配置文件')">
-          <Icon name="file" :size="14" />{{ tr('本地文件') }} <input type="file" accept=".yaml,.yml,.txt,text/yaml" hidden @change="onQuickFile" />
-        </label>
-      </template>
+    <div
+      v-if="qrError"
+      class="banner danger small profiles-qr-error"
+      role="alert"
+      data-testid="profiles-qr-error"
+    >
+      <Icon name="alert" :size="15" />
+      <span class="grow">{{ qrError }}</span>
       <button
-        v-else
         type="button"
         class="icon-btn sm"
-        :aria-label="tr('清空输入')"
-        :title="tr('清空')"
-        data-testid="quick-clear"
-        @click="quickUrl = ''; quickError = null; quickInputEl?.focus()"
+        :aria-label="tr('关闭')"
+        :title="tr('关闭')"
+        data-testid="profiles-qr-error-dismiss"
+        @click="qrError = null"
       >
         <Icon name="x" :size="14" />
       </button>
-      <button
-        type="submit"
-        class="btn sm"
-        :class="quickUrl.trim() ? 'primary' : 'quick-submit-idle'"
-        :disabled="!quickUrl.trim() || store.busy.add"
-      >{{ tr('导入') }}</button>
-    </form>
-    <p v-if="quickError" id="quick-import-error" class="field-error small" role="alert">{{ quickError }}</p>
+    </div>
 
     <EmptyState
       v-if="!snap.profiles.length && !store.hasCustomNodes.value"
@@ -1711,7 +1660,7 @@ const showRefreshBanner = computed(() => {
 
     <div v-else-if="filteredProfiles.length" class="profile-grid">
       <article
-        v-for="(profile, index) in filteredProfiles"
+        v-for="profile in filteredProfiles"
         :key="profile.id"
         class="card profile"
         :class="{
@@ -1746,30 +1695,6 @@ const showRefreshBanner = computed(() => {
             </p>
           </div>
           <span v-if="store.busy[`enable:${profile.id}`]" class="spinner sm" />
-          <template v-if="canReorderProfiles">
-            <button
-              type="button"
-              class="icon-btn xs profile-reorder-btn"
-              :disabled="index === 0 || Boolean(store.busy['reorder:profiles'])"
-              :title="tr('上移')"
-              :aria-label="tr('上移 {0}', { 0: profile.name })"
-              :data-testid="`move-profile-up-${profile.id}`"
-              @click.stop="moveProfile(index, -1)"
-            >
-              <Icon name="up" :size="13" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn xs profile-reorder-btn"
-              :disabled="index === filteredProfiles.length - 1 || Boolean(store.busy['reorder:profiles'])"
-              :title="tr('下移')"
-              :aria-label="tr('下移 {0}', { 0: profile.name })"
-              :data-testid="`move-profile-down-${profile.id}`"
-              @click.stop="moveProfile(index, 1)"
-            >
-              <Icon name="down" :size="13" />
-            </button>
-          </template>
           <button
             v-if="profile.kind === 'subscription'"
             type="button"
@@ -2638,17 +2563,14 @@ const showRefreshBanner = computed(() => {
   text-align: center;
 }
 
-.profiles-mini-badge {
-  display: inline-flex;
+.profiles-more-btn {
+  min-width: 32px;
+  padding: 0 8px;
+  gap: 5px;
+}
+
+.profiles-qr-error {
   align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 999px;
-  font-size: 11px;
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 
 .head-actions .btn.has-warn {
@@ -2662,10 +2584,6 @@ const showRefreshBanner = computed(() => {
 .profile.drag-over {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-
-.profile-reorder-btn {
-  flex: none;
 }
 
 .preview-steps-list {

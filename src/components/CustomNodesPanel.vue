@@ -40,6 +40,7 @@ const directConfirming = ref<CustomNode | null>(null)
 const disableFeatureConfirm = ref(false)
 const sharingNode = ref<CustomNode | null>(null)
 const moreOpen = ref(false)
+const nodeMenuFor = ref<string | null>(null)
 const query = ref('')
 type RouteFilter = 'all' | 'chain' | 'direct' | 'disabled'
 const routeFilter = ref<RouteFilter>('all')
@@ -177,12 +178,30 @@ async function testAllNodes() {
 }
 
 const moreItems = computed<MenuItem[]>(() => {
-  const items: MenuItem[] = []
-  if (nodes.value.length >= 2) {
+  const items: MenuItem[] = [
+    {
+      id: 'add',
+      label: tr('手动添加'),
+      icon: 'plus',
+      testId: 'open-custom-add',
+    },
+    {
+      id: 'rules',
+      label: tr('落地规则'),
+      icon: 'route',
+      badge: activeRuleCount.value > 0 ? activeRuleCount.value : undefined,
+      testId: 'open-landing-rules',
+    },
+  ]
+  const hasBatch = nodes.value.length >= 2
+  if (hasBatch) {
     items.push({
       id: 'batch',
       label: batchMode.value ? tr('退出批量管理') : tr('批量管理'),
       icon: 'list',
+      checked: batchMode.value,
+      divider: true,
+      testId: 'custom-batch-toggle',
     })
   }
   if (store.snapshot.value.profiles.length > 0 && !store.customProfileActive.value) {
@@ -191,6 +210,7 @@ const moreItems = computed<MenuItem[]>(() => {
       label: tr('切换纯自建配置'),
       icon: 'zap',
       disabled: enabledCount.value === 0 || Boolean(store.busy['customNodes:useProfile']),
+      divider: !hasBatch,
     })
   }
   items.push({
@@ -204,12 +224,83 @@ const moreItems = computed<MenuItem[]>(() => {
 
 function onMoreSelect(item: MenuItem) {
   moreOpen.value = false
-  if (item.id === 'batch') {
+  if (item.id === 'add') {
+    emit('openAdd')
+  } else if (item.id === 'rules') {
+    emit('openRules')
+  } else if (item.id === 'batch') {
     toggleBatchMode()
   } else if (item.id === 'standalone') {
     void activateCustomProfile()
   } else if (item.id === 'disable-feature') {
     disableFeatureConfirm.value = true
+  }
+}
+
+function closeNodeMenu(restoreFocus = false) {
+  const id = nodeMenuFor.value
+  if (restoreFocus && id) {
+    document.querySelector<HTMLElement>(`[data-testid="custom-node-more-${id}"]`)?.focus({ preventScroll: true })
+  }
+  nodeMenuFor.value = null
+}
+
+function nodeMenuItems(node: CustomNode, index: number): MenuItem[] {
+  const items: MenuItem[] = [
+    {
+      id: 'edit',
+      label: tr('编辑'),
+      icon: 'edit',
+      testId: `edit-custom-node-${node.id}`,
+    },
+    {
+      id: 'share',
+      label: t('customNodes.share'),
+      icon: 'external',
+      testId: `share-custom-node-${node.id}`,
+    },
+  ]
+  if (canReorder.value && !batchMode.value) {
+    items.push(
+      {
+        id: 'move-up',
+        label: tr('上移'),
+        icon: 'up',
+        disabled: index === 0 || Boolean(store.busy['reorder:customNodes']),
+        divider: true,
+        testId: `move-custom-node-up-${node.id}`,
+      },
+      {
+        id: 'move-down',
+        label: tr('下移'),
+        icon: 'down',
+        disabled: index === filteredNodes.value.length - 1 || Boolean(store.busy['reorder:customNodes']),
+        testId: `move-custom-node-down-${node.id}`,
+      },
+    )
+  }
+  items.push({
+    id: 'delete',
+    label: tr('删除'),
+    icon: 'trash',
+    danger: true,
+    testId: `delete-custom-node-${node.id}`,
+  })
+  return items
+}
+
+function onNodeMenuSelect(node: CustomNode, index: number, item: MenuItem) {
+  nodeMenuFor.value = null
+  if (item.id === 'edit') {
+    emit('openEdit', node)
+  } else if (item.id === 'share') {
+    sharingNode.value = node
+  } else if (item.id === 'move-up') {
+    void moveCustomNode(index, -1)
+  } else if (item.id === 'move-down') {
+    void moveCustomNode(index, 1)
+  } else if (item.id === 'delete') {
+    deleting.value = node
   }
 }
 
@@ -564,26 +655,6 @@ async function confirmDelete() {
         </button>
         <button
           type="button"
-          class="btn sm custom-secondary-btn custom-rules-btn"
-          :class="{ 'has-rules': activeRuleCount > 0 }"
-          data-testid="open-landing-rules"
-          :title="t('customNodes.landingRulesHint')"
-          @click="emit('openRules')"
-        >
-          <Icon name="route" :size="14" />
-          <span>{{ tr('落地规则') }}</span>
-          <span v-if="activeRuleCount > 0" class="custom-badge-dot">{{ activeRuleCount }}</span>
-        </button>
-        <button
-          type="button"
-          class="btn sm custom-secondary-btn"
-          data-testid="open-custom-add"
-          @click="emit('openAdd')"
-        >
-          <Icon name="plus" :size="14" /> {{ tr('手动添加') }}
-        </button>
-        <button
-          type="button"
           class="btn primary sm"
           data-testid="open-custom-import"
           @click="emit('openImport')"
@@ -593,7 +664,7 @@ async function confirmDelete() {
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreOpen = false">
           <button
             type="button"
-            class="icon-btn sm custom-secondary-btn"
+            class="icon-btn sm custom-secondary-btn menu-trigger"
             :title="tr('更多操作')"
             :aria-label="tr('更多操作')"
             aria-haspopup="menu"
@@ -602,6 +673,12 @@ async function confirmDelete() {
             @click="moreOpen = !moreOpen"
           >
             <Icon name="more" :size="15" />
+            <span
+              v-if="activeRuleCount > 0"
+              class="menu-trigger-badge mono"
+              data-testid="custom-nodes-more-badge"
+              aria-hidden="true"
+            >{{ activeRuleCount }}</span>
           </button>
           <Menu
             :open="moreOpen"
@@ -683,17 +760,6 @@ async function confirmDelete() {
         >
           <Icon name="sort" :size="12" />
           {{ tr('按延迟') }}
-        </button>
-        <button
-          type="button"
-          class="custom-filter-chip"
-          :class="{ active: batchMode }"
-          :aria-pressed="batchMode"
-          data-testid="custom-batch-toggle"
-          @click="toggleBatchMode"
-        >
-          <Icon name="check" :size="12" />
-          {{ tr('批量') }}
         </button>
       </div>
     </div>
@@ -816,30 +882,6 @@ async function confirmDelete() {
             </span>
           </div>
           <div class="custom-node-actions">
-            <template v-if="canReorder && !batchMode">
-              <button
-                type="button"
-                class="icon-btn xs custom-node-tool"
-                :disabled="index === 0 || Boolean(store.busy['reorder:customNodes'])"
-                :title="tr('上移')"
-                :aria-label="tr('上移 {0}', { 0: node.name })"
-                :data-testid="`move-custom-node-up-${node.id}`"
-                @click="moveCustomNode(index, -1)"
-              >
-                <Icon name="up" :size="13" />
-              </button>
-              <button
-                type="button"
-                class="icon-btn xs custom-node-tool"
-                :disabled="index === filteredNodes.length - 1 || Boolean(store.busy['reorder:customNodes'])"
-                :title="tr('下移')"
-                :aria-label="tr('下移 {0}', { 0: node.name })"
-                :data-testid="`move-custom-node-down-${node.id}`"
-                @click="moveCustomNode(index, 1)"
-              >
-                <Icon name="down" :size="13" />
-              </button>
-            </template>
             <Toggle
               :model-value="node.enabled"
               :busy="Boolean(store.busy[`customNodes:toggle:${node.id}`])"
@@ -860,36 +902,27 @@ async function confirmDelete() {
               <span v-if="isTestingNode(node.id)" class="spinner xs" aria-hidden="true" />
               <Icon v-else name="zap" :size="15" />
             </button>
-            <button
-              type="button"
-              class="icon-btn sm custom-node-tool"
-              :title="t('customNodes.share')"
-              :aria-label="t('customNodes.share')"
-              :data-testid="`share-custom-node-${node.id}`"
-              @click="sharingNode = node"
-            >
-              <Icon name="external" :size="15" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm custom-node-tool"
-              :title="tr('编辑')"
-              :aria-label="tr('编辑')"
-              :data-testid="`edit-custom-node-${node.id}`"
-              @click="emit('openEdit', node)"
-            >
-              <Icon name="edit" :size="15" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm danger custom-node-tool"
-              :title="tr('删除')"
-              :aria-label="tr('删除')"
-              :data-testid="`delete-custom-node-${node.id}`"
-              @click="deleting = node"
-            >
-              <Icon name="trash" :size="15" />
-            </button>
+            <div class="menu-anchor" @click.stop @keydown.esc.stop.prevent="closeNodeMenu(true)">
+              <button
+                type="button"
+                class="icon-btn sm custom-node-tool"
+                :title="tr('更多操作')"
+                :aria-label="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="nodeMenuFor === node.id"
+                :data-testid="`custom-node-more-${node.id}`"
+                @click="nodeMenuFor = nodeMenuFor === node.id ? null : node.id"
+              >
+                <Icon name="more" :size="15" />
+              </button>
+              <Menu
+                :open="nodeMenuFor === node.id"
+                :items="nodeMenuItems(node, index)"
+                :label="tr('节点操作')"
+                @select="(item) => onNodeMenuSelect(node, index, item)"
+                @close="closeNodeMenu(false)"
+              />
+            </div>
           </div>
         </div>
 
@@ -1190,6 +1223,11 @@ async function confirmDelete() {
 .custom-batch-check.checked {
   background: var(--accent);
   border-color: var(--accent);
+}
+
+.custom-node-card:has(.menu) {
+  position: relative;
+  z-index: 40;
 }
 
 .custom-node-card[draggable="true"] {

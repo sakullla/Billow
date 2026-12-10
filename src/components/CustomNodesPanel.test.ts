@@ -8,6 +8,7 @@ import App from '../App.vue'
 import AppsView from '../views/AppsView.vue'
 import ConnectionsView from '../views/ConnectionsView.vue'
 import ProfilesView from '../views/ProfilesView.vue'
+import ProxiesView from '../views/ProxiesView.vue'
 import ResourcesView from '../views/ResourcesView.vue'
 import RulesView from '../views/RulesView.vue'
 import ConfigViewer from './ConfigViewer.vue'
@@ -76,6 +77,21 @@ async function click(selector: string) {
   await flushPromises()
 }
 
+async function openProfilesMoreItem(testId: string) {
+  await click('[data-testid="profiles-more-trigger"]')
+  await click(`[data-testid="${testId}"]`)
+}
+
+async function openCustomNodesMoreItem(testId: string) {
+  await click('[data-testid="custom-nodes-more"]')
+  await click(`[data-testid="${testId}"]`)
+}
+
+async function openCustomNodeMenuItem(nodeId: string, testId: string) {
+  await click(`[data-testid="custom-node-more-${nodeId}"]`)
+  await click(`[data-testid="${testId}"]`)
+}
+
 describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('shows compact custom-nodes entry card while hiding full management panel for pure subscription users', async () => {
     const { store } = await setupProfiles()
@@ -124,14 +140,14 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(groupOption.querySelector('.select-option-icon')).not.toBeNull()
   })
 
-  it('auto-detects share links in quick-import and batch-imports with partial error isolation (including anytls://)', async () => {
+  it('removes persistent quick-import bar and batch-imports share links with partial error isolation (including anytls://)', async () => {
     const { store } = await setupProfiles()
 
-    // Single anytls:// link pasted in quick-import auto-opens the import modal with live preview
-    const quickInput = find<HTMLInputElement>('.quick-import input')
-    quickInput.value = 'anytls://secret-pass@any.example.com:443?sni=any.example.com#AnyTLS-US'
-    quickInput.dispatchEvent(new Event('input', { bubbles: true }))
-    find<HTMLFormElement>('.quick-import').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    // Persistent quick-import bar is removed in favor of unified Add modal & drag-and-drop
+    expect(document.querySelector('form.quick-import')).toBeNull()
+
+    // Staged custom-node import request auto-opens the import modal with live preview
+    store.customNodeImportRequest.value = 'anytls://secret-pass@any.example.com:443?sni=any.example.com#AnyTLS-US'
     await flushPromises()
 
     expect(find('[data-testid="custom-import-preview"]').textContent).toContain('AnyTLS-US')
@@ -218,8 +234,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }))
     expect(find('[data-testid="custom-nodes-panel"]').textContent).toContain('经自建节点「Hop-B」中转')
 
-    // Now edit B -> A via modal; backend must reject the cycle and keep modal open with error
-    await click(`[data-testid="edit-custom-node-${nodeB!.id}"]`)
+    // Now edit B -> A via card overflow menu & modal; backend must reject the cycle and keep modal open with error
+    await openCustomNodeMenuItem(nodeB!.id, `edit-custom-node-${nodeB!.id}`)
     const dialerTrigger = find('[data-testid="custom-node-dialer"] button')
     dialerTrigger.click()
     await flushPromises()
@@ -253,7 +269,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="open-custom-import"]')
     expect(find('[data-testid="custom-import-dialer"]').textContent).toContain('直连')
     await click('.modal-head .icon-btn')
-    await click('[data-testid="open-custom-add"]')
+    await openCustomNodesMoreItem('open-custom-add')
     expect(find('[data-testid="custom-node-dialer"]').textContent).toContain('直连')
     await click('.modal-head .icon-btn')
 
@@ -275,7 +291,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
     await finishDemo(store.importCustomNodes('socks5://1.2.3.4:1080#Landing-US', { kind: 'profile_group', group: null }))
 
-    await click('[data-testid="open-landing-rules"]')
+    await openCustomNodesMoreItem('open-landing-rules')
     await click('[data-testid="landing-preset-ai"]')
     await setInput('[data-testid="landing-domain-input"]', 'api.custom-ai.example')
     await click('[data-testid="landing-domain-add"]')
@@ -299,7 +315,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     ]))
 
     // Edit domain pattern and toggle off single domain rule
-    await click('[data-testid="open-landing-rules"]')
+    await openCustomNodesMoreItem('open-landing-rules')
     await click('[data-testid="landing-rule-edit-0"]')
     await setInput('[data-testid="landing-rule-edit-input-0"]', 'new.example.com')
     await click('[data-testid="landing-rule-edit-save-0"]')
@@ -318,7 +334,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     ]))
     await finishDemo(store.setCustomNodeEnabled(node.id, false))
 
-    await click('[data-testid="open-landing-rules"]')
+    await openCustomNodesMoreItem('open-landing-rules')
     expect(find('[data-testid="landing-preset-warning-ai"]').textContent).toContain('已停用')
     expect(find('[data-testid="landing-rule-warning-0"]').textContent).toContain('已停用')
     expect(find('[data-testid="landing-rule-target-tag-0"]').textContent).toContain('已停用')
@@ -330,7 +346,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     // Re-import a second node so CustomNodesPanel stays visible and we can reopen LandingRulesModal
     await finishDemo(store.importCustomNodes('socks5://5.6.7.8:1080#Landing-JP', { kind: 'direct' }))
 
-    await click('[data-testid="open-landing-rules"]')
+    await openCustomNodesMoreItem('open-landing-rules')
     expect(find('[data-testid="landing-preset-warning-ai"]').textContent).toContain('已删除')
     expect(find('[data-testid="landing-rule-warning-0"]').textContent).toContain('已删除')
     expect(find('[data-testid="landing-rule-target-tag-0"]').textContent).toContain('已删除')
@@ -369,8 +385,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await waitDemo()
     expect(store.customNodes.value.nodes.find((n) => n.id === relayB!.id)?.enabled).toBe(false)
 
-    // Deleting Relay-B prompts with impacted chained node and landing rule
-    await click(`[data-testid="delete-custom-node-${relayB!.id}"]`)
+    // Deleting Relay-B via card overflow menu prompts with impacted chained node and landing rule
+    await openCustomNodeMenuItem(relayB!.id, `delete-custom-node-${relayB!.id}`)
     const deleteImpact = find('[data-testid="delete-custom-node-impact"]')
     expect(deleteImpact.textContent).toContain('Exit-A')
     expect(deleteImpact.textContent).toContain('openai.com')
@@ -379,7 +395,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.customNodes.value.nodes.some((n) => n.id === relayB!.id)).toBe(false)
 
     // Editing Exit-A preserves the deleted dialer label instead of showing 未选择 and displays a warning
-    await click(`[data-testid="edit-custom-node-${exitA!.id}"]`)
+    await openCustomNodeMenuItem(exitA!.id, `edit-custom-node-${exitA!.id}`)
     expect(find('[data-testid="custom-node-dialer"] button').textContent).toContain('已删除')
     expect(find('[data-testid="custom-node-dialer-warning"]').textContent).toContain('已删除')
   })
@@ -457,12 +473,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('switches cleanly between Subscriptions and Custom Nodes tabs, supports route filters, and allows turning off Custom Nodes', async () => {
     const { store } = await setupProfiles()
 
-    // Quick-import detects share links inline before submit
-    const quickInput = find<HTMLInputElement>('.quick-import input')
-    quickInput.value = 'vless://11111111-1111-1111-1111-111111111111@vless.example.com:443#US-Exit'
-    quickInput.dispatchEvent(new Event('input', { bubbles: true }))
-    await flushPromises()
-    expect(find('[data-testid="quick-detect-node"]').textContent).toContain('节点链接')
+    expect(document.querySelector('form.quick-import')).toBeNull()
 
     // Import 3 custom nodes (2 chained, 1 direct) -> auto-switches to Custom Nodes tab with filter bar
     await finishDemo(store.importCustomNodes(
@@ -522,7 +533,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     )
     const node = store.customNodes.value.nodes[0]!
 
-    await click(`[data-testid="edit-custom-node-${node.id}"]`)
+    await openCustomNodeMenuItem(node.id, `edit-custom-node-${node.id}`)
     await waitDemo(120)
 
     // AnyTLS now opens in the 9-protocol visual form and switches cleanly to CodeMirror YamlEditor
@@ -574,9 +585,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(unavailableDelay.textContent).toContain('当前不可用')
     expect(unavailableDelay.textContent).not.toContain('超时')
 
-    // Share button opens NodeShareModal with QR SVG and URI
+    // Share action in card overflow menu opens NodeShareModal with QR SVG and URI
     vi.useRealTimers()
-    await click(`[data-testid="share-custom-node-${nodeA!.id}"]`)
+    await openCustomNodeMenuItem(nodeA!.id, `share-custom-node-${nodeA!.id}`)
     await vi.waitFor(() => {
       expect(document.querySelector('[data-testid="node-share-qr-svg"]')).not.toBeNull()
     })
@@ -607,7 +618,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }
 
     // 1. Camera scan clash:// link -> App install confirmation modal shows pending_name & URL
-    await click('[data-testid="profiles-qr-trigger"]')
+    await click('[data-testid="profiles-more-trigger"]')
     await click('[data-menu-item="camera"]')
     await waitDemo(150)
 
@@ -623,7 +634,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       status: 'ok',
       text: 'vless://11111111-1111-1111-1111-111111111111@qr.example.com:443?security=tls#QR-VLESS',
     }
-    await click('[data-testid="profiles-qr-trigger"]')
+    await click('[data-testid="profiles-more-trigger"]')
     await click('[data-menu-item="camera"]')
     await waitDemo(160)
 
@@ -640,12 +651,14 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="cancel-install"]')
     await waitDemo(150)
 
-    // 4. Camera permission denied shows friendly fallback hint without crashing
+    // 4. Camera permission denied shows standalone QR error banner without crashing
     nextPayload = { status: 'denied' }
-    await click('[data-testid="profiles-qr-trigger"]')
+    await click('[data-testid="profiles-more-trigger"]')
     await click('[data-menu-item="camera"]')
     await waitDemo(100)
-    expect(find('#quick-import-error').textContent).toContain('未获得相机权限')
+    expect(find('[data-testid="profiles-qr-error"]').textContent).toContain('未获得相机权限')
+    await click('[data-testid="profiles-qr-error-dismiss"]')
+    expect(document.querySelector('[data-testid="profiles-qr-error"]')).toBeNull()
 
     // 5. Add Profile modal in App.vue exposes QR import actions and routes clipboard QR errors & clash:// links
     Object.defineProperty(navigator, 'clipboard', {
@@ -710,7 +723,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       raw_yaml: extraSocksYaml,
     }))
     const socksNode = store.customNodes.value.nodes[0]!
-    await click(`[data-testid="edit-custom-node-${socksNode.id}"]`)
+    await openCustomNodeMenuItem(socksNode.id, `edit-custom-node-${socksNode.id}`)
     expect(find('[data-testid="custom-node-extra-keys-hint"]').textContent).toContain('2')
 
     // Fixed proxy uses SelectField dropdown when catalog has nodes
@@ -768,7 +781,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await flushPromises()
     const listSocksNode = store.customNodes.value.nodes.find((n) => n.name === 'List-Socks')!
     const saveSpy = vi.spyOn(store, 'saveCustomNode')
-    await click(`[data-testid="edit-custom-node-${listSocksNode.id}"]`)
+    await openCustomNodeMenuItem(listSocksNode.id, `edit-custom-node-${listSocksNode.id}`)
     await setInput('[data-testid="custom-node-port"]', '1082')
     await click('[data-testid="custom-node-save"]')
     await waitDemo()
@@ -790,12 +803,12 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       raw_yaml: 'name: WG-Tunnel\ntype: wireguard\nserver: 198.51.100.9\nport: 51820\nip: 10.0.0.2/32\nprivate-key: abc\npublic-key: def',
     }))
     const wgNode = store.customNodes.value.nodes.find((n) => n.name === 'WG-Tunnel')!
-    await click(`[data-testid="edit-custom-node-${wgNode.id}"]`)
+    await openCustomNodeMenuItem(wgNode.id, `edit-custom-node-${wgNode.id}`)
     expect(document.querySelector('[data-testid="custom-node-edit-mode"]')).toBeNull()
     await click('.modal-head .icon-btn')
 
     // 4. LandingRulesModal unsaved leave guard
-    await click('[data-testid="open-landing-rules"]')
+    await openCustomNodesMoreItem('open-landing-rules')
     await click('[data-testid="landing-preset-ai"]')
     find<HTMLButtonElement>('.modal-head .icon-btn').click()
     await flushPromises()
@@ -847,8 +860,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const sortedIds = [...document.querySelectorAll<HTMLElement>('[data-custom-node]')].map((el) => el.dataset.customNode)
     expect(sortedIds).toEqual([nodeB!.id, nodeA!.id])
 
-    // Batch mode: select all & batch disable
-    await click('[data-testid="custom-batch-toggle"]')
+    // Filter bar no longer repeats the batch toggle; batch mode is entered via header overflow menu
+    expect(document.querySelector('[data-testid="custom-filter-bar"] [data-testid="custom-batch-toggle"]')).toBeNull()
+    await openCustomNodesMoreItem('custom-batch-toggle')
     await click('[data-testid="custom-batch-select-all"]')
     await click('[data-testid="custom-batch-disable"]')
     await waitDemo(200)
@@ -1108,6 +1122,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         },
       ],
     })
+    await click('[data-testid="rules-more-trigger"]')
     await click('[data-testid="rule-match-toggle"]')
     await setInput('[data-testid="rule-match-target"]', 'probe.example.com')
     find<HTMLFormElement>('[data-testid="rule-match-form"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
@@ -1242,14 +1257,15 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="profile-edit-url"]')).toBeNull()
     expect(document.activeElement).toBe(menuTrigger)
 
-    // 4. LandingRulesModal: add a custom node so the panel & rules button render, then verify discard focus return
+    // 4. LandingRulesModal: add a custom node so the panel & overflow menu render, then verify discard focus return
     await finishDemo(store.importCustomNodes('socks5://1.1.1.1:1080#Rule-Node', { kind: 'direct' }))
     await flushPromises()
-    const rulesTrigger = find<HTMLButtonElement>('[data-testid="open-landing-rules"]')
-    rulesTrigger.focus()
-    expect(document.activeElement).toBe(rulesTrigger)
-    rulesTrigger.click()
+    const rulesMoreTrigger = find<HTMLButtonElement>('[data-testid="custom-nodes-more"]')
+    rulesMoreTrigger.focus()
+    expect(document.activeElement).toBe(rulesMoreTrigger)
+    rulesMoreTrigger.click()
     await flushPromises()
+    await click('[data-testid="open-landing-rules"]')
     await click('[data-testid="landing-preset-ai"]')
     find<HTMLButtonElement>('.modal-head .icon-btn').click()
     await flushPromises()
@@ -1260,7 +1276,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="landing-rules-save"]')).not.toBeNull()
     await flushPromises()
     expect(document.querySelector('[data-testid="landing-rules-save"]')).toBeNull()
-    expect(document.activeElement).toBe(rulesTrigger)
+    expect(document.activeElement).toBe(rulesMoreTrigger)
   })
 
   it('T6: preserves clean root indentation when switching a 2-space-indented Clash list snippet from YAML to Quick Form and back', async () => {
@@ -1339,7 +1355,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await flushPromises()
     const node = store.customNodes.value.nodes[0]!
     const saveSpy = vi.spyOn(store, 'saveCustomNode')
-    await click(`[data-testid="edit-custom-node-${node.id}"]`)
+    await openCustomNodeMenuItem(node.id, `edit-custom-node-${node.id}`)
 
     expect(find<HTMLInputElement>('[data-testid="custom-node-uuid"]').value).toBe('11111111-1111-1111-1111-111111111111')
     expect(find<HTMLInputElement>('[data-testid="custom-node-sni"]').value).toBe('www.microsoft.com')
@@ -1363,7 +1379,9 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const { store } = await setupProfiles()
     expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p2', 'p3'])
 
-    // Move p1 down via accessible button -> persisted order becomes [p2, p1, p3]
+    // Reorder buttons are tucked inside the card overflow menu instead of cluttering the header
+    expect(document.querySelector('[data-testid="move-profile-down-p1"]')).toBeNull()
+    await click('[data-menu-trigger="p1"]')
     await click('[data-testid="move-profile-down-p1"]')
     await waitDemo()
     expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p2', 'p1', 'p3'])
@@ -1398,13 +1416,14 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await waitDemo()
     expect(store.snapshot.value.profiles.map((p) => p.id)).toEqual(['p1', 'p2', 'p3'])
 
-    // Custom nodes Up/Down reordering
+    // Custom nodes Up/Down reordering via node card overflow menu
     await finishDemo(store.importCustomNodes(
       ['socks5://1.1.1.1:1080#Node-1', 'socks5://2.2.2.2:1080#Node-2'].join('\n'),
       { kind: 'direct' },
     ))
     const [n1, n2] = store.customNodes.value.nodes
-    await click(`[data-testid="move-custom-node-down-${n1!.id}"]`)
+    expect(document.querySelector(`[data-testid="move-custom-node-down-${n1!.id}"]`)).toBeNull()
+    await openCustomNodeMenuItem(n1!.id, `move-custom-node-down-${n1!.id}`)
     await waitDemo()
     expect(store.customNodes.value.nodes.map((n) => n.id)).toEqual([n2!.id, n1!.id])
   })
@@ -1412,7 +1431,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('T7: manages OverrideLibraryModal local/remote overrides, remote JS SHA-256 confirmation, and profile binding', async () => {
     const { store } = await setupProfiles()
 
-    await click('[data-testid="open-override-library"]')
+    await openProfilesMoreItem('open-override-library')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(find('[data-testid="override-library-modal"]')).toBeTruthy()
@@ -1479,11 +1498,13 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await waitDemo(100)
     expect(find('[data-testid="visual-rules-modal"]')).toBeTruthy()
 
-    // Apply LAN preset template
+    // Apply LAN preset template (on-demand presets panel)
+    await click('[data-testid="visual-rules-presets-toggle"]')
     await click('[data-testid="visual-rule-preset-lan-direct"]')
     expect(document.querySelectorAll('[data-testid^="visual-rule-row-"]').length).toBe(3)
 
     // Invalid CIDR is rejected inline without closing modal
+    await click('[data-testid="visual-rules-add-toggle"]')
     await click('[data-testid="visual-rule-type"]')
     find<HTMLElement>('[role="option"][data-option-value="IP-CIDR"]').click()
     await flushPromises()
@@ -1549,7 +1570,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }))
     expect(store.visualRules.value.rules.some((r) => r.value === 'snap-test.example')).toBe(true)
 
-    await click('[data-testid="open-snapshots"]')
+    await openProfilesMoreItem('open-snapshots')
     await vi.dynamicImportSettled()
     await waitDemo(120)
     expect(find('[data-testid="snapshots-modal"]')).toBeTruthy()
@@ -1601,20 +1622,22 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     ]))
 
     // Open VisualRulesModal while p1 is active
-    await click('[data-testid="open-visual-rules"]')
+    await openProfilesMoreItem('open-visual-rules')
     await vi.dynamicImportSettled()
     await waitDemo(100)
 
     // Inactive profile p2 rule must NOT trigger false missing-policy warning against active p1 catalog
     expect(document.querySelector('[data-testid="visual-rule-warning-1"]')).toBeNull()
 
-    // Start editing Rule B (index 1, scoped to p2), then move Rule A (index 0) down past Rule B
+    // Start editing Rule B (index 1, scoped to p2), then move Rule A (index 0) down past Rule B via row menu
     await click('[data-testid="visual-rule-edit-1"]')
+    await click('[data-testid="visual-rule-more-0"]')
     await click('[data-testid="visual-rule-down-0"]')
     await setInput('[data-testid="visual-rule-note"]', 'Rule B Updated')
     await click('[data-testid="visual-rule-add"]')
 
     // Also add a non-country GEOIP rule like CLOUDFLARE & CATEGORY-ADS
+    await click('[data-testid="visual-rules-add-toggle"]')
     await click('[data-testid="visual-rule-type"]')
     find<HTMLElement>('[role="option"][data-option-value="GEOIP"]').click()
     await flushPromises()
@@ -1694,7 +1717,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    await click('[data-testid="open-visual-rules"]')
+    await openProfilesMoreItem('open-visual-rules')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).not.toBeNull()
@@ -1704,5 +1727,204 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await flushPromises()
     await click('[data-testid="visual-rule-add"]')
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).toBeNull()
+  })
+
+  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards and propagates warning/count cues to overflow triggers', async () => {
+    const { store } = await setupProfiles()
+
+    // ProfilesView header converges to update-all + profiles-more-trigger + add-profile (no flat modal triggers)
+    const headActions = find('.page-head .head-actions')
+    expect(headActions.querySelector('[data-testid="update-all-profiles"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="profiles-more-trigger"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="add-profile"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="open-override-library"]')).toBeNull()
+    expect(headActions.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
+    expect(headActions.querySelector('[data-testid="open-snapshots"]')).toBeNull()
+    expect(headActions.querySelector('[data-testid="profiles-qr-trigger"]')).toBeNull()
+    expect(document.querySelector('form.quick-import')).toBeNull()
+
+    // Enabling a visual rule with missing policy surfaces both count badge and warning dot on profiles-more-trigger
+    await finishDemo(store.saveVisualRules([
+      {
+        id: '',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'warn-badge.example',
+        policy: 'MissingGroupWarn',
+        no_resolve: false,
+        note: '',
+      },
+    ]))
+    expect(find('[data-testid="profiles-more-badge"]').textContent?.trim()).toBe('1')
+    expect(document.querySelector('[data-testid="profiles-more-warn-dot"]')).not.toBeNull()
+
+    await click('[data-testid="profiles-more-trigger"]')
+    const visualItem = find('[data-testid="open-visual-rules"]')
+    expect(visualItem.classList.contains('warn')).toBe(true)
+    expect(visualItem.textContent).toContain('1')
+    expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
+    expect(document.querySelector('[data-menu-item="image"]')).not.toBeNull()
+    // Close menu
+    await click('[data-testid="profiles-more-trigger"]')
+
+    // Whole-page YAML file drop still imports a local profile cleanly without form.quick-import
+    const beforeCount = store.snapshot.value.profiles.length
+    const yamlFile = new File(['proxies: []\nrules: []\n'], 'dropped-direct.yaml', { type: 'text/yaml' })
+    const dropEvt = new Event('drop', { bubbles: true, cancelable: true })
+    Object.defineProperty(dropEvt, 'dataTransfer', {
+      value: { types: ['Files'], files: [yamlFile], getData: () => '' },
+    })
+    find('.page.profiles').dispatchEvent(dropEvt)
+    await waitDemo(200)
+    expect(store.snapshot.value.profiles.length).toBe(beforeCount + 1)
+
+    // CustomNodesPanel header & card convergence with active landing rules badge on overflow trigger
+    await finishDemo(store.importCustomNodes('socks5://1.2.3.4:1080#Compact-Node', { kind: 'direct' }))
+    const node = store.customNodes.value.nodes[0]!
+    await finishDemo(store.saveLandingRules(true, [
+      { id: '', enabled: true, rule: { kind: 'domain', pattern: 'ai.example' }, target: { kind: 'custom_node', id: node.id } },
+    ]))
+
+    const customHero = find('.custom-hero-actions')
+    expect(customHero.querySelector('[data-testid="test-all-custom-nodes"]')).not.toBeNull()
+    expect(customHero.querySelector('[data-testid="open-custom-import"]')).not.toBeNull()
+    expect(customHero.querySelector('[data-testid="custom-nodes-more"]')).not.toBeNull()
+    expect(customHero.querySelector('[data-testid="open-custom-add"]')).toBeNull()
+    expect(customHero.querySelector('[data-testid="open-landing-rules"]')).toBeNull()
+    expect(find('[data-testid="custom-nodes-more-badge"]').textContent?.trim()).toBe('1')
+
+    const cardActions = find(`[data-custom-node="${node.id}"] .custom-node-actions`)
+    expect(cardActions.querySelector(`[data-testid="toggle-custom-node-${node.id}"]`)).not.toBeNull()
+    expect(cardActions.querySelector(`[data-testid="test-custom-node-${node.id}"]`)).not.toBeNull()
+    expect(cardActions.querySelector(`[data-testid="custom-node-more-${node.id}"]`)).not.toBeNull()
+    expect(cardActions.querySelector(`[data-testid="edit-custom-node-${node.id}"]`)).toBeNull()
+    expect(cardActions.querySelector(`[data-testid="share-custom-node-${node.id}"]`)).toBeNull()
+    expect(cardActions.querySelector(`[data-testid="delete-custom-node-${node.id}"]`)).toBeNull()
+  })
+
+  it('T3: streamlines ProxiesView desktop & compact headers/toolbar and routes view/retest/expand/smart actions through proxies-more-trigger', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await finishDemo(store.start())
+    await Promise.all([store.connect(), waitDemo(700)])
+
+    const mountProxies = async (compact = false) => {
+      const Harness = defineComponent({
+        setup() {
+          provide(STORE, store)
+          return () => h(ProxiesView, { compact })
+        },
+      })
+      const wrapper = mount(Harness, { attachTo: document.body })
+      await flushPromises()
+      return wrapper
+    }
+
+    // Seed a timed-out proxy node (excluding nested group names and built-in policies) so retest-failed & hide-failed appear
+    const groupNames = new Set(store.snapshot.value.node_catalog.map((g) => g.name))
+    const firstManual = store.snapshot.value.node_catalog.find((g) => g.kind === 'manual' && !g.hidden)!
+    const failedNodeName = firstManual.nodes.find(
+      (n) => !n.selected && !groupNames.has(n.name) && n.name !== 'DIRECT' && n.name !== 'REJECT',
+    )!.name
+    store.testResults.value = {
+      ...store.testResults.value,
+      [failedNodeName]: { delay: null, failed: true },
+    }
+
+    const desktopWrap = await mountProxies(false)
+    cleanups.push(() => {
+      desktopWrap.unmount()
+      store.stop()
+    })
+
+    // Desktop header has mode segmented + test-all + proxies-more-trigger (no flat retest-failed or view buttons)
+    const headActions = find('.page.proxies .head-actions')
+    expect(headActions.querySelector('[data-testid="test-all"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="proxies-more-trigger"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="retest-failed"]')).toBeNull()
+    expect(find('[data-testid="proxies-more-failed-badge"]').textContent?.trim()).toBe('1')
+
+    // Toolbar stays compact single-row with search + filter drawer toggle + locate button; sort & hide-failed fold into drawer
+    const toolbar = find('[data-testid="proxy-toolbar"]')
+    expect(toolbar.querySelector('[data-testid="node-search"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="toggle-proxy-filters"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="locate-active-node"]')).not.toBeNull()
+    expect(toolbar.querySelector('[data-testid="node-view"]')).toBeNull()
+    expect(toolbar.querySelector('[data-testid="toggle-all"]')).toBeNull()
+    expect(toolbar.querySelector('[data-testid="hide-failed-nodes"]')).toBeNull()
+
+    // Open desktop filter drawer -> sort segmented and hide-failed live inside; toggling hide-failed shows summary pill when closed
+    await click('[data-testid="toggle-proxy-filters"]')
+    expect(find('[data-testid="proxy-sort"]')).toBeTruthy()
+    await click('[data-testid="hide-failed-nodes"]')
+    await click('[data-testid="close-proxy-filters"]')
+    expect(find('[data-testid="active-hide-failed-pill"]')).toBeTruthy()
+    await click('[data-testid="active-hide-failed-pill"]')
+    expect(document.querySelector('[data-testid="active-hide-failed-pill"]')).toBeNull()
+
+    // Open proxies-more-trigger menu -> view switch, expand/collapse all, and retest-failed all work
+    const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
+    await click('[data-testid="proxies-more-trigger"]')
+    expect(find('[data-testid="node-view-card"]').getAttribute('aria-checked')).toBe('true')
+    await click('[data-testid="node-view-list"]')
+    await click('[data-testid="proxies-more-trigger"]')
+    expect(find('[data-testid="node-view-list"]').getAttribute('aria-checked')).toBe('true')
+    await click('[data-testid="toggle-all"]')
+    await click('[data-testid="proxies-more-trigger"]')
+    await click('[data-testid="retest-failed"]')
+    expect(retestSpy).toHaveBeenCalledTimes(1)
+    retestSpy.mockRestore()
+
+    // While testing is active, test-all switches to cancel-node-test in the header
+    store.activeTest.value = { kind: 'all' }
+    await flushPromises()
+    expect(headActions.querySelector('[data-testid="cancel-node-test"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="test-all"]')).toBeNull()
+    store.activeTest.value = null
+    await flushPromises()
+    expect(headActions.querySelector('[data-testid="test-all"]')).not.toBeNull()
+
+    // With a Rust Smart group, clear-smart-history lives inside proxies-more-trigger instead of cluttering the header
+    const clearSmartSpy = vi.spyOn(store, 'clearSmartHistory').mockResolvedValue(undefined)
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      running_engine: 'rust',
+      node_catalog: [
+        ...store.snapshot.value.node_catalog,
+        {
+          name: '智能选路',
+          kind: 'auto',
+          group_type: 'smart',
+          now: failedNodeName,
+          fixed: null,
+          pinnable: false,
+          sort: 'default',
+          icon: null,
+          hidden: false,
+          nodes: [{ name: failedNodeName, node_type: 'trojan', delay_ms: 42, failed: false, selected: true, tags: [] }],
+        },
+      ],
+    }
+    await flushPromises()
+    expect(headActions.querySelector('[data-testid="clear-smart-history"]')).toBeNull()
+    await click('[data-testid="proxies-more-trigger"]')
+    await click('[data-testid="clear-smart-history"]')
+    expect(clearSmartSpy).toHaveBeenCalledTimes(1)
+    clearSmartSpy.mockRestore()
+    desktopWrap.unmount()
+
+    // Compact mode: proxies-more-trigger exposes toggle-dense & toggle-all; toolbar exposes toggle-options & locate-active-node
+    const compactWrap = await mountProxies(true)
+    cleanups.push(() => compactWrap.unmount())
+    expect(find('[data-testid="toggle-options"]')).toBeTruthy()
+    expect(find('[data-testid="locate-active-node"]')).toBeTruthy()
+    await click('[data-testid="proxies-more-trigger"]')
+    expect(find('[data-testid="toggle-dense"]')).toBeTruthy()
+    expect(find('[data-testid="toggle-all"]')).toBeTruthy()
+    await click('[data-testid="toggle-dense"]')
+    await click('[data-testid="proxies-more-trigger"]')
+    expect(find('[data-testid="toggle-dense"]').getAttribute('aria-checked')).toBe('true')
   })
 })
