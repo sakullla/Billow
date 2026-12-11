@@ -13,9 +13,9 @@
 //! - Dual-edition isolation: Mihomo and Billow Rust use distinct SCM service
 //!   names, pipe names, and `%ProgramData%` directories.
 //! - Anti-update-lock copy: install copies the executable (and for Rust
-//!   edition, `runtime/billow-kernel.exe`) into an admin-ACL directory under
-//!   `%ProgramData%\Billow[\-Rust]\service\` and writes `policy.json` +
-//!   `version.txt`.
+//!   edition, `runtime/billow-kernel.exe` + `runtime/wintun.dll`) into an
+//!   admin-ACL directory under `%ProgramData%\Billow[\-Rust]\service\` and
+//!   writes `policy.json` + `version.txt`.
 //! - Strict anchored whitelist validation: every path is checked across all
 //!   ancestors for symlinks/reparse points and anchored to trusted roots in
 //!   `policy.json`.
@@ -23,6 +23,7 @@
 #![allow(dead_code)]
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,6 +98,12 @@ impl EditionConfig {
         self.install_dir(program_data)
             .join("runtime")
             .join("billow-kernel.exe")
+    }
+
+    pub fn pinned_rust_wintun_path(&self, program_data: &Path) -> PathBuf {
+        self.install_dir(program_data)
+            .join("runtime")
+            .join("wintun.dll")
     }
 }
 
@@ -217,8 +224,34 @@ pub struct ValidatedLaunch {
     pub tun: bool,
 }
 
+pub fn expected_version_for_edition(edition: Engine) -> &'static str {
+    match edition {
+        Engine::Mihomo => env!("CARGO_PKG_VERSION"),
+        Engine::Rust => {
+            static RUST_VERSION: OnceLock<String> = OnceLock::new();
+            RUST_VERSION
+                .get_or_init(|| {
+                    serde_json::from_str::<serde_json::Value>(include_str!(
+                        "../tauri.rust.mobile.conf.json"
+                    ))
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("version")
+                            .and_then(|ver| ver.as_str())
+                            .map(str::trim)
+                            .filter(|ver| !ver.is_empty())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+                })
+                .as_str()
+        }
+    }
+}
+
 pub fn expected_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    expected_version_for_edition(EditionConfig::current().edition)
 }
 
 /// Pure status classifier shared by production status queries and unit tests.
@@ -332,6 +365,115 @@ pub fn has_reparse_or_symlink(path: &Path) -> Result<bool, String> {
         current = candidate.parent();
     }
     Ok(false)
+}
+
+/// Copies `billow-kernel.exe` and its companion `wintun.dll` into the admin-ACL
+/// `%ProgramData%\Billow-Rust\service\runtime\` directory so the kernel can load
+/// `wintun.dll` from its own directory after reboots and independent of the
+/// user's installation folder.
+pub fn stage_rust_runtime(
+    source_kernel: &Path,
+    client_exe: &Path,
+    pinned_kernel: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    if has_reparse_or_symlink(source_kernel).map_err(std::io::Error::other)? {
+        return Err(std::io::Error::other("Billow Rust 内核路径包含非法重解析点"));
+    }
+    let canonical_src = source_kernel.canonicalize()?;
+    let wintun_src = canonical_src
+        .parent()
+        .map(|dir| dir.join("wintun.dll"))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            client_exe
+                .parent()
+                .map(|dir| dir.join("wintun.dll"))
+                .filter(|path| path.is_file())
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "未找到 wintun.dll，无法安装 Billow Rust 后台服务",
+            )
+        })?;
+    if has_reparse_or_symlink(&wintun_src).map_err(std::io::Error::other)? {
+        return Err(std::io::Error::other("wintun.dll 路径包含非法重解析点"));
+    }
+    let canonical_wintun_src = wintun_src.canonicalize()?;
+
+    let runtime_dir = pinned_kernel
+        .parent()
+        .ok_or_else(|| std::io::Error::other("受信任 Billow Rust 运行时目录无效"))?;
+    std::fs::create_dir_all(runtime_dir)?;
+    if has_reparse_or_symlink(pinned_kernel).map_err(std::io::Error::other)? {
+        return Err(std::io::Error::other(
+            "受信任 Billow Rust 内核副本路径包含非法重解析点",
+        ));
+    }
+    if !pinned_kernel.exists()
+        || !paths_equal(
+            &canonical_src,
+            &pinned_kernel.canonicalize().unwrap_or_default(),
+        )
+    {
+        std::fs::copy(&canonical_src, pinned_kernel)?;
+    }
+
+    let pinned_wintun = runtime_dir.join("wintun.dll");
+    if has_reparse_or_symlink(&pinned_wintun).map_err(std::io::Error::other)? {
+        return Err(std::io::Error::other(
+            "受信任 wintun.dll 副本路径包含非法重解析点",
+        ));
+    }
+    if !pinned_wintun.exists()
+        || !paths_equal(
+            &canonical_wintun_src,
+            &pinned_wintun.canonicalize().unwrap_or_default(),
+        )
+    {
+        std::fs::copy(&canonical_wintun_src, &pinned_wintun)?;
+    }
+
+    let pinned_canonical = pinned_kernel
+        .canonicalize()
+        .unwrap_or_else(|_| pinned_kernel.to_path_buf());
+    Ok((pinned_canonical, canonical_src))
+}
+
+/// Verifies that the admin-ACL pinned Rust runtime directory contains both
+/// `billow-kernel.exe` and its companion `wintun.dll` without symlinks or
+/// Windows reparse points.
+pub fn validate_pinned_rust_runtime(policy: &TrustedServicePolicy) -> Result<(), String> {
+    if policy.edition != Engine::Rust.as_str() {
+        return Ok(());
+    }
+    let Some(ref pinned_exe) = policy.rust_kernel_exe else {
+        return Err("后台服务未配置受信任 Billow Rust 内核副本，请修复后台服务".to_string());
+    };
+    if has_reparse_or_symlink(pinned_exe)? {
+        return Err("受信任 Billow Rust 内核副本包含非法重解析点".to_string());
+    }
+    let pinned_canonical = pinned_exe
+        .canonicalize()
+        .map_err(|_| "受信任 Billow Rust 内核副本不存在，请修复后台服务".to_string())?;
+    let pinned_meta = std::fs::symlink_metadata(&pinned_canonical)
+        .map_err(|_| "受信任 Billow Rust 内核副本不存在，请修复后台服务".to_string())?;
+    if !pinned_meta.file_type().is_file() {
+        return Err("受信任 Billow Rust 内核副本无效，请修复后台服务".to_string());
+    }
+    let pinned_wintun = pinned_canonical
+        .parent()
+        .ok_or_else(|| "受信任 Billow Rust 运行时目录无效，请修复后台服务".to_string())?
+        .join("wintun.dll");
+    if has_reparse_or_symlink(&pinned_wintun)? {
+        return Err("受信任 wintun.dll 副本包含非法重解析点".to_string());
+    }
+    let wintun_meta = std::fs::symlink_metadata(&pinned_wintun)
+        .map_err(|_| "受信任 Billow Rust 运行时缺少 wintun.dll，请修复后台服务".to_string())?;
+    if !wintun_meta.file_type().is_file() {
+        return Err("受信任 wintun.dll 副本无效，请修复后台服务".to_string());
+    }
+    Ok(())
 }
 
 /// Verifies that the connecting IPC client process executable matches the
@@ -486,6 +628,9 @@ pub fn validate_launch_paths_with_policy(
             if !matches_pinned && !matches_source {
                 return Err("拒绝启动非白名单 Billow Rust 内核文件".to_string());
             }
+            if tun {
+                validate_pinned_rust_runtime(policy)?;
+            }
             // Always launch the admin-ACL pinned copy in %ProgramData% so an unprivileged
             // user cannot swap the binary inside a per-user install folder.
             pinned_canonical
@@ -581,8 +726,8 @@ mod platform {
         FLAG_UNINSTALL, MAX_IPC_LINE_BYTES, ServiceInstallContext, ServiceRequest, ServiceResponse,
         ServiceState, TrustedServicePolicy, ValidatedLaunch, WinServiceStatus,
         classify_service_state, decode_request_line, encode_response_line, expected_version,
-        has_reparse_or_symlink, paths_equal, validate_launch_paths_with_policy,
-        verify_client_image_path,
+        has_reparse_or_symlink, paths_equal, stage_rust_runtime,
+        validate_launch_paths_with_policy, validate_pinned_rust_runtime, verify_client_image_path,
     };
     use crate::engine::Engine;
     use crate::i18n::{self, Key};
@@ -1930,7 +2075,7 @@ mod platform {
             std::fs::copy(&current_exe, &target_exe)?;
         }
 
-        // For Rust edition, copy billow-kernel.exe into the admin-ACL service directory.
+        // For Rust edition, copy billow-kernel.exe and wintun.dll into the admin-ACL service directory.
         let (rust_kernel_exe, rust_kernel_source) = if cfg.edition == Engine::Rust {
             let src = ctx.rust_kernel_source.or_else(|| {
                 allowed_client_exe
@@ -1938,22 +2083,16 @@ mod platform {
                     .map(|p| p.join("runtime").join("billow-kernel.exe"))
                     .filter(|p| p.is_file())
             });
-            if let Some(source) = src {
-                if has_reparse_or_symlink(&source).map_err(io::Error::other)? {
-                    return Err(io::Error::other("Billow Rust 内核路径包含非法重解析点"));
-                }
-                let canonical_src = source.canonicalize()?;
-                let pinned = cfg.pinned_rust_kernel_path(&program_data);
-                if let Some(parent) = pinned.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if canonical_src != pinned.canonicalize().unwrap_or_default() {
-                    std::fs::copy(&canonical_src, &pinned)?;
-                }
-                (Some(pinned.canonicalize().unwrap_or(pinned)), Some(canonical_src))
-            } else {
-                (None, None)
-            }
+            let Some(source) = src else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "未找到 Billow Rust 内核文件，无法安装后台服务",
+                ));
+            };
+            let pinned = cfg.pinned_rust_kernel_path(&program_data);
+            let (pinned_exe, canonical_src) =
+                stage_rust_runtime(&source, &allowed_client_exe, &pinned)?;
+            (Some(pinned_exe), Some(canonical_src))
         } else {
             (None, None)
         };
@@ -2264,12 +2403,22 @@ mod platform {
         let bin_matches = bin_path
             .as_deref()
             .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected_cmd.trim()));
-        let policy_valid = match load_policy(&cfg) {
-            Ok(policy) => std::env::current_exe()
-                .ok()
-                .and_then(|p| p.canonicalize().ok())
-                .is_some_and(|exe| paths_equal(&exe, &policy.allowed_client_exe)),
-            Err(_) => false,
+        let (policy_valid, policy_err) = match load_policy(&cfg) {
+            Ok(policy) => {
+                let client_ok = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|exe| paths_equal(&exe, &policy.allowed_client_exe));
+                if !client_ok {
+                    (false, None)
+                } else {
+                    match validate_pinned_rust_runtime(&policy) {
+                        Ok(()) => (true, None),
+                        Err(err) => (false, Some(err)),
+                    }
+                }
+            }
+            Err(_) => (false, None),
         };
         let marker_version = std::fs::read_to_string(cfg.version_marker_path(&program_data))
             .ok()
@@ -2304,7 +2453,7 @@ mod platform {
             installed_version,
             expected_version: expected_version().to_string(),
             active_kernel_pid: active_pid,
-            detail: ping_err,
+            detail: ping_err.or(policy_err),
         }
     }
 
@@ -2428,6 +2577,8 @@ mod platform {
                             expected_version()
                         ));
                     }
+                    let policy = load_policy(&cfg)?;
+                    validate_pinned_rust_runtime(&policy)?;
                     let cancel_event = create_manual_event().map_err(|e| e.to_string())?;
                     Ok(Self {
                         pipe: Some(pipe),
@@ -2602,6 +2753,68 @@ mod tests {
             rust.pinned_rust_kernel_path(root),
             PathBuf::from("/ProgramData/Billow-Rust/service/runtime/billow-kernel.exe")
         );
+        assert_eq!(
+            rust.pinned_rust_wintun_path(root),
+            PathBuf::from("/ProgramData/Billow-Rust/service/runtime/wintun.dll")
+        );
+    }
+
+    #[test]
+    fn expected_version_tracks_each_edition() {
+        assert_eq!(
+            expected_version_for_edition(Engine::Mihomo),
+            env!("CARGO_PKG_VERSION")
+        );
+        let rust_manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.rust.mobile.conf.json")).unwrap();
+        assert_eq!(
+            expected_version_for_edition(Engine::Rust),
+            rust_manifest["version"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn stage_rust_runtime_copies_kernel_and_wintun_dll() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let app_dir = root.join("app");
+        let app_runtime = app_dir.join("runtime");
+        std::fs::create_dir_all(&app_runtime).unwrap();
+
+        let client_exe = app_dir.join("billow-rust.exe");
+        let source_kernel = app_runtime.join("billow-kernel.exe");
+        let runtime_wintun = app_runtime.join("wintun.dll");
+        let app_wintun = app_dir.join("wintun.dll");
+        std::fs::write(&client_exe, b"client").unwrap();
+        std::fs::write(&source_kernel, b"kernel-bin").unwrap();
+        std::fs::write(&runtime_wintun, b"wintun-from-runtime").unwrap();
+        std::fs::write(&app_wintun, b"wintun-from-app").unwrap();
+
+        let cfg = EditionConfig::for_engine(Engine::Rust);
+        let program_data = root.join("programdata");
+        let pinned_kernel = cfg.pinned_rust_kernel_path(&program_data);
+        let pinned_wintun = cfg.pinned_rust_wintun_path(&program_data);
+
+        // Primary path: uses wintun.dll next to billow-kernel.exe.
+        let (staged_kernel, staged_source) =
+            stage_rust_runtime(&source_kernel, &client_exe, &pinned_kernel).unwrap();
+        assert_eq!(staged_kernel, pinned_kernel.canonicalize().unwrap());
+        assert_eq!(staged_source, source_kernel.canonicalize().unwrap());
+        assert_eq!(std::fs::read(&pinned_kernel).unwrap(), b"kernel-bin");
+        assert_eq!(
+            std::fs::read(&pinned_wintun).unwrap(),
+            b"wintun-from-runtime"
+        );
+
+        // Fallback path: uses wintun.dll next to the client executable when runtime/wintun.dll is absent.
+        std::fs::remove_file(&runtime_wintun).unwrap();
+        stage_rust_runtime(&source_kernel, &client_exe, &pinned_kernel).unwrap();
+        assert_eq!(std::fs::read(&pinned_wintun).unwrap(), b"wintun-from-app");
+
+        // Error path: fails explicitly if wintun.dll is missing in both locations.
+        std::fs::remove_file(&app_wintun).unwrap();
+        let err = stage_rust_runtime(&source_kernel, &client_exe, &pinned_kernel).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -2700,6 +2913,7 @@ mod tests {
         let mihomo_exe = mihomo_dir.join("core.exe");
         let fake_mihomo_exe = untrusted_mihomo.join("core.exe");
         let pinned_rust_exe = pinned_rust_dir.join("billow-kernel.exe");
+        let pinned_rust_wintun = pinned_rust_dir.join("wintun.dll");
         let app_rust_exe = app_rust_dir.join("billow-kernel.exe");
         let fake_rust_exe = untrusted_rust_dir.join("billow-kernel.exe");
         let cfg_yaml = profiles_dir.join("runtime-1.yaml");
@@ -2712,6 +2926,7 @@ mod tests {
             &mihomo_exe,
             &fake_mihomo_exe,
             &pinned_rust_exe,
+            &pinned_rust_wintun,
             &app_rust_exe,
             &fake_rust_exe,
             &cfg_yaml,
@@ -2770,6 +2985,7 @@ mod tests {
         );
 
         // Legitimate Rust launch resolves to the admin-ACL pinned copy in ProgramData.
+        assert!(validate_pinned_rust_runtime(&rust_policy).is_ok());
         let ok_r = validate_launch_paths_with_policy(
             &app_rust_exe,
             &home_dir,
@@ -2780,6 +2996,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_r.kernel, pinned_rust_exe);
+
+        // Missing wintun.dll next to the pinned Rust kernel fails runtime validation and TUN launch.
+        std::fs::remove_file(&pinned_rust_wintun).unwrap();
+        assert!(validate_pinned_rust_runtime(&rust_policy).is_err());
+        assert!(
+            validate_launch_paths_with_policy(
+                &app_rust_exe,
+                &home_dir,
+                &cfg_yaml,
+                "rust",
+                true,
+                &rust_policy,
+            )
+            .is_err()
+        );
+        std::fs::write(&pinned_rust_wintun, b"data").unwrap();
+        assert!(validate_pinned_rust_runtime(&rust_policy).is_ok());
 
         // Spoofed %TEMP%/runtime/billow-kernel.exe is REJECTED.
         assert!(
