@@ -1990,7 +1990,10 @@ impl ProcessRuntime {
             self.last_requested_yaml = None;
             self.started = None;
             if let Some(endpoint) = &endpoint {
-                if traffic.is_none() {
+                // macOS keeps the controller stream even with provider counters:
+                // it is the only per-second source for the menu bar speed while
+                // provider counters are read only on snapshot polls.
+                if traffic.is_none() || cfg!(target_os = "macos") {
                     self.traffic_watch = Some(watch_traffic(endpoint.clone(), TrafficCadence::Live, None));
                 }
                 self.controller_logs = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_controller_logs));
@@ -2014,7 +2017,10 @@ impl ProcessRuntime {
         self.launched_engine = engine;
         self.launched_version = live.filter(|row| row.details_available).and_then(|row| row.engine_version.clone());
         if let Some((started_at, source, totals)) = traffic {
-            self.traffic_watch = None;
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.traffic_watch = None;
+            }
             self.packet_traffic.sample(Instant::now(), started_at, source, totals);
         }
         self.packet_tunnel_attached = engine.is_some();
@@ -12407,6 +12413,33 @@ proxy-groups:
         assert_eq!(book.snapshot().download_total, None);
         book.sync_packet_tunnel(&mut runtime, Some(&live));
         assert_eq!(book.snapshot().download, None);
+    }
+
+    /// The macOS menu bar speed only updates from the controller stream, so
+    /// provider counters must not stop it (iOS still drops it to save power).
+    #[test]
+    fn packet_counters_keep_the_controller_traffic_stream_only_on_macos() {
+        use crate::ios_vpn::IosEngineState;
+
+        let root = temp_dir("packet-traffic-stream");
+        let dir = root.0.join("active-config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.rust.yaml"), "secret: s\n").unwrap();
+        let mut book = ProfileBook::open(&root.0);
+        let mut runtime = ProcessRuntime::new(&root.0);
+        let live: IosEngineState = serde_json::from_value(serde_json::json!({
+            "engine": "rust", "installed": true, "connected": true, "detailsAvailable": true,
+            "resourceDir": dir, "startedAtMs": now_ms(), "controllerPort": 9,
+            "uploadTotal": 100, "downloadTotal": 200
+        }))
+        .unwrap();
+
+        tauri::async_runtime::block_on(async {
+            book.sync_packet_tunnel(&mut runtime, Some(&live));
+            book.sync_packet_tunnel(&mut runtime, Some(&live));
+        });
+        assert!(runtime.packet_traffic.totals.is_some());
+        assert_eq!(runtime.traffic_watch.is_some(), cfg!(target_os = "macos"));
     }
 
     #[test]
