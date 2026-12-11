@@ -1189,20 +1189,39 @@ function onProxiesMoreSelect(item: MenuItem) {
 }
 
 const groupPillsEl = ref<HTMLElement | null>(null)
-const draggingPills = ref(false)
+/** The horizontal chip row (group jump bar, tag or region filters) being mouse-dragged. */
+const draggingRow = ref<HTMLElement | null>(null)
 let pillsDragCleanup: (() => void) | null = null
-let suppressNextPillClick = false
-let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
+let clickSuppressCleanup: (() => void) | null = null
 
 function stopPillsDrag() {
   pillsDragCleanup?.()
   pillsDragCleanup = null
-  draggingPills.value = false
+  draggingRow.value = null
 }
 
+/** Swallows the click the browser fires right after a drag ends on a chip. */
+function suppressClickAfterDrag(row: HTMLElement) {
+  clickSuppressCleanup?.()
+  const onClick = (event: MouseEvent) => {
+    if (!(event.target instanceof Node) || !row.contains(event.target)) return
+    event.preventDefault()
+    event.stopPropagation()
+    clickSuppressCleanup?.()
+  }
+  const timer = setTimeout(() => clickSuppressCleanup?.(), 0)
+  window.addEventListener('click', onClick, true)
+  clickSuppressCleanup = () => {
+    clearTimeout(timer)
+    window.removeEventListener('click', onClick, true)
+    clickSuppressCleanup = null
+  }
+}
+
+/** Left-button drag scrolls any overflowing horizontal chip row. */
 function onPillsMouseDown(event: MouseEvent) {
   if (event.button !== 0) return
-  const el = groupPillsEl.value
+  const el = event.currentTarget as HTMLElement | null
   if (!el || el.scrollWidth <= el.clientWidth) return
   stopPillsDrag()
   const startX = event.clientX
@@ -1213,24 +1232,18 @@ function onPillsMouseDown(event: MouseEvent) {
     const dx = moveEvent.clientX - startX
     if (!moved && Math.abs(dx) >= 4) {
       moved = true
-      draggingPills.value = true
+      draggingRow.value = el
     }
     if (moved) {
       el.scrollLeft = startScrollLeft - dx
       moveEvent.preventDefault()
+      updateScrollFade(el)
     }
   }
 
   const onUp = () => {
     stopPillsDrag()
-    if (moved) {
-      suppressNextPillClick = true
-      if (suppressClickTimer) clearTimeout(suppressClickTimer)
-      suppressClickTimer = setTimeout(() => {
-        suppressNextPillClick = false
-        suppressClickTimer = null
-      }, 0)
-    }
+    if (moved) suppressClickAfterDrag(el)
   }
 
   window.addEventListener('mousemove', onMove)
@@ -1239,17 +1252,6 @@ function onPillsMouseDown(event: MouseEvent) {
     window.removeEventListener('mousemove', onMove)
     window.removeEventListener('mouseup', onUp)
   }
-}
-
-function onPillsClickCapture(event: MouseEvent) {
-  if (!suppressNextPillClick) return
-  suppressNextPillClick = false
-  if (suppressClickTimer) {
-    clearTimeout(suppressClickTimer)
-    suppressClickTimer = null
-  }
-  event.preventDefault()
-  event.stopPropagation()
 }
 
 function onHorizontalWheel(event: WheelEvent) {
@@ -1310,10 +1312,7 @@ function onPillsWheel(event: WheelEvent) {
 
 onBeforeUnmount(() => {
   stopPillsDrag()
-  if (suppressClickTimer) {
-    clearTimeout(suppressClickTimer)
-    suppressClickTimer = null
-  }
+  clickSuppressCleanup?.()
 })
 </script>
 
@@ -1602,9 +1601,11 @@ onBeforeUnmount(() => {
           <div
             ref="quickFiltersEl"
             class="proxy-quick-filters"
+            :class="{ dragging: draggingRow !== null && draggingRow === quickFiltersEl }"
             role="group"
             :aria-label="tr('筛选')"
             data-testid="proxy-quick-filters"
+            @mousedown="onPillsMouseDown"
             @wheel="onHorizontalWheel"
             @scroll.passive="onHorizontalScroll"
           >
@@ -1666,9 +1667,11 @@ onBeforeUnmount(() => {
           <div
             ref="regionFiltersEl"
             class="proxy-quick-filters proxy-region-filters"
+            :class="{ dragging: draggingRow !== null && draggingRow === regionFiltersEl }"
             role="group"
             :aria-label="tr('按地区筛选')"
             data-testid="proxy-region-filters"
+            @mousedown="onPillsMouseDown"
             @wheel="onHorizontalWheel"
             @scroll.passive="onHorizontalScroll"
           >
@@ -1705,11 +1708,10 @@ onBeforeUnmount(() => {
         <nav
           ref="groupPillsEl"
           class="group-pills"
-          :class="{ dragging: draggingPills }"
+          :class="{ dragging: draggingRow !== null && draggingRow === groupPillsEl }"
           :aria-label="tr('代理组快速跳转')"
           data-testid="group-jump-bar"
           @mousedown="onPillsMouseDown"
-          @click.capture="onPillsClickCapture"
           @wheel="onPillsWheel"
           @scroll.passive="onHorizontalScroll"
         >
@@ -2257,6 +2259,14 @@ onBeforeUnmount(() => {
 
 .proxy-quick-filters::-webkit-scrollbar {
   display: none;
+}
+
+.proxy-quick-filters.dragging,
+.group-pills.dragging,
+.proxy-quick-filters.dragging *,
+.group-pills.dragging * {
+  cursor: grabbing;
+  user-select: none;
 }
 
 .proxy-group-nav-row .group-pills {

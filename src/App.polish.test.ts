@@ -1586,6 +1586,29 @@ describe('UI/UX polish', () => {
       expect(wheelEv.defaultPrevented).toBe(true)
       expect(el.scrollLeft).toBe(180)
 
+      // Tag and region filter rows also scroll by left-mouse drag and swallow the drag's click
+      for (const testid of ['proxy-quick-filters', 'proxy-region-filters']) {
+        const row = wrapper.find(`[data-testid="${testid}"]`)
+        if (!row.exists()) continue
+        const rowEl = row.element as HTMLElement
+        Object.defineProperty(rowEl, 'scrollWidth', { value: 900, configurable: true })
+        Object.defineProperty(rowEl, 'clientWidth', { value: 300, configurable: true })
+        rowEl.scrollLeft = 10
+        rowEl.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: 250, bubbles: true }))
+        window.dispatchEvent(new MouseEvent('mousemove', { clientX: 150, bubbles: true }))
+        expect(rowEl.scrollLeft, testid).toBe(110)
+        await flushPromises()
+        expect(rowEl.classList.contains('dragging'), testid).toBe(true)
+        window.dispatchEvent(new MouseEvent('mouseup', { clientX: 150, bubbles: true }))
+        await flushPromises()
+        expect(rowEl.classList.contains('dragging'), testid).toBe(false)
+        const chip = row.find('button')
+        const chipClick = new MouseEvent('click', { bubbles: true, cancelable: true })
+        chip.element.dispatchEvent(chipClick)
+        expect(chipClick.defaultPrevented, testid).toBe(true)
+      }
+      expect(wrapper.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
+
       // Explicit close button inside the drawer collapses quick filters while keeping group jump visible
       await wrapper.find('[data-testid="close-proxy-filters"]').trigger('click')
       await flushPromises()
