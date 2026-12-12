@@ -1897,6 +1897,10 @@ pub const EXIT_IP_SOURCES: [ExitIpSource; 2] = [
 
 /// What the home screen shows after a lookup: the exit IP, its region and ISP,
 /// which service answered, and when the answer arrived.
+///
+/// The optional detail fields are only filled when the exit-IP details
+/// preference is on (R3); while they stay `None` they are omitted, so the
+/// serialized payload is identical to the basic lookup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ExitIp {
     pub ip: String,
@@ -1904,6 +1908,153 @@ pub struct ExitIp {
     pub isp: String,
     pub service: String,
     pub time_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asn_org: Option<String>,
+    /// `datacenter` | `residential` | `mobile` | `vpn`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip_type: Option<String>,
+    /// `low` | `medium` | `high`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    /// ISO 3166-1 alpha-2, upper case.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+}
+
+/// ipapi.is purity lookup used for the optional exit-IP details (R3).
+pub const IPAPI_IS_URL: &str = "https://api.ipapi.is/";
+
+/// Optional exit-IP details parsed from ipapi.is. Every field may be missing;
+/// a failed lookup yields the default (all `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExitIpDetails {
+    pub ip: Option<String>,
+    pub asn_org: Option<String>,
+    pub ip_type: Option<String>,
+    pub risk: Option<String>,
+    pub country_code: Option<String>,
+}
+
+fn json_bool(value: &serde_json::Value, key: &str) -> bool {
+    value.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+/// Map an ipapi.is abuser score such as `"0.0039 (Low)"` to low/medium/high.
+/// The textual label wins; otherwise the 0–1 fraction is scaled to 0–100.
+fn ipapi_risk_level(score: &str) -> Option<&'static str> {
+    let lower = score.to_ascii_lowercase();
+    if let (Some(open), Some(close)) = (lower.find('('), lower.rfind(')')) {
+        if open < close {
+            match lower[open + 1..close].trim() {
+                "very low" | "low" => return Some("low"),
+                "elevated" | "medium" | "moderate" => return Some("medium"),
+                "high" | "very high" => return Some("high"),
+                _ => {}
+            }
+        }
+    }
+    let number = lower.split_whitespace().next()?.parse::<f64>().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    // ipapi.is reports a fraction; values above 1 are already percentages.
+    let percent = if number <= 1.0 { number * 100.0 } else { number.min(100.0) };
+    Some(if percent < 1.0 {
+        "low"
+    } else if percent < 5.0 {
+        "medium"
+    } else {
+        "high"
+    })
+}
+
+/// Parse an ipapi.is response. Malformed bodies return the empty default so
+/// the caller simply leaves the detail fields blank.
+pub fn exit_ip_details_from_body(body: &str) -> ExitIpDetails {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ExitIpDetails::default();
+    };
+    if !value.is_object() {
+        return ExitIpDetails::default();
+    }
+    let company = value.get("company").cloned().unwrap_or_default();
+    let asn = value.get("asn").cloned().unwrap_or_default();
+    let location = value.get("location").cloned().unwrap_or_default();
+
+    let asn_org = json_text(&asn, "org")
+        .or_else(|| json_text(&company, "name"))
+        .map(|org| match asn.get("asn").and_then(serde_json::Value::as_u64) {
+            Some(number) if !org.to_ascii_uppercase().starts_with("AS") => format!("AS{number} {org}"),
+            _ => org,
+        });
+
+    let network_type = json_text(&company, "type").or_else(|| json_text(&asn, "type"));
+    let ip_type = if json_bool(&value, "is_mobile") {
+        Some("mobile")
+    } else if json_bool(&value, "is_vpn") || json_bool(&value, "is_proxy") || json_bool(&value, "is_tor") {
+        Some("vpn")
+    } else if json_bool(&value, "is_datacenter") {
+        Some("datacenter")
+    } else {
+        match network_type.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("hosting") => Some("datacenter"),
+            Some("isp") => Some("residential"),
+            _ => None,
+        }
+    };
+
+    let risk = if json_bool(&value, "is_tor") || json_bool(&value, "is_abuser") {
+        Some("high")
+    } else {
+        json_text(&company, "abuser_score")
+            .or_else(|| json_text(&asn, "abuser_score"))
+            .and_then(|score| ipapi_risk_level(&score))
+    };
+
+    let country_code = json_text(&location, "country_code")
+        .map(|code| code.to_ascii_uppercase())
+        .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_uppercase()));
+
+    ExitIpDetails {
+        ip: json_text(&value, "ip"),
+        asn_org,
+        ip_type: ip_type.map(str::to_string),
+        risk: risk.map(str::to_string),
+        country_code,
+    }
+}
+
+/// Copy parsed details onto an exit-IP result. Details for a different IP
+/// (for example a load-balanced egress) are discarded so the card never mixes
+/// two addresses.
+pub fn apply_exit_ip_details(exit: &mut ExitIp, details: ExitIpDetails) {
+    if details.ip.as_deref().is_some_and(|ip| ip != exit.ip) {
+        return;
+    }
+    exit.asn_org = details.asn_org;
+    exit.ip_type = details.ip_type;
+    exit.risk = details.risk;
+    exit.country_code = details.country_code;
+}
+
+/// Fetch ipapi.is through the same proxy. Any failure (timeout, rate limit,
+/// bad body) returns empty details and never turns the lookup into an error.
+pub fn query_exit_ip_details(proxy: &str, timeout: Duration) -> ExitIpDetails {
+    query_exit_ip_details_from(proxy, timeout, IPAPI_IS_URL)
+}
+
+pub fn query_exit_ip_details_from(proxy: &str, timeout: Duration, url: &str) -> ExitIpDetails {
+    let Ok(agent) = exit_ip_agent(proxy, timeout) else {
+        return ExitIpDetails::default();
+    };
+    let Ok(response) = agent.get(url).set("User-Agent", "Billow").call() else {
+        return ExitIpDetails::default();
+    };
+    let mut body = String::new();
+    if response.into_reader().take(64 * 1024).read_to_string(&mut body).is_err() {
+        return ExitIpDetails::default();
+    }
+    exit_ip_details_from_body(&body)
 }
 
 fn json_text(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -1939,7 +2090,7 @@ pub fn exit_ip_from_body(service: &str, body: &str, time_ms: u64) -> Result<Exit
             json_first(&value, &["isp", "organization", "asn_organization"]),
         )
     };
-    Ok(ExitIp { ip, region, isp, service: service.to_string(), time_ms })
+    Ok(ExitIp { ip, region, isp, service: service.to_string(), time_ms, ..Default::default() })
 }
 
 fn exit_ip_agent(proxy: &str, timeout: Duration) -> Result<ureq::Agent, String> {
@@ -3341,6 +3492,110 @@ mod tests {
         let bad = crate::i18n::tr_at(crate::i18n::Locale::ZhCn, crate::i18n::Key::ExitIpBadResponse);
         assert_eq!(exit_ip_from_body("ip.sb", "not json", 0).unwrap_err(), bad);
         assert_eq!(exit_ip_from_body("ipinfo.io", r#"{"country":"JP"}"#, 0).unwrap_err(), bad);
+    }
+
+    #[test]
+    fn exit_ip_serialization_is_unchanged_without_details() {
+        let basic = exit_ip_from_body(
+            "ip.sb",
+            r#"{"ip":"198.51.100.7","country":"Singapore","country_code":"SG","isp":"DigitalOcean"}"#,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&basic).unwrap(),
+            serde_json::json!({
+                "ip": "198.51.100.7",
+                "region": "Singapore",
+                "isp": "DigitalOcean",
+                "service": "ip.sb",
+                "time_ms": 1_700_000_000_000u64,
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&basic).unwrap(),
+            r#"{"ip":"198.51.100.7","region":"Singapore","isp":"DigitalOcean","service":"ip.sb","time_ms":1700000000000}"#
+        );
+
+        // A failed details lookup leaves the payload exactly as before.
+        let mut failed = basic.clone();
+        apply_exit_ip_details(&mut failed, exit_ip_details_from_body("rate limited"));
+        assert_eq!(serde_json::to_string(&failed).unwrap(), serde_json::to_string(&basic).unwrap());
+    }
+
+    #[test]
+    fn ipapi_is_details_fill_optional_exit_ip_fields() {
+        let body = r#"{
+            "ip": "198.51.100.7",
+            "is_datacenter": true, "is_vpn": false, "is_proxy": false, "is_tor": false,
+            "is_mobile": false, "is_abuser": false,
+            "company": {"name": "DigitalOcean, LLC", "abuser_score": "0.0039 (Low)", "type": "hosting"},
+            "asn": {"asn": 14061, "org": "DigitalOcean, LLC", "type": "hosting", "abuser_score": "0.0042 (Low)"},
+            "location": {"country": "Singapore", "country_code": "sg"}
+        }"#;
+        let details = exit_ip_details_from_body(body);
+        assert_eq!(details.asn_org.as_deref(), Some("AS14061 DigitalOcean, LLC"));
+        assert_eq!(details.ip_type.as_deref(), Some("datacenter"));
+        assert_eq!(details.risk.as_deref(), Some("low"));
+        assert_eq!(details.country_code.as_deref(), Some("SG"));
+
+        let mut exit = ExitIp { ip: "198.51.100.7".into(), region: "Singapore".into(), ..Default::default() };
+        apply_exit_ip_details(&mut exit, details.clone());
+        let value = serde_json::to_value(&exit).unwrap();
+        assert_eq!(value["asn_org"], "AS14061 DigitalOcean, LLC");
+        assert_eq!(value["ip_type"], "datacenter");
+        assert_eq!(value["risk"], "low");
+        assert_eq!(value["country_code"], "SG");
+
+        // Details for another egress address are discarded.
+        let mut other = ExitIp { ip: "203.0.113.1".into(), ..Default::default() };
+        apply_exit_ip_details(&mut other, details);
+        assert_eq!(other.asn_org, None);
+        assert_eq!(other.country_code, None);
+
+        // Flags take precedence over the network type; labels map risk.
+        let mobile = exit_ip_details_from_body(r#"{"ip":"1.1.1.1","is_mobile":true,"company":{"type":"isp","abuser_score":"0.31 (High)"}}"#);
+        assert_eq!(mobile.ip_type.as_deref(), Some("mobile"));
+        assert_eq!(mobile.risk.as_deref(), Some("high"));
+        let vpn = exit_ip_details_from_body(r#"{"is_vpn":true,"asn":{"org":"AS9 Example","abuser_score":"0.02"}}"#);
+        assert_eq!(vpn.ip_type.as_deref(), Some("vpn"));
+        assert_eq!(vpn.risk.as_deref(), Some("medium"));
+        assert_eq!(vpn.asn_org.as_deref(), Some("AS9 Example"));
+        let home = exit_ip_details_from_body(r#"{"company":{"type":"isp","abuser_score":"0.0001 (Very Low)"}}"#);
+        assert_eq!(home.ip_type.as_deref(), Some("residential"));
+        assert_eq!(home.risk.as_deref(), Some("low"));
+        let tor = exit_ip_details_from_body(r#"{"is_tor":true,"location":{"country_code":"Germany"}}"#);
+        assert_eq!(tor.risk.as_deref(), Some("high"));
+        assert_eq!(tor.country_code, None);
+
+        assert_eq!(exit_ip_details_from_body("not json"), ExitIpDetails::default());
+        assert_eq!(exit_ip_details_from_body("[]"), ExitIpDetails::default());
+    }
+
+    #[test]
+    fn ipapi_is_lookup_goes_through_the_proxy_and_fails_quietly() {
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let line = read_proxy_request(&mut first);
+            reply(&mut first, "200 OK", r#"{"ip":"203.0.113.42","is_datacenter":true,"location":{"country_code":"JP"}}"#);
+            let (mut second, _) = listener.accept().unwrap();
+            let _ = read_proxy_request(&mut second);
+            reply(&mut second, "429 Too Many Requests", "");
+            line
+        });
+        let proxy = format!("http://127.0.0.1:{port}");
+        let details = query_exit_ip_details_from(&proxy, Duration::from_secs(2), "http://api.ipapi.is.invalid/");
+        assert_eq!(details.ip_type.as_deref(), Some("datacenter"));
+        assert_eq!(details.country_code.as_deref(), Some("JP"));
+        let limited = query_exit_ip_details_from(&proxy, Duration::from_secs(2), "http://api.ipapi.is.invalid/");
+        assert_eq!(limited, ExitIpDetails::default());
+        let line = handle.join().unwrap();
+        assert!(line.starts_with("GET http://api.ipapi.is.invalid/ "), "{line}");
     }
 
     #[test]

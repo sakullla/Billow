@@ -18,6 +18,7 @@ mod nodes;
 mod override_engine;
 mod override_library;
 mod packed;
+#[allow(dead_code)] mod probe;
 mod profile;
 mod secret_store;
 mod shell;
