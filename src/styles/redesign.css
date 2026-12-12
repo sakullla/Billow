@@ -5,254 +5,7 @@
    hero cockpit, controls, proxy groups, tables, settings, and mobile dock.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-/* ───────────── 1. Tokens: light ("Mineral Paper & Calm Teal") ───────────── */
-:root {
-  --bg: #f4f6f7;
-  --chrome: #eaeeef;
-  --surface: #fcfdfd;
-  --surface-2: #f7f9f9;
-  --sunken: #eceff0;
-  --hover: rgba(24, 29, 31, 0.045);
-  --border: rgba(24, 29, 31, 0.08);
-  --border-input: rgba(24, 29, 31, 0.14);
-  --border-strong: #7a868a;
-  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.88);
-  --toggle-off: #cbd3d5;
-  --toggle-knob-off: #ffffff;
-  --toggle-knob-spinner: #465054;
-
-  --text: #181d1f;
-  --text-2: #465054;
-  --text-3: #5e686c;
-
-  /* Signature Brand Accent: Calm Mineral Teal */
-  --accent: #1f7a73;
-  --accent-hover: #196660;
-  --accent-ink: #196660;
-  --accent-soft: rgba(31, 122, 115, 0.10);
-  --accent-ring: color-mix(in srgb, var(--accent) 52%, transparent);
-  --on-accent: #ffffff;
-  --primary-fill: linear-gradient(180deg, #25877f 0%, #1f7a73 100%);
-  --primary-shadow: 0 1px 2px rgba(14, 29, 32, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.16);
-
-  /* Brand Logo Tile (Wave Mark) */
-  --brand-tile: linear-gradient(145deg, #2c9188 0%, #1f7a73 54%, #175c56 100%);
-  --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 1px 2px rgba(14, 29, 32, 0.09), 0 4px 10px -4px rgba(31, 122, 115, 0.24);
-
-  /* Distinct Semantic States (Desaturated for prolonged comfort) */
-  --good: #1f7d47;
-  --good-soft: rgba(31, 125, 71, 0.10);
-  --good-ink: #1a683b;
-  --fair: #c47a20;
-  --fair-soft: rgba(196, 122, 32, 0.12);
-  --fair-ink: #9e5f14;
-  --poor: #c93b3b;
-  --poor-soft: rgba(201, 59, 59, 0.10);
-  --poor-ink: #ab2e2e;
-  --danger-bg: #c93b3b;
-  --danger-hover: #b33232;
-  --on-poor: #ffffff;
-
-  --toast-bg: rgba(24, 29, 31, 0.94);
-  --toast-fg: #f4f6f7;
-  --toast-border: rgba(255, 255, 255, 0.10);
-  --toast-error-bg: #a83333;
-  --toast-error-fg: #ffffff;
-  --toast-error-border: rgba(255, 255, 255, 0.16);
-  --toast-error-icon: #fde2e2;
-  --on-inverse-good: #6bc492;
-  --overlay-bg: rgba(12, 18, 20, 0.44);
-  --overlay-rgb: 12, 18, 20;
-  --tint-violet: rgba(93, 99, 184, 0.11);
-  --tint-violet-ink: #4c52a3;
-  --tint-amber: rgba(196, 122, 32, 0.12);
-  --tint-amber-ink: #8f5410;
-
-  /* Telemetry Data Colors */
-  --data-down: #2378a6;
-  --data-up: #5d63b8;
-
-  --radius-xs: 6px;
-  --radius-control: 11px;
-  --radius-card: 18px;
-  --radius-panel: 22px;
-  --radius-sheet: 26px;
-
-  --page-pad: 28px;
-  --page-pad-x: 32px;
-  --card-pad: 20px;
-  --row-gap: 16px;
-
-  --text-xl: 26px;
-  --text-2xl: 30px;
-
-  --sidebar: 232px;
-
-  --hero-wash: radial-gradient(120% 100% at 0% 0%, rgba(31, 122, 115, 0.055), rgba(35, 120, 166, 0.02) 52%, transparent 82%);
-  --flow-gradient: linear-gradient(90deg, #1f7a73, #2378a6);
-
-  --shadow-sm: 0 1px 2px rgba(14, 29, 32, 0.04), 0 4px 12px -6px rgba(14, 29, 32, 0.06);
-  --shadow-md: 0 10px 26px -8px rgba(14, 29, 32, 0.11), 0 2px 6px -2px rgba(14, 29, 32, 0.045);
-  --shadow-lg: 0 24px 56px -14px rgba(14, 29, 32, 0.22), 0 4px 14px -4px rgba(14, 29, 32, 0.07);
-
-  --latency-good-bg: rgba(31, 125, 71, 0.10);
-  --latency-fair-bg: rgba(196, 122, 32, 0.12);
-  --latency-poor-bg: rgba(201, 59, 59, 0.10);
-}
-
-/* ───────────── 1b. Tokens: dark ("Calm Neutral Charcoal & Mineral Teal") ───────────── */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --bg: #151819;
-    --chrome: #101314;
-    --surface: #1c2022;
-    --surface-2: #23282b;
-    --sunken: #121516;
-    --hover: rgba(227, 231, 232, 0.055);
-    --border: rgba(227, 231, 232, 0.08);
-    --border-input: rgba(227, 231, 232, 0.14);
-    --border-strong: #626c70;
-    --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-    --toggle-off: #333a3d;
-    --toggle-knob-off: #f1f4f5;
-    --toggle-knob-spinner: #1c2022;
-
-    --text: #e3e7e8;
-    --text-2: #a7b0b3;
-    --text-3: #8b969a;
-
-    --accent: #4fb3a9;
-    --accent-hover: #64bfb6;
-    --accent-ink: #72c7be;
-    --accent-soft: rgba(79, 179, 169, 0.13);
-    --accent-ring: color-mix(in srgb, var(--accent) 52%, transparent);
-    --on-accent: #0c2220;
-    --primary-fill: linear-gradient(180deg, #5abbb1 0%, #4fb3a9 100%);
-    --primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-
-    --brand-tile: linear-gradient(145deg, #4fb3a9 0%, #2a877e 54%, #1b615b 100%);
-    --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.05), 0 4px 12px -4px rgba(0, 0, 0, 0.5);
-
-    --good: #3ba56b;
-    --good-soft: rgba(59, 165, 107, 0.13);
-    --good-ink: #6bc492;
-    --fair: #d4943a;
-    --fair-soft: rgba(212, 148, 58, 0.13);
-    --fair-ink: #e0ae63;
-    --poor: #d45d5d;
-    --poor-soft: rgba(212, 93, 93, 0.13);
-    --poor-ink: #e38282;
-    --danger-bg: #b83b3b;
-    --danger-hover: #c94444;
-    --on-poor: #ffffff;
-
-    --toast-bg: rgba(28, 32, 34, 0.96);
-    --toast-fg: #e3e7e8;
-    --toast-border: rgba(227, 231, 232, 0.12);
-    --toast-error-bg: rgba(154, 46, 46, 0.95);
-    --toast-error-fg: #ffffff;
-    --toast-error-border: rgba(227, 130, 130, 0.28);
-    --toast-error-icon: #f7c7c7;
-    --on-inverse-good: #6bc492;
-    --overlay-bg: rgba(7, 10, 12, 0.60);
-    --overlay-rgb: 7, 10, 12;
-    --tint-violet: rgba(140, 147, 214, 0.14);
-    --tint-violet-ink: #b2b7e8;
-    --tint-amber: rgba(212, 148, 58, 0.14);
-    --tint-amber-ink: #e0ae63;
-
-    --data-down: #5caad1;
-    --data-up: #8c93d6;
-
-    --segment-active-bg: #272d30;
-
-    --hero-wash: radial-gradient(120% 100% at 0% 0%, rgba(79, 179, 169, 0.075), rgba(92, 170, 209, 0.025) 52%, transparent 82%);
-    --flow-gradient: linear-gradient(90deg, #4fb3a9, #5caad1);
-
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.26), 0 4px 12px -6px rgba(0, 0, 0, 0.36);
-    --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.48);
-    --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.62);
-
-    --latency-good-bg: rgba(59, 165, 107, 0.13);
-    --latency-fair-bg: rgba(212, 148, 58, 0.13);
-    --latency-poor-bg: rgba(212, 93, 93, 0.13);
-  }
-}
-:root[data-theme='dark'] {
-  --bg: #151819;
-  --chrome: #101314;
-  --surface: #1c2022;
-  --surface-2: #23282b;
-  --sunken: #121516;
-  --hover: rgba(227, 231, 232, 0.055);
-  --border: rgba(227, 231, 232, 0.08);
-  --border-input: rgba(227, 231, 232, 0.14);
-  --border-strong: #626c70;
-  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  --toggle-off: #333a3d;
-  --toggle-knob-off: #f1f4f5;
-  --toggle-knob-spinner: #1c2022;
-
-  --text: #e3e7e8;
-  --text-2: #a7b0b3;
-  --text-3: #8b969a;
-
-  --accent: #4fb3a9;
-  --accent-hover: #64bfb6;
-  --accent-ink: #72c7be;
-  --accent-soft: rgba(79, 179, 169, 0.13);
-  --accent-ring: color-mix(in srgb, var(--accent) 52%, transparent);
-  --on-accent: #0c2220;
-  --primary-fill: linear-gradient(180deg, #5abbb1 0%, #4fb3a9 100%);
-  --primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
-
-  --brand-tile: linear-gradient(145deg, #4fb3a9 0%, #2a877e 54%, #1b615b 100%);
-  --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.05), 0 4px 12px -4px rgba(0, 0, 0, 0.5);
-
-  --good: #3ba56b;
-  --good-soft: rgba(59, 165, 107, 0.13);
-  --good-ink: #6bc492;
-  --fair: #d4943a;
-  --fair-soft: rgba(212, 148, 58, 0.13);
-  --fair-ink: #e0ae63;
-  --poor: #d45d5d;
-  --poor-soft: rgba(212, 93, 93, 0.13);
-  --poor-ink: #e38282;
-  --danger-bg: #b83b3b;
-  --danger-hover: #c94444;
-  --on-poor: #ffffff;
-
-  --toast-bg: rgba(28, 32, 34, 0.96);
-  --toast-fg: #e3e7e8;
-  --toast-border: rgba(227, 231, 232, 0.12);
-  --toast-error-bg: rgba(154, 46, 46, 0.95);
-  --toast-error-fg: #ffffff;
-  --toast-error-border: rgba(227, 130, 130, 0.28);
-  --toast-error-icon: #f7c7c7;
-  --on-inverse-good: #6bc492;
-  --overlay-bg: rgba(7, 10, 12, 0.60);
-  --overlay-rgb: 7, 10, 12;
-  --tint-violet: rgba(140, 147, 214, 0.14);
-  --tint-violet-ink: #b2b7e8;
-  --tint-amber: rgba(212, 148, 58, 0.14);
-  --tint-amber-ink: #e0ae63;
-
-  --data-down: #5caad1;
-  --data-up: #8c93d6;
-
-  --segment-active-bg: #272d30;
-
-  --hero-wash: radial-gradient(120% 100% at 0% 0%, rgba(79, 179, 169, 0.075), rgba(92, 170, 209, 0.025) 52%, transparent 82%);
-  --flow-gradient: linear-gradient(90deg, #4fb3a9, #5caad1);
-
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.26), 0 4px 12px -6px rgba(0, 0, 0, 0.36);
-  --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.48);
-  --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.62);
-
-  --latency-good-bg: rgba(59, 165, 107, 0.13);
-  --latency-fair-bg: rgba(212, 148, 58, 0.13);
-  --latency-poor-bg: rgba(212, 93, 93, 0.13);
-}
+/* Tokens live in tokens.css; this sheet holds component rules only. */
 
 /* ───────────── 2. Base ───────────── */
 body {
@@ -855,9 +608,6 @@ body {
 }
 
 /* ───────────── 10. Mobile & iOS Native Polish ───────────── */
-:root[data-ios] {
-  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', system-ui, sans-serif;
-}
 :root[data-ios],
 :root[data-ios] body {
   overscroll-behavior: none;
@@ -944,17 +694,6 @@ html.compact[data-keyboard] .modal.wide {
 }
 
 /* Native iOS typography & touch target rhythm (Apple HIG) */
-:root[data-ios-compact] {
-  --text-xs: 11.5px;
-  --text-sm: 13px;
-  --text-md: 14px;
-  --text-base: 15.5px;
-  --text-lg: 17px;
-  --text-xl: 22px;
-  --text-2xl: 28px;
-  --text-3xl: 32px;
-  --tabbar-h: 50px;
-}
 [data-ios-compact] .shell.compact {
   --card-pad: 16px;
 }
@@ -990,9 +729,6 @@ html.compact[data-keyboard] .modal.wide {
   justify-content: center;
 }
 @media (max-height: 500px) and (orientation: landscape) {
-  :root[data-ios-compact] {
-    --tabbar-h: 44px;
-  }
   [data-ios-compact] .compact .tab {
     flex-direction: row;
     gap: 6px;
@@ -1008,13 +744,6 @@ html.compact[data-keyboard] .modal.wide {
   }
 }
 
-.compact {
-  --page-pad: 14px;
-  --page-pad-x: 16px;
-  --row-gap: 14px;
-  --tabbar-h: 50px;
-  --radius-card: 16px;
-}
 .compact .page-head h1 {
   font-size: 28px;
   font-weight: 760;

@@ -49,6 +49,7 @@ provide(STORE, store)
 const DnsQueryDialog = defineAsyncComponent(() => import('./components/DnsQueryDialog.vue'))
 const TrafficStatsDialog = defineAsyncComponent(() => import('./components/TrafficStatsDialog.vue'))
 const NetworkCheckDialog = defineAsyncComponent(() => import('./components/NetworkCheckDialog.vue'))
+const ExitIpSheet = defineAsyncComponent(() => import('./components/ExitIpSheet.vue'))
 /** The DNS dialog stays mounted after its first open so it can animate closed and keep its state. */
 const dnsQueryMounted = ref(false)
 watch(
@@ -160,6 +161,19 @@ const backLabel = computed(() => {
   return PAGES.find((page) => page.id === backTo.value)?.label ?? tr('设置')
 })
 const backTitle = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
+/**
+ * Phone main pages (and the settings root) open with a large title; once it
+ * scrolls away a compact glass title bar takes over, like a UINavigationBar.
+ * Secondary pages keep their own back bar instead.
+ */
+const largeTitlePage = computed(() => {
+  if (!compact.value || showBack.value) return false
+  const page = store.page.value
+  if (page === 'settings') return store.settingsTab.value === 'home'
+  return mobilePages.some((item) => item.id === page)
+})
+const largeTitleLabel = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
+const titleCollapsed = computed(() => largeTitlePage.value && pastLargeTitle.value)
 
 function goBack() {
   const previous = hasConnectionReturn.value ? 'connections' : hasRuleReturn.value ? 'rules' : backTo.value
@@ -659,10 +673,10 @@ function onPaletteAction(id: string) {
       })
       break
     case 'query-exit-ip':
-      if (store.connected.value) {
-        store.go('home')
-        void store.queryExitIp({ manual: true })
-      }
+      // Opens the in-place sheet over the current page; never jumps to Home (R7).
+      void nextTick(() => {
+        store.openExitIpSheet()
+      })
       break
     case 'open-shortcuts':
       void nextTick(() => {
@@ -737,10 +751,19 @@ useHotkeys(
 // ── Scroll memory (R25) ──
 const mainEl = ref<HTMLElement | null>(null)
 const mainScrolled = ref(false)
+/** The page's large title has scrolled away; phones then show the small centered title bar. */
+const pastLargeTitle = ref(false)
+const LARGE_TITLE_HEIGHT = 44
 const scrollPositions = new Map<PageId, number>()
 
+function syncScrollState() {
+  const top = mainEl.value?.scrollTop ?? 0
+  mainScrolled.value = top > 8
+  pastLargeTitle.value = top > LARGE_TITLE_HEIGHT
+}
+
 function onMainScroll() {
-  mainScrolled.value = (mainEl.value?.scrollTop ?? 0) > 8
+  syncScrollState()
 }
 
 function scrollMainToTop(smooth = true) {
@@ -765,15 +788,15 @@ async function restorePageScroll(page: PageId) {
   if (page === 'proxies' && store.focusGroup.value) {
     const target = document.querySelector(`[data-group-card="${CSS.escape(store.focusGroup.value)}"]`)
     if (target) {
-      mainScrolled.value = main.scrollTop > 8
+      syncScrollState()
       return
     }
     main.scrollTop = 0
-    mainScrolled.value = false
+    syncScrollState()
     return
   }
   main.scrollTop = scrollPositions.get(page) ?? 0
-  mainScrolled.value = main.scrollTop > 8
+  syncScrollState()
 }
 
 watch(
@@ -1063,12 +1086,28 @@ defineExpose({ store })
   <div
     class="shell"
     :class="[
-      { compact, 'is-scrolled': compact && mainScrolled, 'sidebar-collapsed': !compact && sidebarCollapsed },
+      {
+        compact,
+        'is-scrolled': compact && mainScrolled,
+        'title-collapsed': titleCollapsed,
+        'sidebar-collapsed': !compact && sidebarCollapsed,
+      },
       chrome ? `chrome chrome-${chrome}` : null,
     ]"
   >
     <div v-if="compact" class="mobile-status-veil" aria-hidden="true" />
     <div v-if="compact" class="mobile-bottom-veil" aria-hidden="true" />
+    <!-- Collapsed large title: the page's h1 stays the accessible heading. -->
+    <div
+      v-if="largeTitlePage"
+      class="mobile-nav-bar"
+      :class="{ visible: titleCollapsed }"
+      data-testid="mobile-nav-bar"
+      aria-hidden="true"
+      @click="scrollMainToTop(true)"
+    >
+      <span class="mobile-nav-bar-title">{{ largeTitleLabel }}</span>
+    </div>
     <div
       v-if="compact && iosSwipeProgress > 0"
       class="ios-edge-back"
@@ -1378,6 +1417,11 @@ defineExpose({ store })
     <NetworkCheckDialog
       v-if="store.networkCheck.value"
       @close="store.closeNetworkCheck()"
+    />
+
+    <ExitIpSheet
+      v-if="store.exitIpSheetOpen.value"
+      @close="store.closeExitIpSheet()"
     />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">

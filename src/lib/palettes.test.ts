@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { getPaletteMeta, PALETTE_LIST, PALETTE_META, type PaletteToneMeta } from './palettes'
+import { getPaletteMeta, NEUTRAL_DARK, NEUTRAL_LIGHT, PALETTE_LIST, PALETTE_META, type PaletteToneMeta } from './palettes'
 import { PALETTES, type PalettePreference } from './types'
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i
@@ -72,7 +72,7 @@ describe('palette metadata single source of truth', () => {
     for (const id of PALETTES) {
       const meta = PALETTE_META[id]
 
-      // Light mode: chrome < bg < surface
+      // Light mode (iOS/macOS grouped): chrome < bg < surface
       const lightChrome = relativeLuminance(meta.light.chrome)
       const lightBg = relativeLuminance(meta.light.bg)
       const lightSurface = relativeLuminance(meta.light.surface)
@@ -80,16 +80,15 @@ describe('palette metadata single source of truth', () => {
       expect(lightBg, `${id}.light bg < surface`).toBeLessThan(lightSurface)
       expect(lightBg, `${id}.light bg luminance`).toBeGreaterThan(0.8)
 
-      // Dark mode: chrome < bg < surface, lifted above pitch-black void to avoid halation
+      // Dark mode (system black canvas): bg <= chrome < surface, grouped cards lift off the canvas
       const darkChrome = relativeLuminance(meta.dark.chrome)
       const darkBg = relativeLuminance(meta.dark.bg)
       const darkSurface = relativeLuminance(meta.dark.surface)
-      expect(darkChrome, `${id}.dark chrome < bg`).toBeLessThan(darkBg)
-      expect(darkBg, `${id}.dark bg < surface`).toBeLessThan(darkSurface)
-      expect(darkBg, `${id}.dark bg luminance`).toBeGreaterThan(0.007)
-      expect(darkBg, `${id}.dark bg luminance`).toBeLessThan(0.05)
+      expect(darkBg, `${id}.dark bg <= chrome`).toBeLessThanOrEqual(darkChrome)
+      expect(darkChrome, `${id}.dark chrome < surface`).toBeLessThan(darkSurface)
+      expect(darkSurface, `${id}.dark surface luminance`).toBeLessThan(0.05)
 
-      // Neutral/low-cast surface ergonomics: prevent heavy chromatic cast across backgrounds & cards
+      // Neutral surfaces: palettes never tint the canvas or cards
       for (const mode of ['light', 'dark'] as const) {
         const tone = meta[mode]
         for (const surfaceKey of ['bg', 'chrome', 'surface'] as const) {
@@ -98,8 +97,9 @@ describe('palette metadata single source of truth', () => {
             .match(/.{2}/g)!
             .map((pair) => parseInt(pair, 16))
           const spread = Math.max(...rgb) - Math.min(...rgb)
-          expect(spread, `${id}.${mode}.${surfaceKey} RGB cast spread`).toBeLessThanOrEqual(10)
+          expect(spread, `${id}.${mode}.${surfaceKey} RGB cast spread`).toBeLessThanOrEqual(6)
         }
+        expect(tone.bg, `${id}.${mode} shares neutral bg`).toBe((mode === 'light' ? NEUTRAL_LIGHT : NEUTRAL_DARK).bg)
         expect(contrastRatio(tone.accent, tone.onAccent), `${id}.${mode} accent/onAccent`).toBeGreaterThanOrEqual(4.5)
         expect(contrastRatio(tone.accent, tone.surface), `${id}.${mode} accent/surface`).toBeGreaterThanOrEqual(3.0)
         expect(contrastRatio(tone.text, tone.bg), `${id}.${mode} text/bg`).toBeGreaterThanOrEqual(10.0)
@@ -108,25 +108,32 @@ describe('palette metadata single source of truth', () => {
     }
   })
 
-  it('stays strictly synchronized with CSS tokens in redesign.css and palettes.css', () => {
-    const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
+  it('stays strictly synchronized with tokens.css (neutral + teal) and palettes.css (accents only)', () => {
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
     const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
 
-    // Default palette (teal) lives in redesign.css
-    assertTokensMatchMeta(extractBlockTokens(redesignCss, ':root'), PALETTE_META.teal.light, 'teal.light')
-    assertTokensMatchMeta(extractBlockTokens(redesignCss, ":root:not([data-theme='light'])"), PALETTE_META.teal.dark, 'teal.dark (media)')
-    assertTokensMatchMeta(extractBlockTokens(redesignCss, ":root[data-theme='dark']"), PALETTE_META.teal.dark, 'teal.dark (explicit)')
+    // Default palette (teal) and neutral surfaces live in tokens.css
+    assertTokensMatchMeta(extractBlockTokens(tokensCss, ':root'), PALETTE_META.teal.light, 'teal.light')
+    assertTokensMatchMeta(extractBlockTokens(tokensCss, ":root:not([data-theme='light'])"), PALETTE_META.teal.dark, 'teal.dark (media)')
+    assertTokensMatchMeta(extractBlockTokens(tokensCss, ":root[data-theme='dark']"), PALETTE_META.teal.dark, 'teal.dark (explicit)')
 
-    // Alternate 5 palettes live in palettes.css
+    // Alternate 5 palettes only override accent/tint tokens in palettes.css
     const alternatePalettes: Exclude<PalettePreference, 'teal'>[] = ['sapphire', 'indigo', 'terracotta', 'berry', 'graphite']
+    const assertAccentOnly = (tokens: Record<string, string>, meta: PaletteToneMeta, label: string) => {
+      expect(tokens['--accent'], `${label} --accent`).toBe(meta.accent.toLowerCase())
+      expect(tokens['--on-accent'], `${label} --on-accent`).toBe(meta.onAccent.toLowerCase())
+      for (const name of Object.keys(tokens)) {
+        expect(name, `${label} overrides only accent/tint tokens`).toMatch(/^--(accent|on-accent|brand-tile|data-up|data-down|tint-)/)
+      }
+    }
     for (const id of alternatePalettes) {
-      assertTokensMatchMeta(extractBlockTokens(palettesCss, `:root[data-palette='${id}']`), PALETTE_META[id].light, `${id}.light`)
-      assertTokensMatchMeta(
+      assertAccentOnly(extractBlockTokens(palettesCss, `:root[data-palette='${id}']`), PALETTE_META[id].light, `${id}.light`)
+      assertAccentOnly(
         extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`),
         PALETTE_META[id].dark,
         `${id}.dark (media)`,
       )
-      assertTokensMatchMeta(
+      assertAccentOnly(
         extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`),
         PALETTE_META[id].dark,
         `${id}.dark (explicit)`,
@@ -134,51 +141,40 @@ describe('palette metadata single source of truth', () => {
     }
   })
 
-  it('meets WCAG AA contrast for --text-3 and dark danger buttons across all 12 palette blocks and cleans dead tokens', () => {
+  it('keeps tokens.css the only token source and meets WCAG AA for --text-3 and danger buttons', () => {
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
     const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
     const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
+    const v5Css = readFileSync(resolve(process.cwd(), 'src/styles/v5.css'), 'utf8')
     const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
     const homeCss = readFileSync(resolve(process.cwd(), 'src/styles/home.css'), 'utf8')
 
-    const blocks: Array<{ label: string; tokens: Record<string, string> }> = [
-      { label: 'teal.light', tokens: extractBlockTokens(redesignCss, ':root') },
-      { label: 'teal.dark (media)', tokens: extractBlockTokens(redesignCss, ":root:not([data-theme='light'])") },
-      { label: 'teal.dark (explicit)', tokens: extractBlockTokens(redesignCss, ":root[data-theme='dark']") },
-    ]
-    const alternatePalettes: Exclude<PalettePreference, 'teal'>[] = ['sapphire', 'indigo', 'terracotta', 'berry', 'graphite']
-    for (const id of alternatePalettes) {
-      blocks.push(
-        { label: `${id}.light`, tokens: extractBlockTokens(palettesCss, `:root[data-palette='${id}']`) },
-        {
-          label: `${id}.dark (media)`,
-          tokens: extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`),
-        },
-        {
-          label: `${id}.dark (explicit)`,
-          tokens: extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`),
-        },
-      )
+    // No other stylesheet redefines the base tokens.
+    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
+    for (const [label, css] of [['styles.css', stylesCss], ['redesign.css', redesignCss], ['v5.css', v5Css], ['palettes.css', palettesCss]] as const) {
+      expect(css, `${label} must not define base tokens`).not.toMatch(baseTokens)
     }
 
+    const blocks: Array<{ label: string; tokens: Record<string, string> }> = [
+      { label: 'light', tokens: extractBlockTokens(tokensCss, ':root') },
+      { label: 'dark (media)', tokens: extractBlockTokens(tokensCss, ":root:not([data-theme='light'])") },
+      { label: 'dark (explicit)', tokens: extractBlockTokens(tokensCss, ":root[data-theme='dark']") },
+    ]
     for (const { label, tokens } of blocks) {
       const text3 = tokens['--text-3']!
       expect(text3, `${label} --text-3`).toMatch(HEX_COLOR)
       expect(contrastRatio(text3, tokens['--bg']!), `${label} text-3/bg`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(text3, tokens['--surface']!), `${label} text-3/surface`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(text3, tokens['--surface-2']!), `${label} text-3/surface-2`).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(tokens['--danger-bg']!, '#ffffff'), `${label} danger contrast`).toBeGreaterThanOrEqual(4.5)
     }
-
-    // Light and dark danger button tokens achieve >= 4.5:1 against --on-poor.
-    const lightRoot = extractBlockTokens(redesignCss, ':root')
-    const darkRoot = extractBlockTokens(redesignCss, ":root[data-theme='dark']")
-    expect(contrastRatio(lightRoot['--danger-bg']!, lightRoot['--on-poor']!), 'light danger contrast').toBeGreaterThanOrEqual(4.5)
-    expect(contrastRatio(darkRoot['--danger-bg']!, darkRoot['--on-poor']!), 'dark danger contrast').toBeGreaterThanOrEqual(4.5)
 
     // Dead 2.0 tokens are removed from stylesheets.
     for (const token of ['--brand-gradient', '--orb-fill-off', '--orb-shadow-off', '--hero-stage-off', '--radius-dock', '--bg-glow']) {
       expect(stylesCss, `styles.css ${token}`).not.toContain(token)
       expect(redesignCss, `redesign.css ${token}`).not.toContain(token)
       expect(palettesCss, `palettes.css ${token}`).not.toContain(token)
+      expect(tokensCss, `tokens.css ${token}`).not.toContain(token)
     }
 
     // Contrast, focus, reduced-motion, and mobile layout invariants.

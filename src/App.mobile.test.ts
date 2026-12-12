@@ -157,6 +157,10 @@ describe('phone layout', () => {
       return css.slice(at, css.indexOf('}', at))
     }
     expect(rule('.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\)/)
+    // The native layer loads last and owns the final clearance under the docked tab bar.
+    const nativeCss = readFileSync(resolve(process.cwd(), 'src/styles/native.css'), 'utf8')
+    const nativePage = nativeCss.slice(nativeCss.lastIndexOf('.compact .page {'))
+    expect(nativePage.slice(0, nativePage.indexOf('}'))).toMatch(/padding-bottom:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\)/)
     // The picker list scrolls with the sheet body, never in a nested box that could clip its last row.
     expect(rule('.node-picker-list')).not.toMatch(/max-height|overflow/)
     expect(css).not.toMatch(/\.compact \.node-picker-list\s*\{[^}]*max-height/)
@@ -248,6 +252,43 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="app-update"]').classes()).toContain('update-row')
   })
 
+  it('collapses the large title into a glass title bar on main pages only', async () => {
+    const { wrapper } = await mountPhone()
+    const store = storeOf(wrapper)
+    const main = wrapper.get('.main')
+    const bar = () => wrapper.find('[data-testid="mobile-nav-bar"]')
+    const scrollTo = async (top: number) => {
+      ;(main.element as HTMLElement).scrollTop = top
+      await main.trigger('scroll')
+    }
+
+    // Home: the large title shows; the small bar waits until it scrolls away.
+    expect(bar().exists()).toBe(true)
+    expect(bar().classes()).not.toContain('visible')
+    expect(bar().attributes('aria-hidden')).toBe('true')
+    await scrollTo(20)
+    expect(bar().classes()).not.toContain('visible')
+    await scrollTo(120)
+    expect(bar().classes()).toContain('visible')
+    expect(bar().text()).toBe('首页')
+    expect(wrapper.get('.shell').classes()).toContain('title-collapsed')
+    await scrollTo(0)
+    expect(bar().classes()).not.toContain('visible')
+
+    // Settings root has a large title; a settings sub-page and tool pages use their own back bars.
+    store.go('settings')
+    await settle(60)
+    expect(bar().exists()).toBe(true)
+    store.settingsTab.value = 'kernel'
+    await settle(60)
+    expect(bar().exists()).toBe(false)
+    store.settingsTab.value = 'home'
+    store.go('connections')
+    await settle(60)
+    expect(wrapper.find('[data-testid="page-back"]').exists()).toBe(true)
+    expect(bar().exists()).toBe(false)
+  })
+
   it('folds rarer log actions into one menu so the header stays on one row', async () => {
     const { wrapper } = await mountPhone()
     await connect(wrapper)
@@ -263,14 +304,16 @@ describe('phone layout', () => {
       await flushPromises()
     }
     await openMenu()
+    // Phones present menus as a bottom action sheet teleported to <body>.
+    expect(body().find('[role="menu"].sheet').exists()).toBe(true)
     expect(wrapper.find('[data-testid="log-scroll"]').classes()).not.toContain('no-wrap')
-    await wrapper.find('[data-menu-item="wrap"]').trigger('click')
+    await body().find('[data-menu-item="wrap"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="log-scroll"]').classes()).toContain('no-wrap')
 
     await openMenu()
-    expect(wrapper.find('[data-menu-item="wrap"]').text()).toContain('开启自动换行')
-    await wrapper.find('[data-menu-item="clear"]').trigger('click')
+    expect(body().find('[data-menu-item="wrap"]').text()).toContain('开启自动换行')
+    await body().find('[data-menu-item="clear"]').trigger('click')
     await flushPromises()
     expect(body().find('[data-testid="confirm-clear-logs"]').exists()).toBe(true)
   })
@@ -385,7 +428,9 @@ describe('phone layout', () => {
     expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
     // Group title line never wraps into uneven 3-line cards, and the tabbar sits flush at the bottom absorbing the home-indicator safe area
     expect(redesignCss).toMatch(/\.group-name\s*\{\s*flex-wrap:\s*nowrap;/)
-    expect(redesignCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
+    // The docked glass tab bar lives in the native component layer (loaded last).
+    const nativeCss = readFileSync(resolve(process.cwd(), 'src/styles/native.css'), 'utf8')
+    expect(nativeCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
     // Mobile group-now strips leading airport 【PREFIX】 tags so server names stay readable
     expect(stylesCss).toMatch(/\.compact\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
@@ -415,7 +460,7 @@ describe('phone layout', () => {
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
     for (const id of ['toggle-dense', 'toggle-all']) {
-      const item = wrapper.get(`[data-testid="${id}"]`)
+      const item = body().get(`[data-testid="${id}"]`)
       expect(item.text()).toBeTruthy()
     }
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')

@@ -1,5 +1,5 @@
 <script setup lang="ts" generic="T extends string">
-import { ref } from 'vue'
+import { nextTick, onMounted, ref, watch } from 'vue'
 import { haptic } from '../lib/ui/haptics'
 import Icon from './Icon.vue'
 
@@ -10,6 +10,8 @@ const props = defineProps<{
   size?: 'sm' | 'md'
   block?: boolean
   disabled?: boolean
+  /** Lay segments out in one horizontally scrolling row instead of squeezing them (narrow screens, many options). */
+  scrollable?: boolean
 }>()
 const emit = defineEmits<{ 'update:modelValue': [value: T] }>()
 
@@ -19,6 +21,30 @@ function select(id: T) {
 }
 
 const group = ref<HTMLElement | null>(null)
+
+/**
+ * Scrollable rows keep the selected segment fully visible. Only the row's own
+ * scrollLeft changes, so the page never jumps vertically.
+ */
+function revealActive() {
+  if (!props.scrollable) return
+  const row = group.value
+  const active = row?.querySelector<HTMLElement>('.segment.active')
+  if (!row || !active) return
+  const edge = 12
+  const left = active.offsetLeft - edge
+  const right = active.offsetLeft + active.offsetWidth + edge
+  if (left < row.scrollLeft) row.scrollLeft = Math.max(0, left)
+  else if (right > row.scrollLeft + row.clientWidth) row.scrollLeft = right - row.clientWidth
+}
+
+watch(
+  () => [props.modelValue, props.options.length] as const,
+  () => {
+    void nextTick(revealActive)
+  },
+)
+onMounted(revealActive)
 
 // Roving tabindex: the group is one tab stop, arrows move the selection (R30).
 function tabIndex(index: number): number | undefined {
@@ -45,7 +71,7 @@ function onKeydown(event: KeyboardEvent, index: number) {
 </script>
 
 <template>
-  <div ref="group" class="segmented" :class="[size ?? 'md', { block }]" role="radiogroup" :aria-label="label">
+  <div ref="group" class="segmented" :class="[size ?? 'md', { block, scrollable }]" role="radiogroup" :aria-label="label">
     <button
       v-for="(option, index) in options"
       :key="option.id"

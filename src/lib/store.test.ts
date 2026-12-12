@@ -20,7 +20,7 @@ import {
 } from './proxyFilters'
 import { entryById, searchSettings } from './settings/catalog'
 import { classifySettingsEffect, settingsEffectMessage, useSettingsSave } from './settings/save'
-import { STORE, createStore, type Store } from './store'
+import { STORE, SETTINGS_TAB_ALIASES, createStore, resolveSettingsTab, type Store } from './store'
 import {
   CUSTOM_PROFILE_ID,
   LANDING_GROUP_NAME,
@@ -70,6 +70,39 @@ afterEach(() => {
   applyLocale('zh-CN')
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+describe('settings tab resolution', () => {
+  it('lets a focus id pick the catalog tab that owns the row, whatever tab the caller passed', () => {
+    const { store } = setup()
+    const owner = entryById('test-url')!.tab
+    store.openSettings('general', 'test-url')
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe(owner)
+    expect(store.settingsFocus.value).toBe('test-url')
+
+    store.openSettings('behavior', 'dns-mode')
+    expect(store.settingsTab.value).toBe(entryById('dns-mode')!.tab)
+    expect(resolveSettingsTab('network', 'exit-ip')).toBe(entryById('exit-ip')!.tab)
+  })
+
+  it('keeps unknown focus ids and plain tabs, and maps the legacy behavior tab only to a tab the catalog shows', () => {
+    const { store } = setup()
+    store.openSettings('kernel', 'no-such-row')
+    expect(store.settingsTab.value).toBe('kernel')
+    expect(store.settingsFocus.value).toBe('no-such-row')
+    store.openSettings('dns')
+    expect(store.settingsTab.value).toBe('dns')
+    expect(store.settingsFocus.value).toBeNull()
+
+    expect(SETTINGS_TAB_ALIASES.behavior).toBe('nodes')
+    // The alias lands on `nodes` once the catalog shows that tab; until then the
+    // legacy page keeps working instead of falling back to General.
+    const resolved = resolveSettingsTab('behavior')
+    expect(['nodes', 'behavior']).toContain(resolved)
+    expect(resolveSettingsTab('about')).toBe('about')
+    expect(resolveSettingsTab('home')).toBe('home')
+  })
 })
 
 describe('store lifecycle', () => {

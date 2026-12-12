@@ -3012,4 +3012,10 @@ export const UI_EN: Record<string, string> = {
   '检测服务可用性': 'Check service availability',
   '连续测速超时的节点已从视图隐藏，可在筛选中查看或恢复': 'Nodes that kept timing out are hidden from view; see or restore them under Filter',
   '隐藏不安全节点': 'Hide insecure nodes',
+  '耗时 {0} ms': 'took {0} ms',
+  '节点或模式已切换，结果可能已变化': 'Node or mode switched; the result may have changed',
+  '重新查询': 'Query again',
+  '搜索': 'Search',
+  '清除搜索': 'Clear search',
+  '连接代理': 'Connect',
 }

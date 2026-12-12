@@ -36,14 +36,10 @@ const exitIpSummary = computed(() => {
   return tr('按需检测出口')
 })
 
+/** Opens the exit IP sheet in place; offline it explains why and offers to connect (R7). */
 function openExitIpTool() {
   if (store.isIos.value) haptic('light')
-  if (!snap.value.connected) {
-    store.toast(tr('连接后才能查询出口 IP'), 'info')
-    return
-  }
-  store.go('home')
-  void store.queryExitIp({ manual: true })
+  store.openExitIpSheet()
 }
 </script>
 

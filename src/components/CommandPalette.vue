@@ -234,14 +234,12 @@ const defaultActions = computed<PaletteAction[]>(() => [
     icon: 'activity',
     get hint() { return t('settings.traffic.title') },
   },
-  // On-demand single exit IP query regardless of auto_exit_ip (R7).
+  // On-demand exit IP sheet regardless of auto_exit_ip (R7); offline it explains and offers to connect.
   {
     id: 'query-exit-ip',
     get label() { return t('exitIp.query') },
     icon: 'globe',
-    hint: 'IP',
-    disabled: !props.connected,
-    reason: !props.connected ? t('exitIp.offline') : undefined,
+    hint: props.connected ? 'IP' : t('exitIp.offline'),
   },
   // Network check dialog (R1, R2): opens while disconnected too and explains why it cannot run.
   { id: 'service-check', get label() { return tr('服务可用性检测') }, icon: 'globe', hint: 'ChatGPT / Netflix' },

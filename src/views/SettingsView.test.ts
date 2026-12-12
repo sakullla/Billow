@@ -746,7 +746,7 @@ describe('SettingsView & panes (T7)', () => {
       deskStore.stop()
     }
 
-    // Mobile SettingsView -> Tools sub-page: tool-exit-ip requires connection when offline, triggers manual exitIp & navigates home when connected; AboutPane hides open-data-dir on mobile.
+    // Mobile SettingsView -> Tools sub-page: tool-exit-ip opens the in-place sheet (offline hint, or one manual exitIp when connected) without leaving the page; AboutPane hides open-data-dir on mobile.
     const mobileBackend = createDemoBackend({ platform: 'android' })
     const exitIpSpy = vi.spyOn(mobileBackend, 'exitIp')
     const mobileStore = createStore(mobileBackend)
@@ -760,13 +760,16 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       await mobileWrapper.get('[data-testid="open-tools"]').trigger('click')
       await flushPromises()
-      // Disconnected: clicking exit-ip tool shows offline toast and does not query.
+      // Disconnected: the exit-ip tool opens the in-place sheet (which explains it needs a connection) and does not query.
+      const pageBefore = mobileStore.page.value
       await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
       await flushPromises()
       expect(exitIpSpy).not.toHaveBeenCalled()
-      expect(mobileStore.toasts.value.some((toast) => toast.text.includes('连接后'))).toBe(true)
+      expect(mobileStore.exitIpSheetOpen.value).toBe(true)
+      expect(mobileStore.page.value).toBe(pageBefore)
+      mobileStore.closeExitIpSheet()
 
-      // Connected with auto_exit_ip off: clicking exit-ip tool navigates home and triggers manual query.
+      // Connected with auto_exit_ip off: the tool opens the sheet in place and triggers one manual query.
       await mobileStore.connect()
       await flushPromises()
       await mobileWrapper.get('[data-testid="tool-exit-ip"]').trigger('click')
@@ -775,7 +778,9 @@ describe('SettingsView & panes (T7)', () => {
         expect(mobileStore.exitIpManual.value).toBe(true)
         expect(mobileStore.exitIp.value?.ip).toBeTruthy()
       })
-      expect(mobileStore.page.value).toBe('home')
+      expect(mobileStore.exitIpSheetOpen.value).toBe(true)
+      expect(mobileStore.page.value).toBe(pageBefore)
+      expect(mobileStore.settingsTab.value).toBe('tools')
 
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
       await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')

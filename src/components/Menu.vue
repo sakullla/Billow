@@ -44,6 +44,11 @@ const effectiveAlign = ref<'start' | 'end'>(props.align)
 const menuStyle = ref<Record<string, string>>({})
 const idPrefix = useId()
 const resolvedLabel = computed(() => props.label ?? tr('操作'))
+/** Phones (compact shell) present menus as a bottom action sheet instead of a popover. */
+function isCompactViewport(): boolean {
+  return typeof document !== 'undefined' && document.documentElement.classList.contains('compact')
+}
+const sheet = computed(() => props.open && isCompactViewport())
 let trigger: HTMLElement | null = null
 let releaseLayer: (() => void) | null = null
 let mounted = false
@@ -79,6 +84,7 @@ function activateMenu() {
   above.value = false
   effectiveAlign.value = props.align
   menuStyle.value = {}
+  const asSheet = sheet.value
   const focused = document.activeElement
   const anchorEl = props.anchor ?? root.value?.closest<HTMLElement>('.menu-anchor') ?? null
   trigger =
@@ -92,7 +98,7 @@ function activateMenu() {
   void nextTick(() => {
     if (!mounted || !props.open) return
     const el = root.value
-    if (el && typeof window !== 'undefined') {
+    if (el && typeof window !== 'undefined' && !asSheet) {
       const nextStyle: Record<string, string> = {}
       const rect = el.getBoundingClientRect()
       const anchorRect = (trigger ?? anchorEl)?.getBoundingClientRect()
@@ -300,12 +306,14 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Transition name="menu-pop" appear>
+  <Teleport to="body" :disabled="!sheet">
+  <div v-if="open && sheet" class="menu-sheet-backdrop" aria-hidden="true" data-testid="menu-sheet-backdrop" />
+  <Transition :name="sheet ? 'menu-sheet' : 'menu-pop'" appear>
     <div
       v-if="open"
       ref="root"
       class="menu"
-      :class="[effectiveAlign, { above }]"
+      :class="[effectiveAlign, { above, sheet }]"
       :style="menuStyle"
       role="menu"
       :aria-label="resolvedLabel"
@@ -344,4 +352,16 @@ onBeforeUnmount(() => {
       </button>
     </div>
   </Transition>
+  <button
+    v-if="open && sheet"
+    type="button"
+    class="menu-sheet-cancel"
+    tabindex="-1"
+    data-testid="menu-sheet-cancel"
+    @mousedown.stop
+    @click="close(true)"
+  >
+    {{ tr('取消') }}
+  </button>
+  </Teleport>
 </template>

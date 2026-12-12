@@ -54,6 +54,12 @@ class MainActivity : TauriActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         pendingTap = takeTap(intent)
         enableEdgeToEdge()
+        // The glass tab bar draws under the navigation bar itself; the system scrim
+        // for three-button navigation would paint a second, mismatched band.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
         super.onCreate(savedInstanceState)
         BillowVpnBridge.attach(this)
         WifiSceneMonitor.attach(this)

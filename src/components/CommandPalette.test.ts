@@ -145,7 +145,7 @@ describe('CommandPalette', () => {
     wrapper.unmount()
   })
 
-  it('exposes traffic-stats as a direct action and query-exit-ip gated on connection', async () => {
+  it('exposes traffic-stats and query-exit-ip as direct actions; offline the exit IP action explains itself', async () => {
     const offline = mountPalette({ connected: false })
     await settle()
     expect(option('setting:traffic-stats')).toBeNull()
@@ -155,10 +155,13 @@ describe('CommandPalette', () => {
     statsAction?.click()
     expect(offline.wrapper.emitted('action')).toEqual([['traffic-stats']])
 
+    // Offline it still opens the in-place sheet, which explains and offers to connect (R7).
     const offlineExit = option('action:query-exit-ip')
     expect(offlineExit).not.toBeNull()
-    expect(offlineExit?.getAttribute('aria-disabled')).toBe('true')
+    expect(offlineExit?.getAttribute('aria-disabled')).not.toBe('true')
     expect(offlineExit?.textContent).toContain('连接后才能查询出口 IP')
+    offlineExit?.click()
+    expect(offline.wrapper.emitted('action')).toEqual([['traffic-stats'], ['query-exit-ip']])
     offline.wrapper.unmount()
 
     const online = mountPalette({ connected: true })
@@ -593,11 +596,14 @@ describe('App command palette Ctrl+K toggle', () => {
       await settle()
       option('action:query-exit-ip')?.click()
       await vi.advanceTimersByTimeAsync(600)
+      await vi.dynamicImportSettled()
       await settle()
 
+      // The exit IP sheet opens over Profiles; the palette never jumps to Home (R7).
       expect(exitSpy).toHaveBeenCalledTimes(1)
-      expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
-      expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+      expect(wrapper.find('[data-page="profiles"].active').exists()).toBe(true)
+      expect(document.body.querySelector('[data-testid="exit-ip-sheet"]')).not.toBeNull()
+      expect(document.body.querySelector('[data-testid="exit-ip-sheet-ip"]')?.textContent).toContain('203.0.113.42')
     } finally {
       wrapper.unmount()
       vi.useRealTimers()

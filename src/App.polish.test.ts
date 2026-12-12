@@ -153,8 +153,10 @@ describe('UI/UX polish', () => {
 
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="toggle-dense"]').text()).toContain('双列视图')
-    expect(wrapper.get('[data-testid="toggle-all"]').text()).toMatch(/(展开|收起)全部/)
+    // The phone menu is a bottom action sheet teleported to <body>.
+    const sheetMenu = new DOMWrapper(document.body).get('[role="menu"].sheet')
+    expect(sheetMenu.get('[data-testid="toggle-dense"]').text()).toContain('双列视图')
+    expect(sheetMenu.get('[data-testid="toggle-all"]').text()).toMatch(/(展开|收起)全部/)
   })
 
   it('R13: automatic groups are not listed and no hide toggle is offered', async () => {

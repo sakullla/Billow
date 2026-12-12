@@ -22,6 +22,7 @@ import {
   toggleHomePinnedGroup as toggleHomePinnedGroupInList,
   type FavoriteNodesMap,
 } from './proxyFilters'
+import { entryById, SETTINGS_CATEGORIES } from './settings/catalog'
 import { haptic } from './ui/haptics'
 import {
   defaultSyncStatus,
@@ -82,19 +83,46 @@ export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' |
 /**
  * Settings categories. `home` is the phone's category list; `tools` is the
  * phone's grouped tools sub-page; desktop shows the general page for both.
+ * `behavior` is the legacy name of `nodes` (节点与测速) and stays accepted.
  */
 export type SettingsTab =
   | 'home'
   | 'tools'
   | 'general'
+  | 'appearance'
+  | 'stats'
   | 'proxy'
   | 'tun'
   | 'network'
+  | 'nodes'
   | 'behavior'
   | 'dns'
   | 'kernel'
   | 'backup'
   | 'about'
+
+/** Legacy tab values and the tab that now owns them. */
+export const SETTINGS_TAB_ALIASES: Readonly<Partial<Record<SettingsTab, SettingsTab>>> = { behavior: 'nodes' }
+
+/** Tabs the settings catalog can show: category ids plus the panes they contain. */
+function catalogKnowsTab(tab: SettingsTab): boolean {
+  if (tab === 'home' || tab === 'tools') return true
+  return SETTINGS_CATEGORIES.some((category) => category.id === tab || (category.panes as readonly string[]).includes(tab))
+}
+
+/**
+ * The tab `openSettings(tab, focus)` lands on. A focus id wins: the catalog
+ * entry that owns the row decides the page, so callers holding an outdated tab
+ * still reach the row. Otherwise legacy aliases map to their new tab whenever
+ * the catalog shows it, and anything else is kept as given.
+ */
+export function resolveSettingsTab(tab: SettingsTab, focus?: string | null): SettingsTab {
+  const owner = focus ? entryById(focus)?.tab : undefined
+  if (owner && catalogKnowsTab(owner)) return owner
+  const alias = SETTINGS_TAB_ALIASES[tab]
+  if (alias && catalogKnowsTab(alias)) return alias
+  return tab
+}
 export type ConfigViewTab = 'overview' | 'yaml'
 
 /** Network check dialog tabs (R1, R2). */
@@ -451,8 +479,12 @@ export function createStore(backend: Backend) {
   const exitIpBusy = ref(false)
   const exitIpError = ref<string | null>(null)
   const exitIpManual = ref(false)
+  /** How long the last successful lookup took, in milliseconds. */
+  const exitIpElapsed = ref<number | null>(null)
   /** Traffic stats dialog and its last read (R43). */
   const trafficStatsOpen = ref(false)
+  /** In-place exit IP sheet; opening it never changes the current page (R7). */
+  const exitIpSheetOpen = ref(false)
   const trafficStats = shallowRef<TrafficHistoryView | null>(null)
   const trafficStatsBusy = ref(false)
   const trafficStatsError = ref<string | null>(null)
@@ -887,6 +919,7 @@ export function createStore(backend: Backend) {
     exitIpStale.value = false
     exitIpError.value = null
     exitIpManual.value = false
+    exitIpElapsed.value = null
   }
 
   /**
@@ -904,6 +937,7 @@ export function createStore(backend: Backend) {
     const signature = exitIpSignature.value
     exitIpBusy.value = true
     exitIpError.value = null
+    const startedAt = Date.now()
     try {
       const result = await backend.exitIp()
       if (!isCurrent(session) || !snapshot.value.connected) return result
@@ -911,6 +945,7 @@ export function createStore(backend: Backend) {
       // drops the answer instead of keeping a result nobody asked for (R40).
       if (!manual && !autoExitIp.value) return result
       exitIp.value = result
+      exitIpElapsed.value = Math.max(0, Date.now() - startedAt)
       exitIpManual.value = manual
       // A switch while the request was in flight already makes this answer old.
       exitIpStale.value = signature !== exitIpSignature.value
@@ -929,6 +964,22 @@ export function createStore(backend: Backend) {
         void queryExitIp({ again: true })
       }
     }
+  }
+
+  /**
+   * Open the exit IP sheet over the current page. While connected it asks once
+   * when there is no answer yet or the shown one may be outdated; an answer that
+   * is still current is shown as is, so opening never adds background requests.
+   */
+  function openExitIpSheet() {
+    exitIpSheetOpen.value = true
+    if (!snapshot.value.connected || exitIpBusy.value) return
+    if (exitIp.value && !exitIpStale.value) return
+    void queryExitIp({ manual: true })
+  }
+
+  function closeExitIpSheet() {
+    exitIpSheetOpen.value = false
   }
 
   /** Turn the automatic lookup on or off; stored with the app settings (R40). */
@@ -2082,7 +2133,7 @@ export function createStore(backend: Backend) {
   }
 
   function openSettings(tab: SettingsTab, focus?: string) {
-    settingsTab.value = tab
+    settingsTab.value = resolveSettingsTab(tab, focus)
     settingsFocus.value = focus ?? null
     go('settings')
   }
@@ -3129,12 +3180,17 @@ export function createStore(backend: Backend) {
     exitIpBusy,
     exitIpError,
     exitIpManual,
+    exitIpElapsed,
     exitIpSignature,
     autoExitIp,
     showTraySpeed,
     queryExitIp,
     clearExitIp,
     setAutoExitIp,
+    /** In-place exit IP sheet (tools, command palette, home row). */
+    exitIpSheetOpen,
+    openExitIpSheet,
+    closeExitIpSheet,
     /** Traffic stats dialog, recording switch and clear-all (R43). */
     trafficStatsOpen,
     trafficStats,

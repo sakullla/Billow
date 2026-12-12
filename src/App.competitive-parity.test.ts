@@ -499,18 +499,23 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     document.body.querySelector<HTMLElement>('.modal-close')?.click()
     await settle(40)
 
-    // CommandPalette -> Query Exit IP triggers on-demand lookup without enabling auto_exit_ip
+    // CommandPalette -> Query Exit IP opens the in-place sheet with an on-demand lookup,
+    // without enabling auto_exit_ip and without leaving the current page (R7).
+    store.go('proxies')
+    await settle(40)
     await openPalette(wrapper)
     await body().get('input[aria-label="搜索命令"]').setValue('查询出口')
     await flushPromises()
     const exitOpt = document.body.querySelector<HTMLElement>('[data-command="action:query-exit-ip"]')
     expect(exitOpt).not.toBeNull()
     exitOpt!.click()
+    await vi.dynamicImportSettled()
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
     expect(store.app.value?.auto_exit_ip).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(store.page.value).toBe('proxies')
+    expect(body().find('[data-testid="exit-ip-sheet"]').exists()).toBe(true)
+    expect(body().find('[data-testid="exit-ip-sheet-ip"]').text()).toContain('203.0.113.42')
 
     wrapper.unmount()
 
@@ -525,10 +530,14 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     const exitTile = mobile.wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]')
     expect(exitTile.exists()).toBe(true)
     await exitTile.trigger('click')
+    await vi.dynamicImportSettled()
     await settle(600)
     expect(mobileExitSpy).toHaveBeenCalledTimes(1)
-    expect(storeOf(mobile.wrapper).page.value).toBe('home')
-    expect(mobile.wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    // The sheet opens in place: the tools sub-page stays put instead of jumping Home.
+    expect(storeOf(mobile.wrapper).page.value).toBe('settings')
+    expect(storeOf(mobile.wrapper).settingsTab.value).toBe('tools')
+    expect(body().find('[data-testid="exit-ip-sheet"]').exists()).toBe(true)
+    expect(body().find('[data-testid="exit-ip-sheet-ip"]').text()).toContain('203.0.113.42')
   })
 
   it('R7: supports lossless multi-protocol custom node editing, profile & custom node keyboard reordering, LAN proxy QR modal, and data directory open', async () => {

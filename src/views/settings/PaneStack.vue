@@ -48,6 +48,10 @@ const PANES: Record<CategoryId, Component> = {
   tun: TunPane,
   network: NetworkPane,
   behavior: BehaviorPane,
+  // New tab ids (T1 alias interface) render the panes that hold their rows until the settings re-IA lands.
+  nodes: BehaviorPane,
+  appearance: GeneralPane,
+  stats: GeneralPane,
   dns: DnsPane,
   kernel: KernelPane,
   backup: DataPane,

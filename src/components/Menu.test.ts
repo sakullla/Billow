@@ -35,6 +35,7 @@ function mountMenu() {
 
 afterEach(() => {
   document.body.innerHTML = ''
+  document.documentElement.classList.remove('compact')
   applyLocale('zh-CN')
 })
 
@@ -294,6 +295,47 @@ describe('Menu', () => {
       HTMLElement.prototype.getBoundingClientRect = originalRect
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth })
     }
+  })
+
+  it('presents as a bottom action sheet on phones and keeps roles, keyboard and focus return', async () => {
+    document.documentElement.classList.add('compact')
+    const host = document.createElement('div')
+    host.className = 'host'
+    document.body.appendChild(host)
+    const trigger = document.createElement('button')
+    trigger.textContent = '更多操作'
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const wrapper = mount(Menu, { attachTo: host, props: { items, label: '配置操作' } })
+    await settle()
+
+    // Teleported out of clipping/transformed containers, with a backdrop and a cancel button.
+    const menu = document.body.querySelector<HTMLElement>('[role="menu"]')
+    expect(menu?.classList.contains('sheet')).toBe(true)
+    expect(host.querySelector('[role="menu"]')).toBeNull()
+    expect(menu?.style.getPropertyValue('--menu-max-w')).toBe('')
+    expect(document.body.querySelector('[data-testid="menu-sheet-backdrop"]')).not.toBeNull()
+    expect(document.body.querySelectorAll('[role="menuitem"]')).toHaveLength(4)
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+    press(document.activeElement ?? document, 'ArrowDown')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('copy')
+
+    // Tapping the backdrop dismisses it like any outside press.
+    document.body.querySelector('[data-testid="menu-sheet-backdrop"]')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    await wrapper.setProps({ open: false })
+    await settle()
+    expect(document.body.querySelector('[data-testid="menu-sheet-backdrop"]')).toBeNull()
+
+    // Cancel closes and returns focus to the trigger.
+    trigger.focus()
+    await wrapper.setProps({ open: true })
+    await settle()
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+    ;(document.body.querySelector('[data-testid="menu-sheet-cancel"]') as HTMLButtonElement).click()
+    expect(wrapper.emitted('close')).toHaveLength(2)
+    expect(document.activeElement).toBe(trigger)
+    wrapper.unmount()
   })
 
   it('provides global trigger indicator and enhanced menu item styles in src/styles.css', () => {

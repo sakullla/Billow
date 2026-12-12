@@ -1,0 +1,341 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   Billow design tokens — the single source of truth.
+   System-native refined style: neutral grouped surfaces (iOS/macOS-like),
+   one accent from the active palette, semantic good/fair/poor colors.
+   Loaded first. No other stylesheet may redefine these tokens; palettes.css
+   only overrides accent/tint tokens. Base values are mirrored in
+   src/lib/palettes.ts (PALETTE_META) for the native system bars.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  color-scheme: light;
+
+  /* ── Surfaces ── */
+  --bg: #f2f2f7;
+  --chrome: #e8e8ed;
+  --surface: #ffffff;
+  --surface-2: #f7f7fa;
+  --sunken: #ebebf0;
+  --surface-tint: color-mix(in srgb, var(--surface) 88%, var(--bg));
+  --hover: rgba(60, 60, 67, 0.06);
+  --separator: rgba(60, 60, 67, 0.16);
+  --border: rgba(60, 60, 67, 0.12);
+  --border-input: rgba(60, 60, 67, 0.2);
+  --border-strong: #8e8e93;
+  --card-border: rgba(60, 60, 67, 0.1);
+  --card-border-subtle: rgba(60, 60, 67, 0.07);
+  --card-highlight: inset 0 0 0 0 transparent;
+  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --glass: rgba(249, 249, 251, 0.78);
+  --glass-border: rgba(60, 60, 67, 0.14);
+  --glass-blur: saturate(180%) blur(20px);
+  --page-wash: none;
+  --overlay-bg: rgba(0, 0, 0, 0.32);
+  --overlay-rgb: 0, 0, 0;
+  --toggle-off: #e3e3e8;
+  --toggle-knob-off: #ffffff;
+  --toggle-knob-spinner: #3c3c43;
+
+  /* ── Text ── */
+  --text: #111114;
+  --text-2: #3c3c43;
+  --text-3: #6e6e73;
+  --text-4: rgba(60, 60, 67, 0.4);
+  --muted: var(--text-3);
+
+  /* ── Accent (default palette: teal / 碧潮; overridden by palettes.css) ── */
+  --accent: #1f7a73;
+  --accent-hover: #196660;
+  --accent-ink: #196660;
+  --accent-soft: rgba(31, 122, 115, 0.1);
+  --accent-ring: color-mix(in srgb, var(--accent) 52%, transparent);
+  --on-accent: #ffffff;
+  --primary-fill: var(--accent);
+  --primary-shadow: none;
+  --brand-tile: linear-gradient(145deg, #2c9188 0%, #1f7a73 54%, #175c56 100%);
+  --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 1px 2px rgba(0, 0, 0, 0.08);
+  --hero-wash: none;
+  --flow-gradient: linear-gradient(90deg, var(--accent), var(--data-down));
+  --flow-gradient-warn: linear-gradient(90deg, var(--fair), var(--poor));
+
+  /* ── Semantic states ── */
+  --good: #2fa35a;
+  --good-soft: rgba(47, 163, 90, 0.12);
+  --good-ink: #1d7a40;
+  --fair: #d9901a;
+  --fair-soft: rgba(217, 144, 26, 0.13);
+  --fair-ink: #9a5f0c;
+  --poor: #e5484d;
+  --poor-soft: rgba(229, 72, 77, 0.1);
+  --poor-ink: #c1272d;
+  --danger-bg: #c93b3b;
+  --danger-hover: #b33232;
+  --on-poor: #ffffff;
+  --on-inverse-good: #6bd08f;
+  --latency-good-bg: var(--good-soft);
+  --latency-fair-bg: var(--fair-soft);
+  --latency-poor-bg: var(--poor-soft);
+  --tint-violet: rgba(94, 92, 230, 0.1);
+  --tint-violet-ink: #4b49b8;
+  --tint-amber: rgba(217, 144, 26, 0.13);
+  --tint-amber-ink: #8f5410;
+
+  --segment-active-bg: #ffffff;
+  --segment-active-border: rgba(0, 0, 0, 0.04);
+  --toast-bg: rgba(28, 28, 30, 0.92);
+  --toast-fg: #f5f5f7;
+  --toast-border: rgba(255, 255, 255, 0.08);
+  --toast-error-bg: #c1272d;
+  --toast-error-fg: #ffffff;
+  --toast-error-border: rgba(255, 255, 255, 0.16);
+  --toast-error-icon: #ffffff;
+
+  /* ── Telemetry series ── */
+  --data-down: #2378a6;
+  --data-up: #5e5ce6;
+  --up: var(--data-up);
+  --down: var(--data-down);
+
+  /* ── Typography ── */
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI Variable', 'Segoe UI', Roboto, 'Noto Sans SC', 'Microsoft YaHei', sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, 'JetBrains Mono', monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+  --text-2xl: 26px;
+  --text-3xl: 30px;
+  /* Semantic type scale (large title / title / title 3 / body / secondary / footnote / caption) */
+  --type-large-title: 30px;
+  --type-title: 20px;
+  --type-title-3: 17px;
+  --type-body: 15px;
+  --type-secondary: 14px;
+  --type-footnote: 13px;
+  --type-caption: 12px;
+  --leading-tight: 1.22;
+  --leading-normal: 1.45;
+  --leading-relaxed: 1.6;
+
+  /* ── Spacing & density ── */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --page-pad: 24px;
+  --page-pad-x: 28px;
+  --card-pad: 16px;
+  --row-gap: 14px;
+  --row-min-h: 48px;
+  --touch-min: 44px;
+  --content-max: 1080px;
+
+  /* ── Radii ── */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-control: 10px;
+  --radius-card: 14px;
+  --radius-panel: 16px;
+  --radius-sheet: 16px;
+  --radius-pill: 999px;
+
+  /* ── Motion ── */
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 260ms;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* ── Elevation ── */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 8px 24px -8px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.05);
+  --shadow-lg: 0 24px 60px -16px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.06);
+  --dock-shadow: none;
+
+  /* ── Layout ── */
+  --sidebar: 228px;
+  --sidebar-collapsed: 72px;
+  --tabbar-h: 50px;
+  --dock-clearance: calc(var(--tabbar-h) + var(--safe-bottom));
+
+  /* ── Safe areas ── */
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--native-top, 0px));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--native-right, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-bottom, 0px));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--native-left, 0px));
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --bg: #000000;
+    --chrome: #161618;
+    --surface: #1c1c1e;
+    --surface-2: #2c2c2e;
+    --sunken: #121214;
+    --hover: rgba(235, 235, 245, 0.07);
+    --separator: rgba(84, 84, 88, 0.48);
+    --border: rgba(84, 84, 88, 0.4);
+    --border-input: rgba(235, 235, 245, 0.16);
+    --border-strong: #636366;
+    --card-border: rgba(255, 255, 255, 0.06);
+    --card-border-subtle: rgba(255, 255, 255, 0.045);
+    --card-shadow: none;
+    --glass: rgba(22, 22, 24, 0.78);
+    --glass-border: rgba(255, 255, 255, 0.1);
+    --overlay-bg: rgba(0, 0, 0, 0.56);
+    --toggle-off: #39393d;
+    --toggle-knob-off: #f5f5f7;
+    --toggle-knob-spinner: #1c1c1e;
+
+    --text: #f5f5f7;
+    --text-2: #d1d1d6;
+    --text-3: #98989f;
+    --text-4: rgba(235, 235, 245, 0.34);
+
+    --accent: #4fb3a9;
+    --accent-hover: #64bfb6;
+    --accent-ink: #72c7be;
+    --accent-soft: rgba(79, 179, 169, 0.16);
+    --on-accent: #0c2220;
+    --brand-tile: linear-gradient(145deg, #4fb3a9 0%, #2a877e 54%, #1b615b 100%);
+    --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.05);
+
+    --good: #3ec26b;
+    --good-soft: rgba(62, 194, 107, 0.16);
+    --good-ink: #5fd68a;
+    --fair: #f0a530;
+    --fair-soft: rgba(240, 165, 48, 0.16);
+    --fair-ink: #f5bd62;
+    --poor: #ff6369;
+    --poor-soft: rgba(255, 99, 105, 0.16);
+    --poor-ink: #ff8a8f;
+    --danger-bg: #b83b3b;
+    --danger-hover: #c94444;
+    --tint-violet: rgba(140, 147, 214, 0.16);
+    --tint-violet-ink: #b2b7e8;
+    --tint-amber: rgba(240, 165, 48, 0.16);
+    --tint-amber-ink: #f5bd62;
+
+    --segment-active-bg: #636366;
+    --segment-active-border: rgba(255, 255, 255, 0.06);
+    --toast-bg: rgba(44, 44, 46, 0.96);
+    --toast-fg: #f5f5f7;
+    --toast-border: rgba(255, 255, 255, 0.1);
+    --toast-error-bg: rgba(170, 40, 46, 0.95);
+    --toast-error-border: rgba(255, 138, 143, 0.28);
+    --toast-error-icon: #ffd0d2;
+
+    --data-down: #5caad1;
+    --data-up: #8c8aff;
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.6);
+    --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.72);
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #000000;
+  --chrome: #161618;
+  --surface: #1c1c1e;
+  --surface-2: #2c2c2e;
+  --sunken: #121214;
+  --hover: rgba(235, 235, 245, 0.07);
+  --separator: rgba(84, 84, 88, 0.48);
+  --border: rgba(84, 84, 88, 0.4);
+  --border-input: rgba(235, 235, 245, 0.16);
+  --border-strong: #636366;
+  --card-border: rgba(255, 255, 255, 0.06);
+  --card-border-subtle: rgba(255, 255, 255, 0.045);
+  --card-shadow: none;
+  --glass: rgba(22, 22, 24, 0.78);
+  --glass-border: rgba(255, 255, 255, 0.1);
+  --overlay-bg: rgba(0, 0, 0, 0.56);
+  --toggle-off: #39393d;
+  --toggle-knob-off: #f5f5f7;
+  --toggle-knob-spinner: #1c1c1e;
+
+  --text: #f5f5f7;
+  --text-2: #d1d1d6;
+  --text-3: #98989f;
+  --text-4: rgba(235, 235, 245, 0.34);
+
+  --accent: #4fb3a9;
+  --accent-hover: #64bfb6;
+  --accent-ink: #72c7be;
+  --accent-soft: rgba(79, 179, 169, 0.16);
+  --on-accent: #0c2220;
+  --brand-tile: linear-gradient(145deg, #4fb3a9 0%, #2a877e 54%, #1b615b 100%);
+  --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.05);
+
+  --good: #3ec26b;
+  --good-soft: rgba(62, 194, 107, 0.16);
+  --good-ink: #5fd68a;
+  --fair: #f0a530;
+  --fair-soft: rgba(240, 165, 48, 0.16);
+  --fair-ink: #f5bd62;
+  --poor: #ff6369;
+  --poor-soft: rgba(255, 99, 105, 0.16);
+  --poor-ink: #ff8a8f;
+  --danger-bg: #b83b3b;
+  --danger-hover: #c94444;
+  --tint-violet: rgba(140, 147, 214, 0.16);
+  --tint-violet-ink: #b2b7e8;
+  --tint-amber: rgba(240, 165, 48, 0.16);
+  --tint-amber-ink: #f5bd62;
+
+  --segment-active-bg: #636366;
+  --segment-active-border: rgba(255, 255, 255, 0.06);
+  --toast-bg: rgba(44, 44, 46, 0.96);
+  --toast-fg: #f5f5f7;
+  --toast-border: rgba(255, 255, 255, 0.1);
+  --toast-error-bg: rgba(170, 40, 46, 0.95);
+  --toast-error-border: rgba(255, 138, 143, 0.28);
+  --toast-error-icon: #ffd0d2;
+
+  --data-down: #5caad1;
+  --data-up: #8c8aff;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.6);
+  --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.72);
+}
+
+/* ── Compact (phone-width) density ── */
+.compact {
+  --page-pad: 14px;
+  --page-pad-x: 16px;
+  --card-pad: 14px;
+  --row-gap: 12px;
+  --radius-card: 12px;
+  --text-base: 15px;
+  --row-min-h: 44px;
+}
+
+/* ── iOS: system UI font and Dynamic-Type-like scale ── */
+:root[data-ios] {
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', system-ui, sans-serif;
+}
+:root[data-ios-compact] {
+  --text-xs: 11.5px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 15.5px;
+  --text-lg: 17px;
+  --text-xl: 22px;
+  --text-2xl: 28px;
+  --text-3xl: 32px;
+  --type-large-title: 32px;
+  --type-body: 16px;
+  --tabbar-h: 50px;
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  :root[data-ios-compact] {
+    --tabbar-h: 44px;
+  }
+}

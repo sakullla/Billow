@@ -1,28 +1,8 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   Billow 6 — "Calm Precision / 静澜"
-   Loaded last. Unifies design tokens, tonal elevation, radii, typography,
-   desktop shell, floating mobile glass dock + bottom scrim, and cross-page
-   visual craft while inheriting all 6 color palettes and light/dark themes.
+   Billow 6 — cross-page visual craft (page-level rules pending migration).
+   Tokens live in tokens.css; shell and shared components in native.css.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-:root {
-  --radius-xs: 7px;
-  --radius-control: 12px;
-  --radius-card: 20px;
-  --radius-panel: 22px;
-  --radius-sheet: 26px;
-  --card-border: color-mix(in srgb, var(--text) 6.5%, transparent);
-  --card-border-subtle: color-mix(in srgb, var(--text) 4.5%, transparent);
-  --surface-tint: color-mix(in srgb, var(--surface) 88%, var(--bg));
-  --glass: color-mix(in srgb, var(--surface) 82%, transparent);
-  --glass-border: color-mix(in srgb, var(--text) 8.5%, transparent);
-  --page-wash:
-    radial-gradient(960px 440px at 0% -12%, color-mix(in srgb, var(--accent) 7.5%, transparent), transparent 62%),
-    radial-gradient(760px 420px at 105% -6%, color-mix(in srgb, var(--data-down) 5%, transparent), transparent 64%);
-  --card-shadow: 0 1px 2px rgba(12, 22, 26, 0.03), 0 8px 24px -16px rgba(12, 22, 26, 0.14);
-  --dock-shadow: 0 14px 34px -12px rgba(12, 22, 26, 0.24), 0 2px 8px -2px rgba(12, 22, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.65);
-  --dock-clearance: calc(64px + max(12px, var(--safe-bottom)));
-}
 
 /* ───────────── Surfaces & Elevation ───────────── */
 :root .shell:not(.compact) .main {
@@ -41,12 +21,6 @@
   border-radius: var(--radius-card);
   border-color: var(--card-border);
   box-shadow: var(--card-shadow), var(--card-highlight);
-}
-.compact {
-  --radius-card: 20px;
-  --page-pad: 14px;
-  --page-pad-x: 16px;
-  --row-gap: 12px;
 }
 .compact .card,
 .compact .page.proxies .group {
@@ -171,167 +145,7 @@
   letter-spacing: 0;
 }
 
-/* ───────────── Desktop Sidebar ───────────── */
-.sidebar {
-  padding: 16px 12px 12px;
-  gap: 8px;
-}
-.brand {
-  padding: 4px 6px 8px;
-}
-.side-search {
-  height: 36px;
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--surface) 64%, transparent);
-  border: 1px solid var(--card-border);
-  box-shadow: none;
-  margin-bottom: 4px;
-}
-.side-search:hover {
-  background: var(--surface);
-  border-color: var(--border-input);
-}
-.nav-group-label {
-  font-size: 11px;
-  font-weight: 640;
-  letter-spacing: 0.03em;
-  color: var(--text-3);
-  opacity: 0.78;
-}
-.nav-item {
-  position: relative;
-  border-radius: 11px;
-  min-height: 36px;
-  font-weight: 540;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-.nav-item:hover:not(.active) {
-  background: color-mix(in srgb, var(--text) 4.5%, transparent);
-}
-.nav-item.active {
-  background: color-mix(in srgb, var(--accent) 11%, var(--surface));
-  color: var(--text);
-  font-weight: 640;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, var(--card-border));
-}
-.nav-item.active .icon {
-  color: var(--accent-ink);
-}
-.sidebar:not(.collapsed) .nav-item.active::before {
-  content: '';
-  position: absolute;
-  left: -6px;
-  top: 9px;
-  bottom: 9px;
-  width: 3px;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
-}
-.sidebar.collapsed .nav-item.active::before {
-  display: none;
-}
-.sidebar.collapsed .side-search,
-.sidebar.collapsed .nav-item {
-  width: 40px;
-  height: 40px;
-  min-height: 40px;
-  border-radius: 12px;
-}
-.sidebar.collapsed .side-status {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-pill);
-}
-.sidebar.collapsed .nav-count {
-  top: 2px;
-  right: 2px;
-}
-.side-status {
-  border-radius: 16px;
-  border: 1px solid var(--card-border);
-  background: color-mix(in srgb, var(--surface) 78%, transparent);
-  box-shadow: none;
-}
-.side-status.on {
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--card-border));
-  background:
-    radial-gradient(120% 120% at 0% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 72%),
-    var(--surface);
-  box-shadow: 0 2px 8px -4px color-mix(in srgb, var(--accent) 22%, transparent);
-}
-
-/* ───────────── Mobile Dock & Bottom Edge Scrim ───────────── */
-.compact .page {
-  padding-bottom: calc(var(--dock-clearance) + 28px);
-}
-.mobile-bottom-veil {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: calc(var(--dock-clearance) + 34px);
-  z-index: 18;
-  pointer-events: none;
-  background: linear-gradient(
-    to bottom,
-    transparent 0%,
-    color-mix(in srgb, var(--bg) 74%, transparent) 44%,
-    color-mix(in srgb, var(--bg) 96%, transparent) 78%,
-    var(--bg) 100%
-  );
-}
-html[data-keyboard] .mobile-bottom-veil {
-  display: none;
-}
-.compact .tabbar {
-  z-index: 20;
-  left: calc(14px + var(--safe-left));
-  right: calc(14px + var(--safe-right));
-  bottom: max(12px, calc(var(--safe-bottom) + 4px));
-  min-height: 0;
-  padding: 5px;
-  border-radius: 26px;
-  border: 1px solid var(--glass-border);
-  background: color-mix(in srgb, var(--surface) 84%, transparent);
-  backdrop-filter: saturate(190%) blur(28px);
-  -webkit-backdrop-filter: saturate(190%) blur(28px);
-  box-shadow: var(--dock-shadow);
-  gap: 3px;
-}
-@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
-  .compact .tabbar {
-    border-top-width: 1px;
-  }
-}
-.compact .tab {
-  min-height: 48px;
-  border-radius: 21px;
-  gap: 2px;
-  font-size: 10.5px;
-  font-weight: 580;
-  color: var(--text-3);
-  transition: background var(--dur-base) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
-}
-.compact .tab:active {
-  transform: scale(0.96);
-}
-.compact .tab.active {
-  background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent-ink);
-  font-weight: 700;
-}
-.compact .tab.active .tab-icon-wrap {
-  transform: none;
-}
-
-/* Keep mobile toasts and floating save bars cleanly above the floating dock */
-.compact .toasts {
-  bottom: calc(var(--dock-clearance) + 12px);
-}
-.settings-phone .save-bar,
-.settings-phone .floating-save-bar {
-  bottom: calc(var(--dock-clearance) + 12px);
-}
+/* Desktop sidebar and mobile tab bar live in native.css. */
 
 /* ───────────── Lists and Rows Shared Across Pages ───────────── */
 .delay,
@@ -553,15 +367,6 @@ html[data-keyboard] .mobile-bottom-veil {
 
 /* ───────────── Dark Theme Depth ───────────── */
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --card-border: rgba(255, 255, 255, 0.068);
-    --card-border-subtle: rgba(255, 255, 255, 0.045);
-    --glass: color-mix(in srgb, var(--surface) 84%, transparent);
-    --glass-border: rgba(255, 255, 255, 0.09);
-    --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-    --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -18px rgba(0, 0, 0, 0.56);
-    --dock-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  }
   :root:not([data-theme='light']) .shell .segmented {
     background: rgba(255, 255, 255, 0.055);
   }
@@ -573,15 +378,6 @@ html[data-keyboard] .mobile-bottom-veil {
   :root:not([data-theme='light']) .shell.compact .settings-search {
     background: rgba(255, 255, 255, 0.06);
   }
-}
-:root[data-theme='dark'] {
-  --card-border: rgba(255, 255, 255, 0.068);
-  --card-border-subtle: rgba(255, 255, 255, 0.045);
-  --glass: color-mix(in srgb, var(--surface) 84%, transparent);
-  --glass-border: rgba(255, 255, 255, 0.09);
-  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -18px rgba(0, 0, 0, 0.56);
-  --dock-shadow: 0 18px 44px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 :root[data-theme='dark'] .shell .segmented {
   background: rgba(255, 255, 255, 0.055);
