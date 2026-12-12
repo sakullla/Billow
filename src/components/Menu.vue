@@ -306,8 +306,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!-- Sheets render in <body>; data-focus-portal tells an enclosing dialog's focus trap to leave them alone. -->
   <Teleport to="body" :disabled="!sheet">
-  <div v-if="open && sheet" class="menu-sheet-backdrop" aria-hidden="true" data-testid="menu-sheet-backdrop" />
+  <div v-if="open && sheet" class="menu-sheet-backdrop" aria-hidden="true" data-testid="menu-sheet-backdrop" data-focus-portal />
   <Transition :name="sheet ? 'menu-sheet' : 'menu-pop'" appear>
     <div
       v-if="open"
@@ -315,6 +316,7 @@ onBeforeUnmount(() => {
       class="menu"
       :class="[effectiveAlign, { above, sheet }]"
       :style="menuStyle"
+      :data-focus-portal="sheet ? '' : undefined"
       role="menu"
       :aria-label="resolvedLabel"
       @keydown="onKeydown"
@@ -358,6 +360,7 @@ onBeforeUnmount(() => {
     class="menu-sheet-cancel"
     tabindex="-1"
     data-testid="menu-sheet-cancel"
+    data-focus-portal
     @mousedown.stop
     @click="close(true)"
   >

@@ -1797,10 +1797,13 @@ export function createStore(backend: Backend) {
   )
 
   // Reconnecting gets a fresh automatic lookup when the option is on (R40, R5).
+  // Connecting with the exit IP sheet open answers the question the user asked
+  // by opening it: one manual lookup, even with the automatic option off (R7).
   watch(
     () => snapshot.value.connected,
     (connected, was) => {
       if (connected && !was && autoExitIp.value) void queryExitIp()
+      else if (connected && !was && exitIpSheetOpen.value && !exitIp.value) void queryExitIp({ manual: true })
       if (!connected && was) {
         clearExitIp()
       }

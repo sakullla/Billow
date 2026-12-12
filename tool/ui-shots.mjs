@@ -132,6 +132,7 @@ async function startVite(port) {
 function pageUrl(base, form) {
   const url = new URL(base)
   if (form === 'android') url.searchParams.set('demo', 'android')
+  if (form === 'ios') url.searchParams.set('demo', 'ios')
   if (form === 'macos') url.searchParams.set('chrome', 'macos')
   return url.toString()
 }

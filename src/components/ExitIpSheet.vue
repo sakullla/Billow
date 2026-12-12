@@ -132,6 +132,11 @@ function connectNow() {
           <span class="spinner" aria-hidden="true" />
           <span>{{ t('exitIp.querying') }}</span>
         </div>
+        <p
+          v-else-if="!store.exitIpError.value"
+          class="exit-sheet-empty"
+          data-testid="exit-ip-sheet-empty"
+        >{{ t('exitIp.onDemandHint') }}</p>
         <p v-if="store.exitIpError.value" class="field-error small exit-sheet-error" role="alert" data-testid="exit-ip-sheet-error">
           <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
         </p>
@@ -164,6 +169,12 @@ function connectNow() {
 </template>
 
 <style scoped>
+.exit-sheet-empty {
+  margin: 0;
+  padding: var(--space-4) var(--space-2);
+  color: var(--text-3);
+  text-align: center;
+}
 .exit-sheet {
   display: flex;
   flex-direction: column;

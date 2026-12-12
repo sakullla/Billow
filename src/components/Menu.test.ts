@@ -2,10 +2,11 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
-import { nextTick } from 'vue'
+import { defineComponent, h, nextTick, ref } from 'vue'
 import { applyLocale } from '../lib/i18n'
 import ContextMenu from './ContextMenu.vue'
 import Menu, { type MenuItem } from './Menu.vue'
+import Modal from './Modal.vue'
 
 const items: MenuItem[] = [
   { id: 'edit', label: '编辑信息', icon: 'edit' },
@@ -335,6 +336,57 @@ describe('Menu', () => {
     ;(document.body.querySelector('[data-testid="menu-sheet-cancel"]') as HTMLButtonElement).click()
     expect(wrapper.emitted('close')).toHaveLength(2)
     expect(document.activeElement).toBe(trigger)
+    wrapper.unmount()
+  })
+
+  it('keeps keyboard focus in a phone action sheet opened inside a dialog', async () => {
+    document.documentElement.classList.add('compact')
+    const menuOpen = ref(false)
+    const Host = defineComponent({
+      setup() {
+        return () =>
+          h(Modal, { title: '快照', onClose: () => {} }, () => [
+            h('button', { type: 'button', 'data-testid': 'more', onClick: () => (menuOpen.value = true) }, '更多'),
+            h(Menu, { open: menuOpen.value, items, label: '快照操作', onClose: () => (menuOpen.value = false) }),
+          ])
+      },
+    })
+    const wrapper = mount(Host, { attachTo: document.body })
+    await settle()
+    const more = document.body.querySelector<HTMLButtonElement>('[data-testid="more"]')!
+    more.focus()
+    more.click()
+    await settle()
+
+    const menu = document.body.querySelector<HTMLElement>('[role="menu"]')!
+    expect(menu.classList.contains('sheet')).toBe(true)
+    // Rendered outside the dialog panel, so it must opt out of the dialog's focus trap.
+    expect(menu.closest('[role="dialog"]')).toBeNull()
+    expect(menu.hasAttribute('data-focus-portal')).toBe(true)
+    expect(document.body.querySelector('[data-testid="menu-sheet-backdrop"]')?.hasAttribute('data-focus-portal')).toBe(true)
+    expect(document.body.querySelector('[data-testid="menu-sheet-cancel"]')?.hasAttribute('data-focus-portal')).toBe(true)
+
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+    press(document.activeElement!, 'ArrowDown')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('copy')
+    press(document.activeElement!, 'End')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('delete')
+    press(document.activeElement!, 'Home')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+
+    // Escape closes only the sheet and returns focus to its trigger inside the dialog.
+    press(document.activeElement!, 'Escape')
+    await settle()
+    expect(menuOpen.value).toBe(false)
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(document.activeElement).toBe(more)
+    wrapper.unmount()
+  })
+
+  it('keeps popover menus inside a dialog trapped with the dialog on wide screens', async () => {
+    const wrapper = mount(Menu, { attachTo: document.body, props: { items } })
+    await settle()
+    expect(document.body.querySelector('[role="menu"]')?.hasAttribute('data-focus-portal')).toBe(false)
     wrapper.unmount()
   })
 

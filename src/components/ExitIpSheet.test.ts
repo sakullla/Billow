@@ -53,6 +53,37 @@ describe('ExitIpSheet (R7)', () => {
     expect(store.snapshot.value.connected).toBe(true)
     // Connecting from the sheet does not jump pages either.
     expect(store.page.value).toBe('proxies')
+    // The sheet asked for the exit IP, so connecting answers it once even with
+    // the automatic lookup off, instead of leaving an empty sheet.
+    expect(store.app.value?.auto_exit_ip).toBeFalsy()
+    await settle(600)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(body().get('[data-testid="exit-ip-sheet-ip"]').text()).toContain('203.0.113.42')
+    expect(body().find('[data-testid="exit-ip-sheet-empty"]').exists()).toBe(false)
+  })
+
+  it('does not look up the exit IP on connect while the sheet is closed and auto lookup is off', async () => {
+    const { wrapper, store, backend } = await mountApp()
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(2000)
+    expect(store.snapshot.value.connected).toBe(true)
+    expect(exitSpy).not.toHaveBeenCalled()
+  })
+
+  it('shows an on-demand hint instead of an empty body when connected without an answer', async () => {
+    const { wrapper, store } = await mountApp()
+    await wrapper.get('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    store.openExitIpSheet()
+    await settle(600)
+    expect(body().find('[data-testid="exit-ip-sheet-ip"]').exists()).toBe(true)
+    // An answer can be dropped (e.g. a lookup outlived its session); the sheet
+    // then explains how to query rather than rendering nothing.
+    store.exitIp.value = null
+    await settle(40)
+    expect(body().get('[data-testid="exit-ip-sheet-empty"]').text()).toContain('点击检测当前代理出口 IP')
+    expect(body().get('[data-testid="exit-ip-sheet-refresh"]').attributes('disabled')).toBeUndefined()
   })
 
   it('queries once on open, shows IP, region, carrier, details, source and timing, and copies on tap', async () => {

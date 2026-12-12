@@ -2499,11 +2499,22 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.engine = engine
       return engine
     },
+    // The demo tunnel comes up like the desktop kernel so `?demo=ios` previews
+    // (ui-shots) can show the connected iOS UI.
     async iosConnect() {
       await wait(200)
+      if (startKernel()) state.vpn = true
     },
     async iosDisconnect() {
       await wait(100)
+      state.connected = false
+      state.kernel_running = false
+      state.vpn = false
+      state.running_engine = null
+      state.engine_version = null
+      state.engine_identity = null
+      startedAt = null
+      autoNow.clear()
     },
     async iosStatus(engine) {
       return {

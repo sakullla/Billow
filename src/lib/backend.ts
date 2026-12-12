@@ -976,12 +976,14 @@ function createTauriBackend(): Backend {
   }
 }
 
-/** Browser previews can pick the demo shape: `?demo=android|empty|many|long`, comma-separated. */
+/** Browser previews can pick the demo shape: `?demo=android|ios|empty|many|long`, comma-separated. */
 function demoOptionsFromUrl() {
   if (typeof window === 'undefined') return {}
   const flags = new URLSearchParams(window.location.search).getAll('demo').join(',').split(',')
   return {
     platform: flags.includes('android') ? ('android' as const) : ('desktop' as const),
+    // `ios` reports AppInfo.platform 'ios' so the shell renders the iOS UI (ui-shots).
+    os: flags.includes('ios') ? 'ios' : undefined,
     profiles: !flags.includes('empty'),
     manyProviders: flags.includes('many'),
     longNames: flags.includes('long'),

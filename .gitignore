@@ -18,3 +18,6 @@ src-tauri/icons/ios/
 # Cached HTTP provider payloads
 .billow-provider-cache/
 /src-tauri/gen/android/app/src/main/assets/billow-kernel.json
+
+# UI acceptance screenshots (npm run ui:shots)
+.ui-shots/

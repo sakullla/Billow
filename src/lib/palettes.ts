@@ -26,7 +26,9 @@ export interface PaletteMeta {
 /**
  * Neutral system surfaces shared by every palette. Values mirror `--bg`,
  * `--chrome`, `--surface` and `--text` in `src/styles/tokens.css` (the single
- * token source); palettes only change the accent.
+ * token source); palettes only change the accent. Chromatic accents are
+ * desaturated ~10% (HSL) from the original palette for a calmer, system-native
+ * tint; graphite stays neutral.
  */
 export const NEUTRAL_LIGHT = {
   bg: '#f2f2f7',
@@ -51,32 +53,32 @@ export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
   teal: {
     id: 'teal',
     name: '碧潮',
-    light: { ...NEUTRAL_LIGHT, accent: '#1f7a73', onAccent: '#ffffff' },
-    dark: { ...NEUTRAL_DARK, accent: '#4fb3a9', onAccent: '#0c2220' },
+    light: { ...NEUTRAL_LIGHT, accent: '#24756f', onAccent: '#ffffff' },
+    dark: { ...NEUTRAL_DARK, accent: '#54aea5', onAccent: '#0c2220' },
   },
   sapphire: {
     id: 'sapphire',
     name: '晴空蓝',
-    light: { ...NEUTRAL_LIGHT, accent: '#2d62c8', onAccent: '#ffffff' },
-    dark: { ...NEUTRAL_DARK, accent: '#6d9be0', onAccent: '#0d1a2e' },
+    light: { ...NEUTRAL_LIGHT, accent: '#3564c0', onAccent: '#ffffff' },
+    dark: { ...NEUTRAL_DARK, accent: '#739cda', onAccent: '#0d1a2e' },
   },
   indigo: {
     id: 'indigo',
     name: '星夜靛',
-    light: { ...NEUTRAL_LIGHT, accent: '#5258b8', onAccent: '#ffffff' },
-    dark: { ...NEUTRAL_DARK, accent: '#8c93d6', onAccent: '#13152b' },
+    light: { ...NEUTRAL_LIGHT, accent: '#575cb3', onAccent: '#ffffff' },
+    dark: { ...NEUTRAL_DARK, accent: '#9096d2', onAccent: '#13152b' },
   },
   terracotta: {
     id: 'terracotta',
     name: '暖砂陶',
-    light: { ...NEUTRAL_LIGHT, accent: '#a85734', onAccent: '#ffffff' },
-    dark: { ...NEUTRAL_DARK, accent: '#d48c6a', onAccent: '#24130b' },
+    light: { ...NEUTRAL_LIGHT, accent: '#a2593a', onAccent: '#ffffff' },
+    dark: { ...NEUTRAL_DARK, accent: '#cf8e6f', onAccent: '#24130b' },
   },
   berry: {
     id: 'berry',
     name: '绯莓',
-    light: { ...NEUTRAL_LIGHT, accent: '#a33b64', onAccent: '#ffffff' },
-    dark: { ...NEUTRAL_DARK, accent: '#d182a1', onAccent: '#260f19' },
+    light: { ...NEUTRAL_LIGHT, accent: '#9e4065', onAccent: '#ffffff' },
+    dark: { ...NEUTRAL_DARK, accent: '#cd86a2', onAccent: '#260f19' },
   },
   graphite: {
     id: 'graphite',
