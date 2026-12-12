@@ -1,9 +1,9 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   Home View — Surge / Stash Modular Bento Dashboard.
+   Home View — Platform-Native Control Center.
    Template order matches mobile order; wide desktop places regions by grid area
    with grid-template-rows: auto 1fr and align-items: start so Subscription/Info
-   always sits directly beneath the Connect/Bento column with zero vertical blank
-   gap when Proxy Groups expands.
+   always sits directly beneath the primary column with zero vertical blank gap
+   when Proxy Groups expands.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 .page.home {
@@ -75,7 +75,7 @@
   .shell:not(.compact) .home-info { grid-area: info; }
 }
 
-/* ───────────── Left / Primary Modular Bento Stack ───────────── */
+/* ───────────── Primary Column Stack & Shared Native Panel ───────────── */
 .home-connect {
   display: flex;
   flex-direction: column;
@@ -83,22 +83,45 @@
   min-width: 0;
 }
 
-/* 1. Hero Connection Card */
-.home-hero {
+.home-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-card);
+  box-shadow: var(--card-shadow), var(--card-highlight);
+  overflow: hidden;
+}
+:root[data-platform='ios'] .home-panel {
+  border: 0.5px solid var(--card-border);
+  box-shadow: none;
+}
+:root[data-platform='android'] .home-panel {
+  box-shadow: var(--card-shadow);
+}
+
+/* ───────────── 1. Unified Native Control Center ───────────── */
+.home-control-center {
   position: relative;
-  gap: 12px;
-  padding: 16px 18px;
-  transition: border-color var(--dur-base) var(--ease), background var(--dur-base) var(--ease);
+  transition: border-color var(--dur-base) var(--ease);
 }
-.compact .home-hero {
-  padding: 14px 16px;
-}
-.home-hero.on:not(.bare) {
-  background-image: var(--hero-glow);
+.home-control-center.on:not(.bare) {
   border-color: var(--accent-border);
 }
-.home-hero.bare {
-  border-color: color-mix(in srgb, var(--fair) 34%, var(--card-border));
+.home-control-center.bare {
+  border-color: color-mix(in srgb, var(--fair) 44%, var(--card-border));
+}
+
+.home-hero-band {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 15px 16px 14px;
+}
+.compact .home-hero-band {
+  gap: 8px;
+  padding: 14px 15px 12px;
 }
 .home-connect-top {
   display: flex;
@@ -108,6 +131,13 @@
 }
 .home-connect-state {
   min-width: 0;
+  flex: 1 1 auto;
+}
+.home-status-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .home-status-word {
   margin: 0;
@@ -115,31 +145,33 @@
   font-weight: 720;
   letter-spacing: -0.024em;
   line-height: 1.2;
+  color: var(--text);
 }
 .home-status-line {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   color: var(--text-3);
   font-size: var(--type-footnote);
+  line-height: 1.35;
 }
 .home-status-text {
   min-width: 0;
 }
 .home-status-dot {
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--text-4);
   transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
-.home-hero.on .home-status-dot {
+.home-control-center.on .home-status-dot {
   background: var(--good);
   box-shadow: 0 0 0 3px var(--good-soft);
 }
-.home-hero.pending .home-status-dot {
+.home-control-center.pending .home-status-dot {
   background: var(--fair);
   box-shadow: 0 0 0 3px var(--fair-soft);
 }
@@ -152,76 +184,94 @@
   flex: none;
 }
 .home-power {
-  display: flex;
-  flex-direction: column;
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-width: var(--touch-min);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--text-2);
+  justify-content: center;
+  gap: 7px;
+  min-width: 96px;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: var(--accent);
+  color: var(--on-accent);
   font: inherit;
+  font-size: var(--type-secondary);
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  box-shadow: var(--primary-shadow);
+  transition:
+    background var(--dur-fast) var(--ease),
+    border-color var(--dur-fast) var(--ease),
+    color var(--dur-fast) var(--ease),
+    transform var(--dur-fast) var(--ease);
+}
+.compact .home-power {
+  min-width: 88px;
+  height: 40px;
+  padding: 0 15px;
 }
 .home-power .connect-glyph {
-  display: grid;
+  display: inline-grid;
   place-items: center;
-  width: 58px;
-  height: 58px;
-  border-radius: 50%;
-  border: 1px solid var(--card-border);
-  background: var(--sunken);
-  box-shadow: var(--card-highlight);
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
-}
-.compact .home-power .connect-glyph {
-  width: 54px;
-  height: 54px;
+  flex: none;
 }
 .home-power .connect-label {
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-weight: 560;
   line-height: 1.1;
 }
-.home-power:hover:not(:disabled) .connect-glyph {
-  background: color-mix(in srgb, var(--accent) 14%, var(--sunken));
-  border-color: var(--accent-border);
-  color: var(--accent-ink);
-}
-.home-power.on .connect-glyph {
-  background: var(--accent);
-  border-color: transparent;
-  color: var(--on-accent);
-  box-shadow: 0 6px 20px -2px color-mix(in srgb, var(--accent) 44%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-}
-.home-power.on:hover:not(:disabled) .connect-glyph {
+.home-power.off:hover:not(:disabled) {
   background: var(--accent-hover);
-  color: var(--on-accent);
 }
-.home-power.pending .connect-glyph {
+.home-power.on {
+  background: var(--surface-2);
+  border-color: var(--border-input);
+  color: var(--text);
+  box-shadow: none;
+}
+.home-power.on:hover:not(:disabled) {
+  background: var(--poor-soft);
+  border-color: color-mix(in srgb, var(--poor) 38%, var(--border));
+  color: var(--poor-ink);
+}
+.home-power.pending {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-ink);
+  box-shadow: none;
 }
-.home-power:active:not(:disabled) .connect-glyph {
-  transform: scale(0.94);
+.home-power:active:not(:disabled) {
+  transform: scale(0.97);
 }
 .home-power:disabled {
   cursor: default;
 }
 .home-power:focus-visible {
-  outline: none;
-}
-.home-power:focus-visible .connect-glyph {
   outline: 2px solid var(--accent-ring);
-  outline-offset: 3px;
+  outline-offset: 2px;
+}
+
+/* Platform-native Power CTA refinements */
+:root[data-platform='windows'] .home-power {
+  height: 36px;
+  border-radius: var(--radius-control);
+  box-shadow: none;
+}
+:root[data-platform='android'] .home-power {
+  height: 42px;
+  padding: 0 18px;
+  border-radius: var(--radius-pill);
+}
+:root[data-platform='ios'] .home-power {
+  height: 40px;
+  border-radius: var(--radius-pill);
+  box-shadow: none;
 }
 
 .home-stage {
-  margin: -4px 0 0;
+  margin: -2px 0 0;
   color: var(--text-3);
   font-size: var(--type-footnote);
 }
@@ -232,7 +282,6 @@
   gap: 5px;
   max-width: 100%;
   height: 26px;
-  margin-top: -2px;
   padding: 0 10px;
   border: 1px solid var(--accent-border);
   border-radius: var(--radius-pill);
@@ -256,35 +305,166 @@
   gap: 8px;
 }
 
-/* 2. Active Exit Node Bento Card */
+/* Docked Controls inside Control Center (separated by crisp inset hairlines) */
+.home-controls-dock {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-top: 1px solid var(--separator);
+}
+:root[data-platform='ios'] .home-controls-dock {
+  border-top-width: 0.5px;
+}
+.home-dock-band {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.home-dock-band + .home-dock-band {
+  border-top: 1px solid var(--separator);
+}
+:root[data-platform='ios'] .home-dock-band + .home-dock-band {
+  border-top-width: 0.5px;
+}
+
+.home-mode-band {
+  gap: 5px;
+  padding: 11px 16px 10px;
+}
+.compact .home-mode-band {
+  gap: 4px;
+  padding: 10px 15px 9px;
+}
+.home-mode-hint {
+  margin: 0 2px;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  line-height: 1.3;
+}
+
+.home-takeover-band {
+  gap: 6px;
+  padding: 10px 12px;
+  background: color-mix(in srgb, var(--surface-2) 45%, var(--surface));
+}
+.home-takeover-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0 4px 2px;
+  font-size: var(--type-caption);
+  font-weight: 580;
+}
+.home-takeover-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 8px;
+}
+.home-takeover-cell {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  min-height: 46px;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+}
+.home-takeover-cell:hover {
+  border-color: var(--border-input);
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+}
+.home-takeover-cell.active {
+  border-color: var(--accent-border);
+}
+.home-takeover-cell.busy {
+  cursor: progress;
+}
+.home-takeover-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-2);
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.home-takeover-icon.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.home-takeover-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.home-takeover-title {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-secondary);
+  font-weight: 600;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-takeover-sub {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-takeover-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+}
+
+/* ───────────── 2. Unified Node & Live Telemetry Card ───────────── */
 .home-node {
+  display: flex;
   flex-direction: row;
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: 60px;
-  padding: 11px 12px 11px 14px;
+  min-height: 58px;
+  padding: 10px 12px 10px 14px;
+  border: 0;
+  background: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease);
+}
+.compact .home-node {
+  min-height: 54px;
+  padding: 9px 12px 9px 14px;
 }
 .home-node:hover {
-  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
-  border-color: var(--border-input);
+  background: var(--hover);
 }
-.home-node:active {
-  transform: scale(0.992);
+.home-node:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
 }
 .home-node-badge {
   display: grid;
   flex: none;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 11px;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--text-2);
@@ -292,10 +472,9 @@
 .compact .home-node-badge {
   width: 34px;
   height: 34px;
-  border-radius: 10px;
 }
 .home-node-badge.flag {
-  font-size: 20px;
+  font-size: 19px;
   line-height: 1;
 }
 .home-node-text {
@@ -311,7 +490,7 @@
   max-width: 100%;
   font-size: var(--type-body);
   font-weight: 620;
-  line-height: 1.3;
+  line-height: 1.28;
 }
 .home-node-group {
   overflow: hidden;
@@ -330,6 +509,7 @@
   font-variant-numeric: tabular-nums;
 }
 .home-node-note {
+  display: flex;
   flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
@@ -347,78 +527,24 @@
   color: var(--text-4);
 }
 
-/* 3. Core Controls Bento: Mode Card + (Desktop) Takeover Card */
-.home-controls {
+/* Integrated Live Throughput & TrafficChart Band inside Telemetry Card */
+.home-telemetry-live {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
-  min-width: 0;
+  gap: 8px;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--separator);
 }
-.home-mode-card {
+:root[data-platform='ios'] .home-telemetry-live {
+  border-top-width: 0.5px;
+}
+.compact .home-telemetry-live {
   gap: 6px;
-  padding: 12px 14px;
-}
-.home-mode-hint {
-  margin: 2px 2px 0;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-}
-.home-takeover-card {
-  gap: 4px;
-  padding: 12px 14px 8px;
-}
-.home-takeover-hint {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin: 0 2px 4px;
-  color: var(--text-3);
-  font-size: var(--type-caption);
-  font-weight: 560;
-}
-.home-takeover-list {
-  display: flex;
-  flex-direction: column;
-}
-.home-takeover-list > * + * {
-  border-top: 0.5px solid var(--separator);
-}
-.home-takeover-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 48px;
-  padding: 7px 6px;
-  margin: 0 -6px;
-  border-radius: 10px;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease);
-}
-.home-takeover-row:hover {
-  background: var(--hover);
-}
-.home-takeover-row.busy {
-  cursor: progress;
-}
-.home-takeover-actions {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-}
-
-/* 4. Live Throughput & Gradient-Area Traffic Bento Card */
-.home-traffic-card {
-  gap: 10px;
-  padding: 14px 16px;
-}
-.compact .home-traffic-card {
-  padding: 12px 14px;
+  padding: 9px 14px 11px;
 }
 .home-rates {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
 }
 .home-rate {
   display: grid;
@@ -427,13 +553,14 @@
   column-gap: 7px;
   row-gap: 1px;
   min-width: 0;
-  padding: 9px 11px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border-subtle);
-  background: var(--surface-2);
+  padding: 2px 10px 2px 2px;
 }
-.compact .home-rate {
-  padding: 8px 10px;
+.home-rate + .home-rate {
+  padding: 2px 2px 2px 12px;
+  border-left: 1px solid var(--separator);
+}
+:root[data-platform='ios'] .home-rate + .home-rate {
+  border-left-width: 0.5px;
 }
 .home-rate-icon {
   flex: none;
@@ -448,21 +575,21 @@
 }
 .home-rate-value {
   overflow: hidden;
-  font-size: 20px;
-  font-weight: 680;
-  letter-spacing: -0.015em;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .compact .home-rate-value {
-  font-size: 18px;
+  font-size: 17px;
 }
 .home-rate-value small {
   margin-left: 3px;
   color: var(--text-3);
   font-size: var(--type-caption);
-  font-weight: 520;
+  font-weight: 540;
 }
 .home-rate-total {
   grid-column: 2;
@@ -477,42 +604,59 @@
   min-width: 0;
 }
 
-/* 5. Quick Tools Bento Strip (3 compact actionable tiles) */
+/* ───────────── 3. Compact 2-Item Quick Action Strip ───────────── */
 .home-tools-strip {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-2);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
   min-width: 0;
 }
+.compact .home-tools-strip {
+  gap: var(--space-2);
+}
 .home-tool-tile {
-  align-items: flex-start;
-  gap: 3px;
-  min-height: 78px;
-  padding: 11px 12px;
+  padding: 10px 12px;
   text-align: left;
+  font: inherit;
+  color: var(--text);
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .compact .home-tool-tile {
-  min-height: 74px;
-  padding: 10px;
+  padding: 10px 11px;
 }
 .home-tool-tile:hover {
   background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
   border-color: var(--border-input);
 }
 .home-tool-tile:active {
-  transform: scale(0.98);
+  transform: scale(0.985);
+}
+.home-tool-tile:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+}
+.home-tool-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+.home-tool-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 .home-tool-icon {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  height: 28px;
-  margin-bottom: 4px;
-  border-radius: 8px;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--text-2);
@@ -524,32 +668,33 @@
   color: var(--accent-ink);
 }
 .home-tool-title {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--text);
-  font-size: var(--type-footnote);
-  font-weight: 620;
+  font-size: var(--type-secondary);
+  font-weight: 600;
   line-height: 1.25;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.home-tool-metric {
+  flex: none;
+  color: var(--accent-ink);
+  font-size: var(--type-secondary);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 .home-tool-sub {
   width: 100%;
+  min-width: 0;
   overflow: hidden;
   color: var(--text-3);
   font-size: var(--type-caption);
-  line-height: 1.25;
+  line-height: 1.3;
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-.compact .home-tool-title,
-.compact .home-tool-sub {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  white-space: normal;
-  overflow-wrap: break-word;
 }
 
 /* ───────────── Inset grouped sections (Proxy Groups & Info) ───────────── */
@@ -1179,8 +1324,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home-power:active:not(:disabled) .connect-glyph,
-  .home-node:active,
+  .home-power:active:not(:disabled),
   .home-tool-tile:active {
     transform: none;
   }
