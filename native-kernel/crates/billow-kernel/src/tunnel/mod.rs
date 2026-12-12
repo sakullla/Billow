@@ -762,6 +762,16 @@ impl Tunnel {
                 return Ingest::Dropped("UDP link broadcast");
             }
         }
+        if dst.ip().is_multicast() {
+            // Host discovery (mDNS, LLMNR, SSDP) also reaches the TUN link.
+            // A relayed multicast socket ignores the unicast interface
+            // binding and re-enters the TUN, so each hop opens another flow.
+            self.inner
+                .stats
+                .dropped_inbound
+                .fetch_add(1, Ordering::Relaxed);
+            return Ingest::Dropped("UDP multicast");
+        }
         if self.inner.options.should_hijack_dns(dst) {
             if let Some(session) = self.inner.session() {
                 if let Some(dns) = session.runtime.dns.clone() {

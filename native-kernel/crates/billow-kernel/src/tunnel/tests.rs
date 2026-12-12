@@ -126,6 +126,36 @@ fn udp_link_broadcast_is_discarded_before_fake_ip_mapping() {
 }
 
 #[test]
+fn udp_multicast_is_discarded_instead_of_relayed() {
+    // GEOIP,LAN sends multicast DIRECT; a relayed copy would loop into the TUN.
+    let yaml = format!("mixed-port: {}\nrules: ['GEOIP,LAN,DIRECT', 'MATCH,DIRECT']\n", free_port());
+    let tunnel = Tunnel::start(&yaml, test_dir(), TunnelOptions::default(), None).unwrap();
+    let cases = [
+        ("fdfe:dcba:9876::1", "ff02::fb", 5353),
+        ("fdfe:dcba:9876::1", "ff02::1:3", 5355),
+        ("198.18.0.1", "224.0.0.251", 5353),
+        ("198.18.0.1", "239.255.255.250", 1900),
+    ];
+    for (source, destination, port) in cases {
+        let packet = ipstack::build_udp_packet(
+            source.parse().unwrap(),
+            destination.parse().unwrap(),
+            50000,
+            port,
+            b"discovery",
+            64,
+        )
+        .unwrap();
+        assert_eq!(tunnel.ingest(&packet), Ingest::Dropped("UDP multicast"), "{destination}");
+    }
+    let stats = tunnel.stats();
+    assert_eq!(stats.dropped_inbound, cases.len() as u64);
+    assert_eq!(stats.udp_flows, 0);
+    assert_eq!(stats.udp_datagrams, 0);
+    tunnel.stop();
+}
+
+#[test]
 fn fragments_are_refused_by_name_and_counted() {
     let tunnel = test_tunnel(TunnelOptions::default());
     assert_eq!(
