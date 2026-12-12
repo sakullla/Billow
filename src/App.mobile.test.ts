@@ -221,7 +221,8 @@ describe('phone layout', () => {
 
     // The root is a grouped list of categories; each says what is on without opening it.
     expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe(':7890')
-    expect(wrapper.find('[data-testid="open-dns"] .srow-value').text()).toBe('跟随配置')
+    expect(wrapper.find('[data-testid="open-appearance"] .srow-value').text()).toBe('自动')
+    expect(wrapper.find('[data-testid="open-tools"] .srow-value').text()).toBe('连接 · 诊断 · 统计')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
     await wrapper.find('[data-testid="open-nodes"]').trigger('click')
@@ -700,7 +701,7 @@ describe('phone layout', () => {
     // Inside a Settings sub-page, dragging reveals the indicator and marks it ready past threshold
     store.go('settings')
     await flushPromises()
-    await wrapper.get('[data-testid="open-dns"]').trigger('click')
+    await wrapper.get('[data-testid="open-network"]').trigger('click')
     await flushPromises()
 
     window.dispatchEvent(new CustomEvent('billow-ios-back-progress', { detail: { progress: 0.8, x: 58 } }))

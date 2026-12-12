@@ -801,15 +801,16 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Ten grouped categories on desktop-compact (connection, app and system groups).
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(10)
-    expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(true)
+    // Seven grouped categories on desktop-compact + dedicated Tools & Diagnostics entry.
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(8)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain(':7890')
-    await wrapper.find('[data-testid="open-dns"]').trigger('click')
+    await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('DNS 与嗅探')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与 DNS')
+    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-testid="dns-settings"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(false)
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain(':7890')
@@ -834,7 +835,9 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await wrapper.find('.sidebar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="dns"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="network"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
     await flushPromises()
     const toggle = wrapper.find('[data-testid="dns-override"]')
     expect(toggle.attributes('aria-checked')).toBe('false')
@@ -3177,7 +3180,9 @@ describe('App', () => {
     )
 
     // The DNS server editor keeps its draft while the snapshot keeps refreshing.
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="dns"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="network"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="dns-enhanced-mode"] [data-value="redir-host"]').trigger('click')
     await settle(600)
@@ -3403,7 +3408,9 @@ describe('App', () => {
 
     await wrapper.find('.sidebar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="settings-tabs"] [data-value="dns"]').trigger('click')
+    await wrapper.find('[data-testid="settings-tabs"] [data-value="network"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
     await flushPromises()
 
     // Advanced rows apply one at a time; each save builds on the previous one.
