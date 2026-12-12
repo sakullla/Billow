@@ -54,7 +54,8 @@ const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
 ]
 /** Home lists at most this many groups before the expand row; the rest stay one tap away (R3). */
 const HOME_GROUP_LIMIT = 5
-const MODE_OPTIONS = MODES.map(({ id, label, icon }) => ({ id, label, icon }))
+/** Read the label getters on every render so a language switch relabels the mode control. */
+const modeOptions = computed(() => MODES.map(({ id, label, icon }) => ({ id, label, icon })))
 
 const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
 const takeoverOn = computed(() => store.isIos.value || snap.value.packet_tunnel ? connected.value
@@ -874,7 +875,7 @@ onBeforeUnmount(() => {
               <div class="home-mode-seg" data-testid="mode-segmented">
                 <Segmented
                   :model-value="snap.mode"
-                  :options="MODE_OPTIONS"
+                  :options="modeOptions"
                   :label="tr('出站模式')"
                   :disabled="modeBusy"
                   block

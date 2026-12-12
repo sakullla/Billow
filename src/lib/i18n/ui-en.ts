@@ -297,7 +297,7 @@ export const UI_EN: Record<string, string> = {
   '内核运行输出与级别筛选': 'Kernel runtime output and level filters',
   '分流与资源': 'Routing & resources',
   '网络诊断': 'Diagnostics',
-  '检测当前代理出口与归属地': 'Check current proxy exit IP and region',
+  '检测当前代理出口与归属地': 'Proxy exit IP and region',
   '已保存': 'Saved',
   '已保存：': 'Saved: ',
   '已修改': 'Modified',
@@ -2738,7 +2738,7 @@ export const UI_EN: Record<string, string> = {
     '{0} visual routing rules target proxy groups missing from the current profile and were safely skipped.',
   '修改规则': 'Edit rules',
   '查询中…': 'Querying…',
-  '按需检测出口': 'Check exit IP on demand',
+  '按需检测出口': 'On demand',
   '连接后才能查询出口 IP': 'Connect to query the exit IP',
   '出口 IP': 'Exit IP',
 

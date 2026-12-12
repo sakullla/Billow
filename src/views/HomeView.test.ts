@@ -150,6 +150,24 @@ describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () =>
   })
 })
 
+describe('HomeView outbound mode labels follow the language (T9)', () => {
+  it('relabels the mode segmented control when the language switches', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(store.connected.value).toBe(true)
+
+    const labels = () =>
+      wrapper.findAll('[role="radiogroup"][aria-label] [role="radio"]').map((radio) => radio.text())
+    const modeLabels = () => labels().filter((text) => ['规则', '全局', '直连', 'Rules', 'Global', 'Direct'].includes(text))
+    expect(modeLabels()).toEqual(['规则', '全局', '直连'])
+
+    applyLocale('en')
+    await flushPromises()
+    expect(modeLabels()).toEqual(['Rules', 'Global', 'Direct'])
+  })
+})
+
 describe('HomeView T4 refinements (R1, R3, R4)', () => {
   it('shows standalone custom profile summary instead of empty profile warning in custom-only mode', async () => {
     const { wrapper, store } = await mountHome()

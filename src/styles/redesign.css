@@ -337,9 +337,6 @@ body {
 }
 
 /* ───────────── 6. Home Cockpit & Controls ───────────── */
-.setting-row.master-row.active .row-icon {
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
-}
 .home-group-delay.good,
 .node-picker .delay.good { background: var(--latency-good-bg); }
 .home-group-delay.fair,
@@ -348,18 +345,6 @@ body {
 .home-group-delay.fail,
 .node-picker .delay.poor,
 .node-picker .delay.fail { background: var(--latency-poor-bg); }
-
-.quick-import {
-  border-radius: 13px;
-  border-color: var(--border);
-}
-.quick-import:hover {
-  border-color: var(--border-input);
-}
-.quick-import:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
 
 /* The name shrinks (with an ellipsis) only once it is alone on its line, so the count stays beside it. */
 .group-fastest {
@@ -519,9 +504,6 @@ html.compact[data-keyboard] .modal.wide {
   width: 104px;
   height: 104px;
 }
-[data-ios-compact] .compact .hero .connect-halo {
-  margin-left: -52px;
-}
 [data-ios-compact] .compact .banner .grow {
   min-width: 0;
   overflow-wrap: anywhere;
@@ -540,9 +522,6 @@ html.compact[data-keyboard] .modal.wide {
   [data-ios-compact] .compact .hero :is(.connect-glyph, .connect-halo) {
     width: 64px;
     height: 64px;
-  }
-  [data-ios-compact] .compact .hero .connect-halo {
-    margin-left: -32px;
   }
 }
 
@@ -668,7 +647,6 @@ html.compact[data-keyboard] .modal.wide {
 .hide-failed-chip:focus-visible,
 .group-fastest:focus-visible,
 .node-picker-item:focus-visible,
-.connect-control:focus-visible,
 .compact .tab:focus-visible,
 .tag-btn:focus-visible,
 .rule-proxy-badge:focus-visible,
@@ -683,11 +661,7 @@ html.compact[data-keyboard] .modal.wide {
 .provider-fold:focus-visible,
 .profile:focus-visible,
 .toast-close:focus-visible,
-.dropzone:focus-within,
-.hero-exit-ip-btn:focus-visible,
-.hero-scene-badge:focus-visible,
-.drag-handle:focus-visible,
-.exit-ip-auto-chip:focus-visible {
+.dropzone:focus-within {
   outline: 1.5px solid var(--accent-ring);
   outline-offset: 2px;
 }

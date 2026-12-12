@@ -133,8 +133,6 @@
 
 /* Quantities read in the interface font with tabular digits, not as code. */
 .usage-text .mono,
-.profile-usage .mono,
-.rate-total,
 .runtime-item dd {
   font-family: var(--font);
   font-variant-numeric: tabular-nums;
@@ -153,7 +151,6 @@
 .node-type {
   border-radius: 6px;
 }
-.group-card,
 .proxy-group {
   overflow: hidden;
 }
@@ -195,14 +192,6 @@
   backdrop-filter: blur(20px);
   -webkit-backdrop-filter: blur(20px);
 }
-.diff-view,
-.qr-panel,
-.sync-status-card,
-.rule-editor-item,
-.override-trace-step,
-.snapshot-item {
-  border-color: var(--card-border);
-}
 
 /* ───────────── Home Focal Hierarchy ───────────── */
 .page.home .hero {
@@ -213,21 +202,7 @@
 .page.home .hero.on:not(.bare) {
   border-color: color-mix(in srgb, var(--accent) 30%, var(--card-border));
 }
-.page.home .home-columns .home-aux-card {
-  background: var(--surface);
-  border-color: var(--card-border);
-  box-shadow: 0 1px 2px rgba(12, 22, 26, 0.025), var(--card-highlight);
-}
-.page.home .home-columns .home-aux-card .card-head h2,
-.page.home .home-columns .home-aux-card .control-head h2 {
-  font-size: 14.5px;
-  font-weight: 660;
-  color: var(--text);
-}
 
-.hero-mode-badge,
-.hero-scene-badge,
-.hero-exit-ip-btn,
 .wifi-ssid-chip {
   border-radius: var(--radius-pill);
 }
@@ -242,14 +217,8 @@
   letter-spacing: 0.02em;
   color: var(--text-3);
 }
-.shell:not(.compact) .conn-table tbody tr,
-.shell:not(.compact) .rules-table tbody tr {
+.shell:not(.compact) .conn-table tbody tr {
   transition: background var(--dur-fast) var(--ease);
-}
-@media (hover: hover) {
-  .shell:not(.compact) .rules-table tbody tr:not(:hover):not(:focus-within) .rule-row-actions {
-    opacity: 0.4;
-  }
 }
 :root[lang^='en'] .compact .rule-hit::before {
   content: 'Hits ';
@@ -292,12 +261,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .btn:active:not(:disabled),
-  .compact .tab:active,
-  .hero-scene-badge:active,
-  .hero-exit-ip-btn:active {
+  .compact .tab:active {
     transform: none;
-  }
-  .reorder-item {
-    transition: none;
   }
 }
