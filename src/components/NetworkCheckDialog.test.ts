@@ -472,6 +472,76 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(/[\u3400-\u9fff]/.test(body().querySelector('[data-testid="network-check"]')!.textContent ?? '')).toBe(false)
   })
 
+  it('cancels the WebRTC/leak phase of a full check even while on the Services tab and shows combined 12-step progress', async () => {
+    class SilentPeer {
+      onicecandidate: ((event: { candidate: unknown }) => void) | null = null
+      createDataChannel() {}
+      async createOffer() {
+        return {}
+      }
+      async setLocalDescription() {}
+      close() {}
+    }
+    vi.stubGlobal('RTCPeerConnection', SilentPeer)
+    try {
+      const { backend, store } = await setup()
+      const leak = vi.spyOn(backend, 'leakTest')
+      store.openNetworkCheck('services')
+      open(store)
+      await settle(700)
+
+      // Start full check while staying on Services tab.
+      body().querySelector<HTMLButtonElement>('[data-testid="network-check-run-all"]')!.click()
+      await settle(500)
+      // Services finished (9 items), now awaiting SilentPeer WebRTC gathering inside runLeak:
+      // combined progress must report 9 / 12 instead of freezing at 9 / 9.
+      expect(body().querySelector('[data-testid="network-check-progress"]')!.textContent).toContain('9 / 12')
+      const cancelBtn = body().querySelector<HTMLButtonElement>('[data-testid="network-check-cancel"]')!
+      expect(cancelBtn).not.toBeNull()
+      cancelBtn.click()
+      await settle(3000)
+
+      expect(leak).not.toHaveBeenCalled()
+      expect(body().querySelector('[data-testid="network-check-cancel"]')).toBeNull()
+      body().querySelector<HTMLButtonElement>('[data-testid="network-check-tabs"] [data-value="leak"]')!.click()
+      await settle(50)
+      expect(body().querySelector('[data-testid="network-check-leak"]')!.textContent).toContain('已取消')
+      expect(leak).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('updates the Exit IP header on manual refresh after a leak test and clears leakExitIp on disconnect', async () => {
+    const { backend, store } = await setup()
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(800)
+    expect(body().querySelector('[data-testid="network-check-exit-ip"]')!.textContent).toContain('203.0.113.42')
+
+    const freshExit = vi.spyOn(backend, 'exitIp').mockResolvedValue({
+      ip: '198.51.100.88',
+      region: 'Singapore',
+      isp: 'AS13335 Cloudflare',
+      service: 'ip.sb',
+      time_ms: Date.now(),
+      country_code: 'SG',
+    })
+
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-refresh-exit-ip"]')!.click()
+    await settle(300)
+    expect(freshExit).toHaveBeenCalledTimes(1)
+    const exitBar = body().querySelector('[data-testid="network-check-exit-ip"]')!
+    expect(exitBar.textContent).toContain('198.51.100.88')
+    expect(exitBar.textContent).not.toContain('203.0.113.42')
+
+    // Disconnecting clears leakExitIp so a stale leak IP never lingers across sessions.
+    void store.disconnect()
+    await settle(500)
+    expect(store.snapshot.value.connected).toBe(false)
+    expect(body().querySelector('[data-testid="network-check-exit-ip"]')).toBeNull()
+  })
+
   it('cancels a running check when the dialog closes', async () => {
     const { backend, store } = await setup()
     const cancel = vi.spyOn(backend, 'cancelServiceProbe')

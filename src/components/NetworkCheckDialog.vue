@@ -163,53 +163,57 @@ const serviceSummary = computed(() => {
 
 async function runServices() {
   if (serviceRunning.value || !connected.value) return
-  if (leakRunning.value) {
-    cancelLeak()
-    await current
-    if (disposed) return
-  }
   serviceRunning.value = true
   serviceStop = false
-  const targets: (string | null)[] = nodes.value.length ? [...nodes.value] : [null]
-  serviceRuns.value = targets.map((node) => ({
-    node,
-    pending: true,
-    items: {},
-    results: null,
-    error: null,
-    collapsed: false,
-  }))
-  // A group check probes one node after another so cancelling stops between nodes too.
-  for (const [index, node] of targets.entries()) {
-    const run = serviceRuns.value[index]!
-    if (serviceStop || disposed) {
-      run.pending = false
-      run.error = tr('已取消')
-      continue
+  try {
+    if (leakRunning.value) {
+      const pending = current
+      cancelLeak()
+      await pending
+      if (disposed || serviceStop) return
     }
-    const runId = store.nextProbeRunId()
-    const off = store.onServiceProbeItem((event) => {
-      if (disposed || event.node !== node) return
-      run.items = { ...run.items, [event.result.id]: event.result }
-    }, runId)
-    activeOffService = off
-    try {
-      const results = await store.serviceProbe(node, null, runId)
-      if (disposed) return
-      const merged: Record<string, ServiceProbeResult> = { ...run.items }
-      for (const item of results) merged[item.id] = item
-      run.items = merged
-      run.results = results
-    } catch (error) {
-      if (disposed) return
-      run.error = tr(error instanceof Error ? error.message : String(error))
-    } finally {
-      off()
-      if (activeOffService === off) activeOffService = null
-      run.pending = false
+    const targets: (string | null)[] = nodes.value.length ? [...nodes.value] : [null]
+    serviceRuns.value = targets.map((node) => ({
+      node,
+      pending: true,
+      items: {},
+      results: null,
+      error: null,
+      collapsed: false,
+    }))
+    // A group check probes one node after another so cancelling stops between nodes too.
+    for (const [index, node] of targets.entries()) {
+      const run = serviceRuns.value[index]!
+      if (serviceStop || disposed) {
+        run.pending = false
+        run.error = tr('已取消')
+        continue
+      }
+      const runId = store.nextProbeRunId()
+      const off = store.onServiceProbeItem((event) => {
+        if (disposed || event.node !== node) return
+        run.items = { ...run.items, [event.result.id]: event.result }
+      }, runId)
+      activeOffService = off
+      try {
+        const results = await store.serviceProbe(node, null, runId)
+        if (disposed) return
+        const merged: Record<string, ServiceProbeResult> = { ...run.items }
+        for (const item of results) merged[item.id] = item
+        run.items = merged
+        run.results = results
+      } catch (error) {
+        if (disposed) return
+        run.error = tr(error instanceof Error ? error.message : String(error))
+      } finally {
+        off()
+        if (activeOffService === off) activeOffService = null
+        run.pending = false
+      }
     }
+  } finally {
+    serviceRunning.value = false
   }
-  serviceRunning.value = false
 }
 
 function cancelServices() {
@@ -297,21 +301,22 @@ async function gatherWebrtcCandidates(timeoutMs = 2500): Promise<string[] | null
 
 async function runLeak() {
   if (leakRunning.value || !connected.value) return
-  if (serviceRunning.value) {
-    cancelServices()
-    await current
-    if (disposed) return
-  }
   leakRunning.value = true
   leakStop = false
-  leakError.value = null
-  leakChecksMap.value = {}
-  leakExitIp.value = null
-  leakExitPending.value = true
-  leakStarted.value = true
-
   let off: (() => void) | null = null
   try {
+    if (serviceRunning.value) {
+      const pending = current
+      cancelServices()
+      await pending
+      if (disposed || leakStop) return
+    }
+    leakError.value = null
+    leakChecksMap.value = {}
+    leakExitIp.value = null
+    leakExitPending.value = true
+    leakStarted.value = true
+
     let candidates: string[] | null = null
     if (gathersWebrtc.value) {
       leakGatheringWebrtc.value = true
@@ -472,9 +477,12 @@ const displayExitMeta = computed(() => {
   return [info.region, info.isp].filter(Boolean).join(' · ')
 })
 
-function refreshExitIp() {
+async function refreshExitIp() {
   if (!connected.value || store.exitIpBusy.value) return
-  void store.queryExitIp({ manual: true })
+  const fresh = await store.queryExitIp({ manual: true })
+  if (!disposed && fresh) {
+    leakExitIp.value = null
+  }
 }
 
 function connectNow() {
@@ -499,11 +507,22 @@ const tabs = computed(() => {
   ]
 })
 
-const activeRunning = computed(() =>
-  tab.value === 'services' ? serviceRunning.value : leakRunning.value,
-)
-
 const activeProgress = computed(() => {
+  if (fullCheckRunning.value) {
+    const serviceTotal = serviceSummary.value.total || PROBE_SERVICES.length
+    const total = serviceTotal + LEAK_ORDER.length
+    const completed = serviceSummary.value.completed + leakCompletedCount.value
+    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0
+    const label = serviceRunning.value
+      ? bi('全面体检 · 正在检测服务可用性…', 'Full check · Probing services…')
+      : leakRunning.value
+        ? bi(
+            `全面体检 · ${leakVerdict.value?.hint ?? '正在检测隐私与泄漏…'}`,
+            `Full check · ${leakVerdict.value?.hint ?? 'Running leak checks…'}`,
+          )
+        : bi('全面体检进行中…', 'Full check in progress…')
+    return { completed, total, pct, tone: '', label }
+  }
   if (tab.value === 'services') {
     const { completed, total, available } = serviceSummary.value
     const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0
@@ -548,14 +567,22 @@ function start(which: NetworkCheckTab) {
 }
 
 function cancelActive() {
-  if (tab.value === 'services') cancelServices()
-  else cancelLeak()
+  fullCheckStop = true
+  const hadService = serviceRunning.value
+  const hadLeak = leakRunning.value || fullCheckRunning.value
+  if (hadService) cancelServices()
+  if (hadLeak) cancelLeak()
+  if (!hadService && !hadLeak) void store.cancelServiceProbe()
 }
 
 async function runAll() {
   if (running.value || !connected.value || nodes.value.length) return
   fullCheckRunning.value = true
   fullCheckStop = false
+  // Reset leak counters upfront so combined 0/12 progress reflects the new full run.
+  leakChecksMap.value = {}
+  leakStarted.value = false
+  leakError.value = null
   try {
     await track(runServices())
     if (disposed || fullCheckStop || serviceStop) return
@@ -577,6 +604,10 @@ watch(tab, (next) => {
 })
 
 watch(connected, (isNow, was) => {
+  if (!isNow) {
+    leakExitIp.value = null
+    return
+  }
   if (isNow && !was && !running.value) {
     if (tab.value === 'services' && !serviceRuns.value.length) start('services')
     else if (tab.value === 'leak' && !leakStarted.value && !leakError.value) start('leak')
@@ -670,7 +701,7 @@ onBeforeUnmount(() => {
               <Icon name="sparkles" :size="14" />{{ bi('全面体检', 'Full check') }}
             </button>
             <button
-              v-if="activeRunning || fullCheckRunning"
+              v-if="running"
               type="button"
               class="btn ghost sm"
               data-testid="network-check-cancel"
