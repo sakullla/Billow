@@ -42,7 +42,7 @@ describe('settings catalog', () => {
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'stats', 'proxy', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about',
+      'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
     ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
@@ -75,15 +75,22 @@ describe('settings page', () => {
     expect(wrapper.find('[data-setting="close-to-tray"]').exists()).toBe(true)
   })
 
-  it('opens on 通用 with a grouped source list, and switches 系统代理 / TUN via sub-tabs without accordions', async () => {
+  it('opens on 通用 with a flat horizontal category bar, and switches consolidated multi-pane categories cleanly', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
     await flushPromises()
+    expect(wrapper.find('.settings-source-list').exists()).toBe(false)
+    expect(wrapper.find('.settings-category-head').exists()).toBe(false)
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
+    expect(tabs.classes()).toContain('settings-nav-bar')
     expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
-      '系统代理与 TUN', '端口与局域网', 'DNS 与嗅探', '节点与测速', '通用', '外观', '首页与统计', '内核', '备份与同步', '关于',
+      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与测速', '内核与备份', '关于',
     ])
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
+    await tabs.find('[data-value="appearance"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-pane="appearance"]').exists()).toBe(true)
+    expect(wrapper.find('[data-pane="stats"]').exists()).toBe(true)
     await tabs.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="subtab-proxy"]').attributes('aria-selected')).toBe('true')
@@ -94,12 +101,24 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="tun-settings"]').exists()).toBe(true)
     await tabs.find('[data-value="network"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="subtab-network"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="network"] [data-testid="mixed-port-input"]').exists()).toBe(true)
-    // Nodes & speed test has its own page now.
+    await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subtab-dns"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-pane="dns"] [data-testid="dns-settings"]').exists()).toBe(true)
+    // Nodes & speed test stays its own category.
     expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
     await tabs.find('[data-value="nodes"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="nodes"] [data-setting="test-url"]').exists()).toBe(true)
+    await tabs.find('[data-value="kernel"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subtab-kernel"]').attributes('aria-selected')).toBe('true')
+    await wrapper.find('[data-testid="subtab-backup"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subtab-backup"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-pane="backup"]').exists()).toBe(true)
   })
 
   it('finds a folded row by search and opens its group to show it', async () => {
@@ -155,29 +174,34 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="pane-status-tun"]').text()).toBe('已关闭')
   })
 
-  it('keeps proxy and TUN out of the Android list, with per-app access in their place', async () => {
+  it('keeps proxy and TUN out of the Android list, with single per-app access and Tools & Diagnostics drill-down', async () => {
     const { wrapper } = await mountApp({ platform: 'android' }, 390)
     storeOf(wrapper).go('settings')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-overview"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="settings-tool-grid"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-tun"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
-    expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(true)
-    // Nine categories plus the per-app access row.
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(10)
+    expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
+    // Six mobile categories + per-app access row + Tools & Diagnostics entry, all clean single-line rows.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(8)
+    expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
     await wrapper.find('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
+    expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('工具与诊断')
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="apps"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="open-settings"]').trigger('click')
+    await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await settle(50)
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="subtab-dns"]').exists()).toBe(true)
     expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
   })
 
@@ -221,17 +245,17 @@ describe('settings page', () => {
     expect(document.documentElement.getAttribute('data-palette')).toBeNull()
   })
 
-  it('moves through the settings source list with the arrow keys', async () => {
+  it('moves through the horizontal settings category bar with arrow keys', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
     store.go('settings')
     await flushPromises()
 
     const nav = wrapper.find('[data-testid="settings-tabs"]')
-    const first = nav.find('[data-value="proxy"]').element as HTMLButtonElement
+    const first = nav.find('[data-value="general"]').element as HTMLButtonElement
     first.focus()
-    await nav.trigger('keydown', { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(nav.find('[data-value="network"]').element)
+    await nav.trigger('keydown', { key: 'ArrowRight' })
+    expect(document.activeElement).toBe(nav.find('[data-value="appearance"]').element)
     await nav.trigger('keydown', { key: 'End' })
     expect(document.activeElement).toBe(nav.find('[data-value="about"]').element)
     // Focus alone does not switch the page; a click does.

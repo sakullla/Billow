@@ -3,12 +3,13 @@ import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
- * Settings information architecture (v4): ten single-purpose categories, each
- * one page on the phone and one entry in the desktop source list. Every
+ * Settings information architecture (v5): seven cohesive categories across
+ * desktop horizontal navigation and mobile grouped lists, owning all eleven
+ * panes (`SETTINGS_PANES`) and every searchable row (`SETTINGS_INDEX`). Every
  * searchable row carries a stable id that the page renders as `data-setting`,
  * so search results, error banners and the effective-config viewer can all
- * jump to the exact row. Legacy tab names (`behavior`) stay accepted and map to
- * the category that now owns their rows.
+ * jump to the exact row. Pane ids (`stats`, `tun`, `dns`, `backup`) and legacy
+ * tab names (`behavior`) stay accepted and resolve to their owning category.
  */
 
 export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
@@ -85,15 +86,65 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     panes: ['general'],
     group: 'app',
   },
-  { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案'), icon: 'sun', tone: 'violet', panes: ['appearance'], group: 'app' },
-  { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察'), icon: 'bar-chart', tone: 'green', panes: ['stats'], group: 'app' },
-  { id: 'proxy', label: () => tr('系统代理与 TUN'), description: () => tr('系统代理与 TUN 虚拟网卡'), icon: 'shield', tone: 'indigo', panes: ['proxy', 'tun'], layout: 'tabs', when: desktopTakeover, group: 'connection' },
-  { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6'), icon: 'network', tone: 'blue', panes: ['network'], group: 'connection' },
-  { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探'), icon: 'globe', tone: 'teal', panes: ['dns'], group: 'connection' },
-  { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅'), icon: 'zap', tone: 'amber', panes: ['nodes'], group: 'connection' },
-  { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护'), icon: 'cpu', tone: 'orange', panes: ['kernel'], group: 'system' },
-  { id: 'backup', label: () => tr('备份与同步'), description: () => tr('本地备份与 WebDAV 云端同步'), icon: 'database', tone: 'green', panes: ['backup'], group: 'system' },
-  { id: 'about', label: () => tr('关于'), description: () => tr('版本、应用更新与数据目录'), icon: 'info', tone: 'slate', panes: ['about'], group: 'system' },
+  {
+    id: 'appearance',
+    label: () => tr('外观与首页'),
+    description: () => tr('主题配色、出口 IP 与流量统计'),
+    icon: 'sun',
+    tone: 'indigo',
+    panes: ['appearance', 'stats'],
+    layout: 'stack',
+    group: 'app',
+  },
+  {
+    id: 'proxy',
+    label: () => tr('代理与接管'),
+    description: () => tr('系统代理与 TUN 虚拟网卡'),
+    icon: 'shield',
+    tone: 'blue',
+    panes: ['proxy', 'tun'],
+    layout: 'tabs',
+    when: desktopTakeover,
+    group: 'connection',
+  },
+  {
+    id: 'network',
+    label: () => tr('网络与 DNS'),
+    description: () => tr('代理端口、局域网、DNS 与域名嗅探'),
+    icon: 'network',
+    tone: 'teal',
+    panes: ['network', 'dns'],
+    layout: 'tabs',
+    group: 'connection',
+  },
+  {
+    id: 'nodes',
+    label: () => tr('节点与测速'),
+    description: () => tr('节点切换、延迟测试与订阅'),
+    icon: 'zap',
+    tone: 'amber',
+    panes: ['nodes'],
+    group: 'connection',
+  },
+  {
+    id: 'kernel',
+    label: () => tr('内核与备份'),
+    description: () => tr('内核版本、日志、备份与云同步'),
+    icon: 'cpu',
+    tone: 'orange',
+    panes: ['kernel', 'backup'],
+    layout: 'tabs',
+    group: 'system',
+  },
+  {
+    id: 'about',
+    label: () => tr('关于'),
+    description: () => tr('版本、应用更新与数据目录'),
+    icon: 'info',
+    tone: 'slate',
+    panes: ['about'],
+    group: 'system',
+  },
 ]
 
 /** Category groups in display order (phone root list and desktop source list). */

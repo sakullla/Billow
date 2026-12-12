@@ -108,7 +108,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('places tools behind a top Settings | Tools segmented switch and keeps search accessible on mobile settings sub-pages', async () => {
+  it('drills into single-title Tools & Diagnostics from mobile settings root and keeps search accessible on sub-pages', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -120,21 +120,23 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Settings root stays clean without 2x3 overview or 3x3 rainbow tool tiles; top switch toggles Settings | Tools.
+      // Settings root removes the top segmented hub switch and shows a clean Tools & Diagnostics entry.
       expect(wrapper.find('[data-testid="settings-overview"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="settings-tool-grid"]').exists()).toBe(false)
-      expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
-      expect(wrapper.get('[data-testid="open-settings"]').attributes('aria-selected')).toBe('true')
+      expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
 
       await wrapper.get('[data-testid="open-tools"]').trigger('click')
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-tools"]').attributes('aria-selected')).toBe('true')
+      expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
+      expect(wrapper.get('.settings-subhead h1').text()).toBe('工具与诊断')
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
-      // All ToolsView category icons use unified monochrome styling (zero rainbow tone classes).
-      const rainbowTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange']
+      // All ToolsView category icons use OS-native semantic .tone-* classes (never legacy bare color classes).
+      const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange']
       for (const icon of wrapper.findAll('[data-testid="tool-grid"] .cat-icon')) {
-        for (const tone of rainbowTones) expect(icon.classes()).not.toContain(tone)
+        expect(icon.classes().some((cls) => cls.startsWith('tone-'))).toBe(true)
+        for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 
       await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
@@ -145,8 +147,8 @@ describe('SettingsView & panes (T7)', () => {
       expect(store.trafficStatsOpen.value).toBe(true)
       store.trafficStatsOpen.value = false
 
-      // Switch back to Settings via top segmented switch.
-      await wrapper.get('[data-testid="open-settings"]').trigger('click')
+      // Return to Settings root via subpage back button.
+      await wrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
 
@@ -165,6 +167,7 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-result="dns-override"]').trigger('click')
       await flushPromises()
       expect(store.settingsTab.value).toBe('dns')
+      expect(wrapper.get('[data-testid="subtab-dns"]').attributes('aria-selected')).toBe('true')
     } finally {
       wrapper.unmount()
       store.stop()
@@ -290,7 +293,9 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      await wrapper.get('[data-testid="open-dns"]').trigger('click')
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-dns"]').trigger('click')
       await flushPromises()
 
       // Dependent DNS sections are dimmed while DNS override is off.
@@ -414,7 +419,9 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      await wrapper.get('[data-testid="open-dns"]').trigger('click')
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-dns"]').trigger('click')
       await flushPromises()
 
       // Open DNS nameserver list editor and type an unsaved draft.
@@ -831,7 +838,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(mobileStore.settingsTab.value).toBe('tools')
 
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
-      await mobileWrapper.get('[data-testid="open-settings"]').trigger('click')
+      await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
       await mobileWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
@@ -843,8 +850,8 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('lists ten categories in a grouped desktop source list, routes legacy tabs, and auto-expands collapsible advanced sections on search (R7)', async () => {
-    // Desktop: grouped left source list; legacy openSettings('behavior', ...) lands on 节点与测速; search unfolds <details>.
+  it('lists seven categories in a flat horizontal desktop bar, routes legacy tabs, and auto-expands collapsible advanced sections on search (R4, R7)', async () => {
+    // Desktop: flat single-column workspace without inner sidebar or duplicate h2; legacy openSettings('behavior', ...) lands on 节点与测速; search unfolds <details>.
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -856,42 +863,39 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
+      expect(wrapper.find('.settings-source-list').exists()).toBe(false)
+      expect(wrapper.find('.settings-category-head').exists()).toBe(false)
       const nav = wrapper.get('[data-testid="settings-tabs"]')
       expect(nav.element.tagName).toBe('NAV')
-      expect(nav.findAll('.settings-source-group').map((el) => el.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
+      expect(nav.classes()).toContain('settings-nav-bar')
       const desktopTabs = nav.findAll('.settings-tab').map((el) => el.attributes('data-value'))
-      expect(desktopTabs).toEqual(['proxy', 'network', 'dns', 'nodes', 'general', 'appearance', 'stats', 'kernel', 'backup', 'about'])
+      expect(desktopTabs).toEqual(['general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about'])
       expect(nav.findAll('.settings-tab').map((el) => el.text())).toEqual([
-        '系统代理与 TUN', '端口与局域网', 'DNS 与嗅探', '节点与测速', '通用', '外观', '首页与统计', '内核', '备份与同步', '关于',
+        '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与测速', '内核与备份', '关于',
       ])
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
-      // Desktop opens on General by default without the static 2x3 overview box or rainbow icon boxes.
       expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
       expect(nav.find('[data-testid="settings-overview"]').exists()).toBe(false)
-      const rainbowTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
-      for (const icon of nav.findAll('.cat-icon')) {
-        for (const tone of rainbowTones) expect(icon.classes()).not.toContain(tone)
-      }
 
-      // Single-section panes omit duplicate section headings matching the category h2 (Appearance, Stats, Nodes).
-      for (const [tabId, expectedHeading] of [
-        ['appearance', '外观'],
-        ['stats', '首页与统计'],
-        ['nodes', '节点与测速'],
-      ] as const) {
-        await wrapper.get(`[data-testid="open-${tabId}"]`).trigger('click')
-        await flushPromises()
-        expect(wrapper.get('.settings-category-head h2').text()).toBe(expectedHeading)
-        const sectionHeadings = wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())
-        expect(sectionHeadings).not.toContain(expectedHeading)
-      }
+      // Consolidated Appearance & Home stacks both panes cleanly with non-duplicate stack headings.
+      await wrapper.get('[data-testid="open-appearance"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('.settings-pane-block').map((el) => el.attributes('data-pane'))).toEqual(['appearance', 'stats'])
+      expect(wrapper.findAll('.settings-stack-head h3').map((el) => el.text())).toEqual(['外观', '首页与统计'])
+
+      // Single-section Nodes pane omits duplicate category headings.
+      await wrapper.get('[data-testid="open-nodes"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.settings-category-head').exists()).toBe(false)
+      expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('节点与测速')
+
       await wrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()
 
-      // Arrow keys move along the source list.
+      // Arrow keys move along the horizontal category bar.
       const general = wrapper.get('[data-testid="open-general"]').element as HTMLButtonElement
       general.focus()
-      await nav.trigger('keydown', { key: 'ArrowDown' })
+      await nav.trigger('keydown', { key: 'ArrowRight' })
       expect(document.activeElement).toBe(wrapper.get('[data-testid="open-appearance"]').element)
 
       // Legacy deep link to 'behavior' activates the nodes category, one pane only.
@@ -922,12 +926,13 @@ describe('SettingsView & panes (T7)', () => {
         expect(wrapper.get('[data-testid="behavior-advanced"] summary').text()).toContain('已自定义 1 项')
       })
 
-      // Sniffing now lives on 「DNS 与嗅探」, outside the DNS override dimming.
+      // Sniffing lives on the DNS sub-tab inside 「网络与 DNS」, outside the DNS override dimming.
       await search.setValue('域名嗅探')
       await wrapper.get('[data-result="sniffer"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-dns"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="open-network"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="subtab-dns"]').attributes('aria-selected')).toBe('true')
       expect(wrapper.get('[data-setting="sniffer"]').classes()).toContain('srow-flash')
       expect(wrapper.get('[data-setting="sniffer"]').element.closest('[data-testid="dns-dependent"]')).toBeNull()
       expect(wrapper.find('[data-setting="process-mode"]').exists()).toBe(true)
@@ -968,7 +973,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(kernelAdv.open).toBe(true)
       expect(wrapper.get('[data-setting="kernel-reset"]').classes()).toContain('srow-flash')
 
-      // Theme and palette moved to 外观; an old ('general', 'theme') link still lands on the row.
+      // Theme and palette live under 外观与首页; an old ('general', 'palette') link still lands on the row.
       store.openSettings('general', 'palette')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
@@ -979,7 +984,7 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
 
-    // Mobile (Android): hides the desktop takeover category -> 9 categories in three groups (plus the Android apps entry).
+    // Mobile (Android): hides desktop takeover -> 6 categories in 3 groups (+ Android apps entry) + dedicated Tools & Diagnostics section.
     const androidBackend = createDemoBackend({ platform: 'android' })
     const androidStore = createStore(androidBackend)
     const androidWrapper = mount(SettingsView, {
@@ -991,11 +996,12 @@ describe('SettingsView & panes (T7)', () => {
       androidStore.start()
       await flushPromises()
       const groups = androidWrapper.findAll('section.sgroup[data-group]')
-      expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
+      expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system', 'tools'])
       expect(groups.map((group) => group.findAll('[data-testid^="open-"]').map((row) => row.attributes('data-testid')))).toEqual([
-        ['open-network', 'open-apps', 'open-dns', 'open-nodes'],
-        ['open-general', 'open-appearance', 'open-stats'],
-        ['open-kernel', 'open-backup', 'open-about'],
+        ['open-network', 'open-apps', 'open-nodes'],
+        ['open-general', 'open-appearance'],
+        ['open-kernel', 'open-about'],
+        ['open-tools'],
       ])
       expect(androidWrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
       expect(androidWrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
@@ -1190,7 +1196,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('shows clean mobile Settings | Tools top switch with monochrome icons, single Android Apps entry, live summaries, and search (R7)', async () => {
+  it('renders OS-native mobile settings with semantic icons, single-line rows, single Android Apps entry, live summaries, and Tools drill-down (R4, R7)', async () => {
     const backend = createDemoBackend({ platform: 'android' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: true }, global: { provide: { [STORE]: store } } })
@@ -1198,31 +1204,36 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Static 2x3 overview and 3x3 rainbow tool grid are completely removed.
+      // Top Settings|Tools hub switcher and legacy overview/tool tiles are removed.
+      expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="settings-overview"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="settings-tool-grid"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="tile-apps"]').exists()).toBe(false)
       // Android App Access Control appears strictly once in the connection settings group.
       expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
-      const rainbowTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
-      for (const icon of wrapper.findAll('.cat-icon')) {
-        for (const tone of rainbowTones) expect(icon.classes()).not.toContain(tone)
+      // Root rows are clean single-line entries with OS-native semantic .tone-* icons.
+      expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
+      const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
+      for (const icon of wrapper.findAll('.settings-root .cat-icon')) {
+        expect(icon.classes().some((cls) => cls.startsWith('tone-'))).toBe(true)
+        for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 
-      // Grouped rows show current values.
+      // Grouped rows show live current values.
       const value = (id: string) => wrapper.get(`[data-testid="open-${id}"] .srow-value`).text()
       expect(value('network')).toBe(':7890')
-      expect(value('dns')).toBe('跟随配置')
       expect(value('appearance')).toBe('自动')
-      expect(value('stats')).toBe('未记录')
       expect(value('about')).toMatch(/^v\d/)
+      expect(value('tools')).toBe('连接 · 诊断 · 统计')
       store.setTheme('dark')
       await flushPromises()
       expect(value('appearance')).toBe('深色')
 
-      // Switch to Tools via top segmented bar; ToolsView lists grouped tools with live status values and no duplicate Apps row.
+      // Drill into Tools & Diagnostics subpage; ToolsView lists all 9 grouped tools with live values and no duplicate Apps row.
       await wrapper.get('[data-testid="open-tools"]').trigger('click')
       await flushPromises()
+      expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
+      expect(wrapper.get('.settings-subhead h1').text()).toBe('工具与诊断')
       const grid = wrapper.get('[data-testid="tool-grid"]')
       expect(grid.findAll('[data-tool]').map((row) => row.attributes('data-tool'))).toEqual([
         'connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test',
@@ -1248,8 +1259,8 @@ describe('SettingsView & panes (T7)', () => {
       expect(store.page.value).toBe(pageBefore)
       store.closeExitIpSheet()
 
-      // Switch back to Settings tab via keyboard or tap.
-      await wrapper.get('[data-testid="open-settings"]').trigger('click')
+      // Return to Settings root via subpage back button.
+      await wrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
 
@@ -1259,8 +1270,8 @@ describe('SettingsView & panes (T7)', () => {
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
       expect(store.settingsTab.value).toBe('appearance')
-      expect(wrapper.get('.settings-subhead h1').text()).toBe('外观')
-      expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('外观')
+      expect(wrapper.get('.settings-subhead h1').text()).toBe('外观与首页')
+      expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('外观与首页')
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
 
       // The VPN Kill Switch keeps its place in the Ports & LAN advanced fold (R10.1), with a plain name.

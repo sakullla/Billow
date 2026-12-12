@@ -3092,4 +3092,15 @@ export const UI_EN: Record<string, string> = {
   '网络异常导致部分项目没有结论，请稍后重新检测': 'A network problem left some items without a result; check again later',
   '未发现泄漏': 'No leaks found',
   'DNS、IPv6 与 WebRTC 均经过代理出口': 'DNS, IPv6 and WebRTC all leave through the proxy exit',
+  // T3 Platform-Native Settings Redesign
+  '外观与首页': 'Appearance & Home',
+  '主题配色、出口 IP 与流量统计': 'Theme, palette, exit IP and traffic stats',
+  '代理与接管': 'Proxy & Takeover',
+  '网络与 DNS': 'Network & DNS',
+  '代理端口、局域网、DNS 与域名嗅探': 'Proxy ports, LAN sharing, DNS and domain sniffing',
+  '内核与备份': 'Kernel & Backup',
+  '内核版本、日志、备份与云同步': 'Kernel version, logs, backup and cloud sync',
+  '工具与诊断': 'Tools & Diagnostics',
+  '连接 · 诊断 · 统计': 'Connections · Diagnostics · Stats',
+  '与明暗模式自由组合，适配当前系统原生界面': 'Combine freely with light or dark mode while adapting to your OS',
 }

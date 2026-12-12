@@ -39,7 +39,7 @@ const PALETTE_OPTIONS = computed(() =>
     </SettingsRow>
     <SettingsRow
       :title="tr('配色方案')"
-      :description="tr('与明暗模式自由组合，采用柔和中性底板与克制主色')"
+      :description="tr('与明暗模式自由组合，适配当前系统原生界面')"
       setting="palette"
       stacked
       data-testid="palette-setting"

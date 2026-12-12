@@ -18,8 +18,8 @@ import TunPane from './TunPane.vue'
 /**
  * Renders the panes belonging to one settings category:
  * - Single pane: rendered directly.
- * - `layout === 'tabs'` (System Proxy & TUN): crisp segmented switcher with live status pills, zero accordions.
- * - `layout === 'stack'`: flat vertical sections, everything immediately visible (no category uses it today).
+ * - `layout === 'tabs'` (Proxy & Takeover, Network & DNS, Kernel & Backup): crisp segmented switcher with live status pills, zero accordions.
+ * - `layout === 'stack'` (Appearance & Home): flat vertical sections with clear pane headings, everything immediately visible.
  */
 const props = defineProps<{
   panes: readonly CategoryId[]
@@ -41,7 +41,26 @@ const currentSubPane = computed<CategoryId>(() =>
 function subTabStatus(id: CategoryId): { on: boolean; label: string } | null {
   if (id === 'proxy') return { on: snap.value.system_proxy, label: snap.value.system_proxy ? tr('已开启') : tr('已关闭') }
   if (id === 'tun') return { on: snap.value.tun, label: snap.value.tun ? tr('已开启') : tr('已关闭') }
+  if (id === 'dns' && snap.value.settings.dns_override) return { on: true, label: tr('已覆写') }
   return null
+}
+
+function onSubTabsKeydown(event: KeyboardEvent) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+  const index = props.panes.indexOf(currentSubPane.value)
+  if (index < 0 || props.panes.length < 2) return
+  event.preventDefault()
+  const nextIndex =
+    event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? props.panes.length - 1
+        : (index + (event.key === 'ArrowRight' ? 1 : -1) + props.panes.length) % props.panes.length
+  const nextId = props.panes[nextIndex]
+  if (!nextId) return
+  emit('select', nextId)
+  const list = event.currentTarget as HTMLElement | null
+  list?.querySelector<HTMLButtonElement>(`[data-subtab="${nextId}"]`)?.focus()
 }
 
 const PANES: Record<CategoryId, Component> = {
@@ -66,7 +85,13 @@ const PANES: Record<CategoryId, Component> = {
     <component :is="PANES[panes[0]!]" :compact="compact" />
   </div>
   <div v-else-if="layout === 'tabs'" class="settings-subtabs-wrap">
-    <div class="settings-subtabs" role="tablist" :aria-label="tr('子分类')" data-testid="settings-subtabs">
+    <div
+      class="settings-subtabs"
+      role="tablist"
+      :aria-label="tr('子分类')"
+      data-testid="settings-subtabs"
+      @keydown="onSubTabsKeydown"
+    >
       <button
         v-for="id in panes"
         :key="id"
@@ -75,6 +100,7 @@ const PANES: Record<CategoryId, Component> = {
         class="settings-subtab"
         :class="{ active: currentSubPane === id }"
         :aria-selected="currentSubPane === id"
+        :tabindex="currentSubPane === id ? 0 : -1"
         :data-subtab="id"
         :data-testid="`subtab-${id}`"
         @click="emit('select', id)"
@@ -94,6 +120,9 @@ const PANES: Record<CategoryId, Component> = {
   </div>
   <div v-else class="settings-pane settings-flat-stack">
     <div v-for="id in panes" :key="id" class="settings-pane-block" :data-pane="id">
+      <header class="sgroup-head settings-stack-head">
+        <h3>{{ paneOf(id).label() }}</h3>
+      </header>
       <component :is="PANES[id]" :compact="compact" />
     </div>
   </div>

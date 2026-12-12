@@ -23,11 +23,13 @@ import ToolsView from './ToolsView.vue'
 
 /**
  * Settings shell:
- * - Desktop: aligned header + search, monochrome grouped source list on the left
- *   (连接 / 应用 / 系统) and the selected category pane on the right.
- * - Phone: clean header + search + Settings | Tools segmented hub switch; pure
- *   grouped category list (with single Android Apps entry) drilling into
- *   single-purpose subpages, and embedded grouped Tools view.
+ * - Desktop: flat single-column centered workspace (max 780px) with aligned
+ *   header + search, horizontal native category bar (6–7 categories), and
+ *   full-width form pane without nested double sidebars or duplicate titles.
+ * - Phone: authentic iOS/Android system settings root with OS-native semantic
+ *   category icons, clean single-line root rows with live values, single
+ *   Android Apps entry, and a dedicated Tools & Diagnostics section drilling
+ *   into single-title ToolsView.
  */
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -59,10 +61,9 @@ const platform = computed(() => ({
 const categories = computed(() => visibleCategories(platform.value))
 const groups = computed(() => groupedCategories(platform.value))
 
-/** Phone root is the Settings | Tools hub; desktop always shows a category. */
+/** Phone root lists grouped categories + Tools entry; desktop always shows a category. */
 const atRoot = computed(() => props.compact && store.settingsTab.value === 'home')
 const atTools = computed(() => props.compact && store.settingsTab.value === 'tools')
-const atHub = computed(() => atRoot.value || atTools.value)
 const active = computed<SettingsCategory>(() => {
   const cat = categoryOf(store.settingsTab.value)
   if (!cat.when || cat.when(platform.value)) return cat
@@ -87,19 +88,8 @@ function openCategory(id: CategoryId) {
   void nextTick(scrollToTop)
 }
 
-function openSettingsRoot() {
-  if (props.compact && store.isIos.value) haptic('selection')
-  query.value = ''
-  subSearchOpen.value = false
-  store.settingsFocus.value = null
-  if (store.settingsTab.value !== 'home') {
-    settingsBack()
-    void nextTick(scrollToTop)
-  }
-}
-
 function openTools() {
-  if (props.compact && store.isIos.value) haptic('selection')
+  if (props.compact && store.isIos.value) haptic('light')
   query.value = ''
   subSearchOpen.value = false
   store.settingsFocus.value = null
@@ -107,17 +97,6 @@ function openTools() {
     store.settingsTab.value = 'tools'
     void nextTick(scrollToTop)
   }
-}
-
-function onHubKeydown(event: KeyboardEvent) {
-  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
-  event.preventDefault()
-  const goTools = event.key === 'End' || (event.key !== 'Home' && !atTools.value)
-  if (goTools) openTools()
-  else openSettingsRoot()
-  const el = event.currentTarget as HTMLElement | null
-  const selector = goTools ? '[data-value="tools"]' : '[data-value="home"]'
-  void nextTick(() => el?.querySelector<HTMLButtonElement>(selector)?.focus())
 }
 
 function openApps() {
@@ -170,10 +149,10 @@ function summary(id: CategoryId): string {
       if (s.tun) on.push('TUN')
       return on.length ? on.join(' · ') : tr('已关闭')
     }
-    case 'network':
-      return `:${s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890}`
-    case 'dns':
-      return s.settings.dns_override ? tr('已覆写') : tr('跟随配置')
+    case 'network': {
+      const port = `:${s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890}`
+      return s.settings.dns_override ? `${port} · DNS` : port
+    }
     case 'nodes':
       return s.settings.test_timeout_ms ? `${s.settings.test_timeout_ms} ms` : tr('默认')
     case 'kernel': {
@@ -194,6 +173,12 @@ const appSummary = computed(() => {
   if (s.app_mode === 'include' && s.included.length) return tr('仅 {0} 个应用', { 0: s.included.length })
   return s.excluded.length ? tr('绕过 {0} 个', { 0: s.excluded.length }) : tr('全部应用')
 })
+
+const toolsSummary = computed(() =>
+  snap.value.connected
+    ? tr('{0} 个活动', { 0: snap.value.connection_total })
+    : tr('连接 · 诊断 · 统计'),
+)
 
 // ── Search: every row is indexed, a result jumps to the row and highlights it.
 const query = ref('')
@@ -332,9 +317,9 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 </script>
 
 <template>
-  <!-- ───────── Phone: search, Settings | Tools switch, grouped categories ───────── -->
+  <!-- ───────── Phone: authentic iOS/Android grouped settings + Tools & Diagnostics drill-down ───────── -->
   <div v-if="compact" class="page settings settings-phone" :class="{ 'settings-root': atRoot }">
-    <template v-if="atHub">
+    <template v-if="atRoot">
       <header class="page-head settings-phone-head">
         <h1>{{ tr('设置') }}</h1>
         <p class="settings-version-pill mono">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="distinctKernelVersion"> · {{ distinctKernelVersion }}</template></p>
@@ -399,83 +384,70 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </div>
 
       <template v-else>
-        <div
-          class="segmented md block settings-hub-switch"
-          role="tablist"
-          :aria-label="tr('设置')"
-          data-testid="settings-hub-switch"
-          @keydown="onHubKeydown"
-        >
-          <button
-            type="button"
-            role="tab"
-            class="segment"
-            :class="{ active: !atTools }"
-            :aria-selected="!atTools"
-            :tabindex="!atTools ? 0 : -1"
-            data-value="home"
-            data-testid="open-settings"
-            @click="openSettingsRoot"
-          >
-            <Icon name="sliders" :size="15" />
-            <span>{{ tr('设置') }}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="segment"
-            :class="{ active: atTools }"
-            :aria-selected="atTools"
-            :tabindex="atTools ? 0 : -1"
-            data-value="tools"
-            data-testid="open-tools"
-            @click="openTools"
-          >
-            <Icon name="activity" :size="15" />
-            <span>{{ tr('工具') }}</span>
-          </button>
-        </div>
+        <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id">
+          <header class="sgroup-head"><h3>{{ group.label }}</h3></header>
+          <div class="sgroup-card">
+            <template v-for="category in group.items" :key="category.id">
+              <button
+                type="button"
+                class="srow srow-nav srow-cat"
+                :data-testid="`open-${category.id}`"
+                @click="openCategory(category.id)"
+              >
+                <span class="cat-icon" :class="`tone-${category.tone}`"><Icon :name="category.icon" :size="16" /></span>
+                <div class="srow-main">
+                  <span class="srow-title">{{ category.label() }}</span>
+                </div>
+                <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+                <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
+                <Icon name="chevron-right" :size="16" class="srow-chevron" />
+              </button>
+              <button
+                v-if="category.id === 'network' && store.isAndroid.value"
+                type="button"
+                class="srow srow-nav srow-cat"
+                data-testid="open-apps"
+                @click="openApps()"
+              >
+                <span class="cat-icon tone-green"><Icon name="apps" :size="16" /></span>
+                <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
+                <span class="srow-value">{{ appSummary }}</span>
+                <Icon name="chevron-right" :size="16" class="srow-chevron" />
+              </button>
+            </template>
+          </div>
+        </section>
 
-        <ToolsView v-if="atTools" embedded :compact="compact" />
+        <section class="sgroup" data-group="tools">
+          <header class="sgroup-head"><h3>{{ tr('工具与诊断') }}</h3></header>
+          <div class="sgroup-card">
+            <button
+              type="button"
+              class="srow srow-nav srow-cat"
+              data-testid="open-tools"
+              @click="openTools"
+            >
+              <span class="cat-icon tone-blue"><Icon name="activity" :size="16" /></span>
+              <div class="srow-main"><span class="srow-title">{{ tr('工具与诊断') }}</span></div>
+              <span class="srow-value">{{ toolsSummary }}</span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
+          </div>
+        </section>
 
-        <template v-else>
-          <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id">
-            <header class="sgroup-head"><h3>{{ group.label }}</h3></header>
-            <div class="sgroup-card">
-              <template v-for="category in group.items" :key="category.id">
-                <button
-                  type="button"
-                  class="srow srow-nav srow-cat"
-                  :data-testid="`open-${category.id}`"
-                  @click="openCategory(category.id)"
-                >
-                  <span class="cat-icon"><Icon :name="category.icon" :size="16" /></span>
-                  <div class="srow-main">
-                    <span class="srow-title">{{ category.label() }}</span>
-                    <span class="srow-desc">{{ category.description(platform) }}</span>
-                  </div>
-                  <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
-                  <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
-                  <Icon name="chevron-right" :size="16" class="srow-chevron" />
-                </button>
-                <button
-                  v-if="category.id === 'network' && store.isAndroid.value"
-                  type="button"
-                  class="srow srow-nav srow-cat"
-                  data-testid="open-apps"
-                  @click="openApps()"
-                >
-                  <span class="cat-icon"><Icon name="apps" :size="16" /></span>
-                  <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
-                  <span class="srow-value">{{ appSummary }}</span>
-                  <Icon name="chevron-right" :size="16" class="srow-chevron" />
-                </button>
-              </template>
-            </div>
-          </section>
-          <p class="settings-foot">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
-        </template>
+        <p class="settings-foot">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
       </template>
+    </template>
+
+    <template v-else-if="atTools">
+      <header class="settings-subhead">
+        <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
+          <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ tr('设置') }}</span>
+        </button>
+        <h1 class="ellipsis">{{ tr('工具与诊断') }}</h1>
+        <span aria-hidden="true" />
+      </header>
+      <ToolsView embedded :compact="compact" />
     </template>
 
     <template v-else>
@@ -567,7 +539,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     </template>
   </div>
 
-  <!-- ───────── Desktop: aligned header + monochrome source list + selected category ───────── -->
+  <!-- ───────── Desktop: flat centered single-column workspace + horizontal native category bar ───────── -->
   <div v-else class="page settings settings-desktop">
     <header class="page-head settings-head">
       <div class="settings-head-title">
@@ -599,102 +571,93 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </label>
     </header>
 
-    <div class="settings-layout">
-      <nav
-        ref="navEl"
-        class="settings-source-list"
-        :aria-label="tr('设置分类')"
-        data-testid="settings-tabs"
-        @keydown="onNavKeydown"
-      >
-        <div v-for="group in groups" :key="group.id" class="settings-source-group" :data-group="group.id">
-          <p class="settings-source-caption">{{ group.label }}</p>
-          <template v-for="category in group.items" :key="category.id">
-            <button
-              type="button"
-              class="settings-tab"
-              :class="{ active: !searching && active.id === category.id }"
-              :aria-current="!searching && active.id === category.id ? 'page' : undefined"
-              :data-value="category.id"
-              :data-testid="`open-${category.id}`"
-              @click="openCategory(category.id)"
-            >
-              <span class="cat-icon sm"><Icon :name="category.icon" :size="15" :stroke="!searching && active.id === category.id ? 1.9 : 1.75" /></span>
-              <span class="settings-tab-label">{{ category.label() }}</span>
-              <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
-            </button>
-            <button
-              v-if="category.id === 'network' && store.isAndroid.value"
-              type="button"
-              class="settings-tab"
-              data-testid="open-apps"
-              @click="store.go('apps')"
-            >
-              <span class="cat-icon sm"><Icon name="apps" :size="15" /></span>
-              <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
-            </button>
-          </template>
-        </div>
-      </nav>
+    <nav
+      ref="navEl"
+      class="settings-nav-bar"
+      :aria-label="tr('设置分类')"
+      data-testid="settings-tabs"
+      @keydown="onNavKeydown"
+    >
+      <template v-for="category in categories" :key="category.id">
+        <button
+          type="button"
+          class="settings-tab"
+          :class="{ active: !searching && active.id === category.id }"
+          :aria-current="!searching && active.id === category.id ? 'page' : undefined"
+          :data-value="category.id"
+          :data-testid="`open-${category.id}`"
+          @click="openCategory(category.id)"
+        >
+          <Icon :name="category.icon" :size="15" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
+          <span class="settings-tab-label">{{ category.label() }}</span>
+          <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+        </button>
+        <button
+          v-if="category.id === 'network' && store.isAndroid.value"
+          type="button"
+          class="settings-tab"
+          data-testid="open-apps"
+          @click="store.go('apps')"
+        >
+          <Icon name="apps" :size="15" />
+          <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
+        </button>
+      </template>
+    </nav>
 
-      <div ref="content" class="settings-content">
-        <template v-if="searching">
-          <header class="settings-pane-head">
-            <div>
-              <h2>{{ tr('搜索结果') }}</h2>
-              <p class="muted">{{ results.length ? tr('找到 {0} 项', { 0: results.length }) : tr('没有找到“{0}”相关的设置', { 0: query.trim() }) }}</p>
-            </div>
-          </header>
-          <div class="settings-results" data-testid="settings-results">
-            <template v-if="resultGroups.length">
-              <section v-for="group in resultGroups" :key="group.id" class="sgroup">
-                <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
-                <div class="sgroup-card">
-                  <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
-                    <div class="srow-main">
-                      <span class="srow-title">
-                        <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
-                          <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                        </template>
-                      </span>
-                      <span v-if="entry.description" class="srow-desc">
-                        <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
-                          <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                        </template>
-                      </span>
-                    </div>
-                    <Icon name="chevron-right" :size="16" class="srow-chevron" />
-                  </button>
-                </div>
-              </section>
-            </template>
-            <EmptyState
-              v-else
-              compact
-              variant="no-match"
-              :title="tr('没有找到匹配的设置')"
-              :description="tr('换一个关键词，或清空搜索查看全部分类。')"
-            >
-              <template #action>
-                <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
-              </template>
-            </EmptyState>
+    <div ref="content" class="settings-content">
+      <template v-if="searching">
+        <header class="settings-pane-head">
+          <div>
+            <h2>{{ tr('搜索结果') }}</h2>
+            <p class="muted">{{ results.length ? tr('找到 {0} 项', { 0: results.length }) : tr('没有找到“{0}”相关的设置', { 0: query.trim() }) }}</p>
           </div>
-        </template>
-        <template v-else>
-          <header class="settings-pane-head settings-category-head">
-            <h2>{{ active.label() }}</h2>
-          </header>
-          <PaneStack
-            :key="active.id"
-            :panes="activePanes"
-            :layout="active.layout"
-            :active-pane="activeSubPane"
-            :compact="compact"
-            @select="selectSubPane"
-          />
-        </template>
-      </div>
+        </header>
+        <div class="settings-results" data-testid="settings-results">
+          <template v-if="resultGroups.length">
+            <section v-for="group in resultGroups" :key="group.id" class="sgroup">
+              <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
+              <div class="sgroup-card">
+                <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
+                  <div class="srow-main">
+                    <span class="srow-title">
+                      <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
+                        <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
+                      </template>
+                    </span>
+                    <span v-if="entry.description" class="srow-desc">
+                      <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
+                        <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
+                      </template>
+                    </span>
+                  </div>
+                  <Icon name="chevron-right" :size="16" class="srow-chevron" />
+                </button>
+              </div>
+            </section>
+          </template>
+          <EmptyState
+            v-else
+            compact
+            variant="no-match"
+            :title="tr('没有找到匹配的设置')"
+            :description="tr('换一个关键词，或清空搜索查看全部分类。')"
+          >
+            <template #action>
+              <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
+            </template>
+          </EmptyState>
+        </div>
+      </template>
+      <PaneStack
+        v-else
+        :key="active.id"
+        :panes="activePanes"
+        :layout="active.layout"
+        :active-pane="activeSubPane"
+        :compact="compact"
+        @select="selectSubPane"
+      />
     </div>
   </div>
 </template>

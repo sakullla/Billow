@@ -47,19 +47,26 @@ function reachable(id: string, ctx: PlatformContext): boolean {
   return !entry.when || entry.when(ctx)
 }
 
-describe('settings catalog (re-IA)', () => {
-  it('has ten single-purpose categories in three groups', () => {
+describe('settings catalog (7-category consolidation)', () => {
+  it('has seven cohesive categories in three groups owning all eleven panes', () => {
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'stats', 'proxy', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about',
+      'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
     ])
+    expect(SETTINGS_PANES).toHaveLength(11)
+    expect(SETTINGS_INDEX).toHaveLength(94)
     const desktop = groupedCategories(CONTEXTS.mac!)
     expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['proxy', 'network', 'dns', 'nodes']],
-      ['app', ['general', 'appearance', 'stats']],
-      ['system', ['kernel', 'backup', 'about']],
+      ['connection', ['proxy', 'network', 'nodes']],
+      ['app', ['general', 'appearance']],
+      ['system', ['kernel', 'about']],
     ])
-    // The phone hides only the desktop takeover page.
-    expect(groupedCategories(CONTEXTS.android!)[0]!.items.map((item) => item.id)).toEqual(['network', 'dns', 'nodes'])
+    // Mobile hides only the desktop takeover category (6 categories total).
+    const android = groupedCategories(CONTEXTS.android!)
+    expect(android.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
+      ['connection', ['network', 'nodes']],
+      ['app', ['general', 'appearance']],
+      ['system', ['kernel', 'about']],
+    ])
   })
 
   it('puts every SETTINGS_INDEX row in exactly one category, keeping ids unique and visibility unchanged', () => {
@@ -109,6 +116,9 @@ describe('settings catalog (re-IA)', () => {
     expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
     expect(resolveSettingsTab('tun', 'kill-switch')).toBe('tun')
     expect(categoryOf(resolveSettingsTab('tun')).id).toBe('proxy')
+    expect(categoryOf('stats').id).toBe('appearance')
+    expect(categoryOf('dns').id).toBe('network')
+    expect(categoryOf('backup').id).toBe('kernel')
   })
 
   it('finds rows by their new category name', () => {
