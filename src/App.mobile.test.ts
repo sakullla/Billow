@@ -372,14 +372,15 @@ describe('phone layout', () => {
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(true)
+    // Options open in the shared bottom sheet teleported to <body>.
+    expect(body().find('[role="dialog"] [data-testid="proxy-quick-filters"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
 
     // Selecting a filter and folding options back keeps a removable active pill in the single-row bar.
-    await wrapper.find('[data-testid="quick-filter-tag:udp"]').trigger('click')
-    await wrapper.find('[data-testid="toggle-options"]').trigger('click')
+    await body().get('[data-testid="quick-filter-tag:udp"]').trigger('click')
+    await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
+    expect(body().find('[data-testid="proxy-quick-filters"]').exists()).toBe(false)
     const activePill = wrapper.find('[data-testid="active-quick-filter-pill"]')
     expect(activePill.exists()).toBe(true)
     await activePill.trigger('click')
@@ -456,9 +457,13 @@ describe('phone layout', () => {
     expect(options.attributes('aria-expanded')).toBe('false')
     expect(toolbar.find('[data-testid="toggle-dense"]').exists()).toBe(false)
     await options.trigger('click')
+    await flushPromises()
     expect(options.attributes('aria-expanded')).toBe('true')
-    expect(toolbar.findAll('.segment')).toHaveLength(3)
+    expect(body().get('[role="dialog"] [data-testid="proxy-sort"]').findAll('.segment')).toHaveLength(3)
     expect(toolbar.get('[data-testid="locate-active-node"]').attributes('aria-label')).toBeTruthy()
+    await body().get('[data-testid="close-proxy-filters"]').trigger('click')
+    await flushPromises()
+    expect(options.attributes('aria-expanded')).toBe('false')
     await wrapper.get('[data-testid="proxies-more-trigger"]').trigger('click')
     await flushPromises()
     for (const id of ['toggle-dense', 'toggle-all']) {
@@ -473,7 +478,6 @@ describe('phone layout', () => {
     for (const button of buttons) expect(button.findAll('button')).toHaveLength(0)
     expect(head.find('.group-toggle .group-icon').exists()).toBe(true)
     expect(head.find('.group-toggle .group-name strong').exists()).toBe(true)
-    await options.trigger('click')
     store.go('home')
     await flushPromises()
     await connect(wrapper)
@@ -509,10 +513,10 @@ describe('phone layout', () => {
     // Opening options reveals hide-failed chip; toggling it on and closing options shows removable active pill
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
-    const hideChip = wrapper.find('[data-testid="hide-failed-nodes"]')
+    const hideChip = body().find('[data-testid="hide-failed-nodes"]')
     expect(hideChip.exists()).toBe(true)
     await hideChip.trigger('click')
-    await wrapper.find('[data-testid="toggle-options"]').trigger('click')
+    await body().get('[data-testid="close-proxy-filters"]').trigger('click')
     await flushPromises()
 
     const activeHidePill = wrapper.find('[data-testid="active-hide-failed-pill"]')

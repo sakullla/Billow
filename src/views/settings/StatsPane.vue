@@ -9,8 +9,8 @@ import { useStore } from '../../lib/store'
 
 /**
  * 首页与统计: what the home page shows (exit IP, today's usage) and the local
- * traffic history. Only the extra third-party lookup and the per-app/domain
- * insights stay folded, so the defaults read as before.
+ * traffic history. The default-off extras (exit IP details, insights, today's
+ * usage) stay folded, so the defaults read as before (R7.7, R10.1).
  */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -21,6 +21,7 @@ const advancedCount = computed(() => {
   if (!prefs) return 0
   let count = prefs.exit_ip_details ? 1 : 0
   if (prefs.traffic_history && prefs.traffic_insights) count += 1
+  if (prefs.home_today_usage) count += 1
   return count
 })
 const advancedTitle = computed(() =>
@@ -28,7 +29,7 @@ const advancedTitle = computed(() =>
     ? `${tr('首页与统计高级设置')} · ${tr('已自定义 {0} 项', { 0: advancedCount.value })}`
     : tr('首页与统计高级设置'),
 )
-const advancedSummary = computed(() => tr('出口 IP 详情与流量洞察'))
+const advancedSummary = computed(() => tr('出口 IP 详情、流量洞察与首页今日用量'))
 
 /** Query now in the in-place exit IP sheet; offline the sheet explains why and offers to connect. */
 function queryExitIpNow() {
@@ -89,24 +90,6 @@ function queryExitIpNow() {
         />
       </div>
     </SettingsRow>
-    <!-- Today's usage reads the history, but stays reachable while its card is on
-         so the card can always be turned off after the history is (R7, R9). -->
-    <SettingsRow
-      v-if="app.traffic_history || app.home_today_usage"
-      nested
-      :title="tr('首页今日用量')"
-      :description="tr('在首页显示今天的上传与下载用量')"
-      setting="home-today-usage"
-      data-testid="home-today-usage-setting"
-    >
-      <Toggle
-        :model-value="Boolean(app.home_today_usage)"
-        :busy="Boolean(store.busy['pref:todayUsage'])"
-        :label="tr('首页今日用量')"
-        data-testid="home-today-usage-toggle"
-        @update:model-value="store.setHomeTodayUsage"
-      />
-    </SettingsRow>
   </SettingsSection>
 
   <!-- Default-off extras stay folded; search opens the fold (R3, R7, R9). -->
@@ -145,6 +128,23 @@ function queryExitIpNow() {
         :label="tr('流量洞察')"
         data-testid="traffic-insights-toggle"
         @update:model-value="store.setTrafficInsights"
+      />
+    </SettingsRow>
+    <!-- Today's usage reads the history, but stays reachable while its card is on
+         so the card can always be turned off after the history is (R7, R9). -->
+    <SettingsRow
+      v-if="app.traffic_history || app.home_today_usage"
+      :title="tr('首页今日用量')"
+      :description="tr('在首页显示今天的上传与下载用量')"
+      setting="home-today-usage"
+      data-testid="home-today-usage-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.home_today_usage)"
+        :busy="Boolean(store.busy['pref:todayUsage'])"
+        :label="tr('首页今日用量')"
+        data-testid="home-today-usage-toggle"
+        @update:model-value="store.setHomeTodayUsage"
       />
     </SettingsRow>
   </SettingsSection>

@@ -569,11 +569,6 @@ void props
     </template>
   </SettingsSection>
 
-  <!-- VPN platforms and the macOS system VPN keep the Kill Switch in the main list; desktop TUN has it under TUN (R5). -->
-  <SettingsSection v-if="vpnTakeover" :title="tr('断网保护')" data-testid="kill-switch-vpn-section">
-    <KillSwitchRow setting="kill-switch-vpn" :title="tr('VPN 断开时阻断网络')" />
-  </SettingsSection>
-
   <SettingsSection
     collapsible
     :open="clashCount > 0"
@@ -581,6 +576,9 @@ void props
     :summary="networkAdvancedSummary"
     data-testid="network-advanced"
   >
+    <!-- Default-off since the last round, so it keeps its place in the advanced fold (R10.1).
+         VPN platforms and the macOS system VPN keep it here; desktop TUN has it under TUN (R5). -->
+    <KillSwitchRow v-if="vpnTakeover" setting="kill-switch-vpn" :title="tr('VPN 断开时阻断网络')" />
     <SettingsRow
       v-if="showNetBlock"
       nav

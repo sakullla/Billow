@@ -824,6 +824,21 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
       // Desktop opens on General by default.
       expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
+      // The source list starts with the key current values at a glance (R7.1).
+      const overview = nav.get('[data-testid="settings-overview"]')
+      const cell = (id: string) => overview.get(`[data-overview="${id}"] dd`).text()
+      expect(overview.findAll('[data-overview]').map((item) => item.get('dt').text())).toEqual(['模式', '接管', '端口', 'DNS', '主题', '版本'])
+      expect(cell('mode')).toBe('规则')
+      expect(cell('takeover')).toBe('已关闭')
+      expect(cell('port')).toBe(':7890')
+      expect(cell('dns')).toBe('跟随配置')
+      expect(cell('theme')).toBe('自动')
+      expect(cell('version')).toMatch(/^v\d/)
+      await store.setMode('direct')
+      await store.setSystemProxy(true)
+      await flushPromises()
+      expect(cell('mode')).toBe('直连')
+      expect(cell('takeover')).toBe('系统代理')
 
       // Arrow keys move along the source list.
       const general = wrapper.get('[data-testid="open-general"]').element as HTMLButtonElement
@@ -942,7 +957,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('folds the default-off stats toggles, keeps today usage in the main list, and adds no diagnostics rows (R3, R7, R9)', async () => {
+  it('folds the default-off stats toggles, including today usage, and adds no diagnostics rows (R3, R7, R9, R10.1)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
@@ -955,10 +970,10 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="settings-diagnostics"]').exists()).toBe(false)
       expect(wrapper.find('[data-setting="service-check"]').exists()).toBe(false)
       expect(wrapper.find('[data-setting="leak-test"]').exists()).toBe(false)
-      // Only the exit IP details and insights live in the closed fold.
+      // The default-off extras (details, insights, today's usage) stay in the closed fold (R10.1).
       const fold = wrapper.get('[data-testid="stats-advanced"] details')
       expect((fold.element as HTMLDetailsElement).open).toBe(false)
-      for (const id of ['exit-ip-details', 'traffic-insights']) {
+      for (const id of ['exit-ip-details', 'traffic-insights', 'home-today-usage']) {
         const row = wrapper.find(`[data-setting="${id}"]`)
         if (row.exists()) expect(row.element.closest('details')).toBe(fold.element)
       }
@@ -967,7 +982,8 @@ describe('SettingsView & panes (T7)', () => {
       expect(main.find('[data-setting="traffic-history"]').exists()).toBe(true)
       await store.setTrafficRecording(true)
       await flushPromises()
-      expect(wrapper.get('[data-testid="settings-network"] [data-setting="home-today-usage"]').element.closest('details')).toBeNull()
+      expect(wrapper.find('[data-testid="settings-network"] [data-setting="home-today-usage"]').exists()).toBe(false)
+      expect(wrapper.get('[data-setting="home-today-usage"]').element.closest('details')).toBe(wrapper.get('[data-testid="stats-advanced"] details').element)
       // General no longer carries appearance or stats rows.
       store.openSettings('general')
       await flushPromises()
@@ -1166,6 +1182,31 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(value('appearance')).toBe('深色')
 
+      // The overview shows mode, takeover, port, DNS, theme and version at a glance (R7.1).
+      const overview = wrapper.get('[data-testid="settings-overview"]')
+      const cell = (id: string) => overview.get(`[data-overview="${id}"] .settings-overview-value`).text()
+      expect(overview.findAll('[data-overview]').map((item) => item.attributes('data-overview'))).toEqual([
+        'mode', 'takeover', 'port', 'dns', 'theme', 'version',
+      ])
+      expect(cell('mode')).toBe('规则')
+      expect(cell('takeover')).toBe('VPN 未开启')
+      expect(cell('port')).toBe(':7890')
+      expect(cell('dns')).toBe('跟随配置')
+      expect(cell('theme')).toBe('深色')
+      expect(cell('version')).toMatch(/^v\d/)
+      expect(grid.get('[data-tool="rules"] .settings-tool-value').text()).toBe('按规则分流')
+      await store.setMode('global')
+      await flushPromises()
+      expect(cell('mode')).toBe('全局')
+      expect(wrapper.get('[data-tool="rules"] .settings-tool-value').text()).toBe('全局模式不分流')
+      await store.connect()
+      await flushPromises()
+      expect(cell('takeover')).toBe('VPN')
+      await overview.get('[data-overview="dns"]').trigger('click')
+      expect(store.settingsTab.value).toBe('dns')
+      store.settingsTab.value = 'home'
+      await flushPromises()
+
       // Search from the root reaches a row on a sub page and highlights it.
       await wrapper.get('[data-testid="settings-search"]').setValue('配色')
       await wrapper.get('[data-result="palette"]').trigger('click')
@@ -1175,12 +1216,13 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.get('.settings-subhead h1').text()).toBe('外观')
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
 
-      // The VPN Kill Switch sits in the Ports & LAN main list with a plain name.
+      // The VPN Kill Switch keeps its place in the Ports & LAN advanced fold (R10.1), with a plain name.
       store.openSettings('network')
       await flushPromises()
-      const kill = wrapper.get('[data-testid="kill-switch-vpn-section"] [data-setting="kill-switch-vpn"]')
+      expect(wrapper.find('[data-testid="kill-switch-vpn-section"]').exists()).toBe(false)
+      const kill = wrapper.get('[data-testid="network-advanced"] [data-setting="kill-switch-vpn"]')
       expect(kill.text()).toContain('VPN 断开时阻断网络')
-      expect(kill.element.closest('details')).toBeNull()
+      expect((kill.element.closest('details') as HTMLDetailsElement).open).toBe(false)
     } finally {
       wrapper.unmount()
       store.stop()

@@ -163,6 +163,36 @@ function summary(id: CategoryId): string {
   }
 }
 
+// ── Overview: the key current values at a glance on phone and desktop (R7.1).
+type OverviewItem = { id: string; label: string; value: string; target: CategoryId | null }
+const modeLabel = computed(() => {
+  const mode = snap.value.mode
+  if (mode === 'global') return tr('全局')
+  if (mode === 'direct') return tr('直连')
+  return tr('规则')
+})
+/** Desktop: system proxy / TUN; Android and the macOS system VPN: the VPN; iOS: the tunnel session. */
+const takeoverValue = computed(() => {
+  const s = snap.value
+  if (store.isIos.value) return s.connected ? 'VPN' : tr('VPN 未开启')
+  if (store.isAndroid.value || s.packet_tunnel) return s.vpn ? 'VPN' : tr('VPN 未开启')
+  return summary('proxy')
+})
+const overview = computed<OverviewItem[]>(() => {
+  const desktopTakeover = categories.value.some((category) => category.id === 'proxy')
+  return [
+    { id: 'mode', label: tr('模式'), value: modeLabel.value, target: null },
+    { id: 'takeover', label: tr('接管'), value: takeoverValue.value, target: desktopTakeover ? 'proxy' : null },
+    { id: 'port', label: tr('端口'), value: summary('network'), target: 'network' },
+    { id: 'dns', label: 'DNS', value: summary('dns'), target: 'dns' },
+    { id: 'theme', label: tr('主题'), value: summary('appearance'), target: 'appearance' },
+    { id: 'version', label: tr('版本'), value: summary('about') || '—', target: 'about' },
+  ]
+})
+function openOverview(item: OverviewItem) {
+  if (item.target) openCategory(item.target)
+}
+
 const appSummary = computed(() => {
   const s = snap.value
   if (s.app_mode === 'include' && s.included.length) return tr('仅 {0} 个应用', { 0: s.included.length })
@@ -170,6 +200,14 @@ const appSummary = computed(() => {
 })
 
 // ── Phone tools grid: one tap to each tool, each tile with a live one-line state.
+/** Rules tile: whether rules route at all in the current mode, and how many custom rules are on (no extra request). */
+const rulesValue = computed(() => {
+  const mode = snap.value.mode
+  if (mode === 'global') return tr('全局模式不分流')
+  if (mode === 'direct') return tr('直连模式不分流')
+  const custom = store.visualRules.value.rules.filter((rule) => rule.enabled).length
+  return custom ? tr('{0} 条自定义规则', { 0: custom }) : tr('按规则分流')
+})
 type ToolTile = { id: string; label: string; icon: string; tone: string; value: string; open: () => void }
 const tools = computed<ToolTile[]>(() => {
   const s = snap.value
@@ -178,8 +216,8 @@ const tools = computed<ToolTile[]>(() => {
   const list: ToolTile[] = [
     { id: 'connections', label: tr('连接'), icon: 'activity', tone: 'blue', value: s.connected ? tr('{0} 个活动', { 0: s.connection_total }) : tr('未连接'), open: () => store.go('connections') },
     { id: 'logs', label: tr('日志'), icon: 'terminal', tone: 'amber', value: s.logs.length ? tr('{0} 条', { 0: s.logs.length }) : tr('暂无'), open: () => store.go('logs') },
-    { id: 'rules', label: tr('规则'), icon: 'route', tone: 'violet', value: tr('分流规则与命中'), open: () => store.go('rules') },
-    { id: 'resources', label: tr('资源'), icon: 'database', tone: 'green', value: tr('规则集与代理集'), open: () => store.go('resources') },
+    { id: 'rules', label: tr('规则'), icon: 'route', tone: 'violet', value: rulesValue.value, open: () => store.go('rules') },
+    { id: 'resources', label: tr('资源'), icon: 'database', tone: 'green', value: s.kernel_running ? tr('规则集与代理集') : offline, open: () => store.go('resources') },
     { id: 'exit-ip', label: tr('出口 IP'), icon: 'locate', tone: 'teal', value: exitIp, open: () => store.openExitIpSheet() },
     { id: 'network-check', label: tr('网络检测'), icon: 'shield', tone: 'indigo', value: s.connected ? tr('可用性与泄漏') : offline, open: () => store.openNetworkCheck('services') },
     { id: 'dns-query', label: tr('DNS 查询'), icon: 'search', tone: 'blue', value: s.kernel_running ? tr('解析域名') : offline, open: () => store.openDnsQuery() },
@@ -399,6 +437,23 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </div>
 
       <template v-else>
+        <section class="sgroup settings-overview" data-testid="settings-overview" :aria-label="tr('概览')">
+          <div class="settings-overview-grid">
+            <component
+              :is="item.target ? 'button' : 'div'"
+              v-for="item in overview"
+              :key="item.id"
+              :type="item.target ? 'button' : undefined"
+              class="settings-overview-item"
+              :data-overview="item.id"
+              @click="openOverview(item)"
+            >
+              <span class="settings-overview-label">{{ item.label }}</span>
+              <span class="settings-overview-value" :class="{ mono: item.id === 'port' || item.id === 'version' }">{{ item.value }}</span>
+            </component>
+          </div>
+        </section>
+
         <section class="sgroup settings-tools">
           <header class="sgroup-head">
             <h3 class="grow">{{ tr('工具') }}</h3>
@@ -592,6 +647,17 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         data-testid="settings-tabs"
         @keydown="onNavKeydown"
       >
+        <dl class="settings-source-overview" data-testid="settings-overview" :aria-label="tr('概览')">
+          <div
+            v-for="item in overview"
+            :key="item.id"
+            class="settings-source-overview-item"
+            :data-overview="item.id"
+          >
+            <dt>{{ item.label }}</dt>
+            <dd :class="{ mono: item.id === 'port' || item.id === 'version' }" :title="item.value">{{ item.value }}</dd>
+          </div>
+        </dl>
         <div v-for="group in groups" :key="group.id" class="settings-source-group" :data-group="group.id">
           <p class="settings-source-caption">{{ group.label }}</p>
           <template v-for="category in group.items" :key="category.id">

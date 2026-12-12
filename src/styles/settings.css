@@ -37,6 +37,36 @@
 .settings-source-list::-webkit-scrollbar {
   display: none;
 }
+/* Overview of the key current values above the source list (R7.1). */
+.settings-source-overview {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--card-border, var(--border));
+  background: var(--surface);
+}
+.settings-source-overview-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.settings-source-overview dt {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+}
+.settings-source-overview dd {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .settings-source-group {
   display: flex;
   flex-direction: column;
@@ -1037,6 +1067,58 @@ button.copy-chip:hover {
 .compact .sync-conflict-box .row-actions,
 .settings-phone .sync-conflict-box .row-actions {
   flex-wrap: wrap;
+}
+
+/* ── Phone settings root: overview of the key current values (R7.1) ── */
+.settings-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-radius: var(--radius-card);
+  border: 1px solid var(--card-border, var(--border));
+  background: var(--surface);
+  overflow: hidden;
+}
+.settings-overview-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  min-height: 52px;
+  padding: 8px 12px;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  transition: background var(--dur-fast) var(--ease);
+}
+.settings-overview-item:nth-child(n + 4) {
+  border-top: 1px solid var(--border);
+}
+.settings-overview-item:not(:nth-child(3n + 1)) {
+  border-left: 1px solid var(--border);
+}
+button.settings-overview-item:active {
+  background: var(--hover);
+}
+button.settings-overview-item:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.settings-overview-label {
+  color: var(--text-3);
+  font-size: var(--text-xs);
+  line-height: 1.2;
+}
+.settings-overview-value {
+  width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ── Phone settings root: tools grid (3 columns, live one-line state per tile) ── */
