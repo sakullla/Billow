@@ -286,6 +286,12 @@ const activeOnly = ref(false)
 const quickProcess = ref<string | null>(null)
 const quickHost = ref<string | null>(null)
 const filtersOpen = ref<boolean>(props.compact ? false : readConnFiltersOpen())
+watch(
+  () => props.compact,
+  (compact) => {
+    if (compact) filtersOpen.value = false
+  },
+)
 const query = ref('')
 const sortKey = ref<SortKey>('time')
 const sortDir = ref<'asc' | 'desc'>('desc')
@@ -2590,19 +2596,6 @@ function onMore(item: MenuItem) {
           <div class="conn-top">
             <strong class="ellipsis grow" :class="{ muted: item.unknown }">{{ item.label }}</strong>
             <span class="tag sm mono">{{ tr('{0} 条连接', { 0: item.count }) }}</span>
-            <span
-              v-if="tab === 'active'"
-              class="mono small conn-speed-inline"
-              :title="aggSpeedDisplay(item).title"
-            >
-              <span v-if="aggSpeedDisplay(item).idle" class="muted">—</span>
-              <span v-else-if="aggSpeedDisplay(item).hasDown && aggSpeedDisplay(item).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
-                <span class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
-                <span class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
-              </span>
-              <span v-else-if="aggSpeedDisplay(item).hasDown" class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
-              <span v-else class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
-            </span>
             <button
               v-if="tab === 'active'"
               type="button"
@@ -2616,9 +2609,21 @@ function onMore(item: MenuItem) {
               <Icon name="x" :size="14" />
             </button>
           </div>
-          <div class="conn-meta small muted">
+          <div class="conn-meta conn-card-foot small muted">
             <span class="mono">↓{{ formatBytes(item.download) }}</span>
             <span class="mono">↑{{ formatBytes(item.upload) }}</span>
+            <span
+              v-if="tab === 'active' && !aggSpeedDisplay(item).idle"
+              class="mono conn-speed-inline"
+              :title="aggSpeedDisplay(item).title"
+            >
+              <span v-if="aggSpeedDisplay(item).hasDown && aggSpeedDisplay(item).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
+                <span class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
+                <span class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
+              </span>
+              <span v-else-if="aggSpeedDisplay(item).hasDown" class="conn-rate-down">↓{{ aggSpeedDisplay(item).downText }}</span>
+              <span v-else class="conn-rate-up">↑{{ aggSpeedDisplay(item).upText }}</span>
+            </span>
             <span class="grow" />
             <strong class="mono conn-agg-total">{{ tr('总流量') }} {{ formatBytes(item.total) }}</strong>
           </div>
@@ -2870,31 +2875,18 @@ function onMore(item: MenuItem) {
               <HighlightText :text="row.host || row.destination" :query="query" />
             </strong>
             <span v-if="tab === 'closed'" class="mono small muted">{{ closedTimeText(row) }}</span>
-            <template v-else>
-              <span
-                v-if="!speedDisplay(row).idle"
-                class="mono conn-speed-inline"
-                :title="speedDisplay(row).title"
-              >
-                <span v-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
-                  <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-                  <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-                </span>
-                <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-                <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-              </span>
-              <button
-                type="button"
-                class="icon-btn sm conn-close"
-                :class="{ armed: armedCloseId === idOf(row) }"
-                :data-armed="armedCloseId === idOf(row) ? 'true' : undefined"
-                :aria-label="armedCloseId === idOf(row) ? tr('再次点击确认断开 {0}', { 0: row.host || row.destination }) : tr('断开 {0}', { 0: row.host || row.destination })"
-                :title="armedCloseId === idOf(row) ? tr('再次点击确认断开') : tr('断开连接（需二次确认）')"
-                @click.stop="onInlineCloseClick(row)"
-              >
-                <Icon :name="armedCloseId === idOf(row) ? 'check' : 'x'" :size="14" />
-              </button>
-            </template>
+            <button
+              v-else
+              type="button"
+              class="icon-btn sm conn-close"
+              :class="{ armed: armedCloseId === idOf(row) }"
+              :data-armed="armedCloseId === idOf(row) ? 'true' : undefined"
+              :aria-label="armedCloseId === idOf(row) ? tr('再次点击确认断开 {0}', { 0: row.host || row.destination }) : tr('断开 {0}', { 0: row.host || row.destination })"
+              :title="armedCloseId === idOf(row) ? tr('再次点击确认断开') : tr('断开连接（需二次确认）')"
+              @click.stop="onInlineCloseClick(row)"
+            >
+              <Icon :name="armedCloseId === idOf(row) ? 'check' : 'x'" :size="14" />
+            </button>
             <button
               type="button"
               class="icon-btn sm conn-card-menu"
@@ -2917,11 +2909,26 @@ function onMore(item: MenuItem) {
             <ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold />
           </div>
           <div class="conn-meta conn-card-foot small muted" data-testid="connection-traffic">
-            <span class="mono">↓{{ formatBytes(row.download) }}</span>
-            <span class="mono">↑{{ formatBytes(row.upload) }}</span>
-            <span class="grow" />
-            <span v-if="row.process" class="ellipsis conn-process" :title="row.process">{{ processBasename(row.process) }}</span>
-            <span class="tabular">{{ rowDuration(row) }}</span>
+            <span
+              v-if="tab === 'active' && !speedDisplay(row).idle"
+              class="mono conn-speed-inline"
+              :title="speedDisplay(row).title"
+            >
+              <span v-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
+                <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+                <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+              </span>
+              <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+              <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+            </span>
+            <span class="conn-bytes-inline mono">
+              <span>↓{{ formatBytes(row.download) }}</span>
+              <span>↑{{ formatBytes(row.upload) }}</span>
+            </span>
+            <span class="conn-foot-meta">
+              <span v-if="row.process" class="ellipsis conn-process" :title="row.process">{{ processBasename(row.process) }}</span>
+              <span class="tabular conn-duration">{{ rowDuration(row) }}</span>
+            </span>
           </div>
         </li>
         <li v-if="cards.tail.value" class="v-spacer" aria-hidden="true" :style="{ height: `${cards.tail.value}px` }" />
@@ -3312,6 +3319,38 @@ function onMore(item: MenuItem) {
 .conn-list .conn-speed-inline {
   flex: none;
   white-space: nowrap;
+  font-size: 10.5px;
+  letter-spacing: -0.02em;
+}
+.conn-list .conn-bytes-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  white-space: nowrap;
+  font-size: 10.5px;
+  letter-spacing: -0.02em;
+}
+.conn-list .conn-card-foot {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 6px;
+}
+.conn-list .conn-foot-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11px;
+}
+.conn-list .conn-foot-meta .conn-process {
+  max-width: 92px;
+}
+.conn-list .conn-duration {
+  flex: none;
+  white-space: nowrap;
 }
 .conn-list .conn-process {
   min-width: 0;
@@ -3334,7 +3373,7 @@ function onMore(item: MenuItem) {
 .conn-list .conn.conn-agg-card {
   cursor: pointer;
   /* Fixed-height virtual rows: AGG_CARD_ROW with no gap between grouped rows. */
-  min-height: 88px;
+  min-height: 84px;
   height: auto;
   overflow: visible;
 }

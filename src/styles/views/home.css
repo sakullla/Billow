@@ -540,6 +540,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.compact .home-tool-title,
+.compact .home-tool-sub {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
 
 /* ───────────── Inset grouped sections (Proxy Groups & Info) ───────────── */
 .home-section {

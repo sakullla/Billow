@@ -110,10 +110,10 @@ describe('insets bridge', () => {
       Object.defineProperty(window, 'visualViewport', { configurable: true, value: origVv })
     }
 
-    // Redesign stylesheet consumes --ime-lift instead of --native-ime so Android never double-lifts sheets.
-    const redesignCss = readFileSync(join(__dirname, '../../styles/redesign.css'), 'utf8')
-    expect(redesignCss).toContain('var(--ime-lift, 0px)')
-    expect(redesignCss).not.toContain('var(--native-ime, 0px)')
+    // Base stylesheet consumes --ime-lift instead of --native-ime so Android never double-lifts sheets.
+    const baseCss = readFileSync(join(__dirname, '../../styles/base.css'), 'utf8')
+    expect(baseCss).toContain('var(--ime-lift, 0px)')
+    expect(baseCss).not.toContain('var(--native-ime, 0px)')
   })
 
   it('ignores a broken bridge payload and works without a native shell', () => {

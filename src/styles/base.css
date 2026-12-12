@@ -2497,13 +2497,19 @@ button.delay:hover:not(:disabled) {
   display: none;
 }
 .chain-via {
-  flex: 0 1 auto;
+  flex: 0 2 auto;
   min-width: 0;
-  max-width: 34%;
+  max-width: 14em;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-3);
   font-weight: 480;
+}
+.chain-box .chain-via {
+  max-width: 34cqi;
+}
+.chain-box .chain.is-chained .chain-via {
+  max-width: 24cqi;
 }
 .chain-more {
   flex: none;
@@ -2534,13 +2540,19 @@ button.delay:hover:not(:disabled) {
   line-height: 1;
 }
 .chain-relay {
-  flex: 0 1 auto;
+  flex: 0 2 auto;
   min-width: 0;
-  max-width: 38%;
+  max-width: 16em;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-2);
   font-weight: 500;
+}
+.chain-box .chain-relay {
+  max-width: 38cqi;
+}
+.chain-box .chain.is-chained .chain-relay {
+  max-width: 32cqi;
 }
 .chain-relay-arrow {
   flex: none;

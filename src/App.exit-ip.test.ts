@@ -261,7 +261,8 @@ describe('Exit IP lookup (R40)', () => {
 
     const network = wrapper.find('[data-testid="settings-network"]')
     expect(network.exists()).toBe(true)
-    expect(network.text()).toContain('首页与统计')
+    expect(wrapper.find('.settings-category-head h2').text()).toBe('首页与统计')
+    expect(wrapper.find('.settings-content').text()).toContain('首页与统计')
     const setting = network.find('[data-testid="auto-exit-ip-setting"]')
     expect(setting.text()).toContain('ip.sb')
     expect(setting.text()).toContain('ipinfo.io')

@@ -207,7 +207,10 @@ describe('CommandPalette', () => {
       await vi.advanceTimersByTimeAsync(50)
       await flushPromises()
       expect(document.body.querySelector('[data-testid="network-check"]')).not.toBeNull()
-      expect(document.body.querySelector('[data-testid="network-check-leak"]')).not.toBeNull()
+      expect(
+        document.body.querySelector('[data-testid="network-check-tabs"] [data-value="leak"]')?.getAttribute('aria-checked'),
+      ).toBe('true')
+      expect(document.body.querySelector('[data-testid="network-check-run-leak"]')).not.toBeNull()
       expect(document.body.querySelector('[data-testid="network-check-offline"]')?.textContent).toContain('连接后才能检测')
 
       press(document, 'Escape')

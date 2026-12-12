@@ -568,7 +568,7 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(relayBadge.exists()).toBe(true)
     await relayBadge.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-group-card="自动选择"] [data-testid="chain-detail"]').text()).toContain('🇸🇬 中转 01')
+    expect(document.body.querySelector('[data-testid="chain-detail"]')?.textContent).toContain('🇸🇬 中转 01')
     expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
 
     // Expand second group -> identical info-node quota banner is deduplicated (shown only once).

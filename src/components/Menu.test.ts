@@ -390,8 +390,8 @@ describe('Menu', () => {
     wrapper.unmount()
   })
 
-  it('provides global trigger indicator and enhanced menu item styles in src/styles.css', () => {
-    const css = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
+  it('provides global trigger indicator and enhanced menu item styles in src/styles/base.css', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     expect(css).toContain('.menu-trigger-dot')
     expect(css).toContain('.menu-trigger-badge')
     expect(css).toContain('.menu-badge')
