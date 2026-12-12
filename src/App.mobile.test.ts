@@ -814,4 +814,23 @@ describe('phone layout', () => {
     await flushPromises()
     expect(document.body.querySelector('[data-testid="chain-detail"]')).toBeNull()
   })
+
+  it('syncs document favicon SVG dynamically when theme or palette changes', async () => {
+    const { paletteFaviconDataUrl } = await import('./lib/palettes')
+    const { wrapper } = await mountPhone()
+    const store = storeOf(wrapper)
+
+    const iconLink = () => document.head.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    expect(iconLink()).not.toBeNull()
+    expect(iconLink()?.getAttribute('type')).toBe('image/svg+xml')
+    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('teal', false))
+
+    store.setPalette('sapphire')
+    await flushPromises()
+    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('sapphire', false))
+
+    store.setTheme('dark')
+    await flushPromises()
+    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('sapphire', true))
+  })
 })

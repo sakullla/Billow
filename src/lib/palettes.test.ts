@@ -1,7 +1,15 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { getPaletteMeta, NEUTRAL_DARK, NEUTRAL_LIGHT, PALETTE_LIST, PALETTE_META, type PaletteToneMeta } from './palettes'
+import {
+  getPaletteMeta,
+  NEUTRAL_DARK,
+  NEUTRAL_LIGHT,
+  PALETTE_LIST,
+  PALETTE_META,
+  paletteFaviconDataUrl,
+  type PaletteToneMeta,
+} from './palettes'
 import { PALETTES, type PalettePreference } from './types'
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i
@@ -37,6 +45,13 @@ function extractBlockTokens(css: string, selector: string): Record<string, strin
   return tokens
 }
 
+function extractBrandTileStops(brandTileValue: string | undefined, label: string): string[] {
+  expect(brandTileValue, `${label} --brand-tile`).toBeTruthy()
+  const stops = brandTileValue!.match(/#[0-9a-f]{6}/gi) ?? []
+  expect(stops, `${label} --brand-tile stops`).toHaveLength(3)
+  return stops.map((hex) => hex.toLowerCase())
+}
+
 function assertTokensMatchMeta(tokens: Record<string, string>, meta: PaletteToneMeta, label: string) {
   expect(tokens['--bg'], `${label} --bg`).toBe(meta.bg.toLowerCase())
   expect(tokens['--chrome'], `${label} --chrome`).toBe(meta.chrome.toLowerCase())
@@ -44,6 +59,9 @@ function assertTokensMatchMeta(tokens: Record<string, string>, meta: PaletteTone
   expect(tokens['--accent'], `${label} --accent`).toBe(meta.accent.toLowerCase())
   expect(tokens['--on-accent'], `${label} --on-accent`).toBe(meta.onAccent.toLowerCase())
   expect(tokens['--text'], `${label} --text`).toBe(meta.text.toLowerCase())
+  expect(extractBrandTileStops(tokens['--brand-tile'], label), `${label} brandTile stops`).toEqual(
+    meta.brandTile.map((hex) => hex.toLowerCase()),
+  )
 }
 
 describe('palette metadata single source of truth', () => {
@@ -59,6 +77,10 @@ describe('palette metadata single source of truth', () => {
         const tone = meta[mode]
         for (const key of ['bg', 'chrome', 'surface', 'accent', 'onAccent', 'text'] as const) {
           expect(tone[key], `${id}.${mode}.${key}`).toMatch(HEX_COLOR)
+        }
+        expect(tone.brandTile, `${id}.${mode}.brandTile`).toHaveLength(3)
+        for (const stop of tone.brandTile) {
+          expect(stop, `${id}.${mode}.brandTile stop`).toMatch(HEX_COLOR)
         }
       }
     }
@@ -123,6 +145,9 @@ describe('palette metadata single source of truth', () => {
     const assertAccentOnly = (tokens: Record<string, string>, meta: PaletteToneMeta, label: string) => {
       expect(tokens['--accent'], `${label} --accent`).toBe(meta.accent.toLowerCase())
       expect(tokens['--on-accent'], `${label} --on-accent`).toBe(meta.onAccent.toLowerCase())
+      expect(extractBrandTileStops(tokens['--brand-tile'], label), `${label} brandTile stops`).toEqual(
+        meta.brandTile.map((hex) => hex.toLowerCase()),
+      )
       for (const name of Object.keys(tokens)) {
         expect(name, `${label} overrides only accent/tint tokens`).toMatch(/^--(accent|on-accent|brand-tile|data-up|data-down|tint-)/)
       }
@@ -200,5 +225,28 @@ describe('palette metadata single source of truth', () => {
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
     expect(homeCss).toMatch(/grid-template-areas:\s*'connect groups'\s*'info groups'/)
     expect(homeCss).toMatch(/grid-template-rows:\s*auto 1fr/)
+  })
+
+  it('generates distinct theme-aware SVG favicon data URLs matching each palette brandTile stops', () => {
+    for (const mode of ['light', 'dark'] as const) {
+      const dark = mode === 'dark'
+      const seen = new Set<string>()
+      for (const id of PALETTES) {
+        const uri = paletteFaviconDataUrl(id, dark)
+        expect(uri, `${id}.${mode} prefix`).toMatch(/^data:image\/svg\+xml,/)
+        const decoded = decodeURIComponent(uri.slice('data:image/svg+xml,'.length))
+        expect(decoded).toContain('viewBox="0 0 64 64"')
+        expect(decoded).toContain('rx="14"')
+        expect(decoded).toContain('fill="#FFFFFF"')
+        for (const stop of PALETTE_META[id][mode].brandTile) {
+          expect(decoded.toLowerCase(), `${id}.${mode} stop ${stop}`).toContain(stop.toLowerCase())
+        }
+        seen.add(uri)
+      }
+      expect(seen.size, `${mode} distinct favicons across 6 palettes`).toBe(PALETTES.length)
+    }
+    // Light and dark favicons differ for the same palette; unknown falls back to teal.
+    expect(paletteFaviconDataUrl('teal', false)).not.toBe(paletteFaviconDataUrl('teal', true))
+    expect(paletteFaviconDataUrl('unknown', false)).toBe(paletteFaviconDataUrl('teal', false))
   })
 })

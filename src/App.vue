@@ -11,7 +11,7 @@ import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
 import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
-import { getPaletteMeta } from './lib/palettes'
+import { getPaletteMeta, paletteFaviconDataUrl } from './lib/palettes'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
@@ -207,6 +207,17 @@ watch(
     document.querySelectorAll('meta[name="theme-color"]').forEach((metaEl) => {
       metaEl.setAttribute('content', content)
     })
+    const faviconHref = paletteFaviconDataUrl(palette, dark)
+    let iconLink = document.head?.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    if (!iconLink && document.head) {
+      iconLink = document.createElement('link')
+      iconLink.setAttribute('rel', 'icon')
+      document.head.appendChild(iconLink)
+    }
+    if (iconLink) {
+      iconLink.setAttribute('type', 'image/svg+xml')
+      iconLink.setAttribute('href', faviconHref)
+    }
   },
   { immediate: true },
 )
