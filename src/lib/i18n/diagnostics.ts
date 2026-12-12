@@ -81,6 +81,7 @@ export const LEAK_REASON_LABELS: Labels = {
   webrtc_matches_exit: () => tr('WebRTC 地址与代理出口一致'),
   webrtc_exposes_address: () => tr('WebRTC 暴露了出口以外的地址'),
   webrtc_udp_blocked: () => tr('UDP 不可达，WebRTC 无法暴露真实地址'),
+  webrtc_no_response: () => tr('STUN 服务器无响应，无法确认 WebRTC 暴露情况'),
   request_failed: () => tr('检测请求失败'),
   cancelled: () => tr('已取消'),
   timeout: () => tr('请求超时'),
@@ -103,7 +104,7 @@ export const LEAK_FACT_LABELS: Labels = {
   vpn_skips_ipv6: () => tr('VPN 没有接管 IPv6（::/0）'),
   udp_rejected: () => tr('代理拒绝了 UDP 转发'),
   udp_no_response: () => tr('STUN 服务器没有经 UDP 回应'),
-  system_resolver_checked: () => tr('已同时检测系统解析器（不走代理的应用）'),
+  system_resolver_checked: () => tr('已同时经系统解析器检测（其他应用的解析路径）'),
 }
 
 export function leakCheckLabel(id: string): string {

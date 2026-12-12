@@ -167,7 +167,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(resolver.textContent).toContain('223.5.5.5')
     expect(resolver.textContent).toContain('CN · AS4134 Chinanet')
     expect(dns.querySelector('[data-kind="exit"]')!.textContent).toContain('203.0.113.42')
-    expect(dns.querySelector('[data-kind="fact"]')!.textContent).toContain('已同时检测系统解析器')
+    expect(dns.querySelector('[data-kind="fact"]')!.textContent).toContain('已同时经系统解析器检测')
     expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-status')).toBe('safe')
     // Without WebView WebRTC the backend measured a direct STUN Binding instead.
     const webrtc = body().querySelector('[data-check="webrtc"]')!
@@ -358,7 +358,7 @@ describe('diagnostic code labels', () => {
       expect(PROBE_REASON_LABELS[code], code).toBeDefined()
     }
     // Mirrors the reason, evidence and fact codes of src-tauri/src/probe.rs.
-    for (const code of ['dns_hijacked', 'dns_no_resolvers', 'exit_unknown', 'dns_exit_side', 'dns_resolver_outside_exit', 'ipv6_no_egress', 'ipv6_bad_response', 'ipv6_via_exit', 'ipv6_bypasses_proxy', 'ipv6_captured', 'ipv6_not_captured', 'webrtc_no_public_candidate', 'webrtc_matches_exit', 'webrtc_exposes_address', 'webrtc_udp_blocked', 'request_failed', 'cancelled']) {
+    for (const code of ['dns_hijacked', 'dns_no_resolvers', 'exit_unknown', 'dns_exit_side', 'dns_resolver_outside_exit', 'ipv6_no_egress', 'ipv6_bad_response', 'ipv6_via_exit', 'ipv6_bypasses_proxy', 'ipv6_captured', 'ipv6_not_captured', 'webrtc_no_public_candidate', 'webrtc_matches_exit', 'webrtc_exposes_address', 'webrtc_udp_blocked', 'webrtc_no_response', 'request_failed', 'cancelled']) {
       expect(LEAK_REASON_LABELS[code], code).toBeDefined()
     }
     for (const code of ['app_excluded_from_vpn', 'platform_config_only', 'platform_app_excluded']) {
