@@ -28,6 +28,7 @@ mod sync;
 mod takeover;
 mod tray;
 mod traffic_history;
+#[allow(dead_code)] mod traffic_insights;
 mod resources;
 mod visual_rules;
 mod wifi_scene;

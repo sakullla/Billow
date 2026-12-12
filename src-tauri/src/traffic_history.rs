@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{civil_from_days, ConnectionTraffic, TrafficTotals};
+use crate::traffic_insights::{InsightsView, TrafficInsights};
 
 /// Records older than this many days (including today) are removed.
 pub const RETENTION_DAYS: i64 = 90;
@@ -263,6 +264,8 @@ pub struct TrafficHistory {
     seed_since: Option<Instant>,
     last_checkpoint: Instant,
     dirty: bool,
+    /// Per-app / per-domain insights folded from the same samples (R7).
+    insights: TrafficInsights,
 }
 
 impl TrafficHistory {
@@ -277,7 +280,9 @@ impl TrafficHistory {
     }
 
     pub fn new(path: PathBuf) -> Self {
+        let insights = TrafficInsights::new(path.with_file_name("traffic-insights.json"));
         Self {
+            insights,
             path,
             enabled: false,
             loaded: false,
@@ -368,6 +373,7 @@ impl TrafficHistory {
             self.last_checkpoint = Instant::now();
         }
         self.enabled = enabled;
+        self.sync_meta_decoding();
         self.session = None;
         self.reset_baselines();
         self.seed_since = enabled.then(Instant::now);
@@ -382,6 +388,38 @@ impl TrafficHistory {
             self.days.clear();
             self.loaded = false;
         }
+        if !self.enabled {
+            self.insights.release_if_idle();
+        }
+    }
+
+    /// Reflect the stored insights switch (R7). Insights are only recorded
+    /// while the history itself records; the samples stay as frequent as before.
+    pub fn set_insights_enabled(&mut self, enabled: bool) {
+        self.insights.set_enabled(enabled);
+        self.sync_meta_decoding();
+    }
+
+    pub fn insights_enabled(&self) -> bool {
+        self.insights.enabled()
+    }
+
+    /// The recorder decodes host and process only while both switches are on (R7, R9).
+    fn sync_meta_decoding(&self) {
+        crate::diagnostics::TRAFFIC_META.store(
+            self.enabled && self.insights.enabled(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Apps and domains for the stats view (R7).
+    pub fn insights(&mut self, from: &str, to: &str) -> InsightsView {
+        self.insights.view(from, to)
+    }
+
+    /// "Clear insights data": the history rows stay (R7).
+    pub fn clear_insights(&mut self) {
+        self.insights.clear();
     }
 
     /// Reserve a sample before querying the controller. A later checkpoint
@@ -538,6 +576,10 @@ impl TrafficHistory {
         let mark = self.sample_mark;
         let mut changed = false;
         for connection in connections {
+            // Billow's own per-node checks are not the user's traffic (R1).
+            if connection.chains.iter().any(|name| name == crate::nodes::PROBE_GROUP) {
+                continue;
+            }
             let Some((group, node, direct)) = attribution(&connection.chains) else {
                 continue;
             };
@@ -585,6 +627,17 @@ impl TrafficHistory {
             let entry = traffic_bucket(day, route_id, route_profile, group, node, direct);
             entry.upload = entry.upload.saturating_add(upload);
             entry.download = entry.download.saturating_add(download);
+            if self.insights.enabled() {
+                let meta = connection.meta.as_ref();
+                self.insights.record(
+                    date,
+                    meta.and_then(|meta| meta.process.as_deref()),
+                    meta.and_then(|meta| meta.host.as_deref()),
+                    direct,
+                    upload,
+                    download,
+                );
+            }
             if totals.is_none() {
                 if let Some(aggregate) = &mut self.aggregate {
                     aggregate.recorded.upload = aggregate.recorded.upload.saturating_add(upload);
@@ -619,6 +672,8 @@ impl TrafficHistory {
             self.last_checkpoint = now;
             self.prune(date);
             self.save_if_dirty();
+            self.insights.prune(date);
+            self.insights.save_if_dirty();
         }
     }
 
@@ -713,6 +768,7 @@ impl TrafficHistory {
     }
 
     pub fn save_if_dirty(&mut self) {
+        self.insights.save_if_dirty();
         if !self.dirty {
             return;
         }
@@ -938,6 +994,7 @@ mod tests {
             profile: None,
             upload,
             download,
+            meta: None,
         }
     }
 
@@ -989,6 +1046,62 @@ mod tests {
             );
         }
         assert_eq!(attribution(&[]), None);
+    }
+
+    fn with_meta(mut row: ConnectionTraffic, process: Option<&str>, host: Option<&str>) -> ConnectionTraffic {
+        row.meta = Some(crate::diagnostics::ConnectionTrafficMeta {
+            host: host.map(str::to_owned),
+            process: process.map(str::to_owned),
+        });
+        row
+    }
+
+    #[test]
+    fn insights_fold_the_same_deltas_only_while_switched_on() {
+        let mut history = temporary_history("insights");
+        history.set_enabled(true);
+        let date = "2026-12-10";
+        let chain = ["HK", "Proxy"];
+        let row = |id: &str, up, down| with_meta(connection(id, &chain, up, down), Some("curl"), Some("api.github.com"));
+        let direct = |id: &str, up, down| with_meta(connection(id, &["DIRECT"], up, down), None, Some("intranet.example.com"));
+
+        // Insights off: the history counts, insights stay empty.
+        assert!(!history.record(date, "A", &[row("c1", 0, 0)]));
+        assert!(history.record(date, "A", &[row("c1", 10, 10)]));
+        assert!(history.insights(date, date).apps.is_empty());
+
+        history.set_insights_enabled(true);
+        assert!(history.insights_enabled());
+        assert!(history.record(date, "A", &[row("c1", 30, 50), direct("c2", 5, 5)]));
+        let view = history.insights(date, date);
+        assert_eq!(view.apps[0].name, "curl");
+        assert_eq!((view.apps[0].totals.upload, view.apps[0].totals.download), (20, 40));
+        assert_eq!(view.apps[1].name, crate::traffic_insights::UNKNOWN_APP);
+        assert_eq!((view.proxy, view.direct), (60, 10));
+        assert_eq!(view.domains[0].name, "github.com");
+        assert_eq!(view.domains[1].name, "example.com");
+        // The history rows are the same as without insights.
+        let rows = history.entries(date, date);
+        assert_eq!(rows.iter().map(|row| row.entry.upload + row.entry.download).sum::<u64>(), 20 + 60 + 10);
+
+        // Clearing insights leaves the history alone.
+        history.clear_insights();
+        assert!(history.insights(date, date).apps.is_empty());
+        assert!(!history.entries(date, date).is_empty());
+        history.set_insights_enabled(false);
+        assert!(history.record(date, "A", &[row("c1", 40, 60)]));
+        assert!(history.insights(date, date).apps.is_empty());
+    }
+
+    #[test]
+    fn probe_traffic_is_not_recorded() {
+        let mut history = temporary_history("probe");
+        history.set_enabled(true);
+        let date = "2026-12-10";
+        let probe = ["HK", crate::nodes::PROBE_GROUP];
+        assert!(!history.record(date, "A", &[connection("p", &probe, 0, 0)]));
+        assert!(!history.record(date, "A", &[connection("p", &probe, 100, 100)]));
+        assert!(history.entries(date, date).is_empty());
     }
 
     #[test]

@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 pub const GLOBAL_GROUP: &str = "GLOBAL";
+/// Hidden select group Billow injects for per-node service checks (R1). It is
+/// never shown in node views, the tray or the GLOBAL list.
+pub const PROBE_GROUP: &str = "BILLOW-PROBE";
+/// Loopback mixed listener routed through [`PROBE_GROUP`] (R1).
+pub const PROBE_LISTENER: &str = "billow-probe";
 pub const NEED_PROFILE: &str = "需要先添加或更新配置";
 pub const NO_NODES: &str = "还没有可显示的节点。";
 pub const NO_MATCH: &str = "没有匹配的节点";
@@ -203,6 +208,14 @@ fn catalog_from_reader(reader: impl Read) -> Result<RuntimeCatalog, String> {
         .map_err(|_| "节点列表没有读取".to_string())?;
     let mut catalog = RuntimeCatalog::default();
     for (name, mut item) in response.proxies {
+        // The probe group is Billow's own plumbing: it never reaches a node
+        // view, the tray or the GLOBAL member list (R1).
+        if name == PROBE_GROUP {
+            continue;
+        }
+        if let Some(all) = item.all.as_mut() {
+            all.retain(|member| member != PROBE_GROUP);
+        }
         let RuntimeProxy { kind, tags, dialer } = item.take_metadata();
         if let Some(kind) = kind {
             catalog.types.insert(name.clone(), kind);
@@ -322,6 +335,13 @@ pub struct NodeItemView {
     /// Upstream transit proxy or group when `dialer-proxy` is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialer_proxy: Option<String>,
+    /// Static insecurity reasons (R4); filled only while insecure node marks
+    /// are on, so the payload is unchanged while the preference is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure: Option<Vec<String>>,
+    /// Hidden from the node view by the timeout streak rule (R6); omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Hash, Serialize, Default)]
@@ -339,6 +359,61 @@ pub struct NodeGroupView {
     pub fixed: Option<String>,
     /// `hidden: true`; list entry points skip it, chains still resolve through it.
     pub hidden: bool,
+}
+
+/// Nodes the timeout-streak rule hides from the node view (R6): a streak of at
+/// least `threshold`, but never a group's selected or fixed node, and every
+/// group keeps at least one visible member (the one with the lowest streak).
+pub fn auto_hidden_nodes(
+    streaks: &BTreeMap<String, u8>,
+    threshold: u8,
+    groups: &[NodeGroupView],
+) -> std::collections::BTreeSet<String> {
+    let threshold = threshold.max(1);
+    let mut hidden: std::collections::BTreeSet<String> = streaks
+        .iter()
+        .filter(|(_, streak)| **streak >= threshold)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if hidden.is_empty() {
+        return hidden;
+    }
+    for group in groups {
+        hidden.remove(&group.now);
+        if let Some(fixed) = &group.fixed {
+            hidden.remove(fixed);
+        }
+        for node in group.nodes.iter().filter(|node| node.selected) {
+            hidden.remove(&node.name);
+        }
+    }
+    for group in groups {
+        if group.nodes.is_empty() || !group.nodes.iter().all(|node| hidden.contains(&node.name)) {
+            continue;
+        }
+        let keep = group
+            .nodes
+            .iter()
+            .min_by_key(|node| streaks.get(&node.name).copied().unwrap_or(0))
+            .map(|node| node.name.clone());
+        if let Some(keep) = keep {
+            hidden.remove(&keep);
+        }
+    }
+    hidden
+}
+
+/// Sets `auto_hidden` on every node item of the catalog (R6).
+pub fn mark_auto_hidden(groups: &mut [NodeGroupView], streaks: &BTreeMap<String, u8>, threshold: u8) {
+    let hidden = auto_hidden_nodes(streaks, threshold, groups);
+    if hidden.is_empty() {
+        return;
+    }
+    for group in groups {
+        for node in &mut group.nodes {
+            node.auto_hidden = hidden.contains(&node.name);
+        }
+    }
 }
 
 static TEST_URL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -393,6 +468,72 @@ pub struct ProxyInfo {
     pub kind: String,
     pub tags: Vec<String>,
     pub dialer_proxy: Option<String>,
+    /// [`insecure_reasons`] of the YAML entry; empty for groups and secure nodes.
+    pub insecure: Vec<String>,
+}
+
+/// Why a node is statically insecure (R4), as machine ids the UI translates.
+pub const INSECURE_CERT: &str = "cert_unverified";
+pub const INSECURE_PLAINTEXT: &str = "plaintext";
+pub const INSECURE_WEAK_CIPHER: &str = "weak_cipher";
+
+fn local_server(server: &str) -> bool {
+    let host = server.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+fn weak_ss_cipher(cipher: &str) -> bool {
+    let cipher = cipher.trim().to_ascii_lowercase();
+    matches!(
+        cipher.as_str(),
+        "none" | "plain" | "table" | "dummy" | "salsa20" | "chacha20" | "chacha20-ietf" | "xchacha20"
+    ) || cipher.starts_with("rc4")
+        || ["-cfb", "-cfb1", "-cfb8", "-ctr", "-ofb"].iter().any(|suffix| cipher.ends_with(suffix))
+}
+
+/// Static insecurity of one `proxies` entry (R4), judged only from the YAML.
+/// Anything that cannot be judged gets no mark.
+pub fn insecure_reasons(proxy: &Value) -> Vec<String> {
+    let kind = read_string(proxy, "type").unwrap_or_default().to_ascii_lowercase();
+    let mut reasons = Vec::new();
+    let insecure_flag = ["skip-cert-verify", "allowInsecure", "allow-insecure"]
+        .iter()
+        .any(|key| read_bool(proxy, key) == Some(true));
+    if insecure_flag {
+        reasons.push(INSECURE_CERT.to_string());
+    }
+    let tls = read_bool(proxy, "tls") == Some(true);
+    let reality = mapping_get(proxy, "reality-opts").is_some_and(Value::is_mapping);
+    let local = read_string(proxy, "server").is_some_and(|server| local_server(&server));
+    let plaintext = match kind.as_str() {
+        "vmess" | "vless" => !tls && !reality && !local,
+        "http" | "socks5" | "socks" => !tls && !local,
+        _ => false,
+    };
+    if plaintext {
+        reasons.push(INSECURE_PLAINTEXT.to_string());
+    }
+    let weak = match kind.as_str() {
+        "ss" | "shadowsocks" => read_string(proxy, "cipher").is_some_and(|cipher| weak_ss_cipher(&cipher)),
+        "vmess" => read_string(proxy, "cipher")
+            .is_some_and(|cipher| matches!(cipher.to_ascii_lowercase().as_str(), "none" | "zero")),
+        _ => false,
+    };
+    if weak {
+        reasons.push(INSECURE_WEAK_CIPHER.to_string());
+    }
+    reasons
 }
 
 fn read_bool(value: &Value, key: &str) -> Option<bool> {
@@ -460,13 +601,14 @@ pub fn proxy_tags(item: &Value) -> Vec<String> {
 pub fn proxy_infos(value: &Value) -> BTreeMap<String, ProxyInfo> {
     let mut out: BTreeMap<String, ProxyInfo> = proxy_types(value)
         .into_iter()
-        .map(|(name, kind)| (name, ProxyInfo { kind, tags: Vec::new(), dialer_proxy: None }))
+        .map(|(name, kind)| (name, ProxyInfo { kind, tags: Vec::new(), dialer_proxy: None, insecure: Vec::new() }))
         .collect();
     if let Some(list) = mapping_get(value, "proxies").and_then(Value::as_sequence) {
         for item in list {
             if let Some(name) = read_string(item, "name") {
                 if let Some(info) = out.get_mut(&name) {
                     info.tags = proxy_tags(item);
+                    info.insecure = insecure_reasons(item);
                     info.dialer_proxy = mapping_get(item, "dialer-proxy")
                         .and_then(Value::as_str)
                         .map(str::trim)
@@ -495,7 +637,10 @@ pub fn parse_proxy_groups(value: &Value) -> Vec<ParsedGroup> {
         let Some(name) = read_string(group, "name") else {
             continue;
         };
-        if name.is_empty() || parsed.iter().any(|item: &ParsedGroup| item.name == name) {
+        if name.is_empty()
+            || name == PROBE_GROUP
+            || parsed.iter().any(|item: &ParsedGroup| item.name == name)
+        {
             continue;
         }
         let mut proxies = read_string_list(group, "proxies");
@@ -2089,5 +2234,89 @@ proxy-groups:
         let explicit_doc: Value = serde_yaml::from_str(explicit_yaml).unwrap();
         let explicit = resolved_groups_with_global(&explicit_doc, &RuntimeCatalog::default());
         assert_eq!(explicit.iter().filter(|group| group.name == GLOBAL_GROUP).count(), 1);
+    }
+
+    #[test]
+    fn insecure_reasons_cover_cert_plaintext_and_weak_ciphers() {
+        let reasons = |yaml: &str| insecure_reasons(&serde_yaml::from_str::<Value>(yaml).unwrap());
+        assert_eq!(reasons("{name: a, type: trojan, server: x.com, port: 443, skip-cert-verify: true}"), [INSECURE_CERT]);
+        assert_eq!(reasons("{name: a, type: vless, server: x.com, port: 443, tls: true, allowInsecure: true}"), [INSECURE_CERT]);
+        assert_eq!(reasons("{name: a, type: vmess, server: x.com, port: 443, uuid: u, cipher: auto}"), [INSECURE_PLAINTEXT]);
+        assert_eq!(reasons("{name: a, type: vless, server: x.com, port: 443, uuid: u}"), [INSECURE_PLAINTEXT]);
+        assert!(reasons("{name: a, type: vless, server: x.com, port: 443, uuid: u, reality-opts: {public-key: k}}").is_empty());
+        assert!(reasons("{name: a, type: vmess, server: x.com, port: 443, uuid: u, tls: true, cipher: auto}").is_empty());
+        assert_eq!(reasons("{name: a, type: vmess, server: x.com, port: 443, uuid: u, tls: true, cipher: none}"), [INSECURE_WEAK_CIPHER]);
+        assert_eq!(reasons("{name: a, type: http, server: x.com, port: 8080}"), [INSECURE_PLAINTEXT]);
+        assert_eq!(reasons("{name: a, type: socks5, server: 8.8.8.8, port: 1080}"), [INSECURE_PLAINTEXT]);
+        // Local and LAN relays are not remote plaintext.
+        assert!(reasons("{name: a, type: socks5, server: 127.0.0.1, port: 1080}").is_empty());
+        assert!(reasons("{name: a, type: http, server: 192.168.1.2, port: 8080}").is_empty());
+        assert!(reasons("{name: a, type: http, server: x.com, port: 443, tls: true}").is_empty());
+        for weak in ["none", "plain", "table", "rc4-md5", "aes-256-cfb", "chacha20-ietf", "aes-128-ctr"] {
+            let yaml = format!("{{name: a, type: ss, server: x.com, port: 1, cipher: {weak}, password: p}}");
+            assert_eq!(reasons(&yaml), [INSECURE_WEAK_CIPHER], "{weak}");
+        }
+        for strong in ["aes-128-gcm", "chacha20-ietf-poly1305", "2022-blake3-aes-256-gcm"] {
+            let yaml = format!("{{name: a, type: ss, server: x.com, port: 1, cipher: {strong}, password: p}}");
+            assert!(reasons(&yaml).is_empty(), "{strong}");
+        }
+        // Several reasons stack; unknown protocols get nothing.
+        assert_eq!(
+            reasons("{name: a, type: vmess, server: x.com, port: 1, uuid: u, cipher: zero, skip-cert-verify: true}"),
+            [INSECURE_CERT, INSECURE_PLAINTEXT, INSECURE_WEAK_CIPHER]
+        );
+        assert!(reasons("{name: a, type: hysteria2, server: x.com, port: 1}").is_empty());
+
+        let doc: Value = serde_yaml::from_str(
+            "proxies:\n  - {name: weak, type: ss, server: x.com, port: 1, cipher: rc4-md5, password: p}\n  - {name: good, type: trojan, server: x.com, port: 443}\nproxy-groups:\n  - {name: Pick, type: select, proxies: [weak, good]}\n",
+        )
+        .unwrap();
+        let infos = proxy_infos(&doc);
+        assert_eq!(infos["weak"].insecure, [INSECURE_WEAK_CIPHER]);
+        assert!(infos["good"].insecure.is_empty());
+        assert!(infos["Pick"].insecure.is_empty());
+    }
+
+    #[test]
+    fn node_item_payload_omits_new_fields_by_default() {
+        let item = NodeItemView { name: "a".into(), ..NodeItemView::default() };
+        let text = serde_json::to_string(&item).unwrap();
+        assert!(!text.contains("insecure"), "{text}");
+        assert!(!text.contains("auto_hidden"), "{text}");
+        let marked = NodeItemView {
+            insecure: Some(vec![INSECURE_CERT.into()]),
+            auto_hidden: true,
+            ..item
+        };
+        let text = serde_json::to_string(&marked).unwrap();
+        assert!(text.contains(r#""insecure":["cert_unverified"]"#), "{text}");
+        assert!(text.contains(r#""auto_hidden":true"#), "{text}");
+    }
+
+    #[test]
+    fn probe_group_never_reaches_views_or_global() {
+        let doc: Value = serde_yaml::from_str(&format!(
+            "proxies:\n  - {{name: HK, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p}}\nproxy-groups:\n  - {{name: Proxy, type: select, proxies: [HK]}}\n  - {{name: {PROBE_GROUP}, type: select, hidden: true, include-all: true, proxies: [Proxy]}}\n"
+        ))
+        .unwrap();
+        let groups = parse_proxy_groups(&doc);
+        assert_eq!(groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Proxy"]);
+        let global = synthesize_global_group(&doc, &groups).unwrap();
+        assert!(!global.proxies.iter().any(|name| name == PROBE_GROUP));
+
+        let runtime = runtime_catalog(&serde_json::json!({
+            "proxies": {
+                "GLOBAL": {"type": "Selector", "all": ["Proxy", PROBE_GROUP, "HK", "DIRECT"], "now": "Proxy"},
+                "Proxy": {"type": "Selector", "all": ["HK"], "now": "HK"},
+                PROBE_GROUP: {"type": "Selector", "all": ["HK", "Proxy"], "now": "HK", "hidden": true},
+                "HK": {"type": "Shadowsocks"}
+            }
+        }))
+        .unwrap();
+        assert!(!runtime.members.contains_key(PROBE_GROUP));
+        assert!(!runtime.now.contains_key(PROBE_GROUP));
+        assert_eq!(runtime.members["GLOBAL"], ["Proxy", "HK", "DIRECT"]);
+        let online = resolved_groups_with_global(&doc, &runtime);
+        assert!(online.iter().all(|group| group.name != PROBE_GROUP));
     }
 }

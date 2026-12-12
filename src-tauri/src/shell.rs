@@ -116,6 +116,21 @@ pub struct ShellState {
     /// Machine-local flag for encrypted WebDAV auto-sync (passphrase lives only in OS keystore).
     #[serde(default)]
     pub webdav_sync_encrypted: bool,
+    /// Fetch ASN organisation / IP type / risk for the exit IP (R3). Off by
+    /// default; when off the exit IP query makes exactly the request it made before.
+    #[serde(default)]
+    pub exit_ip_details: bool,
+    /// Mark nodes whose YAML is statically insecure (R4). Off by default; when
+    /// off the node payload carries no `insecure` field.
+    #[serde(default)]
+    pub insecure_node_marks: bool,
+    /// Record per-app / per-domain traffic insights on top of the traffic
+    /// history (R7). Off by default; needs `traffic_history` to record.
+    #[serde(default)]
+    pub traffic_insights: bool,
+    /// Show the "today's usage" card on Home (R7). Off by default.
+    #[serde(default)]
+    pub home_today_usage: bool,
 }
 
 fn default_true() -> bool {
@@ -180,6 +195,10 @@ impl Default for ShellState {
             webdav_sync_interval_mins: DEFAULT_SYNC_INTERVAL_MINS,
             webdav_sync_max_remote: DEFAULT_SYNC_MAX_REMOTE,
             webdav_sync_encrypted: false,
+            exit_ip_details: false,
+            insecure_node_marks: false,
+            traffic_insights: false,
+            home_today_usage: false,
         }
     }
 }
@@ -216,6 +235,14 @@ pub struct ShellBackup {
     pub home_pinned_groups: Vec<String>,
     /// Wi-Fi / SSID automation preferences (R5).
     pub wifi_scene: WifiSceneSettings,
+    /// Exit IP details opt-in (R3).
+    pub exit_ip_details: bool,
+    /// Insecure node marks opt-in (R4).
+    pub insecure_node_marks: bool,
+    /// The traffic-insights switch, never its data (R7).
+    pub traffic_insights: bool,
+    /// Home "today's usage" card opt-in (R7).
+    pub home_today_usage: bool,
 }
 
 impl Default for ShellBackup {
@@ -234,6 +261,10 @@ impl Default for ShellBackup {
             favorite_nodes: BTreeMap::new(),
             home_pinned_groups: Vec::new(),
             wifi_scene: WifiSceneSettings::default(),
+            exit_ip_details: false,
+            insecure_node_marks: false,
+            traffic_insights: false,
+            home_today_usage: false,
         }
     }
 }
@@ -254,6 +285,10 @@ impl ShellBackup {
             favorite_nodes: clean_favorite_nodes(&state.favorite_nodes),
             home_pinned_groups: clean_home_pinned_groups(&state.home_pinned_groups),
             wifi_scene: state.wifi_scene.clone().normalized(),
+            exit_ip_details: state.exit_ip_details,
+            insecure_node_marks: state.insecure_node_marks,
+            traffic_insights: state.traffic_insights,
+            home_today_usage: state.home_today_usage,
         }
     }
 
@@ -277,6 +312,10 @@ impl ShellBackup {
             favorite_nodes: clean_favorite_nodes(&self.favorite_nodes),
             home_pinned_groups: clean_home_pinned_groups(&self.home_pinned_groups),
             wifi_scene: self.wifi_scene.clone().normalized(),
+            exit_ip_details: self.exit_ip_details,
+            insecure_node_marks: self.insecure_node_marks,
+            traffic_insights: self.traffic_insights,
+            home_today_usage: self.home_today_usage,
             ..current.clone()
         }
     }
@@ -570,6 +609,10 @@ mod tests {
             webdav_sync_interval_mins: 30,
             webdav_sync_max_remote: 15,
             webdav_sync_encrypted: true,
+            exit_ip_details: true,
+            insecure_node_marks: true,
+            traffic_insights: true,
+            home_today_usage: true,
         };
         write_shell_state(&path, &state).unwrap();
         let loaded = read_shell_state(&path);
@@ -583,6 +626,10 @@ mod tests {
         assert!(loaded.auto_exit_ip);
         assert!(loaded.traffic_history);
         assert!(loaded.show_tray_speed);
+        assert!(loaded.exit_ip_details);
+        assert!(loaded.insecure_node_marks);
+        assert!(loaded.traffic_insights);
+        assert!(loaded.home_today_usage);
         assert_eq!(loaded.language, "en");
         assert_eq!(loaded.hotkeys.get("proxy").map(String::as_str), Some("Ctrl+Alt+P"));
         // Saved as typed, trimmed, with spaces inside the password kept.
@@ -836,5 +883,41 @@ mod tests {
         assert_eq!(restored.webdav_sync_interval_mins, 5);
         assert_eq!(restored.webdav_sync_max_remote, 6);
         assert!(!restored.webdav_sync_encrypted);
+    }
+
+    #[test]
+    fn diagnostics_and_insights_switches_default_off_and_travel_with_backups() {
+        // Older state / backup files carry none of the new switches (R9).
+        let legacy: ShellState = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(!legacy.exit_ip_details);
+        assert!(!legacy.insecure_node_marks);
+        assert!(!legacy.traffic_insights);
+        assert!(!legacy.home_today_usage);
+        let legacy_backup: ShellBackup = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
+        assert!(!legacy_backup.exit_ip_details);
+        assert!(!legacy_backup.traffic_insights);
+
+        let enabled = ShellState {
+            exit_ip_details: true,
+            insecure_node_marks: true,
+            traffic_insights: true,
+            home_today_usage: true,
+            ..ShellState::default()
+        };
+        let text = serde_json::to_string(&ShellBackup::of(&enabled)).unwrap();
+        // Only the switch travels; insight rows live in their own file.
+        assert!(text.contains("\"traffic_insights\":true"), "{text}");
+        assert!(!text.contains("traffic-insights"), "{text}");
+        let restored = serde_json::from_str::<ShellBackup>(&text)
+            .unwrap()
+            .apply(&ShellState::default());
+        assert!(restored.exit_ip_details);
+        assert!(restored.insecure_node_marks);
+        assert!(restored.traffic_insights);
+        assert!(restored.home_today_usage);
+        // A backup from before the switches existed turns them off again.
+        let cleared = legacy_backup.apply(&enabled);
+        assert!(!cleared.exit_ip_details && !cleared.insecure_node_marks);
+        assert!(!cleared.traffic_insights && !cleared.home_today_usage);
     }
 }

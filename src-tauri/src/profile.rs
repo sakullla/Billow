@@ -142,6 +142,36 @@ struct Profile {
     proxy_count: usize,
     refresh_revision: u64,
     node_metadata: OnceLock<Option<NodeMetadata>>,
+    /// Test every node in the background after a successful update (R6).
+    auto_test: bool,
+    /// Hide nodes whose automatic tests timed out `hide_threshold` times in a row (R6).
+    auto_hide_timeouts: bool,
+    hide_threshold: u8,
+    /// Consecutive automatic-test timeouts per node; only automatic tests write it.
+    timeout_streaks: BTreeMap<String, u8>,
+}
+
+/// Default and bounds of the consecutive-timeout hide threshold (R6).
+pub const DEFAULT_HIDE_THRESHOLD: u8 = 3;
+const MIN_HIDE_THRESHOLD: u8 = 1;
+const MAX_HIDE_THRESHOLD: u8 = 10;
+/// Upper bound on stored streak entries per profile, so a churning provider
+/// cannot grow `profiles.json` without limit.
+const MAX_TIMEOUT_STREAKS: usize = 5000;
+
+fn default_hide_threshold() -> u8 {
+    DEFAULT_HIDE_THRESHOLD
+}
+
+fn clamp_hide_threshold(value: u8) -> u8 {
+    value.clamp(MIN_HIDE_THRESHOLD, MAX_HIDE_THRESHOLD)
+}
+
+fn clean_timeout_streaks(raw: BTreeMap<String, u8>) -> BTreeMap<String, u8> {
+    raw.into_iter()
+        .filter(|(name, streak)| !name.is_empty() && *streak > 0)
+        .take(MAX_TIMEOUT_STREAKS)
+        .collect()
 }
 
 /// Cache only display metadata, not the full YAML tree or subscription credentials.
@@ -341,6 +371,19 @@ pub struct KernelSettings {
     /// Linux `routing-mark`; `Some(0)` removes the profile's.
     #[serde(default)]
     pub routing_mark: Option<u32>,
+    /// Device-local: inject the hidden `BILLOW-PROBE` group and the loopback
+    /// `billow-probe` listener so single nodes can be checked without touching
+    /// the user's selections (R1). Never in backups or sync.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub node_probe: bool,
+    /// Device-local: keep traffic blocked while a TUN/VPN takeover loses its
+    /// kernel (R5). Never in backups or sync.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kill_switch: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -867,6 +910,10 @@ pub struct ProfileView {
     pub proxy_count: usize,
     /// Public keys of the configured age identities; the secret is never sent to the UI.
     pub age_recipients: Vec<String>,
+    /// Automatic test after updates and timeout hiding (R6).
+    pub auto_test: bool,
+    pub auto_hide_timeouts: bool,
+    pub hide_threshold: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3400,6 +3447,14 @@ struct DiskProfile<'a> {
     age_key: String,
     #[serde(default)]
     updated_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_test: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_hide_timeouts: bool,
+    #[serde(default = "default_hide_threshold")]
+    hide_threshold: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    timeout_streaks: BTreeMap<String, u8>,
 }
 
 /// The profile state a backup file carries (R38). Runtime and session fields
@@ -3455,6 +3510,15 @@ pub struct ProfileBackupEntry {
     pub age_key: String,
     #[serde(default)]
     pub updated_ms: Option<u64>,
+    /// Automatic test / hide preferences of this configuration (R6).
+    #[serde(default)]
+    pub auto_test: bool,
+    #[serde(default)]
+    pub auto_hide_timeouts: bool,
+    #[serde(default = "default_hide_threshold")]
+    pub hide_threshold: u8,
+    #[serde(default)]
+    pub timeout_streaks: BTreeMap<String, u8>,
 }
 
 pub struct ProfileBook {
@@ -3534,6 +3598,11 @@ pub struct ProfileBook {
     override_library: OverrideLibraryState,
     visual_rules: VisualRulesState,
     snapshots: SnapshotStore,
+    /// Mirrors the `insecure_node_marks` app preference (R4); node items carry
+    /// their insecure reasons only while it is on.
+    insecure_marks: bool,
+    /// Profiles whose successful update asked for a background test run (R6).
+    auto_test_pending: BTreeSet<String>,
     /// Test-only write-failure injection for the restore rollback path (R38).
     #[cfg(test)]
     persist_failures: AtomicUsize,
@@ -3651,6 +3720,8 @@ impl ProfileBook {
             override_library: OverrideLibraryState::default(),
             visual_rules: VisualRulesState::default(),
             snapshots: SnapshotStore::new(snapshots_dir),
+            insecure_marks: false,
+            auto_test_pending: BTreeSet::new(),
             #[cfg(test)]
             persist_failures: AtomicUsize::new(0),
         };
@@ -3697,6 +3768,9 @@ impl ProfileBook {
                 updated_ms: profile.updated_ms,
                 proxy_count: profile.proxy_count,
                 age_recipients: age_key::recipients(&profile.age_key),
+                auto_test: profile.auto_test,
+                auto_hide_timeouts: profile.auto_hide_timeouts,
+                hide_threshold: profile.hide_threshold,
             })
             .collect();
         let (node_catalog, nodes_notice, nodes_profile_id) = self.node_views();
@@ -5630,6 +5704,10 @@ impl ProfileBook {
             proxy_count: 0,
             refresh_revision: 0,
             node_metadata: OnceLock::new(),
+            auto_test: false,
+            auto_hide_timeouts: false,
+            hide_threshold: DEFAULT_HIDE_THRESHOLD,
+            timeout_streaks: BTreeMap::new(),
         });
         if let Some(profile) = self.profiles.last_mut() {
             profile.proxy_count = count_proxies(&profile.content);
@@ -5678,6 +5756,10 @@ impl ProfileBook {
                     interval_hours: profile.interval_hours,
                     age_key: profile.age_key,
                     updated_ms: profile.updated_ms,
+                    auto_test: profile.auto_test,
+                    auto_hide_timeouts: profile.auto_hide_timeouts,
+                    hide_threshold: clamp_hide_threshold(profile.hide_threshold),
+                    timeout_streaks: clean_timeout_streaks(profile.timeout_streaks),
                 }
             })
             .collect();
@@ -5868,6 +5950,10 @@ impl ProfileBook {
                     interval_hours: profile.interval_hours,
                     age_key: profile.age_key.clone(),
                     updated_ms: profile.updated_ms,
+                    auto_test: profile.auto_test,
+                    auto_hide_timeouts: profile.auto_hide_timeouts,
+                    hide_threshold: profile.hide_threshold,
+                    timeout_streaks: profile.timeout_streaks.clone(),
                 })
                 .collect(),
         }
@@ -5898,9 +5984,18 @@ impl ProfileBook {
                     interval_hours: profile.interval_hours,
                     age_key: profile.age_key.clone(),
                     updated_ms: profile.updated_ms,
+                    auto_test: profile.auto_test,
+                    auto_hide_timeouts: profile.auto_hide_timeouts,
+                    hide_threshold: profile.hide_threshold,
+                    timeout_streaks: profile.timeout_streaks.clone(),
                 })
                 .collect(),
-            settings: self.settings.clone(),
+            // Probe listener and kill switch are device-local (R1, R5).
+            settings: KernelSettings {
+                node_probe: false,
+                kill_switch: false,
+                ..self.settings.clone()
+            },
             tun_wanted: self.tun_wanted,
             excluded_packages: self.excluded.clone(),
             included_packages: self.included.clone(),
@@ -6073,10 +6168,16 @@ impl ProfileBook {
                     proxy_count,
                     refresh_revision: 0,
                     node_metadata: OnceLock::new(),
+                    auto_test: entry.auto_test,
+                    auto_hide_timeouts: entry.auto_hide_timeouts,
+                    hide_threshold: clamp_hide_threshold(entry.hide_threshold),
+                    timeout_streaks: clean_timeout_streaks(entry.timeout_streaks),
                 }
             })
             .collect();
-        self.settings = state.settings.normalized();
+        // A backup never switches this device's probe listener or kill switch.
+        let (node_probe, kill_switch) = (self.settings.node_probe, self.settings.kill_switch);
+        self.settings = KernelSettings { node_probe, kill_switch, ..state.settings.normalized() };
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
         self.custom_nodes = state.custom_nodes;
         normalize_custom_nodes_state(&mut self.custom_nodes);
@@ -6717,6 +6818,9 @@ impl ProfileBook {
                 catalog.push(view);
             }
         }
+        if let NodesTarget::Profile(index) = target {
+            mark_auto_hidden(&self.profiles[index], &mut catalog);
+        }
         let query = self.node_query.trim().to_lowercase();
         let unmatched = !query.is_empty() && !catalog.iter().any(|group| {
             group.nodes.iter().any(|node| node.name.to_lowercase().contains(&query))
@@ -6828,6 +6932,10 @@ impl ProfileBook {
                 .unwrap_or_default().to_owned(),
             tags,
             dialer_proxy: dialer_proxy.map(str::to_owned),
+            insecure: configured
+                .filter(|info| self.insecure_marks && !info.insecure.is_empty())
+                .map(|info| info.insecure.clone()),
+            auto_hidden: false,
         }
     }
 
@@ -6908,6 +7016,25 @@ impl ProfileBook {
             tun,
             vpn,
         };
+    }
+}
+
+fn update_timeout_streaks(streaks: &mut BTreeMap<String, u8>, results: &[nodes::NodeDelay]) {
+    for result in results {
+        if result.delay_ms.is_some() {
+            streaks.remove(&result.name);
+        } else if streaks.len() < MAX_TIMEOUT_STREAKS || streaks.contains_key(&result.name) {
+            let streak = streaks.entry(result.name.clone()).or_insert(0);
+            *streak = streak.saturating_add(1);
+        }
+    }
+}
+
+/// Flags the node items the timeout-streak rule hides (R6); a no-op while the
+/// profile's auto-hide option is off.
+fn mark_auto_hidden(profile: &Profile, catalog: &mut [NodeGroupView]) {
+    if profile.auto_hide_timeouts && !profile.timeout_streaks.is_empty() {
+        nodes::mark_auto_hidden(catalog, &profile.timeout_streaks, profile.hide_threshold);
     }
 }
 
@@ -7053,6 +7180,8 @@ impl KernelSettings {
         copy.test_url.clear();
         copy.test_timeout_ms = 0;
         copy.system_proxy = Default::default();
+        // The kill switch is armed by the takeover layer, not the kernel YAML.
+        copy.kill_switch = false;
         copy
     }
 
@@ -7393,9 +7522,78 @@ fn apply_settings(
         }
         map.insert(key("tun"), Value::Mapping(tun));
     }
+    if settings.node_probe {
+        inject_node_probe(map, probe_port()?);
+    }
     let port = map.get(key("mixed-port")).and_then(Value::as_i64);
     let text = serde_yaml::to_string(&value).map_err(|_| content_error())?;
     Ok((text, port))
+}
+
+/// Loopback port for the probe listener, chosen once per process so every
+/// generated config (and a live reload) keeps the same one (R1).
+fn probe_port() -> Result<u16, String> {
+    static PROBE: OnceLock<u16> = OnceLock::new();
+    if let Some(port) = PROBE.get() {
+        return Ok(*port);
+    }
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+    Ok(*PROBE.get_or_init(|| port))
+}
+
+/// Append the hidden `BILLOW-PROBE` select group (every proxy, provider node
+/// and group) and the loopback `billow-probe` mixed listener routed through it
+/// (R1). User groups and their selections are left exactly as they were.
+fn inject_node_probe(map: &mut serde_yaml::Mapping, port: u16) {
+    let key = |name: &str| Value::String(name.to_string());
+    let mut groups = map
+        .get(key("proxy-groups"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    groups.retain(|group| read_string(group, "name").as_deref() != Some(nodes::PROBE_GROUP));
+    let mut members: Vec<Value> = groups
+        .iter()
+        .filter_map(|group| read_string(group, "name"))
+        .filter(|name| !name.is_empty())
+        .map(Value::String)
+        .collect();
+    members.push(key("DIRECT"));
+    let mut probe = serde_yaml::Mapping::new();
+    probe.insert(key("name"), key(nodes::PROBE_GROUP));
+    probe.insert(key("type"), key("select"));
+    probe.insert(key("hidden"), Value::Bool(true));
+    probe.insert(key("include-all"), Value::Bool(true));
+    probe.insert(key("proxies"), Value::Sequence(members));
+    groups.push(Value::Mapping(probe));
+    map.insert(key("proxy-groups"), Value::Sequence(groups));
+
+    let mut listeners = map
+        .get(key("listeners"))
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    listeners.retain(|listener| read_string(listener, "name").as_deref() != Some(nodes::PROBE_LISTENER));
+    let mut listener = serde_yaml::Mapping::new();
+    listener.insert(key("name"), key(nodes::PROBE_LISTENER));
+    listener.insert(key("type"), key("mixed"));
+    listener.insert(key("listen"), key("127.0.0.1"));
+    listener.insert(key("port"), Value::Number(u64::from(port).into()));
+    listener.insert(key("proxy"), key(nodes::PROBE_GROUP));
+    listeners.push(Value::Mapping(listener));
+    map.insert(key("listeners"), Value::Sequence(listeners));
+}
+
+/// Port of the `billow-probe` listener in a generated config (R1).
+fn probe_listener_port(config: &Value) -> Option<u16> {
+    mapping_get(config, "listeners")?
+        .as_sequence()?
+        .iter()
+        .find(|listener| read_string(listener, "name").as_deref() == Some(nodes::PROBE_LISTENER))
+        .and_then(|listener| read_i64(listener, "port"))
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
 }
 
 fn overlay_sniffer(sniffer: &mut serde_yaml::Mapping, settings: &KernelSettings) {
@@ -7959,8 +8157,97 @@ impl ProfileBook {
         profile.proxy_count = fetched.proxy_count;
         profile.last_success_ms = Some(now);
         profile.failure = None;
+        if live && profile.auto_test {
+            self.auto_test_pending.insert(request.id.clone());
+        }
+        self.prune_timeout_streaks(index, live);
         self.persist();
         live
+    }
+
+    /// Drop streaks of nodes the refreshed profile no longer has, so the map
+    /// stays bounded by the current node list (R6). Provider nodes are only
+    /// known from a running controller; without one their streaks restart.
+    fn prune_timeout_streaks(&mut self, index: usize, live: bool) {
+        if self.profiles[index].timeout_streaks.is_empty() {
+            return;
+        }
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        if let Some(meta) = self.profiles[index].node_metadata_with(&self.override_library) {
+            known.extend(meta.types.keys().cloned());
+            for group in &meta.groups {
+                known.extend(group.proxies.iter().cloned());
+            }
+        }
+        if live {
+            for members in self.runtime_catalog.members.values() {
+                known.extend(members.iter().cloned());
+            }
+        }
+        self.profiles[index].timeout_streaks.retain(|name, _| known.contains(name));
+    }
+
+    /// True once per successful update of an auto-test profile that is active
+    /// with a running kernel (R6). The caller then runs the normal node test in
+    /// the background and reports it through [`Self::record_auto_test`].
+    pub fn take_auto_test(&mut self, id: &str) -> bool {
+        self.auto_test_pending.remove(id)
+    }
+
+    /// Fold an automatic test run into the profile's timeout streaks (R6): a
+    /// timeout adds one, any measured delay clears the node. Manual tests never
+    /// call this, so they never hide or restore nodes.
+    pub fn record_auto_test(&mut self, id: &str, results: &[nodes::NodeDelay]) {
+        let Some(index) = self.index_of(id) else { return };
+        let streaks = &mut self.profiles[index].timeout_streaks;
+        update_timeout_streaks(streaks, results);
+        self.persist();
+    }
+
+    /// Save a profile's automatic test / hide options (R6).
+    pub fn set_profile_auto_options(
+        &mut self,
+        id: &str,
+        auto_test: bool,
+        auto_hide_timeouts: bool,
+        hide_threshold: u8,
+    ) -> ProfileSnapshot {
+        let Some(index) = self.index_of(id) else {
+            self.input_error = Some(missing_profile());
+            return self.snapshot();
+        };
+        let profile = &mut self.profiles[index];
+        profile.auto_test = auto_test;
+        profile.auto_hide_timeouts = auto_hide_timeouts;
+        profile.hide_threshold = clamp_hide_threshold(hide_threshold);
+        self.persist();
+        self.snapshot()
+    }
+
+    /// "Restore auto-hidden nodes": clear every streak of the profile (R6).
+    pub fn restore_auto_hidden(&mut self, id: &str) -> ProfileSnapshot {
+        let Some(index) = self.index_of(id) else {
+            self.input_error = Some(missing_profile());
+            return self.snapshot();
+        };
+        self.profiles[index].timeout_streaks.clear();
+        self.persist();
+        self.snapshot()
+    }
+
+    /// Mirror the `insecure_node_marks` app preference into node views (R4).
+    pub fn set_insecure_marks(&mut self, enabled: bool) {
+        self.insecure_marks = enabled;
+    }
+
+    /// Port of the loopback `billow-probe` listener in the running config, or
+    /// `None` while per-node checks are off or the kernel is down (R1).
+    pub fn node_probe_port(&self) -> Option<u16> {
+        if !self.settings.node_probe || !self.kernel_running {
+            return None;
+        }
+        let value: Value = serde_yaml::from_str(self.runtime_base.as_deref()?).ok()?;
+        probe_listener_port(&value)
     }
 
     fn reload_android_subscription(&mut self, kernel: &mut dyn KernelLaunch) -> Result<u16, StartError> {
@@ -20224,5 +20511,299 @@ rules:
             &mut kernel,
         ));
         assert_eq!(port_of(&book.profiles[0].content), 7890);
+    }
+
+    fn r6_yaml(extra: &str) -> String {
+        format!(
+            "mixed-port: 7890\nmode: rule\nproxies:\n  - {{name: a, type: ss, server: x.com, port: 1, cipher: aes-128-gcm, password: p}}\n  - {{name: b, type: ss, server: x.com, port: 2, cipher: aes-128-gcm, password: p}}\n  - {{name: c, type: ss, server: x.com, port: 3, cipher: aes-128-gcm, password: p}}\n{extra}proxy-groups:\n  - {{name: Pick, type: select, proxies: [a, b, c]}}\n  - {{name: Solo, type: select, proxies: [c]}}\n"
+        )
+    }
+
+    fn timeouts(names: &[&str]) -> Vec<NodeDelay> {
+        names.iter().map(|name| NodeDelay { name: name.to_string(), delay_ms: None }).collect()
+    }
+
+    fn hidden_names(snapshot: &ProfileSnapshot, group_name: &str) -> Vec<String> {
+        group(&snapshot.node_catalog, group_name)
+            .nodes
+            .iter()
+            .filter(|node| node.auto_hidden)
+            .map(|node| node.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn subscription_updates_ask_for_auto_tests_only_when_active_and_running() {
+        let dir = temp_dir("auto-test-flag");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.add_subscription("https://example.com/sub");
+        let source = MapSource { items: HashMap::from([(
+            "https://example.com/sub".to_string(),
+            Ok(FetchedSubscription { content: r6_yaml(""), userinfo: None }),
+        )]) };
+        let mut kernel = node_kernel();
+        let view = book.set_profile_auto_options("p1", true, false, 0);
+        assert!(view.profiles[0].auto_test);
+        assert_eq!(view.profiles[0].hide_threshold, 1, "threshold is clamped to 1..=10");
+        assert_eq!(book.set_profile_auto_options("p1", true, false, 50).profiles[0].hide_threshold, 10);
+
+        // Not the active profile and no kernel: never start one for a test.
+        book.refresh_profile("p1", &source, &mut kernel);
+        assert!(!book.take_auto_test("p1"));
+        book.enable("p1", &source, &mut kernel);
+        assert!(kernel.report_running);
+        book.refresh_profile("p1", &source, &mut kernel);
+        assert!(book.take_auto_test("p1"));
+        assert!(!book.take_auto_test("p1"), "one request per update");
+
+        // Auto test off: a successful live update asks for nothing.
+        book.set_profile_auto_options("p1", false, false, 3);
+        book.refresh_profile("p1", &source, &mut kernel);
+        assert!(!book.take_auto_test("p1"));
+        // A failed update asks for nothing either.
+        book.set_profile_auto_options("p1", true, false, 3);
+        book.refresh_profile("p1", &RejectSource, &mut kernel);
+        assert!(!book.take_auto_test("p1"));
+        kernel.report_running = false;
+        book.refresh_profile("p1", &source, &mut kernel);
+        assert!(!book.take_auto_test("p1"), "kernel down: skipped");
+    }
+
+    #[test]
+    fn timeout_streaks_hide_nodes_but_keep_selected_and_one_per_group() {
+        let dir = temp_dir("auto-hide");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("r6", &r6_yaml(""));
+        // Hiding is off by default: streaks alone change nothing in the payload.
+        book.record_auto_test("p1", &timeouts(&["a", "b", "c"]));
+        book.record_auto_test("p1", &timeouts(&["a", "b", "c"]));
+        assert!(hidden_names(&book.snapshot(), "Pick").is_empty());
+        let plain = serde_json::to_string(&book.snapshot().node_catalog).unwrap();
+        assert!(!plain.contains("auto_hidden"), "{plain}");
+
+        book.set_profile_auto_options("p1", false, true, 2);
+        let snapshot = book.snapshot();
+        // `a` is Pick's selection and `c` is Solo's only member, so only `b` goes.
+        assert_eq!(hidden_names(&snapshot, "Pick"), ["b"]);
+        assert!(hidden_names(&snapshot, "Solo").is_empty());
+        assert!(group(&snapshot.node_catalog, "Pick").nodes.iter().any(|node| !node.auto_hidden));
+
+        // A success clears that node; a higher threshold shows it again.
+        book.record_auto_test("p1", &[NodeDelay { name: "b".into(), delay_ms: Some(80) }]);
+        assert!(hidden_names(&book.snapshot(), "Pick").is_empty());
+        book.record_auto_test("p1", &timeouts(&["b"]));
+        book.record_auto_test("p1", &timeouts(&["b"]));
+        assert_eq!(hidden_names(&book.snapshot(), "Pick"), ["b"]);
+        book.set_profile_auto_options("p1", false, true, 5);
+        assert!(hidden_names(&book.snapshot(), "Pick").is_empty());
+
+        // Streaks persist with the profile and the restore action clears them.
+        book.set_profile_auto_options("p1", false, true, 2);
+        let reopened = ProfileBook::open(&dir.0);
+        assert_eq!(hidden_names(&reopened.snapshot(), "Pick"), ["b"]);
+        book.restore_auto_hidden("p1");
+        assert!(book.profiles[0].timeout_streaks.is_empty());
+        assert!(hidden_names(&book.snapshot(), "Pick").is_empty());
+    }
+
+    #[test]
+    fn a_refresh_drops_streaks_of_nodes_that_left_the_subscription() {
+        let dir = temp_dir("streak-prune");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_subscription("https://example.com/sub");
+        let mut source = MapSource { items: HashMap::from([(
+            "https://example.com/sub".to_string(),
+            Ok(FetchedSubscription { content: r6_yaml(""), userinfo: None }),
+        )]) };
+        let mut kernel = node_kernel();
+        book.refresh_profile("p1", &source, &mut kernel);
+        book.record_auto_test("p1", &timeouts(&["a", "b", "gone"]));
+        assert_eq!(book.profiles[0].timeout_streaks.len(), 3);
+        source.items.insert(
+            "https://example.com/sub".to_string(),
+            Ok(FetchedSubscription { content: r6_yaml("").replace("  - {name: b,", "  - {name: b2,").replace("[a, b, c]", "[a, b2, c]"), userinfo: None }),
+        );
+        book.refresh_profile("p1", &source, &mut kernel);
+        let names: Vec<&str> = book.profiles[0].timeout_streaks.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a"]);
+    }
+
+    #[test]
+    fn auto_hidden_set_rules() {
+        let view = |name: &str, now: &str, members: &[&str]| crate::nodes::NodeGroupView {
+            name: name.into(),
+            now: now.into(),
+            nodes: members
+                .iter()
+                .map(|member| crate::nodes::NodeItemView {
+                    name: member.to_string(),
+                    selected: *member == now,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let streaks: BTreeMap<String, u8> =
+            [("a".to_string(), 5), ("b".to_string(), 3), ("c".to_string(), 9)].into_iter().collect();
+        // Every member of G2 times out: the lowest streak (b) stays visible.
+        let groups = [view("G1", "x", &["x", "a", "b", "c"]), view("G2", "", &["a", "b", "c"])];
+        let hidden = nodes::auto_hidden_nodes(&streaks, 3, &groups);
+        assert_eq!(hidden.into_iter().collect::<Vec<_>>(), ["a", "c"]);
+        // Below the threshold nothing hides; a fixed pin is never hidden.
+        assert!(nodes::auto_hidden_nodes(&streaks, 10, &groups).is_empty());
+        let mut pinned = view("G3", "", &["x", "c"]);
+        pinned.fixed = Some("c".into());
+        let hidden = nodes::auto_hidden_nodes(&streaks, 3, &[pinned]);
+        assert!(!hidden.contains("c"));
+        // The streak map is bounded.
+        let mut many = BTreeMap::new();
+        let flood: Vec<NodeDelay> = (0..MAX_TIMEOUT_STREAKS + 10)
+            .map(|index| NodeDelay { name: format!("n{index}"), delay_ms: None })
+            .collect();
+        update_timeout_streaks(&mut many, &flood);
+        assert_eq!(many.len(), MAX_TIMEOUT_STREAKS);
+    }
+
+    #[test]
+    fn insecure_reasons_reach_node_items_only_while_marks_are_on() {
+        let dir = temp_dir("insecure-marks");
+        let mut book = ProfileBook::open(&dir.0);
+        let yaml = "mixed-port: 7890\nproxies:\n  - {name: weak, type: ss, server: x.com, port: 1, cipher: rc4-md5, password: p}\n  - {name: good, type: trojan, server: x.com, port: 443, password: p}\nproxy-groups:\n  - {name: Pick, type: select, proxies: [weak, good]}\n";
+        book.add_local("marks", yaml);
+        let off = book.snapshot();
+        assert!(group(&off.node_catalog, "Pick").nodes.iter().all(|node| node.insecure.is_none()));
+        let payload = serde_json::to_string(&off.node_catalog).unwrap();
+        assert!(!payload.contains("insecure"), "{payload}");
+
+        book.set_insecure_marks(true);
+        let on = book.snapshot();
+        let pick = group(&on.node_catalog, "Pick");
+        assert_eq!(pick.nodes[0].insecure.as_deref(), Some(&[nodes::INSECURE_WEAK_CIPHER.to_string()][..]));
+        assert!(pick.nodes[1].insecure.is_none(), "secure nodes carry nothing");
+        book.set_insecure_marks(false);
+        assert_eq!(serde_json::to_string(&book.snapshot().node_catalog).unwrap(), payload);
+    }
+
+    #[test]
+    fn node_probe_injects_hidden_group_and_loopback_listener_only_when_on() {
+        let source = grouped_config() + "listeners:\n  - {name: own, type: socks, listen: 127.0.0.1, port: 1080}\n";
+        let (base, base_port) = apply_settings(&source, &KernelSettings::default(), true).unwrap();
+        // Off (with or without the kill switch) the YAML is byte-for-byte the same.
+        let (off, off_port) =
+            apply_settings(&source, &KernelSettings { kill_switch: true, ..Default::default() }, true).unwrap();
+        assert_eq!(off, base);
+        assert_eq!(off_port, base_port);
+        assert!(!base.contains(nodes::PROBE_GROUP) && !base.contains(nodes::PROBE_LISTENER));
+
+        let probe = KernelSettings { node_probe: true, ..Default::default() };
+        let (on, on_port) = apply_settings(&source, &probe, true).unwrap();
+        assert_eq!(on_port, base_port);
+        let on_value: Value = serde_yaml::from_str(&on).unwrap();
+        let base_value: Value = serde_yaml::from_str(&base).unwrap();
+        let groups = on_value["proxy-groups"].as_sequence().unwrap();
+        let base_groups = base_value["proxy-groups"].as_sequence().unwrap();
+        assert_eq!(&groups[..base_groups.len()], &base_groups[..], "user groups untouched");
+        let added = groups.last().unwrap();
+        assert_eq!(added["name"].as_str(), Some(nodes::PROBE_GROUP));
+        assert_eq!(added["type"].as_str(), Some("select"));
+        assert_eq!(added["hidden"].as_bool(), Some(true));
+        assert_eq!(added["include-all"].as_bool(), Some(true));
+        let members: Vec<&str> = added["proxies"].as_sequence().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(members, ["manual", "auto", "DIRECT"]);
+        let listeners = on_value["listeners"].as_sequence().unwrap();
+        assert_eq!(listeners[0]["name"].as_str(), Some("own"), "profile listeners stay");
+        let listener = &listeners[1];
+        assert_eq!(listener["name"].as_str(), Some(nodes::PROBE_LISTENER));
+        assert_eq!(listener["type"].as_str(), Some("mixed"));
+        assert_eq!(listener["listen"].as_str(), Some("127.0.0.1"));
+        assert_eq!(listener["proxy"].as_str(), Some(nodes::PROBE_GROUP));
+        let port = probe_listener_port(&on_value).unwrap();
+        assert!(port > 0);
+
+        // Regenerating (a reload, mobile) keeps a single probe group / listener on the same port.
+        let (again, _) = apply_settings(&on, &probe, false).unwrap();
+        let again: Value = serde_yaml::from_str(&again).unwrap();
+        assert_eq!(probe_listener_port(&again), Some(port));
+        let count = |value: &Value, key: &str, name: &str| value[key].as_sequence().unwrap().iter()
+            .filter(|item| item["name"].as_str() == Some(name)).count();
+        assert_eq!(count(&again, "proxy-groups", nodes::PROBE_GROUP), 1);
+        assert_eq!(count(&again, "listeners", nodes::PROBE_LISTENER), 1);
+        assert!(probe_listener_port(&base_value).is_none());
+
+        // The kill switch never forces a kernel reload by itself.
+        assert_eq!(
+            KernelSettings { kill_switch: true, ..Default::default() }.kernel_part(),
+            KernelSettings::default().kernel_part()
+        );
+    }
+
+    #[test]
+    fn the_probe_group_stays_out_of_node_views() {
+        let dir = temp_dir("probe-view");
+        let mut book = ProfileBook::open(&dir.0);
+        let (yaml, _) = apply_settings(&grouped_config(), &KernelSettings { node_probe: true, ..Default::default() }, true).unwrap();
+        book.add_local("probe", &yaml);
+        let snapshot = book.snapshot();
+        assert!(snapshot.node_catalog.iter().all(|group| group.name != nodes::PROBE_GROUP));
+        assert!(snapshot.node_catalog.iter().all(|group| group.nodes.iter().all(|node| node.name != nodes::PROBE_GROUP)));
+        assert!(book.node_probe_port().is_none(), "off / kernel down: no probe port");
+    }
+
+    #[test]
+    fn device_local_switches_stay_out_of_backups_and_new_fields_default_for_old_files() {
+        let dir = temp_dir("r6-backup");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("r6", &r6_yaml(""));
+        book.set_profile_auto_options("p1", true, true, 4);
+        book.record_auto_test("p1", &timeouts(&["b"]));
+        book.settings.node_probe = true;
+        book.settings.kill_switch = true;
+        book.persist();
+
+        let backup = book.backup_state();
+        assert!(!backup.settings.node_probe && !backup.settings.kill_switch);
+        let text = serde_json::to_string(&backup).unwrap();
+        assert!(!text.contains("node_probe") && !text.contains("kill_switch"), "{text}");
+        let entry = &backup.profiles[0];
+        assert!(entry.auto_test && entry.auto_hide_timeouts);
+        assert_eq!(entry.hide_threshold, 4);
+        assert_eq!(entry.timeout_streaks.get("b"), Some(&1));
+
+        // Restoring never flips this device's switches, either way.
+        let other = temp_dir("r6-backup-target");
+        let mut target = ProfileBook::open(&other.0);
+        target.apply_backup_state(backup.clone());
+        assert!(!target.settings.node_probe && !target.settings.kill_switch);
+        assert!(target.profiles[0].auto_test);
+        assert_eq!(target.profiles[0].hide_threshold, 4);
+        book.apply_backup_state(backup);
+        assert!(book.settings.node_probe && book.settings.kill_switch);
+
+        // Device-local switches survive a restart through profiles.json.
+        let reopened = ProfileBook::open(&dir.0);
+        assert!(reopened.settings.node_probe && reopened.settings.kill_switch);
+        assert_eq!(reopened.profiles[0].timeout_streaks.get("b"), Some(&1));
+
+        // Files written before these fields existed load with the defaults.
+        let legacy_dir = temp_dir("r6-legacy");
+        fs::write(
+            legacy_dir.0.join("profiles.json"),
+            r#"{"next_id":2,"active_id":null,"profiles":[{"id":"p1","name":"old","kind":"local","source":"","content":"mixed-port: 7890\n"}],"settings":{"mixed_port":7890}}"#,
+        )
+        .unwrap();
+        let legacy = ProfileBook::open(&legacy_dir.0);
+        assert_eq!(legacy.profiles.len(), 1);
+        let profile = &legacy.profiles[0];
+        assert!(!profile.auto_test && !profile.auto_hide_timeouts && profile.timeout_streaks.is_empty());
+        assert_eq!(profile.hide_threshold, DEFAULT_HIDE_THRESHOLD);
+        assert!(!legacy.settings.node_probe && !legacy.settings.kill_switch);
+        assert_eq!(legacy.settings.mixed_port, Some(7890));
+        let entry: ProfileBackupEntry = serde_json::from_str(
+            r#"{"id":"p1","name":"old","kind":"local","source":"","content":""}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.hide_threshold, DEFAULT_HIDE_THRESHOLD);
+        assert!(!entry.auto_test && entry.timeout_streaks.is_empty());
     }
 }

@@ -1473,6 +1473,42 @@ pub struct ConnectionTraffic {
     pub upload: u64,
     #[serde(default, deserialize_with = "traffic_counter")]
     pub download: u64,
+    /// Host and process for traffic insights (R7). Decoded only while insights
+    /// are recorded; otherwise the `metadata` object is skipped like before.
+    #[serde(default, rename = "metadata", deserialize_with = "traffic_meta")]
+    pub meta: Option<ConnectionTrafficMeta>,
+}
+
+/// Who made a connection and where it went (R7).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConnectionTrafficMeta {
+    /// `host`, else `sniffHost`, else `destinationIP`.
+    pub host: Option<String>,
+    /// `process`, else the file name of `processPath`.
+    pub process: Option<String>,
+}
+
+/// Set by the traffic recorder while traffic insights are on (R7).
+pub static TRAFFIC_META: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static DECODE_TRAFFIC_META: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn traffic_meta<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<ConnectionTrafficMeta>, D::Error> {
+    if !DECODE_TRAFFIC_META.with(std::cell::Cell::get) {
+        serde::de::IgnoredAny::deserialize(decoder)?;
+        return Ok(None);
+    }
+    let value = serde_json::Value::deserialize(decoder)?;
+    let field = |key: &str| text_field(Some(&value), key).map(|text| clean_token(text, 253)).filter(|text| !text.is_empty());
+    let host = field("host").or_else(|| field("sniffHost")).or_else(|| field("destinationIP"));
+    let process = field("process").or_else(|| {
+        field("processPath").and_then(|path| {
+            path.rsplit(['/', '\\']).next().map(str::to_owned).filter(|name| !name.is_empty())
+        })
+    });
+    Ok((host.is_some() || process.is_some()).then_some(ConnectionTrafficMeta { host, process }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1528,7 +1564,20 @@ pub struct TrafficHistorySample {
 }
 
 /// A malformed controller response must leave the recorder's baselines intact.
+#[cfg_attr(not(test), allow(dead_code))]
 fn traffic_history_sample(text: &str) -> Option<TrafficHistorySample> {
+    traffic_history_sample_with(text, false)
+}
+
+/// [`traffic_history_sample`] that also decodes host and process when `meta` is set (R7).
+fn traffic_history_sample_with(text: &str, meta: bool) -> Option<TrafficHistorySample> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DECODE_TRAFFIC_META.with(|flag| flag.set(self.0));
+        }
+    }
+    let _reset = Reset(DECODE_TRAFFIC_META.with(|flag| flag.replace(meta)));
     if !text.trim_start().starts_with('{') {
         return None;
     }
@@ -1591,7 +1640,9 @@ pub fn fetch_connection_traffic(
     if body.len() > MAX_SAMPLE_BYTES {
         return Err(CONNECTIONS_ERROR.to_string());
     }
-    traffic_history_sample(&body).map(Some).ok_or_else(|| CONNECTIONS_ERROR.to_string())
+    traffic_history_sample_with(&body, TRAFFIC_META.load(Ordering::Relaxed))
+        .map(Some)
+        .ok_or_else(|| CONNECTIONS_ERROR.to_string())
 }
 
 fn controller_agent(read: Duration) -> ureq::Agent {
@@ -5163,5 +5214,30 @@ rules:
         assert!(ip_uncertain.needs_dns);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traffic_samples_decode_host_and_process_only_for_insights() {
+        let body = r#"{"connections":[
+            {"id":"a","upload":1,"download":2,"chains":["HK"],"metadata":{"host":"www.example.com","process":"curl"}},
+            {"id":"b","upload":1,"download":2,"chains":["HK"],"metadata":{"host":"","sniffHost":"api.example.org","processPath":"C:\\Apps\\Chrome\\chrome.exe"}},
+            {"id":"c","upload":1,"download":2,"chains":["DIRECT"],"metadata":{"destinationIP":"1.2.3.4","processPath":"/usr/bin/ssh"}},
+            {"id":"d","upload":1,"download":2,"chains":["DIRECT"],"metadata":{"host":""}},
+            {"id":"e","upload":1,"download":2,"chains":["DIRECT"]}
+        ]}"#;
+        // Off: the metadata object is skipped exactly like before (R9).
+        let plain = traffic_history_sample(body).unwrap();
+        assert!(plain.connections.iter().all(|row| row.meta.is_none()));
+        assert!(traffic_history_sample_with(body, false).unwrap().connections.iter().all(|row| row.meta.is_none()));
+
+        let rows = traffic_history_sample_with(body, true).unwrap().connections;
+        let meta = |index: usize| rows[index].meta.clone();
+        assert_eq!(meta(0), Some(ConnectionTrafficMeta { host: Some("www.example.com".into()), process: Some("curl".into()) }));
+        assert_eq!(meta(1), Some(ConnectionTrafficMeta { host: Some("api.example.org".into()), process: Some("chrome.exe".into()) }));
+        assert_eq!(meta(2), Some(ConnectionTrafficMeta { host: Some("1.2.3.4".into()), process: Some("ssh".into()) }));
+        assert_eq!(meta(3), None);
+        assert_eq!(meta(4), None);
+        // The flag is scoped to one decode and never leaks into the next.
+        assert!(traffic_history_sample(body).unwrap().connections.iter().all(|row| row.meta.is_none()));
     }
 }

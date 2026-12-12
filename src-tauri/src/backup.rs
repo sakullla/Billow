@@ -1230,6 +1230,44 @@ mod tests {
     }
 
     #[test]
+    fn an_older_backup_loads_with_the_new_preferences_off_and_new_ones_round_trip() {
+        // `sample_profile_backup` and `sample_shell` predate R1–R7: every new
+        // field must take its default without failing the restore.
+        let old = sample_file();
+        let entry = &old.profiles.profiles[0];
+        assert!(!entry.auto_test && !entry.auto_hide_timeouts);
+        assert_eq!(entry.hide_threshold, crate::profile::DEFAULT_HIDE_THRESHOLD);
+        assert!(entry.timeout_streaks.is_empty());
+        assert!(!old.profiles.settings.node_probe && !old.profiles.settings.kill_switch);
+        assert!(!old.shell.exit_ip_details && !old.shell.insecure_node_marks);
+        assert!(!old.shell.traffic_insights && !old.shell.home_today_usage);
+        let text = to_text(&old).unwrap();
+        assert_eq!(parse(&text).unwrap(), old, "an old file is read back unchanged");
+
+        let mut profiles = sample_profile_backup();
+        profiles.profiles[0].auto_test = true;
+        profiles.profiles[0].auto_hide_timeouts = true;
+        profiles.profiles[0].hide_threshold = 5;
+        profiles.profiles[0].timeout_streaks.insert("香港 01".into(), 2);
+        let shell = ShellState {
+            exit_ip_details: true,
+            insecure_node_marks: true,
+            traffic_insights: true,
+            home_today_usage: true,
+            ..sample_shell()
+        };
+        let file = compose(profiles, &shell, "0.1.75", "desktop", "test-pc", 1_700_000_000_000);
+        let text = to_text(&file).unwrap();
+        // Device-local switches and insight rows never enter a backup.
+        assert!(!text.contains("node_probe") && !text.contains("kill_switch"), "{text}");
+        assert!(!text.contains("traffic-insights"), "{text}");
+        let parsed = parse(&text).unwrap();
+        assert_eq!(parsed, file);
+        assert_eq!(parsed.profiles.profiles[0].hide_threshold, 5);
+        assert!(parsed.shell.exit_ip_details && parsed.shell.traffic_insights);
+    }
+
+    #[test]
     fn a_backup_round_trips_and_leaves_sensitive_or_runtime_data_out() {
         let text = to_text(&sample_file()).unwrap();
         let parsed = parse(&text).unwrap();
