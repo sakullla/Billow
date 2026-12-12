@@ -3,13 +3,16 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
+import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import LargeTitleHeader from '../components/LargeTitleHeader.vue'
+import type { MenuItem } from '../components/Menu.vue'
+import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import Skeleton from '../components/Skeleton.vue'
 import { compareText, formatRelative } from '../lib/format'
-import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
@@ -143,9 +146,6 @@ const isFiltered = computed(
   () => Boolean(needle.value) || kind.value !== 'all' || proxy.value !== 'all' || onlyDisabled.value,
 )
 
-function highlight(value: string) {
-  return highlightTokens(value, query.value)
-}
 
 const filtered = computed(() => {
   const tokens = queryTokens.value
@@ -738,7 +738,6 @@ onBeforeUnmount(() => {
   clearObservedRows()
 })
 
-const moreOpen = ref(false)
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = [
     {
@@ -772,7 +771,6 @@ const moreItems = computed<MenuItem[]>(() => {
 })
 
 function onMore(item: MenuItem) {
-  moreOpen.value = false
   if (item.id === 'matcher') toggleMatcher()
   else if (item.id === 'refresh') void load()
   else if (item.id === 'reset-cols') ruleCols.resetAll()
@@ -781,22 +779,18 @@ function onMore(item: MenuItem) {
 
 <template>
   <div class="page rules">
-    <header class="page-head">
-      <div>
-        <h1>{{ tr('规则') }}</h1>
-        <p class="muted small">
-          {{
-            rules.length
-              ? isFiltered
-                ? tr('匹配 {0} / {1} 条规则，自上而下匹配', { 0: filtered.length, 1: rules.length })
-                : tr('{0} 条规则，自上而下匹配', { 0: rules.length })
-              : tr('运行中的内核按这些规则分流')
-          }}
-          <template v-if="rules.length && hasHits"> {{ tr('· 命中信息来自内核') }}</template>
-        </p>
-        <p v-if="rules.length && !hasHits" class="muted small" data-testid="rules-no-hits"> {{ tr('当前内核不提供命中信息，已隐藏命中列。') }} </p>
-      </div>
-      <div class="head-actions">
+    <LargeTitleHeader :title="tr('规则')">
+      <template #subtitle>
+        {{
+          rules.length
+            ? isFiltered
+              ? tr('匹配 {0} / {1} 条规则，自上而下匹配', { 0: filtered.length, 1: rules.length })
+              : tr('{0} 条规则，自上而下匹配', { 0: rules.length })
+            : tr('运行中的内核按这些规则分流')
+        }}
+        <template v-if="rules.length && hasHits"> {{ tr('· 命中信息来自内核') }}</template>
+      </template>
+      <template #actions>
         <button
           type="button"
           class="btn ghost sm menu-trigger"
@@ -817,25 +811,9 @@ function onMore(item: MenuItem) {
             aria-hidden="true"
           />
         </button>
-        <div class="menu-anchor">
-          <button
-            type="button"
-            class="icon-btn menu-trigger"
-            :class="{ active: matcherOpen }"
-            :aria-label="tr('更多操作')"
-            :title="tr('更多操作')"
-            aria-haspopup="menu"
-            :aria-expanded="moreOpen"
-            data-testid="rules-more-trigger"
-            @click="moreOpen = !moreOpen"
-          >
-            <Icon name="more" />
-            <span v-if="matcherOpen" class="menu-trigger-dot accent" aria-hidden="true" />
-          </button>
-          <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
-        </div>
-      </div>
-    </header>
+      </template>
+    </LargeTitleHeader>
+    <p v-if="rules.length && !hasHits" class="muted small rules-no-hits" data-testid="rules-no-hits"> {{ tr('当前内核不提供命中信息，已隐藏命中列。') }} </p>
 
     <div
       v-if="store.visualRuleWarnings.value.length > 0"
@@ -854,74 +832,66 @@ function onMore(item: MenuItem) {
 
     <Skeleton v-if="loading && !rules.length && snap.kernel_running" variant="list" :rows="8" />
 
-    <div v-if="rules.length" class="toolbar rule-toolbar" data-testid="rule-toolbar">
-      <div class="search grow">
-        <Icon name="search" :size="16" />
-        <input v-model="query" type="search" :placeholder="tr('搜索规则内容或策略')" data-page-search />
-        <span
-          v-if="!compact && isFiltered"
-          class="toolbar-count search-match-count small mono"
-          data-testid="rule-match-count"
-          aria-live="polite"
-        >{{ filtered.length }} / {{ rules.length }}</span>
-        <kbd v-if="!compact && !query" class="search-kbd" aria-hidden="true">/</kbd>
+    <PageToolbar
+      v-model="query"
+      class="rule-toolbar"
+      data-testid="rule-toolbar"
+      :placeholder="tr('搜索规则内容或策略')"
+      :count="isFiltered ? `${filtered.length} / ${rules.length}` : undefined"
+      :menu-items="moreItems"
+      :menu-label="tr('更多操作')"
+      @select="onMore"
+    >
+      <template v-if="rules.length" #filters>
+        <SelectField
+          v-model="kind"
+          :options="kindOptions"
+          :sheet="compact"
+          size="sm"
+          :label="tr('按类型筛选')"
+          class="rule-filter"
+          :class="{ filtered: kind !== 'all' }"
+          data-testid="rule-kind-filter"
+        />
+        <SelectField
+          v-model="proxy"
+          :options="proxyOptions"
+          :sheet="compact"
+          size="sm"
+          :label="tr('按策略筛选')"
+          class="rule-filter"
+          :class="{ filtered: proxy !== 'all' }"
+          data-testid="rule-proxy-filter"
+        />
         <button
-          v-if="query"
+          v-if="disabledCount > 0"
           type="button"
-          class="icon-btn sm"
-          :aria-label="tr('清空搜索')"
-          data-testid="clear-rule-search"
-          @click="query = ''"
-        >
-          <Icon name="x" :size="14" />
+          class="chip-btn"
+          :class="{ active: onlyDisabled }"
+          :aria-pressed="onlyDisabled"
+          data-testid="rule-disabled-filter"
+          @click="onlyDisabled = !onlyDisabled"
+        > {{ tr('已禁用') }} {{ disabledCount }}
         </button>
-      </div>
-      <SelectField
-        v-model="kind"
-        :options="kindOptions"
-        :sheet="compact"
-        size="sm"
-        :label="tr('按类型筛选')"
-        class="rule-filter"
-        :class="{ filtered: kind !== 'all' }"
-        data-testid="rule-kind-filter"
-      />
-      <SelectField
-        v-model="proxy"
-        :options="proxyOptions"
-        :sheet="compact"
-        size="sm"
-        :label="tr('按策略筛选')"
-        class="rule-filter"
-        :class="{ filtered: proxy !== 'all' }"
-        data-testid="rule-proxy-filter"
-      />
-      <button
-        v-if="disabledCount > 0"
-        type="button"
-        class="chip-btn"
-        :class="{ active: onlyDisabled }"
-        :aria-pressed="onlyDisabled"
-        data-testid="rule-disabled-filter"
-        @click="onlyDisabled = !onlyDisabled"
-      > {{ tr('已禁用') }} {{ disabledCount }}
-      </button>
-      <button
-        v-if="disabledCount > 0"
-        type="button"
-        class="btn ghost sm"
-        :disabled="restoringAll"
-        :aria-busy="restoringAll || undefined"
-        data-testid="rule-restore-all-disabled"
-        @click="restoreAllDisabled"
-      >
-        <span v-if="restoringAll" class="spinner xs" aria-hidden="true" />
-        <Icon v-else name="play" :size="13" />
-        {{ restoringAll ? tr('恢复中') : tr('恢复全部') }}
-      </button>
-      <Segmented v-if="hasHits" v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
-      <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-rule-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
-    </div>
+        <Segmented v-if="hasHits" v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" />
+      </template>
+      <template v-if="rules.length" #actions>
+        <button
+          v-if="disabledCount > 0"
+          type="button"
+          class="btn ghost sm"
+          :disabled="restoringAll"
+          :aria-busy="restoringAll || undefined"
+          data-testid="rule-restore-all-disabled"
+          @click="restoreAllDisabled"
+        >
+          <span v-if="restoringAll" class="spinner xs" aria-hidden="true" />
+          <Icon v-else name="play" :size="13" />
+          {{ restoringAll ? tr('恢复中') : tr('恢复全部') }}
+        </button>
+        <button v-if="isFiltered" type="button" class="btn ghost sm" data-testid="reset-rule-toolbar" @click="resetFilters"> {{ tr('重置') }} </button>
+      </template>
+    </PageToolbar>
 
     <section v-if="matcherOpen" id="rule-matcher-panel" class="card rule-matcher" data-testid="rule-matcher-panel">
       <div class="rule-matcher-head">
@@ -1327,18 +1297,14 @@ function onMore(item: MenuItem) {
             data-testid="rule-kind-tag"
             @click="kind = kind === rule.kind ? 'all' : rule.kind"
           >
-            <template v-for="(part, partIdx) in highlight(rule.kind)" :key="partIdx">
-              <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-            </template>
+            <HighlightText :text="rule.kind" :query="query" />
           </button>
           <span v-if="rule.disabled" class="tag warn rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
         <span class="rule-payload mono ellipsis" :title="rule.payload">
           <template v-if="rule.payload">
             <span class="rule-payload-text ellipsis">
-              <template v-for="(part, partIdx) in highlight(rule.payload)" :key="partIdx">
-                <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-              </template>
+              <HighlightText :text="rule.payload" :query="query" />
             </span>
             <button
               v-if="isRuleSet(rule)"
@@ -1363,9 +1329,7 @@ function onMore(item: MenuItem) {
             :data-testid="isGroup(rule.proxy) ? 'rule-proxy-link' : 'rule-proxy-filter-tag'"
             @click="onPolicyClick(rule.proxy)"
           >
-            <template v-for="(part, partIdx) in highlight(rule.proxy)" :key="partIdx">
-              <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-            </template>
+            <HighlightText :text="rule.proxy" :query="query" />
           </button>
           <span v-if="rule.disabled" class="rule-flag small" data-rule-flag>{{ tr('临时，重启后恢复') }}</span>
           <span v-else-if="!rule.key" class="rule-flag small muted">{{ tr('内核注入，无法临时禁用') }}</span>

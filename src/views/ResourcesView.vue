@@ -2,14 +2,17 @@
 
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
+import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
+import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
+import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import Skeleton from '../components/Skeleton.vue'
 import { delayText, delayTone, formatBytes, formatDate, formatRelative, protocolLabel, usagePercent } from '../lib/format'
 import { runPool } from '../lib/pool'
-import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
@@ -641,10 +644,6 @@ function ruleParts(rule: string): { type: string; rest: string } {
   return /^[A-Z][A-Z0-9-]+$/.test(head) ? { type: head, rest: rule.slice(comma + 1) } : { type: '', rest: rule }
 }
 
-function highlightDetail(value: string) {
-  return highlightTokens(value, detailQuery.value)
-}
-
 function consumeFocusProvider() {
   const req = store.focusProvider.value
   if (!req || !providers.value.length) return
@@ -710,12 +709,8 @@ onMounted(() => {
 
 <template>
   <div class="page resources">
-    <header class="page-head">
-      <div>
-        <h1>{{ tr('资源') }}</h1>
-        <p class="muted small">{{ tr('配置引用的代理集与规则集') }}</p>
-      </div>
-      <div v-if="snap.kernel_running" class="head-actions">
+    <LargeTitleHeader :title="tr('资源')" :subtitle="tr('配置引用的代理集与规则集')">
+      <template v-if="snap.kernel_running" #actions>
         <button
           type="button"
           class="btn ghost sm"
@@ -728,25 +723,19 @@ onMounted(() => {
           <Icon v-else name="refresh" :size="15" />
           {{ loading ? tr('刷新中') : tr('刷新') }}
         </button>
-      </div>
-    </header>
+      </template>
+    </LargeTitleHeader>
 
-    <div v-if="snap.kernel_running && providers.length" class="toolbar res-toolbar" data-testid="provider-toolbar">
-      <div class="search provider-search grow">
-        <Icon name="search" :size="16" />
-        <input v-model="query" type="search" :placeholder="tr('筛选代理集与规则集')" data-page-search data-testid="provider-search" />
-        <span
-          v-if="isFiltered"
-          class="toolbar-count search-match-count small mono"
-          data-testid="provider-count"
-          aria-live="polite"
-        >{{ visibleCount }}/{{ providers.length }}</span>
-        <kbd v-if="!compact && !query && !isFiltered" class="search-kbd" aria-hidden="true">/</kbd>
-        <button v-if="query" type="button" class="icon-btn sm" :aria-label="tr('清空筛选')" @click="query = ''">
-          <Icon name="x" :size="14" />
-        </button>
-      </div>
-      <div class="toolbar-options">
+    <PageToolbar
+      v-if="snap.kernel_running && providers.length"
+      v-model="query"
+      class="res-toolbar"
+      data-testid="provider-toolbar"
+      :placeholder="tr('筛选代理集与规则集')"
+      :count="isFiltered ? `${visibleCount}/${providers.length}` : undefined"
+      search-test-id="provider-search"
+    >
+      <template #filters>
         <Segmented
           v-model="providerFilter"
           :options="PROVIDER_FILTER_OPTIONS"
@@ -754,8 +743,9 @@ onMounted(() => {
           :label="tr('资源筛选')"
           data-testid="provider-filter"
         />
+      </template>
+      <template v-if="isFiltered" #actions>
         <button
-          v-if="isFiltered"
           type="button"
           class="btn ghost sm"
           data-testid="reset-provider-filters"
@@ -763,8 +753,8 @@ onMounted(() => {
         >
           {{ tr('重置筛选') }}
         </button>
-      </div>
-    </div>
+      </template>
+    </PageToolbar>
 
     <Skeleton v-if="loading && !providers.length && snap.kernel_running" variant="card" :cards="2" />
 
@@ -889,9 +879,7 @@ onMounted(() => {
               </span>
               <div class="min0 grow">
                 <strong class="ellipsis">
-                  <template v-for="(part, partIdx) in highlightTokens(row.name, query)" :key="partIdx">
-                    <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                  </template>
+                  <HighlightText :text="row.name" :query="query" />
                 </strong>
                 <p class="muted small provider-meta">
                   <span>{{ row.kind === 'proxy' ? tr('{0} 个节点', { 0: row.count }) : tr('{0} 条规则', { 0: row.count.toLocaleString() }) }}</span>
@@ -1238,9 +1226,7 @@ onMounted(() => {
             <li v-for="proxy in detailProxies" :key="proxy.name" class="detail-proxy">
               <span class="grow min0">
                 <strong class="ellipsis">
-                  <template v-for="(part, partIdx) in highlightDetail(proxy.name)" :key="partIdx">
-                    <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                  </template>
+                  <HighlightText :text="proxy.name" :query="detailQuery" />
                 </strong>
                 <span class="node-meta">
                   <span class="node-type">{{ protocolLabel(proxy.node_type) || proxy.node_type }}</span>
@@ -1312,9 +1298,7 @@ onMounted(() => {
               >
                 <span v-if="ruleParts(rule).type" class="rule-type">{{ ruleParts(rule).type }}</span>
                 <span class="ellipsis grow">
-                  <template v-for="(part, partIdx) in highlightDetail(ruleParts(rule).rest)" :key="partIdx">
-                    <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                  </template>
+                  <HighlightText :text="ruleParts(rule).rest" :query="detailQuery" />
                 </span>
                 <button
                   type="button"

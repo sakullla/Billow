@@ -1,11 +1,12 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { useVirtualList } from '../lib/ui/virtual'
 import type { UwpApp } from '../lib/types'
 import EmptyState from './EmptyState.vue'
+import HighlightText from './HighlightText.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -207,9 +208,6 @@ function appChangeState(app: UwpApp): 'add' | 'remove' | null {
   return null
 }
 
-function highlight(text: string) {
-  return highlightTokens(text, query.value)
-}
 
 watch(
   () => props.open,
@@ -349,14 +347,10 @@ watch(
             </span>
             <span class="uwp-info grow min0">
               <span class="uwp-name ellipsis">
-                <template v-for="(part, idx) in highlight(app.display_name)" :key="idx">
-                  <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                </template>
+                <HighlightText :text="app.display_name" :query="query" />
               </span>
               <span class="uwp-family mono muted small ellipsis">
-                <template v-for="(part, idx) in highlight(app.family_name)" :key="idx">
-                  <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                </template>
+                <HighlightText :text="app.family_name" :query="query" />
               </span>
             </span>
             <span v-if="appChangeState(app) === 'add'" class="tag accent sm">{{ tr('待添加') }}</span>

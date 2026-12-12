@@ -4,9 +4,12 @@ import { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref
 import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
+import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import LargeTitleHeader from '../components/LargeTitleHeader.vue'
+import type { MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
+import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import {
@@ -22,7 +25,7 @@ import {
   resolveChain,
   smartDecisionLabel,
 } from '../lib/format'
-import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
@@ -76,7 +79,8 @@ const AGG_CLOSED_SORTS: { id: AggregateSortKey; label: string }[] = [
 
 const TABLE_ROW = 40
 const CARD_ROW = 132
-const CARD_GAP = 8
+/** Phone rows sit flush in one grouped list (hairline separators, no gap). */
+const CARD_GAP = 0
 const AGG_CARD_ROW = 88
 const CONN_FILTERS_OPEN_KEY = 'billow:conn-filters-open'
 
@@ -487,9 +491,6 @@ const newCount = computed(() => {
 
 const queryTokens = computed(() => splitQueryTokens(query.value))
 
-function highlight(value: string) {
-  return highlightTokens(value, query.value)
-}
 
 const rejectedPolicies = new Set(['REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE'])
 
@@ -1117,7 +1118,7 @@ let releaseInspectorLayer: (() => void) | null = null
 function onInspectorGlobalKeydown(event: KeyboardEvent) {
   if (event.defaultPrevented || event.isComposing || overlayDepth() > 0) return
   if (props.compact || selecting.value === null) return
-  if (confirmAll.value || confirmClearClosed.value || ctxMenu.value || moreOpen.value) return
+  if (confirmAll.value || confirmClearClosed.value || ctxMenu.value) return
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -1896,7 +1897,6 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
   return formatBidirectionalSpeed(r.down, r.up)
 }
 
-const moreOpen = ref(false)
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
   if (!props.compact && connCols.customized.value) {
@@ -1942,24 +1942,19 @@ const moreItems = computed<MenuItem[]>(() => {
 })
 
 function onMore(item: MenuItem) {
-  moreOpen.value = false
   if (item.id === 'reset-cols') connCols.resetAll()
   else if (item.id === 'clear-closed') confirmClearClosed.value = true
   else if (item.id === 'disconnect-all') askCloseAll()
 }
 
-watch([() => snap.value.connected, tab], () => {
-  moreOpen.value = false
-})
 </script>
 
 <template>
   <div class="page connections">
-    <header class="page-head">
-      <div>
-        <h1>{{ tr('连接') }}</h1>
-        <!-- Each fact wraps as a unit with its trailing separator, so no line starts with a stray dot. -->
-        <p class="muted small mono meta-line" data-testid="connection-summary">
+    <LargeTitleHeader :title="tr('连接')">
+      <!-- Each fact wraps as a unit with its trailing separator, so no line starts with a stray dot. -->
+      <template #subtitle>
+        <span class="mono meta-line" data-testid="connection-summary">
           <span v-if="!snap.connected">{{ tr('未连接') }}</span>
           <template v-else-if="tab === 'closed'">
             <span>{{ tr('已记录') }} {{ closedRows.length }} {{ tr('条已关闭连接') }}</span>
@@ -1974,39 +1969,22 @@ watch([() => snap.value.connected, tab], () => {
             <span :title="tr('本次累计下载')"><Icon name="down" :size="11" />{{ formatBytes(displayDown) }}</span>
             <span :title="tr('本次累计上传')"><Icon name="up" :size="11" />{{ formatBytes(displayUp) }}</span>
           </template>
-        </p>
-      </div>
-      <!-- Nothing to pause or close while disconnected; the empty state owns the next step. -->
-      <div v-if="snap.connected" class="head-actions">
+        </span>
+      </template>
+      <!-- Nothing to pause while disconnected; the empty state owns the next step. -->
+      <template v-if="snap.connected && tab === 'active'" #actions>
         <button
-          v-if="tab === 'active'"
           type="button"
           class="btn ghost sm"
           :class="{ active: paused }"
-          :disabled="!snap.connected"
           :aria-pressed="paused"
           data-testid="pause-connections"
           @click="togglePause"
         >
           <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
         </button>
-        <div v-if="moreItems.length" class="menu-anchor">
-          <button
-            type="button"
-            class="icon-btn menu-trigger"
-            :aria-label="tr('更多操作')"
-            :title="tr('更多操作')"
-            aria-haspopup="menu"
-            :aria-expanded="moreOpen"
-            data-testid="connections-more-trigger"
-            @click="moreOpen = !moreOpen"
-          >
-            <Icon name="more" />
-          </button>
-          <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
-        </div>
-      </div>
-    </header>
+      </template>
+    </LargeTitleHeader>
 
     <details v-if="snap.smart_events.length" class="card smart-events-card small" data-testid="smart-route-events">
       <summary class="smart-events-summary">
@@ -2024,99 +2002,94 @@ watch([() => snap.value.connected, tab], () => {
       </ul>
     </details>
 
-    <div v-if="showToolbar" class="toolbar conn-toolbar" :class="{ 'is-compact': compact }" data-testid="connection-toolbar">
-      <Segmented
-        :model-value="tab"
-        :options="tabOptions"
-        size="sm"
-        :label="tr('连接范围')"
-        data-testid="connection-tab"
-        @update:model-value="setTab"
-      />
-      <Segmented
-        v-model="viewMode"
-        :options="viewModeOptions"
-        size="sm"
-        :label="tr('查看方式')"
-        data-testid="connection-view-mode"
-      />
-      <div class="search grow">
-        <Icon name="search" :size="16" />
-        <input v-model="query" type="search" :placeholder="tr('按主机、进程、规则或节点筛选')" data-testid="connection-search" data-page-search />
-        <span
-          v-if="isFiltered"
-          class="toolbar-count search-match-count small mono"
-          data-testid="connection-match-count"
-          aria-live="polite"
-        >{{ rows.length }}/{{ sourceRows.length }}</span>
-        <kbd v-if="!compact && !query && !isFiltered" class="search-kbd" aria-hidden="true">/</kbd>
+    <PageToolbar
+      v-if="snap.connected"
+      v-model="query"
+      class="conn-toolbar"
+      :class="{ 'is-compact': compact }"
+      data-testid="connection-toolbar"
+      :placeholder="tr('按主机、进程、规则或节点筛选')"
+      :count="isFiltered ? `${rows.length}/${sourceRows.length}` : undefined"
+      :menu-items="moreItems"
+      :menu-label="tr('更多操作')"
+      search-test-id="connection-search"
+      @select="onMore"
+    >
+      <template v-if="showToolbar" #filters>
+        <Segmented
+          :model-value="tab"
+          :options="tabOptions"
+          size="sm"
+          :label="tr('连接范围')"
+          data-testid="connection-tab"
+          @update:model-value="setTab"
+        />
+        <Segmented
+          v-model="viewMode"
+          :options="viewModeOptions"
+          size="sm"
+          :label="tr('查看方式')"
+          data-testid="connection-view-mode"
+        />
+        <Segmented
+          v-model="routeFilter"
+          class="conn-route-filter"
+          :options="routeOptions"
+          size="sm"
+          :label="tr('出站分流筛选')"
+          data-testid="connection-route-filter"
+        />
         <button
-          v-if="query"
+          v-if="hasAvailableQuickFilters"
           type="button"
-          class="icon-btn sm"
-          :aria-label="tr('清空筛选')"
-          data-testid="clear-connection-search"
-          @click="query = ''"
+          class="btn ghost sm tool-btn filter-drawer-toggle conn-filter-toggle"
+          :class="{ active: filtersOpen || hasQuickFilter }"
+          :aria-expanded="filtersOpen"
+          :aria-pressed="filtersOpen"
+          aria-controls="conn-filter-drawer"
+          :aria-label="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
+          :title="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
+          data-testid="toggle-conn-filters"
+          @click="toggleFiltersDrawer"
         >
-          <Icon name="x" :size="14" />
+          <Icon name="filter" :size="14" />
+          <span class="filter-toggle-label">{{ tr('筛选') }}</span>
+          <span v-if="quickFilterCount" class="proxy-quick-count mono" data-testid="conn-quick-filter-badge">{{ quickFilterCount }}</span>
         </button>
-      </div>
-      <Segmented
-        v-model="routeFilter"
-        class="conn-route-filter"
-        :options="routeOptions"
-        size="sm"
-        :label="tr('出站分流筛选')"
-        data-testid="connection-route-filter"
-      />
-      <button
-        v-if="hasAvailableQuickFilters"
-        type="button"
-        class="btn ghost sm tool-btn filter-drawer-toggle conn-filter-toggle"
-        :class="{ active: filtersOpen || hasQuickFilter }"
-        :aria-expanded="filtersOpen"
-        :aria-pressed="filtersOpen"
-        aria-controls="conn-filter-drawer"
-        :aria-label="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
-        :title="filtersOpen ? tr('收起快捷筛选') : tr('展开快捷筛选')"
-        data-testid="toggle-conn-filters"
-        @click="toggleFiltersDrawer"
-      >
-        <Icon name="filter" :size="14" />
-        <span class="filter-toggle-label">{{ tr('筛选') }}</span>
-        <span v-if="quickFilterCount" class="proxy-quick-count mono" data-testid="conn-quick-filter-badge">{{ quickFilterCount }}</span>
-      </button>
-      <button
-        v-if="isFiltered"
-        type="button"
-        class="btn ghost sm"
-        data-testid="reset-connection-toolbar"
-        @click="resetFilters"
-      > {{ tr('重置') }} </button>
-      <!-- The desktop table sorts from its column headers; phone cards have none, so they keep the switch. -->
-      <SelectField
-        v-if="compact && viewMode === 'details'"
-        :model-value="sortKey"
-        :options="sortOptions"
-        sheet
-        size="sm"
-        :label="tr('排序方式')"
-        class="conn-sort"
-        data-testid="connection-sort"
-        @update:model-value="(key) => setSort(key as SortKey)"
-      />
-      <SelectField
-        v-else-if="compact"
-        :model-value="aggSortKey"
-        :options="aggSortOptions"
-        sheet
-        size="sm"
-        :label="tr('排序方式')"
-        class="conn-sort"
-        data-testid="connection-agg-sort"
-        @update:model-value="(key) => setAggSort(key as AggregateSortKey)"
-      />
-    </div>
+        <!-- The desktop table sorts from its column headers; phone cards have none, so they keep the switch. -->
+        <SelectField
+          v-if="compact && viewMode === 'details'"
+          :model-value="sortKey"
+          :options="sortOptions"
+          sheet
+          size="sm"
+          :label="tr('排序方式')"
+          class="conn-sort"
+          data-testid="connection-sort"
+          @update:model-value="(key) => setSort(key as SortKey)"
+        />
+        <SelectField
+          v-else-if="compact"
+          :model-value="aggSortKey"
+          :options="aggSortOptions"
+          sheet
+          size="sm"
+          :label="tr('排序方式')"
+          class="conn-sort"
+          data-testid="connection-agg-sort"
+          @update:model-value="(key) => setAggSort(key as AggregateSortKey)"
+        />
+      </template>
+      <template v-if="isFiltered" #actions>
+        <button
+          v-if="isFiltered"
+          type="button"
+          class="btn ghost sm"
+          data-testid="reset-connection-toolbar"
+          @click="resetFilters"
+        > {{ tr('重置') }} </button>
+      </template>
+    </PageToolbar>
 
     <div
       v-if="showToolbar && filtersOpen && hasAvailableQuickFilters"
@@ -2649,26 +2622,20 @@ watch([() => snap.value.connected, tab], () => {
               <div class="cell-host">
                 <span class="net" :class="row.network">{{ row.network.toUpperCase() || 'TCP' }}</span>
                 <span class="ellipsis" :title="row.host || row.destination">
-                  <template v-for="(part, partIdx) in highlight(row.host || row.destination)" :key="partIdx">
-                    <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                  </template>
+                  <HighlightText :text="row.host || row.destination" :query="query" />
                 </span>
               </div>
             </td>
             <td class="muted ellipsis col-process" :title="row.process || undefined">
               <template v-if="row.process">
-                <template v-for="(part, partIdx) in highlight(row.process)" :key="partIdx">
-                  <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                </template>
+                <HighlightText :text="row.process" :query="query" />
               </template>
               <template v-else>—</template>
             </td>
             <td class="ellipsis" :title="row.rule_payload ? `${row.rule} ${row.rule_payload}` : row.rule">
               <span class="muted">
-                <template v-for="(part, partIdx) in highlight(row.rule)" :key="partIdx">
-                  <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                </template>
-              </span><span v-if="row.rule_payload" class="rule-payload-inline"><template v-for="(part, partIdx) in highlight(row.rule_payload)" :key="partIdx"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template></span>
+                <HighlightText :text="row.rule" :query="query" />
+              </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="row.rule_payload" :query="query" /></span>
             </td>
             <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold /></td>
             <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
@@ -2729,21 +2696,10 @@ watch([() => snap.value.connected, tab], () => {
           <div class="conn-top">
             <span class="net" :class="row.network">{{ row.network.toUpperCase() || 'TCP' }}</span>
             <strong class="ellipsis grow">
-              <template v-for="(part, partIdx) in highlight(row.host || row.destination)" :key="partIdx">
-                <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-              </template>
+              <HighlightText :text="row.host || row.destination" :query="query" />
             </strong>
             <span v-if="tab === 'closed'" class="mono small muted">{{ closedTimeText(row) }}</span>
             <template v-else>
-              <span class="mono small conn-speed-inline" :title="speedDisplay(row).title">
-                <span v-if="speedDisplay(row).idle" class="muted">—</span>
-                <span v-else-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
-                  <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-                  <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-                </span>
-                <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
-                <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
-              </span>
               <button
                 type="button"
                 class="icon-btn sm conn-close"
@@ -2767,26 +2723,32 @@ watch([() => snap.value.connected, tab], () => {
               <Icon name="more" :size="15" />
             </button>
           </div>
-          <div v-if="row.rule" class="conn-meta conn-card-rule small" data-testid="connection-card-rule">
-            <span class="tag sm conn-rule-kind">
-              <template v-for="(part, partIdx) in highlight(row.rule)" :key="partIdx">
-                <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-              </template>
+          <div v-if="row.rule || tab !== 'closed'" class="conn-meta conn-card-rule small" data-testid="connection-card-rule">
+            <span v-if="row.rule" class="tag sm conn-rule-kind">
+              <HighlightText :text="row.rule" :query="query" />
             </span>
             <span v-if="row.rule_payload" class="ellipsis mono muted conn-rule-payload" :title="row.rule_payload">
-              <template v-for="(part, partIdx) in highlight(row.rule_payload)" :key="partIdx">
-                <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-              </template>
+              <HighlightText :text="row.rule_payload" :query="query" />
+            </span>
+            <span class="grow" />
+            <span v-if="tab !== 'closed'" class="mono conn-speed-inline" :title="speedDisplay(row).title">
+              <span v-if="speedDisplay(row).idle" class="muted">—</span>
+              <span v-else-if="speedDisplay(row).hasDown && speedDisplay(row).hasUp" class="conn-speed-dual-inline" data-testid="conn-speed-dual">
+                <span class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+                <span class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
+              </span>
+              <span v-else-if="speedDisplay(row).hasDown" class="conn-rate-down">↓{{ speedDisplay(row).downText }}</span>
+              <span v-else class="conn-rate-up">↑{{ speedDisplay(row).upText }}</span>
             </span>
           </div>
           <div class="conn-meta small muted">
             <ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold />
-            <span v-if="row.process" class="ellipsis conn-process">{{ row.process }}</span>
           </div>
           <div class="conn-meta small muted" data-testid="connection-traffic">
             <span class="mono">↓{{ formatBytes(row.download) }}</span>
             <span class="mono">↑{{ formatBytes(row.upload) }}</span>
             <span class="grow" />
+            <span v-if="row.process" class="ellipsis conn-process">{{ row.process }}</span>
             <span>{{ rowDuration(row) }}</span>
           </div>
         </li>
@@ -3021,9 +2983,6 @@ watch([() => snap.value.connected, tab], () => {
   min-width: 0;
   max-width: 100%;
 }
-.conn-toolbar.is-compact .conn-route-filter {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
 .conn-toolbar.is-compact :deep(.segmented) {
   min-width: 0;
   max-width: 100%;
@@ -3032,8 +2991,34 @@ watch([() => snap.value.connected, tab], () => {
   min-width: 0;
   padding-inline: 6px;
 }
+/* Phones: rows of one inset grouped list instead of separate cards. */
+.conn-list-scroll {
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.conn-list {
+  gap: 0;
+}
+.conn-list .conn {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  padding: 10px 16px;
+}
+.conn-list .conn-meta > .mono,
+.conn-list .conn-speed-inline {
+  flex: none;
+  white-space: nowrap;
+}
+.conn-list .conn-process {
+  min-width: 0;
+}
+.conn-list .conn + .conn {
+  box-shadow: inset 0 0.5px 0 var(--separator);
+}
 .conn-list .conn:not(.conn-agg-card) {
-  min-height: 112px;
+  min-height: 96px;
   height: auto;
   overflow: visible;
 }
@@ -3046,7 +3031,8 @@ watch([() => snap.value.connected, tab], () => {
 }
 .conn-list .conn.conn-agg-card {
   cursor: pointer;
-  min-height: 80px;
+  /* Fixed-height virtual rows: AGG_CARD_ROW with no gap between grouped rows. */
+  min-height: 88px;
   height: auto;
   overflow: visible;
 }

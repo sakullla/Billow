@@ -1,6 +1,7 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
+import HighlightText from './HighlightText.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -12,7 +13,6 @@ import {
   type OverviewSource,
   type OverviewTarget,
 } from '../lib/configOverview'
-import { highlightTokens } from '../lib/search'
 import { rememberConfigTab, useStore, type ConfigViewTab } from '../lib/store'
 import type { ConfigOverview } from '../lib/types'
 
@@ -227,13 +227,11 @@ const yamlFindHint = computed(() => {
                 @click="row.to && follow(row.to)"
               >
                 <dt :title="row.path">
-                  <template v-for="(part, idx) in highlightTokens(row.label, query)" :key="idx">
-                    <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                  </template>
+                  <HighlightText :text="row.label" :query="query" />
                 </dt>
                 <dd>
                   <span class="cfg-value" :class="{ muted: row.source === 'default' }" :title="row.title">
-                    <template v-if="row.source === 'default'">{{ tr('默认 ·') }} </template><template v-for="(part, idx) in highlightTokens(row.value, query)" :key="idx"><mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template></template>
+                    <template v-if="row.source === 'default'">{{ tr('默认 ·') }} </template><HighlightText :text="row.value" :query="query" />
                   </span>
                   <span v-if="row.source === 'billow'" class="tag accent sm" :title="sourceTitle(row)">Billow</span>
                   <span v-else-if="row.source === 'override'" class="tag sm" :title="sourceTitle(row)">{{ tr('覆写') }}</span>

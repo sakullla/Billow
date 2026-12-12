@@ -3,8 +3,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
-import Menu, { type MenuItem } from '../components/Menu.vue'
+import LargeTitleHeader from '../components/LargeTitleHeader.vue'
+import type { MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
+import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import { useStore } from '../lib/store'
 import type { AppMode, InstalledApp } from '../lib/types'
@@ -146,7 +148,6 @@ const systemCount = computed(() => snap.value.installed.filter((app) => app.syst
 
 // ── Bulk actions ──
 type BulkKind = 'all' | 'invert' | 'clear'
-const menuOpen = ref(false)
 const bulkConfirm = ref<BulkKind | null>(null)
 const menuItems = computed<MenuItem[]>(() => [
   { id: 'all', label: needle.value ? tr('全选搜索结果') : tr('全选'), icon: 'check', disabled: !visible.value.length },
@@ -190,7 +191,6 @@ function applyBulkAction(kind: BulkKind) {
 }
 
 async function onMenu(item: MenuItem) {
-  menuOpen.value = false
   if (item.id === 'all' || item.id === 'invert' || item.id === 'clear') {
     bulkConfirm.value = item.id
     return
@@ -318,54 +318,55 @@ watch(
 
 <template>
   <div class="page apps">
-    <header class="page-head">
-      <div>
-        <h1>{{ tr('应用访问控制') }}</h1>
-        <p class="muted small" aria-live="polite" data-testid="apps-summary">{{ summary }}</p>
-      </div>
-      <span v-if="saving !== 'idle'" class="muted small apps-saving" aria-live="polite" data-testid="apps-saving">
-        <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
-        <Icon v-else name="check" :size="13" />
-        {{ saving === 'pending' ? (snap.vpn ? tr('正在应用') : tr('正在保存')) : tr('已保存') }}
-      </span>
-    </header>
+    <LargeTitleHeader :title="tr('应用访问控制')">
+      <template #subtitle>
+        <span aria-live="polite" data-testid="apps-summary">{{ summary }}</span>
+      </template>
+      <template v-if="saving !== 'idle'" #actions>
+        <span class="muted small apps-saving" aria-live="polite" data-testid="apps-saving">
+          <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
+          <Icon v-else name="check" :size="13" />
+          {{ saving === 'pending' ? (snap.vpn ? tr('正在应用') : tr('正在保存')) : tr('已保存') }}
+        </span>
+      </template>
+    </LargeTitleHeader>
 
     <section class="card apps-mode">
       <Segmented :model-value="mode" :options="MODES" :label="tr('访问控制模式')" data-testid="apps-mode" @update:model-value="setMode" />
       <p class="muted small">{{ hint }}{{ snap.vpn ? tr('；修改后 VPN 会短暂重连') : '' }}</p>
     </section>
 
-    <div class="toolbar apps-toolbar">
-      <div class="search grow">
-        <Icon name="search" :size="16" />
-        <input v-model="query" type="search" :placeholder="tr('搜索应用或包名')" data-page-search data-testid="apps-search" />
-        <button v-if="query" type="button" class="icon-btn sm" :aria-label="tr('清空搜索')" @click="query = ''"><Icon name="x" :size="14" /></button>
-      </div>
-      <button
-        v-if="selected.size > 0 || onlySelected"
-        type="button"
-        class="chip-btn"
-        :class="{ active: onlySelected }"
-        :aria-pressed="onlySelected"
-        data-testid="apps-selected-filter"
-        @click="onlySelected = !onlySelected"
-      > {{ tr('已选') }} {{ selected.size }} </button>
-      <button
-        v-if="systemCount"
-        type="button"
-        class="chip-btn"
-        :class="{ active: showSystem }"
-        :aria-pressed="showSystem"
-        data-testid="apps-system"
-        @click="showSystem = !showSystem"
-      > {{ tr('系统应用') }} </button>
-      <div class="menu-anchor">
-        <button type="button" class="icon-btn options-btn" :aria-label="tr('批量操作')" aria-haspopup="menu" :aria-expanded="menuOpen" data-testid="apps-menu" @click="menuOpen = !menuOpen">
-          <Icon name="more" />
-        </button>
-        <Menu :open="menuOpen" :items="menuItems" :label="tr('批量操作')" @select="onMenu" @close="menuOpen = false" />
-      </div>
-    </div>
+    <PageToolbar
+      v-model="query"
+      class="apps-toolbar"
+      :placeholder="tr('搜索应用或包名')"
+      :count="needle ? `${visible.length}/${snap.installed.length}` : undefined"
+      :menu-items="menuItems"
+      :menu-label="tr('批量操作')"
+      search-test-id="apps-search"
+      @select="onMenu"
+    >
+      <template v-if="selected.size > 0 || onlySelected || systemCount" #filters>
+        <button
+          v-if="selected.size > 0 || onlySelected"
+          type="button"
+          class="chip-btn"
+          :class="{ active: onlySelected }"
+          :aria-pressed="onlySelected"
+          data-testid="apps-selected-filter"
+          @click="onlySelected = !onlySelected"
+        > {{ tr('已选') }} {{ selected.size }} </button>
+        <button
+          v-if="systemCount"
+          type="button"
+          class="chip-btn"
+          :class="{ active: showSystem }"
+          :aria-pressed="showSystem"
+          data-testid="apps-system"
+          @click="showSystem = !showSystem"
+        > {{ tr('系统应用') }} </button>
+      </template>
+    </PageToolbar>
 
     <EmptyState
       v-if="!snap.installed.length"
@@ -449,18 +450,8 @@ watch(
   margin-left: 0;
 }
 
-:global(.compact .apps-toolbar) {
-  flex-wrap: wrap;
-  row-gap: 8px;
-}
-
-:global(.compact .apps-toolbar .search) {
-  flex: 1 1 180px;
-}
-
-:global(.apps-toolbar .chip-btn),
-:global(.apps-toolbar .icon-btn) {
-  height: 38px;
+:global(.apps-toolbar .chip-btn) {
+  height: 36px;
 }
 
 :global(.app-row:hover) {
