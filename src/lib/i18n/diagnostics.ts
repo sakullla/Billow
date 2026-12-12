@@ -29,8 +29,10 @@ export const PROBE_STATUS_LABELS: Labels = {
 export const PROBE_REASON_LABELS: Labels = {
   unsupported_region: () => tr('该地区不提供服务'),
   vpn_blocked: () => tr('服务识别出代理或 VPN'),
+  web_only: bilingual('仅网页版可用', 'Web only'),
   originals_only: () => tr('仅能观看自制内容'),
   blocked: () => tr('访问被拒绝'),
+  challenge_required: bilingual('需要人机验证', 'Verification required'),
   timeout: () => tr('请求超时'),
   cancelled: () => tr('已取消'),
   no_response: () => tr('没有响应'),

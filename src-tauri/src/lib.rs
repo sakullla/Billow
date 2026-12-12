@@ -414,6 +414,258 @@ fn load_state(app: &AppHandle) -> ShellState {
     }
 }
 
+/// 3-stop `--brand-tile` light/dark gradient colors mirrored from
+/// `src/styles/tokens.css` and `src/styles/palettes.css` (`0%`, `54%`, `100%`).
+fn palette_tile_stops(palette: &str, dark: bool) -> [[f32; 3]; 3] {
+    match (palette, dark) {
+        ("sapphire", false) => [[74.0, 120.0, 209.0], [53.0, 100.0, 192.0], [41.0, 80.0, 157.0]],
+        ("sapphire", true) => [[115.0, 156.0, 218.0], [74.0, 119.0, 190.0], [50.0, 87.0, 150.0]],
+        ("indigo", false) => [[112.0, 117.0, 199.0], [87.0, 92.0, 179.0], [67.0, 72.0, 146.0]],
+        ("indigo", true) => [[144.0, 150.0, 210.0], [105.0, 111.0, 187.0], [76.0, 82.0, 154.0]],
+        ("terracotta", false) => [[185.0, 110.0, 77.0], [162.0, 89.0, 58.0], [130.0, 69.0, 42.0]],
+        ("terracotta", true) => [[207.0, 142.0, 111.0], [170.0, 103.0, 72.0], [130.0, 73.0, 47.0]],
+        ("berry", false) => [[184.0, 85.0, 123.0], [158.0, 64.0, 101.0], [126.0, 47.0, 78.0]],
+        ("berry", true) => [[205.0, 134.0, 162.0], [167.0, 90.0, 121.0], [126.0, 60.0, 87.0]],
+        ("graphite", false) => [[71.0, 73.0, 82.0], [47.0, 49.0, 55.0], [31.0, 32.0, 36.0]],
+        ("graphite", true) => [[82.0, 84.0, 92.0], [50.0, 52.0, 58.0], [32.0, 33.0, 38.0]],
+        (_, false) => [[49.0, 140.0, 132.0], [36.0, 117.0, 111.0], [26.0, 89.0, 83.0]],
+        (_, true) => [[84.0, 174.0, 165.0], [47.0, 130.0, 122.0], [31.0, 94.0, 88.0]],
+    }
+}
+
+fn eval_tile_gradient(stops: [[f32; 3]; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    let (a, b, u) = if t <= 0.54 {
+        (stops[0], stops[1], t / 0.54)
+    } else {
+        (stops[1], stops[2], (t - 0.54) / 0.46)
+    };
+    [
+        a[0] + (b[0] - a[0]) * u,
+        a[1] + (b[1] - a[1]) * u,
+        a[2] + (b[2] - a[2]) * u,
+    ]
+}
+
+/// Retint the bundled Billow RGBA icon to match the active palette's 145°
+/// 3-stop `--brand-tile` gradient while preserving the white wave glyph, soft
+/// drop shadow, and transparent rounded corners.
+pub(crate) fn render_palette_icon_rgba(
+    base_rgba: &[u8],
+    width: u32,
+    height: u32,
+    palette: &str,
+    dark: bool,
+) -> Vec<u8> {
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if width == 0 || height == 0 || base_rgba.len() < expected {
+        return base_rgba.to_vec();
+    }
+    let stops = palette_tile_stops(palette, dark);
+    let denom_x = width.saturating_sub(1).max(1) as f32;
+    let denom_y = height.saturating_sub(1).max(1) as f32;
+    let mut out = vec![0u8; expected];
+    for y in 0..height {
+        let ny = (y as f32 / denom_y) - 0.5;
+        for x in 0..width {
+            let offset = ((y as usize) * (width as usize) + (x as usize)) * 4;
+            let r = base_rgba[offset];
+            let g = base_rgba[offset + 1];
+            let b = base_rgba[offset + 2];
+            let a = base_rgba[offset + 3];
+            if a == 0 {
+                continue;
+            }
+            let nx = (x as f32 / denom_x) - 0.5;
+            let t = (0.5 + nx * 0.5736 + ny * 0.8192).clamp(0.0, 1.0);
+            let p_chroma = (f32::from(b) - f32::from(r.min(g))).max(0.0);
+            if a < 180 && b < 180 && p_chroma < 70.0 {
+                out[offset] = 15;
+                out[offset + 1] = 23;
+                out[offset + 2] = 42;
+                out[offset + 3] = ((f32::from(a)) * 0.72).round().clamp(0.0, 255.0) as u8;
+            } else {
+                let s_chroma = 104.0 + (148.0 - 104.0) * t;
+                let raw_cov = 1.0 - (p_chroma / s_chroma);
+                let luma = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+                let w_cov = if raw_cov <= 0.06 || luma < 155.0 {
+                    0.0
+                } else {
+                    ((raw_cov - 0.06) / 0.94).clamp(0.0, 1.0)
+                };
+                let grad = eval_tile_gradient(stops, t);
+                out[offset] = (grad[0] + (255.0 - grad[0]) * w_cov).round().clamp(0.0, 255.0) as u8;
+                out[offset + 1] = (grad[1] + (255.0 - grad[1]) * w_cov).round().clamp(0.0, 255.0) as u8;
+                out[offset + 2] = (grad[2] + (255.0 - grad[2]) * w_cov).round().clamp(0.0, 255.0) as u8;
+                out[offset + 3] = a;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(desktop)]
+fn decode_bundled_icon_256() -> Option<&'static (Vec<u8>, u32, u32)> {
+    static ICON: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png")).ok()?;
+        Some((img.rgba().to_vec(), img.width(), img.height()))
+    })
+    .as_ref()
+}
+
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn decode_bundled_icon_32() -> Option<&'static (Vec<u8>, u32, u32)> {
+    static ICON: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let img = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")).ok()?;
+        Some((img.rgba().to_vec(), img.width(), img.height()))
+    })
+    .as_ref()
+}
+
+#[cfg(desktop)]
+fn is_dark_theme(app: &AppHandle, theme: &str) -> bool {
+    match theme {
+        "dark" => true,
+        "light" => false,
+        _ => app
+            .get_webview_window("main")
+            .and_then(|w| w.theme().ok())
+            == Some(tauri::Theme::Dark),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn set_macos_dock_icon(app: &AppHandle, rgba: Vec<u8>, width: u32, height: u32) {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ObjCSize {
+        width: f64,
+        height: f64,
+    }
+    // SAFETY: `ObjCSize` has the exact layout and encoding of macOS 64-bit `CGSize`/`NSSize`.
+    unsafe impl objc2::Encode for ObjCSize {
+        const ENCODING: objc2::Encoding =
+            objc2::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    let _ = app.run_on_main_thread(move || {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        use objc2_foundation::NSString;
+
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if width == 0 || height == 0 || rgba.len() < expected {
+            return;
+        }
+        let Some(rep_cls) = AnyClass::get(c"NSBitmapImageRep") else { return };
+        let Some(img_cls) = AnyClass::get(c"NSImage") else { return };
+        let Some(app_cls) = AnyClass::get(c"NSApplication") else { return };
+        let color_space = NSString::from_str("NSCalibratedRGBColorSpace");
+
+        // SAFETY: Runs on the main thread; every ObjC object is checked for null
+        // and explicitly released after AppKit retains it.
+        unsafe {
+            let rep_alloc: *mut AnyObject = msg_send![rep_cls, alloc];
+            if rep_alloc.is_null() {
+                return;
+            }
+            let rep: *mut AnyObject = msg_send![
+                rep_alloc,
+                initWithBitmapDataPlanes: std::ptr::null_mut::<*mut u8>(),
+                pixelsWide: width as isize,
+                pixelsHigh: height as isize,
+                bitsPerSample: 8isize,
+                samplesPerPixel: 4isize,
+                hasAlpha: Bool::YES,
+                isPlanar: Bool::NO,
+                colorSpaceName: &*color_space,
+                bytesPerRow: (width as isize) * 4,
+                bitsPerPixel: 32isize
+            ];
+            if rep.is_null() {
+                return;
+            }
+            let bitmap_data: *mut u8 = msg_send![rep, bitmapData];
+            if !bitmap_data.is_null() {
+                let dst_slice = std::slice::from_raw_parts_mut(bitmap_data, expected);
+                for (dst, src) in dst_slice.chunks_exact_mut(4).zip(rgba[..expected].chunks_exact(4)) {
+                    let a = u16::from(src[3]);
+                    dst[0] = ((u16::from(src[0]) * a + 127) / 255) as u8;
+                    dst[1] = ((u16::from(src[1]) * a + 127) / 255) as u8;
+                    dst[2] = ((u16::from(src[2]) * a + 127) / 255) as u8;
+                    dst[3] = src[3];
+                }
+            }
+            let img_alloc: *mut AnyObject = msg_send![img_cls, alloc];
+            if img_alloc.is_null() {
+                let _: () = msg_send![rep, release];
+                return;
+            }
+            let size = ObjCSize { width: f64::from(width), height: f64::from(height) };
+            let img: *mut AnyObject = msg_send![img_alloc, initWithSize: size];
+            if img.is_null() {
+                let _: () = msg_send![rep, release];
+                return;
+            }
+            let _: () = msg_send![img, addRepresentation: rep];
+            let ns_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if !ns_app.is_null() {
+                let _: () = msg_send![ns_app, setApplicationIconImage: img];
+            }
+            let _: () = msg_send![img, release];
+            let _: () = msg_send![rep, release];
+        }
+    });
+}
+
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn palette_tray_icon(
+    state: tray::TrayVisualState,
+    palette: &str,
+    dark: bool,
+) -> Option<tauri::image::Image<'static>> {
+    let (base, w, h) = decode_bundled_icon_32()?;
+    let tinted = render_palette_icon_rgba(base, *w, *h, palette, dark);
+    let rgba = tray::render_tray_rgba(&tinted, *w, *h, state, false);
+    Some(tauri::image::Image::new_owned(rgba, *w, *h))
+}
+
+#[cfg(desktop)]
+fn apply_native_palette(app: &AppHandle, palette: &str, theme: &str) {
+    let dark = is_dark_theme(app, theme);
+    if let Some((base, w, h)) = decode_bundled_icon_256() {
+        let rgba = render_palette_icon_rgba(base, *w, *h, palette, dark);
+        #[cfg(target_os = "macos")]
+        set_macos_dock_icon(app, rgba, *w, *h);
+        #[cfg(not(target_os = "macos"))]
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.set_icon(tauri::image::Image::new_owned(rgba, *w, *h));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(tray) = app.tray_by_id("billow") {
+        let mut last = LAST_TRAY_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = last
+            .as_ref()
+            .map(|(state, _, _)| *state)
+            .unwrap_or(tray::TrayVisualState::Disconnected);
+        let next_key = (state, palette.to_string(), dark);
+        if last.as_ref() != Some(&next_key) {
+            if let Some(icon) = palette_tray_icon(state, palette, dark) {
+                let _ = tray.set_icon(Some(icon));
+                *last = Some(next_key);
+            }
+        }
+    }
+}
+
+#[cfg(not(desktop))]
+fn apply_native_palette(_app: &AppHandle, _palette: &str, _theme: &str) {}
+
 #[cfg(desktop)]
 fn apply_native_theme(app: &AppHandle, theme: &str) {
     let Some(window) = app.get_webview_window("main") else {
@@ -450,6 +702,7 @@ fn restore_window(app: &AppHandle, state: &ShellState) {
         }
     }
     apply_native_theme(app, &state.theme);
+    apply_native_palette(app, &state.palette, &state.theme);
 }
 
 #[cfg(not(desktop))]
@@ -1063,6 +1316,7 @@ fn set_theme(app: AppHandle, theme: String) -> ShellInfo {
         (state.clone(), changed)
     };
     apply_native_theme(&app, &resolved);
+    apply_native_palette(&app, &state.palette, &state.theme);
     if changed {
         notify_sync_local_change(&app);
     }
@@ -1080,6 +1334,7 @@ fn set_palette(app: AppHandle, palette: String) -> ShellInfo {
         persist(&app, &state);
         (state.clone(), changed)
     };
+    apply_native_palette(&app, &state.palette, &state.theme);
     if changed {
         notify_sync_local_change(&app);
     }
@@ -3753,6 +4008,7 @@ fn restore_backup_text(
     hotkeys::prepare(&app);
     i18n::apply_preference(&shell_after.language);
     apply_native_theme(&app, &shell_after.theme);
+    apply_native_palette(&app, &shell_after.palette, &shell_after.theme);
     #[cfg(target_os = "android")]
     if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
         if shell_after.wifi_scene.enabled {
@@ -5120,12 +5376,12 @@ fn build_main_window_config(
 /// overlay traffic lights instead of duplicating native titlebar controls (#3).
 #[cfg(desktop)]
 fn create_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
-    let (width, height, theme) = {
+    let (width, height, theme, palette) = {
         let store = app.state::<Store>();
         let state = lock(&store.state);
         let (width, height) = shell::usable_window_size(state.width, state.height)
             .unwrap_or((shell::DEFAULT_WIDTH, shell::DEFAULT_HEIGHT));
-        (width, height, state.theme.clone())
+        (width, height, state.theme.clone(), state.palette.clone())
     };
     let cfg = build_main_window_config(&app.config().app.windows, width, height, std::env::consts::OS);
     let builder = match tauri::WebviewWindowBuilder::from_config(app, &cfg) {
@@ -5160,6 +5416,7 @@ fn create_main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
                 let _ = window.set_icon(icon.clone());
             }
             apply_native_theme(app, &theme);
+            apply_native_palette(app, &palette, &theme);
             Some(window)
         }
         Err(err) => {
@@ -5621,8 +5878,11 @@ fn tray_menu(app: &AppHandle, snapshot: &ProfileSnapshot) -> tauri::Result<tauri
     tauri::menu::Menu::with_items(app, &refs)
 }
 
-#[cfg(desktop)]
+#[cfg(target_os = "macos")]
 static LAST_TRAY_STATE: Mutex<Option<tray::TrayVisualState>> = Mutex::new(None);
+
+#[cfg(all(desktop, not(target_os = "macos")))]
+static LAST_TRAY_STATE: Mutex<Option<(tray::TrayVisualState, String, bool)>> = Mutex::new(None);
 
 #[cfg(desktop)]
 static TRAY_CONNECTED: AtomicBool = AtomicBool::new(false);
@@ -5887,20 +6147,42 @@ fn refresh_tray(app: &AppHandle, snapshot: &ProfileSnapshot) {
     }
     let _ = tray.set_tooltip(Some(tray::tooltip(snapshot, i18n::locale())));
     let next_state = tray::TrayVisualState::from_snapshot(snapshot);
-    let mut last = LAST_TRAY_STATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *last != Some(next_state) {
-        if let Some(icon) = tray::tray_icon_for_state(next_state) {
-            let _ = tray.set_icon(Some(icon));
+    #[cfg(target_os = "macos")]
+    {
+        let mut last = LAST_TRAY_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last != Some(next_state) {
+            if let Some(icon) = tray::tray_icon_for_state(next_state) {
+                let _ = tray.set_icon(Some(icon));
+            }
+            if let Some(cached) = tray::cached_tray_icon(next_state) {
+                let _ = tray.set_icon_as_template(cached.as_template);
+            }
+            *last = Some(next_state);
         }
-        #[cfg(target_os = "macos")]
-        if let Some(cached) = tray::cached_tray_icon(next_state) {
-            let _ = tray.set_icon_as_template(cached.as_template);
-        }
-        *last = Some(next_state);
     }
-    drop(last);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (palette, theme) = {
+            let store = app.state::<Store>();
+            let state = lock(&store.state);
+            (state.palette.clone(), state.theme.clone())
+        };
+        let dark = is_dark_theme(app, &theme);
+        let next_key = (next_state, palette.clone(), dark);
+        let mut last = LAST_TRAY_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_ref() != Some(&next_key) {
+            if let Some(icon) = palette_tray_icon(next_state, &palette, dark)
+                .or_else(|| tray::tray_icon_for_state(next_state))
+            {
+                let _ = tray.set_icon(Some(icon));
+            }
+            *last = Some(next_key);
+        }
+    }
     #[cfg(target_os = "macos")]
     if !macos_tray_speed_active(
         SHOW_TRAY_SPEED.load(Ordering::Relaxed),
@@ -5965,7 +6247,19 @@ fn prepare_tray(app: &tauri::App) {
             }
         });
     let initial_state = tray::TrayVisualState::from_snapshot(&snapshot);
-    if let Some(icon) = tray::tray_icon_for_state(initial_state).or_else(|| tray_icon(app)) {
+    #[cfg(not(target_os = "macos"))]
+    let (initial_palette, initial_dark) = {
+        let store = app.state::<Store>();
+        let state = lock(&store.state);
+        (state.palette.clone(), is_dark_theme(&handle, &state.theme))
+    };
+    #[cfg(target_os = "macos")]
+    let initial_icon = tray::tray_icon_for_state(initial_state).or_else(|| tray_icon(app));
+    #[cfg(not(target_os = "macos"))]
+    let initial_icon = palette_tray_icon(initial_state, &initial_palette, initial_dark)
+        .or_else(|| tray::tray_icon_for_state(initial_state))
+        .or_else(|| tray_icon(app));
+    if let Some(icon) = initial_icon {
         builder = builder.icon(icon);
     }
     #[cfg(target_os = "macos")]
@@ -5975,14 +6269,21 @@ fn prepare_tray(app: &tauri::App) {
     if let Err(err) = builder.build(app) {
         eprintln!("Billow tray was not created: {err}");
     } else {
-        *LAST_TRAY_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(initial_state);
         #[cfg(target_os = "macos")]
         {
+            *LAST_TRAY_STATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(initial_state);
             *MACOS_TRAY_APP
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            *LAST_TRAY_STATE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((initial_state, initial_palette, initial_dark));
         }
     }
 }
@@ -7610,6 +7911,7 @@ fn apply_remote_sync_backup(
     hotkeys::prepare(app);
     i18n::apply_preference(&shell_after.language);
     apply_native_theme(app, &shell_after.theme);
+    apply_native_palette(app, &shell_after.palette, &shell_after.theme);
     refresh_tray(app, &restored);
     sync_ios_shortcuts_index(&restored);
     let _ = app.emit("profile-changed", &restored);
@@ -8305,6 +8607,12 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 prepare_tray(app);
+                let (init_palette, init_theme) = {
+                    let store = app.state::<Store>();
+                    let state = lock(&store.state);
+                    (state.palette.clone(), state.theme.clone())
+                };
+                apply_native_palette(app.handle(), &init_palette, &init_theme);
                 // Bindings from the previous run come back before the window loads (R39).
                 hotkeys::prepare(app.handle());
                 let (silent, release_ui) = {
@@ -9812,5 +10120,63 @@ rules:
         GATE.finish();
         waiter.join().unwrap();
         assert!(waited.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn render_palette_icon_rgba_tints_all_six_palettes_and_preserves_wave_shadow_and_corners() {
+        // 4×4 synthetic icon containing:
+        // (0,0) transparent corner, (1,1) saturated teal-blue tile pixel,
+        // (2,1) crisp white wave pixel, (3,3) soft dark drop shadow pixel.
+        let (w, h) = (4u32, 4u32);
+        let mut base = vec![0u8; (w * h * 4) as usize];
+        let set_px = |buf: &mut [u8], x: u32, y: u32, px: [u8; 4]| {
+            let idx = ((y * w + x) * 4) as usize;
+            buf[idx..idx + 4].copy_from_slice(&px);
+        };
+        set_px(&mut base, 0, 0, [0, 0, 0, 0]);
+        set_px(&mut base, 1, 1, [20, 120, 180, 255]);
+        set_px(&mut base, 2, 1, [255, 255, 255, 255]);
+        set_px(&mut base, 3, 3, [20, 30, 40, 100]);
+
+        let palettes = ["teal", "sapphire", "indigo", "terracotta", "berry", "graphite"];
+        let mut light_tiles = Vec::new();
+        for palette in palettes {
+            let out = render_palette_icon_rgba(&base, w, h, palette, false);
+            let px = |x: u32, y: u32| -> [u8; 4] {
+                let idx = ((y * w + x) * 4) as usize;
+                [out[idx], out[idx + 1], out[idx + 2], out[idx + 3]]
+            };
+            // Transparent corner stays fully transparent.
+            assert_eq!(px(0, 0), [0, 0, 0, 0], "{palette} corner");
+            // White wave stays bright white.
+            assert_eq!(px(2, 1), [255, 255, 255, 255], "{palette} white wave");
+            // Drop shadow becomes neutral dark slate with scaled alpha.
+            assert_eq!(px(3, 3), [15, 23, 42, 72], "{palette} shadow");
+            // Tile pixel is opaque and matches palette hue.
+            let tile = px(1, 1);
+            assert_eq!(tile[3], 255, "{palette} tile alpha");
+            light_tiles.push((palette, tile));
+
+            // Dark mode produces distinct tile shade from light mode.
+            let dark = render_palette_icon_rgba(&base, w, h, palette, true);
+            let dark_tile = [dark[20], dark[21], dark[22], dark[23]];
+            assert_ne!(tile, dark_tile, "{palette} light vs dark tile");
+        }
+
+        // All 6 palettes produce mutually distinct tile colors.
+        for i in 0..light_tiles.len() {
+            for j in (i + 1)..light_tiles.len() {
+                assert_ne!(
+                    light_tiles[i].1, light_tiles[j].1,
+                    "{} vs {} must differ",
+                    light_tiles[i].0, light_tiles[j].0
+                );
+            }
+        }
+        // Terracotta tile has R > B; Sapphire tile has B > R.
+        let terracotta = light_tiles.iter().find(|(p, _)| *p == "terracotta").unwrap().1;
+        let sapphire = light_tiles.iter().find(|(p, _)| *p == "sapphire").unwrap().1;
+        assert!(terracotta[0] > terracotta[2], "terracotta warm: {terracotta:?}");
+        assert!(sapphire[2] > sapphire[0], "sapphire cool: {sapphire:?}");
     }
 }

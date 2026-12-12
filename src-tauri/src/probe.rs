@@ -17,9 +17,14 @@ use crate::diagnostics::ExitIp;
 
 /// Concurrent service checks per run.
 pub const PROBE_CONCURRENCY: usize = 4;
-/// Upper bound for one response body.
+/// Default upper bound for one response body.
 pub const PROBE_BODY_LIMIT: u64 = 256 * 1024;
-const PROBE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BODY_LIMIT_512K: u64 = 512 * 1024;
+const BODY_LIMIT_1M: u64 = 1024 * 1024;
+const BODY_LIMIT_2M: u64 = 2 * 1024 * 1024;
+const PROBE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
+const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+const YOUTUBE_CONSENT_COOKIE: &str = "YSC=BiCUU3-5Gdk; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1; VISITOR_INFO1_LIVE=4VwPMkB7W5A; PREF=tz=Asia.Shanghai";
 
 pub const REASON_CANCELLED: &str = "cancelled";
 pub const REASON_TIMEOUT: &str = "timeout";
@@ -96,72 +101,170 @@ impl ProbeResponse {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers
+            .iter()
+            .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
-/// A built-in service check: the URLs fetched in order and the judgement over
-/// their responses. The list is curated and updated with app releases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMethod {
+    Get,
+    Post,
+}
+
+/// One HTTP request specification for a built-in service check.
+#[derive(Debug, Clone, Copy)]
+pub struct ProbeRequestSpec {
+    pub url: &'static str,
+    pub method: ProbeMethod,
+    pub headers: &'static [(&'static str, &'static str)],
+    pub body: Option<&'static str>,
+    pub body_limit: u64,
+}
+
+impl ProbeRequestSpec {
+    pub const fn get(url: &'static str, body_limit: u64) -> Self {
+        Self { url, method: ProbeMethod::Get, headers: &[], body: None, body_limit }
+    }
+
+    pub const fn get_with_headers(
+        url: &'static str,
+        headers: &'static [(&'static str, &'static str)],
+        body_limit: u64,
+    ) -> Self {
+        Self { url, method: ProbeMethod::Get, headers, body: None, body_limit }
+    }
+
+    pub const fn post(
+        url: &'static str,
+        headers: &'static [(&'static str, &'static str)],
+        body: &'static str,
+        body_limit: u64,
+    ) -> Self {
+        Self { url, method: ProbeMethod::Post, headers, body: Some(body), body_limit }
+    }
+}
+
+/// A built-in service check: the requests fetched in order and the judgement
+/// over their responses. The list is curated and updated with app releases.
 #[derive(Debug, Clone, Copy)]
 pub struct ServiceProbe {
     pub id: &'static str,
     pub name: &'static str,
     pub urls: &'static [&'static str],
+    pub requests: &'static [ProbeRequestSpec],
     pub judge: fn(&[ProbeResponse]) -> ProbeVerdict,
 }
+
+const YOUTUBE_HEADERS: &[(&str, &str)] = &[
+    ("Accept-Language", "en"),
+    ("Cookie", YOUTUBE_CONSENT_COOKIE),
+];
+const TIKTOK_API_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "application/json, text/plain, */*"),
+    ("Referer", "https://www.tiktok.com/"),
+];
+const CLAUDE_API_HEADERS: &[(&str, &str)] = &[
+    ("Accept", "application/json"),
+    ("Content-Type", "application/json"),
+    ("anthropic-version", "2023-06-01"),
+];
 
 pub const SERVICES: &[ServiceProbe] = &[
     ServiceProbe {
         id: "chatgpt",
         name: "ChatGPT",
         urls: &["https://chatgpt.com/cdn-cgi/trace", "https://ios.chat.openai.com/"],
+        requests: &[
+            ProbeRequestSpec::get("https://chatgpt.com/cdn-cgi/trace", PROBE_BODY_LIMIT),
+            ProbeRequestSpec::get("https://ios.chat.openai.com/", PROBE_BODY_LIMIT),
+        ],
         judge: judge_chatgpt,
     },
     ServiceProbe {
         id: "claude",
         name: "Claude",
-        urls: &["https://claude.ai/cdn-cgi/trace", "https://claude.ai/"],
+        urls: &[
+            "https://claude.ai/cdn-cgi/trace",
+            "https://claude.ai/",
+            "https://api.anthropic.com/v1/messages",
+        ],
+        requests: &[
+            ProbeRequestSpec::get("https://claude.ai/cdn-cgi/trace", PROBE_BODY_LIMIT),
+            ProbeRequestSpec::get("https://claude.ai/", PROBE_BODY_LIMIT),
+            ProbeRequestSpec::post("https://api.anthropic.com/v1/messages", CLAUDE_API_HEADERS, "{}", PROBE_BODY_LIMIT),
+        ],
         judge: judge_claude,
     },
     ServiceProbe {
         id: "gemini",
         name: "Gemini",
         urls: &["https://gemini.google.com/"],
+        requests: &[ProbeRequestSpec::get("https://gemini.google.com/", BODY_LIMIT_1M)],
         judge: judge_gemini,
     },
     ServiceProbe {
         id: "netflix",
         name: "Netflix",
-        // A Netflix original first, then a licensed title.
-        urls: &["https://www.netflix.com/title/81280792", "https://www.netflix.com/title/70143836"],
+        // Licensed titles first, then Netflix Original 80018499 to distinguish Originals Only vs Restricted.
+        urls: &[
+            "https://www.netflix.com/title/81280792",
+            "https://www.netflix.com/title/70143836",
+            "https://www.netflix.com/title/80018499",
+        ],
+        requests: &[
+            ProbeRequestSpec::get("https://www.netflix.com/title/81280792", BODY_LIMIT_2M),
+            ProbeRequestSpec::get("https://www.netflix.com/title/70143836", BODY_LIMIT_2M),
+            ProbeRequestSpec::get("https://www.netflix.com/title/80018499", BODY_LIMIT_2M),
+        ],
         judge: judge_netflix,
     },
     ServiceProbe {
         id: "youtube_premium",
         name: "YouTube Premium",
         urls: &["https://www.youtube.com/premium"],
+        requests: &[ProbeRequestSpec::get_with_headers("https://www.youtube.com/premium", YOUTUBE_HEADERS, BODY_LIMIT_512K)],
         judge: judge_youtube_premium,
     },
     ServiceProbe {
         id: "disney_plus",
         name: "Disney+",
-        urls: &["https://www.disneyplus.com/"],
+        urls: &["https://www.disneyplus.com/", "https://www.disneyplus.com/home"],
+        requests: &[
+            ProbeRequestSpec::get("https://www.disneyplus.com/", BODY_LIMIT_512K),
+            ProbeRequestSpec::get("https://www.disneyplus.com/home", BODY_LIMIT_512K),
+        ],
         judge: judge_disney_plus,
     },
     ServiceProbe {
         id: "spotify",
         name: "Spotify",
-        urls: &["https://spclient.wg.spotify.com/signup/public/v1/account?validate=1&key=142b583129b2df829de3656f9eb484e6"],
+        urls: &["https://open.spotify.com/", "https://www.spotify.com/tw/signup"],
+        requests: &[
+            ProbeRequestSpec::get("https://open.spotify.com/", BODY_LIMIT_512K),
+            ProbeRequestSpec::get("https://www.spotify.com/tw/signup", BODY_LIMIT_512K),
+        ],
         judge: judge_spotify,
     },
     ServiceProbe {
         id: "tiktok",
         name: "TikTok",
-        urls: &["https://www.tiktok.com/"],
+        urls: &["https://www.tiktok.com/passport/web/store_region/", "https://www.tiktok.com/"],
+        requests: &[
+            ProbeRequestSpec::post("https://www.tiktok.com/passport/web/store_region/", TIKTOK_API_HEADERS, "", 32 * 1024),
+            ProbeRequestSpec::get("https://www.tiktok.com/", BODY_LIMIT_512K),
+        ],
         judge: judge_tiktok,
     },
     ServiceProbe {
         id: "steam",
         name: "Steam",
         urls: &["https://store.steampowered.com/app/761830"],
+        requests: &[ProbeRequestSpec::get("https://store.steampowered.com/app/761830", PROBE_BODY_LIMIT)],
         judge: judge_steam,
     },
 ];
@@ -223,6 +326,101 @@ fn contains_ci(text: &str, needle: &str) -> bool {
     text.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())
 }
 
+/// Detect Cloudflare / anti-bot interstitial challenges so they are reported as
+/// `challenge_required` rather than misclassified as a geo-block.
+pub fn is_cloudflare_challenge(resp: &ProbeResponse) -> bool {
+    if resp.header("cf-mitigated").is_some_and(|v| contains_ci(v, "challenge")) {
+        return true;
+    }
+    let lower = resp.body.to_ascii_lowercase();
+    lower.contains("just a moment")
+        || lower.contains("challenge-platform")
+        || lower.contains("cf-turnstile")
+        || lower.contains("checking your browser")
+}
+
+fn has_generic_geo_denial(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("not available in your country")
+        || lower.contains("not available in your region")
+        || lower.contains("not available in your location")
+        || lower.contains("unavailable in your country")
+        || lower.contains("unavailable in your region")
+        || lower.contains("unavailable in your location")
+}
+
+/// Extract the country code from a `xx-YY` or `xx_YY` locale string.
+fn locale_country(locale: &str) -> Option<String> {
+    let (_, cc) = locale.split_once('-').or_else(|| locale.split_once('_'))?;
+    let cc = cc.trim().to_ascii_uppercase();
+    is_country_code(&cc).then_some(cc)
+}
+
+/// Extract a 2-letter country from `<html ... lang="xx-YY">`.
+fn html_lang_country(body: &str) -> Option<String> {
+    let lower = body.to_ascii_lowercase();
+    let html_start = lower.find("<html")?;
+    let rest = &lower[html_start..];
+    let tag_end = rest.find('>')?;
+    let tag = &rest[..tag_end];
+    let lang_idx = tag.find("lang=\"")? + "lang=\"".len();
+    let val_end = tag[lang_idx..].find('"')?;
+    locale_country(&tag[lang_idx..lang_idx + val_end])
+}
+
+/// Extract the first country code from `"availableLocales":["en-US", ...]`.
+fn available_locales_country(body: &str) -> Option<String> {
+    let idx = body.find("\"availableLocales\"")?;
+    let rest = &body[idx + "\"availableLocales\"".len()..];
+    let bracket = rest.find('[')? + 1;
+    let after = rest[bracket..].trim_start();
+    let after = after.strip_prefix('"')?;
+    let end = after.find('"')?;
+    locale_country(&after[..end])
+}
+
+/// Extract a 2-letter country code from `Set-Cookie: TTRegionCode=XX`.
+fn tiktok_cookie_region(resp: &ProbeResponse) -> Option<String> {
+    for val in resp.header_values("set-cookie") {
+        for part in val.split(';') {
+            let trimmed = part.trim();
+            if let Some(code) = trimmed
+                .strip_prefix("TTRegionCode=")
+                .or_else(|| trimmed.strip_prefix("ttregioncode="))
+            {
+                let cc = code.trim().to_ascii_uppercase();
+                if is_country_code(&cc) {
+                    return Some(cc);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract region from `/intl-XX` or `/XX/` in a Spotify URL.
+fn spotify_url_region(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let path = lower.split("://").nth(1).unwrap_or(&lower);
+    let after_host = path.split_once('/')?.1;
+    for segment in after_host.split('/') {
+        let seg = segment.split('?').next().unwrap_or(segment);
+        if let Some(code) = seg.strip_prefix("intl-") {
+            let cc = code.to_ascii_uppercase();
+            if is_country_code(&cc) {
+                return Some(cc);
+            }
+        }
+    }
+    // Check first path segment like `/us/` or `/jp/` when not a locale-neutral route.
+    let first = after_host.split('/').next()?.split('?').next()?;
+    let cc = first.to_ascii_uppercase();
+    if is_country_code(&cc) && !matches!(cc.as_str(), "US" | "TW" if after_host.contains("/signup")) {
+        return Some(cc);
+    }
+    None
+}
+
 /// `loc=XX` from a Cloudflare `/cdn-cgi/trace` body.
 pub fn trace_location(body: &str) -> Option<String> {
     body.lines()
@@ -265,41 +463,91 @@ fn country_value(body: &str, keys: &[&str]) -> Option<String> {
 
 /// Regions where OpenAI and Anthropic do not offer their consumer apps.
 /// Curated; refreshed with releases.
-const AI_UNSUPPORTED: &[&str] = &["CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", "CU"];
+const AI_UNSUPPORTED: &[&str] = &["AF", "CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", "CU", "VE"];
 
 fn judge_chatgpt(responses: &[ProbeResponse]) -> ProbeVerdict {
     if let Some(failure) = transport_failure(responses.first()) {
         return failure;
     }
-    let region = trace_location(&responses[0].body);
+    let trace = &responses[0];
+    let region = trace_location(&trace.body);
     if let Some(app) = responses.get(1).filter(|response| response.status != 0) {
-        if contains_ci(&app.body, "unsupported_country") {
+        if app.status == 429 {
+            return ProbeVerdict::failed("rate_limited");
+        }
+        if contains_ci(&app.body, "unsupported_country")
+            || contains_ci(&app.body, "country_not_supported")
+            || contains_ci(&app.body, "blocked_why_headline")
+        {
             return ProbeVerdict::unavailable("unsupported_region", region);
         }
         if contains_ci(&app.body, "vpn") {
             return ProbeVerdict::restricted("vpn_blocked", region);
         }
+        if app.body.contains("cf_details") && (app.body.contains("(1)") || app.body.contains("(2)")) {
+            return ProbeVerdict::restricted("web_only", region);
+        }
     }
-    match region {
-        Some(code) if AI_UNSUPPORTED.contains(&code.as_str()) => ProbeVerdict::unavailable("unsupported_region", Some(code)),
-        Some(code) => ProbeVerdict::available(Some(code)),
-        None => ProbeVerdict::failed("no_region"),
+    if let Some(code) = region {
+        if AI_UNSUPPORTED.contains(&code.as_str()) {
+            return ProbeVerdict::unavailable("unsupported_region", Some(code));
+        }
+        return ProbeVerdict::available(Some(code));
     }
+    if is_cloudflare_challenge(trace) || responses.get(1).is_some_and(is_cloudflare_challenge) {
+        return ProbeVerdict::failed("challenge_required");
+    }
+    ProbeVerdict::failed("no_region")
 }
 
 fn judge_claude(responses: &[ProbeResponse]) -> ProbeVerdict {
     if let Some(failure) = transport_failure(responses.first()) {
         return failure;
     }
-    let region = trace_location(&responses[0].body);
+    let trace = &responses[0];
+    let region = trace_location(&trace.body);
     if let Some(app) = responses.get(1).filter(|response| response.status != 0) {
-        if contains_ci(&app.final_url, "unavailable-in-region") {
+        let loc_url = format!("{} {}", app.final_url, app.header("location").unwrap_or(""));
+        if contains_ci(&loc_url, "unavailable-in-region")
+            || contains_ci(&loc_url, "/unavailable")
+            || contains_ci(&app.body, "app-unavailable-in-region")
+            || contains_ci(&app.body, "claude is not available")
+            || has_generic_geo_denial(&app.body)
+        {
             return ProbeVerdict::unavailable("unsupported_region", region);
+        }
+        if app.status == 429 {
+            return ProbeVerdict::failed("rate_limited");
+        }
+        if is_cloudflare_challenge(app) {
+            if let Some(ref code) = region {
+                if AI_UNSUPPORTED.contains(&code.as_str()) {
+                    return ProbeVerdict::unavailable("unsupported_region", Some(code.clone()));
+                }
+            }
+            if let Some(api) = responses.get(2).filter(|response| response.status != 0) {
+                if api.status == 401
+                    && (contains_ci(&api.body, "authentication_error") || contains_ci(&api.body, "x-api-key"))
+                {
+                    return ProbeVerdict::available(region);
+                }
+                if api.status == 403
+                    && (contains_ci(&api.body, "request_not_allowed")
+                        || contains_ci(&api.body, "not available")
+                        || contains_ci(&api.body, "country")
+                        || contains_ci(&api.body, "region")
+                        || contains_ci(&api.body, "unsupported"))
+                {
+                    return ProbeVerdict::unavailable("unsupported_region", region);
+                }
+            }
+            return ProbeVerdict::failed("challenge_required");
         }
     }
     match region {
         Some(code) if AI_UNSUPPORTED.contains(&code.as_str()) => ProbeVerdict::unavailable("unsupported_region", Some(code)),
         Some(code) => ProbeVerdict::available(Some(code)),
+        None if is_cloudflare_challenge(trace) => ProbeVerdict::failed("challenge_required"),
         None => ProbeVerdict::failed("no_region"),
     }
 }
@@ -317,14 +565,34 @@ fn judge_gemini(responses: &[ProbeResponse]) -> ProbeVerdict {
         return failure;
     }
     let page = &responses[0];
-    let region = gemini_region(&page.body);
-    if page.status == 200 && page.body.contains("45631641,null,true") {
-        ProbeVerdict::available(region)
-    } else if page.status == 200 || page.status == 403 {
-        ProbeVerdict::unavailable("unsupported_region", region)
-    } else {
-        ProbeVerdict::failed(format!("http_{}", page.status))
+    if is_cloudflare_challenge(page) {
+        return ProbeVerdict::failed("challenge_required");
     }
+    let region = gemini_region(&page.body);
+    let url_lower = page.final_url.to_ascii_lowercase();
+    if page.body.contains("\\\"45631641\\\":false")
+        || page.body.contains("\"45631641\":false")
+        || contains_ci(&page.body, "not available in your country")
+        || contains_ci(&page.body, "not available in your region")
+        || url_lower.contains("/faq")
+        || url_lower.contains("unsupported")
+    {
+        return ProbeVerdict::unavailable("unsupported_region", region);
+    }
+    if page.status == 200
+        && (page.body.contains("45631641,null,true")
+            || page.body.contains("\\\"45631641\\\":true")
+            || page.body.contains("\"45631641\":true"))
+    {
+        return ProbeVerdict::available(region);
+    }
+    if page.status == 403 {
+        return ProbeVerdict::unavailable("unsupported_region", region);
+    }
+    if page.status == 200 {
+        return ProbeVerdict::failed("unrecognized");
+    }
+    ProbeVerdict::failed(format!("http_{}", page.status))
 }
 
 /// Region from a Netflix locale path such as `/sg-en/title/...` or `/jp/...`.
@@ -335,38 +603,125 @@ fn netflix_path_region(url: &str) -> Option<String> {
     (segment != "title" && is_country_code(&code)).then_some(code)
 }
 
+fn netflix_response_region(response: &ProbeResponse) -> Option<String> {
+    response
+        .body
+        .find("\"requestCountry\"")
+        .and_then(|index| country_value(&response.body[index..], &["id"]))
+        .or_else(|| country_value(&response.body, &["countryCode", "country"]))
+        .or_else(|| netflix_path_region(&response.final_url))
+        .or_else(|| response.header("location").and_then(netflix_path_region))
+        .or_else(|| response.header("x-originating-url").and_then(netflix_path_region))
+        .or_else(|| quoted_value(&response.body, "locale").and_then(|v| locale_country(&v)))
+}
+
 fn netflix_region(responses: &[ProbeResponse]) -> Option<String> {
-    responses.iter().filter(|response| response.status == 200).find_map(|response| {
-        netflix_path_region(&response.final_url).or_else(|| {
-            response
-                .body
-                .find("\"requestCountry\"")
-                .and_then(|index| country_value(&response.body[index..], &["id"]))
-                .or_else(|| country_value(&response.body, &["countryCode"]))
-        })
-    })
+    responses
+        .iter()
+        .filter(|response| response.status == 200)
+        .find_map(netflix_response_region)
+        .or_else(|| responses.iter().find_map(netflix_response_region))
+}
+
+fn netflix_is_explicit_country_denial(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("netflix is not available")
+        || lower.contains("not available in your country")
+        || lower.contains("not available in your region")
+        || lower.contains("oh no! this service is not available")
+        || lower.contains("\"promotion_enabled\":false")
+}
+
+fn netflix_is_unavailable_body(body: &str) -> bool {
+    if netflix_is_explicit_country_denial(body) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("lost your way")
+        || lower.contains("page not found")
+        || lower.contains("title currently isn't available")
+}
+
+fn netflix_has_full_signal(resp: &ProbeResponse) -> bool {
+    if resp.status != 200 || netflix_is_unavailable_body(&resp.body) {
+        return false;
+    }
+    let lower = resp.body.to_ascii_lowercase();
+    lower.contains("og:video")
+        || lower.contains("requestcountry")
+        || lower.contains("\"countrycode\"")
+        || lower.contains("\"videoid\"")
+        || lower.contains("\"titleid\"")
+        || lower.contains("netflix.reactcontext")
+        || lower.contains("netflix.falcorcache")
+        || lower.contains("data-uia=\"title-info")
+        || lower.contains("data-uia=\"nmtitle")
+        || lower.contains("\"promotion_enabled\":true")
+        || netflix_path_region(&resp.final_url).is_some()
 }
 
 fn judge_netflix(responses: &[ProbeResponse]) -> ProbeVerdict {
-    let original = responses.first().map_or(0, |response| response.status);
-    let licensed = responses.get(1).map_or(0, |response| response.status);
-    if original == 0 && licensed == 0 {
+    if responses.is_empty() || responses.iter().all(|r| r.status == 0) {
         return transport_failure(responses.first()).unwrap_or_else(|| ProbeVerdict::failed("no_response"));
     }
-    if [original, licensed].iter().any(|status| *status == 429 || *status >= 500) {
-        return transport_failure(responses.iter().find(|r| r.status == 429 || r.status >= 500))
-            .unwrap_or_else(|| ProbeVerdict::failed("no_response"));
-    }
     let region = netflix_region(responses);
-    if licensed == 200 {
-        ProbeVerdict::available(region)
-    } else if original == 200 {
-        ProbeVerdict::restricted("originals_only", region)
-    } else if matches!(original, 403 | 404) {
-        ProbeVerdict::unavailable(if original == 403 { "blocked" } else { "unsupported_region" }, region)
-    } else {
-        ProbeVerdict::failed(format!("http_{original}"))
+    if responses.iter().any(|r| r.status != 0 && netflix_is_explicit_country_denial(&r.body)) {
+        return ProbeVerdict::unavailable("unsupported_region", region);
     }
+
+    // Separate licensed titles (81280792 / 70143836) from the Netflix Original (80018499).
+    let mut licensed: Vec<&ProbeResponse> = Vec::new();
+    let mut original: Option<&ProbeResponse> = None;
+    for (idx, resp) in responses.iter().enumerate() {
+        if resp.final_url.contains("/80018499") || idx == 2 {
+            original = Some(resp);
+        } else {
+            licensed.push(resp);
+        }
+    }
+
+    if licensed.iter().any(|r| netflix_has_full_signal(r)) {
+        return ProbeVerdict::available(region);
+    }
+    if let Some(resp) = licensed.iter().find(|r| r.status == 429) {
+        return transport_failure(Some(resp)).unwrap_or_else(|| ProbeVerdict::failed("rate_limited"));
+    }
+    if licensed.iter().any(|r| is_cloudflare_challenge(r)) {
+        return ProbeVerdict::failed("challenge_required");
+    }
+
+    if let Some(orig) = original {
+        if let Some(failure) = transport_failure(Some(orig)) {
+            return failure;
+        }
+        if is_cloudflare_challenge(orig) {
+            return ProbeVerdict::failed("challenge_required");
+        }
+        if netflix_has_full_signal(orig) {
+            return ProbeVerdict::restricted("originals_only", region);
+        }
+        if orig.status == 403 {
+            return ProbeVerdict::unavailable("blocked", region);
+        }
+        if orig.status == 404 || netflix_is_unavailable_body(&orig.body) {
+            return ProbeVerdict::unavailable("unsupported_region", region);
+        }
+        if orig.status == 200 {
+            return ProbeVerdict::failed("unrecognized");
+        }
+        return ProbeVerdict::failed(format!("http_{}", orig.status));
+    }
+
+    if let Some(resp) = responses.iter().find(|r| r.status == 429 || r.status >= 500 || r.status == 0) {
+        return transport_failure(Some(resp)).unwrap_or_else(|| ProbeVerdict::failed("no_response"));
+    }
+    if responses.iter().any(|r| r.status == 403) {
+        return ProbeVerdict::unavailable("blocked", region);
+    }
+    if responses.iter().any(|r| r.status == 404 || netflix_is_unavailable_body(&r.body)) {
+        return ProbeVerdict::unavailable("unsupported_region", region);
+    }
+    ProbeVerdict::failed("unrecognized")
 }
 
 fn judge_youtube_premium(responses: &[ProbeResponse]) -> ProbeVerdict {
@@ -374,15 +729,27 @@ fn judge_youtube_premium(responses: &[ProbeResponse]) -> ProbeVerdict {
         return failure;
     }
     let page = &responses[0];
-    if page.body.contains("www.google.cn") {
+    if is_cloudflare_challenge(page) || contains_ci(&page.final_url, "/sorry/index") {
+        return ProbeVerdict::failed("challenge_required");
+    }
+    if contains_ci(&page.body, "www.google.cn") {
         return ProbeVerdict::unavailable("unsupported_region", Some("CN".into()));
     }
-    let region = country_value(&page.body, &["countryCode", "INNERTUBE_CONTEXT_GL", "GL"]);
-    if contains_ci(&page.body, "Premium is not available in your country") {
+    let region = country_value(&page.body, &["INNERTUBE_CONTEXT_GL", "countryCode", "GL"]);
+    if contains_ci(&page.body, "YouTube Premium is not available in your country")
+        || contains_ci(&page.body, "Premium is not available in your country")
+        || contains_ci(&page.body, "This offer is not available")
+        || has_generic_geo_denial(&page.body)
+    {
         return ProbeVerdict::unavailable("unsupported_region", region);
     }
     if page.status == 200
-        && (contains_ci(&page.body, "ad-free") || page.body.contains("purchaseButtonOverride") || contains_ci(&page.body, "start trial"))
+        && (contains_ci(&page.body, "ad-free")
+            || page.body.contains("purchaseButtonOverride")
+            || contains_ci(&page.body, "start trial")
+            || region.is_some()
+            || contains_ci(&page.body, "youtube premium")
+            || contains_ci(&page.body, "innertube_context_gl"))
     {
         return ProbeVerdict::available(region);
     }
@@ -393,61 +760,232 @@ fn judge_youtube_premium(responses: &[ProbeResponse]) -> ProbeVerdict {
 fn locale_path_region(url: &str) -> Option<String> {
     let path = url.split("://").nth(1).unwrap_or(url);
     path.split('/').skip(1).find_map(|segment| {
-        let (lang, country) = segment.split_once('-')?;
+        let seg = segment.split('?').next().unwrap_or(segment);
+        let (lang, country) = seg.split_once('-')?;
         let country = country.to_ascii_uppercase();
         (lang.len() == 2 && is_country_code(&country)).then_some(country)
     })
 }
 
-fn judge_disney_plus(responses: &[ProbeResponse]) -> ProbeVerdict {
-    if let Some(failure) = transport_failure(responses.first()) {
+fn judge_disney_one(page: &ProbeResponse) -> ProbeVerdict {
+    if let Some(failure) = transport_failure(Some(page)) {
         return failure;
     }
-    let page = &responses[0];
-    let region = country_value(&page.body, &["region", "countryCode"]).or_else(|| locale_path_region(&page.final_url));
-    if contains_ci(&page.final_url, "unavailable") || contains_ci(&page.final_url, "preview") {
+    if is_cloudflare_challenge(page) {
+        return ProbeVerdict::failed("challenge_required");
+    }
+    let region = country_value(&page.body, &["countryCode", "country", "location", "region"])
+        .or_else(|| available_locales_country(&page.body))
+        .or_else(|| quoted_value(&page.body, "locale").and_then(|v| locale_country(&v)))
+        .or_else(|| html_lang_country(&page.body))
+        .or_else(|| locale_path_region(&page.final_url))
+        .or_else(|| page.header("location").and_then(locale_path_region));
+
+    let loc_url = format!("{} {}", page.final_url, page.header("location").unwrap_or(""));
+    let lower_body = page.body.to_ascii_lowercase();
+    if contains_ci(&loc_url, "/unavailable")
+        || contains_ci(&loc_url, "unavailable")
+        || contains_ci(&loc_url, "/preview")
+        || contains_ci(&loc_url, "preview.disneyplus")
+        || lower_body.contains("\"inservicearea\":false")
+        || lower_body.contains("\"insupportedlocation\":false")
+        || lower_body.contains("\"hascontent\":false")
+        || lower_body.contains("forbidden-location")
+        || lower_body.contains("sorry, disney+ is not available")
+        || lower_body.contains("disney+ is not available")
+        || has_generic_geo_denial(&page.body)
+    {
         return ProbeVerdict::unavailable("unsupported_region", region);
     }
     match page.status {
-        200 => ProbeVerdict::available(region),
+        200 => {
+            if lower_body.contains("\"inservicearea\":true")
+                || lower_body.contains("\"insupportedlocation\":true")
+                || lower_body.contains("disneyplus")
+                || lower_body.contains("disney+")
+                || lower_body.contains("disney-plus")
+                || lower_body.contains("bamgrid")
+                || lower_body.contains("dssott")
+                || lower_body.contains("starplus")
+                || lower_body.contains("data-testid=\"hero")
+                || region.is_some()
+            {
+                ProbeVerdict::available(region)
+            } else {
+                ProbeVerdict::failed("unrecognized")
+            }
+        }
         403 => ProbeVerdict::unavailable("blocked", region),
         status => ProbeVerdict::failed(format!("http_{status}")),
     }
 }
 
-fn judge_spotify(responses: &[ProbeResponse]) -> ProbeVerdict {
-    if let Some(failure) = transport_failure(responses.first()) {
+fn judge_disney_plus(responses: &[ProbeResponse]) -> ProbeVerdict {
+    let Some(first) = responses.first() else {
+        return ProbeVerdict::failed("no_response");
+    };
+    let v0 = judge_disney_one(first);
+    if matches!(v0.status, ProbeStatus::Available | ProbeStatus::Unavailable) {
+        return v0;
+    }
+    if let Some(second) = responses.get(1) {
+        let v1 = judge_disney_one(second);
+        if matches!(v1.status, ProbeStatus::Available | ProbeStatus::Unavailable) {
+            return v1;
+        }
+    }
+    v0
+}
+
+fn judge_spotify_one(page: &ProbeResponse) -> ProbeVerdict {
+    if let Some(failure) = transport_failure(Some(page)) {
         return failure;
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&responses[0].body) else {
-        return ProbeVerdict::failed("unrecognized");
-    };
-    let region = value
-        .get("country")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_ascii_uppercase)
-        .filter(|code| is_country_code(code));
-    match value.get("status").and_then(serde_json::Value::as_i64) {
-        Some(311) => ProbeVerdict::available(region),
-        Some(120 | 320) => ProbeVerdict::unavailable("unsupported_region", region),
-        _ => ProbeVerdict::failed("unrecognized"),
+    if is_cloudflare_challenge(page) {
+        return ProbeVerdict::failed("challenge_required");
     }
+    // Backward-compatible support for legacy signup JSON fixtures.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&page.body) {
+        let legacy_region = value
+            .get("country")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_uppercase)
+            .filter(|code| is_country_code(code));
+        match value.get("status").and_then(serde_json::Value::as_i64) {
+            Some(311) => return ProbeVerdict::available(legacy_region),
+            Some(120 | 320) => return ProbeVerdict::unavailable("unsupported_region", legacy_region),
+            _ => {}
+        }
+    }
+
+    let region = country_value(&page.body, &["geoCountry", "countryCode", "country", "market", "geoCountryMarket"])
+        .or_else(|| spotify_url_region(&page.final_url))
+        .or_else(|| page.header("location").and_then(spotify_url_region));
+
+    let loc_url = format!("{} {}", page.final_url, page.header("location").unwrap_or(""));
+    let lower_body = page.body.to_ascii_lowercase();
+    if contains_ci(&loc_url, "/not-available")
+        || contains_ci(&loc_url, "/unavailable")
+        || lower_body.contains("\"is_country_launched\":false")
+        || lower_body.contains("spotify is currently not available in your country")
+        || has_generic_geo_denial(&page.body)
+    {
+        return ProbeVerdict::unavailable("unsupported_region", region);
+    }
+    if (200..300).contains(&page.status) {
+        if region.is_some() || lower_body.contains("\"is_country_launched\":true") || lower_body.contains("spotify") {
+            return ProbeVerdict::available(region);
+        }
+        return ProbeVerdict::failed("unrecognized");
+    }
+    if page.status == 403 {
+        return ProbeVerdict::unavailable("blocked", region);
+    }
+    ProbeVerdict::failed(format!("http_{}", page.status))
+}
+
+fn judge_spotify(responses: &[ProbeResponse]) -> ProbeVerdict {
+    let Some(first) = responses.first() else {
+        return ProbeVerdict::failed("no_response");
+    };
+    let v0 = judge_spotify_one(first);
+    let Some(second) = responses.get(1) else {
+        return v0;
+    };
+    if v0.status == ProbeStatus::Unavailable || (v0.status == ProbeStatus::Available && v0.region.is_some()) {
+        return v0;
+    }
+    let v1 = judge_spotify_one(second);
+    if v0.status == ProbeStatus::Available {
+        if v1.status == ProbeStatus::Unavailable || (v1.status == ProbeStatus::Available && v1.region.is_some()) {
+            return v1;
+        }
+        return v0;
+    }
+    if v1.status != ProbeStatus::Failed { v1 } else { v0 }
+}
+
+fn tiktok_extract_region(resp: &ProbeResponse) -> Option<String> {
+    tiktok_cookie_region(resp)
+        .or_else(|| country_value(&resp.body, &["store_region", "region", "regionCode", "ttRegionCode", "country"]))
+}
+
+fn tiktok_url_denied(resp: &ProbeResponse) -> bool {
+    let final_lower = resp.final_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let loc_lower = resp.header("location").unwrap_or("").trim().trim_end_matches('/').to_ascii_lowercase();
+    let combined = format!("{final_lower} {loc_lower}");
+    final_lower.ends_with("/about")
+        || loc_lower.ends_with("/about")
+        || combined.contains("/status")
+        || combined.contains("landing")
+        || combined.contains("notfound")
+}
+
+fn tiktok_step0_decisive(resp: &ProbeResponse) -> Option<ProbeVerdict> {
+    if resp.status == 0 {
+        return None;
+    }
+    let region = tiktok_extract_region(resp);
+    if tiktok_url_denied(resp) {
+        return Some(ProbeVerdict::unavailable("unsupported_region", region));
+    }
+    if let Some(code) = region {
+        if matches!(code.as_str(), "CN" | "HK") {
+            return Some(ProbeVerdict::unavailable("unsupported_region", Some(code)));
+        }
+        if (200..300).contains(&resp.status) {
+            return Some(ProbeVerdict::available(Some(code)));
+        }
+    }
+    None
 }
 
 fn judge_tiktok(responses: &[ProbeResponse]) -> ProbeVerdict {
-    if let Some(failure) = transport_failure(responses.first()) {
+    let Some(first) = responses.first() else {
+        return ProbeVerdict::failed("no_response");
+    };
+    // If the first response is from the lightweight store_region API and already decisive, use it.
+    let first_is_api = first.final_url.contains("store_region") || responses.len() > 1;
+    let store_region = if first_is_api {
+        if let Some(verdict) = tiktok_step0_decisive(first) {
+            return verdict;
+        }
+        tiktok_extract_region(first)
+    } else {
+        None
+    };
+
+    let page = if responses.len() > 1 { &responses[1] } else { first };
+    if let Some(failure) = transport_failure(Some(page)) {
         return failure;
     }
-    let page = &responses[0];
-    let region = country_value(&page.body, &["region"]);
-    if contains_ci(&page.final_url, "notfound")
-        || contains_ci(&page.body, "not available in your region")
-        || contains_ci(&page.body, "unavailable in your region")
+    if is_cloudflare_challenge(page) {
+        return ProbeVerdict::failed("challenge_required");
+    }
+    let region = tiktok_cookie_region(page)
+        .or(store_region)
+        .or_else(|| country_value(&page.body, &["store_region", "region", "regionCode", "ttRegionCode", "country"]));
+
+    // Unlocked TikTok SPA HTML embeds i18n error strings like acct_geo_block_restriction;
+    // ignore generic body geo-denial text when the normal app shell is present.
+    let is_app_shell = page.body.contains("acct_geo_block_restriction")
+        || page.body.contains("__UNIVERSAL_DATA_FOR_REHYDRATION__")
+        || page.body.contains("SIGI_STATE");
+    if tiktok_url_denied(page)
+        || contains_ci(&page.body, "tiktok is currently unavailable")
+        || (!is_app_shell && has_generic_geo_denial(&page.body))
+        || matches!(region.as_deref(), Some("CN" | "HK"))
     {
         return ProbeVerdict::unavailable("unsupported_region", region);
     }
     match page.status {
-        200 => ProbeVerdict::available(region),
+        200..=299 => {
+            if region.is_some() {
+                ProbeVerdict::available(region)
+            } else {
+                ProbeVerdict::failed("unrecognized")
+            }
+        }
         403 => ProbeVerdict::unavailable("blocked", region),
         status => ProbeVerdict::failed(format!("http_{status}")),
     }
@@ -475,6 +1013,9 @@ fn judge_steam(responses: &[ProbeResponse]) -> ProbeVerdict {
         return failure;
     }
     let page = &responses[0];
+    if is_cloudflare_challenge(page) {
+        return ProbeVerdict::failed("challenge_required");
+    }
     if page.status != 200 {
         return ProbeVerdict::failed(format!("http_{}", page.status));
     }
@@ -539,44 +1080,143 @@ fn transport_message(transport: &ureq::Transport) -> String {
     }
 }
 
-fn capture(response: ureq::Response) -> ProbeResponse {
+fn capture_limit(response: ureq::Response, limit: u64) -> ProbeResponse {
     let status = response.status();
     let final_url = response.get_url().to_string();
-    let headers = response
-        .headers_names()
-        .into_iter()
-        .filter_map(|name| response.header(&name).map(|value| (name.clone(), value.to_string())))
-        .collect();
+    let mut headers = Vec::new();
+    for name in response.headers_names() {
+        for value in response.all(&name) {
+            headers.push((name.clone(), value.to_string()));
+        }
+    }
     let mut bytes = Vec::new();
-    let _ = response.into_reader().take(PROBE_BODY_LIMIT).read_to_end(&mut bytes);
+    let _ = response.into_reader().take(limit).read_to_end(&mut bytes);
     ProbeResponse { status, final_url, headers, body: String::from_utf8_lossy(&bytes).into_owned(), error: None }
 }
 
 fn fetch(agent: &ureq::Agent, url: &str) -> ProbeResponse {
-    let request = agent
-        .get(url)
-        .set("User-Agent", PROBE_USER_AGENT)
-        .set("Accept-Language", "en-US,en;q=0.9");
-    match request.call() {
-        Ok(response) | Err(ureq::Error::Status(_, response)) => capture(response),
+    let spec = ProbeRequestSpec {
+        url: "",
+        method: ProbeMethod::Get,
+        headers: &[],
+        body: None,
+        body_limit: PROBE_BODY_LIMIT,
+    };
+    fetch_url_spec(agent, url, &spec)
+}
+
+fn fetch_spec(agent: &ureq::Agent, spec: &ProbeRequestSpec) -> ProbeResponse {
+    fetch_url_spec(agent, spec.url, spec)
+}
+
+fn fetch_url_spec(agent: &ureq::Agent, url: &str, spec: &ProbeRequestSpec) -> ProbeResponse {
+    let mut request = match spec.method {
+        ProbeMethod::Get => agent.get(url),
+        ProbeMethod::Post => agent.post(url),
+    };
+    let has_header = |name: &str| spec.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    if !has_header("User-Agent") {
+        request = request.set("User-Agent", PROBE_USER_AGENT);
+    }
+    if !has_header("Accept") {
+        request = request.set("Accept", BROWSER_ACCEPT);
+    }
+    if !has_header("Accept-Language") {
+        request = request.set("Accept-Language", "en-US,en;q=0.9");
+    }
+    if spec.method == ProbeMethod::Get {
+        if !has_header("Sec-Fetch-Dest") {
+            request = request.set("Sec-Fetch-Dest", "document");
+        }
+        if !has_header("Sec-Fetch-Mode") {
+            request = request.set("Sec-Fetch-Mode", "navigate");
+        }
+        if !has_header("Sec-Fetch-Site") {
+            request = request.set("Sec-Fetch-Site", "none");
+        }
+        if !has_header("Upgrade-Insecure-Requests") {
+            request = request.set("Upgrade-Insecure-Requests", "1");
+        }
+    }
+    for (k, v) in spec.headers {
+        request = request.set(k, v);
+    }
+    let result = match spec.method {
+        ProbeMethod::Get => request.call(),
+        ProbeMethod::Post => request.send_string(spec.body.unwrap_or("")),
+    };
+    match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => capture_limit(response, spec.body_limit),
         Err(ureq::Error::Transport(transport)) => ProbeResponse::transport_error(&transport_message(&transport)),
+    }
+}
+
+/// Decide whether `probe_one` already has a definitive answer after the latest
+/// response so multi-step detectors skip unnecessary fallback requests.
+fn should_stop_early(service_id: &str, responses: &[ProbeResponse]) -> bool {
+    let count = responses.len();
+    let Some(last) = responses.last() else { return false };
+    match service_id {
+        "netflix" => {
+            if count <= 2 && (netflix_has_full_signal(last) || netflix_is_explicit_country_denial(&last.body)) {
+                return true;
+            }
+            false
+        }
+        "tiktok" => count == 1 && tiktok_step0_decisive(last).is_some(),
+        "spotify" => {
+            if count == 1 {
+                let v = judge_spotify_one(last);
+                return v.status == ProbeStatus::Unavailable || (v.status == ProbeStatus::Available && v.region.is_some());
+            }
+            false
+        }
+        "disney_plus" => {
+            if count == 1 {
+                let v = judge_disney_one(last);
+                return matches!(v.status, ProbeStatus::Available | ProbeStatus::Unavailable);
+            }
+            false
+        }
+        "claude" => {
+            if count == 1 && last.status == 0 {
+                return true;
+            }
+            if count == 2 {
+                // Only call the Anthropic API fallback when claude.ai hit a Cloudflare challenge
+                // and trace_location wasn't already an unsupported region.
+                if !is_cloudflare_challenge(last) {
+                    return true;
+                }
+                if trace_location(&responses[0].body)
+                    .is_some_and(|code| AI_UNSUPPORTED.contains(&code.as_str()))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => count == 1 && last.status == 0,
     }
 }
 
 fn probe_one(agent: &ureq::Agent, service: &ServiceProbe, cancel: &AtomicBool) -> ServiceProbeResult {
     let started = Instant::now();
-    let mut responses = Vec::with_capacity(service.urls.len());
+    let specs_len = if service.requests.is_empty() { service.urls.len() } else { service.requests.len() };
+    let mut responses = Vec::with_capacity(specs_len);
     let mut cancelled = false;
-    for url in service.urls {
+    for index in 0..specs_len {
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
             break;
         }
-        let response = fetch(agent, url);
-        let failed = response.status == 0;
+        let response = if let Some(spec) = service.requests.get(index) {
+            fetch_spec(agent, spec)
+        } else {
+            fetch(agent, service.urls[index])
+        };
         responses.push(response);
-        // Without the first answer later URLs add nothing.
-        if failed && responses.len() == 1 && service.id != "netflix" {
+        if should_stop_early(service.id, &responses) {
             break;
         }
     }
@@ -1485,6 +2125,12 @@ pub struct LeakEndpoints {
     /// bash.ws reached directly (no proxy) to learn the device's own network;
     /// `None` skips it.
     pub dnsleak_direct_base: Option<String>,
+    /// Secondary DNS leak endpoint (`https://ipleak.net`) used when primary
+    /// `bash.ws` fails or observes 0 resolvers; `None` disables fallback.
+    pub dnsleak_fallback_base: Option<String>,
+    /// Domain for `ipleak.net` subdomain probes (`{session}-{step}.{domain}`);
+    /// `None` or localhost uses `{dnsleak_fallback_base}/dnsdetection/` directly.
+    pub dnsleak_fallback_domain: Option<String>,
     pub ipv6_url: String,
     /// Routing-table check used when the direct IPv6 request fails.
     pub ipv6_route: fn() -> Ipv6Route,
@@ -1501,10 +2147,12 @@ impl Default for LeakEndpoints {
             dnsleak_base: "https://bash.ws".into(),
             dnsleak_domain: "bash.ws".into(),
             dnsleak_direct_base: Some("https://bash.ws".into()),
+            dnsleak_fallback_base: Some("https://ipleak.net".into()),
+            dnsleak_fallback_domain: Some("ipleak.net".into()),
             ipv6_url: "https://api6.ipify.org/".into(),
             ipv6_route,
             stun_servers: vec!["stun.l.google.com:19302".into(), "stun.cloudflare.com:3478".into()],
-            timeouts: ProbeTimeouts { connect: Duration::from_secs(3), per_request: Duration::from_secs(6) },
+            timeouts: ProbeTimeouts { connect: Duration::from_secs(5), per_request: Duration::from_secs(10) },
             stun_timeout: Duration::from_secs(4),
         }
     }
@@ -1616,6 +2264,194 @@ pub fn leak_test_with(
     leak_test_streaming(input, endpoints, resolve, cancel, &|_, _| {})
 }
 
+/// Sleep for `duration` in small 50ms slices, returning `true` immediately if
+/// `cancel` is signalled.
+fn sleep_cancelable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+    cancel.load(Ordering::SeqCst)
+}
+
+/// Generate a 40-character lowercase hex session token using stdlib entropy
+/// (zero extra crates) for `ipleak.net` subdomain DNS detection.
+fn random_hex_40() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut out = String::with_capacity(48);
+    for chunk in 0..3u64 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
+        hasher.write_u64(chunk);
+        if let Ok(since) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.write_u128(since.as_nanos());
+        }
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out.truncate(40);
+    out
+}
+
+/// Parse `ipleak.net` `/dnsdetection/` JSON `{"ip": {"<addr>": <count>, ...}}`.
+pub fn parse_ipleak_dnsdetection(body: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(map) = value.get("ip").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    map.keys()
+        .map(|k| k.trim())
+        .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parse `ipleak.net` `/json/` or `/json/{ip}` into a [`ResolverInfo`].
+pub fn parse_ipleak_ip_json(body: &str, fallback_ip: Option<&str>) -> Option<ResolverInfo> {
+    let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let ip = text("ip").or_else(|| fallback_ip.map(str::to_string))?;
+    let country_code = text("country_code")
+        .or_else(|| text("registered_country_code"))
+        .map(|c| c.to_ascii_uppercase())
+        .filter(|c| is_country_code(c));
+    let as_num = value.get("as_number").and_then(|v| {
+        v.as_u64()
+            .map(|n| format!("AS{n}"))
+            .or_else(|| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+                if s.starts_with("AS") || s.starts_with("as") { s.to_ascii_uppercase() } else { format!("AS{s}") }
+            }))
+    });
+    let isp = text("isp_name");
+    let network = match (as_num, isp) {
+        (Some(asn), Some(isp)) => {
+            if isp.to_ascii_uppercase().contains(&asn) { Some(isp) } else { Some(format!("{asn} {isp}")) }
+        }
+        (Some(asn), None) => Some(asn),
+        (None, Some(isp)) => Some(isp),
+        (None, None) => None,
+    };
+    Some(ResolverInfo { ip, country_code, network })
+}
+
+/// Secondary DNS leak measurement via `ipleak.net` when primary `bash.ws`
+/// fails or observes 0 resolvers.
+fn measure_dns_ipleak(
+    proxied: &ureq::Agent,
+    direct: &ureq::Agent,
+    input: &LeakTestInput,
+    endpoints: &LeakEndpoints,
+    resolve: &dyn Fn(Vec<String>),
+    exit: &mut ExitSide,
+    local: Option<ResolverInfo>,
+    cancel: &AtomicBool,
+) -> Option<LeakCheck> {
+    let fallback_base = endpoints.dnsleak_fallback_base.as_deref()?.trim_end_matches('/');
+    if fallback_base.is_empty() || cancel.load(Ordering::SeqCst) {
+        return None;
+    }
+    let scheme = if fallback_base.starts_with("http://") { "http://" } else { "https://" };
+    let session = random_hex_40();
+    let domain = endpoints
+        .dnsleak_fallback_domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("localhost") && !d.starts_with("127.0.0.1"));
+    let step_url = |step: usize| match domain {
+        Some(dom) => format!("{scheme}{session}-{step}.{dom}/dnsdetection/"),
+        None => format!("{fallback_base}/dnsdetection/?session={session}&step={step}"),
+    };
+    let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
+    let mut seen_ips: Vec<String> = Vec::new();
+    let mut any_ok = false;
+
+    for step in 1..=3usize {
+        if cancel.load(Ordering::SeqCst) {
+            return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+        }
+        if step == 3 && system {
+            if let Some(dom) = domain {
+                resolve(vec![format!("{session}-sys1.{dom}"), format!("{session}-sys2.{dom}")]);
+            } else {
+                resolve(vec![format!("{session}-sys1.ipleak.local"), format!("{session}-sys2.ipleak.local")]);
+            }
+            if sleep_cancelable(Duration::from_millis(150), cancel) {
+                return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+            }
+        }
+        let resp = fetch(proxied, &step_url(step));
+        if resp.status == 200 {
+            any_ok = true;
+            for ip in parse_ipleak_dnsdetection(&resp.body) {
+                if !seen_ips.contains(&ip) {
+                    seen_ips.push(ip);
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+    }
+    if !any_ok {
+        return None;
+    }
+
+    // Enrich exit info if still incomplete.
+    if exit.country_code.is_none() || exit.ips.is_empty() {
+        let resp = fetch(proxied, &format!("{fallback_base}/json/"));
+        if resp.status == 200 {
+            if let Some(info) = parse_ipleak_ip_json(&resp.body, None) {
+                exit.add_ip(&info.ip);
+                exit.country_code = exit.country_code.clone().or(info.country_code);
+                exit.network = exit.network.clone().or(info.network);
+            }
+        }
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+    }
+
+    // Best-effort local network via direct fallback if primary didn't supply one.
+    let local = local.or_else(|| {
+        endpoints.dnsleak_direct_base.as_ref()?;
+        let resp = fetch(direct, &format!("{fallback_base}/json/"));
+        (resp.status == 200).then(|| parse_ipleak_ip_json(&resp.body, None)).flatten()
+    });
+
+    let mut resolvers = Vec::new();
+    for ip in seen_ips.into_iter().take(6) {
+        if cancel.load(Ordering::SeqCst) {
+            return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+        }
+        let resp = fetch(proxied, &format!("{fallback_base}/json/{ip}"));
+        let info = if resp.status == 200 {
+            parse_ipleak_ip_json(&resp.body, Some(&ip)).unwrap_or(ResolverInfo { ip, country_code: None, network: None })
+        } else {
+            ResolverInfo { ip, country_code: None, network: None }
+        };
+        resolvers.push(info);
+    }
+
+    let check = judge_dns(exit, local.as_ref(), &resolvers, input.dns_hijacked);
+    Some(if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check })
+}
+
 /// Like [`leak_test_with`], streaming each completed phase via `on_phase`,
 /// recording per-check `elapsed_ms`, and preserving completed phases if
 /// `cancel` is signalled mid-run.
@@ -1648,14 +2484,25 @@ pub fn leak_test_streaming(
     let dns_started = Instant::now();
     let mut exit = input.exit.clone();
     let base = endpoints.dnsleak_base.trim_end_matches('/');
-    let dns = match text_body(&fetch(&proxied, &format!("{base}/id"))) {
-        Some(id) if id.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
+    let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
+    let fetch_bash_id = || {
+        text_body(&fetch(&proxied, &format!("{base}/id")))
+            .filter(|id| id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    };
+    let mut id = fetch_bash_id();
+    if id.is_none() && !cancelled() && !sleep_cancelable(Duration::from_millis(150), cancel) {
+        id = fetch_bash_id();
+    }
+
+    let mut primary_local: Option<ResolverInfo> = None;
+    let mut needs_fallback = false;
+    let primary_dns = match id {
+        Some(id) => {
             if cancelled() {
                 LeakCheck::incomplete("dns", REASON_CANCELLED)
             } else {
                 let name = |n: usize| format!("{n}.{id}.{}", endpoints.dnsleak_domain);
                 let kernel_names: Vec<String> = (1..=DNS_PROXIED_PROBES).map(name).collect();
-                let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
                 let local = std::thread::scope(|scope| {
                     let local = endpoints
                         .dnsleak_direct_base
@@ -1667,12 +2514,29 @@ pub fn leak_test_streaming(
                     }
                     local.and_then(|handle| handle.join().ok().flatten())
                 });
-                if cancelled() {
+                primary_local = local.clone();
+                if cancelled() || sleep_cancelable(Duration::from_millis(250), cancel) {
                     LeakCheck::incomplete("dns", REASON_CANCELLED)
                 } else {
-                    let result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
+                    let mut result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
+                    let mut parsed = if result.status == 200 {
+                        dnsleak_from_body(&result.body)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if (result.status != 200 || parsed.0.is_empty())
+                        && !cancelled()
+                        && !sleep_cancelable(Duration::from_millis(250), cancel)
+                    {
+                        result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
+                        parsed = if result.status == 200 {
+                            dnsleak_from_body(&result.body)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    }
                     if result.status == 200 {
-                        let (resolvers, exits) = dnsleak_from_body(&result.body);
+                        let (resolvers, exits) = parsed;
                         for seen in &exits {
                             exit.add_ip(&seen.ip);
                         }
@@ -1680,18 +2544,31 @@ pub fn leak_test_streaming(
                             exit.country_code = exit.country_code.or_else(|| seen.country_code.clone());
                             exit.network = exit.network.or_else(|| seen.network.clone());
                         }
+                        if resolvers.is_empty() && !input.dns_hijacked {
+                            needs_fallback = true;
+                        }
                         let check = judge_dns(&exit, local.as_ref(), &resolvers, input.dns_hijacked);
                         if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check }
                     } else if cancelled() {
                         LeakCheck::incomplete("dns", REASON_CANCELLED)
                     } else {
+                        needs_fallback = true;
                         LeakCheck::incomplete("dns", "request_failed")
                     }
                 }
             }
         }
-        _ if cancelled() => LeakCheck::incomplete("dns", REASON_CANCELLED),
-        _ => LeakCheck::incomplete("dns", "request_failed"),
+        None if cancelled() => LeakCheck::incomplete("dns", REASON_CANCELLED),
+        None => {
+            needs_fallback = true;
+            LeakCheck::incomplete("dns", "request_failed")
+        }
+    };
+    let dns = if needs_fallback && !cancelled() {
+        measure_dns_ipleak(&proxied, &direct, input, endpoints, resolve, &mut exit, primary_local, cancel)
+            .unwrap_or(primary_dns)
+    } else {
+        primary_dns
     }
     .with_elapsed(dns_started.elapsed().as_millis() as u64);
     on_phase(LeakTestPhase::Dns, &dns);
@@ -1830,8 +2707,17 @@ mod tests {
     fn gemini_reads_the_page_marker_and_region() {
         let ok = one("gemini", 200, "https://gemini.google.com/app", "x,45631641,null,true,y,2,1,200,\"USA\",z");
         assert_eq!(ok, ProbeVerdict::available(Some("USA".into())));
-        let blocked = one("gemini", 200, "https://gemini.google.com/", "x,2,1,200,\"HKG\",z");
-        assert_eq!(blocked, ProbeVerdict::unavailable("unsupported_region", Some("HKG".into())));
+        let escaped_ok = one("gemini", 200, "https://gemini.google.com/app", r#"x,\"45631641\":true,y,2,1,200,"JPN",z"#);
+        assert_eq!(escaped_ok, ProbeVerdict::available(Some("JPN".into())));
+        let json_ok = one("gemini", 200, "https://gemini.google.com/app", r#"{"45631641":true},2,1,200,"SGP""#);
+        assert_eq!(json_ok, ProbeVerdict::available(Some("SGP".into())));
+        let denied = one("gemini", 200, "https://gemini.google.com/", r#"{"45631641":false},2,1,200,"HKG""#);
+        assert_eq!(denied, ProbeVerdict::unavailable("unsupported_region", Some("HKG".into())));
+        let faq = one("gemini", 200, "https://gemini.google.com/faq", "<html>");
+        assert_eq!(faq, ProbeVerdict::unavailable("unsupported_region", None));
+        // Consent page or missing markers without explicit denial -> unrecognized, not false unavailable.
+        let consent = one("gemini", 200, "https://consent.google.com/m", "<html>consent</html>");
+        assert_eq!(consent, ProbeVerdict::failed("unrecognized"));
         assert_eq!(one("gemini", 404, "", "").status, ProbeStatus::Failed);
     }
 
@@ -1840,23 +2726,36 @@ mod tests {
         let page = |status, url: &str, body: &str| ProbeResponse::new(status, url, &[], body);
         let full = classify(
             "netflix",
-            &[page(200, "https://www.netflix.com/sg-en/title/81280792", ""), page(200, "https://www.netflix.com/sg-en/title/70143836", "")],
+            &[page(200, "https://www.netflix.com/sg-en/title/81280792", r#"{"requestCountry":{"id":"SG"}}"#)],
         );
         assert_eq!(full, ProbeVerdict::available(Some("SG".into())));
+        // First licensed title 404, second licensed title 200 -> full unlock.
+        let second_licensed = classify(
+            "netflix",
+            &[
+                page(404, "https://www.netflix.com/title/81280792", ""),
+                page(200, "https://www.netflix.com/title/70143836", r#"{"countryCode":"US","videoId":70143836}"#),
+            ],
+        );
+        assert_eq!(second_licensed, ProbeVerdict::available(Some("US".into())));
+        // Both licensed titles 404, Netflix Original 80018499 200 -> originals_only.
         let originals = classify(
             "netflix",
             &[
-                page(200, "https://www.netflix.com/title/81280792", r#"{"requestCountry":{"id":"tw","supportedLocales":[]}}"#),
+                page(404, "https://www.netflix.com/title/81280792", ""),
                 page(404, "https://www.netflix.com/title/70143836", ""),
+                page(200, "https://www.netflix.com/title/80018499", r#"{"requestCountry":{"id":"tw","supportedLocales":[]}}"#),
             ],
         );
         assert_eq!(originals, ProbeVerdict::restricted("originals_only", Some("TW".into())));
-        let none = classify("netflix", &[page(404, "", ""), page(404, "", "")]);
+        let none = classify("netflix", &[page(404, "", ""), page(404, "", ""), page(404, "", "")]);
         assert_eq!(none, ProbeVerdict::unavailable("unsupported_region", None));
-        let banned = classify("netflix", &[page(403, "", ""), page(403, "", "")]);
+        let banned = classify("netflix", &[page(403, "", ""), page(403, "", ""), page(403, "", "")]);
         assert_eq!(banned, ProbeVerdict::unavailable("blocked", None));
-        let us = classify("netflix", &[page(200, "https://www.netflix.com/title/81280792", ""), page(200, "https://www.netflix.com/title/70143836", "\"countryCode\":\"US\"")]);
-        assert_eq!(us.region.as_deref(), Some("US"));
+        // Region marker appearing past 650 KiB (Netflix pages are ~900 KiB–1.2 MiB).
+        let big_body = format!("{} \"requestCountry\":{{\"id\":\"JP\"}}", "a".repeat(700 * 1024));
+        let big = classify("netflix", &[page(200, "https://www.netflix.com/title/81280792", &big_body)]);
+        assert_eq!(big, ProbeVerdict::available(Some("JP".into())));
     }
 
     #[test]
@@ -1995,7 +2894,7 @@ mod tests {
                 ProbeVerdict::unavailable("unsupported_region", None)
             }
         }
-        ServiceProbe { id, name: id, urls, judge }
+        ServiceProbe { id, name: id, urls, requests: &[], judge }
     }
 
     #[test]
@@ -2427,6 +3326,8 @@ mod tests {
             dnsleak_base: "http://bash.invalid".into(),
             dnsleak_domain: "bash.invalid".into(),
             dnsleak_direct_base: None,
+            dnsleak_fallback_base: None,
+            dnsleak_fallback_domain: None,
             ipv6_url,
             ipv6_route: || Ipv6Route::None,
             stun_servers: stun,
@@ -2765,5 +3666,187 @@ mod tests {
         assert_eq!(value["phase"], "webrtc");
         assert!(value.get("exit_ip").is_none());
         assert_eq!(value["check"]["elapsed_ms"], 88);
+    }
+
+    #[test]
+    fn upgraded_detectors_handle_cloudflare_fallbacks_spotify_tiktok_and_disney() {
+        // Cloudflare challenge helper
+        let cf_hdr = ProbeResponse::new(403, "https://claude.ai/", &[("cf-mitigated", "challenge")], "");
+        assert!(is_cloudflare_challenge(&cf_hdr));
+        assert!(is_cloudflare_challenge(&ProbeResponse::new(403, "https://x/", &[], "<title>Just a moment...</title>")));
+
+        // ChatGPT web_only on cf_details (1)/(2) & challenge_required when no region
+        let trace_us = ProbeResponse::new(200, "https://chatgpt.com/cdn-cgi/trace", &[], "loc=US\n");
+        let app_web_only = ProbeResponse::new(403, "https://ios.chat.openai.com/", &[], r#"{"cf_details":"Something went wrong (1)"}"#);
+        assert_eq!(classify("chatgpt", &[trace_us, app_web_only]), ProbeVerdict::restricted("web_only", Some("US".into())));
+        assert_eq!(
+            classify("chatgpt", &[ProbeResponse::new(200, "", &[], "fl=1"), cf_hdr.clone()]),
+            ProbeVerdict::failed("challenge_required")
+        );
+
+        // Claude Cloudflare Turnstile challenge -> Anthropic API fallback
+        let claude_trace_jp = ProbeResponse::new(200, "https://claude.ai/cdn-cgi/trace", &[], "loc=JP\n");
+        let claude_api_401 = ProbeResponse::new(401, "https://api.anthropic.com/v1/messages", &[], r#"{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"}}"#);
+        assert_eq!(
+            classify("claude", &[claude_trace_jp.clone(), cf_hdr.clone(), claude_api_401]),
+            ProbeVerdict::available(Some("JP".into()))
+        );
+        let claude_api_403 = ProbeResponse::new(403, "https://api.anthropic.com/v1/messages", &[], r#"{"error":{"type":"request_not_allowed","message":"not available in your country"}}"#);
+        assert_eq!(
+            classify("claude", &[claude_trace_jp, cf_hdr.clone(), claude_api_403]),
+            ProbeVerdict::unavailable("unsupported_region", Some("JP".into()))
+        );
+        let claude_trace_hk = ProbeResponse::new(200, "https://claude.ai/cdn-cgi/trace", &[], "loc=HK\n");
+        assert_eq!(
+            classify("claude", &[claude_trace_hk, cf_hdr]),
+            ProbeVerdict::unavailable("unsupported_region", Some("HK".into()))
+        );
+
+        // Spotify open.spotify.com + /tw/signup fallback
+        assert_eq!(
+            one("spotify", 200, "https://open.spotify.com/", r#"<html>"geoCountry":"JP" Spotify</html>"#),
+            ProbeVerdict::available(Some("JP".into()))
+        );
+        assert_eq!(
+            classify(
+                "spotify",
+                &[
+                    ProbeResponse::new(200, "https://open.spotify.com/", &[], "<html>Spotify Web Player</html>"),
+                    ProbeResponse::new(200, "https://www.spotify.com/tw/signup", &[], r#"{"market":"US","is_country_launched":true}"#),
+                ],
+            ),
+            ProbeVerdict::available(Some("US".into()))
+        );
+        assert_eq!(
+            one("spotify", 200, "https://www.spotify.com/not-available/", "<html></html>"),
+            ProbeVerdict::unavailable("unsupported_region", None)
+        );
+        assert_eq!(
+            one("spotify", 200, "https://open.spotify.com/", r#"{"is_country_launched":false,"country":"CN"}"#),
+            ProbeVerdict::unavailable("unsupported_region", Some("CN".into()))
+        );
+
+        // TikTok store_region POST + SPA shell ignoring i18n denial string
+        assert_eq!(
+            classify(
+                "tiktok",
+                &[ProbeResponse::new(200, "https://www.tiktok.com/passport/web/store_region/", &[], r#"{"data":{"store_region":"jp"}}"#)],
+            ),
+            ProbeVerdict::available(Some("JP".into()))
+        );
+        assert_eq!(
+            classify(
+                "tiktok",
+                &[ProbeResponse::new(200, "https://www.tiktok.com/passport/web/store_region/", &[], r#"{"data":{"store_region":"hk"}}"#)],
+            ),
+            ProbeVerdict::unavailable("unsupported_region", Some("HK".into()))
+        );
+        let spa_html = r#"<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"region":"US","acct_geo_block_restriction_error_desc":"Not available in your country or region."}</script>"#;
+        assert_eq!(
+            classify(
+                "tiktok",
+                &[
+                    ProbeResponse::new(200, "https://www.tiktok.com/passport/web/store_region/", &[], "{}"),
+                    ProbeResponse::new(200, "https://www.tiktok.com/", &[], spa_html),
+                ],
+            ),
+            ProbeVerdict::available(Some("US".into()))
+        );
+        assert_eq!(
+            one("tiktok", 200, "https://www.tiktok.com/about", "").status,
+            ProbeStatus::Unavailable
+        );
+
+        // Disney+ inServiceArea / hasContent / availableLocales / /home fallback
+        assert_eq!(
+            one("disney_plus", 200, "https://www.disneyplus.com/", r#"{"inServiceArea":false,"countryCode":"CN"}"#),
+            ProbeVerdict::unavailable("unsupported_region", Some("CN".into()))
+        );
+        assert_eq!(
+            classify(
+                "disney_plus",
+                &[
+                    ProbeResponse::new(502, "https://www.disneyplus.com/", &[], ""),
+                    ProbeResponse::new(200, "https://www.disneyplus.com/home", &[], r#"{"availableLocales":["en-JP"],"disneyplus":true}"#),
+                ],
+            ),
+            ProbeVerdict::available(Some("JP".into()))
+        );
+
+        // YouTube Premium modern markers + sorry challenge
+        assert_eq!(
+            one("youtube_premium", 200, "https://www.youtube.com/premium", r#"<title>YouTube Premium</title>"INNERTUBE_CONTEXT_GL":"SG""#),
+            ProbeVerdict::available(Some("SG".into()))
+        );
+        assert_eq!(
+            one("youtube_premium", 200, "https://www.google.com/sorry/index", "captcha"),
+            ProbeVerdict::failed("challenge_required")
+        );
+    }
+
+    #[test]
+    fn dns_leak_falls_back_to_ipleak_when_bash_ws_fails_or_returns_no_resolvers() {
+        let (proxy, seen, _) = spawn_proxy(|line| {
+            let none = Duration::ZERO;
+            if line.contains("bash.invalid") {
+                ("502 Bad Gateway".into(), String::new(), none)
+            } else if line.contains("/dnsdetection/") {
+                ("200 OK".into(), r#"{"ip":{"202.96.128.86":2,"198.51.100.53":1}}"#.into(), none)
+            } else if line.contains("/json/202.96.128.86") {
+                ("200 OK".into(), r#"{"ip":"202.96.128.86","country_code":"CN","as_number":4134,"isp_name":"China Telecom"}"#.into(), none)
+            } else if line.contains("/json/198.51.100.53") {
+                ("200 OK".into(), r#"{"ip":"198.51.100.53","country_code":"SG","as_number":14061,"isp_name":"DigitalOcean"}"#.into(), none)
+            } else if line.contains("/json/") {
+                ("200 OK".into(), r#"{"ip":"198.51.100.7","country_code":"SG","as_number":14061,"isp_name":"DigitalOcean"}"#.into(), none)
+            } else {
+                ("502 Bad Gateway".into(), String::new(), none)
+            }
+        });
+        let direct_url = spawn_direct(Some("2408:8000::1"));
+        let (socks, _) = spawn_socks(SocksMode::Reject);
+        let mut ends = endpoints(direct_url, vec![]);
+        ends.dnsleak_fallback_base = Some("http://ipleak.invalid".into());
+        ends.dnsleak_fallback_domain = Some("ipleak.invalid".into());
+        let resolved = Mutex::new(Vec::new());
+        let report = leak_test_with(
+            &input(proxy, socks, LeakPlatform::Tunnel),
+            &ends,
+            &|hosts| resolved.lock().unwrap().extend(hosts),
+            &AtomicBool::new(false),
+        );
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Risk, "dns_resolver_outside_exit"), "{:?}", report.dns);
+        assert_eq!(values(&report.dns, EVIDENCE_RESOLVER), ["202.96.128.86"]);
+        assert_eq!(values(&report.dns, EVIDENCE_FACT), [FACT_SYSTEM_RESOLVER]);
+        assert_eq!(resolved.into_inner().unwrap().len(), 2, "system resolver probed via ipleak fallback");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|line| line.contains(".ipleak.invalid/dnsdetection/")), "{seen:?}");
+        assert!(seen.iter().any(|line| line.contains("ipleak.invalid/json/202.96.128.86")), "{seen:?}");
+    }
+
+    #[test]
+    fn dns_leak_retries_transient_bash_ws_id_failure() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let (proxy, _, _) = spawn_proxy(move |line| {
+            let none = Duration::ZERO;
+            if line.contains("bash.invalid/id ") {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ("502 Bad Gateway".into(), String::new(), none)
+                } else {
+                    ("200 OK".into(), "retry1\n".into(), none)
+                }
+            } else if line.contains("/dnsleak/test/retry1?json") {
+                ("200 OK".into(), RESOLVERS_EXIT.into(), none)
+            } else if line.contains(".retry1.bash.invalid/") {
+                ("404 Not Found".into(), String::new(), none)
+            } else {
+                ("502 Bad Gateway".into(), String::new(), none)
+            }
+        });
+        let direct_url = spawn_direct(None);
+        let (socks, _) = spawn_socks(SocksMode::Reject);
+        let report = leak_test_with(&input(proxy, socks, LeakPlatform::Tunnel), &endpoints(direct_url, vec![]), &|_| {}, &AtomicBool::new(false));
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
