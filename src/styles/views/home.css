@@ -791,7 +791,7 @@
   background: var(--hover);
 }
 .home-row-btn:active {
-  background: color-mix(in srgb, var(--hover) 140%, transparent);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 .home-row-btn:focus-visible {
   outline: 2px solid var(--accent-ring);
