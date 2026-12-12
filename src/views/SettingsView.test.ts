@@ -1011,6 +1011,34 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
+  it('keeps the today usage toggle reachable after the traffic history is turned off (R7, R9)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('general')
+      await flushPromises()
+      await store.setTrafficRecording(true)
+      await store.setHomeTodayUsage(true)
+      await flushPromises()
+      await store.setTrafficRecording(false)
+      await flushPromises()
+      // Insights need the history and hide with it; the card's switch stays so it can be turned off.
+      expect(wrapper.find('[data-setting="traffic-insights"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="home-today-usage-toggle"]').attributes('aria-checked')).toBe('true')
+      expect(wrapper.get('[data-testid="general-advanced"]').text()).toContain('已自定义 1 项')
+      await wrapper.get('[data-testid="home-today-usage-toggle"]').trigger('click')
+      await flushPromises()
+      expect(store.app.value?.home_today_usage).toBe(false)
+      expect(wrapper.find('[data-setting="home-today-usage"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
   it('asks before turning on the Kill Switch and mentions the Linux TUN reload (R5)', async () => {
     const backend = createDemoBackend({ os: 'linux' })
     const store = createStore(backend)

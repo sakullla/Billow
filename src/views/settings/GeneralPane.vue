@@ -74,7 +74,7 @@ const generalAdvancedCount = computed(() => {
   if (!prefs) return 0
   let count = prefs.exit_ip_details ? 1 : 0
   if (prefs.traffic_history && prefs.traffic_insights) count += 1
-  if (prefs.traffic_history && prefs.home_today_usage) count += 1
+  if (prefs.home_today_usage) count += 1
   return count
 })
 const generalAdvancedTitle = computed(() =>
@@ -311,7 +311,7 @@ function queryExitIpNow() {
         @update:model-value="store.setExitIpDetails"
       />
     </SettingsRow>
-    <!-- Both read the traffic history, so they only appear while it records (R7). -->
+    <!-- Insights read the traffic history, so they only appear while it records (R7). -->
     <template v-if="app.traffic_history">
       <SettingsRow
         :title="tr('流量洞察')"
@@ -327,6 +327,10 @@ function queryExitIpNow() {
           @update:model-value="store.setTrafficInsights"
         />
       </SettingsRow>
+    </template>
+    <!-- Today's usage also needs the history, but stays reachable while its card is on
+         so the card can always be turned off after the history is (R7, R9). -->
+    <template v-if="app.traffic_history || app.home_today_usage">
       <SettingsRow
         :title="tr('首页今日用量')"
         :description="tr('在首页显示今天的上传与下载用量')"
