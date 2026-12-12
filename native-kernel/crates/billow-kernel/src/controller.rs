@@ -2451,6 +2451,10 @@ impl Serialize for ChainTrafficRows {
             chains: [&'a str; 2],
             #[serde(skip_serializing_if = "Option::is_none")]
             profile: Option<&'a crate::engine::TrafficProfile>,
+            // Host and process for traffic insights; rows without them keep
+            // the earlier shape.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            metadata: Option<&'a crate::engine::TrafficMeta>,
             upload: u64,
             download: u64,
         }
@@ -2460,6 +2464,7 @@ impl Serialize for ChainTrafficRows {
             id: format!("chain-{index}"),
             chains: [row.node.as_ref(), row.group.as_ref()],
             profile: row.profile.as_deref(),
+            metadata: row.meta.as_deref(),
             upload: row.upload,
             download: row.download,
         }))

@@ -2008,17 +2008,31 @@ sub-rules:
     assert_eq!(unchanged.status, 204);
     assert!(unchanged.body.is_empty());
     let names = row["chains"].as_array().unwrap();
+    let mut chain_row = serde_json::json!({
+        "id": "chain-0",
+        "chains": [names.first().unwrap(), names.last().unwrap()],
+        "upload": row["upload"],
+        "download": row["download"],
+    });
+    // Route rows carry the flow's host and process for traffic insights.
+    let chain_meta = serde_json::json!({
+        "host": row["metadata"]["host"],
+        "sniffHost": row["metadata"]["sniffHost"],
+        "process": row["metadata"]["process"],
+        "processPath": row["metadata"]["processPath"],
+    });
+    if chain_meta.as_object().unwrap().values().any(|value| value != "") {
+        chain_row["metadata"] = chain_meta;
+    }
     assert_eq!(chain_traffic, serde_json::json!({
         "uploadTotal": traffic["uploadTotal"],
         "downloadTotal": traffic["downloadTotal"],
         "byChain": true,
-        "connections": [{
-            "id": "chain-0",
-            "chains": [names.first().unwrap(), names.last().unwrap()],
-            "upload": row["upload"],
-            "download": row["download"],
-        }],
+        "connections": [chain_row],
     }));
+    if cfg!(any(windows, target_os = "macos", target_os = "linux")) {
+        assert_eq!(chain_traffic["connections"][0]["metadata"]["process"], image_name);
+    }
     assert_eq!(row["metadata"]["network"], "tcp");
     assert_eq!(row["metadata"]["type"], "HTTPS");
     assert_eq!(row["metadata"]["destinationIP"], "127.0.0.1");

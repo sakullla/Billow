@@ -262,7 +262,7 @@ struct ConnectionState {
     traffic: traffic::ByChain,
 }
 
-pub(crate) use traffic::{ChainTraffic, TrafficBytes, TrafficProfile};
+pub(crate) use traffic::{ChainTraffic, TrafficBytes, TrafficMeta, TrafficProfile};
 #[cfg(feature = "device-vpn")]
 pub(crate) use traffic::UdpChainTraffic;
 

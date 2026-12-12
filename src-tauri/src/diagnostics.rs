@@ -5400,4 +5400,28 @@ rules:
         // The flag is scoped to one decode and never leaks into the next.
         assert!(traffic_history_sample(body).unwrap().connections.iter().all(|row| row.meta.is_none()));
     }
+
+    #[test]
+    fn billow_route_rows_decode_host_and_process_for_insights() {
+        // Billow Rust splits route rows by host and process (R7).
+        let body = r#"{"byChain":true,"uploadTotal":30,"downloadTotal":60,
+            "unattributed":{"upload":0,"download":0},"connections":[
+            {"id":"chain-0","chains":["HK","Proxy"],"profile":{"id":"p1"},
+                "metadata":{"host":"api.github.com","sniffHost":"","process":"curl","processPath":"/usr/bin/curl"},
+                "upload":10,"download":20},
+            {"id":"chain-1","chains":["HK","Proxy"],"profile":{"id":"p1"},
+                "metadata":{"host":"","sniffHost":"cdn.example.com","process":"","processPath":"/Applications/Safari.app/Contents/MacOS/Safari"},
+                "upload":15,"download":30},
+            {"id":"chain-2","chains":["HK","Proxy"],"profile":{"id":"p1"},"upload":5,"download":10}
+        ]}"#;
+        let sample = traffic_history_sample_with(body, true).unwrap();
+        assert!(sample.by_chain);
+        let rows = sample.connections;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].meta, Some(ConnectionTrafficMeta { host: Some("api.github.com".into()), process: Some("curl".into()) }));
+        assert_eq!(rows[1].meta, Some(ConnectionTrafficMeta { host: Some("cdn.example.com".into()), process: Some("Safari".into()) }));
+        assert_eq!(rows[2].meta, None);
+        assert_eq!(rows.iter().map(|row| (row.upload, row.download)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (30, 60));
+        assert!(traffic_history_sample(body).unwrap().connections.iter().all(|row| row.meta.is_none()));
+    }
 }
