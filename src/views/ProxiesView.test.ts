@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -155,54 +155,82 @@ describe('ProxiesView native layout', () => {
     await toolbar.get('[data-testid="toggle-proxy-filters"]').trigger('click')
     const drawer = toolbar.get('[data-testid="proxy-filter-drawer"]')
     expect(drawer.classes()).not.toContain('sheet')
-    expect(wrapper.find('[data-testid="proxy-filter-backdrop"]').exists()).toBe(false)
+    expect(document.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull()
   })
 
-  it('opens phone filters as a bottom sheet that closes from Done, the backdrop, Escape or system back', async () => {
+  it('opens phone filters in the shared Modal sheet that closes from Done, the backdrop, Escape, a swipe down or system back', async () => {
     const { wrapper } = await mountProxies(true)
     const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
     const options = toolbar.get('[data-testid="toggle-options"]')
     expect(options.attributes('aria-expanded')).toBe('false')
+    const body = () => new DOMWrapper(document.body)
 
     const open = async () => {
       await options.trigger('click')
       await flushPromises()
-      const sheet = toolbar.get('[data-testid="proxy-filter-drawer"]')
+      const dialog = body().get('[role="dialog"][aria-modal="true"]')
+      const sheet = dialog.get('[data-testid="proxy-filter-drawer"]')
       expect(sheet.classes()).toContain('sheet')
-      expect(sheet.attributes('role')).toBe('dialog')
-      expect(toolbar.classes()).toContain('sheet-open')
+      // Rendered through the shared Modal, outside the sticky toolbar.
+      expect(toolbar.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
+      expect(dialog.get('.modal-head h2').text()).toBe('筛选')
       expect(sheet.find('[data-testid="proxy-sort"]').exists()).toBe(true)
       expect(sheet.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
-      return sheet
+      return dialog
     }
-    const closed = () => {
-      expect(toolbar.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
-      expect(toolbar.classes()).not.toContain('sheet-open')
+    const closed = async () => {
+      await flushPromises()
+      expect(document.querySelector('[data-testid="proxy-filter-drawer"]')).toBeNull()
       expect(options.attributes('aria-expanded')).toBe('false')
     }
 
-    const sheet = await open()
-    await sheet.get('[data-testid="close-proxy-filters"]').trigger('click')
-    closed()
+    const dialog = await open()
+    await dialog.get('[data-testid="close-proxy-filters"]').trigger('click')
+    await closed()
 
     await open()
-    await toolbar.get('[data-testid="proxy-filter-backdrop"]').trigger('click')
-    closed()
+    await body().get('.overlay').trigger('mousedown')
+    await closed()
 
-    const again = await open()
-    await again.trigger('keydown', { key: 'Escape' })
-    closed()
+    // Focus stays trapped inside the sheet: Tab from the last control wraps to the first.
+    const trapped = await open()
+    const focusable = trapped.element.querySelectorAll<HTMLElement>('button:not([disabled])')
+    const last = focusable[focusable.length - 1]!
+    last.focus()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(focusable[0])
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await closed()
+
+    // Swipe down on the sheet header dismisses it like every other bottom sheet.
+    document.documentElement.classList.add('compact')
+    try {
+      const swiped = await open()
+      const head = swiped.get('.modal-head').element
+      const touch = (type: string, y: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true }) as Event & { touches: { clientX: number; clientY: number }[] }
+        Object.defineProperty(event, 'touches', { value: type === 'touchend' ? [] : [{ clientX: 100, clientY: y }] })
+        head.dispatchEvent(event)
+      }
+      touch('touchstart', 100)
+      touch('touchmove', 140)
+      touch('touchmove', 260)
+      touch('touchend', 260)
+      await closed()
+    } finally {
+      document.documentElement.classList.remove('compact')
+    }
 
     await open()
     expect(closeTopLayer()).toBe(true)
-    await flushPromises()
-    closed()
+    await closed()
     expect(closeTopLayer()).toBe(false)
 
     // A filter chosen in the sheet stays visible as a removable pill once it closes.
     const withFilter = await open()
     await withFilter.get('[data-testid="hide-failed-nodes"]').trigger('click')
     await withFilter.get('[data-testid="close-proxy-filters"]').trigger('click')
+    await closed()
     expect(toolbar.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(true)
   })
 

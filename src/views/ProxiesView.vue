@@ -1,6 +1,6 @@
 <script setup lang="ts">import { locale, tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -8,6 +8,7 @@ import GroupIcon from '../components/GroupIcon.vue'
 import ProxyNodeGrid from '../components/ProxyNodeGrid.vue'
 import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
+import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, resolveChain, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
 import {
@@ -22,7 +23,6 @@ import {
 } from '../lib/proxyFilters'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
-import { registerLayer } from '../lib/ui/focus'
 import { useStore } from '../lib/store'
 import type { Mode, NodeGroup, NodeItem } from '../lib/types'
 
@@ -84,12 +84,21 @@ const toolbarEl = ref<HTMLElement | null>(null)
  * bar stays one row. A sheet is a transient layer, so it always starts closed.
  */
 const optionsOpen = ref(false)
-const filterSheetOpen = computed(() => Boolean(props.compact) && optionsOpen.value)
-let releaseFilterLayer: (() => void) | null = null
-watch(filterSheetOpen, (open) => {
-  releaseFilterLayer?.()
-  releaseFilterLayer = open ? registerLayer(() => { optionsOpen.value = false }) : null
+/** Desktop renders the filter options in place; this frame adds no markup around them. */
+const InlineFrame = defineComponent({
+  name: 'InlineFrame',
+  inheritAttrs: false,
+  setup(_, { slots }) {
+    return () => slots.default?.()
+  },
 })
+/** Escape folds the inline desktop drawer; the phone sheet closes through Modal's own trap. */
+function onDrawerEscape(event: KeyboardEvent) {
+  if (props.compact) return
+  event.stopPropagation()
+  event.preventDefault()
+  filtersOpen.value = false
+}
 /** Desktop keeps the sticky bar a calm single row by default; sort & filter chips fold behind a persisted toggle. */
 const filtersOpen = ref<boolean>(readPref<unknown>('proxy-filters-open', false) === true)
 watch(filtersOpen, (value) => writePref('proxy-filters-open', value))
@@ -1217,8 +1226,6 @@ watch(toolbarEl, (element, previous) => {
 })
 
 onBeforeUnmount(() => {
-  releaseFilterLayer?.()
-  releaseFilterLayer = null
   toolbarObserver?.disconnect()
   toolbarObserver = null
   if (locateTimer) clearTimeout(locateTimer)
@@ -1584,7 +1591,7 @@ onBeforeUnmount(() => {
       > {{ tr('切回规则模式') }} </button>
     </div>
 
-    <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" :class="{ 'sheet-open': filterSheetOpen }" data-testid="proxy-toolbar">
+    <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" data-testid="proxy-toolbar">
       <div class="search grow">
         <Icon name="search" :size="15" />
         <input v-model="query" type="search" :placeholder="tr('搜索节点或协议')" data-testid="node-search" data-page-search />
@@ -1721,33 +1728,23 @@ onBeforeUnmount(() => {
       </button>
       <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
 
-      <div
-        v-if="filterSheetOpen"
-        class="proxy-filter-backdrop"
-        aria-hidden="true"
-        data-testid="proxy-filter-backdrop"
-        @click="optionsOpen = false"
-      />
-      <div
+      <!--
+        Phones show the options in the shared Modal bottom sheet (drag handle, swipe-down,
+        focus trap, Escape and system back); desktop keeps the same content inline.
+      -->
+      <component
+        :is="compact ? Modal : InlineFrame"
         v-if="drawerExpanded"
+        :title="tr('筛选')"
+        @close="optionsOpen = false"
+      >
+      <div
         id="proxy-filter-drawer"
         class="proxy-filter-drawer"
         :class="{ sheet: compact }"
-        :role="compact ? 'dialog' : undefined"
-        :aria-label="compact ? tr('筛选') : undefined"
         data-testid="proxy-filter-drawer"
-        @keydown.esc.stop.prevent="compact ? (optionsOpen = false) : (filtersOpen = false)"
+        @keydown.esc="onDrawerEscape"
       >
-        <div v-if="compact" class="proxy-sheet-head">
-          <span class="proxy-sheet-grabber" aria-hidden="true" />
-          <strong class="proxy-sheet-title">{{ tr('筛选') }}</strong>
-          <button
-            type="button"
-            class="btn ghost sm proxy-sheet-done"
-            data-testid="close-proxy-filters"
-            @click="optionsOpen = false"
-          >{{ tr('完成') }}</button>
-        </div>
         <div v-if="compact" class="proxy-sheet-label">{{ tr('排序') }}</div>
         <div class="proxy-quick-row proxy-sort-row">
           <span v-if="!compact" class="drawer-row-label">{{ tr('排序') }}</span>
@@ -1910,6 +1907,15 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+        <template v-if="compact" #footer>
+          <button
+            type="button"
+            class="btn primary"
+            data-testid="close-proxy-filters"
+            @click="optionsOpen = false"
+          >{{ tr('完成') }}</button>
+        </template>
+      </component>
 
       <div v-if="groups.length > 2" class="proxy-group-nav-row proxy-group-nav-standalone">
         <span v-if="!compact" class="drawer-row-label">{{ tr('分组') }}</span>
@@ -2415,10 +2421,6 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--bg) 96%, transparent);
   box-shadow: 0 0.5px 0 var(--separator);
 }
-/* The sticky bar is a stacking context; lift it above the tab bar while its sheet is up. */
-.page.proxies .proxies-toolbar.sheet-open {
-  z-index: 120;
-}
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 14px;
 }
@@ -2542,67 +2544,20 @@ onBeforeUnmount(() => {
   padding-top: 8px;
   box-shadow: inset 0 0.5px 0 var(--separator);
 }
-.page.proxies .proxy-filter-drawer.sheet {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 120;
-  gap: 10px;
-  width: auto;
-  max-height: min(72dvh, calc(100dvh - var(--safe-top) - 48px));
-  margin: 0;
-  padding: 6px calc(16px + var(--safe-right)) calc(16px + var(--safe-bottom)) calc(16px + var(--safe-left));
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
-  animation: sheet var(--dur-slow) var(--ease);
-}
-.page.proxies .proxy-filter-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 119;
-  background: var(--overlay-bg);
-  animation: fade var(--dur-fast) var(--ease);
-}
-.page.proxies .proxy-sheet-head {
-  position: relative;
+/* Phone: the same options inside the shared Modal sheet (teleported out of .page.proxies). */
+.proxy-filter-drawer.sheet {
   display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 40px;
-  padding-top: 8px;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
 }
-.page.proxies .proxy-sheet-grabber {
-  position: absolute;
-  top: 0;
-  left: 50%;
-  width: 36px;
-  height: 5px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 18%, transparent);
-  transform: translateX(-50%);
-}
-.page.proxies .proxy-sheet-title {
-  font-size: var(--type-title-3);
-  font-weight: 600;
-}
-.page.proxies .proxy-sheet-done {
-  position: absolute;
-  right: -6px;
-  color: var(--accent);
-  font-size: var(--type-body);
-  font-weight: 600;
-}
-.page.proxies .proxy-sheet-label,
-.page.proxies .proxy-filter-drawer.sheet .drawer-row-label {
+.proxy-filter-drawer.sheet .proxy-sheet-label,
+.proxy-filter-drawer.sheet .drawer-row-label {
   color: var(--text-3);
   font-size: var(--type-caption);
   font-weight: 500;
 }
-.page.proxies .proxy-quick-row,
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-row,
 .page.proxies .proxy-group-nav-row {
   display: flex;
   align-items: center;
@@ -2612,28 +2567,21 @@ onBeforeUnmount(() => {
   max-width: 100%;
 }
 /* Phones stack each sheet section under its caption and wrap chips instead of scrolling. */
-.page.proxies .proxy-filter-drawer.sheet .proxy-quick-row {
+.proxy-filter-drawer.sheet .proxy-quick-row {
   flex-direction: column;
   align-items: stretch;
 }
-.page.proxies .proxy-filter-drawer.sheet .proxy-quick-filters {
-  width: 100%;
-  flex-wrap: wrap;
-  overflow: visible;
-  mask-image: none;
-  -webkit-mask-image: none;
-}
-.page.proxies .proxy-sort-row {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-sort-row {
   gap: 8px;
 }
-.compact .page.proxies .proxy-sort-row .segmented {
+.compact :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-sort-row .segmented {
   width: 100%;
 }
-.compact .page.proxies .proxy-sort-row .segmented .segment {
+.compact :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-sort-row .segmented .segment {
   flex: 1 1 0;
   justify-content: center;
 }
-.page.proxies .proxy-quick-filters {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters {
   flex: 1 1 0;
   display: flex;
   align-items: center;
@@ -2647,18 +2595,18 @@ onBeforeUnmount(() => {
   touch-action: pan-x;
   scrollbar-width: none;
 }
-.page.proxies .proxy-quick-filters::-webkit-scrollbar,
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters::-webkit-scrollbar,
 .page.proxies .group-pills::-webkit-scrollbar {
   display: none;
 }
-.page.proxies .proxy-quick-filters.dragging,
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters.dragging,
 .page.proxies .group-pills.dragging,
-.page.proxies .proxy-quick-filters.dragging *,
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters.dragging *,
 .page.proxies .group-pills.dragging * {
   cursor: grabbing;
   user-select: none;
 }
-.page.proxies .drawer-row-label {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .drawer-row-label {
   flex: none;
   padding-right: 2px;
   color: var(--text-3);
@@ -2673,8 +2621,8 @@ onBeforeUnmount(() => {
   margin-left: auto;
   color: var(--text-3);
 }
-.page.proxies .proxy-quick-chip,
-.page.proxies .proxy-quick-reset {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-chip,
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-reset {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -2684,31 +2632,40 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   font-size: var(--type-caption);
 }
-.page.proxies .proxy-quick-count {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-count {
   font-size: 11px;
   opacity: 0.72;
 }
-.page.proxies .region-flag {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .region-flag {
   font-size: 13px;
   line-height: 1;
 }
-.page.proxies .proxy-fav-chip.active .star-icon {
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-fav-chip.active .star-icon {
   color: var(--fair-ink);
 }
-.page.proxies .proxy-quick-filters[data-fade='right'],
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters[data-fade='right'],
 .page.proxies .group-pills[data-fade='right'] {
   mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
 }
-.page.proxies .proxy-quick-filters[data-fade='left'],
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters[data-fade='left'],
 .page.proxies .group-pills[data-fade='left'] {
   mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
 }
-.page.proxies .proxy-quick-filters[data-fade='both'],
+:is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-filters[data-fade='both'],
 .page.proxies .group-pills[data-fade='both'] {
   mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
+}
+
+/* Placed after the fade masks so the wrapped sheet chips never fade (also outranks them). */
+.modal .proxy-filter-drawer.sheet .proxy-quick-filters {
+  width: 100%;
+  flex-wrap: wrap;
+  overflow: visible;
+  mask-image: none;
+  -webkit-mask-image: none;
 }
 
 /* ───────────── Group jump bar ───────────── */
@@ -3486,12 +3443,8 @@ onBeforeUnmount(() => {
     animation: none;
     box-shadow: inset 0 0 0 2px var(--accent);
   }
-  .page.proxies .proxy-filter-drawer.sheet,
-  .page.proxies .proxy-filter-backdrop {
-    animation: none;
-  }
-  .page.proxies .proxy-quick-chip,
-  .page.proxies .proxy-quick-reset,
+  :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-chip,
+  :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-reset,
   .page.proxies .node-fav,
   .page.proxies .group-pill,
   .page.proxies .test-progress-fill,

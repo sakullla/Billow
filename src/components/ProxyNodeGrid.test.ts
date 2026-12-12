@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { h, nextTick } from 'vue'
 import { createDemoBackend } from '../lib/demo'
@@ -39,6 +39,42 @@ function setup(count: number, withHeader = false) {
   vi.spyOn(wrapper.element, 'getBoundingClientRect').mockImplementation(() => ({ top: -host.scrollTop } as DOMRect))
   cleanups.push(() => { wrapper.unmount(); host.remove() })
   return { wrapper, host, nodes }
+}
+
+
+/** Selectors whose subject (last compound) is a `.node` row and that declare a (min/max) height. */
+function rowHeightOverrides(css: string): string[] {
+  const hits: string[] = []
+  const source = css.replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const match of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const body = match[2]!
+    if (!/(?:^|[\s;])(?:min-|max-)?height\s*:/.test(body)) continue
+    for (const selector of splitTopLevel(match[1]!.trim(), ',')) {
+      const subject = splitTopLevel(selector.trim(), ' ').filter(Boolean).pop() ?? ''
+      // A pseudo-element (separator hairline, glow) is not the row box itself.
+      if (subject.includes('::')) continue
+      if (/\.node(?![-\w])/.test(subject.replace(/:(?:not|is|where|has)\([^)]*\)/g, ''))) hits.push(selector.trim())
+    }
+  }
+  return hits
+}
+
+function splitTopLevel(text: string, separator: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let current = ''
+  for (const char of text.replace(/\s*([>+~])\s*/g, ' ')) {
+    if (char === '(') depth += 1
+    if (char === ')') depth -= 1
+    if (depth === 0 && (separator === ' ' ? /\s/.test(char) : char === separator)) {
+      parts.push(current)
+      current = ''
+    } else {
+      current += char
+    }
+  }
+  parts.push(current)
+  return parts
 }
 
 describe('proxy grid windowing', () => {
@@ -151,8 +187,26 @@ describe('row geometry matches the painted rows', () => {
     expect(source).toMatch(/:deep\(\.node\)\s*\{[^}]*height:\s*var\(--node-height\)/)
     const page = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     const style = page.slice(page.indexOf('<style'))
-    // The page stylesheet must not re-introduce row heights that disagree with NODE_ROW.
-    expect(style).not.toMatch(/\.node[^-\w{]*\{[^}]*(?:^|[\s;])(?:min-)?height:/m)
+    // The page stylesheet must not re-introduce row heights that disagree with NODE_ROW,
+    // whatever the selector shape (`.node {`, `.nodes.list .node.selected {`, `:is(...) .node:hover {`).
+    expect(rowHeightOverrides(style)).toEqual([])
+  })
+
+  it('flags any page rule whose subject is a node row and sets a height', () => {
+    const css = `
+      .page.proxies .nodes.list .node.selected { min-height: 60px; }
+      .compact .page.proxies .node:hover { height: 50px }
+      @media (max-width: 600px) { :is(.a, .b) .node.located { max-height: 10px; } }
+      .page.proxies .node .node-name { height: 12px; }
+      .page.proxies .node-fav { height: 20px; }
+      .page.proxies .nodes.list .node + .node::after { height: 0.5px; }
+      .page.proxies .node { color: red; line-height: 1.2; }
+    `
+    expect(rowHeightOverrides(css)).toEqual([
+      '.page.proxies .nodes.list .node.selected',
+      '.compact .page.proxies .node:hover',
+      ':is(.a, .b) .node.located',
+    ])
   })
 })
 
@@ -525,8 +579,10 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     // Filtering to a failed-only node while hideFailed is active shows explicit hide-failed empty guidance.
     await wrapper.find('[data-testid="toggle-options"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="hide-failed-nodes"]').trigger('click')
-    await wrapper.find('[data-testid="region-filter-SG"]').trigger('click')
+    // Phone filters open in the shared Modal sheet teleported to <body>.
+    const sheet = new DOMWrapper(document.body).get('[role="dialog"] [data-testid="proxy-filter-drawer"]')
+    await sheet.get('[data-testid="hide-failed-nodes"]').trigger('click')
+    await sheet.get('[data-testid="region-filter-SG"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="no-match"]').text()).toContain('超时')
     expect(wrapper.find('[data-testid="show-failed-nodes-empty"]').exists()).toBe(true)
