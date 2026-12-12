@@ -206,6 +206,9 @@ pub trait TunGrant: Send {
     /// The adapter the kernel about to carry TUN creates (configured name or
     /// the engine default), so the Windows block permits exactly that one.
     fn set_kill_switch_device(&mut self, _device: Option<String>) {}
+    /// A TUN kernel was respawned while armed: arm again for the adapter it
+    /// created. The new block replaces the old one only once installed.
+    fn rearm_kill_switch(&mut self) {}
 }
 
 /// Android VPN. `authorize` asks the system. `establish` starts the service and returns the TUN fd.
@@ -872,7 +875,17 @@ impl HostTun {
 
     fn arm(&mut self) {
         let Some(allow_lan) = self.kill_switch else { return };
-        self.kill_switch_armed = arm_platform_kill_switch(self.kernel_path.as_deref(), allow_lan, self.tun_device.as_deref());
+        let armed = arm_platform_kill_switch(self.kernel_path.as_deref(), allow_lan, self.tun_device.as_deref());
+        // A failed Windows re-arm leaves the previous WFP session installed,
+        // so it still blocks and must still be disarmed later.
+        self.kill_switch_armed = armed || (cfg!(target_os = "windows") && self.kill_switch_armed);
+    }
+
+    /// Re-arm while TUN carries traffic with the switch on (R5).
+    fn rearm(&mut self) {
+        if self.enabled && self.kill_switch.is_some() {
+            self.arm();
+        }
     }
 
     fn disarm(&mut self) {
@@ -1059,6 +1072,10 @@ impl TunGrant for HostTun {
 
     fn set_kill_switch_device(&mut self, device: Option<String>) {
         self.tun_device = device.filter(|name| !name.trim().is_empty());
+    }
+
+    fn rearm_kill_switch(&mut self) {
+        self.rearm();
     }
 
     fn release_kill_switch(&mut self) {

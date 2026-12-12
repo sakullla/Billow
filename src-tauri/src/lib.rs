@@ -1327,11 +1327,14 @@ fn sync_packet_session(session: &mut ProfileSession, connection_details: bool) -
 fn profile_snapshot(app: &AppHandle, connection_details: bool) -> ProfileSnapshot {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
-        let snapshot = with_profile(app, |session| ProfileSnapshot {
-            ios_engines: sync_packet_session(session, connection_details),
-            ..session.book.snapshot()
+        let (snapshot, change) = with_profile(app, |session| {
+            let snapshot = ProfileSnapshot {
+                ios_engines: sync_packet_session(session, connection_details),
+                ..session.book.snapshot()
+            };
+            (snapshot, take_kill_switch_change(&session.book))
         });
-        emit_kill_switch_state(app, &snapshot);
+        emit_kill_switch_change(app, change);
         return snapshot;
     }
     let (mihomo, rust) = engine_paths(app);
@@ -1349,17 +1352,19 @@ fn profile_snapshot(app: &AppHandle, connection_details: bool) -> ProfileSnapsho
     } = &mut *session;
     if !runtime.running() {
         if let Some(recovered) = book.recover_crashed_kernel(runtime, proxy, tun, vpn) {
+            let change = take_kill_switch_change(book);
             drop(session);
-            emit_kill_switch_state(app, &recovered);
+            emit_kill_switch_change(app, change);
             publish_android(app);
             return recovered;
         }
     }
     book.sync_runtime_view(runtime, connection_details);
     let snapshot = book.snapshot();
+    let change = take_kill_switch_change(book);
     drop(session);
     // The polled read also heals a missed transition (R5).
-    emit_kill_switch_state(app, &snapshot);
+    emit_kill_switch_change(app, change);
     snapshot
 }
 
@@ -1388,7 +1393,7 @@ fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot 
     let (mihomo, rust) = engine_paths(app);
     let client = subscription_client(&app);
     let store = app.state::<ProfileStore>();
-    let snapshot = {
+    let (snapshot, change) = {
         let mut session = lock_profiles(&store.session);
         prepare_runtime_paths(&mut session, mihomo, rust);
         checkpoint_traffic_history(app, &mut session);
@@ -1405,10 +1410,11 @@ fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot 
             book.enable(id, &client, runtime);
         }
         book.apply_release(proxy, tun, vpn);
+        book.rearm_kill_switch_if_due(tun);
         book.reconcile_system_proxy(proxy);
-        book.snapshot()
+        (book.snapshot(), take_kill_switch_change(book))
     };
-    emit_kill_switch_state(app, &snapshot);
+    emit_kill_switch_change(app, change);
     // Switching profiles can release or re-establish the VPN (R41).
     sync_ios_shortcuts_index(&snapshot);
     publish_android(app);
@@ -1425,10 +1431,15 @@ fn with_session(
     let mut session = lock_profiles(&store.session);
     prepare_runtime_paths(&mut session, mihomo, rust);
     let snapshot = change(&mut session);
+    let kill_switch = {
+        let ProfileSession { book, tun, .. } = &mut *session;
+        book.rearm_kill_switch_if_due(tun);
+        take_kill_switch_change(book)
+    };
     drop(session);
     // Every snapshot-producing session change (connect, disconnect, TUN, tray,
     // Android toggles) keeps the Kill Switch event in step (R5).
-    emit_kill_switch_state(app, &snapshot);
+    emit_kill_switch_change(app, kill_switch);
     snapshot
 }
 
@@ -1806,9 +1817,13 @@ fn with_session_result<T>(
         let ProfileSession { book, proxy, .. } = &mut *session;
         book.reconcile_system_proxy(proxy);
     }
-    let (blocking, reason) = kill_switch_state_of(&session.book);
+    let change = {
+        let ProfileSession { book, tun, .. } = &mut *session;
+        book.rearm_kill_switch_if_due(tun);
+        take_kill_switch_change(book)
+    };
     drop(session);
-    sync_kill_switch_event(app, blocking, reason);
+    emit_kill_switch_change(app, change);
     outcome
 }
 
@@ -2936,22 +2951,44 @@ fn kill_switch_event_change(last: &AtomicBool, blocking: bool, reason: Option<St
         .then(|| KillSwitchEvent { blocking, reason: if blocking { reason } else { None } })
 }
 
+/// A block transition seen under the session lock, numbered in that order.
+struct KillSwitchChange {
+    seq: u64,
+    event: KillSwitchEvent,
+}
+
+static KILL_SWITCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Highest `KillSwitchChange::seq` already sent to the window.
+static KILL_SWITCH_EMITTED: Mutex<u64> = Mutex::new(0);
+
 /// `kill-switch-blocking` fires when the block starts or ends; the home banner
 /// with 恢复网络 only exists while it is on. Every path that changes the
 /// session reports here, so a block lifted by connect / disconnect / TUN off
-/// is announced as well.
-fn sync_kill_switch_event(app: &AppHandle, blocking: bool, reason: Option<String>) {
-    if let Some(event) = kill_switch_event_change(&KILL_SWITCH_BLOCKING, blocking, reason) {
-        let _ = app.emit("kill-switch-blocking", event);
+/// is announced as well. Call it while holding the profile session lock: the
+/// swap and its sequence number then follow the order of the state changes
+/// even across threads (R5).
+fn take_kill_switch_change(book: &ProfileBook) -> Option<KillSwitchChange> {
+    kill_switch_event_change(&KILL_SWITCH_BLOCKING, book.kill_switch_blocking(), book.kill_switch_block_reason())
+        .map(|event| KillSwitchChange { seq: KILL_SWITCH_SEQ.fetch_add(1, Ordering::SeqCst) + 1, event })
+}
+
+/// Whether a change numbered `seq` is still the newest one to send; a later
+/// transition that went out first makes it stale.
+fn kill_switch_emit_due(emitted: &mut u64, seq: u64) -> bool {
+    if seq <= *emitted {
+        return false;
     }
+    *emitted = seq;
+    true
 }
 
-fn kill_switch_state_of(book: &ProfileBook) -> (bool, Option<String>) {
-    (book.kill_switch_blocking(), book.kill_switch_block_reason())
-}
-
-fn emit_kill_switch_state(app: &AppHandle, snapshot: &ProfileSnapshot) {
-    sync_kill_switch_event(app, snapshot.kill_switch_blocking, snapshot.failure.clone());
+/// Send a change taken under the session lock, after that lock is released.
+fn emit_kill_switch_change(app: &AppHandle, change: Option<KillSwitchChange>) {
+    let Some(change) = change else { return };
+    let mut emitted = KILL_SWITCH_EMITTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kill_switch_emit_due(&mut emitted, change.seq) {
+        let _ = app.emit("kill-switch-blocking", change.event);
+    }
 }
 
 fn kill_switch_host(engine: Engine) -> takeover::KillSwitchHost {
@@ -3041,7 +3078,6 @@ fn set_kill_switch(app: AppHandle, enabled: bool, allow_lan: Option<bool>) -> Re
             let _ = ios_vpn::stop_tunnel();
         }
     }
-    emit_kill_switch_state(&app, &snapshot);
     publish_android(&app);
     Ok(snapshot)
 }
@@ -3060,7 +3096,6 @@ fn restore_network(app: AppHandle) -> ProfileSnapshot {
     {
         let _ = ios_vpn::stop_tunnel();
     }
-    emit_kill_switch_state(&app, &snapshot);
     sync_ios_shortcuts_index(&snapshot);
     publish_android(&app);
     snapshot
@@ -4432,9 +4467,13 @@ fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession)
     let mut session = lock_profiles(&store.session);
     prepare_runtime_paths(&mut session, mihomo, rust);
     let outcome = change(&mut session);
-    let (blocking, reason) = kill_switch_state_of(&session.book);
+    let kill_switch = {
+        let ProfileSession { book, tun, .. } = &mut *session;
+        book.rearm_kill_switch_if_due(tun);
+        take_kill_switch_change(book)
+    };
     drop(session);
-    sync_kill_switch_event(app, blocking, reason);
+    emit_kill_switch_change(app, kill_switch);
     outcome
 }
 
@@ -4762,17 +4801,18 @@ fn spawn_kernel_guardian(app: &AppHandle) {
 
             // Kill Switch fail-closed restarts ride on this loop (R5): no extra
             // timer exists while nothing blocks.
-            let (blocking, retried) = with_profile(&handle, |session| {
-                let ProfileSession { book, runtime, vpn, .. } = session;
+            let (blocking, retried, change) = with_profile(&handle, |session| {
+                let ProfileSession { book, runtime, tun, vpn, .. } = session;
                 if !book.kill_switch_blocking() {
-                    return (false, None);
+                    return (false, None, None);
                 }
-                let retried = if runtime.running() { None } else { book.retry_kill_switch_restart(runtime, vpn) };
-                (book.kill_switch_blocking(), retried)
+                let retried = if runtime.running() { None } else { book.retry_kill_switch_restart(runtime, tun, vpn) };
+                let change = retried.is_some().then(|| take_kill_switch_change(book)).flatten();
+                (book.kill_switch_blocking(), retried, change)
             });
             if let Some(snapshot) = retried {
                 if !shutdown::suppress_background_work() {
-                    emit_kill_switch_state(&handle, &snapshot);
+                    emit_kill_switch_change(&handle, change);
                     publish_android(&handle);
                     refresh_tray(&handle, &snapshot);
                     let _ = handle.emit("profile-changed", snapshot);
@@ -4898,7 +4938,6 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             });
             if let Some(snapshot) = recovered {
                 if !shutdown::suppress_background_work() {
-                    emit_kill_switch_state(&handle, &snapshot);
                     publish_android(&handle);
                     refresh_tray(&handle, &snapshot);
                     let _ = handle.emit("profile-changed", snapshot);
@@ -5971,7 +6010,7 @@ fn publish_android(app: &AppHandle) {
     // a newer disconnected status while the ticker is parked.
     let mut observed = OBSERVED.lock().unwrap_or_else(|error| error.into_inner());
     let (link, launch, kill_switch) = with_profile(app, |session| {
-        let kill_switch = kill_switch_state_of(&session.book);
+        let kill_switch = take_kill_switch_change(&session.book);
         let mut link = session.book.link_status();
         let sample = (link.connected && current_android_metric_demand().widget_rates)
             .then(|| session.runtime.android_traffic_sample()).flatten();
@@ -5986,7 +6025,7 @@ fn publish_android(app: &AppHandle) {
         }
         (link, launch, kill_switch)
     });
-    sync_kill_switch_event(app, kill_switch.0, kill_switch.1);
+    emit_kill_switch_change(app, kill_switch);
     ANDROID_LINK_CONNECTED.store(link.connected, Ordering::SeqCst);
     let (was_connected, previous_launch) =
         std::mem::replace(&mut *observed, (link.connected, launch));
@@ -9484,6 +9523,18 @@ rules:
         assert_eq!(off, KillSwitchEvent { blocking: false, reason: None });
         // …so the next crash block is announced again.
         assert!(kill_switch_event_change(&last, true, None).is_some_and(|event| event.blocking));
+    }
+
+    #[test]
+    fn a_stale_kill_switch_change_never_overtakes_a_newer_one() {
+        // Thread A saw the block (seq 1), thread B then lifted it (seq 2) and
+        // sent first: A's late `blocking=true` must not reopen the banner.
+        let mut emitted = 0;
+        assert!(kill_switch_emit_due(&mut emitted, 2));
+        assert!(!kill_switch_emit_due(&mut emitted, 1), "stale");
+        assert!(!kill_switch_emit_due(&mut emitted, 2), "no repeat");
+        assert!(kill_switch_emit_due(&mut emitted, 3));
+        assert_eq!(emitted, 3);
     }
 
     #[test]

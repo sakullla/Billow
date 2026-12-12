@@ -1191,6 +1191,12 @@ pub trait KernelLaunch {
         self.start_or_reload(config_yaml)
     }
 
+    /// When the running kernel process was spawned; a new value after a
+    /// reload means the process (and any TUN adapter it owns) was replaced.
+    fn process_started(&self) -> Option<Instant> {
+        None
+    }
+
     /// Which engine the next launch uses. Older fakes keep Mihomo semantics.
     fn engine(&self) -> Engine {
         Engine::Mihomo
@@ -2972,6 +2978,10 @@ impl KernelLaunch for ProcessRuntime {
         self.launch(config_yaml, force)
     }
 
+    fn process_started(&self) -> Option<Instant> {
+        self.started
+    }
+
     fn engine(&self) -> Engine {
         self.engine
     }
@@ -3655,6 +3665,13 @@ pub struct ProfileBook {
     /// Apple Packet Tunnel was last seen up and no user disconnect followed:
     /// an extension failure now means `includeAllNetworks` blocks (R5).
     packet_expect_up: bool,
+    /// Errors the Apple extension already reported while this session was up
+    /// (non-fatal warnings). A stop that carries only one of these is not a
+    /// runtime failure (R5).
+    packet_session_errors: Vec<String>,
+    /// A TUN reload respawned the desktop kernel with the Kill Switch on: the
+    /// Windows block must be re-armed for the adapter it recreated (R5).
+    kill_switch_rearm_due: bool,
     /// Android status hero node and delay keyed by a fingerprint of their
     /// inputs, so the widget tick does not rebuild the node catalog (R8).
     #[cfg(any(target_os = "android", test))]
@@ -3784,6 +3801,8 @@ impl ProfileBook {
             node_probe_suppressed: false,
             auto_test_pending: BTreeSet::new(),
             packet_expect_up: false,
+            packet_session_errors: Vec::new(),
+            kill_switch_rearm_due: false,
             #[cfg(any(target_os = "android", test))]
             hero_cache: Mutex::new(None),
             #[cfg(test)]
@@ -4137,13 +4156,19 @@ impl ProfileBook {
         vpn: &mut dyn VpnGrant,
     ) -> ProfileSnapshot {
         if self.platform == ClientPlatform::Ios { return self.snapshot(); }
+        // The Apple block is the system's (includeAllNetworks), only mirrored
+        // here: starting the tunnel is the recovery, so the mirror goes and the
+        // normal start below runs (R5, R9).
+        if self.platform == ClientPlatform::MacPacketTunnel && self.kill_switch_block.is_some() {
+            self.note_packet_user_disconnect();
+        }
         // Connecting while the Kill Switch blocks is an immediate restart
         // attempt (R5): the platform block stays through connection setup and
         // is only dropped once the new kernel runs; a failed start keeps it.
         if self.kill_switch_block.is_some() {
             self.crash_recoveries = 0;
             self.last_crash_ms = None;
-            return self.kill_switch_restart_now(kernel, vpn);
+            return self.kill_switch_restart_now(kernel, tun, vpn);
         }
         // A new connection attempt retires the previous home failure and crash counter. Switches do not.
         self.home_failure = None;
@@ -4631,13 +4656,18 @@ impl ProfileBook {
     pub fn retry_kill_switch_restart(
         &mut self,
         kernel: &mut dyn KernelLaunch,
+        tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> Option<ProfileSnapshot> {
+        if !matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::Android) {
+            // Apple blocks are the system's; Billow never restarts the extension.
+            return None;
+        }
         let block = self.kill_switch_block.clone()?;
         if self.shutting_down || now_ms() < block.next_retry_ms || crate::shutdown::suppress_background_work() {
             return None;
         }
-        Some(self.kill_switch_restart_now(kernel, vpn))
+        Some(self.kill_switch_restart_now(kernel, tun, vpn))
     }
 
     /// One restart attempt from the blocked state, due or not. Without a block
@@ -4645,6 +4675,7 @@ impl ProfileBook {
     fn kill_switch_restart_now(
         &mut self,
         kernel: &mut dyn KernelLaunch,
+        tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> ProfileSnapshot {
         let Some(block) = self.kill_switch_block.clone() else {
@@ -4660,7 +4691,8 @@ impl ProfileBook {
                     Err(_) => false,
                 }
             }
-            _ => false,
+            // No restart Billow owns: leave the block and its schedule alone.
+            _ => return self.publish(kernel),
         };
         self.append_logs(kernel.pull_logs());
         if restarted {
@@ -4672,6 +4704,13 @@ impl ProfileBook {
             if self.platform == ClientPlatform::Android {
                 self.takeover.vpn = true;
                 vpn.resume_kill_switch();
+            } else {
+                // The restarted kernel may have recreated the Wintun adapter:
+                // the new block permits its current LUID before the old one
+                // is dropped (R5).
+                self.kill_switch_rearm_due = false;
+                tun.set_kill_switch_device(self.tun_device());
+                tun.rearm_kill_switch();
             }
             self.record_info_log(crate::i18n::tr(crate::i18n::Key::KillSwitchRestored));
         } else {
@@ -4679,6 +4718,20 @@ impl ProfileBook {
             self.kill_switch_block = Some(KillSwitchBlock { attempts, next_retry_ms: now + kill_switch_backoff(attempts) });
         }
         self.publish(kernel)
+    }
+
+    /// Re-arm the platform block after a reload respawned the TUN kernel
+    /// (R5). Arming installs the new permit before dropping the old session,
+    /// so the adapter the new process created is never left blocked.
+    pub fn rearm_kill_switch_if_due(&mut self, tun: &mut dyn TunGrant) {
+        if !std::mem::take(&mut self.kill_switch_rearm_due) {
+            return;
+        }
+        if self.platform != ClientPlatform::Desktop || !self.settings.kill_switch || !self.takeover.tun || self.kill_switch_block.is_some() {
+            return;
+        }
+        tun.set_kill_switch_device(self.tun_device());
+        tun.rearm_kill_switch();
     }
 
     /// Why the Kill Switch blocks, for the `kill-switch-blocking` event.
@@ -5111,6 +5164,7 @@ impl ProfileBook {
         }
         match self.reload(kernel, true, None) {
             Ok(_) => {
+                self.kill_switch_rearm_due = false;
                 tun.set_kill_switch_device(self.tun_device());
                 let _ = tun.set_enabled(true);
                 let mut model = self.link_model();
@@ -5171,6 +5225,8 @@ impl ProfileBook {
         match self.reload(kernel, tun_enable, None) {
             Ok(port) => {
                 if tun_enable {
+                    // set_enabled(true) arms for the current adapter.
+                    self.kill_switch_rearm_due = false;
                     tun.set_kill_switch_device(self.tun_device());
                 }
                 let _ = tun.set_enabled(tun_enable);
@@ -5769,6 +5825,7 @@ impl ProfileBook {
             _ => None,
         };
         kernel.set_tun_fd(android_fd);
+        let spawned_before = kernel.process_started();
         // A fresh VpnService descriptor means the previous TUN session ended.
         // Even if the host reuses the fd number and the YAML text is
         // identical, the Rust process must be respawned to inherit the new fd.
@@ -5801,6 +5858,16 @@ impl ProfileBook {
         }
         self.runtime_base = Some(base);
         self.mixed_port = Some(i64::from(port));
+        // A respawned TUN kernel can recreate its adapter under a new LUID;
+        // the Windows Kill Switch permit must follow it (R5).
+        if self.platform == ClientPlatform::Desktop
+            && tun_enable
+            && self.settings.kill_switch
+            && spawned_before.is_some()
+            && kernel.process_started() != spawned_before
+        {
+            self.kill_switch_rearm_due = true;
+        }
         self.apply_live_selections(kernel);
         Ok(port)
     }
@@ -6688,8 +6755,21 @@ impl ProfileBook {
         if !matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel) {
             return;
         }
+        let error = extension_error.map(str::trim).filter(|reason| !reason.is_empty());
         if self.connected {
+            if !self.packet_expect_up {
+                // A successful start rewrites the extension status file, so
+                // only what this session reports counts from here on.
+                self.packet_session_errors.clear();
+            }
             self.packet_expect_up = true;
+            // A live session's error is a non-fatal engine warning; seeing the
+            // same text after a stop does not make that stop a failure.
+            if let Some(core) = error.map(packet_error_core) {
+                if !self.packet_session_errors.iter().any(|known| known == core) && self.packet_session_errors.len() < 8 {
+                    self.packet_session_errors.push(core.to_string());
+                }
+            }
             if self.kill_switch_block.take().is_some() {
                 self.home_failure = None;
                 self.home_failure_hint = None;
@@ -6700,7 +6780,13 @@ impl ProfileBook {
         if self.packet_session_state != PacketSessionState::Disconnected {
             return;
         }
-        let failure = extension_error.map(str::trim).filter(|reason| !reason.is_empty());
+        // Only an error this session had not reported yet marks the stop as
+        // the extension's failure (handleRuntimeFailure); a user stop from
+        // Settings / Shortcuts carries at most a warning already seen.
+        let failure = error.filter(|reason| {
+            let core = packet_error_core(reason);
+            !self.packet_session_errors.iter().any(|known| known == core)
+        });
         if self.packet_expect_up && self.settings.kill_switch && self.kill_switch_block.is_none() {
             if let Some(reason) = failure {
                 // Billow never restarts the extension itself: no retry is due.
@@ -7976,6 +8062,20 @@ fn default_tun_device(engine: Engine) -> &'static str {
 
 /// Backoff between restart attempts while the Kill Switch blocks (R5).
 const KILL_SWITCH_BACKOFF_MS: [u64; 5] = [2_000, 5_000, 10_000, 30_000, 60_000];
+
+/// The extension's error text without the host's ` (code N)` suffix: the
+/// live status reply and the stopped status file then compare equal (R5).
+#[cfg_attr(not(any(target_os = "ios", target_os = "macos", test)), allow(dead_code))]
+fn packet_error_core(error: &str) -> &str {
+    let error = error.trim();
+    if let Some(start) = error.rfind(" (code ") {
+        let tail = &error[start + " (code ".len()..];
+        if tail.strip_suffix(')').is_some_and(|code| !code.is_empty() && code.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit())) {
+            return error[..start].trim_end();
+        }
+    }
+    error
+}
 
 fn kill_switch_backoff(attempts: u32) -> u64 {
     KILL_SWITCH_BACKOFF_MS[(attempts as usize).min(KILL_SWITCH_BACKOFF_MS.len() - 1)]
@@ -21355,17 +21455,34 @@ rules:
         exit: Option<String>,
         starts: usize,
         last_yaml: String,
+        /// Every start spawns a new process (a forced restart or a crash
+        /// recovery); otherwise a running kernel hot-reloads in place.
+        spawned: Option<Instant>,
+        base: Instant,
     }
 
     impl KernelLaunch for KsKernel {
         fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+            self.start_or_reload_with(yaml, false)
+        }
+        fn start_or_reload_with(&mut self, yaml: &str, force: bool) -> Result<(), String> {
             self.starts += 1;
             self.last_yaml = yaml.to_string();
             if self.fail {
                 self.alive = false;
+                self.spawned = None;
                 return Err("启动失败".to_string());
             }
+            if force || !self.alive {
+                self.spawned = Some(self.base + Duration::from_millis(self.starts as u64));
+            }
             self.alive = true;
+            Ok(())
+        }
+        fn process_started(&self) -> Option<Instant> {
+            self.spawned
+        }
+        fn select_packet_profile(&mut self, _yaml: &str) -> Result<(), String> {
             Ok(())
         }
         fn running(&mut self) -> bool {
@@ -21378,10 +21495,11 @@ rules:
 
     impl KsKernel {
         fn new() -> Self {
-            Self { alive: false, fail: false, exit: None, starts: 0, last_yaml: String::new() }
+            Self { alive: false, fail: false, exit: None, starts: 0, last_yaml: String::new(), spawned: None, base: Instant::now() }
         }
         fn crash(&mut self) {
             self.alive = false;
+            self.spawned = None;
             self.exit = Some("退出码 9".to_string());
         }
     }
@@ -21391,6 +21509,8 @@ rules:
         hold: bool,
         enabled: bool,
         releases: usize,
+        rearms: usize,
+        device: Option<String>,
     }
 
     impl TunGrant for HoldTun {
@@ -21406,6 +21526,12 @@ rules:
         }
         fn release_kill_switch(&mut self) {
             self.releases += 1;
+        }
+        fn set_kill_switch_device(&mut self, device: Option<String>) {
+            self.device = device;
+        }
+        fn rearm_kill_switch(&mut self) {
+            self.rearms += 1;
         }
     }
 
@@ -21479,10 +21605,10 @@ rules:
         assert!(json.contains("\"kill_switch_blocking\":true"));
 
         // Restarts back off and the block stays while they fail.
-        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none(), "not due yet");
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).is_none(), "not due yet");
         book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
         let starts = kernel.starts;
-        let still = book.retry_kill_switch_restart(&mut kernel, &mut vpn).expect("a due retry runs");
+        let still = book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).expect("a due retry runs");
         assert_eq!(kernel.starts, starts + 1);
         assert!(still.kill_switch_blocking);
         let block = book.kill_switch_block.clone().unwrap();
@@ -21507,9 +21633,9 @@ rules:
         assert!(book.kill_switch_blocking());
         kernel.fail = false;
         book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
-        let healed = book.retry_kill_switch_restart(&mut kernel, &mut vpn).unwrap();
+        let healed = book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).unwrap();
         assert!(healed.connected && healed.kernel_running && healed.tun && !healed.kill_switch_blocking);
-        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none(), "nothing to retry");
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).is_none(), "nothing to retry");
 
         // Blocking again, then the switch goes off: the block is lifted.
         kernel.fail = true;
@@ -21568,7 +21694,7 @@ rules:
 
         vpn.fail_establish = false;
         book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
-        let healed = book.retry_kill_switch_restart(&mut kernel, &mut vpn).unwrap();
+        let healed = book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).unwrap();
         assert!(healed.connected && healed.vpn && !healed.kill_switch_blocking);
         assert_eq!(vpn.resumes, 1);
 
@@ -21701,9 +21827,10 @@ rules:
         let (yaml, _) = apply_settings(&grouped_config(), &settings, true).unwrap();
         assert!(!yaml.contains(nodes::PROBE_GROUP) && !yaml.contains("kill-switch"));
         let mut kernel = KsKernel::new();
+        let mut tun = MemoryTun::default();
         let mut vpn = MemoryVpn::default();
         assert!(!book.kill_switch_blocking());
-        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none());
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).is_none());
         assert_eq!(kernel.starts, 0, "no restart attempt without a block");
         assert!(!book.take_auto_test("p1"));
         assert!(book.node_probe_port().is_none());
@@ -21854,8 +21981,9 @@ rules:
         assert!(book.snapshot().kill_switch_blocking);
         assert!(book.kill_switch_block_reason().is_some_and(|reason| reason.contains("extension crashed")));
         let mut kernel = KsKernel::new();
+        let mut tun = MemoryTun::default();
         let mut vpn = MemoryVpn::default();
-        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none(), "Billow never restarts it");
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).is_none(), "Billow never restarts it");
         // The system brought the tunnel back: the block ends.
         book.connected = true;
         book.packet_session_state = PacketSessionState::Connected;
@@ -21885,6 +22013,152 @@ rules:
         book.packet_session_state = PacketSessionState::Disconnected;
         book.observe_packet_kill_switch(Some("extension crashed"));
         assert!(!book.kill_switch_blocking());
+    }
+
+    // ----- T5-A3 review fixes -----
+
+    fn mac_blocked_book(name: &str) -> (TempDir, ProfileBook, KsKernel) {
+        let dir = temp_dir(name);
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::MacPacketTunnel);
+        book.add_local("a.yaml", &config(7890));
+        let mut kernel = KsKernel::new();
+        book.enable("p1", &RejectSource, &mut kernel);
+        book.settings.kill_switch = true;
+        book.connected = true;
+        book.packet_session_state = PacketSessionState::Connected;
+        book.observe_packet_kill_switch(None);
+        book.connected = false;
+        book.packet_session_state = PacketSessionState::Disconnected;
+        book.observe_packet_kill_switch(Some("extension crashed (code 6)"));
+        assert!(book.kill_switch_blocking());
+        (dir, book, kernel)
+    }
+
+    #[test]
+    fn mac_packet_tunnel_connect_from_a_mirrored_block_starts_the_tunnel() {
+        let (_dir, mut book, mut kernel) = mac_blocked_book("ks-mac-connect");
+        let mut proxy = MemoryProxy::default();
+        let mut tun = HoldTun::default();
+        let mut vpn = MemoryVpn::default();
+        let starts = kernel.starts;
+        let connected = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(kernel.starts, starts + 1, "connect starts the tunnel");
+        assert!(!connected.kill_switch_blocking && !book.kill_switch_blocking());
+        assert!(connected.failure.is_none());
+        assert_eq!(tun.releases + tun.rearms, 0, "no desktop block is touched");
+        // The guardian never retries an Apple block, even a stale one.
+        book.kill_switch_block = Some(KillSwitchBlock { attempts: 0, next_retry_ms: 0 });
+        let starts = kernel.starts;
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).is_none());
+        assert_eq!(kernel.starts, starts);
+        let block = book.kill_switch_block.clone().unwrap();
+        assert_eq!((block.attempts, block.next_retry_ms), (0, 0), "the schedule is left alone");
+    }
+
+    #[test]
+    fn mac_packet_tunnel_connect_from_a_block_reports_a_failed_start_without_blocking() {
+        let (_dir, mut book, mut kernel) = mac_blocked_book("ks-mac-connect-fail");
+        kernel.fail = true;
+        let mut proxy = MemoryProxy::default();
+        let mut tun = HoldTun::default();
+        let mut vpn = MemoryVpn::default();
+        let starts = kernel.starts;
+        let failed = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(kernel.starts, starts + 1, "a start was attempted");
+        assert!(!failed.kill_switch_blocking && !failed.connected);
+        assert!(failed.failure.is_some(), "the start failure is reported as usual");
+    }
+
+    #[test]
+    fn a_fail_closed_restart_rearms_the_block_for_the_current_adapter() {
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-rearm-restart", true);
+        assert_eq!(tun.rearms, 0, "connecting arms through set_enabled, not a re-arm");
+        kernel.fail = true;
+        kernel.crash();
+        book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
+        book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).unwrap();
+        assert_eq!(tun.rearms, 0, "a failed restart keeps the old block as is");
+        kernel.fail = false;
+        book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
+        let healed = book.retry_kill_switch_restart(&mut kernel, &mut tun, &mut vpn).unwrap();
+        assert!(healed.connected && !healed.kill_switch_blocking);
+        assert_eq!(tun.rearms, 1, "re-armed for the restarted kernel's adapter");
+        assert_eq!(tun.device, book.tun_device());
+        assert_eq!(tun.releases, 0, "never opened in between");
+        book.rearm_kill_switch_if_due(&mut tun);
+        assert_eq!(tun.rearms, 1, "nothing else is due");
+    }
+
+    #[test]
+    fn a_tun_reload_that_respawns_the_kernel_rearms_the_block() {
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-rearm-reload", true);
+        book.rearm_kill_switch_if_due(&mut tun);
+        assert_eq!(tun.rearms, 0, "set_tun already armed");
+        // A forced restart respawns the TUN kernel.
+        book.restart_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        book.rearm_kill_switch_if_due(&mut tun);
+        assert_eq!(tun.rearms, 1);
+        assert_eq!(tun.device.as_deref(), book.tun_device().as_deref());
+        book.rearm_kill_switch_if_due(&mut tun);
+        assert_eq!(tun.rearms, 1, "once per respawn");
+        // A hot reload keeps the process and its adapter.
+        let starts = kernel.starts;
+        let _ = book.reload(&mut kernel, true, None);
+        assert_eq!(kernel.starts, starts + 1);
+        book.rearm_kill_switch_if_due(&mut tun);
+        assert_eq!(tun.rearms, 1, "same process: nothing to re-arm");
+
+        // Without the Kill Switch a respawn arms nothing.
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-rearm-off", false);
+        book.restart_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        book.rearm_kill_switch_if_due(&mut tun);
+        assert_eq!(tun.rearms, 0);
+    }
+
+    #[test]
+    fn apple_stop_with_a_warning_seen_while_up_is_not_an_extension_failure() {
+        let dir = temp_dir("ks-apple-warning");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::MacPacketTunnel);
+        book.settings.kill_switch = true;
+        let up = |book: &mut ProfileBook, error: Option<&str>| {
+            book.connected = true;
+            book.packet_session_state = PacketSessionState::Connected;
+            book.observe_packet_kill_switch(error);
+        };
+        let down = |book: &mut ProfileBook, error: Option<&str>| {
+            book.connected = false;
+            book.packet_session_state = PacketSessionState::Disconnected;
+            book.observe_packet_kill_switch(error);
+        };
+        // A stale failure from an earlier session, then a healthy start with a
+        // non-fatal engine warning, then a stop from Settings that writes the
+        // same warning into the status file: no block.
+        down(&mut book, Some("old crash (code 6)"));
+        up(&mut book, Some("loopback listen 127.0.0.1:0 failed"));
+        down(&mut book, Some("loopback listen 127.0.0.1:0 failed (code 7)"));
+        assert!(!book.kill_switch_blocking(), "a user stop with a known warning");
+        // The next session forgets that warning: a failure with new text blocks.
+        up(&mut book, None);
+        down(&mut book, Some("rust packet pump stopped (code 6)"));
+        assert!(book.kill_switch_blocking());
+        assert!(book.kill_switch_block_reason().is_some_and(|reason| reason.contains("rust packet pump stopped")));
+        up(&mut book, None);
+        assert!(!book.kill_switch_blocking());
+        // The previous session's warning no longer excuses a stop.
+        down(&mut book, Some("loopback listen 127.0.0.1:0 failed (code 7)"));
+        assert!(book.kill_switch_blocking());
+    }
+
+    #[test]
+    fn packet_error_core_drops_only_the_host_code_suffix() {
+        assert_eq!(packet_error_core("boom (code 6)"), "boom");
+        assert_eq!(packet_error_core(" boom (code -1) "), "boom");
+        assert_eq!(packet_error_core("boom"), "boom");
+        assert_eq!(packet_error_core("boom (code x)"), "boom (code x)");
+        assert_eq!(packet_error_core("boom (code )"), "boom (code )");
     }
 
     #[test]
