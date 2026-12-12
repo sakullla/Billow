@@ -33,6 +33,7 @@ export const PROBE_REASON_LABELS: Labels = {
   originals_only: () => tr('仅能观看自制内容'),
   blocked: () => tr('访问被拒绝'),
   challenge_required: bilingual('需要人机验证', 'Verification required'),
+  tls_cert_invalid: bilingual('证书校验失败（连接可能被劫持或代理异常）', 'Invalid TLS certificate (connection may be intercepted)'),
   timeout: () => tr('请求超时'),
   cancelled: () => tr('已取消'),
   no_response: () => tr('没有响应'),

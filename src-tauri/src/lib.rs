@@ -620,6 +620,149 @@ fn set_macos_dock_icon(app: &AppHandle, rgba: Vec<u8>, width: u32, height: u32) 
     });
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn rgba_to_win_icon_buffers(rgba: &[u8], width: u32, height: u32) -> Option<(Vec<u8>, Vec<u8>)> {
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
+    let pixel_count = w.checked_mul(h)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    if w == 0 || h == 0 || rgba.len() < byte_len {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity(byte_len);
+    // Win32 CreateIcon AND mask is a 1-bpp monochrome bitmap with each scanline
+    // padded to a 16-bit WORD boundary; bit = 1 marks transparent pixels.
+    let mask_row_bytes = w.div_ceil(16) * 2;
+    let mut and_mask = vec![0u8; mask_row_bytes.checked_mul(h)?];
+    for y in 0..h {
+        let row_offset = y * mask_row_bytes;
+        for x in 0..w {
+            let src_idx = (y * w + x) * 4;
+            let r = rgba[src_idx];
+            let g = rgba[src_idx + 1];
+            let b = rgba[src_idx + 2];
+            let a = rgba[src_idx + 3];
+            bgra.push(b);
+            bgra.push(g);
+            bgra.push(r);
+            bgra.push(a);
+            if a == 0 {
+                and_mask[row_offset + (x / 8)] |= 0x80u8 >> (x % 8);
+            }
+        }
+    }
+    Some((bgra, and_mask))
+}
+
+#[cfg(target_os = "windows")]
+fn set_windows_taskbar_icon(
+    app: &AppHandle,
+    big_rgba: Vec<u8>,
+    big_w: u32,
+    big_h: u32,
+    small_rgba: Option<(Vec<u8>, u32, u32)>,
+) {
+    use std::ffi::c_void;
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateIcon(
+            instance: *mut c_void,
+            width: i32,
+            height: i32,
+            planes: u8,
+            bits_pixel: u8,
+            and_bits: *const u8,
+            xor_bits: *const u8,
+        ) -> *mut c_void;
+        fn SendMessageW(
+            hwnd: *mut c_void,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> isize;
+        fn DestroyIcon(icon: *mut c_void) -> i32;
+    }
+
+    static OWNED_ICONS: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+
+    let Some((big_bgra, big_mask)) = rgba_to_win_icon_buffers(&big_rgba, big_w, big_h) else {
+        return;
+    };
+    let small_bufs = small_rgba
+        .and_then(|(rgba, w, h)| rgba_to_win_icon_buffers(&rgba, w, h).map(|b| (b, w, h)));
+
+    let app_handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = app_handle.get_webview_window("main") else {
+            return;
+        };
+        let Ok(hwnd) = window.hwnd() else {
+            return;
+        };
+        let hwnd_raw: *mut c_void = hwnd.0;
+        if hwnd_raw.is_null() {
+            return;
+        }
+        // SAFETY: Runs on the main UI thread with a live HWND. Pixel and 1-bpp
+        // AND-mask buffers match the declared dimensions and outlive CreateIcon.
+        // Previously owned HICONs are destroyed only after WM_SETICON switches
+        // the window to the newly created handles.
+        unsafe {
+            let big_icon = CreateIcon(
+                std::ptr::null_mut(),
+                big_w as i32,
+                big_h as i32,
+                1,
+                32,
+                big_mask.as_ptr(),
+                big_bgra.as_ptr(),
+            );
+            if big_icon.is_null() {
+                return;
+            }
+            let small_icon = small_bufs
+                .as_ref()
+                .map(|((bgra, mask), w, h)| {
+                    CreateIcon(
+                        std::ptr::null_mut(),
+                        *w as i32,
+                        *h as i32,
+                        1,
+                        32,
+                        mask.as_ptr(),
+                        bgra.as_ptr(),
+                    )
+                })
+                .filter(|icon| !icon.is_null());
+
+            let _ = SendMessageW(hwnd_raw, WM_SETICON, ICON_BIG, big_icon as isize);
+            let small_for_msg = small_icon.unwrap_or(big_icon);
+            let _ = SendMessageW(hwnd_raw, WM_SETICON, ICON_SMALL, small_for_msg as isize);
+
+            let mut slot = OWNED_ICONS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (prev_big, prev_small) = *slot;
+            *slot = (
+                big_icon as usize,
+                small_icon.map(|p| p as usize).unwrap_or(0),
+            );
+            drop(slot);
+            if prev_big != 0 {
+                let _ = DestroyIcon(prev_big as *mut c_void);
+            }
+            if prev_small != 0 {
+                let _ = DestroyIcon(prev_small as *mut c_void);
+            }
+        }
+    });
+}
+
 #[cfg(all(desktop, not(target_os = "macos")))]
 fn palette_tray_icon(
     state: tray::TrayVisualState,
@@ -639,7 +782,18 @@ fn apply_native_palette(app: &AppHandle, palette: &str, theme: &str) {
         let rgba = render_palette_icon_rgba(base, *w, *h, palette, dark);
         #[cfg(target_os = "macos")]
         set_macos_dock_icon(app, rgba, *w, *h);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let small = decode_bundled_icon_32().map(|(b32, w32, h32)| {
+                (
+                    render_palette_icon_rgba(b32, *w32, *h32, palette, dark),
+                    *w32,
+                    *h32,
+                )
+            });
+            set_windows_taskbar_icon(app, rgba, *w, *h, small);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.set_icon(tauri::image::Image::new_owned(rgba, *w, *h));
         }
@@ -6358,6 +6512,17 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
         #[cfg(target_os = "windows")]
         tauri::WindowEvent::Resized(_) => set_webview_memory_low(app, true),
         tauri::WindowEvent::ScaleFactorChanged { .. } => remember_window_size(app),
+        #[cfg(desktop)]
+        tauri::WindowEvent::ThemeChanged(_) => {
+            let (palette, theme) = {
+                let store = app.state::<Store>();
+                let state = lock(&store.state);
+                (state.palette.clone(), state.theme.clone())
+            };
+            if theme == "system" {
+                apply_native_palette(app, &palette, &theme);
+            }
+        }
         tauri::WindowEvent::Focused(true) => {
             #[cfg(desktop)]
             set_desktop_window_visible(app, true);
@@ -10178,5 +10343,37 @@ rules:
         let sapphire = light_tiles.iter().find(|(p, _)| *p == "sapphire").unwrap().1;
         assert!(terracotta[0] > terracotta[2], "terracotta warm: {terracotta:?}");
         assert!(sapphire[2] > sapphire[0], "sapphire cool: {sapphire:?}");
+    }
+
+    #[test]
+    fn rgba_to_win_icon_buffers_swaps_bgra_and_builds_word_aligned_and_mask() {
+        // 4×2 synthetic icon: row 0 = [transparent, opaque(R=10,G=20,B=30), semi(A=128), transparent]
+        //                     row 1 = [opaque, opaque, opaque, transparent]
+        let rgba: Vec<u8> = vec![
+            0, 0, 0, 0,
+            10, 20, 30, 255,
+            40, 50, 60, 128,
+            0, 0, 0, 0,
+            1, 2, 3, 255,
+            4, 5, 6, 255,
+            7, 8, 9, 255,
+            0, 0, 0, 0,
+        ];
+        let (bgra, mask) = rgba_to_win_icon_buffers(&rgba, 4, 2).expect("valid buffers");
+        assert_eq!(bgra.len(), 32);
+        // Pixel (1,0): RGBA [10,20,30,255] -> BGRA [30,20,10,255]
+        assert_eq!(&bgra[4..8], &[30, 20, 10, 255]);
+        // Pixel (2,0): RGBA [40,50,60,128] -> BGRA [60,50,40,128]
+        assert_eq!(&bgra[8..12], &[60, 50, 40, 128]);
+        // 4px wide -> 2 bytes per scanline (16-bit WORD aligned) -> 4 bytes total
+        assert_eq!(mask.len(), 4);
+        // Row 0: bits 0 (0x80) and 3 (0x10) are transparent -> 0x90, padding byte 0x00
+        assert_eq!(&mask[0..2], &[0x90, 0x00]);
+        // Row 1: bit 3 (0x10) is transparent -> 0x10, padding byte 0x00
+        assert_eq!(&mask[2..4], &[0x10, 0x00]);
+
+        // Reject zero dimensions or truncated buffers.
+        assert!(rgba_to_win_icon_buffers(&rgba, 0, 2).is_none());
+        assert!(rgba_to_win_icon_buffers(&rgba[..8], 4, 2).is_none());
     }
 }

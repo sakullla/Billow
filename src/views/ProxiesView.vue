@@ -2356,10 +2356,29 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+.page.proxies .head-actions .menu-trigger {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.page.proxies .head-actions .menu-trigger:hover:not(:disabled) {
+  border-color: var(--border-input);
+  background: var(--sunken);
+  color: var(--text);
+}
 .compact .page.proxies .head-actions .btn {
   min-height: 34px;
   padding: 0 14px;
   border-radius: var(--radius-pill);
+}
+.compact .page.proxies .head-actions .menu-trigger {
+  width: 34px;
+  height: 34px;
+  border-color: var(--card-border);
+  background: var(--surface);
 }
 
 .page.proxies .proxies-mobile-mode {
@@ -2959,9 +2978,6 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
   container-type: normal;
-}
-.compact .page.proxies .group-count + .group-health::before {
-  content: none;
 }
 .compact .page.proxies .group-tested {
   display: none;

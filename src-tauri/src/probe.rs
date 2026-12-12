@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::diagnostics::ExitIp;
 
 /// Concurrent service checks per run.
-pub const PROBE_CONCURRENCY: usize = 4;
+pub const PROBE_CONCURRENCY: usize = 8;
 /// Default upper bound for one response body.
 pub const PROBE_BODY_LIMIT: u64 = 256 * 1024;
 const BODY_LIMIT_512K: u64 = 512 * 1024;
@@ -1054,7 +1054,7 @@ pub struct ProbeTimeouts {
 
 impl Default for ProbeTimeouts {
     fn default() -> Self {
-        Self { connect: Duration::from_secs(3), per_request: Duration::from_secs(10) }
+        Self { connect: Duration::from_secs(3), per_request: Duration::from_secs(8) }
     }
 }
 
@@ -1075,12 +1075,18 @@ fn transport_message(transport: &ureq::Transport) -> String {
     let lower = text.to_ascii_lowercase();
     if lower.contains("timed out") || lower.contains("timeout") || lower.contains("os error 10060") {
         REASON_TIMEOUT.to_string()
+    } else if lower.contains("invalid peer certificate")
+        || lower.contains("unsupportedcertversion")
+        || lower.contains("unknownissuer")
+        || lower.contains("certnotvalid")
+    {
+        "tls_cert_invalid".to_string()
     } else {
         text
     }
 }
 
-fn capture_limit(response: ureq::Response, limit: u64) -> ProbeResponse {
+fn capture_limit(response: ureq::Response, limit: u64, service_id: Option<&str>) -> ProbeResponse {
     let status = response.status();
     let final_url = response.get_url().to_string();
     let mut headers = Vec::new();
@@ -1089,8 +1095,40 @@ fn capture_limit(response: ureq::Response, limit: u64) -> ProbeResponse {
             headers.push((name.clone(), value.to_string()));
         }
     }
+    let netflix_fast = service_id == Some("netflix")
+        && status == 200
+        && netflix_path_region(&final_url).is_some();
     let mut bytes = Vec::new();
-    let _ = response.into_reader().take(limit).read_to_end(&mut bytes);
+    if netflix_fast {
+        // Netflix title pages are ~1 MiB; when the locale URL already gave us
+        // the region, stop streaming as soon as title markers appear (~64 KiB)
+        // instead of waiting for the remaining megabyte.
+        let mut reader = response.into_reader().take(limit);
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if bytes.len() >= 32 * 1024 {
+                        let preview = String::from_utf8_lossy(&bytes);
+                        let candidate = ProbeResponse {
+                            status,
+                            final_url: final_url.clone(),
+                            headers: Vec::new(),
+                            body: preview.into_owned(),
+                            error: None,
+                        };
+                        if netflix_has_full_signal(&candidate) || netflix_is_explicit_country_denial(&candidate.body) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let _ = response.into_reader().take(limit).read_to_end(&mut bytes);
+    }
     ProbeResponse { status, final_url, headers, body: String::from_utf8_lossy(&bytes).into_owned(), error: None }
 }
 
@@ -1102,14 +1140,14 @@ fn fetch(agent: &ureq::Agent, url: &str) -> ProbeResponse {
         body: None,
         body_limit: PROBE_BODY_LIMIT,
     };
-    fetch_url_spec(agent, url, &spec)
+    fetch_url_spec(agent, url, &spec, None)
 }
 
-fn fetch_spec(agent: &ureq::Agent, spec: &ProbeRequestSpec) -> ProbeResponse {
-    fetch_url_spec(agent, spec.url, spec)
+fn fetch_spec(agent: &ureq::Agent, spec: &ProbeRequestSpec, service_id: Option<&str>) -> ProbeResponse {
+    fetch_url_spec(agent, spec.url, spec, service_id)
 }
 
-fn fetch_url_spec(agent: &ureq::Agent, url: &str, spec: &ProbeRequestSpec) -> ProbeResponse {
+fn fetch_url_spec(agent: &ureq::Agent, url: &str, spec: &ProbeRequestSpec, service_id: Option<&str>) -> ProbeResponse {
     let mut request = match spec.method {
         ProbeMethod::Get => agent.get(url),
         ProbeMethod::Post => agent.post(url),
@@ -1146,7 +1184,7 @@ fn fetch_url_spec(agent: &ureq::Agent, url: &str, spec: &ProbeRequestSpec) -> Pr
         ProbeMethod::Post => request.send_string(spec.body.unwrap_or("")),
     };
     match result {
-        Ok(response) | Err(ureq::Error::Status(_, response)) => capture_limit(response, spec.body_limit),
+        Ok(response) | Err(ureq::Error::Status(_, response)) => capture_limit(response, spec.body_limit, service_id),
         Err(ureq::Error::Transport(transport)) => ProbeResponse::transport_error(&transport_message(&transport)),
     }
 }
@@ -1205,19 +1243,44 @@ fn probe_one(agent: &ureq::Agent, service: &ServiceProbe, cancel: &AtomicBool) -
     let specs_len = if service.requests.is_empty() { service.urls.len() } else { service.requests.len() };
     let mut responses = Vec::with_capacity(specs_len);
     let mut cancelled = false;
-    for index in 0..specs_len {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break;
-        }
-        let response = if let Some(spec) = service.requests.get(index) {
-            fetch_spec(agent, spec)
+    let fetch_index = |index: usize| {
+        if let Some(spec) = service.requests.get(index) {
+            fetch_spec(agent, spec, Some(service.id))
         } else {
             fetch(agent, service.urls[index])
-        };
-        responses.push(response);
-        if should_stop_early(service.id, &responses) {
-            break;
+        }
+    };
+    let mut start_index = 0usize;
+    // ChatGPT and Claude need both cdn-cgi/trace (step 0) and the main app
+    // endpoint (step 1) on every normal run; issue both in parallel to save
+    // one full RTT (~1-1.5s on mobile VPNs).
+    if matches!(service.id, "chatgpt" | "claude") && specs_len >= 2 && !cancel.load(Ordering::SeqCst) {
+        let (r0, r1) = std::thread::scope(|scope| {
+            let h0 = scope.spawn(|| fetch_index(0));
+            let h1 = scope.spawn(|| fetch_index(1));
+            (
+                h0.join().unwrap_or_else(|_| ProbeResponse::transport_error("no_response")),
+                h1.join().unwrap_or_else(|_| ProbeResponse::transport_error("no_response")),
+            )
+        });
+        responses.push(r0);
+        responses.push(r1);
+        start_index = 2;
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+        }
+    }
+    if !cancelled && !(start_index > 0 && should_stop_early(service.id, &responses)) {
+        for index in start_index..specs_len {
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            let response = fetch_index(index);
+            responses.push(response);
+            if should_stop_early(service.id, &responses) {
+                break;
+            }
         }
     }
     let verdict = if cancelled { ProbeVerdict::failed(REASON_CANCELLED) } else { (service.judge)(&responses) };
@@ -2125,12 +2188,19 @@ pub struct LeakEndpoints {
     /// bash.ws reached directly (no proxy) to learn the device's own network;
     /// `None` skips it.
     pub dnsleak_direct_base: Option<String>,
-    /// Secondary DNS leak endpoint (`https://ipleak.net`) used when primary
-    /// `bash.ws` fails or observes 0 resolvers; `None` disables fallback.
+    /// Secondary DNS leak endpoint (`https://ipleak.net`); dual-stack and
+    /// single-RTT when `prefer_ipleak` is true. `None` disables it.
     pub dnsleak_fallback_base: Option<String>,
     /// Domain for `ipleak.net` subdomain probes (`{session}-{step}.{domain}`);
     /// `None` or localhost uses `{dnsleak_fallback_base}/dnsdetection/` directly.
     pub dnsleak_fallback_domain: Option<String>,
+    /// Prefer the fast dual-stack `ipleak.net` path first and fall back to
+    /// `bash.ws` only on failure; unit tests targeting `bash.ws` set `false`.
+    pub prefer_ipleak: bool,
+    /// Optional IPv4-only exit lookup (`https://api4.ipify.org/`) used when the
+    /// exit side only knows an IPv6 address, preventing false WebRTC IPv4 leak
+    /// warnings on dual-stack proxies.
+    pub ipv4_url: Option<String>,
     pub ipv6_url: String,
     /// Routing-table check used when the direct IPv6 request fails.
     pub ipv6_route: fn() -> Ipv6Route,
@@ -2149,10 +2219,12 @@ impl Default for LeakEndpoints {
             dnsleak_direct_base: Some("https://bash.ws".into()),
             dnsleak_fallback_base: Some("https://ipleak.net".into()),
             dnsleak_fallback_domain: Some("ipleak.net".into()),
+            prefer_ipleak: true,
+            ipv4_url: Some("https://api4.ipify.org/".into()),
             ipv6_url: "https://api6.ipify.org/".into(),
             ipv6_route,
             stun_servers: vec!["stun.l.google.com:19302".into(), "stun.cloudflare.com:3478".into()],
-            timeouts: ProbeTimeouts { connect: Duration::from_secs(5), per_request: Duration::from_secs(10) },
+            timeouts: ProbeTimeouts { connect: Duration::from_secs(3), per_request: Duration::from_secs(6) },
             stun_timeout: Duration::from_secs(4),
         }
     }
@@ -2349,8 +2421,9 @@ pub fn parse_ipleak_ip_json(body: &str, fallback_ip: Option<&str>) -> Option<Res
     Some(ResolverInfo { ip, country_code, network })
 }
 
-/// Secondary DNS leak measurement via `ipleak.net` when primary `bash.ws`
-/// fails or observes 0 resolvers.
+/// Fast dual-stack DNS leak measurement via `ipleak.net`. Issues probe steps,
+/// optional exit/local lookups, and per-resolver metadata queries in parallel
+/// so the full check finishes in ~2 RTTs instead of ~10 sequential requests.
 fn measure_dns_ipleak(
     proxied: &ureq::Agent,
     direct: &ureq::Agent,
@@ -2377,27 +2450,70 @@ fn measure_dns_ipleak(
         None => format!("{fallback_base}/dnsdetection/?session={session}&step={step}"),
     };
     let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
-    let mut seen_ips: Vec<String> = Vec::new();
-    let mut any_ok = false;
+    let need_exit = exit.country_code.is_none() || exit.ips.is_empty();
+    let need_local = local.is_none() && endpoints.dnsleak_direct_base.is_some();
 
-    for step in 1..=3usize {
-        if cancel.load(Ordering::SeqCst) {
-            return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
-        }
-        if step == 3 && system {
+    let (r1, r2, exit_info, direct_local) = std::thread::scope(|scope| {
+        let u1 = step_url(1);
+        let u2 = step_url(2);
+        let h1 = scope.spawn(move || fetch(proxied, &u1));
+        let h2 = scope.spawn(move || fetch(proxied, &u2));
+        let h_exit = need_exit.then(|| {
+            let url = format!("{fallback_base}/json/");
+            scope.spawn(move || {
+                let resp = fetch(proxied, &url);
+                (resp.status == 200).then(|| parse_ipleak_ip_json(&resp.body, None)).flatten()
+            })
+        });
+        let h_local = need_local.then(|| {
+            let url = format!("{fallback_base}/json/");
+            scope.spawn(move || {
+                let resp = fetch(direct, &url);
+                (resp.status == 200).then(|| parse_ipleak_ip_json(&resp.body, None)).flatten()
+            })
+        });
+        if system && !cancel.load(Ordering::SeqCst) {
             if let Some(dom) = domain {
                 resolve(vec![format!("{session}-sys1.{dom}"), format!("{session}-sys2.{dom}")]);
             } else {
                 resolve(vec![format!("{session}-sys1.ipleak.local"), format!("{session}-sys2.ipleak.local")]);
             }
-            if sleep_cancelable(Duration::from_millis(150), cancel) {
-                return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
-            }
         }
-        let resp = fetch(proxied, &step_url(step));
+        (
+            h1.join().unwrap_or_else(|_| ProbeResponse::transport_error("no_response")),
+            h2.join().unwrap_or_else(|_| ProbeResponse::transport_error("no_response")),
+            h_exit.and_then(|h| h.join().ok().flatten()),
+            h_local.and_then(|h| h.join().ok().flatten()),
+        )
+    });
+
+    if cancel.load(Ordering::SeqCst) {
+        return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+    }
+
+    let mut seen_ips: Vec<String> = Vec::new();
+    let mut any_ok = false;
+    for resp in [&r1, &r2] {
         if resp.status == 200 {
             any_ok = true;
             for ip in parse_ipleak_dnsdetection(&resp.body) {
+                if !seen_ips.contains(&ip) {
+                    seen_ips.push(ip);
+                }
+            }
+        }
+    }
+
+    // Pull one final snapshot after system-resolver probes or when the first
+    // wave returned no resolvers yet.
+    if (system || seen_ips.is_empty()) && !cancel.load(Ordering::SeqCst) {
+        if system && sleep_cancelable(Duration::from_millis(100), cancel) {
+            return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
+        }
+        let r3 = fetch(proxied, &step_url(3));
+        if r3.status == 200 {
+            any_ok = true;
+            for ip in parse_ipleak_dnsdetection(&r3.body) {
                 if !seen_ips.contains(&ip) {
                     seen_ips.push(ip);
                 }
@@ -2412,44 +2528,140 @@ fn measure_dns_ipleak(
         return None;
     }
 
-    // Enrich exit info if still incomplete.
-    if exit.country_code.is_none() || exit.ips.is_empty() {
-        let resp = fetch(proxied, &format!("{fallback_base}/json/"));
-        if resp.status == 200 {
-            if let Some(info) = parse_ipleak_ip_json(&resp.body, None) {
-                exit.add_ip(&info.ip);
-                exit.country_code = exit.country_code.clone().or(info.country_code);
-                exit.network = exit.network.clone().or(info.network);
-            }
-        }
+    if let Some(info) = exit_info {
+        exit.add_ip(&info.ip);
+        exit.country_code = exit.country_code.clone().or(info.country_code);
+        exit.network = exit.network.clone().or(info.network);
     }
+    let local = local.or(direct_local);
+
+    // Enrich all observed resolver IPs concurrently (1 RTT instead of up to 6).
+    let ips_to_enrich: Vec<String> = seen_ips.into_iter().take(6).collect();
+    let resolvers: Vec<ResolverInfo> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ips_to_enrich
+            .into_iter()
+            .map(|ip| {
+                let url = format!("{fallback_base}/json/{ip}");
+                scope.spawn(move || {
+                    if cancel.load(Ordering::SeqCst) {
+                        return ResolverInfo { ip, country_code: None, network: None };
+                    }
+                    let resp = fetch(proxied, &url);
+                    if resp.status == 200 {
+                        parse_ipleak_ip_json(&resp.body, Some(&ip))
+                            .unwrap_or(ResolverInfo { ip, country_code: None, network: None })
+                    } else {
+                        ResolverInfo { ip, country_code: None, network: None }
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
     if cancel.load(Ordering::SeqCst) {
         return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
     }
 
-    // Best-effort local network via direct fallback if primary didn't supply one.
-    let local = local.or_else(|| {
-        endpoints.dnsleak_direct_base.as_ref()?;
-        let resp = fetch(direct, &format!("{fallback_base}/json/"));
-        (resp.status == 200).then(|| parse_ipleak_ip_json(&resp.body, None)).flatten()
-    });
-
-    let mut resolvers = Vec::new();
-    for ip in seen_ips.into_iter().take(6) {
-        if cancel.load(Ordering::SeqCst) {
-            return Some(LeakCheck::incomplete("dns", REASON_CANCELLED));
-        }
-        let resp = fetch(proxied, &format!("{fallback_base}/json/{ip}"));
-        let info = if resp.status == 200 {
-            parse_ipleak_ip_json(&resp.body, Some(&ip)).unwrap_or(ResolverInfo { ip, country_code: None, network: None })
-        } else {
-            ResolverInfo { ip, country_code: None, network: None }
-        };
-        resolvers.push(info);
-    }
-
     let check = judge_dns(exit, local.as_ref(), &resolvers, input.dns_hijacked);
     Some(if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check })
+}
+
+/// Primary or fallback DNS leak measurement via `bash.ws`.
+fn measure_dns_bash_ws(
+    proxied: &ureq::Agent,
+    direct: &ureq::Agent,
+    input: &LeakTestInput,
+    endpoints: &LeakEndpoints,
+    resolve: &dyn Fn(Vec<String>),
+    exit: &mut ExitSide,
+    cancel: &AtomicBool,
+) -> (LeakCheck, Option<ResolverInfo>, bool) {
+    let cancelled = || cancel.load(Ordering::SeqCst);
+    let base = endpoints.dnsleak_base.trim_end_matches('/');
+    let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
+    let fetch_bash_id = || {
+        text_body(&fetch(proxied, &format!("{base}/id")))
+            .filter(|id| id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    };
+    let mut id = fetch_bash_id();
+    if id.is_none() && !cancelled() && !sleep_cancelable(Duration::from_millis(120), cancel) {
+        id = fetch_bash_id();
+    }
+
+    let mut primary_local: Option<ResolverInfo> = None;
+    let mut needs_fallback = false;
+    let check = match id {
+        Some(id) => {
+            if cancelled() {
+                LeakCheck::incomplete("dns", REASON_CANCELLED)
+            } else {
+                let name = |n: usize| format!("{n}.{id}.{}", endpoints.dnsleak_domain);
+                let kernel_names: Vec<String> = (1..=DNS_PROXIED_PROBES).map(name).collect();
+                let local = std::thread::scope(|scope| {
+                    let local = endpoints
+                        .dnsleak_direct_base
+                        .as_deref()
+                        .map(|direct_base| scope.spawn(|| local_network(direct, direct_base, cancel)));
+                    request_through_kernel(proxied, &kernel_names, cancel);
+                    if system && !cancelled() {
+                        resolve((DNS_PROXIED_PROBES + 1..=DNS_PROXIED_PROBES + DNS_SYSTEM_PROBES).map(name).collect());
+                    }
+                    local.and_then(|handle| handle.join().ok().flatten())
+                });
+                primary_local = local.clone();
+                if cancelled() || sleep_cancelable(Duration::from_millis(120), cancel) {
+                    LeakCheck::incomplete("dns", REASON_CANCELLED)
+                } else {
+                    let mut result = fetch(proxied, &format!("{base}/dnsleak/test/{id}?json"));
+                    let mut parsed = if result.status == 200 {
+                        dnsleak_from_body(&result.body)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if (result.status != 200 || parsed.0.is_empty())
+                        && !cancelled()
+                        && !sleep_cancelable(Duration::from_millis(150), cancel)
+                    {
+                        result = fetch(proxied, &format!("{base}/dnsleak/test/{id}?json"));
+                        parsed = if result.status == 200 {
+                            dnsleak_from_body(&result.body)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                    }
+                    if result.status == 200 {
+                        let (resolvers, exits) = parsed;
+                        for seen in &exits {
+                            exit.add_ip(&seen.ip);
+                        }
+                        if let Some(seen) = exits.first() {
+                            exit.country_code = exit.country_code.clone().or_else(|| seen.country_code.clone());
+                            exit.network = exit.network.clone().or_else(|| seen.network.clone());
+                        }
+                        if resolvers.is_empty() && !input.dns_hijacked {
+                            needs_fallback = true;
+                        }
+                        let check = judge_dns(exit, local.as_ref(), &resolvers, input.dns_hijacked);
+                        if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check }
+                    } else if cancelled() {
+                        LeakCheck::incomplete("dns", REASON_CANCELLED)
+                    } else {
+                        needs_fallback = true;
+                        LeakCheck::incomplete("dns", "request_failed")
+                    }
+                }
+            }
+        }
+        None if cancelled() => LeakCheck::incomplete("dns", REASON_CANCELLED),
+        None => {
+            needs_fallback = true;
+            LeakCheck::incomplete("dns", "request_failed")
+        }
+    };
+    (check, primary_local, needs_fallback)
 }
 
 /// Like [`leak_test_with`], streaming each completed phase via `on_phase`,
@@ -2483,92 +2695,32 @@ pub fn leak_test_streaming(
 
     let dns_started = Instant::now();
     let mut exit = input.exit.clone();
-    let base = endpoints.dnsleak_base.trim_end_matches('/');
-    let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
-    let fetch_bash_id = || {
-        text_body(&fetch(&proxied, &format!("{base}/id")))
-            .filter(|id| id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
-    };
-    let mut id = fetch_bash_id();
-    if id.is_none() && !cancelled() && !sleep_cancelable(Duration::from_millis(150), cancel) {
-        id = fetch_bash_id();
-    }
-
-    let mut primary_local: Option<ResolverInfo> = None;
-    let mut needs_fallback = false;
-    let primary_dns = match id {
-        Some(id) => {
-            if cancelled() {
-                LeakCheck::incomplete("dns", REASON_CANCELLED)
-            } else {
-                let name = |n: usize| format!("{n}.{id}.{}", endpoints.dnsleak_domain);
-                let kernel_names: Vec<String> = (1..=DNS_PROXIED_PROBES).map(name).collect();
-                let local = std::thread::scope(|scope| {
-                    let local = endpoints
-                        .dnsleak_direct_base
-                        .as_deref()
-                        .map(|direct_base| scope.spawn(|| local_network(&direct, direct_base, cancel)));
-                    request_through_kernel(&proxied, &kernel_names, cancel);
-                    if system && !cancelled() {
-                        resolve((DNS_PROXIED_PROBES + 1..=DNS_PROXIED_PROBES + DNS_SYSTEM_PROBES).map(name).collect());
-                    }
-                    local.and_then(|handle| handle.join().ok().flatten())
-                });
-                primary_local = local.clone();
-                if cancelled() || sleep_cancelable(Duration::from_millis(250), cancel) {
+    let dns = if endpoints.prefer_ipleak && endpoints.dnsleak_fallback_base.is_some() {
+        match measure_dns_ipleak(&proxied, &direct, input, endpoints, resolve, &mut exit, None, cancel) {
+            Some(check) if check.status != LeakStatus::Incomplete || check.reason == REASON_CANCELLED => check,
+            first_try => {
+                if cancelled() {
                     LeakCheck::incomplete("dns", REASON_CANCELLED)
                 } else {
-                    let mut result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
-                    let mut parsed = if result.status == 200 {
-                        dnsleak_from_body(&result.body)
+                    let (bash_check, _, _) =
+                        measure_dns_bash_ws(&proxied, &direct, input, endpoints, resolve, &mut exit, cancel);
+                    if bash_check.status != LeakStatus::Incomplete {
+                        bash_check
                     } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    if (result.status != 200 || parsed.0.is_empty())
-                        && !cancelled()
-                        && !sleep_cancelable(Duration::from_millis(250), cancel)
-                    {
-                        result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
-                        parsed = if result.status == 200 {
-                            dnsleak_from_body(&result.body)
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                    }
-                    if result.status == 200 {
-                        let (resolvers, exits) = parsed;
-                        for seen in &exits {
-                            exit.add_ip(&seen.ip);
-                        }
-                        if let Some(seen) = exits.first() {
-                            exit.country_code = exit.country_code.or_else(|| seen.country_code.clone());
-                            exit.network = exit.network.or_else(|| seen.network.clone());
-                        }
-                        if resolvers.is_empty() && !input.dns_hijacked {
-                            needs_fallback = true;
-                        }
-                        let check = judge_dns(&exit, local.as_ref(), &resolvers, input.dns_hijacked);
-                        if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check }
-                    } else if cancelled() {
-                        LeakCheck::incomplete("dns", REASON_CANCELLED)
-                    } else {
-                        needs_fallback = true;
-                        LeakCheck::incomplete("dns", "request_failed")
+                        first_try.unwrap_or(bash_check)
                     }
                 }
             }
         }
-        None if cancelled() => LeakCheck::incomplete("dns", REASON_CANCELLED),
-        None => {
-            needs_fallback = true;
-            LeakCheck::incomplete("dns", "request_failed")
-        }
-    };
-    let dns = if needs_fallback && !cancelled() {
-        measure_dns_ipleak(&proxied, &direct, input, endpoints, resolve, &mut exit, primary_local, cancel)
-            .unwrap_or(primary_dns)
     } else {
-        primary_dns
+        let (primary_dns, primary_local, needs_fallback) =
+            measure_dns_bash_ws(&proxied, &direct, input, endpoints, resolve, &mut exit, cancel);
+        if needs_fallback && !cancelled() {
+            measure_dns_ipleak(&proxied, &direct, input, endpoints, resolve, &mut exit, primary_local, cancel)
+                .unwrap_or(primary_dns)
+        } else {
+            primary_dns
+        }
     }
     .with_elapsed(dns_started.elapsed().as_millis() as u64);
     on_phase(LeakTestPhase::Dns, &dns);
@@ -2581,10 +2733,34 @@ pub fn leak_test_streaming(
     }
 
     let ipv6_started = Instant::now();
-    // The exit's own IPv6 (if the proxy has one) is an exit address too.
-    if let Some(v6) = text_body(&fetch(&proxied, &endpoints.ipv6_url)) {
+    let need_ipv4_exit = endpoints.ipv4_url.is_some()
+        && !exit.ips.iter().any(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok());
+    // Probe proxied IPv6, direct IPv6, and (when exit only has IPv6) proxied
+    // IPv4 concurrently so the phase completes in 1 RTT and WebRTC STUN over
+    // IPv4 recognizes dual-stack proxy exits instead of false-flagging leaks.
+    let proxied_ref = &proxied;
+    let direct_ref = &direct;
+    let (proxied_v6, direct_v6, proxied_v4) = std::thread::scope(|scope| {
+        let h_proxied_v6 = scope.spawn(move || fetch(proxied_ref, &endpoints.ipv6_url));
+        let h_direct_v6 = scope.spawn(move || fetch(direct_ref, &endpoints.ipv6_url));
+        let h_proxied_v4 = need_ipv4_exit.then(|| {
+            let url = endpoints.ipv4_url.as_deref().unwrap_or("");
+            scope.spawn(move || fetch(proxied_ref, url))
+        });
+        (
+            h_proxied_v6.join().unwrap_or_else(|_| ProbeResponse::transport_error("no_response")),
+            h_direct_v6.join().unwrap_or_else(|_| ProbeResponse::transport_error("no_response")),
+            h_proxied_v4.and_then(|h| h.join().ok()),
+        )
+    });
+    if let Some(v6) = text_body(&proxied_v6) {
         if v6.parse::<std::net::Ipv6Addr>().is_ok() {
             exit.add_ip(&v6);
+        }
+    }
+    if let Some(v4) = proxied_v4.as_ref().and_then(text_body) {
+        if v4.parse::<std::net::Ipv4Addr>().is_ok() {
+            exit.add_ip(&v4);
         }
     }
     if cancelled() {
@@ -2595,7 +2771,6 @@ pub fn leak_test_streaming(
         on_phase(LeakTestPhase::Webrtc, &webrtc);
         return LeakReport { dns, ipv6, webrtc };
     }
-    let direct_v6 = fetch(&direct, &endpoints.ipv6_url);
     let ipv6 = match text_body(&direct_v6) {
         Some(address) => judge_ipv6(&exit, &Ipv6Direct::Address(address), input.platform),
         None if cancelled() => LeakCheck::incomplete("ipv6", REASON_CANCELLED),
@@ -2916,19 +3091,19 @@ mod tests {
         static DOWN: &[&str] = &["http://down.invalid/a"];
         static BLOCKED: &[&str] = &["http://blocked.invalid/a"];
         let mut services = vec![fake_service("down", DOWN), fake_service("blocked", BLOCKED)];
-        for _ in 0..8 {
+        for _ in 0..10 {
             services.push(fake_service("ok", OK));
         }
         let cancel = AtomicBool::new(false);
         let results = run_service_probe(&proxy, &services, &cancel).unwrap();
-        assert_eq!(results.len(), 10);
+        assert_eq!(results.len(), 12);
         assert_eq!(results[0].verdict, ProbeVerdict::failed("http_500"));
         assert_eq!(results[1].verdict.status, ProbeStatus::Unavailable);
         assert!(results[2..].iter().all(|row| row.verdict == ProbeVerdict::available(Some("SG".into()))));
         let peak = peak.load(Ordering::SeqCst);
         assert!(peak <= PROBE_CONCURRENCY && peak >= 2, "peak {peak}");
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 10);
+        assert_eq!(seen.len(), 12);
         assert!(seen.iter().all(|line| line.starts_with("GET http://")), "{seen:?}");
     }
 
@@ -3331,6 +3506,8 @@ mod tests {
             dnsleak_direct_base: None,
             dnsleak_fallback_base: None,
             dnsleak_fallback_domain: None,
+            prefer_ipleak: false,
+            ipv4_url: None,
             ipv6_url,
             ipv6_route: || Ipv6Route::None,
             stun_servers: stun,
@@ -3851,5 +4028,71 @@ mod tests {
         let report = leak_test_with(&input(proxy, socks, LeakPlatform::Tunnel), &endpoints(direct_url, vec![]), &|_| {}, &AtomicBool::new(false));
         assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"));
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn prefer_ipleak_skips_bash_ws_and_dual_stack_ipv4_matches_webrtc_stun() {
+        let (proxy, seen, _) = spawn_proxy(|line| {
+            let none = Duration::ZERO;
+            if line.contains("/dnsdetection/") {
+                ("200 OK".into(), r#"{"ip":{"198.51.100.53":2}}"#.into(), none)
+            } else if line.contains("/json/198.51.100.53") {
+                ("200 OK".into(), r#"{"ip":"198.51.100.53","country_code":"HK","as_number":38136,"isp_name":"Akari Networks"}"#.into(), none)
+            } else if line.contains("api4.invalid") {
+                ("200 OK".into(), "103.100.176.124".into(), none)
+            } else if line.contains("127.0.0.1") {
+                ("200 OK".into(), "2407:cdc0:b027::270".into(), none)
+            } else {
+                ("502 Bad Gateway".into(), String::new(), none)
+            }
+        });
+        let direct_url = spawn_direct(Some("240e:359:511::1"));
+        let (socks, _) = spawn_socks(SocksMode::Relay);
+        // STUN over IPv4 maps to the proxy's IPv4 exit, while initial exit only had IPv6.
+        let stun = spawn_stun("103.100.176.124:41234");
+        let mut ends = endpoints(direct_url, vec![stun]);
+        ends.prefer_ipleak = true;
+        ends.dnsleak_fallback_base = Some("http://ipleak.invalid".into());
+        ends.dnsleak_fallback_domain = Some("ipleak.invalid".into());
+        ends.ipv4_url = Some("http://api4.invalid/".into());
+        let mut inp = input(proxy, socks, LeakPlatform::AppExcluded { routes_ipv6: true });
+        inp.exit = ExitSide {
+            ips: vec!["2407:cdc0:b027::270".into()],
+            country_code: Some("HK".into()),
+            network: Some("AS38136 Akari Networks".into()),
+        };
+        let report = leak_test_with(&inp, &ends, &|_| {}, &AtomicBool::new(false));
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"), "{:?}", report.dns);
+        assert_eq!((report.webrtc.status, report.webrtc.reason), (LeakStatus::Safe, "webrtc_matches_exit"), "{:?}", report.webrtc);
+        let seen = seen.lock().unwrap();
+        assert!(!seen.iter().any(|line| line.contains("bash.invalid")), "should not touch bash.ws when ipleak succeeds: {seen:?}");
+    }
+
+    #[test]
+    fn prefer_ipleak_falls_back_to_bash_ws_when_ipleak_fails() {
+        let (proxy, seen, _) = spawn_proxy(|line| {
+            let none = Duration::ZERO;
+            if line.contains("ipleak.invalid") {
+                ("502 Bad Gateway".into(), String::new(), none)
+            } else if line.contains("bash.invalid/id ") {
+                ("200 OK".into(), "fb123\n".into(), none)
+            } else if line.contains("/dnsleak/test/fb123?json") {
+                ("200 OK".into(), RESOLVERS_EXIT.into(), none)
+            } else if line.contains(".fb123.bash.invalid/") {
+                ("404 Not Found".into(), String::new(), none)
+            } else {
+                ("502 Bad Gateway".into(), String::new(), none)
+            }
+        });
+        let direct_url = spawn_direct(None);
+        let (socks, _) = spawn_socks(SocksMode::Reject);
+        let mut ends = endpoints(direct_url, vec![]);
+        ends.prefer_ipleak = true;
+        ends.dnsleak_fallback_base = Some("http://ipleak.invalid".into());
+        ends.dnsleak_fallback_domain = Some("ipleak.invalid".into());
+        let report = leak_test_with(&input(proxy, socks, LeakPlatform::Tunnel), &ends, &|_| {}, &AtomicBool::new(false));
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"), "{:?}", report.dns);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|line| line.contains("bash.invalid/id")), "should fall back to bash.ws: {seen:?}");
     }
 }
