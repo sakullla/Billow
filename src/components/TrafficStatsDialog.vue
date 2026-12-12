@@ -5,11 +5,21 @@ import EmptyState from './EmptyState.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
+import Toggle from './Toggle.vue'
 import { formatBytes } from '../lib/format'
 import { t, tr } from '../lib/i18n'
+import { insightNameLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
 import { useVirtualList } from '../lib/ui/virtual'
-import { localDateKey, shiftDateKey, type TrafficGrouping, type TrafficRange } from '../lib/types'
+import {
+  INSIGHT_OTHER,
+  INSIGHT_UNKNOWN_APP,
+  localDateKey,
+  shiftDateKey,
+  type InsightRow,
+  type TrafficGrouping,
+  type TrafficRange,
+} from '../lib/types'
 
 /**
  * Traffic stats (R43): the switch state, today / 7 / 30 / custom ranges inside
@@ -19,11 +29,15 @@ import { localDateKey, shiftDateKey, type TrafficGrouping, type TrafficRange } f
 const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 
-const grouping = ref<TrafficGrouping>('profile')
+/** App and domain groupings exist only while traffic insights are on (R7). */
+type StatsGrouping = TrafficGrouping | 'app' | 'domain'
+const grouping = ref<StatsGrouping>('profile')
+const insightsOn = computed(() => Boolean(store.app.value?.traffic_insights))
+const insights = computed(() => (insightsOn.value ? store.trafficInsights.value : null))
 const range = ref<TrafficRange>(store.trafficStatsRange.value.range)
 const from = ref(store.trafficStatsRange.value.from ?? '')
 const to = ref(store.trafficStatsRange.value.to ?? '')
-const confirmingClear = ref(false)
+const confirmingClear = ref<false | 'all' | 'insights'>(false)
 
 const view = computed(() => store.trafficStats.value)
 const busy = computed(() => store.trafficStatsBusy.value)
@@ -40,14 +54,54 @@ const rangeOptions = computed(() => [
 ])
 
 const groupingOptions = computed(() => [
-  { id: 'profile' as TrafficGrouping, label: t('traffic.group.profile') },
-  { id: 'group' as TrafficGrouping, label: t('traffic.group.group') },
-  { id: 'node' as TrafficGrouping, label: t('traffic.group.node') },
+  { id: 'profile' as StatsGrouping, label: t('traffic.group.profile') },
+  { id: 'group' as StatsGrouping, label: t('traffic.group.group') },
+  { id: 'node' as StatsGrouping, label: t('traffic.group.node') },
+  ...(insightsOn.value
+    ? [
+        { id: 'app' as StatsGrouping, label: tr('按应用') },
+        { id: 'domain' as StatsGrouping, label: tr('按域名') },
+      ]
+    : []),
 ])
+const insightGrouping = computed(() => grouping.value === 'app' || grouping.value === 'domain')
+
+watch(insightsOn, (on) => {
+  if (on) {
+    void loadInsights()
+  } else if (insightGrouping.value) {
+    grouping.value = 'profile'
+  }
+})
+
+function insightRow(kind: 'app' | 'domain', item: InsightRow): GroupRow {
+  return {
+    key: `${kind}:${item.name}`,
+    label: insightNameLabel(item.name),
+    folded: item.name === INSIGHT_OTHER || item.name === INSIGHT_UNKNOWN_APP,
+    upload: item.upload,
+    download: item.download,
+  }
+}
+
+/** Proxy vs direct share of the insight rows in this range (R7). */
+const proxyShare = computed(() => {
+  const current = insights.value
+  if (!current) return null
+  const total = current.proxy + current.direct
+  if (total <= 0) return null
+  const proxy = Math.round((current.proxy / total) * 100)
+  return { proxy, direct: 100 - proxy, proxyBytes: current.proxy, directBytes: current.direct }
+})
+const hasUnknownApp = computed(
+  () => grouping.value === 'app' && (insights.value?.apps ?? []).some((item) => item.name === INSIGHT_UNKNOWN_APP),
+)
 
 interface GroupRow {
   key: string
   label: string
+  /** 其他 / 未知应用 buckets read quieter than named rows. */
+  folded?: boolean
   profileId?: string
   upload: number
   download: number
@@ -58,8 +112,15 @@ interface GroupRow {
  * dedicated row in every grouping.
  */
 const rows = computed<GroupRow[]>(() => {
-  const groups = new Map<string, GroupRow>()
   const mode = grouping.value
+  if (mode === 'app' || mode === 'domain') {
+    const source = mode === 'app' ? insights.value?.apps : insights.value?.domains
+    return (source ?? [])
+      .map((item) => insightRow(mode, item))
+      .filter((row) => row.upload > 0 || row.download > 0)
+      .sort((left, right) => right.upload + right.download - (left.upload + left.download))
+  }
+  const groups = new Map<string, GroupRow>()
   for (const entry of view.value?.entries ?? []) {
     let label: string
     let key: string
@@ -176,7 +237,14 @@ const showsDaily = computed(
   () => days.value.length > 1 && days.value.some((day) => day.upload > 0 || day.download > 0),
 )
 
+function loadInsights(): Promise<unknown> {
+  if (!insightsOn.value) return Promise.resolve(null)
+  return store.loadTrafficInsights(range.value, from.value || null, to.value || null)
+}
+
 function load(): Promise<unknown> {
+  // Insight rows are read only while insights are on, so the dialog keeps its single request otherwise.
+  void loadInsights()
   return store.loadTrafficStats(range.value, from.value || null, to.value || null)
 }
 
@@ -205,6 +273,12 @@ function enable() {
 async function clearAll() {
   confirmingClear.value = false
   await store.clearTrafficHistory()
+  if (insightsOn.value) void loadInsights()
+}
+
+async function clearInsights() {
+  confirmingClear.value = false
+  await store.clearTrafficInsights()
 }
 
 function escapeCsvCell(value: string | number | boolean): string {
@@ -420,7 +494,22 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div v-if="proxyShare" class="traffic-proxy-share small" data-testid="traffic-proxy-share">
+            <span class="traffic-proxy-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="proxyShare.proxy" :aria-label="tr('代理占比')">
+              <span :style="{ width: `${proxyShare.proxy}%` }" />
+            </span>
+            <span class="traffic-proxy-legend">
+              <span><span class="traffic-dot proxy" aria-hidden="true" />{{ tr('代理 {0}%', { 0: proxyShare.proxy }) }} <span class="muted mono">{{ formatBytes(proxyShare.proxyBytes) }}</span></span>
+              <span><span class="traffic-dot direct" aria-hidden="true" />{{ tr('直连 {0}%', { 0: proxyShare.direct }) }} <span class="muted mono">{{ formatBytes(proxyShare.directBytes) }}</span></span>
+            </span>
+          </div>
+
           <DailyBars v-if="showsDaily" :days="days" />
+
+          <p v-if="hasUnknownApp" class="muted small traffic-insight-note" data-testid="traffic-unknown-app-note">
+            <Icon name="info" :size="13" />
+            <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 无法获取进程信息') }}</span>
+          </p>
 
           <table class="traffic-table small" :aria-rowcount="rows.length + 1">
             <thead>
@@ -438,7 +527,7 @@ onBeforeUnmount(() => {
               <tr v-for="(row, index) in visibleRows" :key="row.key" data-testid="traffic-row" :data-key="row.key"
                 :aria-rowindex="(windowed ? list.window.value.start : 0) + index + 2">
                 <td class="traffic-label">
-                  <span class="traffic-label-text" :class="{ muted: row.key === 'direct' }" :title="row.label">{{ row.label }}</span>
+                  <span class="traffic-label-text" :class="{ muted: row.key === 'direct' || row.folded }" :title="row.label">{{ row.label }}</span>
                   <span class="traffic-share" aria-hidden="true"><span :style="{ width: rowShare(row) }" /></span>
                 </td>
                 <td class="num mono" :data-label="t('traffic.download')">{{ formatBytes(row.download) }}</td>
@@ -457,9 +546,21 @@ onBeforeUnmount(() => {
           compact
           icon="activity"
           :title="t('traffic.empty')"
-          :description="enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
+          :description="insightGrouping ? tr('开启流量洞察后产生的连接会按应用和域名汇总') : enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
           data-testid="traffic-empty"
         />
+
+        <!-- Insights extras (R7): the Home card switch lives with the data it shows. -->
+        <div v-if="insightsOn" class="traffic-insight-row small" data-testid="traffic-home-usage-row">
+          <span class="grow min0">{{ tr('在首页显示今日用量') }}</span>
+          <Toggle
+            :model-value="Boolean(store.app.value?.home_today_usage)"
+            :busy="Boolean(store.busy['pref:todayUsage'])"
+            :label="tr('在首页显示今日用量')"
+            data-testid="traffic-home-usage-toggle"
+            @update:model-value="store.setHomeTodayUsage"
+          />
+        </div>
       </template>
 
       <!-- Fresh install (or a cleared view while recording is off): how to start. -->
@@ -503,13 +604,34 @@ onBeforeUnmount(() => {
             <Icon name="download" :size="14" />{{ t('traffic.exportJson') }}
           </button>
           <button
+            v-if="insightsOn"
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            data-testid="traffic-clear-insights"
+            @click="confirmingClear = 'insights'"
+          >
+            <Icon name="trash" :size="14" />{{ tr('清除洞察数据') }}
+          </button>
+          <button
             type="button"
             class="btn ghost sm danger-text"
             :disabled="busy"
             data-testid="traffic-clear"
-            @click="confirmingClear = true"
+            @click="confirmingClear = 'all'"
           >
             <Icon name="trash" :size="14" />{{ t('traffic.clear') }}
+          </button>
+        </span>
+      </div>
+      <div v-else-if="confirmingClear === 'insights'" class="traffic-foot" role="alertdialog" data-testid="traffic-clear-insights-box">
+        <span class="small">{{ tr('只清除应用与域名数据，流量历史保留。确定清除？') }}</span>
+        <span class="traffic-foot-actions">
+          <button type="button" class="btn ghost sm" data-testid="traffic-clear-insights-cancel" @click="confirmingClear = false">
+            {{ t('traffic.clearCancel') }}
+          </button>
+          <button type="button" class="btn danger sm" data-testid="traffic-clear-insights-confirm" @click="clearInsights">
+            {{ t('traffic.clearConfirmAction') }}
           </button>
         </span>
       </div>
@@ -700,6 +822,67 @@ onBeforeUnmount(() => {
   border-radius: 2px;
   background: var(--data-down);
   opacity: 0.7;
+}
+
+.traffic-proxy-share {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.traffic-proxy-bar {
+  display: block;
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--data-up) 45%, var(--sunken));
+  overflow: hidden;
+}
+
+.traffic-proxy-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--data-down);
+}
+
+.traffic-proxy-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+}
+
+.traffic-proxy-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.traffic-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.traffic-dot.proxy {
+  background: var(--data-down);
+}
+
+.traffic-dot.direct {
+  background: color-mix(in srgb, var(--data-up) 45%, var(--sunken));
+}
+
+.traffic-insight-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+}
+
+.traffic-insight-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
 }
 
 .traffic-foot {

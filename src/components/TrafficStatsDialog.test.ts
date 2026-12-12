@@ -382,3 +382,87 @@ describe('demo traffic history (R43)', () => {
     expect(sum(await backend.trafficHistory('today'))).toBeGreaterThan(before)
   })
 })
+
+describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
+  const INSIGHTS = {
+    apps: [
+      { name: 'Google Chrome', upload: 30, download: 300, proxy: 300, direct: 30 },
+      { name: '*unknown*', upload: 2, download: 20, proxy: 11, direct: 11 },
+    ],
+    domains: [
+      { name: 'youtube.com', upload: 10, download: 200, proxy: 210, direct: 0 },
+      { name: '*other*', upload: 1, download: 9, proxy: 5, direct: 5 },
+    ],
+    proxy: 311,
+    direct: 41,
+  }
+
+  async function setupInsights(insightsOn: boolean) {
+    const ctx = await setup(view())
+    const insightCalls = vi.fn()
+    const clearedInsights = vi.fn()
+    ctx.backend.trafficInsights = async () => {
+      insightCalls()
+      return INSIGHTS
+    }
+    ctx.backend.clearTrafficInsights = async () => {
+      clearedInsights()
+    }
+    const info = await createDemoBackend().appInfo()
+    ctx.store.app.value = { ...info, traffic_history: true, traffic_insights: insightsOn, home_today_usage: false }
+    await flushPromises()
+    return { ...ctx, insightCalls, clearedInsights }
+  }
+
+  it('keeps the dialog unchanged and reads no insights while insights are off', async () => {
+    const { insightCalls } = await setupInsights(false)
+    const options = [...document.querySelectorAll('[data-testid="traffic-grouping"] [data-value]')].map((el) => el.getAttribute('data-value'))
+    expect(options).toEqual(['profile', 'group', 'node'])
+    expect(document.querySelector('[data-testid="traffic-proxy-share"]')).toBeNull()
+    expect(document.querySelector('[data-testid="traffic-clear-insights"]')).toBeNull()
+    expect(document.querySelector('[data-testid="traffic-home-usage-row"]')).toBeNull()
+    expect(insightCalls).not.toHaveBeenCalled()
+  })
+
+  it('ranks apps and domains, shows the proxy share and clears only the insight rows', async () => {
+    const { insightCalls, clearedInsights, cleared, store } = await setupInsights(true)
+    expect(insightCalls).toHaveBeenCalled()
+    const options = [...document.querySelectorAll('[data-testid="traffic-grouping"] [data-value]')].map((el) => el.getAttribute('data-value'))
+    expect(options).toEqual(['profile', 'group', 'node', 'app', 'domain'])
+    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 88%')
+    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('直连 12%')
+
+    find('[data-testid="traffic-grouping"] [data-value="app"]').click()
+    await flushPromises()
+    const appRows = [...document.querySelectorAll('[data-testid="traffic-row"] .traffic-label-text')].map((el) => el.textContent)
+    expect(appRows).toEqual(['Google Chrome', '未知应用'])
+    expect(document.querySelector('[data-testid="traffic-unknown-app-note"]')).not.toBeNull()
+
+    find('[data-testid="traffic-grouping"] [data-value="domain"]').click()
+    await flushPromises()
+    const domainRows = [...document.querySelectorAll('[data-testid="traffic-row"] .traffic-label-text')].map((el) => el.textContent)
+    expect(domainRows).toEqual(['youtube.com', '其他'])
+    expect(document.querySelector('[data-testid="traffic-unknown-app-note"]')).toBeNull()
+
+    await click('traffic-clear-insights')
+    await click('traffic-clear-insights-confirm')
+    expect(clearedInsights).toHaveBeenCalledTimes(1)
+    expect(cleared).not.toHaveBeenCalled()
+    expect(document.querySelectorAll('[data-testid="traffic-row"]')).toHaveLength(0)
+
+    // Turning insights off falls back to a history grouping.
+    store.app.value = { ...store.app.value!, traffic_insights: false }
+    await flushPromises()
+    expect(document.querySelector('[data-testid="traffic-grouping"] [data-value="domain"]')).toBeNull()
+    expect(document.querySelectorAll('[data-testid="traffic-row"]').length).toBeGreaterThan(0)
+  })
+
+  it('offers the Home today-usage switch beside the insights', async () => {
+    const { store } = await setupInsights(true)
+    const toggle = find('[data-testid="traffic-home-usage-toggle"]')
+    expect(toggle.getAttribute('aria-checked')).toBe('false')
+    toggle.click()
+    await flushPromises()
+    expect(store.app.value?.home_today_usage).toBe(true)
+  })
+})

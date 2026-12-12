@@ -21,6 +21,7 @@ import {
   type ProxyNodeSort,
 } from '../lib/proxyFilters'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
+import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
 import type { Mode, NodeGroup, NodeItem } from '../lib/types'
 
@@ -173,6 +174,27 @@ const needle = computed(() => query.value.trim().toLowerCase())
 const queryTokens = computed(() => splitQueryTokens(query.value))
 const hideFailed = ref<boolean>(readBoolPref('proxy-hide-failed', false))
 watch(hideFailed, (value) => writePref('proxy-hide-failed', value))
+
+/** Insecure node marks (R4): everything below stays inert while the preference is off. */
+const insecureMarks = computed(() => Boolean(store.app.value?.insecure_node_marks))
+const hideInsecure = ref<boolean>(readBoolPref('proxy-hide-insecure', false))
+watch(hideInsecure, (value) => writePref('proxy-hide-insecure', value))
+/** Per-node service checks (R1) are offered only while the probe listener is allowed. */
+const nodeProbe = computed(() => Boolean(snap.value.settings?.node_probe))
+/** Nodes hidden by the consecutive-timeout rule (R6) can be peeked at without restoring them. */
+const showAutoHidden = ref(false)
+
+function insecureOf(node: NodeItem): string[] {
+  return insecureMarks.value ? (node.insecure ?? []) : []
+}
+
+function insecureTitle(node: NodeItem): string {
+  return tr('不安全：{0}', { 0: insecureOf(node).map(insecureReasonLabel).join('、') })
+}
+
+function showInsecureReasons(node: NodeItem) {
+  store.toast(`${node.name} · ${insecureTitle(node)}`, 'info')
+}
 
 interface QuickFilter {
   id: string
@@ -328,7 +350,10 @@ function matchesQuickTag(node: NodeItem): boolean {
 const hasSearchOrTag = computed(() =>
   Boolean(needle.value || activeTag.value || activeRegion.value || (favoritesOnly.value && favoriteCount.value > 0)),
 )
-const hasActiveFilter = computed(() => Boolean(hasSearchOrTag.value || (hideFailed.value && failedNodeCount.value > 0)))
+const hidingInsecure = computed(() => insecureMarks.value && hideInsecure.value && insecureNodeCount.value > 0)
+const hasActiveFilter = computed(() =>
+  Boolean(hasSearchOrTag.value || (hideFailed.value && failedNodeCount.value > 0) || hidingInsecure.value),
+)
 const activeQuickFilter = computed(() =>
   activeTag.value ? (quickFilters.value.find((chip) => chip.id === activeTag.value) ?? null) : null,
 )
@@ -344,6 +369,7 @@ function resetFilters() {
   activeRegion.value = null
   favoritesOnly.value = false
   hideFailed.value = false
+  hideInsecure.value = false
 }
 
 type ViewGroup = NodeGroup & { info?: NodeItem[]; hiddenFailedCount?: number }
@@ -589,6 +615,16 @@ const filteredGroupData = computed(() => {
         const favs = store.groupFavorites(group.name)
         nodes = nodes.filter((node) => favs.has(node.name))
       }
+      // View-only hiding (R4, R6): the selected node always stays in view.
+      // Only replace the list when something was dropped, so memoised groups keep their identity.
+      if (hidingInsecure.value) {
+        const kept = nodes.filter((node) => node.selected || insecureOf(node).length === 0)
+        if (kept.length !== nodes.length) nodes = kept
+      }
+      if (!showAutoHidden.value && autoHiddenCount.value > 0) {
+        const kept = nodes.filter((node) => node.selected || !node.auto_hidden)
+        if (kept.length !== nodes.length) nodes = kept
+      }
       const beforeHideFailed = nodes.length
       if (hideFailed.value && (failedNodeCount.value > 0 || (frozenFailedNames.value?.size ?? 0) > 0)) {
         nodes = nodes.filter((node) => !isHiddenByFailed(node))
@@ -715,6 +751,46 @@ const failedNodeCount = computed(() => {
   return count
 })
 
+/** Distinct real proxies, ignoring groups, built-in policies and quota pseudo-nodes. */
+function countDistinct(predicate: (node: NodeItem) => boolean): number {
+  const seen = new Set<string>()
+  let count = 0
+  for (const group of modeListed.value) {
+    if (autoHidden(group)) continue
+    for (const node of group.nodes) {
+      if (seen.has(node.name) || !isFilterableProxyNode(node)) continue
+      seen.add(node.name)
+      if (predicate(node)) count += 1
+    }
+  }
+  return count
+}
+
+const insecureNodeCount = computed(() => (insecureMarks.value ? countDistinct((node) => insecureOf(node).length > 0) : 0))
+/** Hidden by the timeout rule (R6); the backend never hides a selected node. */
+const autoHiddenCount = computed(() => countDistinct((node) => Boolean(node.auto_hidden) && !node.selected))
+
+watch(autoHiddenCount, (count) => {
+  if (count === 0) showAutoHidden.value = false
+})
+
+function restoreAutoHiddenNodes() {
+  const id = snap.value.active_id
+  if (!id) return
+  showAutoHidden.value = false
+  void store.restoreAutoHidden(id)
+}
+
+/** Proxies of a group worth probing: no nested groups, built-ins or quota pseudo-nodes. */
+function probeTargets(group: NodeGroup): string[] {
+  return group.nodes.filter(isFilterableProxyNode).map((node) => node.name)
+}
+
+function probeNodes(nodes: string[], label: string) {
+  if (!nodes.length) return
+  store.openNetworkCheck('services', { nodes, label })
+}
+
 function groupHealthStats(group: NodeGroup): { ok: number; tested: number } | null {
   let tested = 0
   let ok = 0
@@ -762,7 +838,27 @@ function copyNodeName(node: NodeItem) {
   void store.copyText(node.name, tr('已复制节点名称：{0}', { 0: node.name }))
 }
 
-const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; group: NodeGroup; node: NodeItem } | null>(null)
+const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; group: NodeGroup; node: NodeItem | null } | null>(null)
+
+/** 检测服务可用性 (R1): only while per-node checks are allowed; needs a running kernel. */
+function probeMenuItem(divider = false): MenuItem {
+  return {
+    id: 'probe',
+    label: tr('检测服务可用性'),
+    icon: 'globe',
+    disabled: !snap.value.kernel_running,
+    reason: !snap.value.kernel_running ? tr('未连接') : undefined,
+    divider,
+    testId: 'probe-service',
+  }
+}
+
+/** Group headers only get a menu while per-node checks are on; otherwise the browser default stays. */
+function openGroupContextMenu(event: MouseEvent, group: NodeGroup) {
+  if (!nodeProbe.value || isTouchOrCompact() || !probeTargets(group).length) return
+  event.preventDefault()
+  ctxMenu.value = { x: event.clientX, y: event.clientY, items: [probeMenuItem()], group, node: null }
+}
 
 function isTouchOrCompact(): boolean {
   return (
@@ -823,6 +919,7 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
       icon: 'chevron-right',
     })
   }
+  if (nodeProbe.value && isFilterableProxyNode(node)) items.push(probeMenuItem(true))
   ctxMenu.value = { x: event.clientX, y: event.clientY, items, group, node }
 }
 
@@ -830,11 +927,18 @@ function onNodeContextSelect(item: MenuItem) {
   const target = ctxMenu.value
   ctxMenu.value = null
   if (!target) return
-  if (item.id === 'pick') pick(target.group, target.node)
-  else if (item.id === 'test') void store.testNode(target.node.name)
-  else if (item.id === 'favorite') toggleNodeFavorite(target.group.name, target.node.name)
-  else if (item.id === 'copy') copyNodeName(target.node)
-  else if (item.id === 'open-auto') openAuto(target.node.name)
+  if (item.id === 'probe') {
+    if (target.node) probeNodes([target.node.name], target.node.name)
+    else probeNodes(probeTargets(target.group), target.group.name)
+    return
+  }
+  const node = target.node
+  if (!node) return
+  if (item.id === 'pick') pick(target.group, node)
+  else if (item.id === 'test') void store.testNode(node.name)
+  else if (item.id === 'favorite') toggleNodeFavorite(target.group.name, node.name)
+  else if (item.id === 'copy') copyNodeName(node)
+  else if (item.id === 'open-auto') openAuto(node.name)
 }
 
 const pendingSelectByGroup = ref<Record<string, string>>({})
@@ -1128,6 +1232,14 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
       testId: 'retest-failed',
     })
   }
+  // Phones have no right-click menus, so the group check sits here (R1).
+  const probeGroup = props.compact && nodeProbe.value ? currentManualGroup() : null
+  if (probeGroup && probeTargets(probeGroup).length) {
+    items.push({
+      ...probeMenuItem(),
+      label: tr('检测「{0}」服务可用性', { 0: probeGroup.name }),
+    })
+  }
   if (showSmartHistory.value) {
     items.push({
       id: 'clear-smart-history',
@@ -1180,7 +1292,10 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
 
 function onProxiesMoreSelect(item: MenuItem) {
   moreMenuOpen.value = false
-  if (item.id === 'retest-failed') void store.retestFailedNodes()
+  if (item.id === 'probe') {
+    const group = currentManualGroup()
+    if (group) probeNodes(probeTargets(group), group.name)
+  } else if (item.id === 'retest-failed') void store.retestFailedNodes()
   else if (item.id === 'clear-smart-history') void store.clearSmartHistory()
   else if (item.id === 'view-card') view.value = 'card'
   else if (item.id === 'view-list') view.value = 'list'
@@ -1527,6 +1642,30 @@ onBeforeUnmount(() => {
         <Icon name="x" :size="12" />
       </button>
       <button
+        v-if="!drawerExpanded && hidingInsecure"
+        type="button"
+        class="chip-btn active proxy-active-filter-pill"
+        :aria-label="tr('显示不安全节点')"
+        :title="tr('显示不安全节点')"
+        data-testid="active-hide-insecure-pill"
+        @click="hideInsecure = false"
+      >
+        <span>{{ tr('隐藏不安全节点') }}</span>
+        <span class="proxy-quick-count mono">{{ insecureNodeCount }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+      <button
+        v-if="!drawerExpanded && autoHiddenCount > 0"
+        type="button"
+        class="chip-btn proxy-active-filter-pill"
+        :class="{ active: !showAutoHidden }"
+        :title="tr('连续测速超时的节点已从视图隐藏，可在筛选中查看或恢复')"
+        data-testid="active-auto-hidden-pill"
+        @click="compact ? (optionsOpen = true) : (filtersOpen = true)"
+      >
+        <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
+      </button>
+      <button
         v-if="compact"
         type="button"
         class="icon-btn options-btn menu-trigger"
@@ -1594,7 +1733,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0"
+          v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0"
           class="proxy-quick-row"
         >
           <span v-if="!compact" class="drawer-row-label">{{ tr('标签') }}</span>
@@ -1621,6 +1760,42 @@ onBeforeUnmount(() => {
               <span>{{ tr('隐藏超时') }}</span>
               <span class="proxy-quick-count mono">{{ failedNodeCount }}</span>
             </button>
+            <button
+              v-if="insecureNodeCount > 0"
+              type="button"
+              class="chip-btn proxy-quick-chip hide-insecure-chip"
+              :class="{ active: hideInsecure }"
+              :aria-pressed="hideInsecure"
+              data-testid="hide-insecure-nodes"
+              @click="hideInsecure = !hideInsecure"
+            >
+              <span>{{ tr('隐藏不安全节点') }}</span>
+              <span class="proxy-quick-count mono">{{ insecureNodeCount }}</span>
+            </button>
+            <template v-if="autoHiddenCount > 0">
+              <button
+                type="button"
+                class="chip-btn proxy-quick-chip auto-hidden-chip"
+                :class="{ active: !showAutoHidden }"
+                :aria-pressed="!showAutoHidden"
+                :title="showAutoHidden ? tr('再次隐藏连续超时的节点') : tr('暂时显示自动隐藏的节点')"
+                data-testid="auto-hidden-nodes"
+                @click="showAutoHidden = !showAutoHidden"
+              >
+                <span>{{ tr('已自动隐藏 {0} 个', { 0: autoHiddenCount }) }}</span>
+              </button>
+              <button
+                v-if="snap.active_id"
+                type="button"
+                class="btn ghost sm proxy-quick-reset"
+                :disabled="Boolean(store.busy[`restoreHidden:${snap.active_id}`])"
+                data-testid="restore-auto-hidden"
+                @click="restoreAutoHiddenNodes"
+              >
+                <Icon name="refresh" :size="13" />
+                {{ tr('恢复') }}
+              </button>
+            </template>
             <button
               v-if="favoriteCount > 0"
               type="button"
@@ -1690,7 +1865,7 @@ onBeforeUnmount(() => {
               <span class="proxy-quick-count mono">{{ region.count }}</span>
             </button>
             <button
-              v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && failedNodeCount === 0"
+              v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && failedNodeCount === 0 && insecureNodeCount === 0 && autoHiddenCount === 0"
               type="button"
               class="btn ghost sm proxy-quick-reset"
               data-testid="clear-proxy-quick-filters"
@@ -1809,12 +1984,12 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
     >
-      <header class="group-head">
+      <header class="group-head" @contextmenu="openGroupContextMenu($event, group)">
         <button
           type="button"
           class="group-toggle"
@@ -1967,6 +2142,7 @@ onBeforeUnmount(() => {
               locked: !canPickNode(group),
               located: locatedNodeKey === `${group.name}::${node.name}`,
               'failed-node': nodeState(node).failed,
+              'auto-hidden-node': Boolean(node.auto_hidden) && showAutoHidden,
             }"
             :data-node="node.name"
             @contextmenu.prevent="openNodeContextMenu($event, group, node)"
@@ -2020,6 +2196,17 @@ onBeforeUnmount(() => {
                   data-testid="node-dialer-fallback"
                 >{{ tr('链式 · {0}', { 0: node.dialer_proxy }) }}</span>
               </span>
+            </button>
+            <button
+              v-if="insecureOf(node).length"
+              type="button"
+              class="icon-btn xs node-insecure"
+              :aria-label="insecureTitle(node)"
+              :title="insecureTitle(node)"
+              :data-testid="`node-insecure-${node.name}`"
+              @click.stop="showInsecureReasons(node)"
+            >
+              <Icon name="alert" :size="12" />
             </button>
             <span
               v-if="isNodeSwitching(group.name, node.name)"
@@ -2370,6 +2557,30 @@ onBeforeUnmount(() => {
 .node-fav:focus-visible {
   outline: 2px solid var(--accent-ring);
   outline-offset: 1px;
+}
+
+/* Insecure mark (R4): a quiet warning glyph; tap or hover tells why. */
+.node-insecure {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  color: var(--fair-ink);
+}
+
+.node-insecure:hover {
+  background: var(--hover);
+}
+
+.node-insecure:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: 1px;
+}
+
+/* Nodes the timeout rule hid (R6), shown only while the user peeks at them. */
+.node.auto-hidden-node {
+  border-style: dashed;
+  opacity: 0.65;
 }
 
 .proxy-group-nav-standalone {

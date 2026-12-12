@@ -16,6 +16,7 @@ import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
+import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
 import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent } from '../lib/format'
 import { computeLineDiff } from '../lib/lineDiff'
@@ -534,6 +535,16 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   // Quiet entry: only the profile that runs has a final config worth reading.
   if (profile.current) items.push({ id: 'effective', get label() { return tr('查看生效配置') }, icon: 'file' })
   if (profile.kind === 'subscription') items.push({ id: 'copy', get label() { return tr('复制链接') }, icon: 'copy' })
+  // Only profiles that hide timed-out nodes offer the way back (R6).
+  if (profile.auto_hide_timeouts) {
+    items.push({
+      id: 'restore-hidden',
+      get label() { return tr('恢复自动隐藏的节点') },
+      icon: 'refresh',
+      disabled: Boolean(store.busy[`restoreHidden:${profile.id}`]),
+      testId: `restore-hidden-${profile.id}`,
+    })
+  }
   if (canReorderProfiles.value) {
     const index = snap.value.profiles.findIndex((item) => item.id === profile.id)
     if (index >= 0) {
@@ -571,6 +582,7 @@ function selectMenuItem(profile: ProfileItem, item: MenuItem) {
   else if (item.id === 'snapshots') openSnapshots(profile.id)
   else if (item.id === 'effective') openEffective()
   else if (item.id === 'copy') void copyLink(profile)
+  else if (item.id === 'restore-hidden') void restoreHidden(profile)
   else if (item.id === 'move-up') {
     const idx = snap.value.profiles.findIndex((p) => p.id === profile.id)
     if (idx > 0) void moveProfile(idx, -1)
@@ -581,14 +593,15 @@ function selectMenuItem(profile: ProfileItem, item: MenuItem) {
 }
 
 // Edit info
-type EditFieldKey = 'name' | 'url' | 'interval' | 'age' | 'userAgent'
-const EDIT_FIELD_ORDER: readonly EditFieldKey[] = ['name', 'url', 'interval', 'age', 'userAgent']
+type EditFieldKey = 'name' | 'url' | 'interval' | 'age' | 'userAgent' | 'auto'
+const EDIT_FIELD_ORDER: readonly EditFieldKey[] = ['name', 'url', 'interval', 'age', 'userAgent', 'auto']
 const EDIT_FIELD_LABELS = computed<Record<EditFieldKey, string>>(() => ({
   name: tr('名称'),
   url: tr('订阅链接'),
   interval: tr('自动更新'),
   age: tr('age 私钥'),
   userAgent: 'User-Agent',
+  auto: tr('更新后自动测速'),
 }))
 const AGE_KEY_FORMAT_ERROR = computed(() => tr('age 私钥格式不正确：每行一个以 AGE-SECRET-KEY-1 开头的私钥，# 开头的行视为注释'))
 
@@ -599,7 +612,23 @@ const editing = computed<ProfileItem | null>(() => {
   return snap.value.profiles.find((item) => item.id === editingId.value) ?? editingFallback.value
 })
 const inheritedUserAgent = computed(() => subscriptionUserAgent(store.kernel.value.version, snap.value.settings.subscription_user_agent))
-const form = ref({ name: '', url: '', userAgent: '', interval: 0 })
+const form = ref({ name: '', url: '', userAgent: '', interval: 0, autoTest: false, autoHide: false, hideThreshold: 3 })
+const HIDE_THRESHOLDS = Array.from({ length: 10 }, (_, index) => index + 1)
+
+/** Stored auto options of a profile; older hosts omit them (R6). */
+function autoOptionsOf(profile: ProfileItem) {
+  const threshold = Math.round(Number(profile.hide_threshold ?? 3))
+  return {
+    autoTest: Boolean(profile.auto_test),
+    autoHide: Boolean(profile.auto_hide_timeouts),
+    hideThreshold: Number.isFinite(threshold) ? Math.min(10, Math.max(1, threshold)) : 3,
+  }
+}
+
+async function restoreHidden(profile: ProfileItem) {
+  const result = await store.restoreAutoHidden(profile.id)
+  if (result) store.toast(tr('已恢复自动隐藏的节点'), 'success')
+}
 const nameInput = ref<HTMLInputElement | null>(null)
 const urlInput = ref<HTMLInputElement | null>(null)
 const uaInput = ref<HTMLInputElement | null>(null)
@@ -716,6 +745,16 @@ function isFieldDirty(key: EditFieldKey, base: ProfileItem | null = editing.valu
   if (key === 'interval') return form.value.interval !== base.interval_hours
   if (key === 'age') return Boolean(ageKey.value.trim()) || (ageClear.value && base.age_recipients.length > 0)
   if (key === 'userAgent') return form.value.userAgent.trim() !== base.user_agent
+  if (key === 'auto') {
+    const stored = autoOptionsOf(base)
+    // Hiding depends on the automatic test, so it reads as off whenever the test is off.
+    const autoHide = form.value.autoTest && form.value.autoHide
+    return (
+      form.value.autoTest !== stored.autoTest ||
+      autoHide !== stored.autoHide ||
+      (autoHide && form.value.hideThreshold !== stored.hideThreshold)
+    )
+  }
   return false
 }
 
@@ -756,7 +795,7 @@ function onEditFieldChange(key: EditFieldKey) {
 }
 
 async function focusEditField(key: EditFieldKey) {
-  if (key === 'age' || key === 'userAgent') {
+  if (key === 'age' || key === 'userAgent' || key === 'auto') {
     advancedOpen.value = true
     if (key === 'age' && !ageClear.value) ageEditing.value = true
   }
@@ -768,6 +807,7 @@ async function focusEditField(key: EditFieldKey) {
     target = document.querySelector<HTMLElement>('[data-testid="profile-interval-field"] button')
   } else if (key === 'age') target = ageInput.value
   else if (key === 'userAgent') target = uaInput.value
+  else if (key === 'auto') target = document.querySelector<HTMLElement>('[data-testid="profile-auto-test"]')
   target?.scrollIntoView?.({ block: 'nearest' })
   target?.focus({ preventScroll: true })
 }
@@ -777,12 +817,18 @@ function openEdit(profile: ProfileItem, focusAge = false) {
   clearEditTracking()
   editingFallback.value = profile
   editingId.value = profile.id
-  form.value = { name: profile.name, url: profile.source, userAgent: profile.user_agent, interval: profile.interval_hours }
+  form.value = {
+    name: profile.name,
+    url: profile.source,
+    userAgent: profile.user_agent,
+    interval: profile.interval_hours,
+    ...autoOptionsOf(profile),
+  }
   ageKey.value = ''
   ageClear.value = false
   ageEditing.value = focusAge || profile.age_recipients.length === 0
   ageFocus.value = focusAge
-  advancedOpen.value = focusAge || Boolean(profile.user_agent)
+  advancedOpen.value = focusAge || Boolean(profile.user_agent) || Boolean(profile.auto_test)
   sessionAgeSecretSaved.value = false
   initialNeedsAgeRefresh.value = ageFailure(profile) || !profile.last_success_ms
 }
@@ -945,6 +991,21 @@ async function saveEdit(updateAfter = false) {
       savedFields.userAgent = true
     }
 
+    if (profile.kind === 'subscription' && isFieldDirty('auto')) {
+      const autoTest = form.value.autoTest
+      const autoHide = autoTest && form.value.autoHide
+      const threshold = autoHide ? form.value.hideThreshold : autoOptionsOf(profile).hideThreshold
+      const result = await store.setProfileAutoOptions(id, autoTest, autoHide, threshold)
+      const after = result?.profiles.find((item) => item.id === id)
+      if (!result || result.input_error || !after || Boolean(after.auto_test) !== autoTest || Boolean(after.auto_hide_timeouts) !== autoHide) {
+        fieldErrors.auto = result?.input_error || store.lastRunError.value || tr('自动测速选项未能保存')
+        saveAttemptFailed.value = true
+        await focusEditField('auto')
+        return
+      }
+      savedFields.auto = true
+    }
+
     const needAgeRefresh = sessionAgeSecretSaved.value && initialNeedsAgeRefresh.value
     editDiscardOpen.value = false
     editingId.value = null
@@ -969,7 +1030,9 @@ async function saveEdit(updateAfter = false) {
       (editFieldStatus('age') === 'failed' ||
         editFieldStatus('age') === 'pending' ||
         editFieldStatus('userAgent') === 'failed' ||
-        editFieldStatus('userAgent') === 'pending')
+        editFieldStatus('userAgent') === 'pending' ||
+        editFieldStatus('auto') === 'failed' ||
+        editFieldStatus('auto') === 'pending')
     ) {
       advancedOpen.value = true
     }
@@ -2043,6 +2106,7 @@ const showRefreshBanner = computed(() => {
               <span class="grow">{{ tr('高级选项') }}</span>
               <span v-if="editing.age_recipients.length && !ageClear" class="tag sm">{{ tr('已配置私钥') }}</span>
               <span v-if="form.userAgent.trim()" class="tag accent sm">{{ tr('已自定义 UA') }}</span>
+              <span v-if="form.autoTest" class="tag accent sm" data-testid="profile-auto-tag">{{ tr('自动测速') }}</span>
             </summary>
             <div class="field age-field" data-testid="age-field">
               <span class="age-field-label field-label-row">
@@ -2126,6 +2190,55 @@ const showRefreshBanner = computed(() => {
               </p>
               <span id="profile-user-agent-help" class="muted small">{{ tr('留空使用默认值，下次更新订阅时生效。') }}</span>
             </label>
+            <!-- Subscription auto test and timeout hiding (R6); both default off. -->
+            <div class="field profile-auto-field" data-testid="profile-auto-field">
+              <div class="profile-auto-row">
+                <span class="grow min0">
+                  <span class="field-label-row">
+                    <span>{{ tr('更新后自动测速') }}</span>
+                    <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                    <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                    <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+                  </span>
+                  <span class="muted small">{{ tr('订阅更新成功且正在使用时测速一次；未连接时跳过') }}</span>
+                </span>
+                <Toggle
+                  :model-value="form.autoTest"
+                  :label="tr('更新后自动测速')"
+                  data-testid="profile-auto-test"
+                  @update:model-value="(on) => { form.autoTest = on; onEditFieldChange('auto') }"
+                />
+              </div>
+              <div class="profile-auto-row">
+                <span class="grow min0">
+                  <span>{{ tr('自动隐藏连续超时节点') }}</span>
+                  <span class="muted small">{{ tr('只在代理页隐藏，不修改订阅；选中的节点和每组最后一个节点不会隐藏') }}</span>
+                </span>
+                <Toggle
+                  :model-value="form.autoTest && form.autoHide"
+                  :disabled="!form.autoTest"
+                  :label="tr('自动隐藏连续超时节点')"
+                  data-testid="profile-auto-hide"
+                  @update:model-value="(on) => { form.autoHide = on; onEditFieldChange('auto') }"
+                />
+              </div>
+              <div v-if="form.autoTest && form.autoHide" class="profile-auto-row" data-testid="profile-hide-threshold-row">
+                <span class="grow min0">{{ tr('连续超时次数') }}</span>
+                <SelectField
+                  :model-value="form.hideThreshold"
+                  :options="HIDE_THRESHOLDS.map((value) => ({ value, label: tr('{0} 次', { 0: value }) }))"
+                  :sheet="compact"
+                  :label="tr('连续超时次数')"
+                  class="field-select profile-threshold-select"
+                  data-testid="profile-hide-threshold"
+                  @update:model-value="(value) => { form.hideThreshold = Number(value); onEditFieldChange('auto') }"
+                />
+              </div>
+              <p v-if="fieldErrors.auto" class="field-error small" role="alert" data-testid="field-error-auto">
+                <Icon name="alert" :size="13" />
+                <span>{{ fieldErrors.auto }}</span>
+              </p>
+            </div>
           </details>
         </template>
         <button type="submit" hidden aria-hidden="true" tabindex="-1" />
@@ -2456,6 +2569,30 @@ const showRefreshBanner = computed(() => {
 </template>
 
 <style scoped>
+.profile-auto-field {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.profile-auto-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.profile-auto-row > .grow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.profile-threshold-select {
+  flex: none;
+  width: auto;
+  min-width: 96px;
+}
+
 .profiles-refresh-banner {
   display: flex;
   flex-direction: column;

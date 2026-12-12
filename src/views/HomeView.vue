@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import BrandMark from '../components/BrandMark.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -31,7 +31,8 @@ import {
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
-import type { Mode, NodeGroup, ProfileItem } from '../lib/types'
+import { ipRiskLabel, ipTypeLabel } from '../lib/i18n/diagnostics'
+import type { ExitIpInfo, Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -133,6 +134,77 @@ const showExitIpCard = computed(
         Boolean(store.exitIpError.value))),
 )
 const showExitIpTrigger = computed(() => snap.value.connected && !showExitIpCard.value)
+
+/** Regional indicator pair for an ISO country code; drawn by the system font, no network asset. */
+function countryFlag(code: string | undefined): string {
+  if (!code || !/^[A-Z]{2}$/.test(code)) return ''
+  return String.fromCodePoint(...[...code].map((letter) => 0x1f1e6 + letter.charCodeAt(0) - 65))
+}
+
+/**
+ * ipapi.is details on the exit IP card (R3). Only while the preference is on and the
+ * lookup returned them; otherwise the card keeps its basic two lines.
+ */
+const exitIpDetails = computed(() => {
+  const info: ExitIpInfo | null = store.exitIp.value
+  if (!info || !store.app.value?.exit_ip_details) return null
+  const flag = countryFlag(info.country_code)
+  const parts = [
+    info.asn_org ? { key: 'org', text: info.asn_org } : null,
+    info.ip_type ? { key: 'type', text: ipTypeLabel(info.ip_type) } : null,
+    info.risk ? { key: 'risk', text: ipRiskLabel(info.risk), tone: info.risk } : null,
+  ].filter((part): part is { key: string; text: string; tone?: string } => part !== null)
+  if (!flag && !parts.length) return null
+  return { flag, parts }
+})
+
+/**
+ * 今日用量 (R7): read from the existing traffic history only while the card is on;
+ * refreshed on mount, when turned on and when the connection changes, never on a timer.
+ */
+const todayUsageOn = computed(() => Boolean(store.app.value?.home_today_usage))
+const todayUsage = ref<TrafficHistoryView | null>(null)
+let todayUsageSeq = 0
+async function loadTodayUsage() {
+  if (!todayUsageOn.value) {
+    todayUsage.value = null
+    return
+  }
+  const seq = ++todayUsageSeq
+  try {
+    const view = await store.backend.trafficHistory('today', null, null)
+    if (seq === todayUsageSeq && todayUsageOn.value) todayUsage.value = view
+  } catch (error) {
+    console.error(error)
+  }
+}
+watch(
+  [todayUsageOn, () => snap.value.connected, () => store.trafficStatsOpen.value, trafficHistoryEnabled],
+  ([on, , statsOpen]) => {
+    if (!on) {
+      todayUsageSeq += 1
+      todayUsage.value = null
+      return
+    }
+    if (!statsOpen) void loadTodayUsage()
+  },
+  { immediate: true },
+)
+const todaySummary = computed(() => {
+  const view = todayUsage.value
+  if (!view) return null
+  let upload = 0
+  let download = 0
+  let direct = 0
+  for (const entry of view.entries) {
+    if (entry.date !== view.today) continue
+    upload += entry.upload
+    download += entry.download
+    if (entry.direct) direct += entry.upload + entry.download
+  }
+  const total = upload + download
+  return { upload, download, total, proxyShare: total > 0 ? Math.round(((total - direct) / total) * 100) : null }
+})
 
 function onGroupCardKeydown(event: KeyboardEvent, groupName: string) {
   if (event.target !== event.currentTarget) return
@@ -1211,9 +1283,20 @@ onBeforeUnmount(() => {
                   <span data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span><Icon :name="exitIpCopied ? 'check' : 'copy'" :size="12" class="exit-ip-copy-icon" />
                 </button>
                 <p class="muted small ellipsis exit-ip-line">
+                  <span v-if="exitIpDetails?.flag" class="exit-ip-flag" aria-hidden="true" data-testid="exit-ip-flag">{{ exitIpDetails.flag }}</span>
                   <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
                   <span aria-hidden="true"> · </span>
                   <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
+                </p>
+                <p v-if="exitIpDetails?.parts.length" class="small exit-ip-details" data-testid="exit-ip-details">
+                  <span
+                    v-for="part in exitIpDetails.parts"
+                    :key="part.key"
+                    class="exit-ip-detail"
+                    :class="part.tone ? `risk-${part.tone}` : undefined"
+                    :title="part.text"
+                    :data-testid="`exit-ip-${part.key}`"
+                  >{{ part.text }}</span>
                 </p>
               </div>
             </div>
@@ -1245,6 +1328,48 @@ onBeforeUnmount(() => {
                     : t('exitIp.query')
               }}
             </button>
+          </section>
+
+          <!-- 今日用量 (R7): rendered only while the Home card preference is on. -->
+          <section v-if="todayUsageOn" class="card home-aux-card today-usage-card" data-testid="today-usage-card">
+            <header class="card-head">
+              <h2>{{ tr('今日用量') }}</h2>
+              <button
+                v-if="trafficHistoryEnabled || todaySummary?.total"
+                type="button"
+                class="btn ghost sm"
+                data-testid="today-usage-open"
+                @click="store.openTrafficStats()"
+              >{{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="14" /></button>
+            </header>
+            <template v-if="todaySummary && (trafficHistoryEnabled || todaySummary.total)">
+              <div class="today-usage-figures">
+                <div class="today-usage-figure">
+                  <span class="muted small"><Icon name="down" :size="12" class="today-usage-icon down" />{{ tr('下载') }}</span>
+                  <strong class="mono" data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</strong>
+                </div>
+                <div class="today-usage-figure">
+                  <span class="muted small"><Icon name="up" :size="12" class="today-usage-icon up" />{{ tr('上传') }}</span>
+                  <strong class="mono" data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</strong>
+                </div>
+              </div>
+              <div v-if="todaySummary.proxyShare != null" class="today-usage-share" data-testid="today-usage-share">
+                <div class="usage-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="todaySummary.proxyShare" :aria-label="tr('代理占比')">
+                  <span :style="{ width: `${todaySummary.proxyShare}%` }" />
+                </div>
+                <span class="muted small">{{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}</span>
+              </div>
+              <p v-else class="muted small" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</p>
+            </template>
+            <p v-else-if="todayUsage" class="muted small today-usage-off" data-testid="today-usage-off">
+              <span class="grow">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
+              <button
+                type="button"
+                class="btn ghost sm"
+                data-testid="today-usage-enable"
+                @click="store.setTrafficRecording(true)"
+              >{{ t('traffic.enable') }}</button>
+            </p>
           </section>
         </div>
 
@@ -1635,6 +1760,88 @@ onBeforeUnmount(() => {
 
 .exit-ip-line {
   margin-top: 2px;
+}
+
+.exit-ip-flag {
+  margin-right: 4px;
+}
+
+/* ipapi.is details (R3): one quiet wrapped line of small chips. */
+.exit-ip-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 6px;
+}
+
+.exit-ip-detail {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--sunken);
+  color: var(--text-2);
+  font-size: var(--text-xs);
+}
+
+.exit-ip-detail.risk-low {
+  color: var(--good-ink, var(--text-2));
+}
+
+.exit-ip-detail.risk-medium {
+  color: var(--fair-ink);
+}
+
+.exit-ip-detail.risk-high {
+  color: var(--poor-ink, var(--poor));
+}
+
+/* 今日用量 (R7). */
+.today-usage-figures {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.today-usage-figure {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.today-usage-figure span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.today-usage-figure strong {
+  font-size: var(--text-lg);
+  font-variant-numeric: tabular-nums;
+}
+
+.today-usage-icon.down {
+  color: var(--data-down);
+}
+
+.today-usage-icon.up {
+  color: var(--data-up);
+}
+
+.today-usage-share {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.today-usage-off {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .exit-ip-card.stale .exit-ip-value,

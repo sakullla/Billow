@@ -561,3 +561,72 @@ describe('HomeView visual decluttering & Hero focus (R4)', () => {
     expect(wrapper.find('[data-testid="exit-ip-card"]').classes()).toContain('home-aux-card')
   })
 })
+
+describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
+  it('keeps the basic exit IP card while details are off and adds organisation, type, risk and flag when on', async () => {
+    const { wrapper, store } = await mountHome()
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    await store.setAutoExitIp(true)
+    await settle(600)
+    const card = () => wrapper.find('[data-testid="exit-ip-card"]')
+    expect(card().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(card().find('[data-testid="exit-ip-details"]').exists()).toBe(false)
+    expect(card().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
+
+    await store.setExitIpDetails(true)
+    await settle(600)
+    expect(card().find('[data-testid="exit-ip-org"]').text()).toBe('Google LLC')
+    expect(card().find('[data-testid="exit-ip-type"]').text()).toBe('数据中心')
+    expect(card().find('[data-testid="exit-ip-risk"]').text()).toBe('低风险')
+    expect(card().find('[data-testid="exit-ip-flag"]').text()).toMatch(/^[\u{1F1E6}-\u{1F1FF}]{2}$/u)
+
+    // Missing fields leave only the basic lines.
+    store.exitIp.value = { ...store.exitIp.value!, asn_org: undefined, ip_type: undefined, risk: undefined, country_code: undefined }
+    await flushPromises()
+    expect(card().find('[data-testid="exit-ip-details"]').exists()).toBe(false)
+    expect(card().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
+
+    await store.setExitIpDetails(false)
+    await settle(100)
+    expect(card().find('[data-testid="exit-ip-details"]').exists()).toBe(false)
+  })
+
+  it('renders no today usage card and reads nothing until the Home card is turned on', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    const history = vi.spyOn(backend, 'trafficHistory')
+    await settle(100)
+    expect(wrapper.find('[data-testid="today-usage-card"]').exists()).toBe(false)
+    expect(history).not.toHaveBeenCalled()
+
+    // History off: the card explains where its numbers come from.
+    await store.setHomeTodayUsage(true)
+    await settle(100)
+    expect(history).toHaveBeenCalledWith('today', null, null)
+    expect(wrapper.find('[data-testid="today-usage-off"]').exists()).toBe(true)
+
+    history.mockResolvedValue({
+      enabled: true,
+      retention_days: 90,
+      today: '2026-12-12',
+      from: '2026-12-12',
+      to: '2026-12-12',
+      entries: [
+        { date: '2026-12-12', profile: 'A', group: 'G', node: 'N', direct: false, upload: 100, download: 650 },
+        { date: '2026-12-12', profile: 'A', group: '', node: '', direct: true, upload: 50, download: 200 },
+      ],
+    })
+    await store.setTrafficRecording(true)
+    await settle(100)
+    const card = wrapper.find('[data-testid="today-usage-card"]')
+    expect(card.find('[data-testid="today-usage-download"]').text()).toBe('850 B')
+    expect(card.find('[data-testid="today-usage-upload"]').text()).toBe('150 B')
+    expect(card.find('[data-testid="today-usage-share"]').text()).toContain('代理 75% · 直连 25%')
+    await card.find('[data-testid="today-usage-open"]').trigger('click')
+    expect(store.trafficStatsOpen.value).toBe(true)
+
+    await store.setHomeTodayUsage(false)
+    await settle(100)
+    expect(wrapper.find('[data-testid="today-usage-card"]').exists()).toBe(false)
+  })
+})

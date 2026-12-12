@@ -608,3 +608,170 @@ describe('ProxiesView favorites, region filter chips & live latency sort (R6)', 
     expect(groupNodeOrder(wrapper, 'AI 服务')).toEqual(['🇭🇰 香港 01'])
   })
 })
+
+describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1, R4, R6, R9)', () => {
+  const insecureNode = (over: Partial<NodeItem>): NodeItem => ({
+    name: '', node_type: 'vmess', tags: [], selected: false, delay_ms: null, failed: false, ...over,
+  })
+
+  async function mountWith(options: { marks?: boolean; probe?: boolean; compact?: boolean; hiddenCount?: number } = {}) {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const info = await backend.appInfo()
+    store.app.value = { ...info, insecure_node_marks: Boolean(options.marks) }
+    const marks = (reasons: string[]) => (options.marks ? { insecure: reasons } : {})
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      active_id: 'demo-profile',
+      connected: true,
+      kernel_running: true,
+      settings: { ...store.snapshot.value.settings, node_probe: Boolean(options.probe) },
+      node_catalog: [
+        {
+          name: '节点选择',
+          kind: 'manual',
+          group_type: 'select',
+          now: '香港 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            insecureNode({ name: '香港 01', selected: true, ...marks(['plaintext']) }),
+            insecureNode({ name: '日本 01', ...marks(['cert_unverified', 'weak_cipher']) }),
+            insecureNode({ name: '美国 01', node_type: 'trojan' }),
+            insecureNode({ name: '新加坡 01', node_type: 'trojan', ...(options.hiddenCount ? { auto_hidden: true } : {}) }),
+            insecureNode({ name: 'DIRECT', node_type: 'direct' }),
+          ],
+        },
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      props: { compact: Boolean(options.compact) },
+      attachTo: document.body,
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+    return { wrapper, store, backend }
+  }
+
+  function nodeNames(wrapper: ReturnType<typeof mount>): string[] {
+    return wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').map((el) => el.attributes('data-node') ?? '')
+  }
+
+  it('renders no new marks, filters or menu entries while every preference is off', async () => {
+    const { wrapper } = await mountWith()
+    expect(wrapper.find('[data-testid^="node-insecure-"]').exists()).toBe(false)
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="hide-insecure-nodes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="auto-hidden-nodes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="active-auto-hidden-pill"]').exists()).toBe(false)
+
+    await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="context-menu"] [data-menu-item="probe"]')).toBeNull()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="copy"]')?.click()
+    await flushPromises()
+
+    // No group menu: the browser default is left alone.
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    wrapper.find('[data-group-card="节点选择"] .group-head').element.dispatchEvent(event)
+    await flushPromises()
+    expect(event.defaultPrevented).toBe(false)
+    expect(document.querySelector('[data-testid="context-menu"]')).toBeNull()
+  })
+
+  it('marks insecure nodes with their reasons and hides them from view while keeping the selected node', async () => {
+    const { wrapper, store } = await mountWith({ marks: true })
+    const badge = wrapper.find('[data-testid="node-insecure-日本 01"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.attributes('title')).toBe('不安全：跳过证书验证、弱加密或无加密')
+    const toast = vi.spyOn(store, 'toast')
+    await badge.trigger('click')
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('跳过证书验证'), 'info')
+    expect(store.snapshot.value.node_catalog[0]!.now).toBe('香港 01')
+
+    await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    const chip = wrapper.find('[data-testid="hide-insecure-nodes"]')
+    expect(chip.text()).toContain('2')
+    await chip.trigger('click')
+    await flushPromises()
+    expect(nodeNames(wrapper)).toEqual(['香港 01', '美国 01', '新加坡 01', 'DIRECT'])
+    expect(JSON.parse(localStorage.getItem('billow:proxy-hide-insecure') ?? 'false')).toBe(true)
+
+    // Turning the marks off drops the filter and the badges with them.
+    store.app.value = { ...store.app.value!, insecure_node_marks: false }
+    await flushPromises()
+    expect(nodeNames(wrapper)).toContain('日本 01')
+    expect(wrapper.find('[data-testid="hide-insecure-nodes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid^="node-insecure-"]').exists()).toBe(false)
+  })
+
+  it('filters auto-hidden nodes with a pill, lets the user peek and restores them', async () => {
+    const { wrapper, backend } = await mountWith({ hiddenCount: 1 })
+    expect(nodeNames(wrapper)).not.toContain('新加坡 01')
+    const pill = wrapper.find('[data-testid="active-auto-hidden-pill"]')
+    expect(pill.text()).toContain('已自动隐藏 1 个')
+    await pill.trigger('click')
+    await flushPromises()
+    const peek = wrapper.find('[data-testid="auto-hidden-nodes"]')
+    await peek.trigger('click')
+    await flushPromises()
+    expect(nodeNames(wrapper)).toContain('新加坡 01')
+    expect(wrapper.find('[data-node="新加坡 01"]').classes()).toContain('auto-hidden-node')
+
+    const restore = vi.spyOn(backend, 'restoreAutoHidden')
+    await wrapper.find('[data-testid="restore-auto-hidden"]').trigger('click')
+    await flushPromises()
+    expect(restore).toHaveBeenCalledWith('demo-profile')
+  })
+
+  it('offers 检测服务可用性 in node and group menus only while per-node checks are on', async () => {
+    const { wrapper, store } = await mountWith({ probe: true })
+    await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="probe"]')!.click()
+    await flushPromises()
+    expect(store.networkCheck.value).toMatchObject({ tab: 'services', nodes: ['日本 01'], label: '日本 01' })
+    // Probing never changes the selection.
+    expect(store.snapshot.value.node_catalog[0]!.now).toBe('香港 01')
+
+    store.closeNetworkCheck()
+    await wrapper.find('[data-group-card="节点选择"] .group-head').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="probe"]')!.click()
+    await flushPromises()
+    expect(store.networkCheck.value).toMatchObject({
+      tab: 'services',
+      nodes: ['香港 01', '日本 01', '美国 01', '新加坡 01'],
+      label: '节点选择',
+    })
+
+    // The entry needs a running kernel.
+    store.closeNetworkCheck()
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: false, connected: false }
+    await flushPromises()
+    await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
+    await flushPromises()
+    const item = document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="probe"]')
+    expect(item?.getAttribute('aria-disabled') ?? String((item as HTMLButtonElement | null)?.disabled)).toMatch(/true/)
+  })
+
+  it('puts the group check in the phone more menu while per-node checks are on', async () => {
+    const { wrapper, store } = await mountWith({ probe: true, compact: true })
+    await wrapper.find('[data-testid="proxies-more-trigger"]').trigger('click')
+    await flushPromises()
+    const entry = document.querySelector<HTMLElement>('[data-menu-item="probe"]')
+    expect(entry?.textContent).toContain('检测「节点选择」服务可用性')
+    entry!.click()
+    await flushPromises()
+    expect(store.networkCheck.value?.nodes).toEqual(['香港 01', '日本 01', '美国 01', '新加坡 01'])
+  })
+})
