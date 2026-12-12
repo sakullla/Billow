@@ -766,4 +766,52 @@ describe('Network check progressive streaming bridge (R8)', () => {
       store.stop()
     }
   })
+
+  it('streams all nodes when sequential multi-node serviceProbe calls share one run_id and drops stale events after cancel', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    try {
+      await store.start()
+      const connectTask = store.connect()
+      await vi.advanceTimersByTimeAsync(800)
+      await connectTask
+      const saveTask = store.saveSettings({ node_probe: true })
+      await vi.advanceTimersByTimeAsync(300)
+      await saveTask
+
+      const sharedRunId = store.nextProbeRunId()
+      const streamed: { node: string | null; id: string }[] = []
+      const off = store.onServiceProbeItem((ev) => {
+        streamed.push({ node: ev.node, id: ev.result.id })
+      }, sharedRunId)
+
+      const firstNode = store.serviceProbe('日本 01', ['chatgpt', 'netflix'], sharedRunId)
+      await vi.advanceTimersByTimeAsync(200)
+      await firstNode
+
+      const secondNode = store.serviceProbe('美国 01', ['chatgpt', 'netflix'], sharedRunId)
+      await vi.advanceTimersByTimeAsync(200)
+      await secondNode
+
+      expect(streamed).toEqual([
+        { node: '日本 01', id: 'chatgpt' },
+        { node: '日本 01', id: 'netflix' },
+        { node: '美国 01', id: 'chatgpt' },
+        { node: '美国 01', id: 'netflix' },
+      ])
+
+      // Cancelling retires sharedRunId: any further events emitted during/after cancel are dropped.
+      const thirdNode = store.serviceProbe('香港 01', ['chatgpt', 'netflix'], sharedRunId)
+      await vi.advanceTimersByTimeAsync(50)
+      await store.cancelServiceProbe()
+      await vi.advanceTimersByTimeAsync(200)
+      await thirdNode
+      expect(streamed).toHaveLength(4)
+
+      off()
+    } finally {
+      store.stop()
+    }
+  })
 })

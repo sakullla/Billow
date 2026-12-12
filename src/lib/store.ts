@@ -1112,16 +1112,22 @@ export function createStore(backend: Backend) {
 
   function dispatchServiceProbeItem(event: ServiceProbeItemEvent) {
     if (event.run_id !== null) {
-      if (event.run_id <= retiredServiceProbeRunId) return
-      if (activeServiceProbeRunId !== null && event.run_id !== activeServiceProbeRunId) return
+      if (activeServiceProbeRunId !== null) {
+        if (event.run_id !== activeServiceProbeRunId) return
+      } else if (event.run_id <= retiredServiceProbeRunId) {
+        return
+      }
     }
     serviceProbeSubscribers.forEach((handler) => handler(event))
   }
 
   function dispatchLeakTestItem(event: LeakTestItemEvent) {
     if (event.run_id !== null) {
-      if (event.run_id <= retiredLeakTestRunId) return
-      if (activeLeakTestRunId !== null && event.run_id !== activeLeakTestRunId) return
+      if (activeLeakTestRunId !== null) {
+        if (event.run_id !== activeLeakTestRunId) return
+      } else if (event.run_id <= retiredLeakTestRunId) {
+        return
+      }
     }
     leakTestSubscribers.forEach((handler) => handler(event))
   }

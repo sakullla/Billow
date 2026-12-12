@@ -1743,6 +1743,11 @@ pub fn leak_test_streaming(
         (LeakPlatform::SystemProxy, Some(candidates)) => judge_webrtc_candidates(&exit, candidates),
         (LeakPlatform::SystemProxy, None) => judge_stun(&exit, &stun_direct(&endpoints.stun_servers, endpoints.stun_timeout, cancel)),
         _ => judge_stun(&exit, &stun_via_socks5(input.socks_addr, &endpoints.stun_servers, endpoints.stun_timeout, cancel)),
+    };
+    let webrtc = if cancelled() && webrtc.status == LeakStatus::Incomplete && webrtc.reason != REASON_CANCELLED {
+        LeakCheck::incomplete("webrtc", REASON_CANCELLED)
+    } else {
+        webrtc
     }
     .with_elapsed(webrtc_started.elapsed().as_millis() as u64);
     on_phase(LeakTestPhase::Webrtc, &webrtc);
