@@ -884,7 +884,7 @@ describe('App', () => {
     await flushPromises()
 
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
-    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip'])
+    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test'])
     await wrapper.find('[data-tool="rules"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('rules')
@@ -3611,6 +3611,7 @@ describe('App', () => {
     const homeStatsBtn = wrapper.get('[data-testid="home-traffic-stats"]')
     ;(homeStatsBtn.element as HTMLButtonElement).focus()
     await homeStatsBtn.trigger('click')
+    await vi.dynamicImportSettled()
     await settle(100)
     expect(document.body.querySelectorAll('[data-testid="traffic-stats"]')).toHaveLength(1)
     expect(document.body.querySelectorAll('.modal')).toHaveLength(1)
@@ -3643,6 +3644,7 @@ describe('App', () => {
     await settle(1500)
 
     store.openDnsQuery('api.github.com')
+    await vi.dynamicImportSettled()
     await flushPromises()
     const input = document.body.querySelector<HTMLInputElement>('[data-testid="dns-query-name"]')!
     expect(input.value).toBe('api.github.com')

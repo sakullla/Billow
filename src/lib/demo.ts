@@ -43,6 +43,12 @@ import {
   type DnsQueryResult,
   type EnginesState,
   type ExitIpInfo,
+  type InsightsView,
+  type KillSwitchEvent,
+  type LeakCheck,
+  type LeakReport,
+  type ServiceProbeResult,
+  PROBE_SERVICES,
   type HotkeyAction,
   type HotkeySettings,
   type KernelStatus,
@@ -173,6 +179,10 @@ interface DemoOptions {
    * never churn or refill, so close-by-filter can be checked row for row (R30).
    */
   stableConnections?: number
+  /** Kill Switch unsupported reason (`service_required`, `mihomo_linux`, `macos_setuid`, `platform`) (R5). */
+  killSwitchUnsupported?: string | null
+  /** Start with the Kill Switch holding the network closed (R5). */
+  killSwitchBlocking?: boolean
   /** Initial Linux TUN capability state when `os === 'linux'` (R4). */
   linuxTunReady?: boolean
   /** Whether `pkexec` is reported available on Linux demo (R4). */
@@ -378,7 +388,19 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     traffic_history: false,
     show_tray_speed: false,
     data_dir: demoDataDir,
+    exit_ip_details: false,
+    insecure_node_marks: false,
+    traffic_insights: false,
+    home_today_usage: false,
   }
+  /** Kill Switch (R5): device preference, platform support and the current block. */
+  const killSwitchReason = options.killSwitchUnsupported ?? null
+  let killSwitchBlocking = Boolean(options.killSwitchBlocking)
+  const killSwitchListeners = new Set<(event: KillSwitchEvent) => void>()
+  /** Diagnostics in flight (R1, R2); `cancel_service_probe` flips the flag. */
+  let probeCancel: { cancelled: boolean } | null = null
+  /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
+  let insightsCleared = false
   let linuxTunReady = Boolean(options.linuxTunReady)
   const linuxPkexecAvailable = options.linuxPkexecAvailable !== false
   /** Windows optional background service state (R4). */
@@ -1015,6 +1037,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
               (name === 'DIRECT' ? 'direct' : name === 'REJECT' ? 'reject' : ''),
             tags: isChained ? [...baseTags, 'chained'] : baseTags,
             ...(isChained ? { dialer_proxy: '香港 01' } : {}),
+            // Static marks only exist while the preference is on (R4).
+            ...(app.insecure_node_marks && types.get(name) === 'vmess' ? { insecure: ['plaintext'] } : {}),
           }
         }),
       }
@@ -1146,6 +1170,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.landing_presets = defaultLandingPresets()
     state.override_library = overrideItems.map(toOverrideView)
     state.visual_rule_warnings = computeVisualRuleWarnings(state.active_id, state.visual_rules.rules)
+    if (killSwitchBlocking) state.kill_switch_blocking = true
+    else delete state.kill_switch_blocking
     const result = structuredClone(state)
     return options.latin ? latinize(result) : result
   }
@@ -1614,6 +1640,76 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   }
 
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  /** Country code the demo exit reports for a node name (R1, R3). */
+  function demoRegionCode(node: string): string {
+    const name = delatinName(node)
+    const codes: [string, string][] = [['日本', 'JP'], ['新加坡', 'SG'], ['美国', 'US'], ['台湾', 'TW'], ['韩国', 'KR'], ['德国', 'DE'], ['英国', 'GB']]
+    return codes.find(([key]) => name.includes(key))?.[1] ?? 'HK'
+  }
+
+  /** A plausible, deterministic verdict per service and exit region (R1). */
+  function demoServiceVerdict(
+    service: { id: string; name: string },
+    region: string,
+    cancelled: boolean,
+    elapsed: number,
+  ): ServiceProbeResult {
+    const base = { id: service.id, name: service.name, elapsed_ms: elapsed }
+    if (cancelled) return { ...base, status: 'failed', region: null, reason: 'cancelled' }
+    const ai = ['chatgpt', 'claude', 'gemini'].includes(service.id)
+    if (ai && region === 'HK') return { ...base, status: 'unavailable', region, reason: 'unsupported_region' }
+    if (service.id === 'netflix' && region !== 'US') return { ...base, status: 'restricted', region, reason: 'originals_only' }
+    if (service.id === 'disney_plus' && region === 'HK') return { ...base, status: 'unavailable', region, reason: 'unsupported_region' }
+    if (service.id === 'tiktok') return { ...base, status: 'failed', region: null, reason: 'timeout' }
+    return { ...base, status: 'available', region, reason: null }
+  }
+
+  /** DNS / IPv6 / WebRTC judgement from the demo takeover state (R2). */
+  function demoLeakReport(candidates: string[] | null, cancelled: boolean): LeakReport {
+    const check = (id: LeakCheck['id'], level: LeakCheck['level'], reason: string, extra: Partial<LeakCheck> = {}): LeakCheck =>
+      ({ id, level, reason, detail: null, suggestions: [], ...extra })
+    if (cancelled) {
+      return { dns: check('dns', 'unknown', 'cancelled'), ipv6: check('ipv6', 'unknown', 'cancelled'), webrtc: check('webrtc', 'unknown', 'cancelled') }
+    }
+    if (state.platform === 'android') {
+      const reason = 'app_excluded_from_vpn'
+      return {
+        dns: check('dns', 'unknown', reason, { detail: 'config_dns_hijack_on' }),
+        ipv6: state.settings.ipv6
+          ? check('ipv6', 'unknown', reason, { detail: 'config_ipv6_routed' })
+          : check('ipv6', 'unknown', reason, { detail: 'config_ipv6_not_routed', suggestions: ['ipv6'] }),
+        webrtc: check('webrtc', 'unknown', reason),
+      }
+    }
+    const exit = '203.0.113.42'
+    const dns = state.tun
+      ? check('dns', 'safe', 'dns_hijacked')
+      : check('dns', 'risk', 'dns_resolver_outside_exit', {
+        detail: '223.5.5.5 (CN, AS4134 Chinanet)',
+        suggestions: ['tun', 'tun-dns-hijack', 'dns-override', 'dns-mode'],
+      })
+    const ipv6 = check('ipv6', 'safe', 'ipv6_no_egress')
+    let webrtc: LeakCheck
+    if (candidates === null) webrtc = check('webrtc', 'unknown', 'webrtc_unsupported')
+    else if (!candidates.length) webrtc = check('webrtc', 'safe', 'webrtc_no_public_candidate')
+    else if (candidates.every((ip) => ip === exit)) webrtc = check('webrtc', 'safe', 'webrtc_matches_exit')
+    else {
+      webrtc = check('webrtc', 'risk', 'webrtc_exposes_address', {
+        detail: candidates.filter((ip) => ip !== exit).join(', '),
+        suggestions: ['tun', 'tun-strict-route'],
+      })
+    }
+    return { dns, ipv6, webrtc }
+  }
+
+  /** Change the block and send `kill-switch-blocking` like the host does (R5). */
+  function setKillSwitchBlocking(blocking: boolean, reason: string | null = null) {
+    if (killSwitchBlocking === blocking) return
+    killSwitchBlocking = blocking
+    const event: KillSwitchEvent = { blocking, reason: blocking ? reason : null }
+    killSwitchListeners.forEach((handler) => handler(event))
+  }
   const done = async (ms = 120) => {
     await wait(ms)
     const snap = snapshot()
@@ -2137,6 +2233,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         service: 'ip.sb',
         time_ms: Date.now(),
       }
+      // The ipapi.is details are a second request that only runs when asked for (R3).
+      if (app.exit_ip_details) {
+        Object.assign(result, {
+          asn_org: 'Google LLC',
+          ip_type: 'datacenter',
+          risk: 'low',
+          country_code: demoRegionCode(node),
+        })
+      }
       return result
     },
     async setExitIpAuto(enabled) {
@@ -2159,6 +2264,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return app
     },
     async clearTrafficHistory() {
+      // Clearing the history removes the insight rows too.
+      insightsCleared = true
       trafficDays.clear()
       trafficBaselines.clear()
       // A running poll would otherwise count every open connection's totals
@@ -2167,6 +2274,134 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     },
     async exportTrafficStats() {
       return null
+    },
+
+    async serviceProbe(node, services) {
+      if (!state.connected) throw new Error('还没有连接，连接后才能检测')
+      if (node && !state.settings.node_probe) {
+        throw new Error('按节点检测不可用：请先在设置中开启「允许按节点检测」并重新连接')
+      }
+      if (probeCancel) throw new Error('已有检测正在进行')
+      const flag = { cancelled: false }
+      probeCancel = flag
+      try {
+        await wait(400)
+        const exitNode = node ? delatinName(node) : catalog().find((group) => group.name === '节点选择')?.now ?? ''
+        const region = demoRegionCode(exitNode)
+        const wanted = services?.length ? PROBE_SERVICES.filter((item) => services.includes(item.id)) : PROBE_SERVICES
+        return wanted.map((service, index) => demoServiceVerdict(service, region, flag.cancelled, 120 + index * 37))
+      } finally {
+        if (probeCancel === flag) probeCancel = null
+      }
+    },
+    async cancelServiceProbe() {
+      if (!probeCancel) return false
+      probeCancel.cancelled = true
+      return true
+    },
+    async leakTest(webrtcCandidates) {
+      if (!state.connected) throw new Error('还没有连接，连接后才能检测')
+      const flag = { cancelled: false }
+      probeCancel = flag
+      try {
+        await wait(500)
+        return demoLeakReport(webrtcCandidates, flag.cancelled)
+      } finally {
+        if (probeCancel === flag) probeCancel = null
+      }
+    },
+    async setExitIpDetails(enabled) {
+      app = { ...app, exit_ip_details: enabled }
+      return app
+    },
+    async setInsecureNodeMarks(enabled) {
+      app = { ...app, insecure_node_marks: enabled }
+      void done(0)
+      return app
+    },
+    async setTrafficInsights(enabled) {
+      if (enabled && !app.traffic_insights) insightsCleared = false
+      app = { ...app, traffic_insights: enabled }
+      return app
+    },
+    async setHomeTodayUsage(enabled) {
+      app = { ...app, home_today_usage: enabled }
+      return app
+    },
+    async trafficInsights() {
+      const view: InsightsView = { apps: [], domains: [], proxy: 0, direct: 0 }
+      if (insightsCleared || !app.traffic_insights) return view
+      const row = (name: string, download: number, direct = 0) => ({
+        name,
+        upload: Math.round(download / 12),
+        download,
+        proxy: Math.round((download + download / 12) * (1 - direct)),
+        direct: Math.round((download + download / 12) * direct),
+      })
+      view.apps = [row('Google Chrome', 820_000_000), row('Telegram', 96_000_000), row('*unknown*', 12_000_000, 0.5)]
+      view.domains = [row('youtube.com', 610_000_000), row('bilibili.com', 140_000_000, 1), row('*other*', 40_000_000, 0.3)]
+      for (const item of view.apps) {
+        view.proxy += item.proxy
+        view.direct += item.direct
+      }
+      return view
+    },
+    async clearTrafficInsights() {
+      insightsCleared = true
+    },
+    async killSwitchStatus() {
+      return {
+        enabled: Boolean(state.settings.kill_switch),
+        allow_lan: Boolean(state.settings.kill_switch_allow_lan),
+        supported: !killSwitchReason,
+        reason: killSwitchReason,
+        needs_tun: state.platform === 'desktop' && !state.packet_tunnel,
+        blocking: killSwitchBlocking,
+      }
+    },
+    async setKillSwitch(enabled, allowLan) {
+      if (enabled && killSwitchReason) throw new Error(`当前平台不支持 Kill Switch：${killSwitchReason}`)
+      state.settings = {
+        ...state.settings,
+        kill_switch: enabled,
+        kill_switch_allow_lan: typeof allowLan === 'boolean' ? allowLan : Boolean(state.settings.kill_switch_allow_lan),
+      }
+      if (!enabled && killSwitchBlocking) setKillSwitchBlocking(false)
+      return done(120)
+    },
+    async restoreNetwork() {
+      if (killSwitchBlocking) {
+        setKillSwitchBlocking(false)
+        log('info', '已撤销 Kill Switch 阻断，网络已恢复')
+      }
+      cancelActiveNodeTest()
+      state.connected = false
+      state.kernel_running = false
+      state.system_proxy = false
+      state.tun = false
+      state.vpn = false
+      state.running_engine = null
+      state.engine_version = null
+      state.engine_identity = null
+      startedAt = null
+      return done(200)
+    },
+    async setProfileAutoOptions(id, autoTest, autoHideTimeouts, hideThreshold) {
+      const item = profile(id)
+      if (item) {
+        item.auto_test = autoTest
+        item.auto_hide_timeouts = autoHideTimeouts
+        item.hide_threshold = Math.min(10, Math.max(1, Math.round(hideThreshold) || 3))
+        markSyncDirty()
+      }
+      return done()
+    },
+    async restoreAutoHidden() {
+      return done()
+    },
+    async onKillSwitchBlocking(handler) {
+      killSwitchListeners.add(handler)
+      return () => killSwitchListeners.delete(handler)
     },
     async hotkeySettings() {
       return hotkeySettings()
@@ -3266,6 +3501,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async connect() {
       await wait(600)
       if (startKernel()) {
+        setKillSwitchBlocking(false)
         if (state.platform === 'android') state.vpn = true
         else {
           state.system_proxy = true
@@ -3277,6 +3513,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async disconnect() {
       cancelActiveNodeTest()
       await wait(300)
+      setKillSwitchBlocking(false)
       state.connected = false
       state.kernel_running = false
       state.system_proxy = false
@@ -3832,7 +4069,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         return done(120)
       }
       state.input_error = null
-      state.settings = JSON.parse(JSON.stringify({ ...emptyKernelSettings(), ...settings }))
+      // The Kill Switch only changes through `set_kill_switch`, as on the host (R5).
+      state.settings = JSON.parse(JSON.stringify({
+        ...emptyKernelSettings(),
+        ...settings,
+        kill_switch: Boolean(state.settings.kill_switch),
+        kill_switch_allow_lan: Boolean(state.settings.kill_switch_allow_lan),
+      }))
       markSyncDirty()
       return done(300)
     },

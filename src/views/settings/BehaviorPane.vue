@@ -378,6 +378,36 @@ const behaviorAdvancedSummary = computed(() =>
         @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
       />
     </SettingsRow>
+    <!-- Default-off checks (R1, R4). -->
+    <SettingsRow
+      v-if="store.app.value"
+      :title="tr('标记不安全节点')"
+      :description="tr('在代理页标出跳过证书验证、明文传输或弱加密的节点')"
+      setting="insecure-node-marks"
+      data-testid="insecure-node-marks-setting"
+    >
+      <Toggle
+        :model-value="Boolean(store.app.value.insecure_node_marks)"
+        :busy="Boolean(store.busy['pref:insecureMarks'])"
+        :label="tr('标记不安全节点')"
+        data-testid="insecure-node-marks-toggle"
+        @update:model-value="store.setInsecureNodeMarks"
+      />
+    </SettingsRow>
+    <SettingsRow
+      :title="tr('允许按节点检测')"
+      :description="tr('在节点和分组菜单中检测服务可用性，不改变当前选择；会在本机增加一个隐藏探测端口，重新连接后生效')"
+      setting="node-probe"
+      data-testid="node-probe-setting"
+    >
+      <Toggle
+        :model-value="Boolean(current.node_probe)"
+        :busy="busy"
+        :label="tr('允许按节点检测')"
+        data-testid="node-probe-toggle"
+        @update:model-value="(on) => save({ node_probe: on })"
+      />
+    </SettingsRow>
   </SettingsSection>
 
   <EditorDialog

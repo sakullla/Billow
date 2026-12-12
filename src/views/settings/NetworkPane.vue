@@ -8,6 +8,7 @@ import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
+import KillSwitchRow from './KillSwitchRow.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
@@ -21,6 +22,8 @@ const settings = computed(() => snap.value.settings)
 const config = computed(() => snap.value.config_values)
 const busy = computed(() => Boolean(store.busy.settings))
 const overridden = tr('已覆盖')
+/** Android / iOS VPN and the macOS system VPN; desktop TUN keeps the Kill Switch on its own pane. */
+const vpnTakeover = computed(() => store.isAndroid.value || store.isIos.value || snap.value.packet_tunnel)
 
 type Flag = 'allow_lan' | 'ipv6' | 'tcp_concurrent'
 function effective(key: Flag): boolean {
@@ -832,6 +835,8 @@ void props
     :summary="networkAdvancedSummary"
     data-testid="network-advanced"
   >
+    <!-- VPN platforms and the macOS system VPN keep the Kill Switch here; desktop TUN has it under TUN (R5). -->
+    <KillSwitchRow v-if="vpnTakeover" setting="kill-switch-vpn" />
     <SettingsRow
       v-if="showNetBlock"
       nav

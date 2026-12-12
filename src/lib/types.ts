@@ -39,6 +39,12 @@ export interface ProfileItem {
   proxy_count: number
   /** Public keys (`age1…`) of the age identities set for this subscription; never the secret. */
   age_recipients: string[]
+  /** Test delays after each successful update of the running profile (R6); absent on older hosts. */
+  auto_test?: boolean
+  /** Hide nodes that timed out `hide_threshold` times in a row (R6). */
+  auto_hide_timeouts?: boolean
+  /** Consecutive timeouts before a node is hidden, 1–10 (default 3). */
+  hide_threshold?: number
 }
 
 export interface InstalledApp {
@@ -61,6 +67,13 @@ export interface NodeItem {
   tags: string[]
   /** Upstream transit proxy or group when `dialer-proxy` is configured. */
   dialer_proxy?: string | null
+  /**
+   * Static insecurity reasons (R4): `cert_unverified`, `plaintext`, `weak_cipher`.
+   * Present only while insecure node marks are on and the node has a reason.
+   */
+  insecure?: string[]
+  /** Hidden by the consecutive-timeout rule (R6); absent when false. */
+  auto_hidden?: boolean
 }
 
 export interface NodeGroup {
@@ -267,6 +280,11 @@ export interface KernelSettings {
   interface_name: string | null
   /** Linux `routing-mark`; 0 drops the profile's, null follows it. */
   routing_mark: number | null
+  /** Device-local: hidden probe group and listener for per-node service checks (R1). */
+  node_probe?: boolean
+  /** Device-local Kill Switch (R5); changed only through `set_kill_switch`. */
+  kill_switch?: boolean
+  kill_switch_allow_lan?: boolean
 }
 
 export type GeoSource = '' | 'github' | 'jsdelivr' | 'testingcf'
@@ -685,6 +703,14 @@ export interface ExitIpInfo {
   isp: string
   service: string
   time_ms: number
+  /** Optional ipapi.is details (R3), only present while exit IP details are on. */
+  asn_org?: string
+  /** `datacenter` | `residential` | `mobile` | `vpn`. */
+  ip_type?: string
+  /** `low` | `medium` | `high`. */
+  risk?: string
+  /** ISO 3166-1 alpha-2, upper case. */
+  country_code?: string
 }
 
 export function normalizeExitIp(raw: unknown): ExitIpInfo | null {
@@ -692,6 +718,10 @@ export function normalizeExitIp(raw: unknown): ExitIpInfo | null {
   const text = (item: unknown) => (typeof item === 'string' ? item.trim() : '')
   const ip = text(value.ip)
   if (!ip) return null
+  const asnOrg = text(value.asn_org)
+  const ipType = text(value.ip_type).toLowerCase()
+  const risk = text(value.risk).toLowerCase()
+  const countryCode = text(value.country_code).toUpperCase()
   return {
     ip,
     region: text(value.region),
@@ -701,7 +731,178 @@ export function normalizeExitIp(raw: unknown): ExitIpInfo | null {
       typeof value.time_ms === 'number' && Number.isFinite(value.time_ms) && value.time_ms > 0
         ? value.time_ms
         : Date.now(),
+    // Detail fields stay absent unless the backend sent them, so the basic
+    // lookup keeps its exact shape (R3).
+    ...(asnOrg && { asn_org: asnOrg }),
+    ...(EXIT_IP_TYPES.includes(ipType) && { ip_type: ipType }),
+    ...(EXIT_IP_RISKS.includes(risk) && { risk }),
+    ...(/^[A-Z]{2}$/.test(countryCode) && { country_code: countryCode }),
   }
+}
+
+const EXIT_IP_TYPES = ['datacenter', 'residential', 'mobile', 'vpn']
+const EXIT_IP_RISKS = ['low', 'medium', 'high']
+
+// ── Network diagnostics (R1, R2) ──
+
+/** Built-in service ids, in the order the backend checks them. */
+export const PROBE_SERVICES = [
+  { id: 'chatgpt', name: 'ChatGPT' },
+  { id: 'claude', name: 'Claude' },
+  { id: 'gemini', name: 'Gemini' },
+  { id: 'netflix', name: 'Netflix' },
+  { id: 'youtube_premium', name: 'YouTube Premium' },
+  { id: 'disney_plus', name: 'Disney+' },
+  { id: 'spotify', name: 'Spotify' },
+  { id: 'tiktok', name: 'TikTok' },
+  { id: 'steam', name: 'Steam' },
+] as const
+
+export type ProbeStatus = 'available' | 'restricted' | 'unavailable' | 'failed'
+
+/** One service verdict; `reason` is a machine code the UI translates. */
+export interface ServiceProbeResult {
+  id: string
+  name: string
+  status: ProbeStatus
+  region: string | null
+  reason: string | null
+  elapsed_ms: number
+}
+
+export function normalizeServiceProbeResults(raw: unknown): ServiceProbeResult[] {
+  return list(raw).flatMap((item) => {
+    const row = obj(item)
+    const id = str(row.id)
+    if (!id) return []
+    const status = str(row.status)
+    return [{
+      id,
+      name: str(row.name) || id,
+      status: status === 'available' || status === 'restricted' || status === 'unavailable' ? status : 'failed',
+      region: optStr(row.region),
+      reason: optStr(row.reason),
+      elapsed_ms: num(row.elapsed_ms) ?? 0,
+    } satisfies ServiceProbeResult]
+  })
+}
+
+export type LeakLevel = 'safe' | 'risk' | 'unknown'
+export type LeakCheckId = 'dns' | 'ipv6' | 'webrtc'
+
+/** One leak item; `suggestions` are settings catalogue ids. */
+export interface LeakCheck {
+  id: LeakCheckId
+  level: LeakLevel
+  reason: string
+  detail: string | null
+  suggestions: string[]
+}
+
+export interface LeakReport {
+  dns: LeakCheck
+  ipv6: LeakCheck
+  webrtc: LeakCheck
+}
+
+function normalizeLeakCheck(raw: unknown, id: LeakCheckId): LeakCheck {
+  const value = obj(raw)
+  const level = str(value.level)
+  return {
+    id,
+    level: level === 'safe' || level === 'risk' ? level : 'unknown',
+    reason: str(value.reason) || 'request_failed',
+    detail: optStr(value.detail),
+    suggestions: strings(value.suggestions).filter(Boolean),
+  }
+}
+
+export function normalizeLeakReport(raw: unknown): LeakReport {
+  const value = obj(raw)
+  return {
+    dns: normalizeLeakCheck(value.dns, 'dns'),
+    ipv6: normalizeLeakCheck(value.ipv6, 'ipv6'),
+    webrtc: normalizeLeakCheck(value.webrtc, 'webrtc'),
+  }
+}
+
+// ── Traffic insights (R7) ──
+
+/** Bucket names the backend uses for the folded tail and an unknown app. */
+export const INSIGHT_OTHER = '*other*'
+export const INSIGHT_UNKNOWN_APP = '*unknown*'
+
+export interface InsightRow {
+  name: string
+  upload: number
+  download: number
+  proxy: number
+  direct: number
+}
+
+export interface InsightsView {
+  apps: InsightRow[]
+  domains: InsightRow[]
+  proxy: number
+  direct: number
+}
+
+export function normalizeInsights(raw: unknown): InsightsView {
+  const value = obj(raw)
+  const rows = (input: unknown) =>
+    list(input).flatMap((item) => {
+      const row = obj(item)
+      const name = str(row.name)
+      if (!name) return []
+      return [{
+        name,
+        upload: num(row.upload) ?? 0,
+        download: num(row.download) ?? 0,
+        proxy: num(row.proxy) ?? 0,
+        direct: num(row.direct) ?? 0,
+      } satisfies InsightRow]
+    })
+  return { apps: rows(value.apps), domains: rows(value.domains), proxy: num(value.proxy) ?? 0, direct: num(value.direct) ?? 0 }
+}
+
+// ── Kill Switch (R5) ──
+
+/** Why the Kill Switch cannot be used here. */
+export type KillSwitchUnsupportedReason = 'service_required' | 'mihomo_linux' | 'macos_setuid' | 'platform'
+
+export interface KillSwitchStatus {
+  enabled: boolean
+  allow_lan: boolean
+  supported: boolean
+  reason: string | null
+  /** Desktop: blocking only covers traffic while TUN carries it. */
+  needs_tun: boolean
+  blocking: boolean
+}
+
+export function normalizeKillSwitchStatus(raw: unknown): KillSwitchStatus {
+  const value = obj(raw)
+  const supported = Boolean(value.supported)
+  return {
+    enabled: Boolean(value.enabled),
+    allow_lan: Boolean(value.allow_lan),
+    supported,
+    reason: supported ? null : optStr(value.reason) ?? 'platform',
+    needs_tun: Boolean(value.needs_tun),
+    blocking: Boolean(value.blocking),
+  }
+}
+
+/** `kill-switch-blocking` event: the block started (with the failure text) or ended. */
+export interface KillSwitchEvent {
+  blocking: boolean
+  reason: string | null
+}
+
+export function normalizeKillSwitchEvent(raw: unknown): KillSwitchEvent {
+  const value = obj(raw)
+  const blocking = Boolean(value.blocking)
+  return { blocking, reason: blocking ? optStr(value.reason) : null }
 }
 
 export type FailureHint = 'port' | 'tun'
@@ -978,6 +1179,8 @@ export interface Snapshot {
   override_library: OverrideItemView[]
   visual_rules: VisualRulesState
   visual_rule_warnings: VisualRuleWarning[]
+  /** The Kill Switch keeps the network closed after the kernel died (R5); absent while false. */
+  kill_switch_blocking?: boolean
 }
 
 export interface KernelStatus {
@@ -1110,6 +1313,14 @@ export interface AppInfo {
   /** macOS menu bar live speed display; off by default (R3). */
   show_tray_speed: boolean
   data_dir: string | null
+  /** ASN organisation, IP type, risk and flag on the exit IP card; off by default (R3). */
+  exit_ip_details?: boolean
+  /** Mark nodes with insecure settings; off by default (R4). */
+  insecure_node_marks?: boolean
+  /** Per-app / per-domain traffic insights; off by default (R7). */
+  traffic_insights?: boolean
+  /** Today's usage card on Home; off by default (R7). */
+  home_today_usage?: boolean
 }
 
 /** The stats dialog's time range (R43); custom stays inside the retention window. */
@@ -1562,6 +1773,9 @@ export function emptyKernelSettings(): KernelSettings {
     tproxy_port: null,
     interface_name: null,
     routing_mark: null,
+    node_probe: false,
+    kill_switch: false,
+    kill_switch_allow_lan: false,
   }
 }
 
@@ -1646,6 +1860,7 @@ function normalizeNode(raw: unknown): NodeItem {
   const node = obj(raw)
   const failed = Boolean(node.failed)
   const dialer = optStr(node.dialer_proxy)
+  const insecure = Array.isArray(node.insecure) ? strings(node.insecure).filter(Boolean) : []
   return {
     name: str(node.name),
     delay_ms: failed ? null : num(node.delay_ms),
@@ -1654,6 +1869,9 @@ function normalizeNode(raw: unknown): NodeItem {
     node_type: str(node.node_type),
     tags: Array.isArray(node.tags) ? node.tags.filter((tag): tag is string => typeof tag === 'string' && tag.length > 0) : [],
     ...(dialer ? { dialer_proxy: dialer } : {}),
+    // Both stay absent while their preference is off, keeping the node shape (R4, R6).
+    ...(insecure.length ? { insecure } : {}),
+    ...(node.auto_hidden === true ? { auto_hidden: true } : {}),
   }
 }
 
@@ -1891,6 +2109,9 @@ function normalizeSettings(raw: unknown): KernelSettings {
     tproxy_port: optPort(value.tproxy_port),
     interface_name: typeof value.interface_name === 'string' ? value.interface_name.trim() : null,
     routing_mark: num(value.routing_mark),
+    node_probe: value.node_probe === true,
+    kill_switch: value.kill_switch === true,
+    kill_switch_allow_lan: value.kill_switch_allow_lan === true,
   }
 }
 
@@ -2382,6 +2603,11 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
         age_recipients: Array.isArray(profile.age_recipients)
           ? profile.age_recipients.filter((item): item is string => typeof item === 'string' && item.length > 0)
           : [],
+        ...(typeof profile.auto_test === 'boolean' && { auto_test: profile.auto_test }),
+        ...(typeof profile.auto_hide_timeouts === 'boolean' && { auto_hide_timeouts: profile.auto_hide_timeouts }),
+        ...(num(profile.hide_threshold) != null && {
+          hide_threshold: Math.min(10, Math.max(1, Math.round(num(profile.hide_threshold)!))),
+        }),
       } satisfies ProfileItem
     }),
     active_id: optStr(source.active_id),
@@ -2514,6 +2740,8 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     visual_rule_warnings: list(source.visual_rule_warnings)
       .map(normalizeVisualRuleWarning)
       .filter((item): item is VisualRuleWarning => item !== null),
+    // Omitted while false, like the backend payload (R5).
+    ...(source.kill_switch_blocking === true && { kill_switch_blocking: true }),
   }
 }
 

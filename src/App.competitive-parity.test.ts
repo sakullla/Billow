@@ -492,6 +492,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     const trafficOpt = document.body.querySelector<HTMLElement>('[data-command="action:traffic-stats"]')
     expect(trafficOpt).not.toBeNull()
     trafficOpt!.click()
+    await vi.dynamicImportSettled()
     await settleAsync(200)
     expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
     expect(store.page.value).toBe('home')
@@ -682,6 +683,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await wrapper.get('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
+    await vi.dynamicImportSettled()
     await settle(80)
 
     const row = body().find('.dns-query-row')

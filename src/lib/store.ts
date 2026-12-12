@@ -67,6 +67,10 @@ import {
   type AppMode,
   type TrafficHistoryView,
   type TrafficRange,
+  type InsightsView,
+  type KillSwitchStatus,
+  type LeakReport,
+  type ServiceProbeResult,
   type VisualRule,
   type VisualRulesPreview,
   type WifiSceneSettings,
@@ -92,6 +96,19 @@ export type SettingsTab =
   | 'backup'
   | 'about'
 export type ConfigViewTab = 'overview' | 'yaml'
+
+/** Network check dialog tabs (R1, R2). */
+export type NetworkCheckTab = 'services' | 'leak'
+
+export interface NetworkCheckRequest {
+  /** Changes on every open, so a repeated request restarts the dialog. */
+  id: number
+  tab: NetworkCheckTab
+  /** Nodes to probe one by one; empty checks the current exit. */
+  nodes: string[]
+  /** Group or node name shown in the dialog title. */
+  label: string | null
+}
 
 const CONFIG_TAB_KEY = 'billow.configTab'
 const CUSTOM_NODES_ENABLED_KEY = 'billow.customNodesEnabled'
@@ -445,6 +462,17 @@ export function createStore(backend: Backend) {
     from: null,
     to: null,
   })
+  /**
+   * Network check dialog (R1, R2): which tab it opens on and, for a node or
+   * group check, the nodes to probe one by one. `null` keeps it unmounted.
+   */
+  const networkCheck = ref<NetworkCheckRequest | null>(null)
+  /** Kill Switch support and preference, read on demand by the settings row (R5). */
+  const killSwitch = ref<KillSwitchStatus | null>(null)
+  /** The current block: set by snapshots and the `kill-switch-blocking` event (R5). */
+  const killSwitchBlock = ref<{ blocking: boolean; reason: string | null }>({ blocking: false, reason: null })
+  /** App / domain rows of the stats dialog (R7); read only while insights are on. */
+  const trafficInsights = shallowRef<InsightsView | null>(null)
   let pendingTrafficStats: typeof trafficStatsRange.value | null = null
   let trafficStatsLoad: Promise<TrafficHistoryView | undefined> | null = null
   const loaded = ref(false)
@@ -501,6 +529,7 @@ export function createStore(backend: Backend) {
   let unlistenWifiScene: (() => void) | null = null
   let unlistenSyncState: (() => void) | null = null
   let unlistenShell: (() => void) | null = null
+  let unlistenKillSwitch: (() => void) | null = null
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
@@ -694,6 +723,15 @@ export function createStore(backend: Backend) {
     setHomePinnedGroups(next)
     return next.includes(groupName.trim())
   }
+
+  // Snapshots carry the block too, so a missed event still shows the banner (R5).
+  watch(
+    () => Boolean(snapshot.value.kill_switch_blocking),
+    (blocking) => {
+      if (blocking === killSwitchBlock.value.blocking) return
+      killSwitchBlock.value = { blocking, reason: blocking ? killSwitchBlock.value.reason : null }
+    },
+  )
 
   function openDnsQuery(domain?: string) {
     dnsQueryPrefill.value = normalizeDnsPrefill(domain)
@@ -988,6 +1026,164 @@ export function createStore(backend: Backend) {
     return backend.exportTrafficStats(filename, content)
   }
 
+  // ── Network check (R1, R2) ──
+  let networkCheckSeq = 0
+
+  /**
+   * Open the lazily loaded network check dialog. A node or group check passes
+   * the nodes to probe one at a time through the hidden probe listener.
+   */
+  function openNetworkCheck(tab: NetworkCheckTab = 'services', target?: { nodes: string[]; label?: string | null }) {
+    const nodes = (target?.nodes ?? []).filter((node) => node.trim().length > 0)
+    networkCheck.value = { id: ++networkCheckSeq, tab, nodes, label: target?.label ?? null }
+  }
+
+  function closeNetworkCheck() {
+    networkCheck.value = null
+  }
+
+  /** Diagnostics run outside the action queue so they never hold other controls. */
+  function serviceProbe(node?: string | null, services?: string[] | null): Promise<ServiceProbeResult[]> {
+    return backend.serviceProbe(node ?? null, services ?? null)
+  }
+
+  function cancelServiceProbe(): Promise<boolean> {
+    return backend.cancelServiceProbe().catch(() => false)
+  }
+
+  function leakTest(webrtcCandidates: string[] | null): Promise<LeakReport> {
+    return backend.leakTest(webrtcCandidates)
+  }
+
+  /** Store one of the default-off app preferences; a failure only reports the reason. */
+  async function setAppPreference(key: string, call: () => Promise<AppInfo>): Promise<boolean> {
+    if (busy[key]) return false
+    busy[key] = true
+    try {
+      app.value = await call()
+      return true
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), 'error')
+      return false
+    } finally {
+      delete busy[key]
+    }
+  }
+
+  /** ASN / type / risk / flag on the exit IP card (R3). */
+  async function setExitIpDetails(enabled: boolean) {
+    if (!(await setAppPreference('pref:exitIpDetails', () => backend.setExitIpDetails(enabled)))) return
+    const current = exitIp.value
+    if (!current) return
+    if (!enabled) {
+      // Drop the extra fields right away so the card returns to the basic lookup.
+      exitIp.value = {
+        ip: current.ip,
+        region: current.region,
+        isp: current.isp,
+        service: current.service,
+        time_ms: current.time_ms,
+      }
+    } else if (snapshot.value.connected) {
+      void queryExitIp({ manual: exitIpManual.value || !autoExitIp.value })
+    }
+  }
+
+  /** Static insecure node marks (R4); the next snapshot carries or drops them. */
+  async function setInsecureNodeMarks(enabled: boolean) {
+    if (await setAppPreference('pref:insecureMarks', () => backend.setInsecureNodeMarks(enabled))) requestVisiblePoll()
+  }
+
+  /** Per-app / per-domain recording (R7); it rides on the traffic history recorder. */
+  async function setTrafficInsights(enabled: boolean) {
+    if (!(await setAppPreference('pref:insights', () => backend.setTrafficInsights(enabled)))) return
+    if (!enabled) trafficInsights.value = null
+  }
+
+  /** Today's usage card on Home (R7). */
+  async function setHomeTodayUsage(enabled: boolean) {
+    await setAppPreference('pref:todayUsage', () => backend.setHomeTodayUsage(enabled))
+  }
+
+  /** App and domain rows for a range (R7); nothing is read while insights are off. */
+  async function loadTrafficInsights(
+    range: TrafficRange = trafficStatsRange.value.range,
+    from: string | null = trafficStatsRange.value.from,
+    to: string | null = trafficStatsRange.value.to,
+  ): Promise<InsightsView | null> {
+    if (!app.value?.traffic_insights) {
+      trafficInsights.value = null
+      return null
+    }
+    try {
+      const view = await backend.trafficInsights(range, from, to)
+      if (!stopped) trafficInsights.value = view
+      return view
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), 'error')
+      return null
+    }
+  }
+
+  /** 清除洞察数据: only the insight rows; the traffic history stays (R7). */
+  async function clearTrafficInsights() {
+    try {
+      await backend.clearTrafficInsights()
+      trafficInsights.value = app.value?.traffic_insights ? { apps: [], domains: [], proxy: 0, direct: 0 } : null
+      toast(tr('已清除洞察数据'), 'success')
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), 'error')
+    }
+  }
+
+  // ── Kill Switch (R5) ──
+
+  /** Read support and the stored preference; only the settings row asks for it. */
+  async function loadKillSwitch(): Promise<KillSwitchStatus | null> {
+    try {
+      const status = await backend.killSwitchStatus()
+      if (stopped) return status
+      killSwitch.value = status
+      if (status.blocking !== killSwitchBlock.value.blocking) {
+        killSwitchBlock.value = { blocking: status.blocking, reason: status.blocking ? killSwitchBlock.value.reason : null }
+      }
+      return status
+    } catch (error) {
+      console.error(error)
+      return null
+    }
+  }
+
+  /** Rejections (unsupported platform) come back as a toast; the row reloads either way. */
+  async function setKillSwitch(enabled: boolean, allowLan?: boolean) {
+    const result = await run('killSwitch', () => backend.setKillSwitch(enabled, allowLan ?? null))
+    await loadKillSwitch()
+    if (result) toast(enabled ? tr('已开启 Kill Switch') : tr('已关闭 Kill Switch'), 'success')
+    return result
+  }
+
+  /** 恢复网络: lift the block and disconnect (R5). */
+  async function restoreNetwork() {
+    const result = await run('restoreNetwork', () => backend.restoreNetwork())
+    if (result) {
+      killSwitchBlock.value = { blocking: false, reason: null }
+      if (killSwitch.value) killSwitch.value = { ...killSwitch.value, blocking: false }
+      toast(tr('已恢复网络'), 'success')
+    }
+    return result
+  }
+
+  /** Automatic test / timeout hiding options of one profile (R6). */
+  function setProfileAutoOptions(id: string, autoTest: boolean, autoHideTimeouts: boolean, hideThreshold: number) {
+    const threshold = Math.min(10, Math.max(1, Math.round(hideThreshold) || 3))
+    return run(`autoOptions:${id}`, () => backend.setProfileAutoOptions(id, autoTest, autoHideTimeouts, threshold))
+  }
+
+  /** Show every node the timeout rule hid in this profile again (R6). */
+  function restoreAutoHidden(id: string) {
+    return run(`restoreHidden:${id}`, () => backend.restoreAutoHidden(id))
+  }
+
   function shareCatalog(previous: NodeGroup[], incoming: NodeGroup[]) {
     // Polling changes traffic every second, but usually leaves the node catalog intact.
     // Preserve its identity so proxy cards do not sort/render again on every tick.
@@ -1001,6 +1197,8 @@ export function createStore(backend: Backend) {
         return node.name === other.name && node.node_type === other.node_type &&
           node.selected === other.selected && node.delay_ms === other.delay_ms && node.failed === other.failed &&
           (node.dialer_proxy ?? null) === (other.dialer_proxy ?? null) &&
+          Boolean(node.auto_hidden) === Boolean(other.auto_hidden) &&
+          (node.insecure ?? []).join('\n') === (other.insecure ?? []).join('\n') &&
           node.tags.length === other.tags.length && node.tags.every((tag, i) => tag === other.tags[i])
       })
     if (incoming.length === previous.length && incoming.every((group, i) => sameGroup(group, previous[i]!))) {
@@ -1812,6 +2010,23 @@ export function createStore(backend: Backend) {
       }
     }
     if (!isCurrent(session)) return
+    if (backend.onKillSwitchBlocking) {
+      try {
+        const release = await backend.onKillSwitchBlocking((event) => {
+          if (!isCurrent(session)) return
+          killSwitchBlock.value = { blocking: event.blocking, reason: event.reason }
+          if (killSwitch.value) killSwitch.value = { ...killSwitch.value, blocking: event.blocking }
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenKillSwitch = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
     if (typeof window !== 'undefined') {
       window.addEventListener('billow-ios-vpn-status', onIosNativeSync)
@@ -1856,6 +2071,10 @@ export function createStore(backend: Backend) {
     unlistenSyncState = null
     unlistenShell?.()
     unlistenShell = null
+    unlistenKillSwitch?.()
+    unlistenKillSwitch = null
+    networkCheck.value = null
+    trafficInsights.value = null
     toastTimers.forEach((timer) => clearTimeout(timer))
     toastTimers.clear()
     toastMeta.clear()
@@ -2928,6 +3147,30 @@ export function createStore(backend: Backend) {
     setTrafficRecording,
     clearTrafficHistory,
     exportTrafficStats,
+    /** Network check dialog and its commands (R1, R2). */
+    networkCheck,
+    openNetworkCheck,
+    closeNetworkCheck,
+    serviceProbe,
+    cancelServiceProbe,
+    leakTest,
+    /** Default-off preferences (R3, R4, R7). */
+    setExitIpDetails,
+    setInsecureNodeMarks,
+    setTrafficInsights,
+    setHomeTodayUsage,
+    trafficInsights,
+    loadTrafficInsights,
+    clearTrafficInsights,
+    /** Kill Switch (R5). */
+    killSwitch,
+    killSwitchBlock,
+    loadKillSwitch,
+    setKillSwitch,
+    restoreNetwork,
+    /** Subscription auto test and hidden nodes (R6). */
+    setProfileAutoOptions,
+    restoreAutoHidden,
     clearLogs: () => act(null, () => backend.clearLogs()),
     async setRuntimeLogLevel(level: RuntimeLogLevel): Promise<RuntimeLogLevelResult | undefined> {
       lastRunError.value = null

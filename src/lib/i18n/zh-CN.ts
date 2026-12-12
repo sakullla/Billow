@@ -203,7 +203,7 @@ export const ZH_CN = {
   'traffic.loading': '正在读取…',
   'traffic.loadError': '读取流量统计失败：{reason}',
   'traffic.clear': '清除全部统计',
-  'traffic.clearConfirm': '清除后无法恢复，确定清除全部记录？',
+  'traffic.clearConfirm': '清除后无法恢复，流量洞察的应用与域名数据也会一并清除。确定清除全部记录？',
   'traffic.clearCancel': '取消',
   'traffic.clearConfirmAction': '确定清除',
   'traffic.cleared': '已清除流量统计',

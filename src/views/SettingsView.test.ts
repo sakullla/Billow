@@ -899,4 +899,130 @@ describe('SettingsView & panes (T7)', () => {
       androidStore.stop()
     }
   })
+  it('adds default-off toggles to the settings groups and keeps the diagnostics rows on demand (R1, R3, R4, R7, R9)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      const toggle = (id: string) => wrapper.get(`[data-testid="${id}"]`).attributes('aria-checked')
+      expect(toggle('exit-ip-details-toggle')).toBe('false')
+      // Insights and today's usage read the traffic history, so they wait for it.
+      expect(wrapper.find('[data-setting="traffic-insights"]').exists()).toBe(false)
+      expect(wrapper.find('[data-setting="home-today-usage"]').exists()).toBe(false)
+
+      await wrapper.get('[data-testid="exit-ip-details-toggle"]').trigger('click')
+      await flushPromises()
+      expect(store.app.value?.exit_ip_details).toBe(true)
+
+      await store.setTrafficRecording(true)
+      await flushPromises()
+      expect(toggle('traffic-insights-toggle')).toBe('false')
+      expect(toggle('home-today-usage-toggle')).toBe('false')
+      await wrapper.get('[data-testid="traffic-insights-toggle"]').trigger('click')
+      await flushPromises()
+      expect(store.app.value?.traffic_insights).toBe(true)
+
+      // The diagnostics rows open the dialog request, nothing runs by itself.
+      const probe = vi.spyOn(backend, 'serviceProbe')
+      await wrapper.get('[data-testid="open-leak-test"]').trigger('click')
+      expect(store.networkCheck.value?.tab).toBe('leak')
+      await wrapper.get('[data-testid="open-service-check"]').trigger('click')
+      expect(store.networkCheck.value?.tab).toBe('services')
+      expect(probe).not.toHaveBeenCalled()
+
+      store.openSettings('behavior', 'insecure-node-marks')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(toggle('insecure-node-marks-toggle')).toBe('false')
+      expect(toggle('node-probe-toggle')).toBe('false')
+      const save = vi.spyOn(backend, 'saveSettings')
+      await wrapper.get('[data-testid="node-probe-toggle"]').trigger('click')
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      await flushPromises()
+      expect(save).toHaveBeenCalledWith(expect.objectContaining({ node_probe: true }))
+      expect(store.snapshot.value.settings.node_probe).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('asks before turning on the Kill Switch and mentions the Linux TUN reload (R5)', async () => {
+    const backend = createDemoBackend({ os: 'linux' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('tun', 'kill-switch')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const row = wrapper.get('[data-testid="kill-switch-setting"]')
+      expect(row.attributes('data-supported')).toBe('true')
+      expect(row.text()).toContain('仅在 TUN 模式接管时生效')
+      const set = vi.spyOn(backend, 'setKillSwitch')
+      await wrapper.get('[data-testid="kill-switch-toggle"]').trigger('click')
+      await flushPromises()
+      expect(set).not.toHaveBeenCalled()
+      const confirm = document.body.querySelector('[data-testid="kill-switch-confirm"]')!
+      expect(confirm.textContent).toContain('阻断全部网络连接')
+      expect(document.body.querySelector('[data-testid="kill-switch-linux-reload"]')?.textContent).toContain('重新加载正在运行的 TUN')
+      document.body.querySelector<HTMLButtonElement>('[data-testid="kill-switch-confirm-enable"]')!.click()
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      await flushPromises()
+      expect(set).toHaveBeenCalledWith(true, false)
+      expect(wrapper.get('[data-testid="kill-switch-toggle"]').attributes('aria-checked')).toBe('true')
+      expect(wrapper.find('[data-testid="kill-switch-lan-toggle"]').exists()).toBe(true)
+
+      // Turning it off needs no confirmation.
+      await wrapper.get('[data-testid="kill-switch-toggle"]').trigger('click')
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      await flushPromises()
+      expect(set).toHaveBeenLastCalledWith(false, null)
+      expect(wrapper.get('[data-testid="kill-switch-toggle"]').attributes('aria-checked')).toBe('false')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('disables the Kill Switch with the reason where the platform cannot block (R5, R10)', async () => {
+    const backend = createDemoBackend({ os: 'linux', killSwitchUnsupported: 'mihomo_linux' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('tun', 'kill-switch')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const row = wrapper.get('[data-testid="kill-switch-setting"]')
+      expect(row.attributes('data-supported')).toBe('false')
+      expect(row.text()).toContain('Linux 上需使用 Billow Rust 内核')
+      expect(wrapper.get('[data-testid="kill-switch-toggle"]').attributes('disabled')).toBeDefined()
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+
+    // Android keeps it under the network group.
+    const android = createDemoBackend({ platform: 'android' })
+    const androidStore = createStore(android)
+    const androidWrapper = mount(SettingsView, { attachTo: document.body, props: { compact: true }, global: { provide: { [STORE]: androidStore } } })
+    try {
+      androidStore.start()
+      await flushPromises()
+      androidStore.openSettings('network', 'kill-switch-vpn')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const row = androidWrapper.get('[data-setting="kill-switch-vpn"]')
+      expect(row.text()).not.toContain('仅在 TUN 模式接管时生效')
+      expect(androidWrapper.get('[data-testid="kill-switch-toggle"]').attributes('disabled')).toBeUndefined()
+    } finally {
+      androidWrapper.unmount()
+      androidStore.stop()
+    }
+  })
 })

@@ -90,6 +90,7 @@ describe('R42 language setting', () => {
     }
 
     await wrapper.get('[data-testid="open-dns-query"]').trigger('click')
+    await vi.dynamicImportSettled()
     await settle(20)
     expectEnglish('DNS query dialog')
 

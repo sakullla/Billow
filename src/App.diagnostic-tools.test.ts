@@ -675,6 +675,7 @@ describe('Smart connection diagnostics', () => {
     const dnsBtn = body().find('[data-testid="dns-query-conn"]')
     expect(dnsBtn.exists()).toBe(true)
     await dnsBtn.trigger('click')
+    await vi.dynamicImportSettled()
     await flushPromises()
 
     const dnsInput = body().find('[data-testid="dns-query-name"]')
@@ -720,6 +721,7 @@ describe('Smart connection diagnostics', () => {
       .find((item) => item.text().includes('查看流量统计'))
     expect(connTrafficItem, 'connections context menu should include 查看流量统计').toBeTruthy()
     await connTrafficItem!.trigger('click')
+    await vi.dynamicImportSettled()
     await settle(60)
     expect(body().findAll('[data-testid="traffic-stats"]')).toHaveLength(1)
 

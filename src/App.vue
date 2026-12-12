@@ -1,15 +1,13 @@
 <script setup lang="ts">import { t, tr } from './lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfigViewer from './components/ConfigViewer.vue'
-import DnsQueryDialog from './components/DnsQueryDialog.vue'
 import HotkeySection from './components/HotkeySection.vue'
 import BrandMark from './components/BrandMark.vue'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
-import TrafficStatsDialog from './components/TrafficStatsDialog.vue'
 import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { looksLikeCustomNodeInput } from './lib/links'
@@ -46,6 +44,20 @@ const chrome = ref<WindowChrome>(props.chrome !== undefined ? props.chrome : det
 
 const store = createStore(props.backend ?? createBackend())
 provide(STORE, store)
+
+// Diagnostics dialogs are their own chunks and load the first time they open (R9).
+const DnsQueryDialog = defineAsyncComponent(() => import('./components/DnsQueryDialog.vue'))
+const TrafficStatsDialog = defineAsyncComponent(() => import('./components/TrafficStatsDialog.vue'))
+const NetworkCheckDialog = defineAsyncComponent(() => import('./components/NetworkCheckDialog.vue'))
+/** The DNS dialog stays mounted after its first open so it can animate closed and keep its state. */
+const dnsQueryMounted = ref(false)
+watch(
+  () => store.dnsQueryOpen.value,
+  (open) => {
+    if (open) dnsQueryMounted.value = true
+  },
+  { immediate: true },
+)
 
 const width = ref(props.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024))
 const compact = computed(() => width.value < 760)
@@ -636,6 +648,16 @@ function onPaletteAction(id: string) {
         store.openTrafficStats()
       })
       break
+    case 'service-check':
+      void nextTick(() => {
+        store.openNetworkCheck('services')
+      })
+      break
+    case 'leak-test':
+      void nextTick(() => {
+        store.openNetworkCheck('leak')
+      })
+      break
     case 'query-exit-ip':
       if (store.connected.value) {
         store.go('home')
@@ -1215,6 +1237,30 @@ defineExpose({ store })
           <span>{{ tr('返回规则') }}</span>
         </button>
       </div>
+      <!-- Kill Switch block (R5): only exists while the network is held closed. -->
+      <div
+        v-if="store.loaded.value && store.page.value === 'home' && store.killSwitchBlock.value.blocking"
+        class="banner error kill-switch-banner"
+        role="alert"
+        data-testid="kill-switch-banner"
+      >
+        <Icon name="shield" :size="16" />
+        <div class="grow min0">
+          <div>{{ tr('Kill Switch 正在阻断网络') }}</div>
+          <div class="small kill-switch-reason">
+            {{ store.killSwitchBlock.value.reason ? tr(store.killSwitchBlock.value.reason) : tr('内核异常退出，已阻断全部流量以防真实 IP 泄漏') }}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="btn sm"
+          :disabled="Boolean(store.busy.restoreNetwork)"
+          data-testid="kill-switch-restore"
+          @click="store.restoreNetwork()"
+        >
+          {{ tr('恢复网络') }}
+        </button>
+      </div>
       <component :is="view" v-if="store.loaded.value" :compact="compact" />
       <div
         v-else
@@ -1316,6 +1362,7 @@ defineExpose({ store })
     <ConfigViewer v-if="store.configView.value" />
 
     <DnsQueryDialog
+      v-if="dnsQueryMounted"
       :open="store.dnsQueryOpen.value"
       :running="snap.kernel_running"
       :query="store.dnsQuery"
@@ -1326,6 +1373,11 @@ defineExpose({ store })
     <TrafficStatsDialog
       v-if="store.trafficStatsOpen.value"
       @close="store.trafficStatsOpen.value = false"
+    />
+
+    <NetworkCheckDialog
+      v-if="store.networkCheck.value"
+      @close="store.closeNetworkCheck()"
     />
 
     <Modal :open="helpOpen" :title="tr('快捷键')" @close="helpOpen = false">
@@ -1578,5 +1630,14 @@ defineExpose({ store })
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.kill-switch-banner {
+  margin: var(--space-4) var(--page-pad-x, 24px) 0;
+}
+
+.kill-switch-reason {
+  font-weight: 450;
+  opacity: 0.9;
 }
 </style>

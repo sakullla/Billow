@@ -20,6 +20,11 @@ import {
   normalizeSnapshotMeta,
   normalizeSyncStatus,
   normalizeTrafficHistory,
+  normalizeInsights,
+  normalizeKillSwitchEvent,
+  normalizeKillSwitchStatus,
+  normalizeLeakReport,
+  normalizeServiceProbeResults,
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
   normalizeWinServiceStatus,
@@ -73,6 +78,11 @@ import {
   type ThemePreference,
   type TrafficHistoryView,
   type TrafficRange,
+  type InsightsView,
+  type KillSwitchEvent,
+  type KillSwitchStatus,
+  type LeakReport,
+  type ServiceProbeResult,
   type UwpApp,
   type VisualRule,
   type VisualRulesPreview,
@@ -302,6 +312,42 @@ export interface Backend {
   clearTrafficHistory(): Promise<void>
   /** Export traffic stats CSV/JSON to a native file (returns saved path) or null in browser/demo mode (R8). */
   exportTrafficStats(filename: string, content: string): Promise<string | null>
+
+  /**
+   * Service availability (R1) through the current exit, or through one node
+   * when `node` is given and per-node checks are on. A group check is the
+   * caller looping node by node. Rejects when disconnected or busy.
+   */
+  serviceProbe(node?: string | null, services?: string[] | null): Promise<ServiceProbeResult[]>
+  /** Stop the running service or leak check; false when nothing was running. */
+  cancelServiceProbe(): Promise<boolean>
+  /** DNS / IPv6 / WebRTC leak test (R2); `null` candidates mean the WebView has no WebRTC. */
+  leakTest(webrtcCandidates: string[] | null): Promise<LeakReport>
+  /** Optional ASN / type / risk lookup on the exit IP card (R3). */
+  setExitIpDetails(enabled: boolean): Promise<AppInfo>
+  /** Static insecure node marks in the node catalog (R4). */
+  setInsecureNodeMarks(enabled: boolean): Promise<AppInfo>
+  /** Per-app / per-domain recording alongside the traffic history (R7). */
+  setTrafficInsights(enabled: boolean): Promise<AppInfo>
+  /** Today's usage card on Home (R7). */
+  setHomeTodayUsage(enabled: boolean): Promise<AppInfo>
+  /** App and domain rows for a range (R7). */
+  trafficInsights(range: TrafficRange, from?: string | null, to?: string | null): Promise<InsightsView>
+  /** Delete the insight rows only; the traffic history stays. */
+  clearTrafficInsights(): Promise<void>
+  /** Kill Switch preference, platform support and current block (R5). */
+  killSwitchStatus(): Promise<KillSwitchStatus>
+  /** Rejects with the reason when the platform cannot block. */
+  setKillSwitch(enabled: boolean, allowLan?: boolean | null): Promise<Snapshot>
+  /** 恢复网络: lift the Kill Switch block and disconnect (R5). */
+  restoreNetwork(): Promise<Snapshot>
+  /** Automatic test / timeout hiding options of one profile (R6). */
+  setProfileAutoOptions(id: string, autoTest: boolean, autoHideTimeouts: boolean, hideThreshold: number): Promise<Snapshot>
+  /** Show every node the timeout rule hid in this profile again (R6). */
+  restoreAutoHidden(id: string): Promise<Snapshot>
+  /** `kill-switch-blocking` push event (R5). */
+  onKillSwitchBlocking?(handler: (event: KillSwitchEvent) => void): Promise<() => void>
+
   rules(): Promise<RulesSnapshot>
   setRuleDisabled(key: string, disabled: boolean): Promise<RulesSnapshot>
   /** Read-only static rule match evaluation against live rules and cached rule-sets. */
@@ -761,6 +807,33 @@ function createTauriBackend(): Backend {
     clearTrafficHistory: () => call<void>('clear_traffic_history'),
     exportTrafficStats: (filename, content) =>
       call<string>('export_traffic_stats', { filename, content }),
+    serviceProbe: async (node, services) =>
+      normalizeServiceProbeResults(
+        await call<unknown>('service_probe', { node: node ?? null, services: services ?? null }),
+      ),
+    cancelServiceProbe: async () => Boolean(await call<unknown>('cancel_service_probe')),
+    leakTest: async (webrtcCandidates) =>
+      normalizeLeakReport(await call<unknown>('leak_test', { webrtcCandidates })),
+    setExitIpDetails: (enabled) => call<AppInfo>('set_exit_ip_details', { enabled }),
+    setInsecureNodeMarks: (enabled) => call<AppInfo>('set_insecure_node_marks', { enabled }),
+    setTrafficInsights: (enabled) => call<AppInfo>('set_traffic_insights', { enabled }),
+    setHomeTodayUsage: (enabled) => call<AppInfo>('set_home_today_usage', { enabled }),
+    trafficInsights: async (range, from, to) =>
+      normalizeInsights(
+        await call<unknown>('traffic_insights', { range, from: from ?? null, to: to ?? null }),
+      ),
+    clearTrafficInsights: () => call<void>('clear_traffic_insights'),
+    killSwitchStatus: async () => normalizeKillSwitchStatus(await call<unknown>('kill_switch_status')),
+    setKillSwitch: (enabled, allowLan) =>
+      snap('set_kill_switch', { enabled, allowLan: typeof allowLan === 'boolean' ? allowLan : null }),
+    restoreNetwork: () => snap('restore_network'),
+    setProfileAutoOptions: (id, autoTest, autoHideTimeouts, hideThreshold) =>
+      snap('set_profile_auto_options', { id, autoTest, autoHideTimeouts, hideThreshold }),
+    restoreAutoHidden: (id) => snap('restore_auto_hidden', { id }),
+    async onKillSwitchBlocking(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('kill-switch-blocking', (event) => handler(normalizeKillSwitchEvent(event.payload)))
+    },
     rules: () => rules('kernel_rules'),
     setRuleDisabled: (key, disabled) =>
       rules('set_rule_disabled', { command: { key, disabled } }),

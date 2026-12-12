@@ -171,6 +171,53 @@ describe('CommandPalette', () => {
     online.wrapper.unmount()
   })
 
+  it('offers the service and leak checks while disconnected so the dialog can explain itself (R1, R2)', async () => {
+    const { wrapper } = mountPalette({ connected: false })
+    await settle()
+    const service = option('action:service-check')
+    const leak = option('action:leak-test')
+    expect(service?.textContent).toContain('服务可用性检测')
+    expect(leak?.textContent).toContain('泄漏检测')
+    expect(service?.getAttribute('aria-disabled')).not.toBe('true')
+    expect(leak?.getAttribute('aria-disabled')).not.toBe('true')
+    service?.click()
+    expect(wrapper.emitted('action')).toEqual([['service-check']])
+    wrapper.unmount()
+  })
+
+  it('opens the lazily loaded network check dialog on the requested tab from the palette', async () => {
+    vi.useFakeTimers()
+    const wrapper = mount(App, { props: { backend: createDemoBackend(), width: 1200 }, attachTo: document.body })
+    try {
+      await vi.advanceTimersByTimeAsync(50)
+      await flushPromises()
+      // Nothing of the dialog exists before it is asked for (R9).
+      expect(document.body.querySelector('[data-testid="network-check"]')).toBeNull()
+      const store = (wrapper.vm as unknown as { store: { networkCheck: { value: unknown } } }).store
+      expect(store.networkCheck.value).toBeNull()
+
+      await wrapper.find('[data-testid="open-palette"]').trigger('click')
+      await flushPromises()
+      option('action:leak-test')?.click()
+      await nextTick()
+      await vi.dynamicImportSettled()
+      await vi.advanceTimersByTimeAsync(50)
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="network-check"]')).not.toBeNull()
+      expect(document.body.querySelector('[data-testid="network-check-leak"]')).not.toBeNull()
+      expect(document.body.querySelector('[data-testid="network-check-offline"]')?.textContent).toContain('连接后才能检测')
+
+      press(document, 'Escape')
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="network-check"]')).toBeNull()
+      expect(store.networkCheck.value).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   it('closes with Escape and returns focus to the previous element on unmount', async () => {
     const { wrapper, trigger } = mountPalette()
     await settle()
@@ -525,6 +572,7 @@ describe('App command palette Ctrl+K toggle', () => {
       await settle()
       option('action:traffic-stats')?.click()
       await vi.advanceTimersByTimeAsync(100)
+      await vi.dynamicImportSettled()
       await settle()
       expect(document.body.querySelector('[data-testid="traffic-stats"]')).not.toBeNull()
       expect(wrapper.find('[data-page="home"].active').exists()).toBe(true)

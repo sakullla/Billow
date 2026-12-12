@@ -243,6 +243,9 @@ const defaultActions = computed<PaletteAction[]>(() => [
     disabled: !props.connected,
     reason: !props.connected ? t('exitIp.offline') : undefined,
   },
+  // Network check dialog (R1, R2): opens while disconnected too and explains why it cannot run.
+  { id: 'service-check', get label() { return tr('服务可用性检测') }, icon: 'globe', hint: 'ChatGPT / Netflix' },
+  { id: 'leak-test', get label() { return tr('泄漏检测') }, icon: 'shield', hint: 'DNS / IPv6 / WebRTC' },
   { id: 'toggle-theme', get label() { return tr('切换主题') }, icon: 'moon' },
   { id: 'cycle-palette', get label() { return tr('切换配色方案') }, icon: 'sparkles' },
   { id: 'open-logs', get label() { return tr('打开日志') }, icon: 'terminal' },

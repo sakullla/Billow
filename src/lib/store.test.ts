@@ -26,6 +26,7 @@ import {
   LANDING_GROUP_NAME,
   defaultSystemProxy,
   emptySnapshot,
+  normalizeExitIp,
   normalizeSnapshot,
   type Snapshot,
   type TrafficHistoryView,
@@ -2125,5 +2126,221 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
     expect(entryById('wifi-scene')?.tab).toBe('network')
     expect(entryById('webdav-auto-sync')?.tab).toBe('backup')
     expect(entryById('data-dir')?.tab).toBe('about')
+  })
+})
+
+describe('diagnostics and protection data layer (R1–R7, R9)', () => {
+  async function connectDemo(store: Store) {
+    const connecting = store.connect()
+    await vi.advanceTimersByTimeAsync(800)
+    await connecting
+    await flushPromises()
+    expect(store.snapshot.value.connected).toBe(true)
+  }
+
+  it('keeps every new preference off and the payload shapes unchanged by default', async () => {
+    const { store } = setupLiveDemo()
+    await store.start()
+    await flushPromises()
+    const app = store.app.value!
+    expect(app.exit_ip_details).toBe(false)
+    expect(app.insecure_node_marks).toBe(false)
+    expect(app.traffic_insights).toBe(false)
+    expect(app.home_today_usage).toBe(false)
+    const snap = store.snapshot.value
+    expect(snap.settings.node_probe).toBe(false)
+    expect(snap.settings.kill_switch).toBe(false)
+    expect('kill_switch_blocking' in snap).toBe(false)
+    const nodes = snap.node_catalog.flatMap((group) => group.nodes)
+    expect(nodes.some((node) => 'insecure' in node || 'auto_hidden' in node)).toBe(false)
+    expect(store.killSwitchBlock.value.blocking).toBe(false)
+    expect(store.networkCheck.value).toBeNull()
+    // Nothing reads Kill Switch status or insights until a screen asks.
+    expect(store.killSwitch.value).toBeNull()
+    expect(store.trafficInsights.value).toBeNull()
+
+    // The normalizers only add the optional fields when the backend sent them.
+    const raw = normalizeSnapshot({ ...snap, kill_switch_blocking: false })
+    expect('kill_switch_blocking' in raw).toBe(false)
+    expect(normalizeSnapshot({ ...snap, kill_switch_blocking: true }).kill_switch_blocking).toBe(true)
+    expect(normalizeExitIp({ ip: '1.2.3.4', region: 'HK', isp: 'x', service: 'ip.sb', time_ms: 1 })).toEqual({
+      ip: '1.2.3.4', region: 'HK', isp: 'x', service: 'ip.sb', time_ms: 1,
+    })
+    expect(normalizeExitIp({ ip: '1.2.3.4', time_ms: 1, asn_org: 'Org', ip_type: 'Datacenter', risk: 'LOW', country_code: 'hk' })).toMatchObject({
+      asn_org: 'Org', ip_type: 'datacenter', risk: 'low', country_code: 'HK',
+    })
+  })
+
+  it('stores each preference through its own command and refreshes what depends on it', async () => {
+    const { backend, store } = setupLiveDemo()
+    await store.start()
+    await flushPromises()
+    const insecure = vi.spyOn(backend, 'setInsecureNodeMarks')
+    await store.setInsecureNodeMarks(true)
+    await vi.advanceTimersByTimeAsync(200)
+    await flushPromises()
+    expect(insecure).toHaveBeenCalledWith(true)
+    expect(store.app.value?.insecure_node_marks).toBe(true)
+    const marked = store.snapshot.value.node_catalog.flatMap((group) => group.nodes).filter((node) => node.insecure)
+    expect(marked.length).toBeGreaterThan(0)
+    expect(marked.every((node) => node.insecure!.includes('plaintext'))).toBe(true)
+
+    await store.setExitIpDetails(true)
+    await store.setHomeTodayUsage(true)
+    expect(store.app.value).toMatchObject({ exit_ip_details: true, home_today_usage: true })
+    await connectDemo(store)
+    const lookup = store.queryExitIp({ manual: true })
+    await vi.advanceTimersByTimeAsync(400)
+    await lookup
+    expect(store.exitIp.value).toMatchObject({ ip: '203.0.113.42', ip_type: 'datacenter', risk: 'low', country_code: 'HK' })
+    await store.setExitIpDetails(false)
+    expect(store.exitIp.value).toEqual({
+      ip: '203.0.113.42', region: store.exitIp.value!.region, isp: 'AS15169 Google LLC', service: 'ip.sb', time_ms: store.exitIp.value!.time_ms,
+    })
+  })
+
+  it('reads insights only while they are on, and clearing the history clears them too', async () => {
+    const { backend, store } = setupLiveDemo()
+    await store.start()
+    await flushPromises()
+    const read = vi.spyOn(backend, 'trafficInsights')
+    expect(await store.loadTrafficInsights('today')).toBeNull()
+    expect(read).not.toHaveBeenCalled()
+
+    await store.setTrafficInsights(true)
+    const view = await store.loadTrafficInsights('7d')
+    expect(read).toHaveBeenCalledWith('7d', null, null)
+    expect(view?.apps.map((row) => row.name)).toContain('*unknown*')
+    expect(view?.domains.map((row) => row.name)).toContain('*other*')
+    expect(view!.proxy + view!.direct).toBeGreaterThan(0)
+
+    await store.clearTrafficInsights()
+    expect(store.trafficInsights.value).toEqual({ apps: [], domains: [], proxy: 0, direct: 0 })
+    await store.setTrafficInsights(false)
+    await store.setTrafficInsights(true)
+    expect((await store.loadTrafficInsights())?.apps.length).toBeGreaterThan(0)
+    await store.clearTrafficHistory()
+    expect((await store.loadTrafficInsights())?.apps).toEqual([])
+  })
+
+  it('follows the kill-switch-blocking event and lifts the block with 恢复网络', async () => {
+    const backend = createDemoBackend({ killSwitchBlocking: true })
+    let emit: ((event: { blocking: boolean; reason: string | null }) => void) | null = null
+    const listen = backend.onKillSwitchBlocking!.bind(backend)
+    backend.onKillSwitchBlocking = async (handler) => {
+      emit = handler
+      return listen(handler)
+    }
+    const scope = effectScope()
+    const store = scope.run(() => createStore(backend))!
+    cleanup.push(() => { store.stop(); scope.stop() })
+    await store.start()
+    await flushPromises()
+    // The snapshot alone shows the block when the event was missed.
+    expect(store.snapshot.value.kill_switch_blocking).toBe(true)
+    expect(store.killSwitchBlock.value.blocking).toBe(true)
+
+    emit!({ blocking: true, reason: '内核异常退出（exit 1）' })
+    expect(store.killSwitchBlock.value).toEqual({ blocking: true, reason: '内核异常退出（exit 1）' })
+
+    const restore = vi.spyOn(backend, 'restoreNetwork')
+    const done = store.restoreNetwork()
+    await vi.advanceTimersByTimeAsync(400)
+    await done
+    expect(restore).toHaveBeenCalledTimes(1)
+    expect(store.killSwitchBlock.value.blocking).toBe(false)
+    expect(store.snapshot.value.connected).toBe(false)
+    expect('kill_switch_blocking' in store.snapshot.value).toBe(false)
+  })
+
+  it('reports Kill Switch support and refuses to turn it on where it cannot block', async () => {
+    const { store } = setupLiveDemo()
+    await store.start()
+    const status = await store.loadKillSwitch()
+    expect(status).toMatchObject({ enabled: false, supported: true, needs_tun: true, blocking: false })
+    const on = store.setKillSwitch(true, true)
+    await vi.advanceTimersByTimeAsync(300)
+    await on
+    expect(store.killSwitch.value).toMatchObject({ enabled: true, allow_lan: true })
+    expect(store.snapshot.value.settings.kill_switch).toBe(true)
+    // A later settings save keeps the device-local Kill Switch as it is.
+    const save = store.saveSettings({ allow_lan: true })
+    await vi.advanceTimersByTimeAsync(400)
+    await save
+    expect(store.snapshot.value.settings.kill_switch).toBe(true)
+
+    const unsupported = createDemoBackend({ killSwitchUnsupported: 'mihomo_linux' })
+    const scope = effectScope()
+    const other = scope.run(() => createStore(unsupported))!
+    cleanup.push(() => { other.stop(); scope.stop() })
+    await other.start()
+    expect(await other.loadKillSwitch()).toMatchObject({ supported: false, reason: 'mihomo_linux' })
+    const refused = other.setKillSwitch(true)
+    await vi.advanceTimersByTimeAsync(300)
+    expect(await refused).toBeUndefined()
+    expect(other.snapshot.value.settings.kill_switch).toBe(false)
+    expect(other.toasts.value.some((toast) => toast.tone === 'error')).toBe(true)
+  })
+
+  it('saves the automatic test options of a profile', async () => {
+    const { backend, store } = setupLiveDemo()
+    await store.start()
+    const id = store.snapshot.value.profiles[0]!.id
+    const call = vi.spyOn(backend, 'setProfileAutoOptions')
+    const saving = store.setProfileAutoOptions(id, true, true, 42)
+    await vi.advanceTimersByTimeAsync(300)
+    await saving
+    expect(call).toHaveBeenCalledWith(id, true, true, 10)
+    expect(store.snapshot.value.profiles[0]).toMatchObject({ auto_test: true, auto_hide_timeouts: true, hide_threshold: 10 })
+    const restoring = store.restoreAutoHidden(id)
+    await vi.advanceTimersByTimeAsync(300)
+    await restoring
+  })
+
+  it('shows the home banner with 恢复网络 only while the Kill Switch blocks', async () => {
+    const quiet = mount(App, { props: { backend: createDemoBackend(), width: 1200 }, attachTo: document.body })
+    try {
+      await vi.advanceTimersByTimeAsync(100)
+      await flushPromises()
+      expect(quiet.find('[data-testid="kill-switch-banner"]').exists()).toBe(false)
+    } finally {
+      quiet.unmount()
+    }
+
+    const backend = createDemoBackend({ killSwitchBlocking: true })
+    const wrapper = mount(App, { props: { backend, width: 1200 }, attachTo: document.body })
+    try {
+      await vi.advanceTimersByTimeAsync(100)
+      await flushPromises()
+      const banner = wrapper.get('[data-testid="kill-switch-banner"]')
+      expect(banner.text()).toContain('Kill Switch 正在阻断网络')
+      // Other pages stay as they were.
+      const store = (wrapper.vm as unknown as { store: Store }).store
+      store.go('settings')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="kill-switch-banner"]').exists()).toBe(false)
+      store.go('home')
+      await flushPromises()
+      await wrapper.get('[data-testid="kill-switch-restore"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="kill-switch-banner"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('lists the new rows in settings search', () => {
+    const desktop = { android: false, windows: true, linux: false, mac: false }
+    const android = { android: true, windows: false, linux: false, mac: false }
+    expect(searchSettings('kill switch', desktop).map((entry) => entry.id)).toEqual(['kill-switch'])
+    expect(searchSettings('kill switch', android).map((entry) => entry.id)).toEqual(['kill-switch-vpn'])
+    expect(searchSettings('泄漏', desktop).map((entry) => entry.id)).toContain('leak-test')
+    expect(searchSettings('netflix', desktop).map((entry) => entry.id)).toContain('service-check')
+    expect(searchSettings('不安全', desktop).map((entry) => entry.id)).toContain('insecure-node-marks')
+    expect(searchSettings('按节点', desktop).map((entry) => entry.id)).toContain('node-probe')
+    expect(searchSettings('ipapi', desktop).map((entry) => entry.id)).toContain('exit-ip-details')
+    expect(entryById('traffic-insights')?.requires?.setting).toBe('traffic-history')
+    expect(entryById('home-today-usage')?.requires?.setting).toBe('traffic-history')
   })
 })

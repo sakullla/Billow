@@ -862,6 +862,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       storeOf(wrapper).openSettings('dns')
       await flushPromises()
       await wrapper.find('[data-testid="open-dns-query"]').trigger('click')
+      await vi.dynamicImportSettled()
       await flushPromises()
 
       await body().find('[data-testid="dns-query-name"]').setValue('not a domain')
@@ -894,6 +895,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
       const action = body().find('[data-command="action:dns-query"]')
       expect(action.text()).toContain('DNS 查询')
       await action.trigger('click')
+      await vi.dynamicImportSettled()
       await settle(50)
       expect(body().find('.modal').text()).toContain('DNS 查询')
       expect(body().find('[data-testid="dns-query-submit"]').attributes('disabled')).toBeDefined()

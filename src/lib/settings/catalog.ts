@@ -133,6 +133,7 @@ const notCompact = (ctx: PlatformContext) => !ctx.compact
 const autostartSupported = (ctx: PlatformContext) => desktop(ctx) && ctx.autostartAvailable !== false
 const mihomoKernelManageable = (ctx: PlatformContext) => !ctx.ios && ctx.edition !== 'rust'
 const debugLogEnabled = (ctx: PlatformContext) => ctx.debugLogging !== false
+const KILL_SWITCH_KEYWORDS = 'kill switch killswitch leak block fail-closed 断网保护 防泄漏 阻断'
 
 export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 通用
@@ -196,6 +197,23 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'tun-device', tab: 'tun', title: () => tr('网卡名称'), keywords: 'device utun', when: desktopTakeover },
   { id: 'tun-route-exclude', tab: 'tun', title: () => tr('不走 TUN 的地址'), keywords: 'route-exclude-address 排除', when: desktopTakeover },
   { id: 'tun-route-include', tab: 'tun', title: () => tr('只让这些地址走 TUN'), keywords: 'route-address', when: desktopTakeover },
+  // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms under network.
+  {
+    id: 'kill-switch',
+    tab: 'tun',
+    title: () => 'Kill Switch',
+    description: () => tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏'),
+    keywords: KILL_SWITCH_KEYWORDS,
+    when: desktopTakeover,
+  },
+  {
+    id: 'kill-switch-vpn',
+    tab: 'network',
+    title: () => 'Kill Switch',
+    description: () => tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏'),
+    keywords: KILL_SWITCH_KEYWORDS,
+    when: (ctx) => !desktopTakeover(ctx),
+  },
   // 网络与端口
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
@@ -233,6 +251,20 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   { id: 'process-mode', tab: 'behavior', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktop },
   { id: 'subscription-ua', tab: 'behavior', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
+  {
+    id: 'insecure-node-marks',
+    tab: 'behavior',
+    title: () => tr('标记不安全节点'),
+    description: () => tr('在代理页标出跳过证书验证、明文传输或弱加密的节点'),
+    keywords: 'insecure skip-cert-verify allowinsecure tls plaintext cipher security 不安全 证书 明文 加密 安全',
+  },
+  {
+    id: 'node-probe',
+    tab: 'behavior',
+    title: () => tr('允许按节点检测'),
+    description: () => tr('在节点和分组菜单中检测服务可用性，不改变当前选择'),
+    keywords: 'probe per node service check unlock 按节点 检测 探测 解锁',
+  },
   // DNS
   { id: 'dns-override', tab: 'dns', title: () => tr('DNS 覆写'), keywords: 'dns override 覆写' },
   { id: 'dns-mode', tab: 'dns', title: () => tr('域名映射模式'), keywords: 'enhanced-mode fake-ip redir-host normal' },
@@ -293,7 +325,45 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), keywords: 'reset follow 恢复 覆盖' },
   // 通用（首页与统计）
   { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), description: () => tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏'), keywords: 'exit ip 出口 ip.sb ipinfo' },
+  {
+    id: 'exit-ip-details',
+    tab: 'general',
+    title: () => tr('出口 IP 详情'),
+    description: () => tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次 ipapi.is 请求）'),
+    keywords: 'exit ip asn risk type flag ipapi purity datacenter residential 纯净度 风险 机房 住宅 国旗',
+  },
   { id: 'traffic-history', tab: 'general', title: () => tr('流量历史'), keywords: 'traffic history stats usage export csv json 流量 统计 导出' },
+  {
+    id: 'traffic-insights',
+    tab: 'general',
+    title: () => tr('流量洞察'),
+    description: () => tr('额外按应用和域名统计用量与代理占比，只保存在本机'),
+    keywords: 'insights app domain top ranking proxy ratio 洞察 应用 域名 排行 占比',
+    requires: { setting: 'traffic-history', hint: () => tr('请先开启「流量历史」') },
+  },
+  {
+    id: 'home-today-usage',
+    tab: 'general',
+    title: () => tr('首页今日用量'),
+    description: () => tr('在首页显示今天的上传与下载用量'),
+    keywords: 'today usage home card 今日 用量 首页',
+    requires: { setting: 'traffic-history', hint: () => tr('请先开启「流量历史」') },
+  },
+  // 网络诊断 (R1, R2): rows open the network check dialog.
+  {
+    id: 'service-check',
+    tab: 'general',
+    title: () => tr('服务可用性检测'),
+    description: () => tr('检测 ChatGPT、Netflix 等服务在当前出口能否使用'),
+    keywords: 'service unlock streaming netflix chatgpt claude gemini disney spotify tiktok steam youtube 解锁 流媒体 可用性 检测',
+  },
+  {
+    id: 'leak-test',
+    tab: 'general',
+    title: () => tr('泄漏检测'),
+    description: () => tr('检查 DNS、IPv6 与 WebRTC 是否绕过代理'),
+    keywords: 'leak dns ipv6 webrtc privacy 泄漏 隐私 检测',
+  },
   // 备份与同步
   { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password 备份 导出 导入 恢复 加密 口令' },
   { id: 'webdav', tab: 'backup', title: () => 'WebDAV', keywords: 'webdav cloud sync encrypt passphrase 云端 同步 加密 口令' },

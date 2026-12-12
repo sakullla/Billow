@@ -208,7 +208,7 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'traffic.loading': 'Reading…',
   'traffic.loadError': 'Traffic stats could not be read: {reason}',
   'traffic.clear': 'Clear all stats',
-  'traffic.clearConfirm': 'This cannot be undone. Clear every record?',
+  'traffic.clearConfirm': 'This cannot be undone and also clears the traffic insights app and domain data. Clear every record?',
   'traffic.clearCancel': 'Cancel',
   'traffic.clearConfirmAction': 'Clear',
   'traffic.cleared': 'Traffic stats cleared',

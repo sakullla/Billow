@@ -695,6 +695,7 @@ describe('phone layout', () => {
 
     // Mobile tool grid opens DNS query dialog while keeping [data-toast-layer] non-inert.
     await wrapper.get('[data-testid="tool-grid"] [data-tool="dns-query"]').trigger('click')
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(body().find('[data-testid="dns-query-form"]').exists()).toBe(true)
     const toastLayer = document.querySelector<HTMLElement>('[data-toast-layer]')
@@ -707,6 +708,7 @@ describe('phone layout', () => {
 
     // Mobile tool grid opens traffic stats dialog directly.
     await wrapper.get('[data-testid="tool-grid"] [data-tool="traffic-stats"]').trigger('click')
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
   })

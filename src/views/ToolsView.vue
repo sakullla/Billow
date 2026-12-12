@@ -19,6 +19,11 @@ function openDnsQueryTool() {
   store.openDnsQuery()
 }
 
+function openNetworkCheckTool(tab: 'services' | 'leak') {
+  if (store.isIos.value) haptic('light')
+  store.openNetworkCheck(tab)
+}
+
 function openTrafficStatsTool() {
   if (store.isIos.value) haptic('light')
   store.openTrafficStats()
@@ -153,6 +158,38 @@ function openExitIpTool() {
               <span class="srow-desc">{{ tr('检测当前代理出口与归属地') }}</span>
             </div>
             <span class="srow-value" :class="{ mono: Boolean(snap.connected && store.exitIp.value?.ip) }">{{ exitIpSummary }}</span>
+            <Icon name="chevron-right" :size="16" class="srow-chevron" />
+          </button>
+
+          <button
+            type="button"
+            class="srow srow-nav srow-cat"
+            data-tool="service-check"
+            data-testid="tool-service-check"
+            @click="openNetworkCheckTool('services')"
+          >
+            <span class="cat-icon violet"><Icon name="globe" :size="16" /></span>
+            <div class="srow-main">
+              <span class="srow-title">{{ tr('服务可用性检测') }}</span>
+              <span class="srow-desc">{{ tr('ChatGPT、Netflix 等服务能否使用') }}</span>
+            </div>
+            <span v-if="!snap.connected" class="srow-value">{{ tr('连接后可用') }}</span>
+            <Icon name="chevron-right" :size="16" class="srow-chevron" />
+          </button>
+
+          <button
+            type="button"
+            class="srow srow-nav srow-cat"
+            data-tool="leak-test"
+            data-testid="tool-leak-test"
+            @click="openNetworkCheckTool('leak')"
+          >
+            <span class="cat-icon amber"><Icon name="shield" :size="16" /></span>
+            <div class="srow-main">
+              <span class="srow-title">{{ tr('泄漏检测') }}</span>
+              <span class="srow-desc">{{ tr('DNS、IPv6 与 WebRTC 是否绕过代理') }}</span>
+            </div>
+            <span v-if="!snap.connected" class="srow-value">{{ tr('连接后可用') }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />
           </button>
         </div>
