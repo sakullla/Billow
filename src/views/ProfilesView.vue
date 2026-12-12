@@ -2188,51 +2188,58 @@ const showRefreshBanner = computed(() => {
                 <Icon name="alert" :size="13" />
                 <span>{{ fieldErrors.userAgent }}</span>
               </p>
-              <span id="profile-user-agent-help" class="muted small">{{ tr('留空使用默认值，下次更新订阅时生效。') }}</span>
+              <p id="profile-user-agent-help" class="muted small field-help">{{ tr('留空使用默认值，下次更新订阅时生效。') }}</p>
             </label>
             <!-- Subscription auto test and timeout hiding (R6); both default off. -->
             <div class="field profile-auto-field" data-testid="profile-auto-field">
-              <div class="profile-auto-row">
-                <span class="grow min0">
-                  <span class="field-label-row">
-                    <span>{{ tr('更新后自动测速') }}</span>
-                    <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-                    <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-                    <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+              <span class="field-label-row">
+                <span>{{ tr('订阅更新后') }}</span>
+                <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+              </span>
+              <div class="profile-auto-card">
+                <div class="profile-auto-row">
+                  <span class="profile-auto-text">
+                    <span class="profile-auto-title">{{ tr('自动测速') }}</span>
+                    <span class="muted small">{{ tr('正在使用这个订阅时测速一次，未连接时跳过') }}</span>
                   </span>
-                  <span class="muted small">{{ tr('订阅更新成功且正在使用时测速一次；未连接时跳过') }}</span>
-                </span>
-                <Toggle
-                  :model-value="form.autoTest"
-                  :label="tr('更新后自动测速')"
-                  data-testid="profile-auto-test"
-                  @update:model-value="(on) => { form.autoTest = on; onEditFieldChange('auto') }"
-                />
-              </div>
-              <div class="profile-auto-row">
-                <span class="grow min0">
-                  <span>{{ tr('自动隐藏连续超时节点') }}</span>
-                  <span class="muted small">{{ tr('只在代理页隐藏，不修改订阅；选中的节点和每组最后一个节点不会隐藏') }}</span>
-                </span>
-                <Toggle
-                  :model-value="form.autoTest && form.autoHide"
-                  :disabled="!form.autoTest"
-                  :label="tr('自动隐藏连续超时节点')"
-                  data-testid="profile-auto-hide"
-                  @update:model-value="(on) => { form.autoHide = on; onEditFieldChange('auto') }"
-                />
-              </div>
-              <div v-if="form.autoTest && form.autoHide" class="profile-auto-row" data-testid="profile-hide-threshold-row">
-                <span class="grow min0">{{ tr('连续超时次数') }}</span>
-                <SelectField
-                  :model-value="form.hideThreshold"
-                  :options="HIDE_THRESHOLDS.map((value) => ({ value, label: tr('{0} 次', { 0: value }) }))"
-                  :sheet="compact"
-                  :label="tr('连续超时次数')"
-                  class="field-select profile-threshold-select"
-                  data-testid="profile-hide-threshold"
-                  @update:model-value="(value) => { form.hideThreshold = Number(value); onEditFieldChange('auto') }"
-                />
+                  <Toggle
+                    :model-value="form.autoTest"
+                    :label="tr('更新后自动测速')"
+                    data-testid="profile-auto-test"
+                    @update:model-value="(on) => { form.autoTest = on; onEditFieldChange('auto') }"
+                  />
+                </div>
+                <div class="profile-auto-row sub" :class="{ off: !form.autoTest }">
+                  <span class="profile-auto-text">
+                    <span class="profile-auto-title">{{ tr('隐藏连续超时的节点') }}</span>
+                    <span class="muted small">
+                      {{ form.autoTest ? tr('只在代理页隐藏，可随时恢复；当前选中的节点不会隐藏') : tr('需先开启自动测速') }}
+                    </span>
+                  </span>
+                  <Toggle
+                    :model-value="form.autoTest && form.autoHide"
+                    :disabled="!form.autoTest"
+                    :label="tr('自动隐藏连续超时节点')"
+                    data-testid="profile-auto-hide"
+                    @update:model-value="(on) => { form.autoHide = on; onEditFieldChange('auto') }"
+                  />
+                </div>
+                <div v-if="form.autoTest && form.autoHide" class="profile-auto-row sub threshold" data-testid="profile-hide-threshold-row">
+                  <span class="profile-auto-text">
+                    <span class="profile-auto-title">{{ tr('连续超时次数') }}</span>
+                  </span>
+                  <SelectField
+                    :model-value="form.hideThreshold"
+                    :options="HIDE_THRESHOLDS.map((value) => ({ value, label: tr('{0} 次', { 0: value }) }))"
+                    :sheet="compact"
+                    :label="tr('连续超时次数')"
+                    class="field-select profile-threshold-select"
+                    data-testid="profile-hide-threshold"
+                    @update:model-value="(value) => { form.hideThreshold = Number(value); onEditFieldChange('auto') }"
+                  />
+                </div>
               </div>
               <p v-if="fieldErrors.auto" class="field-error small" role="alert" data-testid="field-error-auto">
                 <Icon name="alert" :size="13" />
@@ -2569,28 +2576,63 @@ const showRefreshBanner = computed(() => {
 </template>
 
 <style scoped>
-.profile-auto-field {
+.profile-auto-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface-2, transparent);
+  overflow: hidden;
 }
 
 .profile-auto-row {
   display: flex;
   align-items: center;
   gap: 12px;
+  padding: 11px 14px;
+  transition: opacity var(--dur-fast) var(--ease);
 }
 
-.profile-auto-row > .grow {
+.profile-auto-row + .profile-auto-row {
+  border-top: 1px solid var(--border);
+}
+
+/* Options that depend on the automatic test sit one step in. */
+.profile-auto-row.sub {
+  padding-left: 28px;
+}
+
+.profile-auto-row.off .profile-auto-text {
+  opacity: 0.55;
+}
+
+.profile-auto-row.threshold {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.profile-auto-text {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.profile-auto-title {
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text);
 }
 
 .profile-threshold-select {
   flex: none;
   width: auto;
   min-width: 96px;
+}
+
+.field-help {
+  margin: 0;
 }
 
 .profiles-refresh-banner {
