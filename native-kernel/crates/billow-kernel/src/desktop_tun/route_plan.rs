@@ -548,6 +548,281 @@ fn plan_routes_linux(
 
 const LINUX_RULE_END: u32 = 10;
 
+/// Priority offsets (from `iproute2-rule-index`) of the TUN policy block.
+pub const LINUX_TUN_RULE_OFFSETS: [u32; 4] = [0, 1, 2, LINUX_RULE_END];
+/// Kill-switch allowances, evaluated after the whole TUN block.
+pub const LINUX_KILL_SWITCH_ALLOW: u32 = LINUX_RULE_END + 1;
+/// Kill-switch catch-all `unreachable` rule; also the crash sentinel.
+pub const LINUX_KILL_SWITCH_BLOCK: u32 = LINUX_RULE_END + 2;
+
+const LAN_V4: [&str; 6] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+];
+const LAN_V6: [&str; 3] = ["fc00::/7", "fe80::/10", "ff00::/8"];
+
+/// Linux kill switch (`tun.kill-switch`): policy rules placed after the TUN
+/// block (`iproute2-rule-index + 11/12`), for IPv4 and IPv6.
+///
+/// While the TUN is alive every packet it routes has already matched the
+/// TUN block, so the kill switch only sees what would otherwise fall through
+/// to `main`: kernel-originated sockets (bound to the physical `oif`, or
+/// carrying the configured `routing-mark`), packets leaving the TUN, loopback,
+/// the configured `route-exclude-address` prefixes and, with
+/// `kill-switch-allow-lan`, private/link-local/multicast ranges. Everything
+/// else becomes `unreachable`. After a hard crash the device and its routes
+/// vanish but these rules stay, so the host is blocked until the kernel
+/// restarts or `billow-kernel cleanup-kill-switch` removes them.
+///
+/// The sing-tun `prefer main` rule (non-DNS traffic to more specific `main`
+/// routes such as directly connected subnets) precedes this block and is not
+/// changed, so `kill-switch-allow-lan: false` blocks LAN DNS and LAN
+/// destinations reached through the default gateway only.
+///
+/// `down` is the exact inverse of `up` in reverse order.
+pub fn plan_linux_kill_switch(
+    tun: &TunConfig,
+    device: &str,
+    physical: Option<&str>,
+    routing_mark: u32,
+) -> Result<RoutePlan, String> {
+    const IP: &str = "ip";
+    if device.trim().is_empty() {
+        return Err("desktop-tun: the device has no interface name".to_string());
+    }
+    let base = tun.iproute2_rule_index;
+    let allow = base
+        .checked_add(LINUX_KILL_SWITCH_ALLOW)
+        .ok_or_else(|| format!("desktop-tun: iproute2-rule-index {base} leaves no space for the Linux kill switch"))?
+        .to_string();
+    let block = base
+        .checked_add(LINUX_KILL_SWITCH_BLOCK)
+        .ok_or_else(|| format!("desktop-tun: iproute2-rule-index {base} leaves no space for the Linux kill switch"))?
+        .to_string();
+    let mut plan = RoutePlan::default();
+    let mut down = Vec::new();
+    let excludes: [&[String]; 3] = [
+        &tun.route_exclude_address, &tun.inet4_route_exclude_address, &tun.inet6_route_exclude_address,
+    ];
+    let mark = routing_mark.to_string();
+    for ipv6 in [false, true] {
+        let mut selectors: Vec<Vec<String>> = Vec::new();
+        if let Some(interface) = physical.filter(|name| !name.trim().is_empty() && *name != device) {
+            selectors.push(vec!["oif".into(), interface.into()]);
+        }
+        if routing_mark != 0 {
+            selectors.push(vec!["fwmark".into(), mark.clone()]);
+        }
+        selectors.push(vec!["iif".into(), device.into()]);
+        selectors.push(vec!["to".into(), if ipv6 { "::1/128" } else { "127.0.0.0/8" }.into()]);
+        let mut targets: Vec<String> = Vec::new();
+        for prefix in route_ranges(excludes, ipv6) {
+            push_unique(&mut targets, prefix);
+        }
+        if tun.kill_switch_allow_lan {
+            let lan: &[&str] = if ipv6 { &LAN_V6 } else { &LAN_V4 };
+            for prefix in lan {
+                push_unique(&mut targets, (*prefix).to_string());
+            }
+        }
+        selectors.extend(targets.into_iter().map(|prefix| vec!["to".into(), prefix]));
+        let rule = |action: &str, priority: &str, tail: &[String]| {
+            let family = ipv6.then_some("-6");
+            let args: Vec<String> = family.into_iter()
+                .chain(["rule", action, "priority", priority])
+                .map(str::to_string)
+                .chain(tail.iter().cloned())
+                .collect();
+            Command::new(IP, args)
+        };
+        for selector in &selectors {
+            let mut tail = selector.clone();
+            tail.extend(["lookup".to_string(), "main".to_string()]);
+            plan.up.push(rule("add", &allow, &tail));
+            down.push(rule("del", &allow, &tail));
+        }
+        let unreachable = ["unreachable".to_string()];
+        plan.up.push(rule("add", &block, &unreachable));
+        down.push(rule("del", &block, &unreachable));
+    }
+    down.reverse();
+    plan.down = down;
+    Ok(plan)
+}
+
+/// Replace the `oif` allowance after the physical interface changed: add the
+/// new rule first so kernel-originated sockets are never blocked.
+pub fn plan_linux_kill_switch_oif(
+    tun: &TunConfig,
+    old: Option<&str>,
+    new: &str,
+) -> Option<(Vec<Command>, Vec<Command>)> {
+    if old == Some(new) || new.trim().is_empty() {
+        return None;
+    }
+    let allow = tun.iproute2_rule_index.checked_add(LINUX_KILL_SWITCH_ALLOW)?.to_string();
+    let command = |ipv6: bool, action: &str, interface: &str| {
+        let family = ipv6.then_some("-6");
+        Command::new(
+            "ip",
+            family.into_iter().chain(["rule", action, "priority", allow.as_str(), "oif", interface, "lookup", "main"]),
+        )
+    };
+    let add = vec![command(false, "add", new), command(true, "add", new)];
+    let del = old
+        .map(|old| vec![command(false, "del", old), command(true, "del", old)])
+        .unwrap_or_default();
+    Some((add, del))
+}
+
+fn linux_rule_priority(line: &str) -> Option<(u32, &str)> {
+    let (priority, rest) = line.trim_start().split_once(':')?;
+    Some((priority.trim().parse().ok()?, rest.trim()))
+}
+
+/// True when `ip [-6] rule show` holds the kill-switch catch-all rule for
+/// this rule index (left behind by a crashed or lost kill-switch session).
+pub fn linux_kill_switch_present(rules: &str, rule_index: u32) -> bool {
+    let Some(block) = rule_index.checked_add(LINUX_KILL_SWITCH_BLOCK) else {
+        return false;
+    };
+    rules.lines().filter_map(linux_rule_priority).any(|(priority, rest)| {
+        priority == block && rest.split_whitespace().eq(["from", "all", "unreachable"])
+    })
+}
+
+/// Name a foreign rule at the kill-switch priorities instead of mixing with it.
+/// Allowances are always `... lookup main`; the catch-all is `from all unreachable`.
+pub fn linux_kill_switch_conflict(rules: &str, rule_index: u32) -> Option<String> {
+    let allow = rule_index.checked_add(LINUX_KILL_SWITCH_ALLOW)?;
+    let block = rule_index.checked_add(LINUX_KILL_SWITCH_BLOCK)?;
+    for (priority, rest) in rules.lines().filter_map(linux_rule_priority) {
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let foreign = if priority == allow {
+            !fields.ends_with(&["lookup", "main"])
+        } else if priority == block {
+            fields != ["from", "all", "unreachable"]
+        } else {
+            false
+        };
+        if foreign {
+            return Some(format!(
+                "desktop-tun: Linux policy rule conflicts with the kill-switch priorities {allow}-{block}: {priority}: {rest}; refusing to overwrite it"
+            ));
+        }
+    }
+    None
+}
+
+/// Commands that delete leftover Billow policy rules, derived from the
+/// current `ip rule show` / `ip -6 rule show` output (`None` = family not
+/// available). One `ip [-6] rule del priority P` per existing rule:
+/// * every rule at the kill-switch priorities when `remove_kill_switch`;
+/// * every rule at the TUN block priorities only when a kill-switch sentinel
+///   proves a Billow kill-switch session ended without its teardown **and**
+///   `tun_tables_empty` (the TUN table has no routes, so no device is alive).
+///
+/// An empty result means there is nothing to clean.
+pub fn plan_linux_kill_switch_cleanup(
+    rule_index: u32,
+    rules_v4: Option<&str>,
+    rules_v6: Option<&str>,
+    tun_tables_empty: bool,
+    remove_kill_switch: bool,
+) -> Vec<Command> {
+    let crashed = [rules_v4, rules_v6]
+        .into_iter()
+        .flatten()
+        .any(|rules| linux_kill_switch_present(rules, rule_index));
+    let mut priorities = Vec::new();
+    if crashed && tun_tables_empty {
+        priorities.extend(LINUX_TUN_RULE_OFFSETS.iter().filter_map(|offset| rule_index.checked_add(*offset)));
+    }
+    if remove_kill_switch {
+        priorities.extend(
+            [LINUX_KILL_SWITCH_ALLOW, LINUX_KILL_SWITCH_BLOCK]
+                .iter()
+                .filter_map(|offset| rule_index.checked_add(*offset)),
+        );
+    }
+    let mut commands = Vec::new();
+    for (ipv6, rules) in [(false, rules_v4), (true, rules_v6)] {
+        let Some(rules) = rules else { continue };
+        for (priority, _) in rules.lines().filter_map(linux_rule_priority) {
+            if priorities.contains(&priority) {
+                let family = ipv6.then_some("-6");
+                let priority = priority.to_string();
+                commands.push(Command::new(
+                    "ip",
+                    family.into_iter().chain(["rule", "del", "priority", priority.as_str()]),
+                ));
+            }
+        }
+    }
+    commands
+}
+
+/// `ip rule add` of an identical existing rule; the rule is adopted.
+pub fn linux_rule_exists(error: &str) -> bool {
+    error.contains("File exists")
+}
+
+/// Outcome of installing a kill-switch plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KillSwitchInstall {
+    /// `up` commands this call added (the rest were already present).
+    pub added: Vec<Command>,
+    /// True when the IPv6 family is unavailable and its rules were skipped.
+    pub ipv6_skipped: bool,
+}
+
+/// Run a kill-switch plan. Identical existing rules are adopted (a restart
+/// after a crash keeps blocking); an unavailable IPv6 family is skipped; any
+/// other failure removes only the rules this call added and returns the error.
+pub fn install_linux_kill_switch(
+    plan: &RoutePlan,
+    runner: &mut dyn FnMut(&Command) -> Result<(), String>,
+    family_unavailable: &dyn Fn(&str) -> bool,
+) -> Result<KillSwitchInstall, String> {
+    let mut result = KillSwitchInstall::default();
+    for command in &plan.up {
+        let ipv6 = command.args.first().is_some_and(|arg| arg == "-6");
+        if ipv6 && result.ipv6_skipped {
+            continue;
+        }
+        match runner(command) {
+            Ok(()) => result.added.push(command.clone()),
+            Err(error) if linux_rule_exists(&error) => {}
+            Err(error) if ipv6 && family_unavailable(&error) => result.ipv6_skipped = true,
+            Err(error) => {
+                for added in result.added.iter().rev() {
+                    let inverse = inverse_rule(added);
+                    if let Err(error) = runner(&inverse) {
+                        tracing::debug!(command = %inverse.render(), %error, "kill switch rollback command failed");
+                    }
+                }
+                return Err(format!("desktop-tun: kill switch: {}: {error}", command.render()));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// `ip [-6] rule add ...` -> `ip [-6] rule del ...` with the same selectors.
+pub(crate) fn inverse_rule(command: &Command) -> Command {
+    let mut args = command.args.clone();
+    if let Some(action) = args.iter().position(|arg| arg == "rule").map(|index| index + 1) {
+        if args.get(action).is_some_and(|arg| arg == "add") {
+            args[action] = "del".to_string();
+        }
+    }
+    Command::new(command.program.clone(), args)
+}
+
 fn plan_routes_windows(
     plan: &mut RoutePlan,
     down: &mut Vec<Command>,
@@ -1474,5 +1749,187 @@ mod tests {
             })
         );
         assert_eq!(parse_macos_default("garbage"), None);
+    }
+
+    fn kill_switch_tun() -> TunConfig {
+        TunConfig { kill_switch: true, iproute2_rule_index: 9000, ..base() }
+    }
+
+    #[test]
+    fn kill_switch_defaults_off_and_leaves_the_tun_plan_unchanged() {
+        let tun = TunConfig::default();
+        assert!(!tun.kill_switch && !tun.kill_switch_allow_lan);
+        assert_eq!(tun.kill_switch_status(), None);
+        let off = plan(Platform::Linux, "billow0", &base(), &addresses(), Some(&route()), 1500).unwrap();
+        let on = plan(Platform::Linux, "billow0", &kill_switch_tun(), &addresses(), Some(&route()), 1500).unwrap();
+        assert_eq!(off, on, "the kill switch is a separate plan; the TUN block is identical");
+    }
+
+    #[test]
+    fn linux_kill_switch_allows_marked_tun_loopback_and_blocks_the_rest() {
+        let tun = kill_switch_tun();
+        let ks = plan_linux_kill_switch(&tun, "billow0", Some("eth0"), 6666).unwrap();
+        let up = rendered(&ks.up);
+        assert_eq!(
+            up,
+            [
+                "ip rule add priority 9011 oif eth0 lookup main",
+                "ip rule add priority 9011 fwmark 6666 lookup main",
+                "ip rule add priority 9011 iif billow0 lookup main",
+                "ip rule add priority 9011 to 127.0.0.0/8 lookup main",
+                "ip rule add priority 9012 unreachable",
+                "ip -6 rule add priority 9011 oif eth0 lookup main",
+                "ip -6 rule add priority 9011 fwmark 6666 lookup main",
+                "ip -6 rule add priority 9011 iif billow0 lookup main",
+                "ip -6 rule add priority 9011 to ::1/128 lookup main",
+                "ip -6 rule add priority 9012 unreachable",
+            ]
+        );
+        assert!(ks.address.is_empty());
+        // The teardown is the exact inverse, in reverse order.
+        let down = rendered(&ks.down);
+        assert_eq!(up.iter().rev().map(|line| line.replace(" rule add ", " rule del ")).collect::<Vec<_>>(), down);
+        // It sits after the TUN block, outside the TUN conflict offsets.
+        assert!(LINUX_KILL_SWITCH_ALLOW > LINUX_RULE_END && LINUX_KILL_SWITCH_BLOCK > LINUX_KILL_SWITCH_ALLOW);
+        let tun_plan = plan(Platform::Linux, "billow0", &tun, &addresses(), Some(&route()), 1500).unwrap();
+        let tun_rules = rendered(&tun_plan.up);
+        assert!(tun_rules.iter().all(|line| !line.contains("priority 9011") && !line.contains("priority 9012")));
+    }
+
+    #[test]
+    fn linux_kill_switch_optional_lan_excludes_and_no_mark() {
+        let mut tun = kill_switch_tun();
+        tun.kill_switch_allow_lan = true;
+        tun.route_exclude_address = vec!["203.0.113.0/24".into(), "2001:db8::/32".into()];
+        tun.inet4_route_exclude_address = vec!["192.168.0.0/16".into()];
+        let ks = plan_linux_kill_switch(&tun, "tun7", None, 0).unwrap();
+        let up = rendered(&ks.up);
+        assert!(!up.iter().any(|line| line.contains("fwmark") || line.contains(" oif ")), "{up:?}");
+        for expected in [
+            "ip rule add priority 9011 to 203.0.113.0/24 lookup main",
+            "ip rule add priority 9011 to 10.0.0.0/8 lookup main",
+            "ip rule add priority 9011 to 172.16.0.0/12 lookup main",
+            "ip rule add priority 9011 to 169.254.0.0/16 lookup main",
+            "ip -6 rule add priority 9011 to 2001:db8::/32 lookup main",
+            "ip -6 rule add priority 9011 to fc00::/7 lookup main",
+            "ip -6 rule add priority 9011 to fe80::/10 lookup main",
+        ] {
+            assert!(up.contains(&expected.to_string()), "{expected} missing: {up:?}");
+        }
+        // An exclusion that is also a LAN range is listed once.
+        assert_eq!(up.iter().filter(|line| line.contains("to 192.168.0.0/16 ")).count(), 1);
+        assert!(!up.iter().any(|line| line.starts_with("ip rule") && line.contains("2001:db8")));
+        tun.kill_switch_allow_lan = false;
+        let strict = rendered(&plan_linux_kill_switch(&tun, "tun7", None, 0).unwrap().up);
+        assert!(!strict.iter().any(|line| line.contains("10.0.0.0/8") || line.contains("fc00::/7")), "{strict:?}");
+        let overflow = TunConfig { iproute2_rule_index: u32::MAX - 11, ..tun };
+        assert!(plan_linux_kill_switch(&overflow, "tun7", None, 0).is_err());
+        assert!(plan_linux_kill_switch(&kill_switch_tun(), " ", None, 0).is_err());
+    }
+
+    #[test]
+    fn linux_kill_switch_follows_a_roaming_interface() {
+        let tun = kill_switch_tun();
+        let (add, del) = plan_linux_kill_switch_oif(&tun, Some("eth0"), "wlan0").unwrap();
+        assert_eq!(
+            rendered(&add),
+            ["ip rule add priority 9011 oif wlan0 lookup main", "ip -6 rule add priority 9011 oif wlan0 lookup main"]
+        );
+        let original = plan_linux_kill_switch(&tun, "billow0", Some("eth0"), 0).unwrap();
+        assert!(del.iter().all(|command| original.down.contains(command)), "the old removal matches the armed rule");
+        assert!(plan_linux_kill_switch_oif(&tun, Some("wlan0"), "wlan0").is_none());
+        let (_, none) = plan_linux_kill_switch_oif(&tun, None, "wlan0").unwrap();
+        assert!(none.is_empty());
+    }
+
+    const CRASHED_V4: &str = "0:\tfrom all lookup local\n9000:\tfrom all to 198.18.0.0/30 lookup 2022\n9001:\tnot from all dport 53 lookup main suppress_prefixlength 0\n9001:\tfrom all iif billow0 goto 9010\n9002:\tnot from all iif lo lookup 2022\n9010:\tfrom all nop\n9011:\tfrom all oif eth0 lookup main\n9011:\tfrom all to 127.0.0.0/8 lookup main\n9012:\tfrom all unreachable\n32766:\tfrom all lookup main\n";
+
+    #[test]
+    fn linux_kill_switch_cleanup_plans() {
+        let del = |commands: Vec<Command>| rendered(&commands);
+        // Recover network: kill-switch rules plus the crashed TUN block.
+        let all = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), Some("9012:\tfrom all unreachable\n"), true, true));
+        assert_eq!(all.iter().filter(|line| line.starts_with("ip rule del priority 9000")).count(), 1);
+        assert_eq!(all.iter().filter(|line| line.starts_with("ip rule del priority 9001")).count(), 2);
+        assert_eq!(all.iter().filter(|line| line.starts_with("ip rule del priority 9011")).count(), 2);
+        assert!(all.contains(&"ip rule del priority 9012".to_string()));
+        assert!(all.contains(&"ip -6 rule del priority 9012".to_string()));
+        assert!(!all.iter().any(|line| line.contains("priority 0") || line.contains("32766")));
+        assert_eq!(all.len(), 9);
+        // TUN start: keep blocking, only drop the stale TUN block.
+        let start = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, true, false));
+        assert_eq!(start.len(), 5);
+        assert!(start.iter().all(|line| !line.contains("9011") && !line.contains("9012")));
+        // A live TUN (routes in its table) keeps its block.
+        let live = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, false, true));
+        assert_eq!(live, ["ip rule del priority 9011", "ip rule del priority 9011", "ip rule del priority 9012"]);
+        // Without the kill-switch sentinel the TUN block is never touched.
+        let plain = "9000:\tfrom all to 198.18.0.0/30 lookup 2022\n9010:\tfrom all nop\n";
+        assert!(plan_linux_kill_switch_cleanup(9000, Some(plain), None, true, true).is_empty());
+        // Nothing left: nothing to do (idempotent).
+        assert!(plan_linux_kill_switch_cleanup(9000, Some("0:\tfrom all lookup local\n"), Some(""), true, true).is_empty());
+        assert!(linux_kill_switch_present(CRASHED_V4, 9000));
+        assert!(!linux_kill_switch_present(CRASHED_V4, 9100));
+    }
+
+    #[test]
+    fn linux_kill_switch_conflicts_are_named() {
+        assert!(linux_kill_switch_conflict(CRASHED_V4, 9000).is_none());
+        assert!(linux_kill_switch_conflict("9011:\tfrom all lookup 100\n", 9000).is_some());
+        assert!(linux_kill_switch_conflict("9012:\tfrom 10.0.0.0/8 unreachable\n", 9000).is_some());
+        assert!(linux_kill_switch_conflict("9013:\tfrom all lookup 100\n", 9000).is_none());
+    }
+
+    #[test]
+    fn linux_kill_switch_install_adopts_skips_and_rolls_back() {
+        let tun = kill_switch_tun();
+        let ks = plan_linux_kill_switch(&tun, "billow0", Some("eth0"), 0).unwrap();
+        // A restart after a crash: identical rules exist and are adopted.
+        let mut ran = Vec::new();
+        let result = install_linux_kill_switch(
+            &ks,
+            &mut |command| {
+                ran.push(command.render());
+                if command.render().contains("unreachable") { Err("RTNETLINK answers: File exists".into()) } else { Ok(()) }
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(ran.len(), ks.up.len());
+        assert_eq!(result.added.len(), ks.up.len() - 2);
+        assert!(!result.ipv6_skipped);
+        // An IPv4-only host: the IPv6 family is skipped after the first error.
+        let mut ran = Vec::new();
+        let result = install_linux_kill_switch(
+            &ks,
+            &mut |command| {
+                ran.push(command.render());
+                if command.args[0] == "-6" { Err("RTNETLINK answers: Address family not supported by protocol".into()) } else { Ok(()) }
+            },
+            &|error| error.contains("Address family"),
+        )
+        .unwrap();
+        assert!(result.ipv6_skipped);
+        assert_eq!(ran.iter().filter(|line| line.contains(" -6 ")).count(), 1);
+        // Any other failure removes only what this call added.
+        let mut ran = Vec::new();
+        let error = install_linux_kill_switch(
+            &ks,
+            &mut |command| {
+                ran.push(command.render());
+                if command.render() == "ip rule add priority 9011 to 127.0.0.0/8 lookup main" {
+                    Err("RTNETLINK answers: Operation not permitted".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &|_| false,
+        )
+        .unwrap_err();
+        assert!(error.contains("kill switch") && error.contains("Operation not permitted"), "{error}");
+        assert_eq!(
+            ran[ran.len() - 2..],
+            ["ip rule del priority 9011 iif billow0 lookup main", "ip rule del priority 9011 oif eth0 lookup main"]
+        );
     }
 }

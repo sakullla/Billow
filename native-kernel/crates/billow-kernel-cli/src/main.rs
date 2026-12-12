@@ -73,7 +73,46 @@ struct Args {
     tun: bool,
 }
 
+/// `billow-kernel cleanup-kill-switch [--config FILE] [--rule-index N] [--table-index N]`
+///
+/// Removes leftover Linux `tun.kill-switch` policy rules (and the TUN policy
+/// block of a kill-switch session that ended without its teardown). Uses the
+/// same capability-granted binary as the TUN itself, so no pkexec/sudo is
+/// involved. Idempotent: nothing to remove still exits successfully. Run it
+/// with the kernel stopped.
+#[derive(Debug, Parser)]
+#[command(name = "billow-kernel cleanup-kill-switch")]
+struct CleanupKillSwitchArgs {
+    /// Profile whose `tun.iproute2-rule-index`/`iproute2-table-index` the
+    /// kill switch used. Defaults to the pinned 9000/2022.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Override `tun.iproute2-rule-index`.
+    #[arg(long)]
+    rule_index: Option<u32>,
+    /// Override `tun.iproute2-table-index`.
+    #[arg(long)]
+    table_index: Option<u32>,
+}
+
+const CLEANUP_KILL_SWITCH: &str = "cleanup-kill-switch";
+
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(CLEANUP_KILL_SWITCH)) {
+        // The subcommand name takes the program-name slot so the positional
+        // profile argument of the kernel run stays unchanged.
+        let args = CleanupKillSwitchArgs::parse_from(std::env::args_os().skip(1));
+        return match cleanup_kill_switch(&args) {
+            Ok(removed) => {
+                println!("kill-switch cleanup: removed {removed} rule(s)");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = Args::parse();
     match real_main(args) {
         Ok(code) => code,
@@ -228,6 +267,27 @@ fn real_main(mut args: Args) -> Result<ExitCode, String> {
         identity.uuid, stats.accepted, stats.active, stats.completed, stats.rejected, stats.failed, stats.bytes_up, stats.bytes_down
     );
     Ok(if reason == "tun device lost" { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+#[cfg(feature = "desktop-tun")]
+fn cleanup_kill_switch(args: &CleanupKillSwitchArgs) -> Result<usize, String> {
+    let defaults = match &args.config {
+        Some(path) => {
+            let yaml = std::fs::read_to_string(path).map_err(|e| format!("[invalid_yaml] {}: {e}", path.display()))?;
+            billow_kernel::desktop_tun::validate_only(&yaml, &path.display().to_string())?
+        }
+        None => billow_kernel::TunConfig::default(),
+    };
+    billow_kernel::desktop_tun::cleanup_kill_switch(
+        args.rule_index.unwrap_or(defaults.iproute2_rule_index),
+        args.table_index.unwrap_or(defaults.iproute2_table_index),
+    )
+}
+
+#[cfg(not(feature = "desktop-tun"))]
+fn cleanup_kill_switch(_args: &CleanupKillSwitchArgs) -> Result<usize, String> {
+    // Without the desktop TUN no kill-switch rule can have been installed.
+    Ok(0)
 }
 
 fn standalone_profile_id(args: &Args) -> Option<String> {

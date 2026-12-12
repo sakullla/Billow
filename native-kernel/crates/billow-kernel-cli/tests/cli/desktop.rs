@@ -71,3 +71,32 @@ fn a_rejected_tun_shape_exits_non_zero_with_its_name() {
     assert!(stderr.contains("tun.stack 'invalid-test-stack'"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cleanup_kill_switch_without_leftovers_succeeds_idempotently() {
+    let yaml = format!(
+        "mixed-port: {}\ntun: {{enable: true, kill-switch: true, iproute2-rule-index: 47000, iproute2-table-index: 4700}}\nrules: ['MATCH,DIRECT']\n",
+        free_port()
+    );
+    let dir = config_dir("cleanup", &yaml);
+    let runs: [&[&str]; 2] = [&["--rule-index", "47000", "--table-index", "4700"], &[]];
+    for extra in runs {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_billow-kernel"));
+        command.arg("cleanup-kill-switch").args(extra);
+        if extra.is_empty() {
+            command.arg("--config").arg(dir.join("config.yaml"));
+        }
+        let output = command.output().expect("run the CLI");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stdout={stdout} stderr={stderr}");
+        assert!(stdout.contains("kill-switch cleanup: removed 0 rule(s)"), "{stdout}");
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_billow-kernel"))
+        .args(["cleanup-kill-switch", "--config"])
+        .arg(dir.join("missing.yaml"))
+        .output()
+        .expect("run the CLI");
+    assert!(!output.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

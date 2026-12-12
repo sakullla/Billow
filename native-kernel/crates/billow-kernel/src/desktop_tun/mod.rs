@@ -75,6 +75,8 @@ pub struct DesktopTun {
     pump: Mutex<Option<Pump>>,
     teardown: Vec<Command>,
     strict_ipv6: Mutex<Option<Arc<LinuxStrictIpv6Rule>>>,
+    /// Linux `tun.kill-switch` rules owned by this device lifetime.
+    kill_switch: Mutex<Option<LinuxKillSwitch>>,
     /// Physical interface this process bound kernel-originated sockets to.
     bound_interface: Option<String>,
     /// Set when the device/pump ended on its own (revoked permission, driver
@@ -151,7 +153,23 @@ impl DesktopTun {
         }
         let addresses = route_plan::DeviceAddresses::from_config(config);
         let mut strict_ipv6 = None;
+        let kill_switch_on = platform == Platform::Linux && tun.kill_switch_active();
+        if tun.kill_switch && !kill_switch_on {
+            tracing::warn!(
+                status = tun.kill_switch_status().unwrap_or("unsupported"),
+                "desktop-tun: tun.kill-switch is not enforced on this host/configuration"
+            );
+        }
         if platform == Platform::Linux && tun.auto_route {
+            if kill_switch_on {
+                // A kill-switch session that ended without its teardown left
+                // its TUN block behind; drop that block (the kill-switch rules
+                // keep blocking) so this start does not see a conflict.
+                let removed = cleanup_linux_rules(tun.iproute2_rule_index, tun.iproute2_table_index, false, &mut |command| run_capture(command))?;
+                if removed > 0 {
+                    tracing::warn!(removed, "desktop-tun: removed policy rules left by a previous kill-switch session");
+                }
+            }
             check_linux_precheck(tun, !addresses.v6.is_empty(), retained_rule)?;
             if let Some(priority) = addresses.linux_ipv6_guard(tun) {
                 strict_ipv6 = LinuxStrictIpv6Rule::acquire(priority, retained_rule)?;
@@ -186,6 +204,12 @@ impl DesktopTun {
             ipv4_broadcast: addresses.ipv4_broadcast(),
             ..options.tunnel
         };
+        let kill_switch_plan = if kill_switch_on {
+            let mark = u32::try_from(config.routing_mark).unwrap_or(0);
+            Some(route_plan::plan_linux_kill_switch(tun, device.name(), bound_interface.as_deref(), mark)?)
+        } else {
+            None
+        };
         let tunnel = match start_tunnel(tunnel_options) {
             Ok(tunnel) => Arc::new(tunnel),
             Err(error) => {
@@ -201,7 +225,24 @@ impl DesktopTun {
                 return Err(error);
             }
         };
+        // The kill switch goes in before the TUN routes: during start-up
+        // unrouted traffic is blocked rather than leaked.
+        let kill_switch = match kill_switch_plan {
+            Some(plan) => match LinuxKillSwitch::install(tun, plan, bound_interface.clone()) {
+                Ok(kill_switch) => Some(kill_switch),
+                Err(error) => {
+                    pump.stop();
+                    tunnel.stop();
+                    crate::outbound::set_default_interface(None);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
         if let Err(error) = apply_plan(&plan, &mut |command| run_command(command)) {
+            if let Some(kill_switch) = &kill_switch {
+                kill_switch.rollback_added();
+            }
             pump.stop();
             tunnel.stop();
             crate::outbound::set_default_interface(None);
@@ -219,6 +260,7 @@ impl DesktopTun {
             pump: Mutex::new(Some(pump)),
             teardown: plan.down,
             strict_ipv6: Mutex::new(strict_ipv6),
+            kill_switch: Mutex::new(kill_switch),
             bound_interface,
             lost: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
@@ -243,6 +285,14 @@ impl DesktopTun {
     pub(crate) fn refresh_auto_interface(&mut self, interface: &str) {
         self.bound_interface = Some(interface.to_owned());
         crate::outbound::set_default_interface(self.bound_interface.clone());
+        if let Some(kill_switch) = self.kill_switch.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            kill_switch.retarget(interface);
+        }
+    }
+
+    /// True while this device holds Linux kill-switch rules.
+    pub fn kill_switch_armed(&self) -> bool {
+        self.kill_switch.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     pub fn identity(&self) -> Option<Identity> {
@@ -303,6 +353,15 @@ impl DesktopTun {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        // Decide before the teardown: a device/pump that already ended on its
+        // own is a loss, not a user stop, and keeps the kill switch blocking.
+        let lost = self.lost.load(Ordering::SeqCst)
+            || self
+                .pump
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|pump| !pump.running());
         for command in &self.teardown {
             if let Err(error) = run_command(command) {
                 tracing::debug!(command = %command.render(), %error, "desktop TUN teardown command failed");
@@ -321,6 +380,16 @@ impl DesktopTun {
             crate::outbound::set_default_interface(None);
         }
         self.strict_ipv6.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(kill_switch) = self.kill_switch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if lost {
+                tracing::warn!(
+                    device = self.device.name(),
+                    "desktop TUN lost with the kill switch on; traffic stays blocked until the kernel restarts or `billow-kernel cleanup-kill-switch` runs"
+                );
+            } else {
+                kill_switch.remove();
+            }
+        }
         tracing::info!(device = self.device.name(), "desktop TUN stopped");
     }
 }
@@ -516,6 +585,232 @@ impl Drop for LinuxStrictIpv6Rule {
     }
 }
 
+/// Linux kill-switch rules held by one device lifetime
+/// ([`route_plan::plan_linux_kill_switch`]). Dropping it does nothing: a hard
+/// crash must leave the rules in place, so removal is always explicit.
+pub(crate) struct LinuxKillSwitch {
+    rule_index: u32,
+    /// Removal commands for every rule this lifetime relies on.
+    down: Vec<Command>,
+    /// Rules this start added (adopted leftovers are not rolled back).
+    added: Vec<Command>,
+    ipv6_skipped: bool,
+    physical: Option<String>,
+}
+
+impl LinuxKillSwitch {
+    fn install(tun: &TunConfig, plan: RoutePlan, physical: Option<String>) -> Result<Self, String> {
+        let installed = route_plan::install_linux_kill_switch(
+            &plan,
+            &mut |command| run_command(command),
+            &LinuxStrictIpv6Rule::family_unavailable,
+        )?;
+        let down = plan
+            .down
+            .into_iter()
+            .filter(|command| !(installed.ipv6_skipped && command.args.first().is_some_and(|arg| arg == "-6")))
+            .collect();
+        tracing::info!(
+            added = installed.added.len(),
+            ipv6 = !installed.ipv6_skipped,
+            "desktop-tun: Linux kill switch armed"
+        );
+        Ok(LinuxKillSwitch {
+            rule_index: tun.iproute2_rule_index,
+            down,
+            added: installed.added,
+            ipv6_skipped: installed.ipv6_skipped,
+            physical,
+        })
+    }
+
+    /// Undo a failed start: remove only the rules this start added.
+    fn rollback_added(&self) {
+        for command in self.added.iter().rev() {
+            let inverse = route_plan::inverse_rule(command);
+            if let Err(error) = run_command(&inverse) {
+                tracing::debug!(command = %inverse.render(), %error, "kill switch rollback command failed");
+            }
+        }
+    }
+
+    /// Follow a roaming physical interface: allow the new `oif` before the
+    /// old one is removed.
+    fn retarget(&mut self, interface: &str) {
+        let tun = TunConfig { iproute2_rule_index: self.rule_index, ..TunConfig::default() };
+        let Some((add, del)) = route_plan::plan_linux_kill_switch_oif(&tun, self.physical.as_deref(), interface) else {
+            return;
+        };
+        let ipv6_skipped = self.ipv6_skipped;
+        let keep = |command: &Command| !(ipv6_skipped && command.args.first().is_some_and(|arg| arg == "-6"));
+        let mut new_down = Vec::new();
+        for command in add.iter().filter(|command| keep(command)) {
+            match run_command(command) {
+                Ok(()) => {}
+                Err(error) if route_plan::linux_rule_exists(&error) => {}
+                Err(error) => {
+                    tracing::warn!(command = %command.render(), %error, "desktop-tun: kill switch could not allow the new interface");
+                    return;
+                }
+            }
+            new_down.push(route_plan::inverse_rule(command));
+        }
+        for command in del.iter().filter(|command| keep(command)) {
+            if let Err(error) = run_command(command) {
+                tracing::debug!(command = %command.render(), %error, "kill switch old interface rule removal failed");
+            }
+            self.down.retain(|existing| existing != command);
+        }
+        self.down.extend(new_down);
+        self.physical = Some(interface.to_owned());
+    }
+
+    /// User stop: remove every kill-switch rule.
+    fn remove(self) {
+        for command in &self.down {
+            if let Err(error) = run_command(command) {
+                tracing::debug!(command = %command.render(), %error, "kill switch teardown command failed");
+            }
+        }
+        tracing::info!("desktop-tun: Linux kill switch disarmed");
+    }
+}
+
+/// Delete leftover Billow policy rules (see
+/// [`route_plan::plan_linux_kill_switch_cleanup`]). With
+/// `remove_kill_switch == false` (TUN start) the kill-switch rules stay and a
+/// foreign rule at their priorities is a named conflict. Returns the number
+/// of rules removed.
+fn cleanup_linux_rules(
+    rule_index: u32,
+    table_index: u32,
+    remove_kill_switch: bool,
+    runner: &mut dyn FnMut(&Command) -> Result<String, String>,
+) -> Result<usize, String> {
+    cleanup_linux_rules_with(rule_index, table_index, remove_kill_switch, runner, &LinuxStrictIpv6Rule::family_unavailable)
+}
+
+fn cleanup_linux_rules_with(
+    rule_index: u32,
+    table_index: u32,
+    remove_kill_switch: bool,
+    runner: &mut dyn FnMut(&Command) -> Result<String, String>,
+    family_unavailable: &dyn Fn(&str) -> bool,
+) -> Result<usize, String> {
+    let named = |command: &Command, error: String| format!("desktop-tun: kill switch cleanup: {}: {error}", command.render());
+    let show4 = Command::new("ip", ["rule", "show"]);
+    let rules_v4 = runner(&show4).map_err(|error| named(&show4, error))?;
+    let show6 = Command::new("ip", ["-6", "rule", "show"]);
+    let rules_v6 = match runner(&show6) {
+        Ok(rules) => Some(rules),
+        Err(error) if family_unavailable(&error) => None,
+        Err(error) => return Err(named(&show6, error)),
+    };
+    if !remove_kill_switch {
+        for rules in [Some(rules_v4.as_str()), rules_v6.as_deref()].into_iter().flatten() {
+            if let Some(conflict) = route_plan::linux_kill_switch_conflict(rules, rule_index) {
+                return Err(conflict);
+            }
+        }
+    }
+    let table = table_index.to_string();
+    let mut table_empty = |ipv6: bool| {
+        let family = ipv6.then_some("-6");
+        let command = Command::new("ip", family.into_iter().chain(["route", "show", "table", table.as_str()]));
+        match runner(&command) {
+            Ok(routes) => routes.trim().is_empty(),
+            Err(error) => route_plan::linux_missing_table("", &error) || (ipv6 && family_unavailable(&error)),
+        }
+    };
+    let tables_empty = table_empty(false) && (rules_v6.is_none() || table_empty(true));
+    let commands = route_plan::plan_linux_kill_switch_cleanup(
+        rule_index,
+        Some(&rules_v4),
+        rules_v6.as_deref(),
+        tables_empty,
+        remove_kill_switch,
+    );
+    let mut removed = 0;
+    let mut failure = None;
+    for command in &commands {
+        match runner(command) {
+            Ok(_) => removed += 1,
+            // Already gone (a concurrent cleanup): the goal is met.
+            Err(error) if error.contains("No such file or directory") => {}
+            Err(error) => {
+                failure.get_or_insert_with(|| named(command, error));
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(removed),
+    }
+}
+
+/// `billow-kernel cleanup-kill-switch`: remove every Linux kill-switch rule
+/// for `rule_index` and, when they prove a kill-switch session ended without
+/// teardown and no TUN routes are left in `table_index`, that session's TUN
+/// policy rules. Idempotent: nothing to remove returns `Ok(0)`. Other
+/// platforms have no kill-switch rules and also return `Ok(0)`.
+pub fn cleanup_kill_switch(rule_index: u32, table_index: u32) -> Result<usize, String> {
+    if Platform::current() != Some(Platform::Linux) {
+        return Ok(0);
+    }
+    raise_ambient_net_admin();
+    cleanup_linux_rules(rule_index, table_index, true, &mut |command| run_capture(command))
+}
+
+/// The cleanup runs `ip` as a child. A kernel binary granted `cap_net_admin`
+/// through file capabilities (no root, no pkexec) passes it on only as an
+/// ambient capability; best effort, a failure leaves the `ip` error visible.
+#[cfg(target_os = "linux")]
+fn raise_ambient_net_admin() {
+    const CAP_NET_ADMIN: u32 = 12;
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let mut header = Header { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let mut data = [Data::default(); 2];
+    let bit = 1u32 << CAP_NET_ADMIN;
+    // SAFETY: capget/capset read/write exactly the v3 header and two data
+    // words declared above; prctl takes plain integers.
+    unsafe {
+        if libc::syscall(libc::SYS_capget, &mut header as *mut Header, data.as_mut_ptr()) != 0 {
+            return;
+        }
+        if data[0].permitted & bit == 0 {
+            return;
+        }
+        if data[0].inheritable & bit == 0 {
+            data[0].inheritable |= bit;
+            if libc::syscall(libc::SYS_capset, &mut header as *mut Header, data.as_ptr()) != 0 {
+                return;
+            }
+        }
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong,
+            CAP_NET_ADMIN as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_ambient_net_admin() {}
+
 struct PrecheckCapture {
     success: bool,
     stdout: String,
@@ -690,4 +985,75 @@ fn command_output(program: &str, args: &[&str]) -> Option<String> {
 pub fn validate_only(config_yaml: &str, path: &str) -> Result<TunConfig, String> {
     let loaded = load_profile_config(config_yaml, path).map_err(|error| error.to_string())?;
     Ok(loaded.config.tun)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRASHED: &str = "0:\tfrom all lookup local\n9000:\tfrom all to 198.18.0.0/30 lookup 2022\n9010:\tfrom all nop\n9011:\tfrom all oif eth0 lookup main\n9012:\tfrom all unreachable\n32766:\tfrom all lookup main\n";
+
+    /// A fake `ip` whose rule table shrinks as `rule del priority P` runs.
+    fn fake_ip(v4: &str, v6: Option<&str>, routes: &str) -> impl FnMut(&Command) -> Result<String, String> {
+        let mut v4: Vec<String> = v4.lines().map(str::to_owned).collect();
+        let mut v6: Option<Vec<String>> = v6.map(|rules| rules.lines().map(str::to_owned).collect());
+        let routes = routes.to_owned();
+        move |command| {
+            let args: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            let (rules, rest) = match args.as_slice() {
+                ["-6", rest @ ..] => (v6.as_mut().ok_or("RTNETLINK answers: Address family not supported by protocol")?, rest),
+                rest => (&mut v4, rest),
+            };
+            match rest {
+                ["rule", "show"] => Ok(rules.join("\n")),
+                ["route", "show", "table", _] => Ok(routes.clone()),
+                ["rule", "del", "priority", priority] => {
+                    let prefix = format!("{priority}:");
+                    let index = rules.iter().position(|line| line.starts_with(&prefix))
+                        .ok_or("RTNETLINK answers: No such file or directory")?;
+                    rules.remove(index);
+                    Ok(String::new())
+                }
+                other => Err(format!("unexpected {other:?}")),
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_removes_the_kill_switch_and_a_crashed_tun_block_idempotently() {
+        let unavailable = |error: &str| error.contains("Address family");
+        let mut ip = fake_ip(CRASHED, Some("9012:\tfrom all unreachable"), "");
+        assert_eq!(cleanup_linux_rules_with(9000, 2022, true, &mut ip, &unavailable), Ok(5));
+        assert_eq!(cleanup_linux_rules_with(9000, 2022, true, &mut ip, &unavailable), Ok(0));
+        // No IPv6 family and no leftovers: still a success.
+        let mut clean = fake_ip("0:\tfrom all lookup local", None, "");
+        assert_eq!(cleanup_linux_rules_with(9000, 2022, true, &mut clean, &unavailable), Ok(0));
+    }
+
+    #[test]
+    fn tun_start_keeps_the_kill_switch_and_refuses_foreign_rules() {
+        let unavailable = |_: &str| false;
+        let mut ip = fake_ip(CRASHED, Some(""), "");
+        assert_eq!(cleanup_linux_rules_with(9000, 2022, false, &mut ip, &unavailable), Ok(2));
+        let left = ip(&Command::new("ip", ["rule", "show"])).unwrap();
+        assert!(left.contains("9011:") && left.contains("9012:") && !left.contains("9000:"), "{left}");
+        // Live TUN routes: the TUN block is not touched.
+        let mut live = fake_ip(CRASHED, Some(""), "default dev billow0 scope link");
+        assert_eq!(cleanup_linux_rules_with(9000, 2022, false, &mut live, &unavailable), Ok(0));
+        let mut foreign = fake_ip("9012:\tfrom 10.0.0.0/8 lookup 7", Some(""), "");
+        let error = cleanup_linux_rules_with(9000, 2022, false, &mut foreign, &unavailable).unwrap_err();
+        assert!(error.contains("kill-switch priorities"), "{error}");
+        let mut denied = |command: &Command| -> Result<String, String> {
+            if command.args.iter().any(|arg| arg == "del") { Err("RTNETLINK answers: Operation not permitted".into()) } else { fake_ip(CRASHED, Some(""), "")(command) }
+        };
+        let error = cleanup_linux_rules_with(9000, 2022, true, &mut denied, &unavailable).unwrap_err();
+        assert!(error.contains("Operation not permitted"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_is_a_no_op_off_linux() {
+        if Platform::current() != Some(Platform::Linux) {
+            assert_eq!(cleanup_kill_switch(9000, 2022), Ok(0));
+        }
+    }
 }

@@ -1085,6 +1085,13 @@ pub struct TunConfig {
     pub inet6_route_address: Vec<String>,
     pub inet4_route_exclude_address: Vec<String>,
     pub inet6_route_exclude_address: Vec<String>,
+    /// Billow extension `kill-switch`: block traffic that would leave outside
+    /// the TUN, also after a hard crash. Linux desktop TUN only; other
+    /// platforms ignore it (see [`TunConfig::kill_switch_supported`]).
+    pub kill_switch: bool,
+    /// Billow extension `kill-switch-allow-lan`: keep private, link-local and
+    /// multicast destinations reachable while the kill switch blocks.
+    pub kill_switch_allow_lan: bool,
 }
 
 /// Pinned `tun.dns-mode`.
@@ -1138,11 +1145,38 @@ impl Default for TunConfig {
             inet6_route_address: Vec::new(),
             inet4_route_exclude_address: Vec::new(),
             inet6_route_exclude_address: Vec::new(),
+            kill_switch: false,
+            kill_switch_allow_lan: false,
         }
     }
 }
 
 impl TunConfig {
+    /// Whether this build enforces `tun.kill-switch` (Linux desktop TUN).
+    pub fn kill_switch_supported() -> bool {
+        cfg!(all(target_os = "linux", feature = "desktop-tun"))
+    }
+
+    /// Capability report for `tun.kill-switch`: `None` when it is off,
+    /// otherwise `linux-policy-routing`, `requires-auto-route` or `unsupported`.
+    pub fn kill_switch_status(&self) -> Option<&'static str> {
+        if !self.kill_switch {
+            return None;
+        }
+        Some(if !Self::kill_switch_supported() {
+            "unsupported"
+        } else if !self.auto_route {
+            "requires-auto-route"
+        } else {
+            "linux-policy-routing"
+        })
+    }
+
+    /// True when the desktop TUN installs the kill-switch rules.
+    pub fn kill_switch_active(&self) -> bool {
+        self.enable && self.kill_switch_status() == Some("linux-policy-routing")
+    }
+
     /// The MTU the userspace stack advertises. Pinned sing-tun uses 9000 when
     /// `tun.mtu` is absent (the iOS/Android entries keep their own defaults).
     pub fn effective_mtu(&self) -> usize {
@@ -1488,8 +1522,13 @@ impl Config {
         if !self.extra_inbounds.is_empty() { listeners.push("configured-inbounds"); }
         if listeners.is_empty() { listeners.push("proxy-listeners=off"); }
         let listeners = listeners.join(",");
+        // Only an enabled kill switch is reported, so the default summary is unchanged.
+        let kill_switch = match (self.tun.enable, self.tun.kill_switch_status()) {
+            (true, Some(status)) => format!("; kill-switch={status}"),
+            _ => String::new(),
+        };
         format!(
-            "{listeners}; rules=inline({} entries); rule-providers={}; proxy-providers={}; proxy-groups={}; sub-rules={}; outbounds=DIRECT,REJECT; protocols={protocols}; hosts={}; {dns}",
+            "{listeners}; rules=inline({} entries); rule-providers={}; proxy-providers={}; proxy-groups={}; sub-rules={}; outbounds=DIRECT,REJECT; protocols={protocols}; hosts={}; {dns}{kill_switch}",
             self.rules.len(),
             self.rule_providers.len(),
             self.proxy_providers.len(),
@@ -1582,7 +1621,22 @@ fn parse_tun(
                 .to_string(),
         );
     }
+    push_kill_switch_warning(&tun, warnings);
     Ok(tun)
+}
+
+/// `tun.kill-switch` is honoured only by the Linux desktop TUN with
+/// auto-route; elsewhere it is accepted, ignored and reported.
+fn push_kill_switch_warning(tun: &TunConfig, warnings: &mut Vec<String>) {
+    match tun.kill_switch_status() {
+        Some("unsupported") => warnings.push(
+            "tun.kill-switch is only implemented for the Linux desktop TUN; it is ignored on this platform".to_string(),
+        ),
+        Some("requires-auto-route") => warnings.push(
+            "tun.kill-switch requires tun.auto-route; it is ignored".to_string(),
+        ),
+        _ => {}
+    }
 }
 
 /// Controller JSON uses nullable pointer fields, except enable, which is a
@@ -1669,6 +1723,8 @@ fn apply_tun_fields(
             "auto-route" => tun.auto_route = parse_bool(item, path, &label)?,
             "auto-detect-interface" => tun.auto_detect_interface = parse_bool(item, path, &label)?,
             "strict-route" => tun.strict_route = parse_bool(item, path, &label)?,
+            "kill-switch" => tun.kill_switch = parse_bool(item, path, &label)?,
+            "kill-switch-allow-lan" => tun.kill_switch_allow_lan = parse_bool(item, path, &label)?,
             "dns-mode" => {
                 let mode = parse_string(item, path, &label)?.to_ascii_lowercase();
                 tun.dns_mode = match mode.as_str() {
@@ -1736,7 +1792,7 @@ fn apply_tun_fields(
             }
             other => {
                 return Err(ConfigError::Unsupported(format!(
-                    "{path}: tun.{other} is not implemented (accepted keys: enable, device, stack, mtu, auto-route, auto-detect-interface, strict-route, dns-hijack, dns-mode, inet6-address, iproute2-table-index, iproute2-rule-index, route-address, route-exclude-address, inet4-route-address, inet6-route-address, inet4-route-exclude-address, inet6-route-exclude-address)"
+                    "{path}: tun.{other} is not implemented (accepted keys: enable, device, stack, mtu, auto-route, auto-detect-interface, strict-route, kill-switch, kill-switch-allow-lan, dns-hijack, dns-mode, inet6-address, iproute2-table-index, iproute2-rule-index, route-address, route-exclude-address, inet4-route-address, inet6-route-address, inet4-route-exclude-address, inet6-route-exclude-address)"
                 )))
             }
         }
@@ -4560,4 +4616,59 @@ pub use crate::geodata::GeoSiteDatabase;
 /// Duration helper kept here so tests share one place with defaults.
 pub fn default_handshake_timeout() -> Duration {
     Duration::from_secs(10)
+}
+
+#[cfg(test)]
+mod kill_switch_tests {
+    use super::*;
+
+    #[test]
+    fn tun_kill_switch_parses_and_defaults_off() {
+        let loaded = load_profile_config("mixed-port: 1\ntun: {enable: true}\n", "t.yaml").unwrap();
+        assert!(!loaded.config.tun.kill_switch && !loaded.config.tun.kill_switch_allow_lan);
+        assert_eq!(loaded.config.tun.kill_switch_status(), None);
+        assert!(!loaded.warnings.iter().any(|warning| warning.contains("kill-switch")));
+        assert!(!loaded.config.feature_summary().contains("kill-switch"));
+
+        let yaml = "mixed-port: 1\ntun: {enable: true, kill-switch: true, kill-switch-allow-lan: true}\n";
+        let loaded = load_profile_config(yaml, "t.yaml").unwrap();
+        let tun = &loaded.config.tun;
+        assert!(tun.kill_switch && tun.kill_switch_allow_lan);
+        let summary = loaded.config.feature_summary();
+        if TunConfig::kill_switch_supported() {
+            assert_eq!(tun.kill_switch_status(), Some("linux-policy-routing"));
+            assert!(tun.kill_switch_active());
+            assert!(summary.ends_with("; kill-switch=linux-policy-routing"), "{summary}");
+            assert!(!loaded.warnings.iter().any(|warning| warning.contains("kill-switch")));
+        } else {
+            assert_eq!(tun.kill_switch_status(), Some("unsupported"));
+            assert!(!tun.kill_switch_active());
+            assert!(summary.ends_with("; kill-switch=unsupported"), "{summary}");
+            assert!(loaded.warnings.iter().any(|warning| warning.contains("tun.kill-switch is only implemented")));
+        }
+
+        let error = load_profile_config("mixed-port: 1\ntun: {enable: true, kill-switch: maybe}\n", "t.yaml");
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn tun_kill_switch_needs_auto_route() {
+        let yaml = "mixed-port: 1\ntun: {enable: true, auto-route: false, kill-switch: true}\n";
+        let loaded = load_profile_config(yaml, "t.yaml").unwrap();
+        assert!(!loaded.config.tun.kill_switch_active());
+        if TunConfig::kill_switch_supported() {
+            assert_eq!(loaded.config.tun.kill_switch_status(), Some("requires-auto-route"));
+            assert!(loaded.warnings.iter().any(|warning| warning.contains("requires tun.auto-route")));
+        }
+    }
+
+    #[test]
+    fn tun_kill_switch_can_be_patched() {
+        let current = TunConfig { enable: true, ..TunConfig::default() };
+        let mut fields = serde_json::Map::new();
+        fields.insert("enable".into(), serde_json::Value::Bool(true));
+        fields.insert("kill-switch".into(), serde_json::Value::Bool(true));
+        let patched = patch_tun(&current, fields, &mut Vec::new()).unwrap();
+        assert!(patched.kill_switch && !patched.kill_switch_allow_lan);
+    }
 }
