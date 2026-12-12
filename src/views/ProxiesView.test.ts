@@ -1,0 +1,221 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { createDemoBackend } from '../lib/demo'
+import { createStore, STORE } from '../lib/store'
+import { closeTopLayer } from '../lib/ui/focus'
+import type { NodeGroup } from '../lib/types'
+import ProxiesView from './ProxiesView.vue'
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  cleanups.splice(0).forEach((cleanup) => cleanup())
+  document.body.innerHTML = ''
+  localStorage.clear()
+  vi.restoreAllMocks()
+})
+
+function group(name: string, now: string, nodes: [string, number | null, boolean?][]): NodeGroup {
+  return {
+    name,
+    kind: 'manual',
+    group_type: 'select',
+    now,
+    sort: 'default',
+    pinnable: false,
+    fixed: null,
+    hidden: false,
+    icon: null,
+    nodes: nodes.map(([node, delay, failed]) => ({
+      name: node,
+      node_type: 'vless',
+      tags: ['UDP'],
+      selected: node === now,
+      delay_ms: delay,
+      failed: Boolean(failed),
+    })),
+  }
+}
+
+async function mountProxies(compact = false) {
+  const store = createStore(createDemoBackend())
+  store.snapshot.value = {
+    ...store.snapshot.value,
+    connected: true,
+    kernel_running: true,
+    active_id: 'demo',
+    node_catalog: [
+      group('节点选择', '日本 01', [['香港 01', 120], ['日本 01', 450], ['美国 01', 900], ['新加坡 01', null, true], ['德国 01', null]]),
+      group('流媒体', '香港 01', [['香港 01', 120], ['日本 01', 450]]),
+      group('OpenAI', '美国 01', [['美国 01', 900]]),
+    ],
+  }
+  const wrapper = mount(ProxiesView, {
+    attachTo: document.body,
+    props: { compact },
+    global: { provide: { [STORE]: store } },
+  })
+  cleanups.push(() => {
+    wrapper.unmount()
+    store.stop()
+  })
+  await flushPromises()
+  return { wrapper, store }
+}
+
+describe('ProxiesView native layout', () => {
+  it('summarises each group in one header row: icon, name, current node · latency, test and expand', async () => {
+    const { wrapper } = await mountProxies()
+    const head = wrapper.get('[data-group-card="节点选择"] .group-head')
+    const toggle = head.get('.group-toggle')
+    expect(toggle.find('.group-head-icon .group-icon').exists()).toBe(true)
+    expect(toggle.get('.group-name strong').text()).toBe('节点选择')
+    expect(toggle.get('.group-now .group-now-name').text()).toContain('日本 01')
+    const delay = toggle.get('.group-now .group-delay')
+    expect(delay.text()).toBe('450 ms')
+    expect(delay.classes()).toContain('fair')
+    expect(head.find('[data-testid="test-group-节点选择"]').exists()).toBe(true)
+    expect(head.find('.group-chevron').exists()).toBe(true)
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+
+    await head.get('.group-chevron').trigger('click')
+    expect(wrapper.get('[data-group-card="节点选择"]').classes()).not.toContain('open')
+  })
+
+  it('tints node latency capsules by tone and keeps untested nodes as a one-tap test', async () => {
+    const { wrapper, store } = await mountProxies()
+    const card = wrapper.get('[data-group-card="节点选择"]')
+    const tone = (name: string) => card.get(`[data-node="${name}"] .delay`).classes()
+    expect(tone('香港 01')).toContain('good')
+    expect(tone('日本 01')).toContain('fair')
+    expect(tone('美国 01')).toContain('poor')
+    expect(tone('新加坡 01')).toContain('fail')
+    expect(tone('德国 01')).toContain('untested')
+
+    const testNode = vi.spyOn(store, 'testNode').mockResolvedValue(undefined as never)
+    await card.get('[data-testid="test-node-德国 01"]').trigger('click')
+    expect(testNode).toHaveBeenCalledWith('德国 01')
+  })
+
+  it('highlights the current node and locates it with one tap, clearing filters that hide it', async () => {
+    vi.useFakeTimers()
+    try {
+      const { wrapper } = await mountProxies()
+      const selected = wrapper.get('[data-group-card="节点选择"] [data-node="日本 01"]')
+      expect(selected.classes()).toContain('selected')
+      expect(selected.get('[data-testid="node-select-日本 01"]').attributes('aria-pressed')).toBe('true')
+
+      await wrapper.get('[data-testid="node-search"]').setValue('香港')
+      expect(wrapper.find('[data-group-card="节点选择"] [data-node="日本 01"]').exists()).toBe(false)
+
+      await wrapper.get('[data-testid="locate-active-node"]').trigger('click')
+      await flushPromises()
+      expect((wrapper.get('[data-testid="node-search"]').element as HTMLInputElement).value).toBe('')
+      const located = wrapper.get('[data-group-card="节点选择"] [data-node="日本 01"]')
+      expect(located.classes()).toContain('located')
+
+      vi.advanceTimersByTime(1700)
+      await flushPromises()
+      expect(wrapper.get('[data-group-card="节点选择"] [data-node="日本 01"]').classes()).not.toContain('located')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows speed test progress in place and lets the user cancel it', async () => {
+    const { wrapper, store } = await mountProxies()
+    const testAll = vi.spyOn(store, 'testAll').mockResolvedValue(undefined as never)
+    await wrapper.get('[data-testid="test-all"]').trigger('click')
+    expect(testAll).toHaveBeenCalledTimes(1)
+
+    store.activeTest.value = { kind: 'group', group: '节点选择' }
+    store.busy.testAll = true
+    store.testProgress.value = { tested: 2, total: 5 }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="test-progress"]').text()).toContain('2/5')
+    expect(wrapper.get('[data-group-card="节点选择"] [data-testid="group-test-progress"]').text()).toContain('2/5')
+    const fill = wrapper.get('[data-testid="proxy-toolbar"] .test-progress-fill').element as HTMLElement
+    expect(fill.style.width).toBe('40%')
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
+
+    const cancel = vi.spyOn(store, 'cancelNodeTest').mockResolvedValue(true)
+    await wrapper.get('[data-testid="cancel-node-test"]').trigger('click')
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the desktop toolbar to search, filter and locate with an inline filter drawer', async () => {
+    const { wrapper } = await mountProxies()
+    const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
+    expect(toolbar.find('[data-testid="node-search"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="toggle-proxy-filters"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="locate-active-node"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="group-jump-bar"]').exists()).toBe(true)
+
+    await toolbar.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+    const drawer = toolbar.get('[data-testid="proxy-filter-drawer"]')
+    expect(drawer.classes()).not.toContain('sheet')
+    expect(wrapper.find('[data-testid="proxy-filter-backdrop"]').exists()).toBe(false)
+  })
+
+  it('opens phone filters as a bottom sheet that closes from Done, the backdrop, Escape or system back', async () => {
+    const { wrapper } = await mountProxies(true)
+    const toolbar = wrapper.get('[data-testid="proxy-toolbar"]')
+    const options = toolbar.get('[data-testid="toggle-options"]')
+    expect(options.attributes('aria-expanded')).toBe('false')
+
+    const open = async () => {
+      await options.trigger('click')
+      await flushPromises()
+      const sheet = toolbar.get('[data-testid="proxy-filter-drawer"]')
+      expect(sheet.classes()).toContain('sheet')
+      expect(sheet.attributes('role')).toBe('dialog')
+      expect(toolbar.classes()).toContain('sheet-open')
+      expect(sheet.find('[data-testid="proxy-sort"]').exists()).toBe(true)
+      expect(sheet.find('[data-testid="proxy-region-filters"]').exists()).toBe(true)
+      return sheet
+    }
+    const closed = () => {
+      expect(toolbar.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
+      expect(toolbar.classes()).not.toContain('sheet-open')
+      expect(options.attributes('aria-expanded')).toBe('false')
+    }
+
+    const sheet = await open()
+    await sheet.get('[data-testid="close-proxy-filters"]').trigger('click')
+    closed()
+
+    await open()
+    await toolbar.get('[data-testid="proxy-filter-backdrop"]').trigger('click')
+    closed()
+
+    const again = await open()
+    await again.trigger('keydown', { key: 'Escape' })
+    closed()
+
+    await open()
+    expect(closeTopLayer()).toBe(true)
+    await flushPromises()
+    closed()
+    expect(closeTopLayer()).toBe(false)
+
+    // A filter chosen in the sheet stays visible as a removable pill once it closes.
+    const withFilter = await open()
+    await withFilter.get('[data-testid="hide-failed-nodes"]').trigger('click')
+    await withFilter.get('[data-testid="close-proxy-filters"]').trigger('click')
+    expect(toolbar.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(true)
+  })
+
+  it('never restores a phone filter sheet left open on a previous visit', async () => {
+    localStorage.setItem('billow:proxy-options-open', 'true')
+    const { wrapper } = await mountProxies(true)
+    expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
+  })
+
+  it('keeps proxies styling in the view, not in the legacy shared sheets', () => {
+    const legacy = ['src/styles.css', 'src/styles/redesign.css', 'src/styles/v5.css']
+      .map((file) => readFileSync(resolve(process.cwd(), file), 'utf8'))
+      .join('\n')
+    expect(legacy).not.toMatch(/\.page\.proxies|\.proxies-toolbar|\.group-toggle|\.nodes[\s.:{]/)
+  })
+})

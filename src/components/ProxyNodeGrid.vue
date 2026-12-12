@@ -1,3 +1,18 @@
+<script lang="ts">
+/**
+ * Row geometry is the single source for both the windowing math and the CSS: every row
+ * renders at exactly `--node-height`, so a virtualised group scrolls with the same stride
+ * it paints. Phone list rows are 48px (name + protocol line), the phone two-column grid
+ * 52px (two-line names), desktop list rows 44px and desktop cards 58px.
+ */
+export const NODE_ROW = {
+  phoneList: { height: 48, gap: 0 },
+  phoneGrid: { height: 52, gap: 8 },
+  desktopList: { height: 44, gap: 0 },
+  desktopCard: { height: 58, gap: 8 },
+} as const
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { NodeItem } from '../lib/types'
@@ -8,9 +23,11 @@ const header = ref<HTMLElement | null>(null)
 const columns = ref(1)
 const top = ref(0)
 const viewport = ref(600)
-const gap = computed(() => props.compact ? (props.dense ? 7 : 0) : props.list ? 0 : props.dense ? 6 : 9)
-// Phone list rows hold one name line plus the meta line (56px); desktop cards align inside/outside the 80-node threshold.
-const height = computed(() => props.compact ? 56 : props.list ? 46 : props.dense ? 42 : 62)
+const geometry = computed(() => props.compact
+  ? (props.dense ? NODE_ROW.phoneGrid : NODE_ROW.phoneList)
+  : props.list ? NODE_ROW.desktopList : NODE_ROW.desktopCard)
+const gap = computed(() => geometry.value.gap)
+const height = computed(() => geometry.value.height)
 const stride = computed(() => height.value + gap.value)
 // Small groups retain their natural wrapping and keyboard order.
 const virtual = computed(() => props.nodes.length > 80)
@@ -171,7 +188,7 @@ defineExpose({ reveal })
 </script>
 
 <template>
-  <div ref="root" class="nodes" :class="{ dense, list, 'windowed-nodes': virtual }" :style="{ '--node-height': `${height}px` }" @keydown="onKeydown">
+  <div ref="root" class="nodes" :class="{ dense, list, 'windowed-nodes': virtual }" :style="{ '--node-height': `${height}px`, '--node-gap': `${gap}px` }" @keydown="onKeydown">
     <div v-if="$slots.header" ref="header" class="node-grid-header"><slot name="header" /></div>
     <div v-if="parked" class="node-spacer" :style="{ height: `${parkedHeight}px` }" aria-hidden="true" data-testid="node-grid-parked" />
     <template v-else>
@@ -185,6 +202,7 @@ defineExpose({ reveal })
 <style scoped>
 .node-grid-header { grid-column: 1 / -1; display: grid; gap: inherit; }
 .node-spacer { grid-column: 1 / -1; pointer-events: none; }
-.nodes :deep(.node) { min-height: var(--node-height); }
-.windowed-nodes :deep(.node) { height: var(--node-height); }
+/* Rows always paint at the windowing height (no min-height drift between CSS and math). */
+.nodes { gap: var(--node-gap); }
+.nodes :deep(.node) { box-sizing: border-box; height: var(--node-height); min-height: 0; }
 </style>

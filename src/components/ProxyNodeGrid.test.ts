@@ -6,7 +6,9 @@ import { FAVORITE_NODES_STORAGE_KEY } from '../lib/proxyFilters'
 import { createStore, STORE } from '../lib/store'
 import type { NodeItem } from '../lib/types'
 import ProxiesView from '../views/ProxiesView.vue'
-import ProxyNodeGrid from './ProxyNodeGrid.vue'
+import ProxyNodeGrid, { NODE_ROW } from './ProxyNodeGrid.vue'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -108,10 +110,12 @@ describe('phone row height', () => {
     const { wrapper } = setup(120)
     await wrapper.setProps({ compact: true })
     await nextTick()
-    expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe('56px')
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe(`${NODE_ROW.phoneList.height}px`)
+    expect(NODE_ROW.phoneList.height).toBe(48)
     await wrapper.setProps({ dense: true })
     await nextTick()
-    expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe('56px')
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe(`${NODE_ROW.phoneGrid.height}px`)
+    expect((wrapper.element as HTMLElement).style.getPropertyValue('--node-gap')).toBe(`${NODE_ROW.phoneGrid.gap}px`)
 
     // Below vs above 80-node virtualization threshold share the exact same desktop card height.
     const small = setup(40)
@@ -120,6 +124,35 @@ describe('phone row height', () => {
     expect((small.wrapper.element as HTMLElement).style.getPropertyValue('--node-height')).toBe(
       (large.wrapper.element as HTMLElement).style.getPropertyValue('--node-height'),
     )
+  })
+})
+
+describe('row geometry matches the painted rows', () => {
+  it('scrolls a windowed phone grid with the same stride the CSS paints (no 50/56 drift)', async () => {
+    const { wrapper, host } = setup(400)
+    await wrapper.setProps({ compact: true, dense: true })
+    await nextTick()
+    // Two columns: row N starts at N * (height + gap).
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({ gridTemplateColumns: '150px 150px', paddingTop: '0' } as CSSStyleDeclaration)
+    const stride = NODE_ROW.phoneGrid.height + NODE_ROW.phoneGrid.gap
+    host.scrollTop = stride * 50
+    host.dispatchEvent(new Event('scroll'))
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)))
+    await nextTick()
+    const first = wrapper.find('.node').attributes('data-node')
+    // Three rows of overscan above the viewport top, two nodes per row.
+    expect(first).toBe(`node ${(50 - 3) * 2}`)
+    const spacer = wrapper.find('.node-spacer').element as HTMLElement
+    expect(spacer.style.height).toBe(`${(50 - 3) * stride - NODE_ROW.phoneGrid.gap}px`)
+  })
+
+  it('pins every row to --node-height instead of a looser min-height', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/ProxyNodeGrid.vue'), 'utf8')
+    expect(source).toMatch(/:deep\(\.node\)\s*\{[^}]*height:\s*var\(--node-height\)/)
+    const page = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    const style = page.slice(page.indexOf('<style'))
+    // The page stylesheet must not re-introduce row heights that disagree with NODE_ROW.
+    expect(style).not.toMatch(/\.node[^-\w{]*\{[^}]*(?:^|[\s;])(?:min-)?height:/m)
   })
 })
 

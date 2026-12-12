@@ -22,6 +22,7 @@ import {
 } from '../lib/proxyFilters'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
+import { registerLayer } from '../lib/ui/focus'
 import { useStore } from '../lib/store'
 import type { Mode, NodeGroup, NodeItem } from '../lib/types'
 
@@ -78,9 +79,17 @@ function writePref(key: string, value: unknown) {
 
 const query = ref('')
 const toolbarEl = ref<HTMLElement | null>(null)
-/** Phones fold sort and filter options behind one button so the sticky bar stays one row. */
-const optionsOpen = ref<boolean>(readPref('proxy-options-open', false))
-watch(optionsOpen, (value) => writePref('proxy-options-open', value))
+/**
+ * Phones fold sort and filter options into a bottom sheet behind one button so the sticky
+ * bar stays one row. A sheet is a transient layer, so it always starts closed.
+ */
+const optionsOpen = ref(false)
+const filterSheetOpen = computed(() => Boolean(props.compact) && optionsOpen.value)
+let releaseFilterLayer: (() => void) | null = null
+watch(filterSheetOpen, (open) => {
+  releaseFilterLayer?.()
+  releaseFilterLayer = open ? registerLayer(() => { optionsOpen.value = false }) : null
+})
 /** Desktop keeps the sticky bar a calm single row by default; sort & filter chips fold behind a persisted toggle. */
 const filtersOpen = ref<boolean>(readPref<unknown>('proxy-filters-open', false) === true)
 watch(filtersOpen, (value) => writePref('proxy-filters-open', value))
@@ -1208,6 +1217,8 @@ watch(toolbarEl, (element, previous) => {
 })
 
 onBeforeUnmount(() => {
+  releaseFilterLayer?.()
+  releaseFilterLayer = null
   toolbarObserver?.disconnect()
   toolbarObserver = null
   if (locateTimer) clearTimeout(locateTimer)
@@ -1573,7 +1584,7 @@ onBeforeUnmount(() => {
       > {{ tr('切回规则模式') }} </button>
     </div>
 
-    <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" data-testid="proxy-toolbar">
+    <div v-if="listed.length" ref="toolbarEl" class="toolbar proxies-toolbar" :class="{ 'sheet-open': filterSheetOpen }" data-testid="proxy-toolbar">
       <div class="search grow">
         <Icon name="search" :size="15" />
         <input v-model="query" type="search" :placeholder="tr('搜索节点或协议')" data-testid="node-search" data-page-search />
@@ -1711,11 +1722,33 @@ onBeforeUnmount(() => {
       <span v-if="compact && hasSearchOrTag && matchCount > 0" class="toolbar-count small" data-testid="match-count" aria-live="polite"> {{ tr('匹配') }} {{ matchCount }} {{ tr('个节点') }} </span>
 
       <div
+        v-if="filterSheetOpen"
+        class="proxy-filter-backdrop"
+        aria-hidden="true"
+        data-testid="proxy-filter-backdrop"
+        @click="optionsOpen = false"
+      />
+      <div
         v-if="drawerExpanded"
         id="proxy-filter-drawer"
         class="proxy-filter-drawer"
+        :class="{ sheet: compact }"
+        :role="compact ? 'dialog' : undefined"
+        :aria-label="compact ? tr('筛选') : undefined"
         data-testid="proxy-filter-drawer"
+        @keydown.esc.stop.prevent="compact ? (optionsOpen = false) : (filtersOpen = false)"
       >
+        <div v-if="compact" class="proxy-sheet-head">
+          <span class="proxy-sheet-grabber" aria-hidden="true" />
+          <strong class="proxy-sheet-title">{{ tr('筛选') }}</strong>
+          <button
+            type="button"
+            class="btn ghost sm proxy-sheet-done"
+            data-testid="close-proxy-filters"
+            @click="optionsOpen = false"
+          >{{ tr('完成') }}</button>
+        </div>
+        <div v-if="compact" class="proxy-sheet-label">{{ tr('排序') }}</div>
         <div class="proxy-quick-row proxy-sort-row">
           <span v-if="!compact" class="drawer-row-label">{{ tr('排序') }}</span>
           <Segmented v-model="sort" :options="SORTS" size="sm" :label="tr('排序')" data-testid="proxy-sort" />
@@ -1736,7 +1769,7 @@ onBeforeUnmount(() => {
           v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0"
           class="proxy-quick-row"
         >
-          <span v-if="!compact" class="drawer-row-label">{{ tr('标签') }}</span>
+          <span class="drawer-row-label">{{ tr('标签') }}</span>
           <div
             ref="quickFiltersEl"
             class="proxy-quick-filters"
@@ -1838,7 +1871,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="regionFilters.length" class="proxy-quick-row proxy-region-row">
-          <span v-if="!compact" class="drawer-row-label">{{ regionRowLabel }}</span>
+          <span class="drawer-row-label">{{ regionRowLabel }}</span>
           <div
             ref="regionFiltersEl"
             class="proxy-quick-filters proxy-region-filters"
@@ -2288,139 +2321,289 @@ onBeforeUnmount(() => {
   </div>
 </template>
 
-<style scoped>
-.btn.filter-drawer-toggle {
+<style>
+/* ═══════════════════════════════════════════════════════════════════════════
+   Proxies — system-native layout on the shared tokens (tokens.css / native.css).
+   Groups are inset grouped cards with a one-row header; phones list one node per
+   48px row, desktops use an adaptive card grid or a list. Row heights come from
+   ProxyNodeGrid (NODE_ROW) so windowing and paint always agree.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ───────────── Page head ───────────── */
+.page.proxies .page-head {
+  flex-wrap: nowrap;
+  align-items: flex-end;
+}
+.page.proxies .page-head > div:first-child {
+  min-width: 0;
+}
+.page.proxies .head-actions {
   flex: none;
-  gap: 5px;
-  height: 38px;
-  padding: 0 11px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border, var(--border));
-  background: var(--surface);
-  box-shadow: none;
-  color: var(--text-2);
-  font-size: var(--text-sm);
-  font-weight: 560;
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+.page.proxies .test-progress {
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.compact .page.proxies .head-actions .btn {
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
 }
 
-.btn.filter-drawer-toggle:hover:not(:disabled) {
-  border-color: var(--border-input);
-  background: var(--surface);
-  color: var(--text);
+.page.proxies .proxies-mobile-mode {
+  display: flex;
+  align-items: center;
 }
-
-.btn.filter-drawer-toggle.active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-  box-shadow: none;
-}
-
-.btn.locate-btn {
-  flex: none;
-  width: 38px;
-  height: 38px;
-  padding: 0;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border, var(--border));
-  background: var(--surface);
-  box-shadow: none;
-  color: var(--text-2);
-}
-
-:global(.compact .btn.filter-drawer-toggle),
-:global(.compact .btn.locate-btn) {
-  height: 40px;
-}
-
-:global(.compact .btn.locate-btn) {
-  width: 40px;
-}
-
-.btn.locate-btn:hover:not(:disabled) {
-  border-color: var(--border-input);
-  background: var(--surface);
-  color: var(--text);
-}
-
-.proxy-sort-row {
-  gap: 8px;
-}
-
-:global(.compact .proxy-sort-row .segmented) {
+.page.proxies .proxies-mobile-mode .segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   width: 100%;
 }
-
-:global(.compact .proxy-sort-row .segmented .segment) {
-  flex: 1 1 0;
+.page.proxies .proxies-mobile-mode .segmented .segment {
   justify-content: center;
-  text-align: center;
+  min-width: 0;
 }
 
-.search-match-count {
+/* Offline / direct notices: one inset grouped row with a trailing action. */
+.page.proxies .proxies-connect-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 8px 10px 8px 16px;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+.page.proxies .proxies-connect-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+}
+.page.proxies .proxies-connect-bar .btn {
+  flex: none;
+  border-radius: var(--radius-pill);
+}
+.page.proxies .proxies-connect-bar.direct-bar .proxies-connect-text .icon {
+  flex: none;
+  color: var(--fair-ink);
+}
+
+/* ───────────── Sticky toolbar: search + filter + locate ───────────── */
+.page.proxies .proxies-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 calc(var(--page-pad-x) * -1);
+  padding: 8px var(--page-pad-x);
+  border: 0;
+  /* Opaque rather than blurred: a backdrop filter would trap the phone filter sheet. */
+  background: color-mix(in srgb, var(--bg) 96%, transparent);
+  box-shadow: 0 0.5px 0 var(--separator);
+}
+/* The sticky bar is a stacking context; lift it above the tab bar while its sheet is up. */
+.page.proxies .proxies-toolbar.sheet-open {
+  z-index: 120;
+}
+.shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
+  padding-top: 14px;
+}
+.compact .page.proxies .proxies-toolbar {
+  top: var(--safe-top);
+}
+.page.proxies .proxies-toolbar .search {
+  display: flex;
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.page.proxies .proxies-toolbar .search input {
+  flex: 1;
+  min-width: 0;
+}
+.page.proxies .search-match-count {
   flex: none;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
-  background: var(--sunken);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text-2);
   font-size: 11px;
 }
+.page.proxies .toolbar-count {
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  white-space: nowrap;
+}
+.compact .page.proxies .toolbar-count {
+  flex-basis: 100%;
+  order: 3;
+}
 
+/* Filter and locate share the search field's tinted fill, 36px square or labelled. */
+.page.proxies .proxies-toolbar .filter-drawer-toggle,
+.page.proxies .proxies-toolbar .options-btn,
+.page.proxies .proxies-toolbar .locate-btn {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 36px;
+  min-height: 36px;
+  min-width: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--text) 6.5%, transparent);
+  box-shadow: none;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  font-weight: 500;
+}
+.page.proxies .proxies-toolbar .options-btn,
+.page.proxies .proxies-toolbar .locate-btn {
+  width: 36px;
+  padding: 0;
+}
+.page.proxies .proxies-toolbar .filter-drawer-toggle:hover:not(:disabled),
+.page.proxies .proxies-toolbar .options-btn:hover:not(:disabled),
+.page.proxies .proxies-toolbar .locate-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+.page.proxies .proxies-toolbar .filter-drawer-toggle.active,
+.page.proxies .proxies-toolbar .options-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.page.proxies .proxies-toolbar .locate-btn:disabled {
+  opacity: 0.45;
+}
 @media (max-width: 900px) {
-  .btn.filter-drawer-toggle {
-    width: 34px;
+  .page.proxies .proxies-toolbar .filter-drawer-toggle {
+    width: 36px;
     padding: 0;
-    justify-content: center;
   }
-  .filter-toggle-label {
+  .page.proxies .filter-toggle-label {
     position: absolute;
     width: 1px;
     height: 1px;
-    padding: 0;
     margin: -1px;
     overflow: hidden;
     clip: rect(0 0 0 0);
     white-space: nowrap;
-    border: 0;
   }
 }
 
-.proxy-active-filter-pill {
+/* Active filters stay visible (and removable) while the drawer is folded. */
+.page.proxies .proxy-active-filter-pill {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 5px;
-  height: 34px;
-  padding: 0 9px 0 10px;
-  border-radius: 10px;
-  font-size: var(--text-xs);
-  flex: none;
+  height: 30px;
+  padding: 0 9px 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: var(--type-caption);
 }
-
-/* The whole selector stays inside the global wrapper: Vue drops anything after
-   it, which once turned this into a page-wide `.compact` pill radius. */
-:global(.compact .proxy-active-filter-pill) {
+.compact .page.proxies .proxy-active-filter-pill {
   order: 3;
   height: 28px;
-  border-radius: var(--radius-pill);
 }
 
-.proxy-filter-drawer {
+/* ───────────── Filter drawer (desktop inline, phone bottom sheet) ───────────── */
+.page.proxies .proxy-filter-drawer {
   flex: 1 1 100%;
+  order: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  order: 4;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-top: 6px;
   margin-top: 2px;
-  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  box-shadow: inset 0 0.5px 0 var(--separator);
 }
-
-.proxy-quick-row,
-.proxy-group-nav-row {
+.page.proxies .proxy-filter-drawer.sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 120;
+  gap: 10px;
+  width: auto;
+  max-height: min(72dvh, calc(100dvh - var(--safe-top) - 48px));
+  margin: 0;
+  padding: 6px calc(16px + var(--safe-right)) calc(16px + var(--safe-bottom)) calc(16px + var(--safe-left));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-radius: var(--radius-sheet) var(--radius-sheet) 0 0;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+  animation: sheet var(--dur-slow) var(--ease);
+}
+.page.proxies .proxy-filter-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 119;
+  background: var(--overlay-bg);
+  animation: fade var(--dur-fast) var(--ease);
+}
+.page.proxies .proxy-sheet-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding-top: 8px;
+}
+.page.proxies .proxy-sheet-grabber {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 36px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  transform: translateX(-50%);
+}
+.page.proxies .proxy-sheet-title {
+  font-size: var(--type-title-3);
+  font-weight: 600;
+}
+.page.proxies .proxy-sheet-done {
+  position: absolute;
+  right: -6px;
+  color: var(--accent);
+  font-size: var(--type-body);
+  font-weight: 600;
+}
+.page.proxies .proxy-sheet-label,
+.page.proxies .proxy-filter-drawer.sheet .drawer-row-label {
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-weight: 500;
+}
+.page.proxies .proxy-quick-row,
+.page.proxies .proxy-group-nav-row {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2428,257 +2611,891 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
 }
-
-.proxy-quick-filters {
+/* Phones stack each sheet section under its caption and wrap chips instead of scrolling. */
+.page.proxies .proxy-filter-drawer.sheet .proxy-quick-row {
+  flex-direction: column;
+  align-items: stretch;
+}
+.page.proxies .proxy-filter-drawer.sheet .proxy-quick-filters {
+  width: 100%;
+  flex-wrap: wrap;
+  overflow: visible;
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+.page.proxies .proxy-sort-row {
+  gap: 8px;
+}
+.compact .page.proxies .proxy-sort-row .segmented {
+  width: 100%;
+}
+.compact .page.proxies .proxy-sort-row .segmented .segment {
   flex: 1 1 0;
-  width: 0;
-  min-width: 0;
-  max-width: 100%;
+  justify-content: center;
+}
+.page.proxies .proxy-quick-filters {
+  flex: 1 1 0;
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 0;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 0;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   touch-action: pan-x;
   scrollbar-width: none;
-  padding: 1px 0;
 }
-
-.proxy-quick-filters::-webkit-scrollbar {
+.page.proxies .proxy-quick-filters::-webkit-scrollbar,
+.page.proxies .group-pills::-webkit-scrollbar {
   display: none;
 }
-
-.proxy-quick-filters.dragging,
-.group-pills.dragging,
-.proxy-quick-filters.dragging *,
-.group-pills.dragging * {
+.page.proxies .proxy-quick-filters.dragging,
+.page.proxies .group-pills.dragging,
+.page.proxies .proxy-quick-filters.dragging *,
+.page.proxies .group-pills.dragging * {
   cursor: grabbing;
   user-select: none;
 }
-
-.proxy-group-nav-row .group-pills {
-  flex: 1 1 0;
-  width: 0;
-  min-width: 0;
-  max-width: 100%;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  touch-action: pan-x;
-  order: 0;
-  margin: 0;
-  padding: 1px 0;
-}
-
-.drawer-row-label {
+.page.proxies .drawer-row-label {
   flex: none;
-  font-size: var(--text-xs);
-  font-weight: 580;
-  color: var(--text-3);
   padding-right: 2px;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-weight: 500;
   user-select: none;
 }
-
-.drawer-close-btn {
+.page.proxies .drawer-close-btn {
   flex: none;
-  margin-left: auto;
   width: 26px;
   height: 26px;
+  margin-left: auto;
   color: var(--text-3);
 }
-
-.drawer-close-btn:hover {
-  color: var(--text);
-  background: var(--hover);
-}
-
-.proxy-quick-chip {
+.page.proxies .proxy-quick-chip,
+.page.proxies .proxy-quick-reset {
   display: inline-flex;
-  align-items: center;
-  height: 27px;
-  padding: 0 10px;
-  font-size: var(--text-xs);
-  gap: 5px;
   flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: var(--type-caption);
 }
-
-.proxy-quick-chip:focus-visible,
-.proxy-quick-reset:focus-visible,
-.proxy-active-filter-pill:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 2px;
-}
-
-.proxy-quick-count {
+.page.proxies .proxy-quick-count {
   font-size: 11px;
   opacity: 0.72;
 }
-
-.proxy-quick-reset {
-  flex: none;
-  height: 27px;
-  padding: 0 9px;
-  font-size: var(--text-xs);
-}
-
-.region-flag {
+.page.proxies .region-flag {
   font-size: 13px;
   line-height: 1;
 }
-
-.proxy-fav-chip.active .star-icon {
+.page.proxies .proxy-fav-chip.active .star-icon {
   color: var(--fair-ink);
 }
-
-.node-fav {
-  flex: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  color: var(--text-3);
-  opacity: 0;
-  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
-}
-
-.node:hover .node-fav,
-.node:focus-within .node-fav,
-.node-fav.active {
-  opacity: 1;
-}
-
-.node-fav:hover {
-  color: var(--fair-ink);
-  background: var(--hover);
-}
-
-.node-fav.active {
-  color: var(--fair-ink);
-}
-
-.node-fav:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 1px;
-}
-
-/* Insecure mark (R4): a quiet warning glyph; tap or hover tells why. */
-.node-insecure {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  border-radius: 7px;
-  color: var(--fair-ink);
-}
-
-.node-insecure:hover {
-  background: var(--hover);
-}
-
-.node-insecure:focus-visible {
-  outline: 2px solid var(--accent-ring);
-  outline-offset: 1px;
-}
-
-/* Nodes the timeout rule hid (R6), shown only while the user peeks at them. */
-.node.auto-hidden-node {
-  border-style: dashed;
-  opacity: 0.65;
-}
-
-.proxy-group-nav-standalone {
-  flex: 1 1 100%;
-  width: 100%;
-  order: 5;
-  padding-top: 6px;
-  margin-top: 2px;
-  border-top: 1px solid var(--border);
-}
-
-.proxies-mobile-mode {
-  display: flex;
-  align-items: center;
-  margin-bottom: 10px;
-}
-
-.proxies-mobile-mode :deep(.segmented) {
-  width: 100%;
-}
-
-.proxy-quick-filters[data-fade='right'],
-.group-pills[data-fade='right'] {
+.page.proxies .proxy-quick-filters[data-fade='right'],
+.page.proxies .group-pills[data-fade='right'] {
   mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
 }
-
-.proxy-quick-filters[data-fade='left'],
-.group-pills[data-fade='left'] {
+.page.proxies .proxy-quick-filters[data-fade='left'],
+.page.proxies .group-pills[data-fade='left'] {
   mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 22px), transparent);
 }
-
-.proxy-quick-filters[data-fade='both'],
-.group-pills[data-fade='both'] {
+.page.proxies .proxy-quick-filters[data-fade='both'],
+.page.proxies .group-pills[data-fade='both'] {
   mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
   -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 22px), transparent);
 }
 
-.node-switching-state {
+/* ───────────── Group jump bar ───────────── */
+.page.proxies .proxy-group-nav-standalone {
+  flex: 1 1 100%;
+  order: 5;
+  width: 100%;
+}
+.page.proxies .proxy-group-nav-row .group-pills {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  width: 0;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 1px 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x;
+  scrollbar-width: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.shell:not(.compact) .page.proxies .group-pills {
+  cursor: grab;
+}
+.page.proxies .group-pill {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 5px;
-  flex: none;
-  padding: 2px 8px;
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
   border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  font-weight: 500;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.page.proxies .group-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.page.proxies .group-pill.open {
   background: var(--accent-soft);
   color: var(--accent-ink);
+  font-weight: 600;
+}
+.page.proxies .group-pill.focused {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.page.proxies .group-pill.testing {
+  color: var(--accent-ink);
+}
+.page.proxies .group-pill-name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.page.proxies .group-pill-count {
   font-size: 11px;
-  font-weight: 640;
+  opacity: 0.6;
 }
 
-:global(.page.proxies .node.switching) {
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+/* Test progress: a hairline along the bottom of the toolbar or group header. */
+.page.proxies .test-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.page.proxies .test-progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 0 var(--radius-pill) var(--radius-pill) 0;
+  background: var(--accent);
+  transition: width var(--dur-base) var(--ease);
+}
+
+/* ───────────── Group card (inset grouped) ───────────── */
+.page.proxies .group {
+  padding: 0;
+  overflow: hidden;
+  overflow: clip;
+  border: 0;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+}
+.page.proxies .group.located {
+  animation: proxy-locate 1.6s var(--ease) both;
+}
+
+.page.proxies .group-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px 4px 4px;
+  background: var(--surface);
+}
+.page.proxies .group.open .group-head {
+  position: sticky;
+  top: var(--toolbar-h, 0px);
+  z-index: 3;
+  box-shadow: 0 0.5px 0 var(--separator);
+}
+.compact .page.proxies .group.open .group-head {
+  top: calc(var(--safe-top) + var(--toolbar-h, 0px));
+}
+.page.proxies .group-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  transition: background var(--dur-fast) var(--ease);
+}
+/* Touch screens must not keep a sticky hover tint on the header. */
+@media (hover: hover) {
+  .page.proxies .group-toggle:hover {
+    background: var(--hover);
+  }
+}
+.page.proxies .group-toggle:active {
+  background: var(--hover);
+}
+.page.proxies .group-head-icon {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.page.proxies .group-head-icon .group-icon {
+  background: transparent;
+  color: inherit;
+}
+.page.proxies .group-title {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.page.proxies .group-name {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.page.proxies .group-name strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-body);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page.proxies .group-name .tag {
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+.page.proxies .tag.group-kind {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-2);
+}
+.page.proxies .group-count,
+.page.proxies .group-health,
+.page.proxies .group-tested {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-count + .group-health::before,
+.page.proxies .group-delay + .group-tested::before {
+  content: '· ';
+}
+.page.proxies .group-now {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--type-footnote);
+  white-space: nowrap;
+}
+.page.proxies .group-now > .icon {
+  flex: none;
+  color: var(--text-3);
+}
+.page.proxies .group-now-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* .chain-box is a size container: it needs a real flex basis or it collapses to zero. */
+.page.proxies .group-now .chain-box {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.page.proxies .group-now .chain-exit {
+  color: var(--text);
+  font-weight: 500;
+}
+/* Phones keep the server name readable: the airport's leading 【TAG】 is dropped. */
+.compact .page.proxies .group-now .chain-exit-prefix {
+  display: none;
+}
+@container (max-width: 184px) {
+  .compact .page.proxies .group-now .chain-via,
+  .compact .page.proxies .group-now .chain-more,
+  .compact .page.proxies .group-now .chain-via-sep {
+    display: none;
+  }
+  .compact .page.proxies .group-now .chain-count {
+    display: inline-block;
+    flex: none;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text-3);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 16px;
+  }
+}
+/* Desktop: icon · name · current node · latency all on one line. */
+.shell:not(.compact) .page.proxies .group-title {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+.shell:not(.compact) .page.proxies .group-name {
+  flex: 0 1 auto;
+  max-width: 50%;
+}
+.shell:not(.compact) .page.proxies .group-now {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+.compact .page.proxies .group-count + .group-health::before {
+  content: none;
+}
+.compact .page.proxies .group-tested {
+  display: none;
+}
+
+/* Latency capsule: one semantic tone for the group summary and every node row. */
+.page.proxies .group-delay,
+.page.proxies .node .delay {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+}
+.page.proxies .group-delay {
+  min-width: 0;
+  height: 20px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.page.proxies :is(.group-delay, .node .delay).good {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+.page.proxies :is(.group-delay, .node .delay).fair {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+.page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
+}
+.page.proxies .node .delay.untested {
+  min-width: 30px;
+  width: 30px;
+  padding: 0;
+  background: transparent;
+  color: var(--text-3);
+}
+.page.proxies .node button.delay:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 40%, transparent);
+}
+.page.proxies .node .delay.untested:hover:not(:disabled),
+.page.proxies .node .delay.untested:focus-visible {
+  background: var(--hover);
+  color: var(--accent-ink);
+}
+.page.proxies .node .delay:disabled {
+  cursor: default;
+}
+.page.proxies .node .delay.untested:disabled {
+  opacity: 0.4;
+}
+
+.page.proxies .group-test,
+.page.proxies .group-chevron {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-control);
+  color: var(--text-3);
+}
+.page.proxies .group-test:not(:disabled) {
+  color: var(--accent);
+}
+.page.proxies .group-chevron {
+  width: 24px;
+  cursor: pointer;
+}
+.page.proxies .group-head .chevron {
+  color: var(--text-4);
+  transition: transform var(--dur-base) var(--ease);
+}
+.page.proxies .group.open .group-head .chevron {
+  transform: rotate(180deg);
+}
+.page.proxies .group-fastest,
+.page.proxies .group-unfix {
+  flex: none;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-2);
+  font-size: var(--type-caption);
+}
+.page.proxies .group-fastest {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+.compact .page.proxies .group-head {
+  padding: 2px 6px 2px 2px;
+}
+.compact .page.proxies .group-toggle {
+  gap: 10px;
+  min-height: 52px;
+}
+
+/* ───────────── Nodes ───────────── */
+.page.proxies .nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+  padding: 10px 12px 12px;
+  border: 0;
+  background: transparent;
+}
+.page.proxies .nodes.list,
+.compact .page.proxies .nodes:not(.dense) {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0 0 4px;
+}
+.compact .page.proxies .nodes.dense {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 10px;
+}
+.page.proxies .node-grid-header {
+  padding-top: 2px;
+}
+.page.proxies .nodes.list > .node-grid-header,
+.compact .page.proxies .nodes:not(.dense) > .node-grid-header {
+  padding: 10px 16px 6px;
+}
+
+.page.proxies .node {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 8px 0 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 0.5px var(--separator);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.page.proxies .node.locked {
+  cursor: default;
+}
+@media (hover: hover) {
+  .page.proxies .node:hover:not(.selected):not(.locked) {
+    background: var(--hover);
+  }
+}
+.page.proxies .node.selected {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.page.proxies .node.located {
+  animation: proxy-locate 1.6s var(--ease) both;
+}
+.page.proxies .node.failed-node:not(.selected) .node-name {
+  color: var(--text-3);
+}
+.page.proxies .node.switching {
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
 }
+.page.proxies .node.auto-hidden-node {
+  opacity: 0.6;
+  box-shadow: inset 0 0 0 1px var(--separator);
+}
 
-:global(.page.proxies .node-meta > .node-tag:first-child::before) {
+/* List rows (phones, desktop 列表): flush rows with an inset hairline, like UITableView. */
+.page.proxies .nodes.list .node,
+.compact .page.proxies .nodes:not(.dense) .node {
+  padding: 0 12px 0 16px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.page.proxies .nodes.list .node + .node::after,
+.compact .page.proxies .nodes:not(.dense) .node + .node::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 0.5px;
+  background: var(--separator);
+}
+.page.proxies .nodes.list .node.selected,
+.compact .page.proxies .nodes:not(.dense) .node.selected {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: none;
+}
+.compact .page.proxies .nodes:not(.dense) .node:active:not(.locked) {
+  background: var(--hover);
+}
+
+.page.proxies .node-select {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
+  align-self: stretch;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+.page.proxies .node.locked .node-select {
+  cursor: default;
+}
+.page.proxies .nodes.list .node-select {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 16px;
+}
+.page.proxies .node-name {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-secondary);
+  font-weight: 500;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compact .page.proxies .nodes:not(.dense) .node-name {
+  font-size: var(--type-body);
+  font-weight: 400;
+}
+.page.proxies .nodes.list .node-name {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.page.proxies .node.selected .node-name {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.page.proxies .node-prefix {
+  color: var(--text-3);
+  font-weight: 400;
+}
+.page.proxies .node-check {
+  display: inline-block;
+  flex: none;
+  margin-right: 5px;
+  color: var(--accent);
+  vertical-align: -2px;
+}
+.page.proxies .node-rank {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+.page.proxies .node.selected .node-rank {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.page.proxies .node.failed-node .node-rank {
+  color: var(--poor-ink);
+}
+.page.proxies .node-meta {
+  display: block;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page.proxies .nodes.list .node-meta {
+  flex: 0 1 260px;
+  text-align: right;
+}
+.page.proxies .node-meta .node-type {
+  display: inline;
+  padding: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: inherit;
+  font-weight: 500;
+}
+.page.proxies .node-meta .node-type:empty {
+  display: none;
+}
+.page.proxies .node-type.strategy {
+  color: var(--accent-ink);
+}
+.page.proxies .node-tag::before {
+  content: '·';
+  margin: 0 5px;
+  color: var(--text-4);
+}
+.page.proxies .node-meta > .node-tag:first-child::before {
   content: none;
   margin: 0;
 }
+.page.proxies .node-tag.chained {
+  color: var(--fair-ink);
+}
+.page.proxies .node-via-target {
+  margin-left: 5px;
+  color: var(--text-2);
+}
+.page.proxies .node-via-inline {
+  margin-left: 6px;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+}
 
+/* Phone two-column grid: compact tiles with two-line names. */
+.compact .page.proxies .nodes.dense .node {
+  gap: 2px;
+  padding: 0 6px 0 10px;
+}
+.compact .page.proxies .nodes.dense .node-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--type-footnote);
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.compact .page.proxies .nodes.dense .delay {
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+/* Row accessories: favourite star, insecure mark, nested-group link, switching state. */
+.page.proxies .node-fav,
+.page.proxies .node-insecure,
+.page.proxies .node-open-auto {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+}
+.page.proxies .node-fav {
+  opacity: 0;
+  transition: color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
+}
+.page.proxies .node:hover .node-fav,
+.page.proxies .node:focus-within .node-fav,
+.page.proxies .node-fav.active {
+  opacity: 1;
+}
+.page.proxies .node-fav:hover,
+.page.proxies .node-fav.active {
+  color: var(--fair-ink);
+}
+.page.proxies .node-insecure {
+  width: 22px;
+  height: 22px;
+  color: var(--fair-ink);
+}
 @media (hover: none) {
-  .node-fav {
-    width: 28px;
-    height: 28px;
-    min-width: 28px;
-    min-height: 28px;
+  .page.proxies .node-fav {
     opacity: 0.38;
   }
-  .node-fav.active {
+  .page.proxies .node-fav.active {
     opacity: 1;
   }
 }
-
-:global(.compact .node-fav) {
+.compact .page.proxies .node-fav {
   width: 28px;
   height: 28px;
   min-width: 28px;
   min-height: 28px;
 }
-
-:global(.nodes.dense .node-fav) {
+/* Two-column tiles are narrow: accessories shrink so the name keeps most of the width. */
+.compact .page.proxies .nodes.dense .node-fav,
+.compact .page.proxies .nodes.dense .node-open-auto {
   width: 22px;
   height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+}
+.page.proxies .node-switching-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
 }
 
-:global(.compact .nodes.dense .node-fav) {
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  min-height: 24px;
+/* ───────────── Group extras: strategy hint, quota, hidden-failed note ───────────── */
+.page.proxies .group-strategy {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+}
+.page.proxies .group-strategy .icon {
+  flex: none;
+}
+.page.proxies .group-quota {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--text-3);
+  font-size: var(--type-caption);
+}
+.page.proxies .group-quota-usage {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.page.proxies .group-quota-usage .usage-bar {
+  flex: 1 1 auto;
+  min-width: 48px;
+  height: 6px;
+}
+.page.proxies .group-quota-figure {
+  flex: none;
+  color: var(--text-2);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-quota-pct {
+  flex: none;
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.page.proxies .group-quota-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.page.proxies .group-quota .group-info-item {
+  max-width: 100%;
+  padding: 2px 8px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.page.proxies .group-empty-filter {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 16px;
+}
+
+@keyframes proxy-locate {
+  0%,
+  45% {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .proxy-quick-chip,
-  .proxy-quick-reset,
-  .node-fav {
+  .page.proxies .group.located,
+  .page.proxies .node.located {
+    animation: none;
+    box-shadow: inset 0 0 0 2px var(--accent);
+  }
+  .page.proxies .proxy-filter-drawer.sheet,
+  .page.proxies .proxy-filter-backdrop {
+    animation: none;
+  }
+  .page.proxies .proxy-quick-chip,
+  .page.proxies .proxy-quick-reset,
+  .page.proxies .node-fav,
+  .page.proxies .group-pill,
+  .page.proxies .test-progress-fill,
+  .page.proxies .group-head .chevron {
     transition: none;
   }
 }
