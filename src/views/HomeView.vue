@@ -253,6 +253,12 @@ function openProfileOverride(id: string) {
   store.go('profiles')
 }
 
+function onProfileCardClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, a')) return
+  store.go('profiles')
+}
+
 const profileSheetOpen = ref(false)
 const profileSheetQuery = ref('')
 const switchingProfileId = ref<string | null>(null)
@@ -1142,124 +1148,135 @@ onBeforeUnmount(() => {
         <section class="home-section home-info">
           <div class="card home-list">
             <!-- Profile: name, freshness, quota and expiry; errors stay inline with their fix. -->
-            <div class="home-row home-profile" data-testid="profile-card">
-              <template v-if="profile">
-                <span class="list-row-icon" aria-hidden="true"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" :size="15" /></span>
-                <span class="home-row-main">
-                  <span class="home-row-title">{{ profile.name }}</span>
-                  <span class="home-row-sub">
-                    {{ profile.kind === 'local' ? tr('本地配置') : tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) }}
-                    <template v-if="profile.proxy_count"> · {{ profile.proxy_count }} {{ tr('个节点') }}</template>
+            <div
+              v-if="profile"
+              class="home-row home-row-btn home-profile"
+              data-testid="profile-card"
+              @click="onProfileCardClick"
+            >
+              <span class="list-row-icon" aria-hidden="true"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" :size="15" /></span>
+              <span class="home-row-main">
+                <span class="home-row-title">{{ profile.name }}</span>
+                <span class="home-row-sub">
+                  {{ profile.kind === 'local' ? tr('本地配置') : tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) }}
+                  <template v-if="profile.proxy_count"> · {{ profile.proxy_count }} {{ tr('个节点') }}</template>
+                </span>
+                <span v-if="usage != null || profile.expire" class="home-usage">
+                  <span v-if="usage != null" class="usage-bar">
+                    <span
+                      :style="{ width: `${usage > 0 ? Math.max(usage, 1.5) : 0}%` }"
+                      :class="{
+                        danger: usage >= 98 || (expireDays != null && expireDays < 0),
+                        warn: usage > 85 && usage < 98 && (expireDays == null || expireDays >= 0),
+                      }"
+                    />
                   </span>
-                  <span v-if="usage != null || profile.expire" class="home-usage">
-                    <span v-if="usage != null" class="usage-bar">
-                      <span
-                        :style="{ width: `${usage > 0 ? Math.max(usage, 1.5) : 0}%` }"
-                        :class="{
-                          danger: usage >= 98 || (expireDays != null && expireDays < 0),
-                          warn: usage > 85 && usage < 98 && (expireDays == null || expireDays >= 0),
-                        }"
-                      />
+                  <span class="home-usage-text">
+                    <span v-if="usage != null" class="mono">
+                      {{ formatBytes(profile.used) }} / {{ formatBytes(profile.total) }}
+                      <span v-if="remainingBytes != null">{{ tr('· 剩 {0}', { 0: formatBytes(remainingBytes) }) }}</span>
                     </span>
-                    <span class="home-usage-text">
-                      <span v-if="usage != null" class="mono">
-                        {{ formatBytes(profile.used) }} / {{ formatBytes(profile.total) }}
-                        <span v-if="remainingBytes != null">{{ tr('· 剩 {0}', { 0: formatBytes(remainingBytes) }) }}</span>
-                      </span>
-                      <span v-else>{{ tr('不限流量') }}</span>
-                      <span
-                        v-if="profile.expire"
-                        :class="{
-                          'text-error': expireDays != null && expireDays < 0,
-                          'text-warn': expireDays != null && expireDays >= 0 && expireDays <= 7,
-                        }"
-                      >
-                        {{ expireDays != null && expireDays < 0 ? tr('已过期') : tr('{0} 到期 · 剩 {1} 天', { 0: formatDate(profile.expire), 1: expireDays }) }}
-                      </span>
-                    </span>
-                  </span>
-                  <span v-else-if="infoNodeQuota" class="home-usage" data-testid="home-info-quota">
-                    <span v-if="infoNodeQuota.usage" class="usage-bar">
-                      <span
-                        :style="{ width: `${infoNodeQuota.usage.percent > 0 ? Math.max(infoNodeQuota.usage.percent, 1.5) : 0}%` }"
-                        :class="{
-                          danger: infoNodeQuota.usage.percent >= 98,
-                          warn: infoNodeQuota.usage.percent > 85 && infoNodeQuota.usage.percent < 98,
-                        }"
-                      />
-                    </span>
-                    <span class="home-usage-text">
-                      <span v-if="infoNodeQuota.usage" class="mono">
-                        {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
-                        <span v-if="infoNodeQuota.remaining">{{ tr('· 剩 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
-                      </span>
-                      <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
-                      <span v-if="infoNodeQuota.expire">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
-                      <span v-else-if="infoNodeQuota.resetDays">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
-                    </span>
-                  </span>
-                  <span v-if="profile.failure" class="field-error home-profile-failure" role="alert">
-                    <Icon name="alert" :size="13" />
-                    <span class="grow">{{ tr(profile.failure) }}</span>
-                    <button
-                      v-if="profile.kind === 'subscription'"
-                      type="button"
-                      class="link-btn"
-                      :disabled="updateBusy"
-                      :aria-busy="updateBusy || undefined"
-                      data-testid="home-profile-retry"
-                      @click="store.update(profile.id)"
+                    <span v-else>{{ tr('不限流量') }}</span>
+                    <span
+                      v-if="profile.expire"
+                      :class="{
+                        'text-error': expireDays != null && expireDays < 0,
+                        'text-warn': expireDays != null && expireDays >= 0 && expireDays <= 7,
+                      }"
                     >
-                      <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
-                      {{ updateBusy ? tr('更新中') : tr('重试') }}
-                    </button>
-                  </span>
-                  <span v-if="profile.override_error" class="field-error home-profile-failure">
-                    <Icon name="alert" :size="13" />
-                    <span class="grow">{{ tr(profile.override_error) }}</span>
-                    <button type="button" class="link-btn" data-testid="home-override-fix" @click="openProfileOverride(profile.id)">{{ tr('修改覆写') }}</button>
+                      {{ expireDays != null && expireDays < 0 ? tr('已过期') : tr('{0} 到期 · 剩 {1} 天', { 0: formatDate(profile.expire), 1: expireDays }) }}
+                    </span>
                   </span>
                 </span>
-                <span class="home-row-trailing">
+                <span v-else-if="infoNodeQuota" class="home-usage" data-testid="home-info-quota">
+                  <span v-if="infoNodeQuota.usage" class="usage-bar">
+                    <span
+                      :style="{ width: `${infoNodeQuota.usage.percent > 0 ? Math.max(infoNodeQuota.usage.percent, 1.5) : 0}%` }"
+                      :class="{
+                        danger: infoNodeQuota.usage.percent >= 98,
+                        warn: infoNodeQuota.usage.percent > 85 && infoNodeQuota.usage.percent < 98,
+                      }"
+                    />
+                  </span>
+                  <span class="home-usage-text">
+                    <span v-if="infoNodeQuota.usage" class="mono">
+                      {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
+                      <span v-if="infoNodeQuota.remaining">{{ tr('· 剩 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
+                    </span>
+                    <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
+                    <span v-if="infoNodeQuota.expire">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
+                    <span v-else-if="infoNodeQuota.resetDays">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
+                  </span>
+                </span>
+                <span v-if="profile.failure" class="field-error home-profile-failure" role="alert">
+                  <Icon name="alert" :size="13" />
+                  <span class="grow">{{ tr(profile.failure) }}</span>
                   <button
                     v-if="profile.kind === 'subscription'"
                     type="button"
-                    class="link-btn home-update"
+                    class="link-btn"
                     :disabled="updateBusy"
                     :aria-busy="updateBusy || undefined"
-                    data-testid="update-subscription"
-                    @click="store.update(profile.id)"
+                    data-testid="home-profile-retry"
+                    @click.stop="store.update(profile.id)"
                   >
                     <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
-                    {{ updateBusy ? tr('更新中') : tr('更新') }}
-                  </button>
-                  <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click="store.go('profiles')">
-                    <Icon name="chevron-right" :size="16" />
+                    {{ updateBusy ? tr('更新中') : tr('重试') }}
                   </button>
                 </span>
-              </template>
-              <template v-else-if="snap.custom_profile_active">
-                <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
-                <span class="home-row-main" data-testid="home-custom-profile-summary">
-                  <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
-                  <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
-                  <span class="home-row-sub">{{ tr('未依赖远程订阅，可在配置页增删节点或配置落地分流规则') }}</span>
+                <span v-if="profile.override_error" class="field-error home-profile-failure">
+                  <Icon name="alert" :size="13" />
+                  <span class="grow">{{ tr(profile.override_error) }}</span>
+                  <button type="button" class="link-btn" data-testid="home-override-fix" @click.stop="openProfileOverride(profile.id)">{{ tr('修改覆写') }}</button>
                 </span>
-                <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" @click="store.go('profiles')">
+              </span>
+              <span class="home-row-trailing">
+                <button
+                  v-if="profile.kind === 'subscription'"
+                  type="button"
+                  class="link-btn home-update"
+                  :disabled="updateBusy"
+                  :aria-busy="updateBusy || undefined"
+                  data-testid="update-subscription"
+                  @click.stop="store.update(profile.id)"
+                >
+                  <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
+                  {{ updateBusy ? tr('更新中') : tr('更新') }}
+                </button>
+                <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click.stop="store.go('profiles')">
                   <Icon name="chevron-right" :size="16" />
                 </button>
-              </template>
-              <template v-else>
-                <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
-                <span v-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="home-row-main home-row-sub" data-testid="home-custom-only-hint">
-                  {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
-                </span>
-                <span v-else class="home-row-main home-row-sub">{{ tr('还没有启用配置，去配置页选择一份') }}</span>
-                <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" @click="store.go('profiles')">
-                  <Icon name="chevron-right" :size="16" />
-                </button>
-              </template>
+              </span>
             </div>
+            <button
+              v-else-if="snap.custom_profile_active"
+              type="button"
+              class="home-row home-row-btn home-profile home-profile-row"
+              data-testid="profile-card"
+              @click="store.go('profiles')"
+            >
+              <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+              <span class="home-row-main" data-testid="home-custom-profile-summary">
+                <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
+                <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
+                <span class="home-row-sub">{{ tr('未依赖远程订阅，可在配置页增删节点或配置落地分流规则') }}</span>
+              </span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
+            </button>
+            <button
+              v-else
+              type="button"
+              class="home-row home-row-btn home-profile-row"
+              data-testid="profile-card"
+              @click="store.go('profiles')"
+            >
+              <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+              <span v-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="home-row-main home-row-sub" data-testid="home-custom-only-hint">
+                {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
+              </span>
+              <span v-else class="home-row-main home-row-sub">{{ tr('还没有启用配置，去配置页选择一份') }}</span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
+            </button>
 
             <!-- Exit IP (R3, R7): one row; the sheet holds copy, details and re-query. -->
             <button
@@ -1295,42 +1312,43 @@ onBeforeUnmount(() => {
             </button>
 
             <!-- 今日用量 (R7): only while the Home preference is on. -->
-            <div v-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
+            <button
+              v-if="todayUsageOn && todaySummary && (trafficHistoryEnabled || todaySummary.total)"
+              type="button"
+              class="home-row home-row-btn"
+              :aria-label="t('settings.traffic.open')"
+              data-testid="today-usage-card"
+              @click="store.openTrafficStats()"
+            >
               <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
-              <template v-if="todaySummary && (trafficHistoryEnabled || todaySummary.total)">
-                <span class="home-row-main">
-                  <span class="home-row-title">{{ tr('今日用量') }}</span>
-                  <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
-                    {{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}
-                  </span>
-                  <span v-else class="home-row-sub" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
+              <span class="home-row-main">
+                <span class="home-row-title">{{ tr('今日用量') }}</span>
+                <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
+                  {{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}
                 </span>
-                <span class="home-row-value home-today mono">
-                  <span><Icon name="down" :size="11" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
-                  <span><Icon name="up" :size="11" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
-                </span>
-                <button
-                  type="button"
-                  class="icon-btn sm"
-                  :title="t('settings.traffic.open')"
-                  :aria-label="t('settings.traffic.open')"
-                  data-testid="today-usage-open"
-                  @click="store.openTrafficStats()"
-                ><Icon name="chevron-right" :size="16" /></button>
-              </template>
-              <template v-else>
-                <span class="home-row-main">
-                  <span class="home-row-title">{{ tr('今日用量') }}</span>
-                  <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
-                </span>
-                <button
-                  v-if="todayUsage"
-                  type="button"
-                  class="link-btn"
-                  data-testid="today-usage-enable"
-                  @click="store.setTrafficRecording(true)"
-                >{{ t('traffic.enable') }}</button>
-              </template>
+                <span v-else class="home-row-sub" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
+              </span>
+              <span class="home-row-value home-today mono">
+                <span><Icon name="down" :size="11" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
+                <span><Icon name="up" :size="11" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
+              </span>
+              <span class="home-chevron" data-testid="today-usage-open" aria-hidden="true">
+                <Icon name="chevron-right" :size="16" />
+              </span>
+            </button>
+            <div v-else-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
+              <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
+              <span class="home-row-main">
+                <span class="home-row-title">{{ tr('今日用量') }}</span>
+                <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
+              </span>
+              <button
+                v-if="todayUsage"
+                type="button"
+                class="link-btn"
+                data-testid="today-usage-enable"
+                @click="store.setTrafficRecording(true)"
+              >{{ t('traffic.enable') }}</button>
             </div>
 
             <!-- Traffic stats while disconnected; when connected the chart header carries the entry. -->

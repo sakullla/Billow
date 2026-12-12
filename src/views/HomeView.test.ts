@@ -728,4 +728,64 @@ describe('HomeView Surge/Stash modular Bento dashboard (R3, R4)', () => {
     expect(strip.find('[data-testid="home-tool-network-check"]').text()).toContain('Service availability')
     expect(strip.text()).not.toMatch(/[\u4e00-\u9fff]/)
   })
+
+  it('makes today-usage-card a full-row non-nested button when stats are available', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    vi.spyOn(backend, 'trafficHistory').mockResolvedValue({
+      enabled: true,
+      retention_days: 90,
+      today: '2026-12-12',
+      from: '2026-12-12',
+      to: '2026-12-12',
+      entries: [
+        { date: '2026-12-12', profile: 'A', group: 'G', node: 'N', direct: false, upload: 120, download: 480 },
+      ],
+    })
+    await store.setTrafficRecording(true)
+    await store.setHomeTodayUsage(true)
+    await settle(100)
+
+    const card = wrapper.find('[data-testid="today-usage-card"]')
+    expect(card.element.tagName).toBe('BUTTON')
+    expect(card.findAll('button')).toHaveLength(0)
+
+    // Clicking the title text inside the row body (not just the chevron) opens TrafficStatsDialog.
+    await card.find('.home-row-title').trigger('click')
+    await flushPromises()
+    expect(store.trafficStatsOpen.value).toBe(true)
+  })
+
+  it('makes profile-card body navigate to profiles while keeping nested update action isolated', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    const updateSpy = vi.spyOn(backend, 'update')
+    const activeId = store.current.value!.id
+
+    // Clicking nested update-subscription runs update without navigating away to profiles.
+    const profileCard = wrapper.find('[data-testid="profile-card"]')
+    await profileCard.find('[data-testid="update-subscription"]').trigger('click')
+    await settle(300)
+    expect(updateSpy).toHaveBeenCalledWith(activeId)
+    expect(store.page.value).toBe('home')
+
+    // Clicking the profile-card row body / title navigates to profiles.
+    await profileCard.find('.home-row-title').trigger('click')
+    await flushPromises()
+    expect(store.page.value).toBe('profiles')
+
+    // Standalone custom profile branch renders as a full-row <button> navigating to profiles.
+    store.go('home')
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      active_id: null,
+      profiles: [],
+      custom_profile_active: true,
+    }
+    await flushPromises()
+    const customCard = wrapper.find('[data-testid="profile-card"]')
+    expect(customCard.element.tagName).toBe('BUTTON')
+    expect(customCard.findAll('button')).toHaveLength(0)
+    await customCard.trigger('click')
+    await flushPromises()
+    expect(store.page.value).toBe('profiles')
+  })
 })
