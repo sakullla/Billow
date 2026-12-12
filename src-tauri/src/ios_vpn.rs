@@ -772,7 +772,11 @@ pub async fn ios_vpn_disconnect(app: tauri::AppHandle) -> Result<(), IosVpnError
                 crate::cancel_active_node_test(&app);
             },
             || {
-                crate::with_profile(&app, |session| crate::checkpoint_traffic_history(&app, session));
+                crate::with_profile(&app, |session| {
+                    crate::checkpoint_traffic_history(&app, session);
+                    // A user stop is never a Kill Switch block (R5).
+                    session.book.note_packet_user_disconnect();
+                });
             },
         )
     })

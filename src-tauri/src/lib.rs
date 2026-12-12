@@ -111,6 +111,12 @@ impl ProfileStore {
         (run_id, cancel)
     }
 
+    /// Start a background test only while no other test runs: a user's
+    /// manual test is never cancelled by an automatic one (R6).
+    fn try_begin_background_node_test(&self) -> Option<(u64, std::sync::Arc<AtomicBool>)> {
+        claim_idle_node_test(&self.active_test, &self.test_seq)
+    }
+
     fn cancel_node_test(&self) -> bool {
         let mut active = self
             .active_test
@@ -135,6 +141,20 @@ impl ProfileStore {
     }
 }
 
+fn claim_idle_node_test(
+    active: &Mutex<Option<ActiveNodeTest>>,
+    seq: &std::sync::atomic::AtomicU64,
+) -> Option<(u64, std::sync::Arc<AtomicBool>)> {
+    let mut active = active.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if active.is_some() {
+        return None;
+    }
+    let run_id = seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    *active = Some(ActiveNodeTest { run_id, cancel: std::sync::Arc::clone(&cancel) });
+    Some((run_id, cancel))
+}
+
 struct ActiveNodeTestGuard<'a> {
     store: &'a ProfileStore,
     run_id: u64,
@@ -155,7 +175,7 @@ fn run_node_test_inner(
     store: &ProfileStore,
     scope: profile::NodeTestScope<'_>,
     prepare_phase1: impl FnOnce(&mut ProfileSession),
-    mut on_event: impl FnMut(nodes::NodeTestEvent),
+    on_event: impl FnMut(nodes::NodeTestEvent),
 ) -> ProfileSnapshot {
     let (run_id, cancel) = store.begin_node_test();
     let _guard = ActiveNodeTestGuard { store, run_id };
@@ -172,6 +192,19 @@ fn run_node_test_inner(
         }
     };
 
+    run_node_test_plan(store, run_id, &cancel, plan, on_event)
+        .unwrap_or_else(|| lock_profiles(&store.session).book.snapshot())
+}
+
+/// Phases 2 and 3 of a node test. `None` when the run was cancelled before
+/// its results could be committed.
+fn run_node_test_plan(
+    store: &ProfileStore,
+    run_id: u64,
+    cancel: &AtomicBool,
+    plan: profile::NodeTestPlan,
+    mut on_event: impl FnMut(nodes::NodeTestEvent),
+) -> Option<ProfileSnapshot> {
     // Phase 2: lock-free concurrent probing with cancellation & streamed progress.
     let total = plan.nodes.len();
     let mut tested = 0usize;
@@ -180,7 +213,7 @@ fn run_node_test_inner(
         &plan.endpoint,
         &plan.nodes,
         &plan.catalog,
-        Some(cancel.as_ref()),
+        Some(cancel),
         &mut |node, delay, failed| {
             if !emit_progress || cancel.load(Ordering::Acquire) {
                 return;
@@ -200,14 +233,34 @@ fn run_node_test_inner(
     // Phase 3: short lock on `session` to commit only if uncancelled & unchanged.
     let mut session = lock_profiles(&store.session);
     if cancel.load(Ordering::Acquire) {
-        return session.book.snapshot();
+        return None;
     }
     let ProfileSession { book, runtime, .. } = &mut *session;
     let current_session = runtime.kernel_session();
     if book.finish_node_test(&plan, outcome, runtime, current_session) {
         runtime.invalidate_node_catalog();
     }
-    book.snapshot()
+    Some(book.snapshot())
+}
+
+/// The automatic test after a subscription refresh (R6): skipped without a
+/// word when another test runs or the kernel is not ready, and dropped when a
+/// manual test takes over.
+fn run_background_node_test(
+    store: &ProfileStore,
+    prepare_phase1: impl FnOnce(&mut ProfileSession),
+    on_event: impl FnMut(nodes::NodeTestEvent),
+) -> Option<ProfileSnapshot> {
+    let (run_id, cancel) = store.try_begin_background_node_test()?;
+    let _guard = ActiveNodeTestGuard { store, run_id };
+    let plan = {
+        let mut session = lock_profiles(&store.session);
+        prepare_phase1(&mut session);
+        let ProfileSession { book, runtime, .. } = &mut *session;
+        let kernel_session = runtime.kernel_session();
+        book.prepare_background_node_test(profile::NodeTestScope::All, runtime, kernel_session)?
+    };
+    run_node_test_plan(store, run_id, &cancel, plan, on_event)
 }
 
 fn run_node_test(app: &AppHandle, scope: profile::NodeTestScope<'_>) -> ProfileSnapshot {
@@ -570,6 +623,51 @@ fn prepare_runtime_paths(
     session.runtime.set_rust_kernel_path(rust);
     session.tun.set_kernel_path(active_tun_kernel);
     session.runtime.set_engine(session.book.engine());
+    // A kernel start must not race the launch-time Linux Kill Switch cleanup,
+    // which would delete the rules that start installs (R5).
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    LINUX_KILL_SWITCH_CLEANUP.wait();
+}
+
+/// Lets kernel operations wait for a background startup task (R5, R9): the
+/// launch thread never blocks on it, only a kernel start that follows does.
+struct StartupGate {
+    pending: Mutex<bool>,
+    done: std::sync::Condvar,
+}
+
+#[cfg_attr(not(any(test, all(target_os = "linux", not(target_os = "android")))), allow(dead_code))]
+impl StartupGate {
+    const fn new() -> Self {
+        Self { pending: Mutex::new(false), done: std::sync::Condvar::new() }
+    }
+
+    fn begin(&self) {
+        *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    }
+
+    fn finish(&self) {
+        *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+        self.done.notify_all();
+    }
+
+    fn wait(&self) {
+        let pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _done = self
+            .done
+            .wait_while(pending, |pending| *pending)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+static LINUX_KILL_SWITCH_CLEANUP: StartupGate = StartupGate::new();
+
+/// Only an install that has the Kill Switch on can have rules left behind by
+/// a crashed kernel; default installs start exactly as before (R9).
+#[cfg_attr(not(any(test, all(target_os = "linux", not(target_os = "android")))), allow(dead_code))]
+fn linux_startup_cleanup_needed(kill_switch_enabled: bool, rust_kernel: Option<&std::path::Path>) -> bool {
+    kill_switch_enabled && rust_kernel.is_some()
 }
 
 fn prepare_profiles(app: &tauri::App) {
@@ -605,11 +703,20 @@ fn prepare_profiles(app: &tauri::App) {
         book.set_insecure_marks(lock(&store.state).insecure_node_marks);
     }
     // No kernel runs yet: lift Kill Switch rules a crashed Linux kernel left
-    // behind (R5). Windows blocks vanish with the dynamic WFP session and
-    // Apple's with the tunnel.
+    // behind (R5), off the launch thread and only with the switch on. Windows
+    // blocks vanish with the dynamic WFP session and Apple's with the tunnel.
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    if let Some(kernel) = rust_kernel_path(app.handle()) {
-        let _ = takeover::cleanup_linux_kill_switch(&kernel);
+    {
+        let kernel = rust_kernel_path(app.handle());
+        if linux_startup_cleanup_needed(book.kill_switch_settings().0, kernel.as_deref()) {
+            if let Some(kernel) = kernel {
+                LINUX_KILL_SWITCH_CLEANUP.begin();
+                std::thread::spawn(move || {
+                    let _ = takeover::cleanup_linux_kill_switch(&kernel);
+                    LINUX_KILL_SWITCH_CLEANUP.finish();
+                });
+            }
+        }
     }
     let mut installed = takeover::HostInstalledApps;
     book.refresh_installed(&mut installed);
@@ -1197,6 +1304,10 @@ fn observe_packet_session(
             let installed = live.or_else(|| rows.iter().find(|row| row.installed && row.engine == book.engine().as_str()));
             runtime.ios_resource_dir = installed.and_then(|row| row.resource_dir.clone());
             book.sync_packet_tunnel_view(runtime, live, connection_details);
+            // The extension's own error marks an unexpected stop, which the
+            // system blocks while includeAllNetworks is set (R5).
+            let extension_error = installed.and_then(|row| row.last_error.clone());
+            book.observe_packet_kill_switch(extension_error.as_deref());
             Some(rows)
         }
         Err(error) => {
@@ -1216,10 +1327,12 @@ fn sync_packet_session(session: &mut ProfileSession, connection_details: bool) -
 fn profile_snapshot(app: &AppHandle, connection_details: bool) -> ProfileSnapshot {
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
-        return with_profile(app, |session| ProfileSnapshot {
+        let snapshot = with_profile(app, |session| ProfileSnapshot {
             ios_engines: sync_packet_session(session, connection_details),
             ..session.book.snapshot()
         });
+        emit_kill_switch_state(app, &snapshot);
+        return snapshot;
     }
     let (mihomo, rust) = engine_paths(app);
     let store = app.state::<ProfileStore>();
@@ -1237,12 +1350,17 @@ fn profile_snapshot(app: &AppHandle, connection_details: bool) -> ProfileSnapsho
     if !runtime.running() {
         if let Some(recovered) = book.recover_crashed_kernel(runtime, proxy, tun, vpn) {
             drop(session);
+            emit_kill_switch_state(app, &recovered);
             publish_android(app);
             return recovered;
         }
     }
     book.sync_runtime_view(runtime, connection_details);
-    book.snapshot()
+    let snapshot = book.snapshot();
+    drop(session);
+    // The polled read also heals a missed transition (R5).
+    emit_kill_switch_state(app, &snapshot);
+    snapshot
 }
 
 fn with_profile<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> T) -> T {
@@ -1290,6 +1408,7 @@ fn activate_profile(app: &AppHandle, id: &str, update: bool) -> ProfileSnapshot 
         book.reconcile_system_proxy(proxy);
         book.snapshot()
     };
+    emit_kill_switch_state(app, &snapshot);
     // Switching profiles can release or re-establish the VPN (R41).
     sync_ios_shortcuts_index(&snapshot);
     publish_android(app);
@@ -1305,7 +1424,12 @@ fn with_session(
     let store = app.state::<ProfileStore>();
     let mut session = lock_profiles(&store.session);
     prepare_runtime_paths(&mut session, mihomo, rust);
-    change(&mut session)
+    let snapshot = change(&mut session);
+    drop(session);
+    // Every snapshot-producing session change (connect, disconnect, TUN, tray,
+    // Android toggles) keeps the Kill Switch event in step (R5).
+    emit_kill_switch_state(app, &snapshot);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -1682,6 +1806,9 @@ fn with_session_result<T>(
         let ProfileSession { book, proxy, .. } = &mut *session;
         book.reconcile_system_proxy(proxy);
     }
+    let (blocking, reason) = kill_switch_state_of(&session.book);
+    drop(session);
+    sync_kill_switch_event(app, blocking, reason);
     outcome
 }
 
@@ -2793,22 +2920,38 @@ struct KillSwitchStatus {
     blocking: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 struct KillSwitchEvent {
     blocking: bool,
     reason: Option<String>,
 }
 
+/// Last `kill-switch-blocking` value sent to the window.
 static KILL_SWITCH_BLOCKING: AtomicBool = AtomicBool::new(false);
 
+/// The event to send when the book's block state differs from the last one
+/// sent; `None` when nothing changed.
+fn kill_switch_event_change(last: &AtomicBool, blocking: bool, reason: Option<String>) -> Option<KillSwitchEvent> {
+    (last.swap(blocking, Ordering::SeqCst) != blocking)
+        .then(|| KillSwitchEvent { blocking, reason: if blocking { reason } else { None } })
+}
+
 /// `kill-switch-blocking` fires when the block starts or ends; the home banner
-/// with 恢复网络 only exists while it is on.
-fn emit_kill_switch_state(app: &AppHandle, snapshot: &ProfileSnapshot) {
-    let blocking = snapshot.kill_switch_blocking;
-    if KILL_SWITCH_BLOCKING.swap(blocking, Ordering::SeqCst) != blocking {
-        let reason = if blocking { snapshot.failure.clone() } else { None };
-        let _ = app.emit("kill-switch-blocking", KillSwitchEvent { blocking, reason });
+/// with 恢复网络 only exists while it is on. Every path that changes the
+/// session reports here, so a block lifted by connect / disconnect / TUN off
+/// is announced as well.
+fn sync_kill_switch_event(app: &AppHandle, blocking: bool, reason: Option<String>) {
+    if let Some(event) = kill_switch_event_change(&KILL_SWITCH_BLOCKING, blocking, reason) {
+        let _ = app.emit("kill-switch-blocking", event);
     }
+}
+
+fn kill_switch_state_of(book: &ProfileBook) -> (bool, Option<String>) {
+    (book.kill_switch_blocking(), book.kill_switch_block_reason())
+}
+
+fn emit_kill_switch_state(app: &AppHandle, snapshot: &ProfileSnapshot) {
+    sync_kill_switch_event(app, snapshot.kill_switch_blocking, snapshot.failure.clone());
 }
 
 fn kill_switch_host(engine: Engine) -> takeover::KillSwitchHost {
@@ -2941,9 +3084,8 @@ fn auto_test_after_refresh(app: &AppHandle, id: &str) {
         let store = app.state::<ProfileStore>();
         let (mihomo, rust) = engine_paths(&app);
         let events = app.clone();
-        let snapshot = run_node_test_inner(
+        let Some(snapshot) = run_background_node_test(
             &store,
-            profile::NodeTestScope::All,
             |session| prepare_runtime_paths(session, mihomo, rust),
             |event| {
                 results.push(nodes::NodeDelay {
@@ -2952,7 +3094,9 @@ fn auto_test_after_refresh(app: &AppHandle, id: &str) {
                 });
                 let _ = events.emit("node-test", event);
             },
-        );
+        ) else {
+            return;
+        };
         if results.is_empty() {
             return;
         }
@@ -4287,7 +4431,11 @@ fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession)
     let store = app.state::<ProfileStore>();
     let mut session = lock_profiles(&store.session);
     prepare_runtime_paths(&mut session, mihomo, rust);
-    change(&mut session)
+    let outcome = change(&mut session);
+    let (blocking, reason) = kill_switch_state_of(&session.book);
+    drop(session);
+    sync_kill_switch_event(app, blocking, reason);
+    outcome
 }
 
 /// Checks subscription and remote-override update intervals once a minute (R1).
@@ -5822,7 +5970,8 @@ fn publish_android(app: &AppHandle) {
     // Serialize snapshot and publication so a delayed JNI call cannot replace
     // a newer disconnected status while the ticker is parked.
     let mut observed = OBSERVED.lock().unwrap_or_else(|error| error.into_inner());
-    let (link, launch) = with_profile(app, |session| {
+    let (link, launch, kill_switch) = with_profile(app, |session| {
+        let kill_switch = kill_switch_state_of(&session.book);
         let mut link = session.book.link_status();
         let sample = (link.connected && current_android_metric_demand().widget_rates)
             .then(|| session.runtime.android_traffic_sample()).flatten();
@@ -5835,8 +5984,9 @@ fn publish_android(app: &AppHandle) {
             // the disconnect checkpoint, even with an in-flight HTTP read.
             traffic.observe_android_vpn(link.connected, launch);
         }
-        (link, launch)
+        (link, launch, kill_switch)
     });
+    sync_kill_switch_event(app, kill_switch.0, kill_switch.1);
     ANDROID_LINK_CONNECTED.store(link.connected, Ordering::SeqCst);
     let (was_connected, previous_launch) =
         std::mem::replace(&mut *observed, (link.connected, launch));
@@ -9320,5 +9470,58 @@ rules:
         assert_eq!(android_mode_ready("rule", false), 2, "never starts the kernel");
         assert_eq!(android_mode_ready("script", true), 2);
         assert_eq!(android_mode_ready("", true), 2);
+    }
+
+    #[test]
+    fn the_kill_switch_event_follows_every_block_change_not_only_restore() {
+        let last = AtomicBool::new(false);
+        assert!(kill_switch_event_change(&last, false, None).is_none(), "idle: nothing sent");
+        let on = kill_switch_event_change(&last, true, Some("blocked".into())).unwrap();
+        assert_eq!(on, KillSwitchEvent { blocking: true, reason: Some("blocked".into()) });
+        assert!(kill_switch_event_change(&last, true, Some("blocked".into())).is_none(), "no repeat");
+        // A connect / disconnect / TUN-off snapshot without the block clears it…
+        let off = kill_switch_event_change(&last, false, Some("stale".into())).unwrap();
+        assert_eq!(off, KillSwitchEvent { blocking: false, reason: None });
+        // …so the next crash block is announced again.
+        assert!(kill_switch_event_change(&last, true, None).is_some_and(|event| event.blocking));
+    }
+
+    #[test]
+    fn an_automatic_test_never_takes_over_a_running_manual_test() {
+        let active = Mutex::new(None);
+        let seq = std::sync::atomic::AtomicU64::new(0);
+        let manual = std::sync::Arc::new(AtomicBool::new(false));
+        *active.lock().unwrap() = Some(ActiveNodeTest { run_id: 7, cancel: std::sync::Arc::clone(&manual) });
+        assert!(claim_idle_node_test(&active, &seq).is_none(), "busy: skip");
+        assert!(!manual.load(Ordering::SeqCst), "the manual test keeps running");
+        assert_eq!(active.lock().unwrap().as_ref().map(|test| test.run_id), Some(7));
+        *active.lock().unwrap() = None;
+        let (run_id, cancel) = claim_idle_node_test(&active, &seq).expect("idle: runs");
+        assert_eq!(run_id, 1);
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(claim_idle_node_test(&active, &seq).is_none(), "one at a time");
+    }
+
+    #[test]
+    fn the_linux_startup_cleanup_is_gated_and_waited_for_only_by_kernel_starts() {
+        let kernel = std::path::Path::new("/opt/billow/billow-kernel");
+        assert!(!linux_startup_cleanup_needed(false, Some(kernel)), "default installs: no process at launch");
+        assert!(!linux_startup_cleanup_needed(true, None));
+        assert!(linux_startup_cleanup_needed(true, Some(kernel)));
+
+        static GATE: StartupGate = StartupGate::new();
+        GATE.wait(); // nothing pending: returns at once
+        GATE.begin();
+        let waited = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&waited);
+        let waiter = std::thread::spawn(move || {
+            GATE.wait();
+            flag.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!waited.load(Ordering::SeqCst), "a kernel start waits for the cleanup");
+        GATE.finish();
+        waiter.join().unwrap();
+        assert!(waited.load(Ordering::SeqCst));
     }
 }

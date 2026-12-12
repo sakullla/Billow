@@ -787,6 +787,32 @@ pub fn plan_kill_switch_filters(input: &KillSwitchPlanInput) -> Vec<WfpFilterPla
     plan
 }
 
+/// Client processes that already have an exit watcher lifting the Kill
+/// Switch block (R5). Every arm arrives on a new pipe session, so without
+/// this each TUN reconnect would add one more thread waiting on the client.
+#[derive(Debug, Default)]
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub struct KillSwitchWatchers {
+    watched: std::collections::BTreeSet<u32>,
+}
+
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+impl KillSwitchWatchers {
+    /// `true` when `pid` has no watcher yet and the caller must start one.
+    pub fn claim(&mut self, pid: u32) -> bool {
+        self.watched.insert(pid)
+    }
+
+    /// The watcher of `pid` finished (process exit or service stop).
+    pub fn release(&mut self, pid: u32) {
+        self.watched.remove(&pid);
+    }
+
+    pub fn len(&self) -> usize {
+        self.watched.len()
+    }
+}
+
 /// Kill Switch client calls (one short pipe connection each). The block is
 /// owned by this client process: the service lifts it when the process exits,
 /// and the dynamic WFP session disappears with the service.
@@ -871,7 +897,7 @@ mod platform {
         EditionConfig, FLAG_INSTALL, FLAG_POLICY_SOURCE, FLAG_REPAIR, FLAG_RESTART, FLAG_RUN,
         FLAG_UNINSTALL, MAX_IPC_LINE_BYTES, ServiceInstallContext, ServiceRequest, ServiceResponse,
         ServiceState, TrustedServicePolicy, ValidatedLaunch, WinServiceStatus,
-        KillSwitchPlanInput, WfpCondition, WfpLayer, plan_kill_switch_filters,
+        KillSwitchPlanInput, KillSwitchWatchers, WfpCondition, WfpLayer, plan_kill_switch_filters,
         classify_service_state, decode_request_line, encode_response_line, expected_version,
         has_reparse_or_symlink, paths_equal, stage_rust_runtime,
         validate_launch_paths_with_policy, validate_pinned_rust_runtime, verify_client_image_path,
@@ -1642,7 +1668,9 @@ mod platform {
         /// Armed Kill Switch (R5): closing the dynamic WFP session removes
         /// every filter, so dropping it is the disarm.
         kill_switch: Mutex<Option<(u64, wfp::DynamicSession)>>,
-        kill_switch_owner: AtomicU64,
+        /// Client process whose exit lifts the block; one watcher thread
+        /// per client process, however often it re-arms.
+        kill_switch_watchers: Mutex<KillSwitchWatchers>,
     }
 
     impl ServiceRuntimeState {
@@ -1657,7 +1685,7 @@ mod platform {
                 active_kernel: Mutex::new(None),
                 last_kernel: Mutex::new(None),
                 kill_switch: Mutex::new(None),
-                kill_switch_owner: AtomicU64::new(0),
+                kill_switch_watchers: Mutex::new(KillSwitchWatchers::default()),
             }
         }
 
@@ -1668,6 +1696,16 @@ mod platform {
         fn disarm_kill_switch(&self) {
             let taken = self.kill_switch.lock().unwrap_or_else(|p| p.into_inner()).take();
             drop(taken);
+        }
+
+        /// Disarm only while `owner` still holds the block.
+        fn disarm_kill_switch_owned_by(&self, owner: u64) {
+            let mut guard = self.kill_switch.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.as_ref().is_some_and(|(current, _)| *current == owner) {
+                let taken = guard.take();
+                drop(guard);
+                drop(taken);
+            }
         }
 
         /// Arm for `owner`; a new arm replaces the previous session.
@@ -1683,7 +1721,6 @@ mod platform {
             let session = wfp::DynamicSession::install(&plan)?;
             let mut guard = self.kill_switch.lock().unwrap_or_else(|p| p.into_inner());
             *guard = Some((owner, session));
-            self.kill_switch_owner.store(owner, Ordering::Release);
             Ok(())
         }
 
@@ -1917,7 +1954,7 @@ mod platform {
             }
             let session_id = state.next_session_id.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
-                handle_client_connection(cfg, policy, state, session_id, pipe, client_proc);
+                handle_client_connection(cfg, policy, state, session_id, client_pid, pipe, client_proc);
             });
         }
     }
@@ -2021,6 +2058,7 @@ mod platform {
         policy: TrustedServicePolicy,
         state: &'static ServiceRuntimeState,
         session_id: u64,
+        client_pid: u32,
         pipe_handle: OwnedHandle,
         client_proc: OwnedHandle,
     ) {
@@ -2099,23 +2137,31 @@ mod platform {
                         let _ = write_response(&pipe, &ServiceResponse::Error { message: "客户端进程不可用".to_string() });
                         continue;
                     };
-                    match state.arm_kill_switch(session_id, allow_lan, tun_interface.as_deref()) {
+                    // The block belongs to the client process, not this pipe
+                    // session: every arm request arrives on a fresh pipe.
+                    let owner = u64::from(client_pid);
+                    match state.arm_kill_switch(owner, allow_lan, tun_interface.as_deref()) {
                         Ok(()) => {
-                            // The block belongs to the client process: lift it
-                            // when that process exits (crash, quit) so a dead UI
-                            // never leaves the machine offline.
-                            std::thread::spawn(move || {
-                                let handles = [owner_proc.as_raw_handle(), state.stop_event.as_raw_handle()];
-                                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-                                if state.kill_switch_owner.load(Ordering::Acquire) == session_id {
-                                    let guard = state.kill_switch.lock().unwrap_or_else(|p| p.into_inner());
-                                    let owned = guard.as_ref().is_some_and(|(owner, _)| *owner == session_id);
-                                    drop(guard);
-                                    if owned {
-                                        state.disarm_kill_switch();
-                                    }
-                                }
-                            });
+                            // Lift it when that process exits (crash, quit) so a
+                            // dead UI never leaves the machine offline. One
+                            // watcher per client process, reused across re-arms.
+                            let claimed = state
+                                .kill_switch_watchers
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .claim(client_pid);
+                            if claimed {
+                                std::thread::spawn(move || {
+                                    let handles = [owner_proc.as_raw_handle(), state.stop_event.as_raw_handle()];
+                                    unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+                                    state
+                                        .kill_switch_watchers
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .release(client_pid);
+                                    state.disarm_kill_switch_owned_by(owner);
+                                });
+                            }
                             let _ = write_response(&pipe, &ServiceResponse::KillSwitch { armed: true });
                         }
                         Err(message) => {
@@ -3752,6 +3798,20 @@ mod tests {
             .iter()
             .filter(|item| item.layer.is_v6())
             .all(|item| !item.conditions.iter().any(|c| matches!(c, WfpCondition::RemoteV4 { .. }))));
+    }
+
+    #[test]
+    fn one_exit_watcher_per_client_process_however_often_it_rearms() {
+        let mut watchers = KillSwitchWatchers::default();
+        assert!(watchers.claim(4242), "first arm starts the watcher");
+        for _ in 0..10 {
+            assert!(!watchers.claim(4242), "TUN reconnects reuse it");
+        }
+        assert!(watchers.claim(5151), "another client gets its own");
+        assert_eq!(watchers.len(), 2);
+        watchers.release(4242);
+        assert_eq!(watchers.len(), 1);
+        assert!(watchers.claim(4242), "after the watcher ended a new arm watches again");
     }
 
     #[test]

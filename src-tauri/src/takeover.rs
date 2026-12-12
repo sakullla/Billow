@@ -203,6 +203,9 @@ pub trait TunGrant: Send {
     /// Lift a block left behind by a crashed kernel (恢复网络 / disconnect /
     /// switch off). Must not fail loudly: the caller is already releasing.
     fn release_kill_switch(&mut self) {}
+    /// The adapter the kernel about to carry TUN creates (configured name or
+    /// the engine default), so the Windows block permits exactly that one.
+    fn set_kill_switch_device(&mut self, _device: Option<String>) {}
 }
 
 /// Android VPN. `authorize` asks the system. `establish` starts the service and returns the TUN fd.
@@ -1052,6 +1055,10 @@ impl TunGrant for HostTun {
 
     fn hold_kill_switch(&mut self) -> bool {
         self.kill_switch.is_some() && self.kill_switch_armed
+    }
+
+    fn set_kill_switch_device(&mut self, device: Option<String>) {
+        self.tun_device = device.filter(|name| !name.trim().is_empty());
     }
 
     fn release_kill_switch(&mut self) {
@@ -5923,6 +5930,17 @@ mod tests {
         // A Mihomo binary or a missing file is a no-op success.
         assert_eq!(cleanup_linux_kill_switch(Path::new("/nonexistent/billow-kernel")), Ok(()));
         assert_eq!(cleanup_linux_kill_switch(Path::new("/nonexistent/mihomo")), Ok(()));
+    }
+
+    #[test]
+    fn host_tun_takes_the_effective_adapter_name_for_the_block() {
+        let mut tun = HostTun::with_evidence(|| TunEvidence { linux_node: true, utun: true, windows: true });
+        tun.set_kill_switch(true, false, None);
+        assert!(tun.tun_device.is_none());
+        TunGrant::set_kill_switch_device(&mut tun, Some("Billow".into()));
+        assert_eq!(tun.tun_device.as_deref(), Some("Billow"));
+        TunGrant::set_kill_switch_device(&mut tun, Some("  ".into()));
+        assert!(tun.tun_device.is_none());
     }
 
     #[test]
