@@ -3072,7 +3072,7 @@ export const UI_EN: Record<string, string> = {
   '未完成': 'Incomplete',
   '设备有原生 IPv6，但 VPN 已接管 IPv6 流量': 'The device has native IPv6, but the VPN captures IPv6 traffic',
   '设备有原生 IPv6，VPN 没有接管，其他应用的 IPv6 流量会直连': 'The device has native IPv6 that the VPN does not capture; other apps\' IPv6 traffic goes direct',
-  'UDP 不可达，WebRTC 无法暴露真实地址': 'UDP cannot get out, so WebRTC cannot expose the real address',
+  '代理拒绝了 UDP 转发，无法检测 WebRTC 暴露情况': 'The proxy refused to relay UDP, so WebRTC exposure could not be checked',
   '代理出口': 'Proxy exit',
   'DNS 解析器': 'DNS resolver',
   '代理 IPv6 出口': 'Proxy IPv6 exit',

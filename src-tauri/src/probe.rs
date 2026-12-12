@@ -1053,8 +1053,11 @@ pub enum StunOutcome {
 
 /// WebRTC from a STUN Binding (TUN, VPN, Packet Tunnel, or a direct check
 /// under the system proxy when the WebView has no WebRTC): a mapped address
-/// equal to the exit is safe, any other address is exposed, and UDP that
-/// never gets out cannot expose anything.
+/// equal to the exit is safe and any other address is exposed. Without a
+/// mapped address nothing was measured: a proxy that refuses UDP ASSOCIATE
+/// does not show that browsers' UDP is blocked (they may bypass the proxy),
+/// and silence may just be an unreachable STUN server, so both stay
+/// incomplete instead of being reported as safe.
 pub fn judge_stun(exit: &ExitSide, outcome: &StunOutcome) -> LeakCheck {
     match outcome {
         StunOutcome::Mapped(mapped) => {
@@ -1071,23 +1074,12 @@ pub fn judge_stun(exit: &ExitSide, outcome: &StunOutcome) -> LeakCheck {
                     .suggest(WEBRTC_SUGGESTIONS)
             }
         }
-        StunOutcome::UdpRejected => LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_udp_blocked")
+        StunOutcome::UdpRejected => LeakCheck::incomplete("webrtc", "webrtc_udp_rejected")
             .with(LeakEvidence::new(EVIDENCE_FACT, FACT_UDP_REJECTED)),
-        StunOutcome::NoResponse => LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_udp_blocked")
+        StunOutcome::NoResponse => LeakCheck::incomplete("webrtc", "webrtc_no_response")
             .with(LeakEvidence::new(EVIDENCE_FACT, FACT_UDP_NO_RESPONSE)),
         StunOutcome::ProxyUnreachable(_) | StunOutcome::SendFailed(_) => LeakCheck::incomplete("webrtc", "request_failed"),
         StunOutcome::Cancelled => LeakCheck::incomplete("webrtc", REASON_CANCELLED),
-    }
-}
-
-/// WebRTC from a direct STUN Binding (desktop system proxy). Silence there is
-/// not evidence that the browser's UDP is blocked (the STUN servers may just
-/// be unreachable right now), so it leaves the item incomplete.
-pub fn judge_stun_direct(exit: &ExitSide, outcome: &StunOutcome) -> LeakCheck {
-    match outcome {
-        StunOutcome::NoResponse => LeakCheck::incomplete("webrtc", "webrtc_no_response")
-            .with(LeakEvidence::new(EVIDENCE_FACT, FACT_UDP_NO_RESPONSE)),
-        other => judge_stun(exit, other),
     }
 }
 
@@ -1635,7 +1627,7 @@ pub fn leak_test_with(
 
     let webrtc = match (input.platform, input.webrtc_candidates.as_deref()) {
         (LeakPlatform::SystemProxy, Some(candidates)) => judge_webrtc_candidates(&exit, candidates),
-        (LeakPlatform::SystemProxy, None) => judge_stun_direct(&exit, &stun_direct(&endpoints.stun_servers, endpoints.stun_timeout, cancel)),
+        (LeakPlatform::SystemProxy, None) => judge_stun(&exit, &stun_direct(&endpoints.stun_servers, endpoints.stun_timeout, cancel)),
         _ => judge_stun(&exit, &stun_via_socks5(input.socks_addr, &endpoints.stun_servers, endpoints.stun_timeout, cancel)),
     };
     if cancelled() {
@@ -2041,19 +2033,20 @@ mod tests {
         assert_eq!((risk.status, risk.reason), (LeakStatus::Risk, "webrtc_exposes_address"));
         assert_eq!(values(&risk, EVIDENCE_STUN_MAPPED), ["203.0.113.9"]);
         assert_eq!(risk.suggestions, WEBRTC_SUGGESTIONS);
+        // A proxy that refuses UDP forwarding measured nothing: never safe.
         let rejected = judge_stun(&exit_sg(), &StunOutcome::UdpRejected);
-        assert_eq!((rejected.status, rejected.reason), (LeakStatus::Safe, "webrtc_udp_blocked"));
-        assert_eq!(judge_stun(&exit_sg(), &StunOutcome::NoResponse).status, LeakStatus::Safe);
+        assert_eq!((rejected.status, rejected.reason), (LeakStatus::Incomplete, "webrtc_udp_rejected"));
+        assert_eq!(values(&rejected, EVIDENCE_FACT), [FACT_UDP_REJECTED]);
+        // Neither does a relay (or direct path) that nobody answers.
+        let silent = judge_stun(&exit_sg(), &StunOutcome::NoResponse);
+        assert_eq!((silent.status, silent.reason), (LeakStatus::Incomplete, "webrtc_no_response"));
+        assert_eq!(values(&silent, EVIDENCE_FACT), [FACT_UDP_NO_RESPONSE]);
         let failed = judge_stun(&exit_sg(), &StunOutcome::ProxyUnreachable("refused".into()));
         assert_eq!((failed.status, failed.reason), (LeakStatus::Incomplete, "request_failed"));
         assert_eq!(judge_stun(&exit_sg(), &StunOutcome::Cancelled).reason, REASON_CANCELLED);
         let unsent = judge_stun(&exit_sg(), &StunOutcome::SendFailed("lookup failed".into()));
         assert_eq!((unsent.status, unsent.reason), (LeakStatus::Incomplete, "request_failed"));
 
-        // A direct STUN that nobody answers proves nothing.
-        let silent = judge_stun_direct(&exit_sg(), &StunOutcome::NoResponse);
-        assert_eq!((silent.status, silent.reason), (LeakStatus::Incomplete, "webrtc_no_response"));
-        assert_eq!(judge_stun_direct(&exit_sg(), &mapped("203.0.113.9")).status, LeakStatus::Risk);
     }
 
     #[test]
@@ -2263,7 +2256,7 @@ mod tests {
         // The STUN host has no usable (IPv4) address: nothing was sent, so nothing is proven.
         let outcome = stun_direct(&["[::1]:3478".into()], Duration::from_millis(500), &AtomicBool::new(false));
         assert!(matches!(outcome, StunOutcome::SendFailed(_)), "{outcome:?}");
-        assert_eq!(judge_stun_direct(&exit_sg(), &outcome).status, LeakStatus::Incomplete);
+        assert_eq!(judge_stun(&exit_sg(), &outcome).status, LeakStatus::Incomplete);
         assert!(matches!(stun_direct(&[], Duration::from_millis(100), &AtomicBool::new(false)), StunOutcome::SendFailed(_)));
     }
 
@@ -2454,7 +2447,7 @@ mod tests {
         let report = leak_test_with(&routed, &endpoints(direct_url.clone(), vec![stun.clone()]), &|_| panic!("no system resolver"), &AtomicBool::new(false));
         assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"));
         assert_eq!((report.ipv6.status, report.ipv6.reason), (LeakStatus::Safe, "ipv6_captured"));
-        assert_eq!((report.webrtc.status, report.webrtc.reason), (LeakStatus::Safe, "webrtc_udp_blocked"));
+        assert_eq!((report.webrtc.status, report.webrtc.reason), (LeakStatus::Incomplete, "webrtc_udp_rejected"));
 
         let skipped = input(proxy, socks, LeakPlatform::AppExcluded { routes_ipv6: false });
         let report = leak_test_with(&skipped, &endpoints(direct_url, vec![stun]), &|_| {}, &AtomicBool::new(false));

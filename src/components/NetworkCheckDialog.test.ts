@@ -358,10 +358,10 @@ describe('diagnostic code labels', () => {
       expect(PROBE_REASON_LABELS[code], code).toBeDefined()
     }
     // Mirrors the reason, evidence and fact codes of src-tauri/src/probe.rs.
-    for (const code of ['dns_hijacked', 'dns_no_resolvers', 'exit_unknown', 'dns_exit_side', 'dns_resolver_outside_exit', 'ipv6_no_egress', 'ipv6_bad_response', 'ipv6_via_exit', 'ipv6_bypasses_proxy', 'ipv6_captured', 'ipv6_not_captured', 'webrtc_no_public_candidate', 'webrtc_matches_exit', 'webrtc_exposes_address', 'webrtc_udp_blocked', 'webrtc_no_response', 'request_failed', 'cancelled']) {
+    for (const code of ['dns_hijacked', 'dns_no_resolvers', 'exit_unknown', 'dns_exit_side', 'dns_resolver_outside_exit', 'ipv6_no_egress', 'ipv6_bad_response', 'ipv6_via_exit', 'ipv6_bypasses_proxy', 'ipv6_captured', 'ipv6_not_captured', 'webrtc_no_public_candidate', 'webrtc_matches_exit', 'webrtc_exposes_address', 'webrtc_udp_rejected', 'webrtc_no_response', 'request_failed', 'cancelled']) {
       expect(LEAK_REASON_LABELS[code], code).toBeDefined()
     }
-    for (const code of ['app_excluded_from_vpn', 'platform_config_only', 'platform_app_excluded']) {
+    for (const code of ['app_excluded_from_vpn', 'platform_config_only', 'platform_app_excluded', 'webrtc_udp_blocked']) {
       expect(LEAK_REASON_LABELS[code], `${code} is gone with the config-only path`).toBeUndefined()
     }
     for (const code of ['safe', 'risk', 'incomplete']) expect(LEAK_STATUS_LABELS[code], code).toBeDefined()
