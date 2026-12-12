@@ -2873,8 +2873,11 @@ mod tests {
                     seen.lock().unwrap().push(line.clone());
                     let (status, body, delay) = route(&line);
                     std::thread::sleep(delay);
-                    respond(&mut stream, &status, &body);
+                    // Decrement before flushing the response so the client cannot
+                    // open the next connection while this completed handler is
+                    // still counted as in-flight on loaded CI runners.
                     active.fetch_sub(1, Ordering::SeqCst);
+                    respond(&mut stream, &status, &body);
                 });
             }
         });
