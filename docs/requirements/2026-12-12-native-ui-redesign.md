@@ -121,6 +121,7 @@ Android 与 iOS 同等纳入：Android 采用同一套原生精致风设计语�
 - 设置首页与各二级页为一致的分组列表风格；搜索任意设置项可直达并高亮；新的分组方案中每个既有设置项都有且只有一个归属位置。
 - 在设置/工具中点击「出口 IP」留在当前页并就地展示结果。
 - 网络检测在 Android / iOS VPN 模式与桌面端都能实测 DNS / IPv6 / WebRTC 并给出安全或有风险的结论及依据；人为制造泄漏（如关闭 DNS 劫持、不接管 IPv6）时能检出风险。
+- 验收分期（用户决定 2026-12-12「直接正式发版后再测」）：发版前以自动化测试（桩服务覆盖 DNS / IPv6 / STUN 各判定路径与人为泄漏场景）加本机 macOS Packet Tunnel 实测为准；Android（Mihomo 与 Billow Rust）、iOS 真机的应用内检测结论与 Mihomo 代理端口 SOCKS5 UDP 实测作为发版后核实项，由用户在正式版上执行，发现问题以补丁修复。经代理端口无法建立 UDP 转发（SOCKS5 UDP ASSOCIATE 被拒）时，WebRTC 结论须为「未完成」并说明原因，不得判为安全。
 - 流量统计面板在 390px 宽度下所有切换项完整可见且可点；Billow Rust 内核下「按域名」「按应用」有真实数据。
 
 ### R8 弹窗、底部抽屉、表单与反馈
@@ -170,6 +171,7 @@ Android 与 iOS 同等纳入：Android 采用同一套原生精致风设计语�
 - 用户 Android 截图（2026-12-12 13:16–13:18：工具页网络检测三项均「无法判断」、流量统计维度切换在窄屏被截断、导出/清除按钮堆叠）及反馈「重新规划跟设计设置」「设置里的出口 IP 一点击就跑到首页」（现状 `src/views/ToolsView.vue` `openExitIpTool` 调用 `store.go('home')`）：支持 R7。
 - 用户反馈「肯定要能测试啊」：泄漏检测必须真实实测，支持 R7.5 与 R11 例外。
 - 用户决定（2026-12-12）：「按域名」为空一并修复 Rust 内核采样：支持 R7.6 与 R11 例外。
+- 用户决定（2026-12-12）：「直接正式发版后再测」——真机网络检测核实改为发版后执行：支持 R7 验收分期。
 - 既有基线：`docs/requirements/2026-12-11-competitive-gap-diagnostics-protection.md`（新增功能默认关闭与入口规则）、`docs/resource-performance.md`、`AGENTS.md`：支持 R10。
 - 现状实现：`src/App.vue`、`src/styles.css`、`src/views/*.vue`、`src/views/settings/*`、`src/components/*`：支持 R1–R9 现状核对。
 
