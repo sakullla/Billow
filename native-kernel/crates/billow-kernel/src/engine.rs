@@ -688,6 +688,20 @@ struct DesktopTunControl {
     options: crate::desktop_tun::DesktopTunOptions,
     active: Option<crate::desktop_tun::DesktopTun>,
     config: Option<Arc<Config>>,
+    /// Linux kill switch of a device whose replacement and restore both
+    /// failed: it keeps the host blocking (fail-closed) until a later start
+    /// adopts it, the TUN is disabled, or the kernel stops.
+    held_kill_switch: Option<crate::desktop_tun::LinuxKillSwitch>,
+}
+
+#[cfg(feature = "desktop-tun")]
+impl Drop for DesktopTunControl {
+    fn drop(&mut self) {
+        drop(self.active.take());
+        if let Some(kill_switch) = self.held_kill_switch.take() {
+            kill_switch.remove_now();
+        }
+    }
 }
 
 #[cfg(feature = "desktop-tun")]
@@ -700,12 +714,38 @@ impl DesktopTunControl {
             return Ok(());
         }
         let retained_rule = self.active.as_ref().and_then(crate::desktop_tun::DesktopTun::retain_strict_ipv6);
+        // Both lifetimes enforce the kill switch: hand its rules over so the
+        // host keeps blocking while the device is replaced.
+        let mut retained_kill_switch = self.held_kill_switch.take();
+        if next.tun.kill_switch_active() {
+            if let Some(kill_switch) = self.active.as_ref().and_then(crate::desktop_tun::DesktopTun::take_kill_switch) {
+                if let Some(stale) = retained_kill_switch.replace(kill_switch) {
+                    stale.remove_now();
+                }
+            }
+        }
         drop(self.active.take());
         if !next.tun.enable {
             self.config = None;
+            if let Some(kill_switch) = retained_kill_switch.take() {
+                kill_switch.remove_now();
+            }
             return Ok(());
         }
-        match crate::desktop_tun::DesktopTun::start_attached(&next, core, self.options.clone(), retained_rule.as_ref()) {
+        let result = self.start_or_restore(core, next, retained_rule.as_ref(), &mut retained_kill_switch);
+        // Unconsumed only when no device came up: keep blocking.
+        self.held_kill_switch = retained_kill_switch;
+        result
+    }
+
+    fn start_or_restore(
+        &mut self,
+        core: &Arc<ControlCore>,
+        next: Arc<Config>,
+        retained_rule: Option<&Arc<crate::desktop_tun::LinuxStrictIpv6Rule>>,
+        retained_kill_switch: &mut Option<crate::desktop_tun::LinuxKillSwitch>,
+    ) -> Result<(), StartError> {
+        match crate::desktop_tun::DesktopTun::start_attached(&next, core, self.options.clone(), retained_rule, retained_kill_switch) {
             Ok(device) => {
                 self.active = Some(device);
                 self.config = Some(next);
@@ -713,7 +753,7 @@ impl DesktopTunControl {
             }
             Err(error) => {
                 if let Some(old) = self.config.take() {
-                    match crate::desktop_tun::DesktopTun::start_attached(&old, core, self.options.clone(), retained_rule.as_ref()) {
+                    match crate::desktop_tun::DesktopTun::start_attached(&old, core, self.options.clone(), retained_rule, retained_kill_switch) {
                         Ok(device) => {
                             self.active = Some(device);
                             self.config = Some(old);
@@ -1430,7 +1470,7 @@ impl Kernel {
         if tun.is_some() {
             return Err(StartError::Limits("desktop TUN control already initialized".into()));
         }
-        let mut lifecycle = DesktopTunControl { options, active: None, config: None };
+        let mut lifecycle = DesktopTunControl { options, active: None, config: None, held_kill_switch: None };
         lifecycle.apply(&self.control, self.config())?;
         *tun = Some(lifecycle);
         Ok(())

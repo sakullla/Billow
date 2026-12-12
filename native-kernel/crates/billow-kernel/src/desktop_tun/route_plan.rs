@@ -718,13 +718,29 @@ pub fn linux_kill_switch_conflict(rules: &str, rule_index: u32) -> Option<String
     None
 }
 
+/// Which leftover Billow policy rules [`plan_linux_kill_switch_cleanup`]
+/// deletes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillSwitchCleanup {
+    /// Fresh kill-switch TUN start: the crashed TUN block and every allowance
+    /// of an earlier session (its plan may differ from the new one); the
+    /// catch-all stays, so the host keeps blocking until the new plan is in.
+    Start,
+    /// User stop: every allowance and the catch-all, whatever plan added them.
+    Stop,
+    /// `cleanup-kill-switch`: the crashed TUN block, allowances and catch-all.
+    Full,
+}
+
 /// Commands that delete leftover Billow policy rules, derived from the
 /// current `ip rule show` / `ip -6 rule show` output (`None` = family not
 /// available). One `ip [-6] rule del priority P` per existing rule:
-/// * every rule at the kill-switch priorities when `remove_kill_switch`;
-/// * every rule at the TUN block priorities only when a kill-switch sentinel
-///   proves a Billow kill-switch session ended without its teardown **and**
-///   `tun_tables_empty` (the TUN table has no routes, so no device is alive).
+/// * every rule at the kill-switch allowance priority (all modes) and at the
+///   catch-all priority (`Stop`, `Full`);
+/// * every rule at the TUN block priorities (`Start`, `Full`) only when a
+///   kill-switch sentinel proves a Billow kill-switch session ended without
+///   its teardown **and** `tun_tables_empty` (the TUN table has no routes, so
+///   no device is alive).
 ///
 /// An empty result means there is nothing to clean.
 pub fn plan_linux_kill_switch_cleanup(
@@ -732,22 +748,19 @@ pub fn plan_linux_kill_switch_cleanup(
     rules_v4: Option<&str>,
     rules_v6: Option<&str>,
     tun_tables_empty: bool,
-    remove_kill_switch: bool,
+    mode: KillSwitchCleanup,
 ) -> Vec<Command> {
     let crashed = [rules_v4, rules_v6]
         .into_iter()
         .flatten()
         .any(|rules| linux_kill_switch_present(rules, rule_index));
     let mut priorities = Vec::new();
-    if crashed && tun_tables_empty {
+    if mode != KillSwitchCleanup::Stop && crashed && tun_tables_empty {
         priorities.extend(LINUX_TUN_RULE_OFFSETS.iter().filter_map(|offset| rule_index.checked_add(*offset)));
     }
-    if remove_kill_switch {
-        priorities.extend(
-            [LINUX_KILL_SWITCH_ALLOW, LINUX_KILL_SWITCH_BLOCK]
-                .iter()
-                .filter_map(|offset| rule_index.checked_add(*offset)),
-        );
+    priorities.extend(rule_index.checked_add(LINUX_KILL_SWITCH_ALLOW));
+    if mode != KillSwitchCleanup::Start {
+        priorities.extend(rule_index.checked_add(LINUX_KILL_SWITCH_BLOCK));
     }
     let mut commands = Vec::new();
     for (ipv6, rules) in [(false, rules_v4), (true, rules_v6)] {
@@ -1848,7 +1861,7 @@ mod tests {
     fn linux_kill_switch_cleanup_plans() {
         let del = |commands: Vec<Command>| rendered(&commands);
         // Recover network: kill-switch rules plus the crashed TUN block.
-        let all = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), Some("9012:\tfrom all unreachable\n"), true, true));
+        let all = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), Some("9012:\tfrom all unreachable\n"), true, KillSwitchCleanup::Full));
         assert_eq!(all.iter().filter(|line| line.starts_with("ip rule del priority 9000")).count(), 1);
         assert_eq!(all.iter().filter(|line| line.starts_with("ip rule del priority 9001")).count(), 2);
         assert_eq!(all.iter().filter(|line| line.starts_with("ip rule del priority 9011")).count(), 2);
@@ -1856,18 +1869,23 @@ mod tests {
         assert!(all.contains(&"ip -6 rule del priority 9012".to_string()));
         assert!(!all.iter().any(|line| line.contains("priority 0") || line.contains("32766")));
         assert_eq!(all.len(), 9);
-        // TUN start: keep blocking, only drop the stale TUN block.
-        let start = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, true, false));
-        assert_eq!(start.len(), 5);
-        assert!(start.iter().all(|line| !line.contains("9011") && !line.contains("9012")));
+        // TUN start: keep the catch-all blocking, drop the stale TUN block and
+        // every stale allowance (the new plan is installed afresh).
+        let start = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, true, KillSwitchCleanup::Start));
+        assert_eq!(start.len(), 7);
+        assert_eq!(start.iter().filter(|line| line.contains("9011")).count(), 2);
+        assert!(start.iter().all(|line| !line.contains("9012")));
         // A live TUN (routes in its table) keeps its block.
-        let live = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, false, true));
+        let live = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, false, KillSwitchCleanup::Full));
         assert_eq!(live, ["ip rule del priority 9011", "ip rule del priority 9011", "ip rule del priority 9012"]);
+        // User stop: kill-switch priorities only, whatever the TUN tables hold.
+        let stop = del(plan_linux_kill_switch_cleanup(9000, Some(CRASHED_V4), None, true, KillSwitchCleanup::Stop));
+        assert_eq!(stop, ["ip rule del priority 9011", "ip rule del priority 9011", "ip rule del priority 9012"]);
         // Without the kill-switch sentinel the TUN block is never touched.
         let plain = "9000:\tfrom all to 198.18.0.0/30 lookup 2022\n9010:\tfrom all nop\n";
-        assert!(plan_linux_kill_switch_cleanup(9000, Some(plain), None, true, true).is_empty());
+        assert!(plan_linux_kill_switch_cleanup(9000, Some(plain), None, true, KillSwitchCleanup::Full).is_empty());
         // Nothing left: nothing to do (idempotent).
-        assert!(plan_linux_kill_switch_cleanup(9000, Some("0:\tfrom all lookup local\n"), Some(""), true, true).is_empty());
+        assert!(plan_linux_kill_switch_cleanup(9000, Some("0:\tfrom all lookup local\n"), Some(""), true, KillSwitchCleanup::Full).is_empty());
         assert!(linux_kill_switch_present(CRASHED_V4, 9000));
         assert!(!linux_kill_switch_present(CRASHED_V4, 9100));
     }
