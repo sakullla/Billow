@@ -41,7 +41,9 @@ describe('settings catalog', () => {
 
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
-    expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual(['general', 'proxy', 'network', 'dns', 'kernel', 'backup'])
+    expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
+      'general', 'appearance', 'stats', 'proxy', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about',
+    ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
     expect(new Set(SETTINGS_INDEX.map((entry) => entry.id)).size).toBe(SETTINGS_INDEX.length)
@@ -73,12 +75,14 @@ describe('settings page', () => {
     expect(wrapper.find('[data-setting="close-to-tray"]').exists()).toBe(true)
   })
 
-  it('opens on 通用 with top category tabs, and switches 系统代理 / TUN via sub-tabs without accordions', async () => {
+  it('opens on 通用 with a grouped source list, and switches 系统代理 / TUN via sub-tabs without accordions', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
     await flushPromises()
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
-    expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual(['通用', '系统与 TUN', '网络与测速', 'DNS', '内核', '备份与关于'])
+    expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
+      '系统代理与 TUN', '端口与局域网', 'DNS 与嗅探', '节点与测速', '通用', '外观', '首页与统计', '内核', '备份与同步', '关于',
+    ])
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
     await tabs.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
@@ -91,7 +95,11 @@ describe('settings page', () => {
     await tabs.find('[data-value="network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="network"] [data-testid="mixed-port-input"]').exists()).toBe(true)
-    expect(wrapper.find('[data-pane="behavior"]').exists()).toBe(true)
+    // Nodes & speed test has its own page now.
+    expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
+    await tabs.find('[data-value="nodes"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-pane="nodes"] [data-setting="test-url"]').exists()).toBe(true)
   })
 
   it('finds a folded row by search and opens its group to show it', async () => {
@@ -155,15 +163,17 @@ describe('settings page', () => {
     expect(wrapper.find('[data-testid="open-tun"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(true)
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(6)
+    // Nine categories plus the per-app access row.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(10)
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
-    expect(wrapper.find('[data-pane="behavior"]').exists()).toBe(true)
+    expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
   })
 
   it('switches color palettes immediately, persists them across restarts, and resets to default teal', async () => {
     const { wrapper, backend } = await mountApp()
+    storeOf(wrapper).openSettings('appearance')
     storeOf(wrapper).go('settings')
     await flushPromises()
 
@@ -201,44 +211,35 @@ describe('settings page', () => {
     expect(document.documentElement.getAttribute('data-palette')).toBeNull()
   })
 
-  it('supports left-button drag scrolling on the horizontal settings tabs bar without accidental tab activation', async () => {
+  it('moves through the settings source list with the arrow keys', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
     store.go('settings')
     await flushPromises()
 
     const nav = wrapper.find('[data-testid="settings-tabs"]')
-    const el = nav.element as HTMLElement
-    Object.defineProperty(el, 'scrollWidth', { value: 900, configurable: true })
-    Object.defineProperty(el, 'clientWidth', { value: 600, configurable: true })
-    el.scrollLeft = 10
-
-    await nav.trigger('mousedown', { button: 0, clientX: 300 })
-    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 220, bubbles: true }))
+    const first = nav.find('[data-value="proxy"]').element as HTMLButtonElement
+    first.focus()
+    await nav.trigger('keydown', { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(nav.find('[data-value="network"]').element)
+    await nav.trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(nav.find('[data-value="about"]').element)
+    // Focus alone does not switch the page; a click does.
+    expect(store.settingsTab.value).not.toBe('about')
+    await nav.find('[data-value="about"]').trigger('click')
     await flushPromises()
-    expect(el.scrollLeft).toBe(90)
-    expect(nav.classes()).toContain('dragging')
-
-    window.dispatchEvent(new MouseEvent('mouseup', { clientX: 220, bubbles: true }))
-    await flushPromises()
-    expect(nav.classes()).not.toContain('dragging')
-
-    // Click immediately following a drag is suppressed so it does not switch tabs.
-    await nav.find('[data-value="proxy"]').trigger('click')
-    await flushPromises()
-    expect(store.settingsTab.value).not.toBe('proxy')
+    expect(store.settingsTab.value).toBe('about')
   })
 
-  it('R7: routes legacy openSettings("behavior", ...) into merged Network & Speed and expands collapsed advanced sections on search', async () => {
+  it('R7: routes legacy openSettings("behavior", ...) into 节点与测速 and expands collapsed advanced sections on search', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
 
-    // Legacy tab id 'behavior' resolves cleanly into merged 'network' category with both panes rendered
+    // Legacy tab id 'behavior' resolves to the nodes category
     store.openSettings('behavior', 'test-url')
     await settle(100)
-    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('network')
-    expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
-    expect(wrapper.find('[data-pane="behavior"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('nodes')
+    expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(true)
     expect(wrapper.find('[data-setting="test-url"]').classes()).toContain('srow-flash')
 
     // Searching an advanced setting inside a collapsible SettingsSection auto-expands its ancestor <details>

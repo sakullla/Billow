@@ -183,7 +183,9 @@ describe('palette metadata single source of truth', () => {
     expect(stylesCss).toContain('.profile:focus-visible')
     expect(stylesCss).toContain('@keyframes reduced-pulse')
     expect(stylesCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
-    expect(homeCss).toContain(".compact .home-columns [data-testid='exit-ip-card'] { order: 4; }")
-    expect(homeCss).toMatch(/\.compact \.runtime\s*\{[^}]*repeat\(2,\s*minmax\(0,\s*1fr\)\)/)
+    // Home card order comes from the template; wide windows place cards by grid area.
+    expect(homeCss).not.toMatch(/display:\s*contents/)
+    expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
+    expect(homeCss).toMatch(/grid-template-areas:\s*'connect groups'\s*'info groups'/)
   })
 })

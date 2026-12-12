@@ -502,7 +502,8 @@ describe('TUN route addresses (R32)', () => {
 describe('sniffer details (R33)', () => {
   it('shows the profile value while following, and a fold with per-protocol ports only while sniffing is on', async () => {
     const { wrapper, backend, saved } = await mountApp()
-    await openPane(wrapper, 'behavior')
+    // Sniffing lives on 「DNS 与嗅探」 after the settings re-IA.
+    await openPane(wrapper, 'dns')
     // The demo profile enables sniffing, so following it shows the switch on.
     expect(rowWith(wrapper, '域名嗅探').find('[role="switch"]').attributes('aria-checked')).toBe('true')
     expect(wrapper.find('[data-testid="sniff-advanced"]').exists()).toBe(true)

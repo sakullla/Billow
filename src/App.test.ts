@@ -801,13 +801,13 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Six grouped categories on desktop-compact (General, System & TUN, Network & Speed, DNS, Kernel, Backup & About).
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(6)
+    // Ten grouped categories on desktop-compact (connection, app and system groups).
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(10)
     expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain(':7890')
     await wrapper.find('[data-testid="open-dns"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('DNS')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('DNS 与嗅探')
     expect(wrapper.find('[data-testid="dns-settings"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-dns"]').exists()).toBe(false)
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
@@ -1299,7 +1299,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="runtime-memory"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="runtime"]').text()).not.toContain('—')
-    const rates = () => wrapper.findAll('[data-testid="rates"] .rate-value').map((item) => item.text())
+    const rates = () => wrapper.findAll('[data-testid="rates"] .home-rate-value').map((item) => item.text())
     expect(rates()).toEqual(['—', '—'])
     rate = 0
     await settle(1200)
@@ -1315,21 +1315,22 @@ describe('App', () => {
 
   it('orders the phone first screen before the mode switch', async () => {
     const { wrapper } = await mountApp({}, 390)
-    const layout = wrapper.findAll('.home-layout > *').map((element) => element.attributes('data-testid') ?? element.classes()[0])
-    expect(layout).toEqual(['home-status', 'home-columns'])
+    const layout = wrapper.findAll('.home-grid > *').map((element) => element.attributes('data-testid') ?? element.classes()[0])
+    expect(layout).toEqual(['home-status', 'groups-card', 'home-section'])
     // The connect control lives inside the hero, next to the state it changes.
     expect(wrapper.find('[data-testid="home-status"] [data-testid="home-action"] [data-testid="power"]').exists()).toBe(true)
     // Mode and takeover share one control card, mode first.
     const control = wrapper.findAll('[data-testid="control-card"] > *').map((element) => element.attributes('data-testid'))
     expect(control).toEqual(['mode-card', 'takeover-card'])
 
-    // Live traffic and runtime live inside the hero only, so no number is shown twice.
+    // Live traffic lives in the connect card and runtime in one info row, so no number is shown twice.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    for (const id of ['rates', 'traffic-card', 'runtime']) {
+    for (const id of ['rates', 'traffic-card']) {
       expect(wrapper.find(`[data-testid="home-status"] [data-testid="${id}"]`).exists()).toBe(true)
     }
-    expect(wrapper.find('[data-testid="home-status"]').text()).toContain('星河云')
+    expect(wrapper.findAll('[data-testid="runtime"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="mobile-profile-trigger"]').text()).toContain('星河云')
     expect(wrapper.find('[data-testid="groups-card"]').text()).toContain('查看全部')
   })
 
@@ -1697,6 +1698,7 @@ describe('App', () => {
     await settle(500)
     expect((await pending).counts['proxy-groups']).toBe(7)
 
+    await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
     expect(wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="groups-card"] [data-group="漏网之鱼"]').exists()).toBe(true)
 
@@ -2194,7 +2196,7 @@ describe('App', () => {
     await settle(1100)
 
     const close = vi.spyOn(backend, 'closeConnections')
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').text()).toContain('全部关闭')
     await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
@@ -2205,7 +2207,7 @@ describe('App', () => {
     expect(close).not.toHaveBeenCalled()
     expect(wrapper.findAll('[data-testid="connection-row"]').length).toBeGreaterThan(0)
 
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
     await flushPromises()
@@ -2229,7 +2231,7 @@ describe('App', () => {
     await flushPromises()
     const shown = wrapper.findAll('[data-testid="connection-row"]')
     expect(shown).toHaveLength(3)
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     const button = wrapper.get('[data-testid="disconnect-all"]')
     expect(button.text()).toContain('关闭筛选结果')
@@ -2249,14 +2251,14 @@ describe('App', () => {
 
     // The emptied filter leaves nothing to close; clearing it offers 全部关闭 again.
     expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(0)
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').attributes('aria-disabled')).toBe('true')
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="connection-search"]').setValue('')
     await flushPromises()
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').text()).toContain('全部关闭')
     await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
@@ -2266,16 +2268,16 @@ describe('App', () => {
     await settle(200)
     expect(close).toHaveBeenLastCalledWith(null)
     expect(liveIds()).toHaveLength(0)
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="disconnect-all"]').attributes('aria-disabled')).toBe('true')
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
 
     // The closed list never offers the bulk close.
     await wrapper.find('[data-testid="connection-tab"]').findAll('button')[1]!.trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+    await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="disconnect-all"]').exists()).toBe(false)
   })
@@ -2297,7 +2299,7 @@ describe('App', () => {
     const closeFiltered = async (query: string) => {
       await wrapper.find('[data-testid="connection-search"]').setValue(query)
       await flushPromises()
-      await wrapper.get('[data-testid="connections-more-trigger"]').trigger('click')
+      await wrapper.get('.connections [data-testid="page-toolbar-more"]').trigger('click')
       await flushPromises()
       await wrapper.get('[data-testid="disconnect-all"]').trigger('click')
       await flushPromises()
@@ -2399,7 +2401,7 @@ describe('App', () => {
 
     expect(wrapper.find('[data-testid="rules-no-hits"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-rule-hit]').length).toBeGreaterThan(5)
-    await wrapper.find('.toolbar [data-value="hits"]').trigger('click')
+    await wrapper.find('.page-toolbar [data-value="hits"]').trigger('click')
     await flushPromises()
     expect(wrapper.findAll('[data-rule-hit]')[0].text()).toBe('1,204')
 
@@ -2466,7 +2468,7 @@ describe('App', () => {
 
     expect(wrapper.findAll('[data-rule-hit]')).toHaveLength(0)
     expect(wrapper.find('[data-testid="rules-no-hits"]').text()).toContain('不提供命中信息')
-    expect(wrapper.find('.toolbar [data-value="hits"]').exists()).toBe(false)
+    expect(wrapper.find('.page-toolbar [data-value="hits"]').exists()).toBe(false)
   })
 
   it('freezes logs while paused, counts new lines and copies the chosen range', async () => {
@@ -2503,11 +2505,11 @@ describe('App', () => {
     await flushPromises()
     expect(String(clipboard.mock.calls[0]?.[0])).toContain('line-0')
 
-    await wrapper.find('.toolbar [data-value="error"]').trigger('click')
+    await wrapper.find('.page-toolbar [data-value="error"]').trigger('click')
     await flushPromises()
     const visibleErrors = wrapper.findAll('[data-testid="copy-log-line"]').length
     expect(visibleErrors).toBe(4)
-    await wrapper.get('[data-testid="log-more"]').trigger('click')
+    await wrapper.get('.logs [data-testid="page-toolbar-more"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="copy-logs"]').trigger('click')
     await flushPromises()
@@ -2516,7 +2518,7 @@ describe('App', () => {
     expect(copied.split('\n').every((line) => line.includes('[error]'))).toBe(true)
     expect(copied).not.toContain('new-line')
 
-    await wrapper.find('.toolbar [data-value="all"]').trigger('click')
+    await wrapper.find('.page-toolbar [data-value="all"]').trigger('click')
     await wrapper.find('[data-testid="pause-logs"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="log-count"]').text()).toBe('21 条')
@@ -2600,17 +2602,17 @@ describe('App', () => {
     expect(gap()).toBe(0)
     expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(false)
 
-    await wrapper.find('.toolbar [data-value="warning"]').trigger('click')
+    await wrapper.find('.page-toolbar [data-value="warning"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="log-match-count"]').text()).toBe('100/1000')
+    expect(wrapper.find('.logs .page-toolbar-count').text()).toBe('100/1000')
     const warningRows = wrapper.findAll('.log-line')
     expect(warningRows.length).toBeGreaterThan(0)
     expect(warningRows.length).toBeLessThan(100)
     expect(warningRows.every((row) => row.classes().includes('warning'))).toBe(true)
 
-    await wrapper.find('.toolbar [data-value="all"]').trigger('click')
+    await wrapper.find('.page-toolbar [data-value="all"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="log-match-count"]').exists()).toBe(false)
+    expect(wrapper.find('.logs .page-toolbar-count').exists()).toBe(false)
     expect(wrapper.find('[data-testid="log-count"]').text()).toBe('1000 条')
   })
 
@@ -2634,7 +2636,7 @@ describe('App', () => {
     expect(wrapper.findAll('.log-line')).toHaveLength(20)
 
     const openLogMore = async () => {
-      await wrapper.get('[data-testid="log-more"]').trigger('click')
+      await wrapper.get('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await flushPromises()
     }
 
@@ -2961,7 +2963,7 @@ describe('App', () => {
     expect((ruleScroller().element as HTMLElement).scrollTop).toBe(0)
     expect(wrapper.find('[data-testid="rule-row"]').attributes('data-row-index')).toBe('0')
 
-    await wrapper.find('.toolbar input[type="search"]').setValue('nothing-matches')
+    await wrapper.find('.page-toolbar input[type="search"]').setValue('nothing-matches')
     await flushPromises()
     expect(wrapper.text()).toContain('没有匹配的规则')
     await wrapper.find('[data-testid="clear-rule-filter"]').trigger('click')
@@ -3101,31 +3103,31 @@ describe('App', () => {
     filterHostBtn?.click()
     await flushPromises()
     expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).not.toBe('')
-    await wrapper.find('[data-testid="clear-connection-search"]').trigger('click')
+    await wrapper.find('.connections .page-toolbar .search button.icon-btn').trigger('click')
     await flushPromises()
     expect((wrapper.find('[data-testid="connection-search"]').element as HTMLInputElement).value).toBe('')
 
     // Rules search highlight & inline clear.
     await openPage(wrapper, 'rules')
     await settle(400)
-    await wrapper.find('.toolbar input[type="search"]').setValue('openai')
+    await wrapper.find('.page-toolbar input[type="search"]').setValue('openai')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="rule-row"] mark').length).toBeGreaterThan(0)
-    await wrapper.find('[data-testid="clear-rule-search"]').trigger('click')
+    await wrapper.find('.rules .page-toolbar .search button.icon-btn').trigger('click')
     await flushPromises()
-    expect((wrapper.find('.toolbar input[type="search"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.find('.page-toolbar input[type="search"]').element as HTMLInputElement).value).toBe('')
 
     // Logs search highlight & inline clear.
     await openPage(wrapper, 'logs')
     await flushPromises()
     const firstMsg = wrapper.find('.log-msg').text().slice(0, 4)
     if (firstMsg) {
-      await wrapper.find('.toolbar input[type="search"]').setValue(firstMsg)
+      await wrapper.find('.page-toolbar input[type="search"]').setValue(firstMsg)
       await flushPromises()
       expect(wrapper.findAll('.log-msg mark').length).toBeGreaterThan(0)
-      await wrapper.find('[data-testid="clear-log-search"]').trigger('click')
+      await wrapper.find('.logs .page-toolbar .search button.icon-btn').trigger('click')
       await flushPromises()
-      expect((wrapper.find('.toolbar input[type="search"]').element as HTMLInputElement).value).toBe('')
+      expect((wrapper.find('.page-toolbar input[type="search"]').element as HTMLInputElement).value).toBe('')
     }
   })
 
@@ -3624,6 +3626,7 @@ describe('App', () => {
 
     // Open from Settings -> still exactly one TrafficStatsDialog instance (no duplicate mount).
     await openPage(wrapper, 'settings')
+    storeOf(wrapper).openSettings('stats')
     await settle(50)
     const settingsStatsBtn = wrapper.get('[data-testid="open-traffic-stats"]')
     ;(settingsStatsBtn.element as HTMLButtonElement).focus()
@@ -3739,12 +3742,12 @@ describe('App', () => {
     await settle(1500)
     await openPage(wrapper, 'connections')
     await settle(200)
-    expect(wrapper.find('[data-testid="connections-more-trigger"]').exists()).toBe(true)
+    expect(wrapper.find('.connections [data-testid="page-toolbar-more"]').exists()).toBe(true)
     await openPage(wrapper, 'rules')
     await settle(150)
-    expect(wrapper.find('[data-testid="rules-more-trigger"]').exists()).toBe(true)
+    expect(wrapper.find('.rules [data-testid="page-toolbar-more"]').exists()).toBe(true)
     await openPage(wrapper, 'logs')
     await settle(100)
-    expect(wrapper.find('[data-testid="log-more"]').exists()).toBe(true)
+    expect(wrapper.find('.logs [data-testid="page-toolbar-more"]').exists()).toBe(true)
   })
 })

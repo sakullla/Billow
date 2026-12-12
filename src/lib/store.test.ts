@@ -2156,7 +2156,7 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
     expect(searchSettings('自动云同步', macCtx).some((e) => e.id === 'webdav-auto-sync')).toBe(true)
     expect(searchSettings('数据目录', macCtx).some((e) => e.id === 'data-dir')).toBe(true)
     expect(entryById('win-service')?.tab).toBe('tun')
-    expect(entryById('wifi-scene')?.tab).toBe('network')
+    expect(entryById('wifi-scene')?.tab).toBe('general')
     expect(entryById('webdav-auto-sync')?.tab).toBe('backup')
     expect(entryById('data-dir')?.tab).toBe('about')
   })

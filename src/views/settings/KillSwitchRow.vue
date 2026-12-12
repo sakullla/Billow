@@ -12,7 +12,8 @@ import { useStore } from '../../lib/store'
  * that cannot block shows the switch disabled with the reason instead of
  * pretending to protect.
  */
-const props = defineProps<{ setting: string }>()
+/** `title` names the switch for the platform (VPN platforms say what it does instead of "Kill Switch"). */
+const props = defineProps<{ setting: string; title?: string }>()
 const store = useStore()
 
 const status = computed(() => store.killSwitch.value)
@@ -63,7 +64,7 @@ onMounted(() => {
 
 <template>
   <SettingsRow
-    title="Kill Switch"
+    :title="props.title ?? 'Kill Switch'"
     :description="description"
     :setting="props.setting"
     data-testid="kill-switch-setting"
@@ -75,7 +76,7 @@ onMounted(() => {
       :model-value="enabled"
       :busy="busy"
       :disabled="blocked && !enabled"
-      label="Kill Switch"
+      :label="props.title ?? 'Kill Switch'"
       data-testid="kill-switch-toggle"
       @update:model-value="onToggle"
     />

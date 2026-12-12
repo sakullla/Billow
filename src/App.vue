@@ -1,6 +1,7 @@
 <script setup lang="ts">import { t, tr } from './lib/i18n'
 
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import AddProfileDialog from './components/AddProfileDialog.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConfigViewer from './components/ConfigViewer.vue'
 import HotkeySection from './components/HotkeySection.vue'
@@ -10,17 +11,7 @@ import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
 import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
-import { looksLikeCustomNodeInput } from './lib/links'
 import { getPaletteMeta } from './lib/palettes'
-import {
-  canScanNativeQr,
-  extractImageFromClipboardData,
-  importQrFromCamera,
-  importQrFromClipboard,
-  importQrFromClipboardEvent,
-  importQrFromImage,
-  type QrImportOutcome,
-} from './lib/qrImport'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
@@ -230,30 +221,9 @@ function onNativeScheme(dark: boolean) {
   setNativeSystemDark(dark)
 }
 
-// Add-profile dialog
-const addTab = ref<'url' | 'file'>('url')
-const addTabUrlBtn = ref<HTMLButtonElement | null>(null)
-const addTabFileBtn = ref<HTMLButtonElement | null>(null)
-const addModalSubtitle = computed(() => tr('支持订阅链接（含 billow:// / clash://）、节点分享链接列表与 Clash / Mihomo YAML 文件'))
-const url = ref('')
-const dragging = ref(false)
-const addErrorCleared = ref(true)
-const qrBusy = ref(false)
-const qrError = ref<string | null>(null)
 const installBusy = ref(false)
 const paletteOpen = ref(false)
 const helpOpen = ref(false)
-
-function onAddTabKeydown(event: KeyboardEvent) {
-  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
-  event.preventDefault()
-  const next: 'url' | 'file' =
-    event.key === 'Home' ? 'url' : event.key === 'End' ? 'file' : addTab.value === 'url' ? 'file' : 'url'
-  addTab.value = next
-  void nextTick(() => {
-    ;(next === 'url' ? addTabUrlBtn.value : addTabFileBtn.value)?.focus({ preventScroll: true })
-  })
-}
 
 async function onConfirmInstall() {
   if (installBusy.value) return
@@ -266,196 +236,9 @@ async function onConfirmInstall() {
 }
 const paletteKey = shortcutKeyLabel(getShortcut('palette').combo)
 const sidebarKey = shortcutKeyLabel(getShortcut('sidebar').combo)
-const nativeQrAvailable = ref(canScanNativeQr())
-const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid.value || store.isIos.value)
-const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
 provide('openShortcuts', () => {
   helpOpen.value = true
 })
-
-watch(
-  () => store.adding.value,
-  (open) => {
-    if (open) {
-      nativeQrAvailable.value = canScanNativeQr()
-      addErrorCleared.value = true
-      qrError.value = null
-      dragging.value = false
-    }
-  },
-)
-
-watch(addTab, () => {
-  addErrorCleared.value = true
-  qrError.value = null
-  dragging.value = false
-})
-
-const urlLooksLikeNode = computed(() => looksLikeCustomNodeInput(url.value))
-
-function handoffCustomNodeImport(raw = url.value) {
-  const value = raw.trim()
-  if (!value) return
-  store.customNodeImportRequest.value = value
-  url.value = ''
-  store.adding.value = false
-  store.go('profiles')
-}
-
-function openCustomNodeSetting() {
-  store.adding.value = false
-  store.openSettings('general', 'custom-nodes')
-}
-
-async function submitUrl() {
-  const value = url.value.trim()
-  if (!value) return
-  qrError.value = null
-  if (/^(billow|clash):\/\//i.test(value)) {
-    addErrorCleared.value = false
-    const res = await store.stageInstallLink(value)
-    if (res?.pending_url) {
-      url.value = ''
-      store.adding.value = false
-    }
-    return
-  }
-  if (looksLikeCustomNodeInput(value)) {
-    if (store.customNodesVisible.value) handoffCustomNodeImport(value)
-    return
-  }
-  addErrorCleared.value = false
-  const before = snap.value.profiles.length
-  await store.addSubscription(value)
-  if (snap.value.profiles.length > before) {
-    url.value = ''
-    store.adding.value = false
-    store.toast(
-      tr('已添加订阅，点击即可启用'),
-      'success',
-      store.page.value !== 'profiles'
-        ? { label: tr('查看配置'), onClick: () => store.go('profiles') }
-        : undefined,
-    )
-    const added = snap.value.profiles[snap.value.profiles.length - 1]
-    if (!snap.value.active_id && added) void store.enable(added.id)
-  }
-}
-
-function formatQrOutcomeError(outcome: Exclude<QrImportOutcome, { status: 'ok' }>): string | null {
-  switch (outcome.status) {
-    case 'cancelled':
-      return null
-    case 'denied':
-      return outcome.source === 'camera'
-        ? tr('未获得相机权限，请在系统设置中允许访问相机，或改为从图片识别')
-        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
-    case 'unavailable':
-      return outcome.source === 'camera'
-        ? tr('当前设备不支持相机扫码，请改为从图片识别')
-        : tr('无法读取剪贴板图片，请直接粘贴截图或选择本地图片')
-    case 'not_found':
-      if (outcome.source === 'clipboard') {
-        return store.isMac.value
-          ? tr('剪贴板中没有图片，也可直接按 ⌘V 粘贴截图')
-          : tr('剪贴板中没有图片，也可直接按 Ctrl+V 粘贴截图')
-      }
-      return tr('图片中未识别到二维码')
-    case 'too_large':
-      return tr('图片体积超过限制，请选择更小的二维码图片')
-    case 'unsupported':
-      return outcome.reason === 'invalid_install_link'
-        ? tr('二维码中的导入链接格式无效')
-        : tr('二维码内容不是受支持的订阅链接或节点分享链接')
-    case 'error':
-      return tr('二维码识别失败：{0}', { 0: outcome.message || tr('操作没有完成') })
-  }
-}
-
-async function handleAddQrOutcome(outcome: QrImportOutcome) {
-  if (outcome.status !== 'ok') {
-    const message = formatQrOutcomeError(outcome)
-    if (message) qrError.value = message
-    return
-  }
-  qrError.value = null
-  if (outcome.route.kind === 'nodes') {
-    if (store.customNodesVisible.value) {
-      handoffCustomNodeImport(outcome.route.raw)
-    } else {
-      url.value = outcome.route.raw
-      addTab.value = 'url'
-      addErrorCleared.value = true
-    }
-    return
-  }
-  const installLink =
-    outcome.route.kind === 'install-link'
-      ? outcome.route.raw
-      : `billow://install-config?url=${encodeURIComponent(outcome.route.url)}`
-  addErrorCleared.value = true
-  const res = await store.stageInstallLink(installLink)
-  if (res?.pending_url) {
-    url.value = ''
-    store.adding.value = false
-  } else if (res?.input_error) {
-    qrError.value = tr(res.input_error)
-  }
-}
-
-async function scanAddQrCamera() {
-  if (qrBusy.value) return
-  qrBusy.value = true
-  qrError.value = null
-  try {
-    await handleAddQrOutcome(await importQrFromCamera())
-  } finally {
-    qrBusy.value = false
-  }
-}
-
-async function scanAddQrImageFile(file: File) {
-  if (qrBusy.value) return
-  qrBusy.value = true
-  qrError.value = null
-  try {
-    await handleAddQrOutcome(await importQrFromImage(file))
-  } finally {
-    qrBusy.value = false
-  }
-}
-
-function onAddQrFile(event: Event) {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (file) void scanAddQrImageFile(file)
-}
-
-async function scanAddQrClipboard() {
-  if (qrBusy.value) return
-  qrBusy.value = true
-  qrError.value = null
-  try {
-    await handleAddQrOutcome(await importQrFromClipboard())
-  } finally {
-    qrBusy.value = false
-  }
-}
-
-async function onAddPaste(event: ClipboardEvent) {
-  if (qrBusy.value) return
-  if (!extractImageFromClipboardData(event.clipboardData)) return
-  event.preventDefault()
-  qrBusy.value = true
-  qrError.value = null
-  try {
-    const outcome = await importQrFromClipboardEvent(event)
-    if (outcome) await handleAddQrOutcome(outcome)
-  } finally {
-    qrBusy.value = false
-  }
-}
 
 function onToastMouseLeave(id: number, event: MouseEvent) {
   const el = event.currentTarget as HTMLElement | null
@@ -477,60 +260,12 @@ function runToastAction(item: Toast) {
   action?.onClick()
 }
 
-async function pasteUrl() {
-  try {
-    const text = await navigator.clipboard.readText()
-    if (text) {
-      url.value = text.trim()
-      addErrorCleared.value = true
-    }
-  } catch {
-    store.toast(tr('无法读取剪贴板，请手动粘贴'), 'error')
-  }
-}
-
-async function addFile(file: File | undefined) {
-  if (!file) return
-  addErrorCleared.value = false
-  const before = snap.value.profiles.length
-  await store.addLocal(file.name.replace(/\.(ya?ml|txt)$/i, ''), await file.text())
-  if (snap.value.profiles.length > before) {
-    store.adding.value = false
-    store.toast(
-      tr('已导入 {0}', { 0: file.name }),
-      'success',
-      store.page.value !== 'profiles'
-        ? { label: tr('查看配置'), onClick: () => store.go('profiles') }
-        : undefined,
-    )
-    const added = snap.value.profiles[snap.value.profiles.length - 1]
-    if (!snap.value.active_id && added) void store.enable(added.id)
-  }
-}
-
-function onFile(event: Event) {
-  const input = event.target as HTMLInputElement
-  void addFile(input.files?.[0])
-  input.value = ''
-}
-
 const zoomEvents = ['touchstart', 'touchmove', 'gesturestart', 'gesturechange'] as const
 
 function preventMobileZoom(event: Event) {
   if ((!compact.value && !store.isIos.value && !store.isAndroid.value) || !event.cancelable) return
   if ('touches' in event && (event as TouchEvent).touches.length < 2) return
   event.preventDefault()
-}
-
-function onDrop(event: DragEvent) {
-  dragging.value = false
-  const file = event.dataTransfer?.files?.[0]
-  if (!file) return
-  if (file.type.startsWith('image/')) {
-    void scanAddQrImageFile(file)
-    return
-  }
-  void addFile(file)
 }
 
 // ── Command palette ──
@@ -1442,145 +1177,7 @@ defineExpose({ store })
       </div>
     </Modal>
 
-    <Modal :open="store.adding.value" :title="tr('添加配置')" :subtitle="addModalSubtitle" @close="store.adding.value = false">
-      <div
-        class="add-modal-drop"
-        :class="{ 'drop-over': dragging && addTab === 'url' }"
-        @dragover.prevent="dragging = true"
-        @dragleave.self="dragging = false"
-        @drop.prevent="onDrop"
-        @paste="onAddPaste"
-      >
-        <div class="tabs-inline" role="tablist" @keydown="onAddTabKeydown">
-          <button
-            ref="addTabUrlBtn"
-            type="button"
-            role="tab"
-            :tabindex="addTab === 'url' ? 0 : -1"
-            :class="{ active: addTab === 'url' }"
-            :aria-selected="addTab === 'url'"
-            @click="addTab = 'url'"
-          >
-            <Icon name="link" :size="16" /> {{ tr('订阅链接') }} </button>
-          <button
-            ref="addTabFileBtn"
-            type="button"
-            role="tab"
-            :tabindex="addTab === 'file' ? 0 : -1"
-            :class="{ active: addTab === 'file' }"
-            :aria-selected="addTab === 'file'"
-            @click="addTab = 'file'"
-          >
-            <Icon name="file" :size="16" /> {{ tr('本地文件') }} </button>
-        </div>
-        <div class="add-qr-actions" data-testid="add-qr-actions">
-          <button
-            v-if="showCameraScan"
-            type="button"
-            class="btn ghost sm"
-            :disabled="qrBusy"
-            data-testid="add-qr-camera"
-            @click="scanAddQrCamera"
-          >
-            <Icon name="locate" :size="14" /> {{ tr('相机扫码') }}
-          </button>
-          <label
-            class="btn ghost sm add-qr-file-btn"
-            :class="{ disabled: qrBusy }"
-            data-testid="add-qr-image"
-          >
-            <Icon name="grid" :size="14" /> {{ tr('从图片识别') }}
-            <input
-              type="file"
-              accept="image/*"
-              class="sr-only"
-              :disabled="qrBusy"
-              data-testid="add-qr-file"
-              @change="onAddQrFile"
-            />
-          </label>
-          <button
-            v-if="showClipboardScan"
-            type="button"
-            class="btn ghost sm"
-            :disabled="qrBusy"
-            :title="tr('从剪贴板识别二维码')"
-            data-testid="add-qr-clipboard"
-            @click="scanAddQrClipboard"
-          >
-            <Icon name="clipboard" :size="14" /> {{ tr('粘贴二维码截图') }}
-          </button>
-          <span v-if="qrBusy" class="muted small add-qr-busy" data-testid="add-qr-busy">
-            <span class="spinner xs" aria-hidden="true" /> {{ tr('正在识别二维码…') }}
-          </span>
-        </div>
-        <p v-if="qrError" class="field-error small" role="alert" data-testid="add-qr-error">{{ qrError }}</p>
-        <form v-if="addTab === 'url'" class="stack" data-testid="add-url" @submit.prevent="submitUrl">
-          <label class="field">
-            <span>{{ tr('订阅地址') }}</span>
-            <div class="input-group">
-              <!-- Phones open the sheet without the keyboard; paste or tap the field to type. -->
-              <input
-                v-model="url"
-                type="text"
-                inputmode="url"
-                enterkeyhint="go"
-                placeholder="https://…"
-                autocomplete="off"
-                spellcheck="false"
-                :autofocus="!compact"
-                @input="addErrorCleared = true; qrError = null"
-              />
-              <button type="button" class="btn ghost" :title="tr('从剪贴板粘贴')" data-testid="paste-url" @click="pasteUrl"><Icon name="clipboard" :size="16" />{{ tr('粘贴') }}</button>
-            </div>
-          </label>
-          <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ tr(snap.input_error) }}</p>
-          <div v-if="urlLooksLikeNode" class="add-node-notice" data-testid="add-node-detected" role="status">
-            <Icon name="sparkles" :size="16" />
-            <div class="add-node-notice-body">
-              <strong>{{ tr('识别为自建节点链接') }}</strong>
-              <p class="muted small">
-                {{
-                  store.customNodesVisible.value
-                    ? tr('这不是订阅地址，将转入自建节点导入并自动预填内容。')
-                    : tr('自建节点功能当前已关闭，开启后即可导入并管理单个节点链接。')
-                }}
-              </p>
-            </div>
-          </div>
-          <template v-if="urlLooksLikeNode && store.customNodesVisible.value">
-            <button type="submit" class="btn primary block" data-testid="add-to-custom-nodes">
-              {{ tr('转入自建节点导入') }}
-            </button>
-          </template>
-          <template v-else-if="urlLooksLikeNode">
-            <button type="button" class="btn primary block" data-testid="add-enable-custom-nodes" @click="openCustomNodeSetting">
-              {{ tr('前往开启') }}
-            </button>
-          </template>
-          <template v-else>
-            <p class="muted small">{{ compact ? tr('添加后会下载订阅内容，并读取流量与到期信息。') : tr('添加后会下载订阅内容，并读取流量与到期信息；也可直接拖入 YAML 文件。') }}</p>
-            <button type="submit" class="btn primary block" :disabled="!url.trim() || store.busy.add">
-              <span v-if="store.busy.add" class="spinner sm" /> {{ tr('添加订阅') }} </button>
-          </template>
-        </form>
-        <div v-else class="stack">
-          <label
-            class="dropzone"
-            :class="{ over: dragging }"
-            @dragover.prevent="dragging = true"
-            @dragleave="dragging = false"
-            @drop.prevent="onDrop"
-          >
-            <Icon name="download" :size="28" />
-            <strong>{{ compact ? tr('选择 YAML 配置文件') : tr('拖入 YAML 配置文件') }}</strong>
-            <span class="muted small">{{ compact ? tr('支持 .yaml / .yml / .txt 文件') : tr('或点击选择文件') }}</span>
-            <input type="file" accept=".yaml,.yml,.txt,text/yaml" class="sr-only" @change="onFile" />
-          </label>
-          <p v-if="snap.input_error && !addErrorCleared" class="field-error" role="alert">{{ tr(snap.input_error) }}</p>
-        </div>
-      </div>
-    </Modal>
+    <AddProfileDialog :compact="compact" />
 
     <Modal
       :open="Boolean(snap.pending_url)"
@@ -1654,28 +1251,6 @@ defineExpose({ store })
 </template>
 
 <style scoped>
-.add-qr-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.add-qr-file-btn {
-  cursor: pointer;
-}
-
-.add-qr-file-btn.disabled {
-  opacity: 0.5;
-  pointer-events: none;
-}
-
-.add-qr-busy {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .kill-switch-banner {
   margin: var(--space-4) var(--page-pad-x, 24px) 0;
 }

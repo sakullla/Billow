@@ -361,90 +361,7 @@ body {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-/* ───────────── 7. Proxies ───────────── */
-.proxies-toolbar {
-  padding-top: 10px;
-  padding-bottom: 10px;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  backdrop-filter: saturate(1.1) blur(16px);
-  -webkit-backdrop-filter: saturate(1.1) blur(16px);
-}
-.group-pill {
-  border-radius: var(--radius-pill);
-}
-.group-pill.open {
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
-  color: var(--accent-ink);
-}
-
-.page.proxies .group {
-  border-radius: var(--radius-card);
-  box-shadow: var(--shadow-sm);
-  overflow: clip;
-}
-.page.proxies .group.open {
-  box-shadow: var(--shadow-sm);
-}
-.shell:not(.compact) .page.proxies .group.open .group-head {
-  border-bottom: 1px solid var(--border);
-}
-.shell:not(.compact) .page.proxies .group.open .nodes {
-  border-top: 0;
-}
-.group-head {
-  padding: 8px 10px 8px 8px;
-  gap: 6px;
-}
-.group-toggle {
-  min-height: 52px;
-  border-radius: 13px;
-}
-.group-head-icon {
-  width: 40px;
-  height: 40px;
-  border-radius: 11px;
-  background: var(--surface-2);
-}
 /* The name shrinks (with an ellipsis) only once it is alone on its line, so the count stays beside it. */
-.group-name strong {
-  font-size: 15px;
-  font-weight: 680;
-  letter-spacing: -0.015em;
-  flex: 0 1 auto;
-  min-width: 0;
-}
-.group-name {
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-.group-health {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11.5px;
-}
-.shell:not(.compact) .group-health {
-  flex: none;
-}
-.group-count {
-  background: var(--sunken);
-}
-.group-now {
-  margin-top: 3px;
-}
-.group-now .chain-exit {
-  color: var(--text-2);
-  font-weight: 560;
-}
-.group-now .chain-exit-prefix {
-  color: var(--text-3);
-  font-weight: 450;
-  opacity: 0.78;
-  margin-right: 2px;
-}
 .group-fastest {
   height: 28px;
   padding: 0 10px;
@@ -463,121 +380,6 @@ body {
   border-color: color-mix(in srgb, var(--good) 28%, transparent);
   color: var(--good-ink);
 }
-.group-test {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-pill);
-}
-.group-chevron {
-  display: inline-grid;
-  place-items: center;
-  width: 26px;
-  height: 32px;
-  border-radius: 8px;
-  color: var(--text-3);
-  cursor: pointer;
-  flex: none;
-  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
-}
-@media (hover: hover) {
-  .group-chevron:hover {
-    color: var(--text);
-    background: var(--hover);
-  }
-}
-
-.page.proxies .nodes {
-  background: color-mix(in srgb, var(--sunken) 42%, var(--surface));
-}
-.shell:not(.compact) .page.proxies .nodes:not(.list) {
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 9px;
-  padding: 14px;
-}
-.page.proxies .node {
-  padding: 10px 10px 10px 13px;
-  border-radius: 12px;
-  background: var(--surface);
-  border-color: var(--border);
-  box-shadow: 0 1px 1px rgba(15, 34, 38, 0.025);
-  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
-}
-.page.proxies .node.failed-node:not(.selected) .node-name {
-  color: var(--text-3);
-}
-.page.proxies .node:hover:not(.selected):not(.locked) {
-  background: var(--surface);
-  border-color: color-mix(in srgb, var(--accent) 26%, var(--border-input));
-  box-shadow: var(--shadow-sm);
-}
-.page.proxies .node.selected {
-  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
-  border-color: color-mix(in srgb, var(--accent) 44%, var(--border));
-  box-shadow: none;
-}
-.page.proxies .node-name {
-  font-size: 13.5px;
-  font-weight: 580;
-}
-.page.proxies .node.selected .node-name {
-  font-weight: 680;
-}
-
-/* Latency as a tinted pill, so a column of results can be scanned by colour. */
-.page.proxies .node .delay {
-  min-width: 52px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  background: var(--sunken);
-}
-.page.proxies .node .delay.good { background: var(--latency-good-bg); }
-.page.proxies .node .delay.fair { background: var(--latency-fair-bg); }
-.page.proxies .node .delay.poor,
-.page.proxies .node .delay.fail { background: var(--latency-poor-bg); }
-.page.proxies .node .delay.untested {
-  width: 28px;
-  min-width: 28px;
-  padding: 0;
-  background: transparent;
-}
-.page.proxies .node button.delay:hover:not(:disabled) {
-  filter: brightness(0.96);
-}
-
-/* List view (desktop): rows with a hairline between them instead of boxed cards. */
-.shell:not(.compact) .page.proxies .nodes.list {
-  gap: 0;
-  padding: 6px;
-}
-.shell:not(.compact) .page.proxies .nodes.list .node {
-  border-radius: 11px;
-  border-color: transparent;
-  background: transparent;
-  box-shadow: none;
-}
-.shell:not(.compact) .page.proxies .nodes.list .node:hover:not(.selected):not(.locked) {
-  background: var(--hover);
-  border-color: transparent;
-  box-shadow: none;
-}
-.shell:not(.compact) .page.proxies .nodes.list .node.selected {
-  background: var(--accent-soft);
-  border-color: transparent;
-  box-shadow: none;
-}
-/* List rows mark the choice like the Home picker: tint plus accent name, no check (R1, R2). */
-.shell:not(.compact) .page.proxies .nodes.list .node.selected .node-check {
-  display: none;
-}
-.shell:not(.compact) .page.proxies .nodes.list .node.selected .node-name {
-  color: var(--accent-ink);
-}
-
 /* ───────────── 8. Connections table ───────────── */
 .table-card,
 .conn-table {
@@ -753,11 +555,6 @@ html.compact[data-keyboard] .modal.wide {
   border-radius: 16px;
   box-shadow: none;
 }
-.compact .page.proxies .group {
-  border-radius: 14px;
-  box-shadow: none;
-}
-
 /* Native iOS UISwitch proportions on phones & iOS */
 .compact .toggle,
 [data-ios] .toggle {
@@ -846,25 +643,6 @@ html.compact[data-keyboard] .modal.wide {
 }
 
 /* Group header on phones: compact labeled 最快 pill (never a duplicate ⚡ icon), tight spacing for readable server names. */
-.compact .group-head {
-  padding: 6px 8px 6px 6px;
-  gap: 4px;
-}
-.compact .group-toggle {
-  gap: 9px;
-  padding: 5px 6px;
-}
-.compact .group-head-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-}
-.compact .group-name {
-  gap: 6px;
-}
-.compact .group-name strong {
-  font-size: 14.5px;
-}
 .compact .group-fastest {
   width: auto;
   height: 28px;
@@ -879,27 +657,6 @@ html.compact[data-keyboard] .modal.wide {
 .compact .group-fastest .group-fastest-label {
   display: inline;
 }
-.compact .group-test {
-  width: 34px;
-  height: 34px;
-}
-.compact .group.open .group-head {
-  background: color-mix(in srgb, var(--surface) 96%, transparent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-}
-.compact .nodes:not(.dense) .node.selected {
-  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
-}
-.compact .nodes:not(.dense) .delay:not(.untested) {
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
-}
-.compact .nodes:not(.dense) .delay.good { background: var(--latency-good-bg); }
-.compact .nodes:not(.dense) .delay.fair { background: var(--latency-fair-bg); }
-.compact .nodes:not(.dense) .delay.poor,
-.compact .nodes:not(.dense) .delay.fail { background: var(--latency-poor-bg); }
-
 /* ───────────── 11. Focus Consistency & Reduced Motion ───────────── */
 .btn:focus-visible,
 .icon-btn:focus-visible,
@@ -909,9 +666,7 @@ html.compact[data-keyboard] .modal.wide {
 .segment:focus-visible,
 .chip-btn:focus-visible,
 .hide-failed-chip:focus-visible,
-.group-pill:focus-visible,
 .group-fastest:focus-visible,
-.group-test:focus-visible,
 .node-picker-item:focus-visible,
 .connect-control:focus-visible,
 .compact .tab:focus-visible,
@@ -928,9 +683,7 @@ html.compact[data-keyboard] .modal.wide {
 .provider-fold:focus-visible,
 .profile:focus-visible,
 .toast-close:focus-visible,
-.tabs-inline button:focus-visible,
 .dropzone:focus-within,
-.add-qr-file-btn:focus-within,
 .hero-exit-ip-btn:focus-visible,
 .hero-scene-badge:focus-visible,
 .drag-handle:focus-visible,
@@ -939,7 +692,6 @@ html.compact[data-keyboard] .modal.wide {
   outline-offset: 2px;
 }
 
-.group-toggle:focus-visible,
 .provider-open:focus-visible {
   outline: 1.5px solid var(--accent-ring);
   outline-offset: -1px;
@@ -957,11 +709,10 @@ html.compact[data-keyboard] .modal.wide {
     animation: none;
   }
   .nav-item .icon,
-  .page.proxies .node,
-  .log-copy,
-  .log-more-btn,
-  .detail-copy-btn,
-  .rule-open-provider {
+.log-copy,
+.log-more-btn,
+.detail-copy-btn,
+.rule-open-provider {
     transition: none;
   }
 }

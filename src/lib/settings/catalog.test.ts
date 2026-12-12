@@ -1,0 +1,120 @@
+import { describe, expect, it } from 'vitest'
+import { resolveSettingsTab } from '../store'
+import {
+  categoryOf,
+  groupedCategories,
+  paneOf,
+  searchSettings,
+  SETTINGS_CATEGORIES,
+  SETTINGS_INDEX,
+  SETTINGS_PANES,
+  type PlatformContext,
+} from './catalog'
+
+const CONTEXTS: Record<string, PlatformContext> = {
+  android: { android: true, windows: false, linux: false, mac: false, compact: true },
+  ios: { android: false, ios: true, windows: false, linux: false, mac: false, compact: true, edition: 'rust' },
+  macPacketTunnel: { android: false, packetTunnel: true, windows: false, linux: false, mac: true },
+  mac: { android: false, windows: false, linux: false, mac: true, debugLogging: false },
+  windows: { android: false, windows: true, linux: false, mac: false, autostartAvailable: false },
+  linuxRust: { android: false, windows: false, linux: true, mac: false, edition: 'rust', debugLogging: true },
+}
+
+const DESKTOP_TAKEOVER_ONLY = [
+  'system-proxy', 'proxy-guard', 'proxy-mode', 'pac-script', 'proxy-host', 'proxy-bypass',
+  'tun', 'tun-stack', 'tun-auto-route', 'tun-strict-route', 'tun-auto-detect', 'tun-dns-hijack',
+  'tun-mtu', 'tun-device', 'tun-route-exclude', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth',
+]
+const DESKTOP_ONLY = ['shortcuts', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode']
+
+/** Rows hidden per platform before the re-IA; moving rows between pages must not change this. */
+const HIDDEN_BEFORE_REIA: Record<string, string[]> = {
+  android: [...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY],
+  ios: ['kernel-channel', 'kernel-update', ...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY],
+  macPacketTunnel: DESKTOP_TAKEOVER_ONLY,
+  mac: ['kill-switch-vpn', 'kernel-gc', 'uwp', 'win-service', 'tun-linux-auth'],
+  windows: ['kill-switch-vpn', 'autostart', 'silent-start', 'tray-speed', 'tun-linux-auth'],
+  linuxRust: ['kill-switch-vpn', 'kernel-channel', 'kernel-update', 'tray-speed', 'uwp', 'win-service'],
+}
+
+/** Whether a row is reachable: its page, its pane and the row itself all exist on the platform. */
+function reachable(id: string, ctx: PlatformContext): boolean {
+  const entry = SETTINGS_INDEX.find((item) => item.id === id)!
+  const pane = paneOf(entry.tab)
+  const category = categoryOf(entry.tab)
+  if (category.when && !category.when(ctx)) return false
+  if (pane.when && !pane.when(ctx)) return false
+  return !entry.when || entry.when(ctx)
+}
+
+describe('settings catalog (re-IA)', () => {
+  it('has ten single-purpose categories in three groups', () => {
+    expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
+      'general', 'appearance', 'stats', 'proxy', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about',
+    ])
+    const desktop = groupedCategories(CONTEXTS.mac!)
+    expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
+      ['connection', ['proxy', 'network', 'dns', 'nodes']],
+      ['app', ['general', 'appearance', 'stats']],
+      ['system', ['kernel', 'backup', 'about']],
+    ])
+    // The phone hides only the desktop takeover page.
+    expect(groupedCategories(CONTEXTS.android!)[0]!.items.map((item) => item.id)).toEqual(['network', 'dns', 'nodes'])
+  })
+
+  it('puts every SETTINGS_INDEX row in exactly one category, keeping ids unique and visibility unchanged', () => {
+    const paneIds = new Set(SETTINGS_PANES.map((pane) => pane.id))
+    expect(new Set(SETTINGS_INDEX.map((entry) => entry.id)).size).toBe(SETTINGS_INDEX.length)
+    for (const entry of SETTINGS_INDEX) {
+      expect(paneIds.has(entry.tab), entry.id).toBe(true)
+      const owners = SETTINGS_CATEGORIES.filter((category) => category.panes.includes(entry.tab))
+      expect(owners.map((category) => category.id), entry.id).toHaveLength(1)
+      expect(categoryOf(entry.tab).id).toBe(owners[0]!.id)
+    }
+    // Every pane belongs to exactly one category.
+    for (const pane of SETTINGS_PANES) {
+      expect(SETTINGS_CATEGORIES.filter((category) => category.panes.includes(pane.id)), pane.id).toHaveLength(1)
+    }
+    for (const [name, ctx] of Object.entries(CONTEXTS)) {
+      const hidden = SETTINGS_INDEX.filter((entry) => !reachable(entry.id, ctx)).map((entry) => entry.id).sort()
+      expect(hidden, name).toEqual([...HIDDEN_BEFORE_REIA[name]!].sort())
+    }
+  })
+
+  it('moves rows to the page named for their job', () => {
+    const tabOf = (id: string) => SETTINGS_INDEX.find((entry) => entry.id === id)?.tab
+    expect(['theme', 'palette'].map(tabOf)).toEqual(['appearance', 'appearance'])
+    expect(['exit-ip', 'exit-ip-details', 'traffic-history', 'traffic-insights', 'home-today-usage'].map(tabOf)).toEqual(Array(5).fill('stats'))
+    expect(tabOf('wifi-scene')).toBe('general')
+    expect(['node-switch', 'test-url', 'test-timeout', 'unified-delay', 'subscription-ua', 'insecure-node-marks', 'node-probe'].map(tabOf)).toEqual(Array(7).fill('nodes'))
+    expect(['sniffer', 'sniffer-options', 'process-mode'].map(tabOf)).toEqual(['dns', 'dns', 'dns'])
+    expect(['backup-file', 'webdav', 'webdav-auto-sync'].map(tabOf)).toEqual(['backup', 'backup', 'backup'])
+    expect(['about', 'app-update', 'data-dir'].map(tabOf)).toEqual(['about', 'about', 'about'])
+    expect(SETTINGS_INDEX.some((entry) => (entry.tab as string) === 'behavior')).toBe(false)
+  })
+
+  it('keeps the legacy behavior tab and old openSettings(tab, focus) callers landing on the right page', () => {
+    expect(categoryOf('behavior').id).toBe('nodes')
+    expect(paneOf('behavior').id).toBe('nodes')
+    expect(resolveSettingsTab('behavior')).toBe('nodes')
+    // A focus id wins over an outdated tab.
+    expect(resolveSettingsTab('behavior', 'sniffer')).toBe('dns')
+    expect(resolveSettingsTab('behavior', 'process-mode')).toBe('dns')
+    expect(resolveSettingsTab('behavior', 'test-url')).toBe('nodes')
+    expect(resolveSettingsTab('general', 'theme')).toBe('appearance')
+    expect(resolveSettingsTab('general', 'exit-ip')).toBe('stats')
+    expect(resolveSettingsTab('network', 'wifi-scene')).toBe('general')
+    expect(resolveSettingsTab('backup', 'app-update')).toBe('about')
+    expect(resolveSettingsTab('general', 'custom-nodes')).toBe('general')
+    expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
+    expect(resolveSettingsTab('tun', 'kill-switch')).toBe('tun')
+    expect(categoryOf(resolveSettingsTab('tun')).id).toBe('proxy')
+  })
+
+  it('finds rows by their new category name', () => {
+    const ids = (query: string, ctx: PlatformContext = CONTEXTS.mac!) => searchSettings(query, ctx).map((entry) => entry.id)
+    expect(ids('外观')).toEqual(expect.arrayContaining(['theme', 'palette']))
+    expect(ids('嗅探')).toEqual(expect.arrayContaining(['sniffer', 'sniffer-options']))
+    expect(ids('VPN 断开', CONTEXTS.android)).toEqual(['kill-switch-vpn'])
+  })
+})

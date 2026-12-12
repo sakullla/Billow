@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import { highlightTokens } from '../lib/search'
 import {
   categoryOf,
   entryById,
+  groupedCategories,
   paneOf,
   searchSettings,
   visibleCategories,
@@ -14,17 +15,18 @@ import {
   type SettingsCategory,
   type SettingsEntry,
 } from '../lib/settings/catalog'
-import { tr } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
 import ToolsView from './ToolsView.vue'
 
 /**
- * Settings shell (v4):
- * - Desktop: single-column header with inline search + sticky horizontal category tabs
- *   (no second left sidebar beside the app rail, no nested pane accordions).
- * - Phone: grouped category sections below the quick-tools grid, drilling into flat panes.
+ * Settings shell (v5):
+ * - Desktop: header with inline search, a grouped source list on the left
+ *   (连接 / 应用 / 系统) and the selected category on the right.
+ * - Phone: search, a tools grid, then grouped category rows that show their
+ *   current value, drilling into one single-purpose page each.
  */
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -54,10 +56,7 @@ const platform = computed(() => ({
   debugLogging: (snap.value.settings.log_level ?? snap.value.config_values.log_level ?? 'info') === 'debug',
 }))
 const categories = computed(() => visibleCategories(platform.value))
-const phoneGroups = computed(() => [
-  { id: 'network' as const, label: tr('代理与网络'), items: categories.value.filter((c) => c.group === 'network') },
-  { id: 'app' as const, label: tr('应用与内核'), items: categories.value.filter((c) => c.group === 'app') },
-])
+const groups = computed(() => groupedCategories(platform.value))
 
 /** Phone root is the category list; desktop always shows a category. */
 const atRoot = computed(() => props.compact && store.settingsTab.value === 'home')
@@ -67,18 +66,11 @@ const active = computed<SettingsCategory>(() => {
   if (!cat.when || cat.when(platform.value)) return cat
   return categories.value[0]!
 })
-const activePanes = computed(() => {
-  const ids = visiblePanes(active.value, platform.value).map((item) => item.id)
-  // Keep version & update card above the fold so a long WebDAV backup list never buries it (R7).
-  if (active.value.id === 'backup' && ids.includes('about') && ids.includes('backup')) {
-    return ['about' as CategoryId, ...ids.filter((id) => id !== 'about')]
-  }
-  return ids
-})
+const activePanes = computed(() => visiblePanes(active.value, platform.value).map((item) => item.id))
 const activeSubPane = computed<CategoryId>(() => {
-  const tab = store.settingsTab.value
+  const tab = paneOf(store.settingsTab.value as CategoryId).id
   const list = activePanes.value
-  return list.includes(tab as CategoryId) ? (tab as CategoryId) : list[0]!
+  return list.includes(tab) ? tab : list[0]!
 })
 
 const subSearchOpen = ref(false)
@@ -129,12 +121,23 @@ function selectSubPane(id: CategoryId) {
   store.settingsTab.value = id
 }
 
-/** One-word live summary per category on the phone list. */
+const languageLabel = computed(() => {
+  const lang = store.language.value
+  if (lang === 'en') return 'English'
+  if (lang === 'zh-CN') return tr('简体中文')
+  return t('language.system')
+})
+
+/** Current value per category on the phone list (port, DNS override, timeout, theme, version...). */
 function summary(id: CategoryId): string {
   const s = snap.value
   switch (id) {
     case 'general':
+      return languageLabel.value
+    case 'appearance':
       return store.theme.value === 'dark' ? tr('深色') : store.theme.value === 'light' ? tr('浅色') : tr('自动')
+    case 'stats':
+      return store.app.value?.traffic_history ? tr('记录中') : tr('未记录')
     case 'proxy': {
       const on: string[] = []
       if (s.system_proxy) on.push(tr('系统代理'))
@@ -145,13 +148,15 @@ function summary(id: CategoryId): string {
       return `:${s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890}`
     case 'dns':
       return s.settings.dns_override ? tr('已覆写') : tr('跟随配置')
+    case 'nodes':
+      return s.settings.test_timeout_ms ? `${s.settings.test_timeout_ms} ms` : tr('默认')
     case 'kernel': {
       const { ready, version } = kernel.value
       if (ready === null) return tr('正在读取…')
       if (!ready) return tr('未安装')
       return version ?? tr('已安装')
     }
-    case 'backup':
+    case 'about':
       return store.app.value?.version ? `v${store.app.value.version}` : ''
     default:
       return ''
@@ -163,6 +168,32 @@ const appSummary = computed(() => {
   if (s.app_mode === 'include' && s.included.length) return tr('仅 {0} 个应用', { 0: s.included.length })
   return s.excluded.length ? tr('绕过 {0} 个', { 0: s.excluded.length }) : tr('全部应用')
 })
+
+// ── Phone tools grid: one tap to each tool, each tile with a live one-line state.
+type ToolTile = { id: string; label: string; icon: string; tone: string; value: string; open: () => void }
+const tools = computed<ToolTile[]>(() => {
+  const s = snap.value
+  const offline = tr('连接后可用')
+  const exitIp = !s.connected ? offline : store.exitIpBusy.value ? tr('查询中…') : store.exitIp.value?.ip ?? tr('按需查询')
+  const list: ToolTile[] = [
+    { id: 'connections', label: tr('连接'), icon: 'activity', tone: 'blue', value: s.connected ? tr('{0} 个活动', { 0: s.connection_total }) : tr('未连接'), open: () => store.go('connections') },
+    { id: 'logs', label: tr('日志'), icon: 'terminal', tone: 'amber', value: s.logs.length ? tr('{0} 条', { 0: s.logs.length }) : tr('暂无'), open: () => store.go('logs') },
+    { id: 'rules', label: tr('规则'), icon: 'route', tone: 'violet', value: tr('分流规则与命中'), open: () => store.go('rules') },
+    { id: 'resources', label: tr('资源'), icon: 'database', tone: 'green', value: tr('规则集与代理集'), open: () => store.go('resources') },
+    { id: 'exit-ip', label: tr('出口 IP'), icon: 'locate', tone: 'teal', value: exitIp, open: () => store.openExitIpSheet() },
+    { id: 'network-check', label: tr('网络检测'), icon: 'shield', tone: 'indigo', value: s.connected ? tr('可用性与泄漏') : offline, open: () => store.openNetworkCheck('services') },
+    { id: 'dns-query', label: tr('DNS 查询'), icon: 'search', tone: 'blue', value: s.kernel_running ? tr('解析域名') : offline, open: () => store.openDnsQuery() },
+    { id: 'traffic-stats', label: tr('流量统计'), icon: 'bar-chart', tone: 'green', value: store.app.value?.traffic_history ? tr('记录中') : tr('未记录'), open: () => store.openTrafficStats() },
+  ]
+  if (store.isAndroid.value) {
+    list.push({ id: 'apps', label: tr('应用访问控制'), icon: 'apps', tone: 'orange', value: appSummary.value, open: () => store.go('apps') })
+  }
+  return list
+})
+function openToolTile(tile: ToolTile) {
+  if (store.isIos.value) haptic('light')
+  tile.open()
+}
 
 // ── Search: every row is indexed, a result jumps to the row and highlights it.
 const query = ref('')
@@ -208,85 +239,11 @@ function onSearchKey(event: KeyboardEvent) {
 
 const content = ref<HTMLElement | null>(null)
 
-// Horizontal tab strip: support wheel + left-button drag scrolling when narrow, overflow edge hints, and keep the active tab visible.
+// Desktop source list: arrow keys move between categories like a native sidebar.
 const navEl = ref<HTMLElement | null>(null)
-const navDragging = ref(false)
-const navOverflowLeft = ref(false)
-const navOverflowRight = ref(false)
-let navDragStartX = 0
-let navDragStartScroll = 0
-let navMoved = false
-let navSuppressClick = false
-let navResizeObserver: ResizeObserver | null = null
-
-function updateNavOverflow() {
-  const el = navEl.value
-  if (!el) {
-    navOverflowLeft.value = false
-    navOverflowRight.value = false
-    return
-  }
-  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth)
-  navOverflowLeft.value = el.scrollLeft > 4
-  navOverflowRight.value = maxScroll - el.scrollLeft > 4
-}
-
-function onNavWheel(event: WheelEvent) {
-  const el = navEl.value
-  if (!el || el.scrollWidth <= el.clientWidth || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return
-  el.scrollLeft += event.deltaY
-  updateNavOverflow()
-  event.preventDefault()
-}
-
-function onNavMouseMove(event: MouseEvent) {
-  const el = navEl.value
-  if (!el) return
-  const dx = event.clientX - navDragStartX
-  if (!navMoved && Math.abs(dx) > 4) {
-    navMoved = true
-    navDragging.value = true
-  }
-  if (navMoved) {
-    el.scrollLeft = navDragStartScroll - dx
-    updateNavOverflow()
-    event.preventDefault()
-  }
-}
-
-function stopNavDrag() {
-  window.removeEventListener('mousemove', onNavMouseMove)
-  window.removeEventListener('mouseup', stopNavDrag)
-  if (navMoved) {
-    navSuppressClick = true
-    window.setTimeout(() => {
-      navSuppressClick = false
-    }, 0)
-  }
-  navMoved = false
-  navDragging.value = false
-}
-
-function onNavMouseDown(event: MouseEvent) {
-  if (event.button !== 0) return
-  const el = navEl.value
-  if (!el || el.scrollWidth <= el.clientWidth) return
-  navDragStartX = event.clientX
-  navDragStartScroll = el.scrollLeft
-  navMoved = false
-  window.addEventListener('mousemove', onNavMouseMove)
-  window.addEventListener('mouseup', stopNavDrag)
-}
-
-function onNavClickCapture(event: MouseEvent) {
-  if (!navSuppressClick) return
-  navSuppressClick = false
-  event.preventDefault()
-  event.stopPropagation()
-}
-
 function onNavKeydown(event: KeyboardEvent) {
-  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home' && event.key !== 'End') return
+  const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
+  if (!keys.includes(event.key)) return
   const el = navEl.value
   if (!el) return
   const tabs = [...el.querySelectorAll<HTMLButtonElement>('.settings-tab')]
@@ -294,50 +251,17 @@ function onNavKeydown(event: KeyboardEvent) {
   const currentIndex = tabs.indexOf(document.activeElement as HTMLButtonElement)
   if (currentIndex < 0) return
   event.preventDefault()
+  const forward = event.key === 'ArrowDown' || event.key === 'ArrowRight'
   const nextIndex =
     event.key === 'Home'
       ? 0
       : event.key === 'End'
         ? tabs.length - 1
-        : (currentIndex + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
+        : (currentIndex + (forward ? 1 : -1) + tabs.length) % tabs.length
   const nextTab = tabs[nextIndex]
   nextTab?.focus()
   nextTab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-  updateNavOverflow()
 }
-
-onMounted(() => {
-  void nextTick(updateNavOverflow)
-  window.addEventListener('resize', updateNavOverflow)
-  if (typeof ResizeObserver !== 'undefined') {
-    navResizeObserver = new ResizeObserver(updateNavOverflow)
-    if (navEl.value) navResizeObserver.observe(navEl.value)
-  }
-})
-
-watch(navEl, (el, prev) => {
-  if (prev) navResizeObserver?.unobserve(prev)
-  if (el) navResizeObserver?.observe(el)
-  void nextTick(updateNavOverflow)
-})
-
-watch(categories, () => void nextTick(updateNavOverflow))
-
-onBeforeUnmount(() => {
-  stopNavDrag()
-  window.removeEventListener('resize', updateNavOverflow)
-  navResizeObserver?.disconnect()
-  navResizeObserver = null
-})
-watch(
-  () => active.value.id,
-  () =>
-    void nextTick(() => {
-      navEl.value?.querySelector<HTMLElement>('.settings-tab.active')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
-      updateNavOverflow()
-    }),
-  { flush: 'post' },
-)
 
 function scrollToTop() {
   const main = document.querySelector('.main')
@@ -408,7 +332,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 </script>
 
 <template>
-  <!-- ───────── Phone: grouped category list ───────── -->
+  <!-- ───────── Phone: search, tools grid, grouped categories ───────── -->
   <div v-if="compact" class="page settings settings-phone" :class="{ 'settings-root': atRoot }">
     <template v-if="atRoot">
       <header class="page-head settings-phone-head">
@@ -475,26 +399,31 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </div>
 
       <template v-else>
-        <section class="sgroup">
-          <div class="sgroup-card">
+        <section class="sgroup settings-tools">
+          <header class="sgroup-head">
+            <h3 class="grow">{{ tr('工具') }}</h3>
+            <button type="button" class="settings-tools-all" data-testid="open-tools" @click="openTools()">
+              {{ tr('全部') }}<Icon name="chevron-right" :size="13" />
+            </button>
+          </header>
+          <div class="settings-tool-grid" data-testid="settings-tool-grid">
             <button
+              v-for="tile in tools"
+              :key="tile.id"
               type="button"
-              class="srow srow-nav srow-tool-entry"
-              data-testid="open-tools"
-              @click="openTools()"
+              class="settings-tool-tile"
+              :data-tool="tile.id"
+              :data-testid="`tile-${tile.id}`"
+              @click="openToolTile(tile)"
             >
-              <span class="cat-icon blue"><Icon name="grid" :size="16" /></span>
-              <div class="srow-main">
-                <span class="srow-title">{{ tr('工具') }}</span>
-                <span class="srow-desc">{{ tr('连接、日志、规则、资源与诊断') }}</span>
-              </div>
-              <span class="srow-value">{{ snap.connected ? tr('{0} 个活动', { 0: snap.connection_total }) : '' }}</span>
-              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+              <span class="cat-icon" :class="tile.tone"><Icon :name="tile.icon" :size="16" /></span>
+              <span class="settings-tool-label">{{ tile.label }}</span>
+              <span class="settings-tool-value" :class="{ mono: tile.id === 'exit-ip' && Boolean(store.exitIp.value?.ip) && snap.connected }">{{ tile.value }}</span>
             </button>
           </div>
         </section>
 
-        <section v-for="group in phoneGroups" :key="group.id" class="sgroup">
+        <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id">
           <header class="sgroup-head"><h3>{{ group.label }}</h3></header>
           <div class="sgroup-card">
             <template v-for="category in group.items" :key="category.id">
@@ -509,7 +438,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                   <span class="srow-title">{{ category.label() }}</span>
                   <span class="srow-desc">{{ category.description(platform) }}</span>
                 </div>
-                <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+                <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
                 <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
               </button>
@@ -623,7 +552,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     </template>
   </div>
 
-  <!-- ───────── Desktop: clean single-column header + sticky top tabs ───────── -->
+  <!-- ───────── Desktop: header search + grouped source list + selected category ───────── -->
   <div v-else class="page settings settings-desktop">
     <header class="page-head settings-head">
       <div>
@@ -655,116 +584,107 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </label>
     </header>
 
-    <nav
-      ref="navEl"
-      class="settings-tabs-bar"
-      :class="{ dragging: navDragging, 'overflow-left': navOverflowLeft, 'overflow-right': navOverflowRight }"
-      :aria-label="tr('设置分类')"
-      data-testid="settings-tabs"
-      @scroll.passive="updateNavOverflow"
-      @wheel="onNavWheel"
-      @mousedown="onNavMouseDown"
-      @keydown="onNavKeydown"
-      @click.capture="onNavClickCapture"
-    >
-      <template v-for="category in categories" :key="category.id">
-        <button
-          type="button"
-          class="settings-tab"
-          :class="{ active: !searching && active.id === category.id }"
-          :aria-current="!searching && active.id === category.id ? 'page' : undefined"
-          :data-value="category.id"
-          :data-testid="`open-${category.id}`"
-          @click="openCategory(category.id)"
-        >
-          <Icon :name="category.icon" :size="15" />
-          <span>{{ category.label() }}</span>
-          <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
-        </button>
-        <button
-          v-if="category.id === 'network' && store.isAndroid.value"
-          type="button"
-          class="settings-tab"
-          data-testid="open-apps"
-          @click="store.go('apps')"
-        >
-          <Icon name="apps" :size="15" />
-          <span>{{ tr('应用访问控制') }}</span>
-        </button>
-      </template>
-    </nav>
-
-    <div ref="content" class="settings-content">
-      <template v-if="searching">
-        <header class="settings-pane-head">
-          <div>
-            <h2>{{ tr('搜索结果') }}</h2>
-            <p class="muted">{{ results.length ? tr('找到 {0} 项', { 0: results.length }) : tr('没有找到“{0}”相关的设置', { 0: query.trim() }) }}</p>
-          </div>
-        </header>
-        <div class="settings-results" data-testid="settings-results">
-          <template v-if="resultGroups.length">
-            <section v-for="group in resultGroups" :key="group.id" class="sgroup">
-              <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
-              <div class="sgroup-card">
-                <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
-                  <div class="srow-main">
-                    <span class="srow-title">
-                      <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
-                        <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                      </template>
-                    </span>
-                    <span v-if="entry.description" class="srow-desc">
-                      <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
-                        <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
-                      </template>
-                    </span>
-                  </div>
-                  <Icon name="chevron-right" :size="16" class="srow-chevron" />
-                </button>
-              </div>
-            </section>
+    <div class="settings-layout">
+      <nav
+        ref="navEl"
+        class="settings-source-list"
+        :aria-label="tr('设置分类')"
+        data-testid="settings-tabs"
+        @keydown="onNavKeydown"
+      >
+        <div v-for="group in groups" :key="group.id" class="settings-source-group" :data-group="group.id">
+          <p class="settings-source-caption">{{ group.label }}</p>
+          <template v-for="category in group.items" :key="category.id">
+            <button
+              type="button"
+              class="settings-tab"
+              :class="{ active: !searching && active.id === category.id }"
+              :aria-current="!searching && active.id === category.id ? 'page' : undefined"
+              :data-value="category.id"
+              :data-testid="`open-${category.id}`"
+              @click="openCategory(category.id)"
+            >
+              <span class="cat-icon sm" :class="category.tone"><Icon :name="category.icon" :size="13" /></span>
+              <span class="settings-tab-label">{{ category.label() }}</span>
+              <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+            </button>
+            <button
+              v-if="category.id === 'network' && store.isAndroid.value"
+              type="button"
+              class="settings-tab"
+              data-testid="open-apps"
+              @click="store.go('apps')"
+            >
+              <span class="cat-icon sm green"><Icon name="apps" :size="13" /></span>
+              <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
+            </button>
           </template>
-          <EmptyState
-            v-else
-            compact
-            variant="no-match"
-            :title="tr('没有找到匹配的设置')"
-            :description="tr('换一个关键词，或清空搜索查看全部分类。')"
-          >
-            <template #action>
-              <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
-            </template>
-          </EmptyState>
         </div>
-      </template>
-      <template v-else>
-        <PaneStack
-          :key="active.id"
-          :panes="activePanes"
-          :layout="active.layout"
-          :active-pane="activeSubPane"
-          :compact="compact"
-          @select="selectSubPane"
-        />
-      </template>
+      </nav>
+
+      <div ref="content" class="settings-content">
+        <template v-if="searching">
+          <header class="settings-pane-head">
+            <div>
+              <h2>{{ tr('搜索结果') }}</h2>
+              <p class="muted">{{ results.length ? tr('找到 {0} 项', { 0: results.length }) : tr('没有找到“{0}”相关的设置', { 0: query.trim() }) }}</p>
+            </div>
+          </header>
+          <div class="settings-results" data-testid="settings-results">
+            <template v-if="resultGroups.length">
+              <section v-for="group in resultGroups" :key="group.id" class="sgroup">
+                <header class="sgroup-head"><h3>{{ group.title }}</h3></header>
+                <div class="sgroup-card">
+                  <button v-for="entry in group.entries" :key="entry.id" type="button" class="srow srow-nav" :data-result="entry.id" @click="pick(entry)">
+                    <div class="srow-main">
+                      <span class="srow-title">
+                        <template v-for="(part, idx) in highlightTokens(entry.title(), query)" :key="idx">
+                          <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
+                        </template>
+                      </span>
+                      <span v-if="entry.description" class="srow-desc">
+                        <template v-for="(part, idx) in highlightTokens(entry.description(), query)" :key="idx">
+                          <mark v-if="part.hit">{{ part.text }}</mark><template v-else>{{ part.text }}</template>
+                        </template>
+                      </span>
+                    </div>
+                    <Icon name="chevron-right" :size="16" class="srow-chevron" />
+                  </button>
+                </div>
+              </section>
+            </template>
+            <EmptyState
+              v-else
+              compact
+              variant="no-match"
+              :title="tr('没有找到匹配的设置')"
+              :description="tr('换一个关键词，或清空搜索查看全部分类。')"
+            >
+              <template #action>
+                <button type="button" class="btn ghost sm" data-testid="reset-settings-search" @click="query = ''">{{ tr('清空搜索') }}</button>
+              </template>
+            </EmptyState>
+          </div>
+        </template>
+        <template v-else>
+          <header class="settings-pane-head settings-category-head">
+            <h2>{{ active.label() }}</h2>
+          </header>
+          <PaneStack
+            :key="active.id"
+            :panes="activePanes"
+            :layout="active.layout"
+            :active-pane="activeSubPane"
+            :compact="compact"
+            @select="selectSubPane"
+          />
+        </template>
+      </div>
     </div>
   </div>
 </template>
 
 <style scoped>
-.settings-tabs-bar.overflow-right {
-  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
-  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
-}
-.settings-tabs-bar.overflow-left {
-  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
-  mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
-}
-.settings-tabs-bar.overflow-left.overflow-right {
-  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
-  mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
-}
 .settings-subhead-search {
   justify-self: end;
 }

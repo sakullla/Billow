@@ -8,6 +8,7 @@ import EditorDialog from '../../components/settings/EditorDialog.vue'
 import ListEditorDialog from '../../components/settings/ListEditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
+import SnifferSection from './SnifferSection.vue'
 import { tr } from '../../lib/i18n'
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
@@ -618,6 +619,9 @@ async function resetDns() {
       </SettingsRow>
     </SettingsSection>
     </div>
+
+    <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
+    <SnifferSection :compact="compact" />
 
     <SettingsSection :title="tr('工具')">
       <SettingsRow nav :title="tr('DNS 查询')" :description="tr('用内核当前的 DNS 配置解析域名，查看记录与耗时')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />

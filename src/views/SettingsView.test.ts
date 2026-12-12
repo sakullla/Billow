@@ -33,7 +33,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(kernel.text()).toContain('0.1.3')
       expect(kernel.text()).not.toContain('Mihomo')
 
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       const about = wrapper.get('[data-testid="settings-about"]')
       expect(about.text()).toContain('Billow Rust')
       expect(about.text()).toContain('0.1.3')
@@ -63,7 +63,7 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.5')
 
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()
       expect(versions).toBe('v0.1.5')
     } finally {
@@ -157,7 +157,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('places About & Update above Backup, deduplicates AppUpdateCard branding, and renders download progress', async () => {
+  it('gives About & Update its own page apart from Backup, deduplicates AppUpdateCard branding, and renders download progress', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -168,11 +168,12 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      await wrapper.get('[data-testid="open-backup"]').trigger('click')
+      await wrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
 
-      const panes = wrapper.findAll('.settings-pane-block').map((el) => el.attributes('data-pane'))
-      expect(panes).toEqual(['about', 'backup'])
+      // About is a single-purpose page now: version and updates without the backup list below it.
+      expect(wrapper.findAll('.settings-pane').map((el) => el.attributes('data-pane'))).toEqual(['about'])
+      expect(wrapper.find('[data-setting="backup-file"]').exists()).toBe(false)
 
       const updateCard = wrapper.get('[data-testid="app-update"]')
       expect(updateCard.classes()).toContain('no-brand')
@@ -612,7 +613,8 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      // Wi-Fi scene automation is an automation preference on the General page.
+      await wrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()
 
       // Default disabled state collapses to a single master switch row without action/permission/SSID blocks.
@@ -673,7 +675,10 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="wifi-scene-ssids"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="wifi-scene-row"]').text()).toContain('已保存 2 个')
 
-      // Enable allow_lan and open LAN proxy QR code modal.
+      // Enable allow_lan and open LAN proxy QR code modal on the Ports & LAN page.
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wifi-scene-section"]').exists()).toBe(false)
       await wrapper.get('[data-setting="allow-lan"] [role="switch"]').trigger('click')
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="lan-qr-open"]').exists()).toBe(true)
@@ -706,7 +711,7 @@ describe('SettingsView & panes (T7)', () => {
     try {
       iosStore.start()
       await flushPromises()
-      await iosWrapper.get('[data-testid="open-network"]').trigger('click')
+      await iosWrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()
       expect(iosWrapper.find('[data-testid="wifi-scene-ios-note"]').exists()).toBe(false)
       await iosWrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
@@ -732,7 +737,7 @@ describe('SettingsView & panes (T7)', () => {
     try {
       deskStore.start()
       await flushPromises()
-      await deskWrapper.get('[data-testid="open-backup"]').trigger('click')
+      await deskWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
 
       expect(deskWrapper.get('[data-testid="data-dir-row"]').attributes('data-setting')).toBe('data-dir')
@@ -785,7 +790,7 @@ describe('SettingsView & panes (T7)', () => {
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
       await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
-      await mobileWrapper.get('[data-testid="open-backup"]').trigger('click')
+      await mobileWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
       expect(mobileWrapper.find('[data-testid="open-data-dir"]').exists()).toBe(false)
       expect(mobileWrapper.find('[data-testid="copy-data-dir"]').exists()).toBe(true)
@@ -795,8 +800,8 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('merges settings into 6 desktop / 5 mobile groups, routes legacy tabs, and auto-expands collapsible advanced sections on search (R7)', async () => {
-    // Desktop: 6 top tabs; legacy openSettings('behavior', ...) lands in merged network category; search unfolds <details>.
+  it('lists ten categories in a grouped desktop source list, routes legacy tabs, and auto-expands collapsible advanced sections on search (R7)', async () => {
+    // Desktop: grouped left source list; legacy openSettings('behavior', ...) lands on 节点与测速; search unfolds <details>.
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -808,41 +813,63 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      const desktopTabs = wrapper.findAll('[data-testid="settings-tabs"] .settings-tab').map((el) => el.attributes('data-value'))
-      expect(desktopTabs).toEqual(['general', 'proxy', 'network', 'dns', 'kernel', 'backup'])
+      const nav = wrapper.get('[data-testid="settings-tabs"]')
+      expect(nav.element.tagName).toBe('NAV')
+      expect(nav.findAll('.settings-source-group').map((el) => el.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
+      const desktopTabs = nav.findAll('.settings-tab').map((el) => el.attributes('data-value'))
+      expect(desktopTabs).toEqual(['proxy', 'network', 'dns', 'nodes', 'general', 'appearance', 'stats', 'kernel', 'backup', 'about'])
+      expect(nav.findAll('.settings-tab').map((el) => el.text())).toEqual([
+        '系统代理与 TUN', '端口与局域网', 'DNS 与嗅探', '节点与测速', '通用', '外观', '首页与统计', '内核', '备份与同步', '关于',
+      ])
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
+      // Desktop opens on General by default.
+      expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
 
-      // Legacy deep link to 'behavior' activates merged 'network' category with both panes stacked.
+      // Arrow keys move along the source list.
+      const general = wrapper.get('[data-testid="open-general"]').element as HTMLButtonElement
+      general.focus()
+      await nav.trigger('keydown', { key: 'ArrowDown' })
+      expect(document.activeElement).toBe(wrapper.get('[data-testid="open-appearance"]').element)
+
+      // Legacy deep link to 'behavior' activates the nodes category, one pane only.
       store.openSettings('behavior', 'test-url')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-network"]').classes()).toContain('active')
-      expect(wrapper.findAll('.settings-pane-block').map((el) => el.attributes('data-pane'))).toEqual(['network', 'behavior'])
+      expect(wrapper.get('[data-testid="open-nodes"]').classes()).toContain('active')
+      expect(wrapper.findAll('.settings-pane').map((el) => el.attributes('data-pane'))).toEqual(['nodes'])
       expect(wrapper.get('[data-setting="test-url"]').classes()).toContain('srow-flash')
+      expect(wrapper.find('[data-setting="sniffer"]').exists()).toBe(false)
 
       // Collapsible advanced sections start closed by default.
-      const netAdv = wrapper.get('[data-testid="network-advanced"] details').element as HTMLDetailsElement
       const behAdv = wrapper.get('[data-testid="behavior-advanced"] details').element as HTMLDetailsElement
-      expect(netAdv.open).toBe(false)
       expect(behAdv.open).toBe(false)
 
-      // Searching an item inside BehaviorPane's collapsed advanced section auto-opens <details> and flashes it.
+      // Searching an item inside the nodes advanced fold auto-opens <details> and flashes it.
       const search = wrapper.get('[data-testid="settings-search"]')
-      await search.setValue('域名嗅探')
-      await wrapper.get('[data-result="sniffer"]').trigger('click')
+      await search.setValue('统一延迟')
+      await wrapper.get('[data-result="unified-delay"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      const openedBehAdv = wrapper.get('[data-testid="behavior-advanced"] details').element as HTMLDetailsElement
-      expect(openedBehAdv.open).toBe(true)
-      expect(wrapper.get('[data-setting="sniffer"]').classes()).toContain('srow-flash')
+      expect((wrapper.get('[data-testid="behavior-advanced"] details').element as HTMLDetailsElement).open).toBe(true)
+      expect(wrapper.get('[data-setting="unified-delay"]').classes()).toContain('srow-flash')
 
       // Modifying an advanced setting surfaces custom count in the fold title.
-      await wrapper.get('[data-setting="sniffer"] [role="switch"]').trigger('click')
+      await wrapper.get('[data-setting="unified-delay"] [role="switch"]').trigger('click')
       await vi.waitFor(() => {
         expect(wrapper.get('[data-testid="behavior-advanced"] summary').text()).toContain('已自定义 1 项')
       })
 
-      // Searching Fake-IP inside DnsPane's collapsed advanced section navigates to DNS and auto-opens dns-advanced.
+      // Sniffing now lives on 「DNS 与嗅探」, outside the DNS override dimming.
+      await search.setValue('域名嗅探')
+      await wrapper.get('[data-result="sniffer"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(wrapper.get('[data-testid="open-dns"]').classes()).toContain('active')
+      expect(wrapper.get('[data-setting="sniffer"]').classes()).toContain('srow-flash')
+      expect(wrapper.get('[data-setting="sniffer"]').element.closest('[data-testid="dns-dependent"]')).toBeNull()
+      expect(wrapper.find('[data-setting="process-mode"]').exists()).toBe(true)
+
+      // Searching Fake-IP inside DnsPane's collapsed advanced section auto-opens dns-advanced.
       await search.setValue('Fake-IP 地址段')
       await wrapper.get('[data-result="dns-fake-ip-range"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
@@ -877,12 +904,19 @@ describe('SettingsView & panes (T7)', () => {
       const kernelAdv = wrapper.get('[data-testid="kernel-advanced"] details').element as HTMLDetailsElement
       expect(kernelAdv.open).toBe(true)
       expect(wrapper.get('[data-setting="kernel-reset"]').classes()).toContain('srow-flash')
+
+      // Theme and palette moved to 外观; an old ('general', 'theme') link still lands on the row.
+      store.openSettings('general', 'palette')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(wrapper.get('[data-testid="open-appearance"]').classes()).toContain('active')
+      expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
     } finally {
       wrapper.unmount()
       store.stop()
     }
 
-    // Mobile (Android): hides desktopTakeover proxy category -> 5 categories (plus Android apps entry).
+    // Mobile (Android): hides the desktop takeover category -> 9 categories in three groups (plus the Android apps entry).
     const androidBackend = createDemoBackend({ platform: 'android' })
     const androidStore = createStore(androidBackend)
     const androidWrapper = mount(SettingsView, {
@@ -893,10 +927,13 @@ describe('SettingsView & panes (T7)', () => {
     try {
       androidStore.start()
       await flushPromises()
-      const mobileCats = ['open-general', 'open-network', 'open-dns', 'open-kernel', 'open-backup']
-      for (const id of mobileCats) {
-        expect(androidWrapper.find(`[data-testid="${id}"]`).exists()).toBe(true)
-      }
+      const groups = androidWrapper.findAll('section.sgroup[data-group]')
+      expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
+      expect(groups.map((group) => group.findAll('[data-testid^="open-"]').map((row) => row.attributes('data-testid')))).toEqual([
+        ['open-network', 'open-apps', 'open-dns', 'open-nodes'],
+        ['open-general', 'open-appearance', 'open-stats'],
+        ['open-kernel', 'open-backup', 'open-about'],
+      ])
       expect(androidWrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
       expect(androidWrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
     } finally {
@@ -904,39 +941,48 @@ describe('SettingsView & panes (T7)', () => {
       androidStore.stop()
     }
   })
-  it('folds the default-off General toggles and adds no visible rows to the default General page (R3, R7, R9)', async () => {
+
+  it('folds the default-off stats toggles, keeps today usage in the main list, and adds no diagnostics rows (R3, R7, R9)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
     try {
       store.start()
       await flushPromises()
-      store.openSettings('general')
+      store.openSettings('stats')
       await flushPromises()
-      // No diagnostics section or entry rows on the General page.
+      // No diagnostics section or entry rows on the page.
       expect(wrapper.find('[data-testid="settings-diagnostics"]').exists()).toBe(false)
       expect(wrapper.find('[data-setting="service-check"]').exists()).toBe(false)
       expect(wrapper.find('[data-setting="leak-test"]').exists()).toBe(false)
-      // The new toggles live in a closed fold, so the default view shows none of them.
-      const fold = wrapper.get('[data-testid="general-advanced"] details')
+      // Only the exit IP details and insights live in the closed fold.
+      const fold = wrapper.get('[data-testid="stats-advanced"] details')
       expect((fold.element as HTMLDetailsElement).open).toBe(false)
-      for (const id of ['exit-ip-details', 'traffic-insights', 'home-today-usage']) {
+      for (const id of ['exit-ip-details', 'traffic-insights']) {
         const row = wrapper.find(`[data-setting="${id}"]`)
         if (row.exists()) expect(row.element.closest('details')).toBe(fold.element)
       }
-      const visibleSections = wrapper.findAll('section.sgroup').filter((section) => section.attributes('data-testid') !== 'general-advanced')
-      for (const section of visibleSections) {
-        for (const id of ['exit-ip-details', 'traffic-insights', 'home-today-usage', 'service-check', 'leak-test']) {
-          expect(section.find(`[data-setting="${id}"]`).exists()).toBe(false)
-        }
+      const main = wrapper.get('[data-testid="settings-network"]')
+      expect(main.find('[data-setting="exit-ip"]').exists()).toBe(true)
+      expect(main.find('[data-setting="traffic-history"]').exists()).toBe(true)
+      await store.setTrafficRecording(true)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="settings-network"] [data-setting="home-today-usage"]').element.closest('details')).toBeNull()
+      // General no longer carries appearance or stats rows.
+      store.openSettings('general')
+      await flushPromises()
+      for (const id of ['theme', 'palette', 'exit-ip', 'traffic-history', 'exit-ip-details']) {
+        expect(wrapper.find(`[data-setting="${id}"]`).exists(), id).toBe(false)
       }
+      expect(wrapper.find('[data-setting="language"]').exists()).toBe(true)
+      expect(wrapper.find('[data-setting="wifi-scene"]').exists()).toBe(true)
     } finally {
       wrapper.unmount()
       store.stop()
     }
   })
 
-  it('opens the General fold when search jumps to a folded toggle and opens the dialog for diagnostics results (R1, R2, R3)', async () => {
+  it('opens the stats fold when search jumps to a folded toggle and opens the dialog for diagnostics results (R1, R2, R3)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
@@ -951,7 +997,9 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-result="exit-ip-details"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      expect((wrapper.get('[data-testid="general-advanced"] details').element as HTMLDetailsElement).open).toBe(true)
+      expect(store.settingsTab.value).toBe('stats')
+      expect((wrapper.get('[data-testid="stats-advanced"] details').element as HTMLDetailsElement).open).toBe(true)
+      expect(wrapper.get('[data-setting="exit-ip-details"]').classes()).toContain('srow-flash')
 
       // Diagnostics results open the network check dialog instead of a settings row; nothing runs by itself.
       const probe = vi.spyOn(backend, 'serviceProbe')
@@ -980,6 +1028,8 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
+      store.openSettings('stats')
+      await flushPromises()
       const toggle = (id: string) => wrapper.get(`[data-testid="${id}"]`).attributes('aria-checked')
       expect(toggle('exit-ip-details-toggle')).toBe('false')
       // Insights and today's usage read the traffic history, so they wait for it.
@@ -989,7 +1039,7 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="exit-ip-details-toggle"]').trigger('click')
       await flushPromises()
       expect(store.app.value?.exit_ip_details).toBe(true)
-      expect(wrapper.get('[data-testid="general-advanced"]').text()).toContain('已自定义 1 项')
+      expect(wrapper.get('[data-testid="stats-advanced"]').text()).toContain('已自定义 1 项')
 
       await store.setTrafficRecording(true)
       await flushPromises()
@@ -1002,6 +1052,7 @@ describe('SettingsView & panes (T7)', () => {
       store.openSettings('behavior', 'insecure-node-marks')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
+      expect(store.settingsTab.value).toBe('nodes')
       expect(toggle('insecure-node-marks-toggle')).toBe('false')
       expect(toggle('node-probe-toggle')).toBe('false')
       const save = vi.spyOn(backend, 'saveSettings')
@@ -1023,7 +1074,7 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      store.openSettings('general')
+      store.openSettings('stats')
       await flushPromises()
       await store.setTrafficRecording(true)
       await store.setHomeTodayUsage(true)
@@ -1033,11 +1084,103 @@ describe('SettingsView & panes (T7)', () => {
       // Insights need the history and hide with it; the card's switch stays so it can be turned off.
       expect(wrapper.find('[data-setting="traffic-insights"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="home-today-usage-toggle"]').attributes('aria-checked')).toBe('true')
-      expect(wrapper.get('[data-testid="general-advanced"]').text()).toContain('已自定义 1 项')
       await wrapper.get('[data-testid="home-today-usage-toggle"]').trigger('click')
       await flushPromises()
       expect(store.app.value?.home_today_usage).toBe(false)
       expect(wrapper.find('[data-setting="home-today-usage"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('opens the exit IP sheet in place from 首页与统计 instead of jumping to the home page (R7)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const exitIpSpy = vi.spyOn(backend, 'exitIp')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.go('settings')
+      store.openSettings('stats')
+      await flushPromises()
+      // Offline: the sheet opens and explains; no lookup runs.
+      await wrapper.get('[data-testid="manual-exit-ip-btn"]').trigger('click')
+      await flushPromises()
+      expect(store.exitIpSheetOpen.value).toBe(true)
+      expect(store.page.value).toBe('settings')
+      expect(exitIpSpy).not.toHaveBeenCalled()
+      store.closeExitIpSheet()
+
+      await store.connect()
+      await flushPromises()
+      exitIpSpy.mockClear()
+      await wrapper.get('[data-testid="manual-exit-ip-btn"]').trigger('click')
+      await vi.waitFor(() => expect(exitIpSpy).toHaveBeenCalledTimes(1))
+      expect(store.exitIpSheetOpen.value).toBe(true)
+      expect(store.page.value).toBe('settings')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('shows the phone tools grid and current values on the settings home, and search reaches any row (R7, R8)', async () => {
+    const backend = createDemoBackend({ platform: 'android' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: true }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      const grid = wrapper.get('[data-testid="settings-tool-grid"]')
+      expect(grid.findAll('[data-tool]').map((tile) => tile.attributes('data-tool'))).toEqual([
+        'connections', 'logs', 'rules', 'resources', 'exit-ip', 'network-check', 'dns-query', 'traffic-stats', 'apps',
+      ])
+      // Each tile carries a live one-line state.
+      for (const tile of grid.findAll('[data-tool]')) expect(tile.get('.settings-tool-value').text()).not.toBe('')
+
+      await grid.get('[data-tool="dns-query"]').trigger('click')
+      expect(store.dnsQueryOpen.value).toBe(true)
+      store.dnsQueryOpen.value = false
+      await grid.get('[data-tool="traffic-stats"]').trigger('click')
+      expect(store.trafficStatsOpen.value).toBe(true)
+      store.trafficStatsOpen.value = false
+      await grid.get('[data-tool="network-check"]').trigger('click')
+      expect(store.networkCheck.value?.tab).toBe('services')
+      store.networkCheck.value = null
+      const pageBefore = store.page.value
+      await grid.get('[data-tool="exit-ip"]').trigger('click')
+      expect(store.exitIpSheetOpen.value).toBe(true)
+      expect(store.page.value).toBe(pageBefore)
+      store.closeExitIpSheet()
+
+      // Grouped rows show current values.
+      const value = (id: string) => wrapper.get(`[data-testid="open-${id}"] .srow-value`).text()
+      expect(value('network')).toBe(':7890')
+      expect(value('dns')).toBe('跟随配置')
+      expect(value('appearance')).toBe('自动')
+      expect(value('stats')).toBe('未记录')
+      expect(value('about')).toMatch(/^v\d/)
+      store.setTheme('dark')
+      await flushPromises()
+      expect(value('appearance')).toBe('深色')
+
+      // Search from the root reaches a row on a sub page and highlights it.
+      await wrapper.get('[data-testid="settings-search"]').setValue('配色')
+      await wrapper.get('[data-result="palette"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(store.settingsTab.value).toBe('appearance')
+      expect(wrapper.get('.settings-subhead h1').text()).toBe('外观')
+      expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
+
+      // The VPN Kill Switch sits in the Ports & LAN main list with a plain name.
+      store.openSettings('network')
+      await flushPromises()
+      const kill = wrapper.get('[data-testid="kill-switch-vpn-section"] [data-setting="kill-switch-vpn"]')
+      expect(kill.text()).toContain('VPN 断开时阻断网络')
+      expect(kill.element.closest('details')).toBeNull()
     } finally {
       wrapper.unmount()
       store.stop()

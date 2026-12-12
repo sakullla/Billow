@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import DailyBars from './DailyBars.vue'
 import EmptyState from './EmptyState.vue'
 import Icon from './Icon.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import Toggle from './Toggle.vue'
@@ -23,8 +24,11 @@ import {
 
 /**
  * Traffic stats (R43): the switch state, today / 7 / 30 / custom ranges inside
- * the retention window, grouping by profile, group or node, daily bars and
- * clear-all. With recording off the dialog only explains how to turn it on.
+ * the retention window (full-width segments), grouping by profile, group,
+ * node, app or domain (one scrolling pill row that keeps the choice in view),
+ * the total with its share per row, and daily bars. Export and clearing sit in
+ * the ··· menu; clearing always asks first. With nothing to show the dialog
+ * says why and offers the switch that fixes it.
  */
 const emit = defineEmits<{ close: [] }>()
 const store = useStore()
@@ -38,6 +42,8 @@ const range = ref<TrafficRange>(store.trafficStatsRange.value.range)
 const from = ref(store.trafficStatsRange.value.from ?? '')
 const to = ref(store.trafficStatsRange.value.to ?? '')
 const confirmingClear = ref<false | 'all' | 'insights'>(false)
+const moreOpen = ref(false)
+const moreAnchor = ref<HTMLElement | null>(null)
 
 const view = computed(() => store.trafficStats.value)
 const busy = computed(() => store.trafficStatsBusy.value)
@@ -203,6 +209,13 @@ const topRow = computed(() => {
   const first = rows.value[0]
   return first ? Math.max(1, first.upload + first.download) : 1
 })
+/** Share of the range total, shown beside each row. */
+function rowPercent(row: GroupRow): string {
+  const total = totals.value.upload + totals.value.download
+  if (total <= 0) return '0%'
+  const share = ((row.upload + row.download) / total) * 100
+  return share > 0 && share < 1 ? '<1%' : `${Math.round(share)}%`
+}
 function rowShare(row: GroupRow): string {
   return `${Math.max(1.5, ((row.upload + row.download) / topRow.value) * 100)}%`
 }
@@ -268,6 +281,32 @@ function applyCustom() {
 
 function enable() {
   void store.setTrafficRecording(true)
+}
+
+function enableInsights() {
+  void store.setTrafficInsights(true)
+}
+
+/** Export and clearing live behind ···; clearing opens a confirmation first. */
+const moreItems = computed<MenuItem[]>(() => {
+  const hasEntries = Boolean(view.value?.entries.length)
+  const items: MenuItem[] = [
+    { id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !hasEntries || busy.value, testId: 'traffic-export-csv' },
+    { id: 'export-json', label: t('traffic.exportJson'), icon: 'download', disabled: !hasEntries || busy.value, testId: 'traffic-export-json' },
+  ]
+  if (insightsOn.value) {
+    items.push({ id: 'clear-insights', label: tr('清除洞察数据'), icon: 'trash', divider: true, disabled: busy.value, testId: 'traffic-clear-insights' })
+  }
+  items.push({ id: 'clear', label: t('traffic.clear'), icon: 'trash', danger: true, divider: !insightsOn.value, disabled: !hasEntries || busy.value, testId: 'traffic-clear' })
+  return items
+})
+
+function onMore(item: MenuItem) {
+  moreOpen.value = false
+  if (item.id === 'export-csv') void exportCsv()
+  else if (item.id === 'export-json') void exportJson()
+  else if (item.id === 'clear-insights') confirmingClear.value = 'insights'
+  else if (item.id === 'clear') confirmingClear.value = 'all'
 }
 
 async function clearAll() {
@@ -435,23 +474,43 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="traffic-controls">
+        <Segmented
+          class="traffic-range"
+          :model-value="range"
+          :options="rangeOptions"
+          :label="t('traffic.rangeLabel')"
+          size="sm"
+          block
+          data-testid="traffic-range"
+          @update:model-value="chooseRange"
+        />
+
+        <div class="traffic-dims">
           <Segmented
-            :model-value="range"
-            :options="rangeOptions"
-            :label="t('traffic.rangeLabel')"
-            size="sm"
-            data-testid="traffic-range"
-            @update:model-value="chooseRange"
-          />
-          <Segmented
+            class="traffic-grouping"
             :model-value="grouping"
             :options="groupingOptions"
             :label="t('traffic.groupingLabel')"
             size="sm"
+            scrollable
             data-testid="traffic-grouping"
             @update:model-value="(value) => (grouping = value)"
           />
+          <div ref="moreAnchor" class="menu-anchor">
+            <button
+              type="button"
+              class="icon-btn sm"
+              aria-haspopup="menu"
+              :aria-expanded="moreOpen"
+              :aria-label="tr('更多操作')"
+              :title="tr('更多操作')"
+              data-testid="traffic-more"
+              @click="moreOpen = !moreOpen"
+            >
+              <Icon name="more" :size="16" />
+            </button>
+            <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+          </div>
         </div>
 
         <div v-if="range === 'custom'" class="traffic-dates" data-testid="traffic-custom">
@@ -527,7 +586,10 @@ onBeforeUnmount(() => {
               <tr v-for="(row, index) in visibleRows" :key="row.key" data-testid="traffic-row" :data-key="row.key"
                 :aria-rowindex="(windowed ? list.window.value.start : 0) + index + 2">
                 <td class="traffic-label">
-                  <span class="traffic-label-text" :class="{ muted: row.key === 'direct' || row.folded }" :title="row.label">{{ row.label }}</span>
+                  <span class="traffic-label-line">
+                    <span class="traffic-label-text" :class="{ muted: row.key === 'direct' || row.folded }" :title="row.label">{{ row.label }}</span>
+                    <span class="traffic-percent mono" data-testid="traffic-row-percent">{{ rowPercent(row) }}</span>
+                  </span>
                   <span class="traffic-share" aria-hidden="true"><span :style="{ width: rowShare(row) }" /></span>
                 </td>
                 <td class="num mono" :data-label="t('traffic.download')">{{ formatBytes(row.download) }}</td>
@@ -548,7 +610,23 @@ onBeforeUnmount(() => {
           :title="t('traffic.empty')"
           :description="insightGrouping ? tr('开启流量洞察后产生的连接会按应用和域名汇总') : enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
           data-testid="traffic-empty"
-        />
+        >
+          <template v-if="!enabled || !insightsOn" #action>
+            <button v-if="!enabled" type="button" class="btn primary sm" :disabled="busy" data-testid="traffic-empty-enable" @click="enable">
+              {{ t('traffic.enable') }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn ghost sm"
+              :disabled="Boolean(store.busy['pref:insights'])"
+              data-testid="traffic-enable-insights"
+              @click="enableInsights"
+            >
+              <Icon name="sparkles" :size="14" />{{ tr('开启流量洞察，按应用和域名统计') }}
+            </button>
+          </template>
+        </EmptyState>
 
         <!-- Insights extras (R7): the Home card switch lives with the data it shows. -->
         <div v-if="insightsOn" class="traffic-insight-row small" data-testid="traffic-home-usage-row">
@@ -561,6 +639,8 @@ onBeforeUnmount(() => {
             @update:model-value="store.setHomeTodayUsage"
           />
         </div>
+
+        <p class="traffic-footnote muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</p>
       </template>
 
       <!-- Fresh install (or a cleared view while recording is off): how to start. -->
@@ -581,71 +661,29 @@ onBeforeUnmount(() => {
       <EmptyState v-else variant="loading" compact :title="t('traffic.loading')" description="" data-testid="traffic-loading" />
     </div>
 
-    <template v-if="view && (enabled || view.entries.length)" #footer>
-      <div v-if="!confirmingClear" class="traffic-foot">
-        <span class="muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</span>
-        <span v-if="view.entries.length" class="traffic-foot-actions">
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="busy"
-            data-testid="traffic-export-csv"
-            @click="exportCsv"
-          >
-            <Icon name="download" :size="14" />{{ t('traffic.exportCsv') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="busy"
-            data-testid="traffic-export-json"
-            @click="exportJson"
-          >
-            <Icon name="download" :size="14" />{{ t('traffic.exportJson') }}
-          </button>
-          <button
-            v-if="insightsOn"
-            type="button"
-            class="btn ghost sm"
-            :disabled="busy"
-            data-testid="traffic-clear-insights"
-            @click="confirmingClear = 'insights'"
-          >
-            <Icon name="trash" :size="14" />{{ tr('清除洞察数据') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm danger-text"
-            :disabled="busy"
-            data-testid="traffic-clear"
-            @click="confirmingClear = 'all'"
-          >
-            <Icon name="trash" :size="14" />{{ t('traffic.clear') }}
-          </button>
-        </span>
-      </div>
-      <div v-else-if="confirmingClear === 'insights'" class="traffic-foot" role="alertdialog" data-testid="traffic-clear-insights-box">
-        <span class="small">{{ tr('只清除应用与域名数据，流量历史保留。确定清除？') }}</span>
-        <span class="traffic-foot-actions">
-          <button type="button" class="btn ghost sm" data-testid="traffic-clear-insights-cancel" @click="confirmingClear = false">
-            {{ t('traffic.clearCancel') }}
-          </button>
-          <button type="button" class="btn danger sm" data-testid="traffic-clear-insights-confirm" @click="clearInsights">
-            {{ t('traffic.clearConfirmAction') }}
-          </button>
-        </span>
-      </div>
-      <div v-else class="traffic-foot" role="alertdialog" data-testid="traffic-clear-confirm-box">
-        <span class="small">{{ t('traffic.clearConfirm') }}</span>
-        <span class="traffic-foot-actions">
-          <button type="button" class="btn ghost sm" data-testid="traffic-clear-cancel" @click="confirmingClear = false">
-            {{ t('traffic.clearCancel') }}
-          </button>
-          <button type="button" class="btn danger sm" data-testid="traffic-clear-confirm" @click="clearAll">
-            {{ t('traffic.clearConfirmAction') }}
-          </button>
-        </span>
-      </div>
+  </Modal>
+
+  <Modal :open="confirmingClear === 'all'" :title="t('traffic.clear')" @close="confirmingClear = false">
+    <p class="small" data-testid="traffic-clear-confirm-box">{{ t('traffic.clearConfirm') }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" data-testid="traffic-clear-cancel" @click="confirmingClear = false">
+        {{ t('traffic.clearCancel') }}
+      </button>
+      <button type="button" class="btn danger" data-testid="traffic-clear-confirm" @click="clearAll">
+        {{ t('traffic.clearConfirmAction') }}
+      </button>
+    </template>
+  </Modal>
+
+  <Modal :open="confirmingClear === 'insights'" :title="tr('清除洞察数据')" @close="confirmingClear = false">
+    <p class="small" data-testid="traffic-clear-insights-box">{{ tr('只清除应用与域名数据，流量历史保留。确定清除？') }}</p>
+    <template #footer>
+      <button type="button" class="btn ghost" data-testid="traffic-clear-insights-cancel" @click="confirmingClear = false">
+        {{ t('traffic.clearCancel') }}
+      </button>
+      <button type="button" class="btn danger" data-testid="traffic-clear-insights-confirm" @click="clearInsights">
+        {{ t('traffic.clearConfirmAction') }}
+      </button>
     </template>
   </Modal>
 </template>
@@ -670,11 +708,43 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
 }
 
-.traffic-controls {
+.traffic-range {
+  width: 100%;
+}
+
+/* Dimensions scroll sideways in one row, so every choice stays reachable at 390px; ··· stays pinned at the end. */
+.traffic-dims {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-  justify-content: space-between;
+  margin-top: -6px;
+}
+
+.traffic-grouping {
+  flex: 1;
+  min-width: 0;
+}
+
+.traffic-footnote {
+  margin: 0;
+}
+
+.traffic-label-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.traffic-label-line .traffic-label-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.traffic-percent {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--text-xs);
 }
 
 .traffic-dates {
@@ -883,27 +953,6 @@ onBeforeUnmount(() => {
   gap: 12px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
-}
-
-.traffic-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-}
-
-.traffic-foot-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-left: auto;
-}
-
-/* Phone sheets stretch footer buttons; this footer keeps its quiet, compact actions. */
-.traffic-foot .btn {
-  flex: none;
 }
 
 /* Below 560px (and compact sheets), stack each table row into a 2-row compact grid so 375px never clips figures. */

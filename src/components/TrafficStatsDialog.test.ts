@@ -87,6 +87,12 @@ async function click(testid: string) {
   await flushPromises()
 }
 
+/** Export and clearing sit in the ··· menu (R7). */
+async function menu(testid: string) {
+  await click('traffic-more')
+  await click(testid)
+}
+
 describe('TrafficStatsDialog (R43)', () => {
   it('windows a large node breakdown and keeps the last row and full totals accessible', async () => {
     const entries = Array.from({ length: 5000 }, (_, i) => ({
@@ -136,7 +142,7 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(find('[data-testid="traffic-total-download"]').textContent).toContain('350 B')
     expect(find('[data-testid="traffic-daily-bars"]')).toBeTruthy()
 
-    await click('traffic-clear')
+    await menu('traffic-clear')
     await click('traffic-clear-confirm')
     expect(cleared).toHaveBeenCalledTimes(1)
     // With no rows left the dialog falls back to the on-switch empty state.
@@ -163,7 +169,7 @@ describe('TrafficStatsDialog (R43)', () => {
       ['direct', '200 B'],
       ['直连', '50 B'],
     ]) {
-      expect(profileRows().find((row) => row.cells[0]?.textContent?.trim() === label)?.cells[1]?.textContent).toContain(download)
+      expect(profileRows().find((row) => row.querySelector('.traffic-label-text')?.textContent?.trim() === label)?.cells[1]?.textContent).toContain(download)
     }
     expect(find('[data-testid="traffic-total-download"]').textContent).toContain('580 B')
     expect(find('[data-testid="traffic-total-upload"]').textContent).toContain('58 B')
@@ -221,11 +227,11 @@ describe('TrafficStatsDialog (R43)', () => {
 
     // Clear-all asks first, then empties the view.
     expect(document.querySelector('[data-testid="traffic-clear-confirm"]')).toBeNull()
-    await click('traffic-clear')
+    await menu('traffic-clear')
     expect(document.querySelector('[data-testid="traffic-clear-confirm"]')).not.toBeNull()
     await click('traffic-clear-cancel')
     expect(cleared).not.toHaveBeenCalled()
-    await click('traffic-clear')
+    await menu('traffic-clear')
     await click('traffic-clear-confirm')
     expect(cleared).toHaveBeenCalledTimes(1)
     expect(document.querySelector('[data-testid="traffic-row"]')).toBeNull()
@@ -252,7 +258,7 @@ describe('TrafficStatsDialog (R43)', () => {
     })
 
     try {
-      await click('traffic-export-csv')
+      await menu('traffic-export-csv')
       expect(blobs).toHaveLength(1)
       expect(downloads[0]).toBe('billow-traffic-2026-11-20.csv')
       // Revocation is deferred so browser downloads do not race the blob URL.
@@ -265,7 +271,7 @@ describe('TrafficStatsDialog (R43)', () => {
       expect(csvText).toContain('"\'=CMD(""calc"")","节点,选择","香港 ""01""",false,120,12,132')
       expect(csvText).toContain("'+SUM(A1),'-bad,'@evil,false,50,5,55")
 
-      await click('traffic-export-json')
+      await menu('traffic-export-json')
       expect(blobs).toHaveLength(2)
       expect(downloads[1]).toBe('billow-traffic-2026-11-20.json')
       expect(revokeSpy).not.toHaveBeenCalledWith('blob:mock-2')
@@ -295,14 +301,14 @@ describe('TrafficStatsDialog (R43)', () => {
     const createSpy = vi.spyOn(URL, 'createObjectURL')
 
     try {
-      await click('traffic-export-csv')
+      await menu('traffic-export-csv')
       expect(exported).toHaveLength(1)
       expect(exported[0]!.filename).toBe('billow-traffic-2026-11-20.csv')
       expect(exported[0]!.content).toContain('date,profile,group,node,direct,download,upload,total')
       expect(createSpy).not.toHaveBeenCalled()
       expect(store.toasts.value.at(-1)?.text).toContain('/Users/demo/Downloads/billow-traffic-2026-11-20.csv')
 
-      await click('traffic-export-json')
+      await menu('traffic-export-json')
       expect(exported).toHaveLength(2)
       expect(exported[1]!.filename).toBe('billow-traffic-2026-11-20.json')
       expect(JSON.parse(exported[1]!.content).entries).toHaveLength(3)
@@ -313,10 +319,63 @@ describe('TrafficStatsDialog (R43)', () => {
     }
   })
 
-  it('hides export actions when no traffic records exist', async () => {
+  it('disables export and clearing when no traffic records exist', async () => {
     await setup(view({ enabled: true, entries: [] }))
     expect(document.querySelector('[data-testid="traffic-export-csv"]')).toBeNull()
-    expect(document.querySelector('[data-testid="traffic-export-json"]')).toBeNull()
+    await click('traffic-more')
+    for (const id of ['traffic-export-csv', 'traffic-export-json', 'traffic-clear']) {
+      expect(find(`[data-testid="${id}"]`).getAttribute('aria-disabled'), id).toBe('true')
+    }
+  })
+
+  it('keeps every range and grouping reachable at 390px and puts export/clear behind ··· with a confirmation (R7)', async () => {
+    const { cleared } = await setup(view())
+    // Range is one full-width segmented row; the groupings scroll sideways in their own row.
+    expect(find('[data-testid="traffic-range"]').classList).toContain('block')
+    const grouping = find('[data-testid="traffic-grouping"]')
+    expect(grouping.classList).toContain('scrollable')
+    expect([...grouping.querySelectorAll('[data-value]')].map((el) => el.getAttribute('data-value'))).toEqual(['profile', 'group', 'node'])
+    // The selected grouping is scrolled into view inside its row.
+    Object.defineProperty(grouping, 'clientWidth', { configurable: true, value: 120 })
+    const node = grouping.querySelector<HTMLElement>('[data-value="node"]')!
+    Object.defineProperty(node, 'offsetLeft', { configurable: true, value: 200 })
+    Object.defineProperty(node, 'offsetWidth', { configurable: true, value: 60 })
+    node.click()
+    await flushPromises()
+    expect(grouping.scrollLeft).toBeGreaterThan(0)
+
+    // No visible export or clear buttons until ··· is opened.
+    expect(document.querySelector('[data-testid="traffic-clear"]')).toBeNull()
+    await click('traffic-more')
+    expect([...document.querySelectorAll('.menu [data-menu-item]')].map((el) => el.getAttribute('data-menu-item'))).toEqual([
+      'export-csv', 'export-json', 'clear',
+    ])
+    await click('traffic-clear')
+    // Clearing asks in its own dialog first.
+    expect(find('[data-testid="traffic-clear-confirm-box"]').textContent).toBeTruthy()
+    expect(cleared).not.toHaveBeenCalled()
+    await click('traffic-clear-confirm')
+    expect(cleared).toHaveBeenCalledTimes(1)
+
+    // Retention is a footnote, and each row shows its share of the total.
+    expect(find('[data-testid="traffic-retention"]').textContent).toContain('90')
+  })
+
+  it('shows each row share of the total', async () => {
+    await setup(view())
+    const percents = [...document.querySelectorAll('[data-testid="traffic-row-percent"]')].map((el) => el.textContent)
+    // 220 + 110 + 55 of 385 bytes.
+    expect(percents).toEqual(['57%', '29%', '14%'])
+  })
+
+  it('explains an empty range and offers to turn insights on (R7)', async () => {
+    const { store } = await setup(view({ entries: [] }))
+    const info = await createDemoBackend().appInfo()
+    store.app.value = { ...info, traffic_history: true, traffic_insights: false }
+    await flushPromises()
+    expect(find('[data-testid="traffic-empty"]').textContent).toContain('没有记录')
+    await click('traffic-enable-insights')
+    expect(store.app.value?.traffic_insights).toBe(true)
   })
 
   it('exposes data-label metadata on numeric cells for narrow 375px compact stacked layout', async () => {
@@ -444,7 +503,7 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     expect(domainRows).toEqual(['youtube.com', '其他'])
     expect(document.querySelector('[data-testid="traffic-unknown-app-note"]')).toBeNull()
 
-    await click('traffic-clear-insights')
+    await menu('traffic-clear-insights')
     await click('traffic-clear-insights-confirm')
     expect(clearedInsights).toHaveBeenCalledTimes(1)
     expect(cleared).not.toHaveBeenCalled()

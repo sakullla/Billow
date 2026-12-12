@@ -3,14 +3,18 @@ import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
- * Settings information architecture (v3): categories follow what the user is
- * trying to do, not where mihomo keeps the key. Every searchable row carries a
- * stable id that the page renders as `data-setting`, so search results, error
- * banners and the effective-config viewer can all jump to the exact row.
+ * Settings information architecture (v4): ten single-purpose categories, each
+ * one page on the phone and one entry in the desktop source list. Every
+ * searchable row carries a stable id that the page renders as `data-setting`,
+ * so search results, error banners and the effective-config viewer can all
+ * jump to the exact row. Legacy tab names (`behavior`) stay accepted and map to
+ * the category that now owns their rows.
  */
 
 export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
 export type CategoryTone = 'slate' | 'blue' | 'indigo' | 'teal' | 'amber' | 'violet' | 'orange' | 'green' | 'gray'
+/** Groups on the phone root list and the desktop source list. */
+export type CategoryGroup = 'connection' | 'app' | 'system'
 
 export interface PlatformContext {
   android: boolean
@@ -42,8 +46,8 @@ export interface SettingsCategory {
   layout?: 'tabs' | 'stack'
   /** Optional platform visibility guard (e.g., System Proxy & TUN is desktop-only). */
   when?: (ctx: PlatformContext) => boolean
-  /** Grouping on the phone root list. */
-  group: 'network' | 'app'
+  /** Grouping on the phone root list and the desktop source list. */
+  group: CategoryGroup
 }
 
 /** A block of related rows. Its id is what search results and deep links target. */
@@ -58,40 +62,67 @@ const desktop = (ctx: PlatformContext) => !ctx.android && !ctx.ios
 const desktopTakeover = (ctx: PlatformContext) => desktop(ctx) && !ctx.packetTunnel
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
-  { id: 'general', label: () => tr('通用'), description: () => tr('外观、启动、统计与快捷键') },
+  { id: 'general', label: () => tr('通用'), description: () => tr('启动、窗口、语言与自动化') },
+  { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案') },
+  { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察') },
   { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: desktopTakeover },
   { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: desktopTakeover },
-  { id: 'network', label: () => tr('端口与网络'), description: () => tr('代理端口、局域网共享与 IPv6') },
-  { id: 'behavior', label: () => tr('代理与测速'), description: () => tr('节点切换、延迟测试、嗅探与订阅') },
-  { id: 'dns', label: () => 'DNS', description: () => tr('上游服务器、解析策略与 Hosts') },
+  { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6') },
+  { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅') },
+  { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探') },
   { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护') },
   { id: 'backup', label: () => tr('备份与同步'), description: () => tr('本地备份与 WebDAV 云端同步') },
-  { id: 'about', label: () => tr('关于'), description: () => tr('版本与应用更新') },
+  { id: 'about', label: () => tr('关于'), description: () => tr('版本、应用更新与数据目录') },
 ]
 
 export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: 'general',
     label: () => tr('通用'),
-    description: (ctx) => (ctx?.android || ctx?.ios ? tr('外观、语言、启动与统计') : tr('外观、启动、统计与快捷键')),
+    description: (ctx) => (ctx?.android || ctx?.ios ? tr('启动、语言与 Wi-Fi 自动化') : tr('启动、窗口、快捷键与 Wi-Fi 自动化')),
     icon: 'sliders',
     tone: 'gray',
     panes: ['general'],
     group: 'app',
   },
-  { id: 'proxy', label: () => tr('系统与 TUN'), description: () => tr('系统代理与 TUN 虚拟网卡'), icon: 'shield', tone: 'indigo', panes: ['proxy', 'tun'], layout: 'tabs', when: desktopTakeover, group: 'network' },
-  { id: 'network', label: () => tr('网络与测速'), description: () => tr('端口、局域网、Wi-Fi 自动化、节点切换与测速'), icon: 'network', tone: 'blue', panes: ['network', 'behavior'], layout: 'stack', group: 'network' },
-  { id: 'dns', label: () => 'DNS', description: () => tr('上游服务器、解析策略与 Hosts'), icon: 'globe', tone: 'teal', panes: ['dns'], group: 'network' },
-  { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护'), icon: 'cpu', tone: 'orange', panes: ['kernel'], group: 'app' },
-  { id: 'backup', label: () => tr('备份与关于'), description: () => tr('备份恢复、版本与更新'), icon: 'database', tone: 'green', panes: ['backup', 'about'], layout: 'stack', group: 'app' },
+  { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案'), icon: 'sun', tone: 'violet', panes: ['appearance'], group: 'app' },
+  { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察'), icon: 'bar-chart', tone: 'green', panes: ['stats'], group: 'app' },
+  { id: 'proxy', label: () => tr('系统代理与 TUN'), description: () => tr('系统代理与 TUN 虚拟网卡'), icon: 'shield', tone: 'indigo', panes: ['proxy', 'tun'], layout: 'tabs', when: desktopTakeover, group: 'connection' },
+  { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6'), icon: 'network', tone: 'blue', panes: ['network'], group: 'connection' },
+  { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探'), icon: 'globe', tone: 'teal', panes: ['dns'], group: 'connection' },
+  { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅'), icon: 'zap', tone: 'amber', panes: ['nodes'], group: 'connection' },
+  { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护'), icon: 'cpu', tone: 'orange', panes: ['kernel'], group: 'system' },
+  { id: 'backup', label: () => tr('备份与同步'), description: () => tr('本地备份与 WebDAV 云端同步'), icon: 'database', tone: 'green', panes: ['backup'], group: 'system' },
+  { id: 'about', label: () => tr('关于'), description: () => tr('版本、应用更新与数据目录'), icon: 'info', tone: 'slate', panes: ['about'], group: 'system' },
 ]
+
+/** Category groups in display order (phone root list and desktop source list). */
+export const CATEGORY_GROUPS: readonly { id: CategoryGroup; label: () => string }[] = [
+  { id: 'connection', label: () => tr('连接') },
+  { id: 'app', label: () => tr('应用') },
+  { id: 'system', label: () => tr('系统') },
+]
+
+/** Legacy tab names that no longer exist as panes, and the pane that owns their rows now. */
+const LEGACY_TABS: Partial<Record<CategoryId, CategoryId>> = { behavior: 'nodes' }
 
 export function visibleCategories(ctx: PlatformContext): SettingsCategory[] {
   return SETTINGS_CATEGORIES.filter((category) => !category.when || category.when(ctx))
 }
 
+/** Visible categories bucketed by group, in display order; empty groups are dropped. */
+export function groupedCategories(ctx: PlatformContext): { id: CategoryGroup; label: string; items: SettingsCategory[] }[] {
+  const visible = visibleCategories(ctx)
+  return CATEGORY_GROUPS.map((group) => ({
+    id: group.id,
+    label: group.label(),
+    items: visible.filter((category) => category.group === group.id),
+  })).filter((group) => group.items.length > 0)
+}
+
 export function paneOf(id: CategoryId): SettingsPane {
-  return SETTINGS_PANES.find((pane) => pane.id === id) ?? SETTINGS_PANES[0]!
+  const resolved = LEGACY_TABS[id] ?? id
+  return SETTINGS_PANES.find((pane) => pane.id === resolved) ?? SETTINGS_PANES[0]!
 }
 
 /** Panes of a category that exist on this platform. */
@@ -99,11 +130,12 @@ export function visiblePanes(category: SettingsCategory, ctx: PlatformContext): 
   return category.panes.map(paneOf).filter((pane) => !pane.when || pane.when(ctx))
 }
 
-/** The page that shows a tab. Pane ids (`dns`, `tun`, `about`...) resolve to their page. */
+/** The page that shows a tab. Pane ids (`tun`) and legacy names (`behavior`) resolve to their page. */
 export function categoryOf(tab: SettingsTab): SettingsCategory {
   if (tab === 'home' || tab === 'tools') return SETTINGS_CATEGORIES[0]!
+  const resolved = LEGACY_TABS[tab] ?? tab
   return (
-    SETTINGS_CATEGORIES.find((category) => category.id === tab || category.panes.includes(tab)) ?? SETTINGS_CATEGORIES[0]!
+    SETTINGS_CATEGORIES.find((category) => category.id === resolved || category.panes.includes(resolved)) ?? SETTINGS_CATEGORIES[0]!
   )
 }
 export interface SettingsEntryDependency {
@@ -138,9 +170,10 @@ const debugLogEnabled = (ctx: PlatformContext) => ctx.debugLogging !== false
 const KILL_SWITCH_KEYWORDS = 'kill switch killswitch leak block fail-closed 断网保护 防泄漏 阻断'
 
 export const SETTINGS_INDEX: readonly SettingsEntry[] = [
+  // 外观
+  { id: 'theme', tab: 'appearance', title: () => tr('主题'), description: () => tr('浅色、深色或跟随系统'), keywords: 'theme dark light 深色 浅色 外观' },
+  { id: 'palette', tab: 'appearance', title: () => tr('配色方案'), description: () => tr('碧潮、晴空蓝、星夜靛、暖砂陶、绯莓、墨韵'), keywords: 'palette color scheme accent 配色 颜色 外观 碧潮 晴空蓝 星夜靛 暖砂陶 绯莓 墨韵' },
   // 通用
-  { id: 'theme', tab: 'general', title: () => tr('主题'), description: () => tr('浅色、深色或跟随系统'), keywords: 'theme dark light 深色 浅色 外观' },
-  { id: 'palette', tab: 'general', title: () => tr('配色方案'), description: () => tr('碧潮、晴空蓝、星夜靛、暖砂陶、绯莓、墨韵'), keywords: 'palette color scheme accent 配色 颜色 外观 碧潮 晴空蓝 星夜靛 暖砂陶 绯莓 墨韵' },
   { id: 'language', tab: 'general', title: () => tr('界面语言'), keywords: 'language english 中文 语言' },
   { id: 'shortcuts', tab: 'general', title: () => tr('键盘快捷键'), keywords: 'shortcut hotkey keyboard 快捷键 热键 全局', when: notCompact },
   { id: 'auto-connect', tab: 'general', title: () => tr('打开时自动启动内核'), keywords: 'auto connect start 自动连接' },
@@ -199,7 +232,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'tun-device', tab: 'tun', title: () => tr('网卡名称'), keywords: 'device utun', when: desktopTakeover },
   { id: 'tun-route-exclude', tab: 'tun', title: () => tr('不走 TUN 的地址'), keywords: 'route-exclude-address 排除', when: desktopTakeover },
   { id: 'tun-route-include', tab: 'tun', title: () => tr('只让这些地址走 TUN'), keywords: 'route-address', when: desktopTakeover },
-  // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms under network.
+  // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms show it on the ports & LAN page.
   {
     id: 'kill-switch',
     tab: 'tun',
@@ -211,12 +244,12 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   {
     id: 'kill-switch-vpn',
     tab: 'network',
-    title: () => 'Kill Switch',
+    title: () => tr('VPN 断开时阻断网络'),
     description: () => tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏'),
     keywords: KILL_SWITCH_KEYWORDS,
     when: (ctx) => !desktopTakeover(ctx),
   },
-  // 网络与端口
+  // 端口与局域网
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
   { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网' },
@@ -233,36 +266,36 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'keep-alive', tab: 'network', title: () => tr('TCP 保活'), keywords: 'keep-alive-interval 保活 省电', when: desktop },
   {
     id: 'wifi-scene',
-    tab: 'network',
+    tab: 'general',
     title: () => tr('Wi-Fi 场景自动化'),
     description: () => tr('接入受信任 Wi-Fi（SSID）时自动切直连或断开代理，离开自动恢复'),
     keywords: 'wifi ssid trusted scene automation on-demand 场景 自动化 受信任 旁路由 软路由 按需',
   },
-  // 代理与测速
-  { id: 'node-switch', tab: 'behavior', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections 断开' },
-  { id: 'test-url', tab: 'behavior', title: () => tr('测速地址'), keywords: 'url test delay latency 延迟 测速' },
-  { id: 'test-timeout', tab: 'behavior', title: () => tr('测速超时'), keywords: 'timeout 超时' },
-  { id: 'unified-delay', tab: 'behavior', title: () => tr('统一延迟'), keywords: 'unified-delay 延迟' },
-  { id: 'sniffer', tab: 'behavior', title: () => tr('域名嗅探'), keywords: 'sniffer sniff 嗅探' },
+  // 节点与测速（sniffer / process-mode 属于 DNS 与嗅探）
+  { id: 'node-switch', tab: 'nodes', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections 断开' },
+  { id: 'test-url', tab: 'nodes', title: () => tr('测速地址'), keywords: 'url test delay latency 延迟 测速' },
+  { id: 'test-timeout', tab: 'nodes', title: () => tr('测速超时'), keywords: 'timeout 超时' },
+  { id: 'unified-delay', tab: 'nodes', title: () => tr('统一延迟'), keywords: 'unified-delay 延迟' },
+  { id: 'sniffer', tab: 'dns', title: () => tr('域名嗅探'), keywords: 'sniffer sniff 嗅探' },
   {
     id: 'sniffer-options',
-    tab: 'behavior',
+    tab: 'dns',
     title: () => tr('嗅探选项'),
     keywords: 'sniff ports force-domain skip-domain override-destination',
     requires: { setting: 'sniffer', hint: () => tr('请先开启「域名嗅探」') },
   },
-  { id: 'process-mode', tab: 'behavior', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktop },
-  { id: 'subscription-ua', tab: 'behavior', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
+  { id: 'process-mode', tab: 'dns', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktop },
+  { id: 'subscription-ua', tab: 'nodes', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
   {
     id: 'insecure-node-marks',
-    tab: 'behavior',
+    tab: 'nodes',
     title: () => tr('标记不安全节点'),
     description: () => tr('在代理页标出跳过证书验证、明文传输或弱加密的节点'),
     keywords: 'insecure skip-cert-verify allowinsecure tls plaintext cipher security 不安全 证书 明文 加密 安全',
   },
   {
     id: 'node-probe',
-    tab: 'behavior',
+    tab: 'nodes',
     title: () => tr('允许按节点检测'),
     description: () => tr('在节点和分组菜单中检测服务可用性，不改变当前选择'),
     keywords: 'probe per node service check unlock 按节点 检测 探测 解锁',
@@ -325,19 +358,19 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     requires: { setting: 'log-level', hint: () => tr('请先将日志级别切换为调试（debug）') },
   },
   { id: 'kernel-reset', tab: 'kernel', title: () => tr('全部跟随配置'), keywords: 'reset follow 恢复 覆盖' },
-  // 通用（首页与统计）
-  { id: 'exit-ip', tab: 'general', title: () => tr('自动查询出口 IP'), description: () => tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏'), keywords: 'exit ip 出口 ip.sb ipinfo' },
+  // 首页与统计
+  { id: 'exit-ip', tab: 'stats', title: () => tr('自动查询出口 IP'), description: () => tr('开启后在首页显示出口 IP 卡片并自动查询，关闭时隐藏'), keywords: 'exit ip 出口 ip.sb ipinfo' },
   {
     id: 'exit-ip-details',
-    tab: 'general',
+    tab: 'stats',
     title: () => tr('出口 IP 详情'),
     description: () => tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）'),
     keywords: 'exit ip asn risk type flag ipapi proxycheck purity datacenter residential 纯净度 风险 机房 住宅 国旗',
   },
-  { id: 'traffic-history', tab: 'general', title: () => tr('流量历史'), keywords: 'traffic history stats usage export csv json 流量 统计 导出' },
+  { id: 'traffic-history', tab: 'stats', title: () => tr('流量历史'), keywords: 'traffic history stats usage export csv json 流量 统计 导出' },
   {
     id: 'traffic-insights',
-    tab: 'general',
+    tab: 'stats',
     title: () => tr('流量洞察'),
     description: () => tr('额外按应用和域名统计用量与代理占比，只保存在本机'),
     keywords: 'insights app domain top ranking proxy ratio 洞察 应用 域名 排行 占比',
@@ -345,7 +378,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   {
     id: 'home-today-usage',
-    tab: 'general',
+    tab: 'stats',
     title: () => tr('首页今日用量'),
     description: () => tr('在首页显示今天的上传与下载用量'),
     keywords: 'today usage home card 今日 用量 首页',

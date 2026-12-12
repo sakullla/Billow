@@ -129,7 +129,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 
       await wrapper.find('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
       await settle(40)
-      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('2/4')
+      expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('2/4')
       const rejected = wrapper.findAll('[data-testid="connection-row"]')
       expect(rejected).toHaveLength(2)
       const rejectedRows = rejected.map((row) => row.text()).join(' ')
@@ -138,7 +138,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
 
       await wrapper.find('[data-testid="connection-route-filter"] [data-value="direct"]').trigger('click')
       await settle(40)
-      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('1/4')
+      expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('1/4')
       expect(wrapper.find('[data-testid="connection-row"]').text()).toContain('mirrors.tuna.tsinghua.edu.cn')
 
       // Reset clears route filter.
@@ -156,7 +156,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       // Protocol UDP chip + Top process chip combine cleanly.
       await wrapper.find('[data-testid="conn-filter-udp"]').trigger('click')
       await settle(30)
-      expect(wrapper.find('[data-testid="connection-match-count"]').text()).toBe('1/4')
+      expect(wrapper.find('.connections .page-toolbar-count').text()).toBe('1/4')
       expect(wrapper.find('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
 
       // Active transfer chip only visible on active tab, hidden on closed tab.
@@ -224,11 +224,11 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await openPage(wrapper, 'rules')
 
       // Disconnected: matcher item inside rules-more menu is disabled.
-      await wrapper.find('[data-testid="rules-more-trigger"]').trigger('click')
+      await wrapper.find('.rules [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       const toggleBtn = wrapper.find('[data-testid="rule-match-toggle"]')
       expect(toggleBtn.attributes('aria-disabled')).toBe('true')
-      await wrapper.find('[data-testid="rules-more-trigger"]').trigger('click')
+      await wrapper.find('.rules [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
 
       await openPage(wrapper, 'home')
@@ -236,7 +236,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await openPage(wrapper, 'rules')
       await settle(150)
 
-      await wrapper.find('[data-testid="rules-more-trigger"]').trigger('click')
+      await wrapper.find('.rules [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       await wrapper.find('[data-testid="rule-match-toggle"]').trigger('click')
       await settle(40)
@@ -362,7 +362,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(scrollerEl.scrollTop).toBe(1200)
       expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
 
-      await wrapper.find('[data-testid="log-more"]').trigger('click')
+      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       await wrapper.find('[data-menu-item="wrap"]').trigger('click')
       await settle(40)
@@ -374,28 +374,28 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(scrollerEl.scrollTop).toBe(1200)
       expect(wrapper.find('[data-testid="log-jump"]').exists()).toBe(true)
 
-      await wrapper.find('[data-testid="clear-log-search"]').trigger('click')
+      await wrapper.find('.logs .page-toolbar .search button.icon-btn').trigger('click')
       await settle(40)
 
       // Filter by 'issues' (warning + error = 2 lines).
       await wrapper.find('.log-level-filter [data-value="issues"]').trigger('click')
       await settle(50)
       expect(wrapper.findAll('.log-line')).toHaveLength(2)
-      await wrapper.find('[data-testid="log-more"]').trigger('click')
+      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       expect(wrapper.find('[data-testid="copy-logs"]').text()).toContain('复制筛选 (2)')
       expect(wrapper.find('[data-testid="export-logs"]').text()).toContain('导出筛选 (2)')
-      await wrapper.find('[data-testid="log-more"]').trigger('click')
+      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
 
       // Empty filter result disables copy & export with clear reason.
       await wrapper.find('.log-toolbar input[type="search"]').setValue('nonexistent-xyz-token')
       await settle(40)
-      await wrapper.find('[data-testid="log-more"]').trigger('click')
+      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       expect(wrapper.find('[data-testid="copy-logs"]').attributes('aria-disabled')).toBe('true')
       expect(wrapper.find('[data-testid="export-logs"]').attributes('aria-disabled')).toBe('true')
-      await wrapper.find('[data-testid="log-more"]').trigger('click')
+      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await settle(20)
       await wrapper.find('[data-testid="clear-log-filter"]').trigger('click')
       await settle(40)
@@ -688,7 +688,7 @@ describe('Smart connection diagnostics', () => {
     const setLogLevelSpy = vi.spyOn(backend, 'setRuntimeLogLevel')
     await openPage(wrapper, 'logs')
     await settle(100)
-    await wrapper.get('.toolbar [data-value="debug"]').trigger('click')
+    await wrapper.get('.page-toolbar [data-value="debug"]').trigger('click')
     await flushPromises()
     const enableDebugBtn = wrapper.find('[data-testid="logs-enable-debug"]')
     expect(enableDebugBtn.exists()).toBe(true)

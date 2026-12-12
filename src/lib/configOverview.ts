@@ -217,14 +217,14 @@ const SECTIONS: { id: string; title: string; fields: Field[]; desktopOnly?: bool
     id: 'sniff',
     get title() { return tr('嗅探与 GEO') },
     fields: [
-      { path: 'sniffer.enable', get label() { return tr('域名嗅探') }, get fallback() { return tr('关闭') }, to: at('behavior', 'sniffer') },
+      { path: 'sniffer.enable', get label() { return tr('域名嗅探') }, get fallback() { return tr('关闭') }, to: at('dns', 'sniffer') },
       { path: 'sniffer.sniff', get label() { return tr('嗅探协议') }, format: sniffs },
-      { path: 'sniffer.sniff.HTTP.ports', get label() { return tr('HTTP 嗅探端口') }, to: at('behavior', 'sniffer-options') },
-      { path: 'sniffer.sniff.TLS.ports', get label() { return tr('TLS 嗅探端口') }, to: at('behavior', 'sniffer-options') },
-      { path: 'sniffer.sniff.QUIC.ports', get label() { return tr('QUIC 嗅探端口') }, to: at('behavior', 'sniffer-options') },
-      { path: 'sniffer.force-domain', get label() { return tr('强制嗅探域名') }, to: at('behavior', 'sniffer-options') },
-      { path: 'sniffer.skip-domain', get label() { return tr('跳过嗅探域名') }, to: at('behavior', 'sniffer-options') },
-      { path: 'sniffer.override-destination', get label() { return tr('嗅探结果覆盖目标') }, to: at('behavior', 'sniffer-options') },
+      { path: 'sniffer.sniff.HTTP.ports', get label() { return tr('HTTP 嗅探端口') }, to: at('dns', 'sniffer-options') },
+      { path: 'sniffer.sniff.TLS.ports', get label() { return tr('TLS 嗅探端口') }, to: at('dns', 'sniffer-options') },
+      { path: 'sniffer.sniff.QUIC.ports', get label() { return tr('QUIC 嗅探端口') }, to: at('dns', 'sniffer-options') },
+      { path: 'sniffer.force-domain', get label() { return tr('强制嗅探域名') }, to: at('dns', 'sniffer-options') },
+      { path: 'sniffer.skip-domain', get label() { return tr('跳过嗅探域名') }, to: at('dns', 'sniffer-options') },
+      { path: 'sniffer.override-destination', get label() { return tr('嗅探结果覆盖目标') }, to: at('dns', 'sniffer-options') },
       { path: 'geodata-mode', get label() { return tr('GeoIP 格式') }, format: geodata, fallback: 'mmdb', to: RESOURCES },
       { path: 'geodata-loader', get label() { return tr('GEO 加载方式') }, format: loader, get fallback() { return tr('低内存') }, to: RESOURCES },
       { path: 'geo-auto-update', get label() { return tr('自动更新 GEO') }, to: RESOURCES },
@@ -238,9 +238,9 @@ const SECTIONS: { id: string; title: string; fields: Field[]; desktopOnly?: bool
     fields: [
       { path: 'log-level', get label() { return tr('日志级别') }, get fallback() { return tr('信息') }, to: at('kernel', 'log-level') },
       { path: 'ipv6', label: 'IPv6', get fallback() { return tr('开启') }, to: at('network', 'ipv6') },
-      { path: 'unified-delay', get label() { return tr('统一延迟') }, get fallback() { return tr('关闭') }, to: at('behavior', 'unified-delay') },
+      { path: 'unified-delay', get label() { return tr('统一延迟') }, get fallback() { return tr('关闭') }, to: at('nodes', 'unified-delay') },
       { path: 'tcp-concurrent', get label() { return tr('TCP 并发') }, get fallback() { return tr('关闭') }, to: at('network', 'tcp-concurrent') },
-      { path: 'find-process-mode', get label() { return tr('进程匹配') }, get fallback() { return tr('自动') }, to: at('behavior', 'process-mode') },
+      { path: 'find-process-mode', get label() { return tr('进程匹配') }, get fallback() { return tr('自动') }, to: at('dns', 'process-mode') },
       { path: 'global-ua', get label() { return tr('外部资源 UA') } },
       { path: 'etag-support', get label() { return tr('ETag 缓存') } },
     ],
@@ -292,6 +292,13 @@ function groupDetail(types: Record<string, number>): string | undefined {
     .sort((a, b) => b[1] - a[1])
     .map(([type, count]) => `${groupTypeLabel({ group_type: type, kind: type === 'select' ? 'manual' : 'auto' })} ${count}`)
   return parts.length ? parts.join(' · ') : undefined
+}
+
+/** Every settings jump the overview can offer, for checks that each lands on a row that exists. */
+export function overviewSettingsTargets(): { path: string; to: OverviewTarget }[] {
+  return SECTIONS.flatMap((section) =>
+    section.fields.flatMap((field) => (field.to?.page === 'settings' ? [{ path: field.path, to: field.to }] : [])),
+  )
 }
 
 export function buildOverview(data: ConfigOverview, options: { android?: boolean; rust?: boolean } = {}): OverviewSection[] {

@@ -321,7 +321,8 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
   it('R5: configures Wi-Fi scene automation, surfaces permission hints, shows Home badge, and adapts copy for iOS On-Demand', async () => {
     const { wrapper, backend } = await mountApp({ os: 'macos' })
     const store = storeOf(wrapper)
-    store.openSettings('network')
+    // Wi-Fi scene automation lives on the General page after the settings re-IA.
+    store.openSettings('general')
     await settle(100)
 
     expect(wrapper.find('[data-testid="wifi-scene-section"]').exists()).toBe(true)
@@ -374,13 +375,13 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     await badge.trigger('click')
     await settle(60)
     expect(store.page.value).toBe('settings')
-    expect(store.settingsTab.value).toBe('network')
+    expect(store.settingsTab.value).toBe('general')
 
     wrapper.unmount()
 
     // iOS platform displays NEOnDemandRule guidance once enabled instead of desktop direct/disconnect segmented control
     const ios = await mountApp({ os: 'ios' }, 390)
-    storeOf(ios.wrapper).openSettings('network')
+    storeOf(ios.wrapper).openSettings('general')
     await settle(100)
     await ios.wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
     await settle(80)

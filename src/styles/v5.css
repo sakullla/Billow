@@ -3,7 +3,6 @@
    Tokens live in tokens.css; shell and shared components in native.css.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-
 /* ───────────── Surfaces & Elevation ───────────── */
 :root .shell:not(.compact) .main {
   border-radius: var(--radius-panel);
@@ -22,8 +21,7 @@
   border-color: var(--card-border);
   box-shadow: var(--card-shadow), var(--card-highlight);
 }
-.compact .card,
-.compact .page.proxies .group {
+.compact .card {
   border-radius: var(--radius-card);
   border-color: var(--card-border);
   box-shadow: 0 1px 2px rgba(12, 22, 26, 0.03), var(--card-highlight);
@@ -85,7 +83,6 @@
 
 /* Consistent rounded-rect search across desktop & mobile (harmonious with adjacent controls) */
 :root .shell .search,
-:root .shell .proxies-toolbar .search,
 :root .shell .settings-search,
 :root .shell .profiles-search,
 :root .shell .apps-toolbar .search {
@@ -99,7 +96,6 @@
   -webkit-backdrop-filter: none;
 }
 :root .shell.compact .search,
-:root .shell.compact .proxies-toolbar .search,
 :root .shell.compact .settings-search,
 :root .shell.compact .profiles-search,
 :root .shell.compact .apps-toolbar .search {
@@ -154,96 +150,8 @@
   font-weight: 660;
 }
 
-/* ───────────── Proxies: Tonal Node Cards & Mobile Mode Bar ───────────── */
-.proxies-mobile-mode .segmented {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  width: 100%;
-}
-.proxies-mobile-mode .segmented .segment {
-  justify-content: center;
-  min-width: 0;
-}
-:root .shell.compact .proxies-toolbar .options-btn,
-:root .shell.compact .proxies-toolbar .locate-btn {
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-control);
-  border-color: transparent;
-  background: color-mix(in srgb, var(--text) 6%, transparent);
-  box-shadow: none;
-}
-:root .shell.compact .proxies-toolbar .options-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.proxies-connect-bar {
-  padding: 9px 12px 9px 14px;
-  border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--card-border));
-  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
-}
-.proxies-connect-bar.direct-bar {
-  border-color: color-mix(in srgb, var(--fair) 28%, var(--card-border));
-  background: color-mix(in srgb, var(--fair) 7%, var(--surface));
-}
-.shell:not(.compact) .nodes:not(.list) {
-  gap: 8px;
-  padding: 10px 12px 12px;
-  background: transparent;
-}
-.shell:not(.compact) .nodes:not(.dense):not(.list) .node {
-  border-radius: 14px;
-  padding: 11px 12px 11px 14px;
-  background: color-mix(in srgb, var(--surface-2) 64%, var(--surface));
-  border: 1px solid var(--card-border-subtle);
-  box-shadow: none;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
-}
-.shell:not(.compact) .node:hover:not(.selected):not(.locked) {
-  transform: translateY(-1px);
-  background: var(--surface);
-  border-color: color-mix(in srgb, var(--accent) 30%, var(--card-border));
-  box-shadow: 0 8px 18px -12px rgba(12, 22, 26, 0.28);
-}
-/* Quieter desktop node cards: keep fav & single-test understated until hovered or active */
-@media (hover: hover) {
-  .shell:not(.compact) .node:not(:hover):not(:focus-within) .node-fav:not(.on) {
-    opacity: 0.22;
-  }
-  .shell:not(.compact) .node:not(:hover):not(:focus-within) .delay.none {
-    opacity: 0.45;
-  }
-}
-.node.selected {
-  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 13%, var(--surface)), var(--surface) 84%);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent), 0 8px 18px -14px var(--accent);
-}
-.node.selected::before {
-  left: 5px;
-  top: 11px;
-  bottom: 11px;
-}
 .node-type {
   border-radius: 6px;
-}
-.compact .nodes:not(.dense) .node.selected {
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  box-shadow: none;
-}
-.compact .nodes.dense .node {
-  padding: 10px 8px 10px 11px;
-  gap: 4px;
-}
-.compact .nodes.dense .node-fav {
-  width: 24px;
-  min-width: 24px;
-  height: 24px;
-  opacity: 0.48;
-}
-.compact .nodes.dense .node-fav.on {
-  opacity: 1;
 }
 .group-card,
 .proxy-group {
@@ -350,15 +258,6 @@
 .conn-rule-box {
   border-color: var(--card-border-subtle);
   background: color-mix(in srgb, var(--surface-2) 68%, var(--surface));
-}
-.compact .res-toolbar .toolbar-options {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.compact .res-toolbar .toolbar-options .segmented {
-  flex: 1 1 auto;
 }
 .compact .log-toolbar .segmented {
   -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);

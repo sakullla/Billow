@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { buildOverview, filterOverview, formatValue } from './configOverview'
+import { buildOverview, filterOverview, formatValue, overviewSettingsTargets } from './configOverview'
+import { entryById, SETTINGS_PANES } from './settings/catalog'
 import type { ConfigOverview } from './types'
 
 function overview(partial: Partial<ConfigOverview> = {}): ConfigOverview {
@@ -122,5 +123,21 @@ describe('config overview', () => {
     expect(rowOf(sections, 'sniffer.skip-domain')).toMatchObject({ value: 'a.example', source: 'billow' })
     expect(rowOf(sections, 'tun.route-exclude-address')).toMatchObject({ value: '192.168.0.0/16', source: 'billow' })
     expect(rowOf(buildOverview(overview({ profile, prepared: profile, effective }), { android: true }), 'tun.route-exclude-address')).toBeUndefined()
+  })
+
+  it('sends every settings jump to the page that now owns the row (settings re-IA)', () => {
+    const targets = overviewSettingsTargets()
+    expect(targets.length).toBeGreaterThan(20)
+    const panes = new Set(SETTINGS_PANES.map((pane) => pane.id))
+    for (const { path, to } of targets) {
+      expect(to.tab, path).not.toBe('behavior')
+      expect(panes.has(to.tab as never), path).toBe(true)
+      if (to.focus) expect(entryById(to.focus)?.tab, path).toBe(to.tab)
+    }
+    const tabOf = (path: string) => targets.find((item) => item.path === path)?.to.tab
+    expect(tabOf('sniffer.enable')).toBe('dns')
+    expect(tabOf('find-process-mode')).toBe('dns')
+    expect(tabOf('unified-delay')).toBe('nodes')
+    expect(tabOf('mixed-port')).toBe('network')
   })
 })

@@ -1,40 +1,23 @@
 <script setup lang="ts">
 import { computed, inject, ref } from 'vue'
-import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { t, tr } from '../../lib/i18n'
-import { PALETTE_LIST } from '../../lib/palettes'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
-import type { LanguagePreference, ThemePreference } from '../../lib/types'
+import WifiSceneSection from './WifiSceneSection.vue'
+import type { LanguagePreference } from '../../lib/types'
 
+/** 通用: startup, window, language, features and automation; appearance and stats have their own pages. */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 const { current, save } = useSettingsSave()
 const app = computed(() => store.app.value)
 const openShortcuts = inject<(() => void) | null>('openShortcuts', null)
 
-const THEMES = computed<{ id: ThemePreference; label: string; icon: string }[]>(() => [
-  { id: 'system', label: tr('自动'), icon: 'laptop' },
-  { id: 'light', label: tr('浅色'), icon: 'sun' },
-  { id: 'dark', label: tr('深色'), icon: 'moon' },
-])
-const PALETTE_OPTIONS = computed(() =>
-  PALETTE_LIST.map((meta) => ({
-    id: meta.id,
-    label: tr(meta.name),
-    accent: meta.light.accent,
-    darkAccent: meta.dark.accent,
-    chrome: meta.light.chrome,
-    surface: meta.light.surface,
-    darkChrome: meta.dark.chrome,
-    darkSurface: meta.dark.surface,
-  })),
-)
 const LANGUAGES = computed<{ id: LanguagePreference; label: string }[]>(() => [
   { id: 'system', label: t('language.system') },
   { id: 'zh-CN', label: tr('简体中文') },
@@ -67,102 +50,9 @@ function confirmDisableCustomNodesAction() {
   confirmDisableCustomNodes.value = false
   void store.setCustomNodesFeatureEnabled(false)
 }
-
-/** Counts the default-off extras folded under the General advanced section. */
-const generalAdvancedCount = computed(() => {
-  const prefs = app.value
-  if (!prefs) return 0
-  let count = prefs.exit_ip_details ? 1 : 0
-  if (prefs.traffic_history && prefs.traffic_insights) count += 1
-  if (prefs.home_today_usage) count += 1
-  return count
-})
-const generalAdvancedTitle = computed(() =>
-  generalAdvancedCount.value
-    ? `${tr('首页与统计高级设置')} · ${tr('已自定义 {0} 项', { 0: generalAdvancedCount.value })}`
-    : tr('首页与统计高级设置'),
-)
-const generalAdvancedSummary = computed(() => tr('出口 IP 详情、流量洞察与首页今日用量'))
-
-function queryExitIpNow() {
-  if (!store.connected.value) {
-    store.toast(t('exitIp.offline'), 'info')
-    return
-  }
-  store.go('home')
-  void store.queryExitIp({ manual: true })
-}
 </script>
 
 <template>
-  <SettingsSection :title="tr('外观')">
-    <SettingsRow :title="tr('主题')" setting="theme" :stacked="compact">
-      <Segmented :model-value="store.theme.value" :options="THEMES" size="sm" :label="tr('主题')" @update:model-value="store.setTheme" />
-    </SettingsRow>
-    <SettingsRow
-      :title="tr('配色方案')"
-      :description="tr('与明暗模式自由组合，采用柔和中性底板与克制主色')"
-      setting="palette"
-      stacked
-      data-testid="palette-setting"
-    >
-      <div class="palette-picker" role="radiogroup" :aria-label="tr('配色方案')" data-testid="palette-picker">
-        <button
-          v-for="item in PALETTE_OPTIONS"
-          :key="item.id"
-          type="button"
-          role="radio"
-          class="palette-chip"
-          :class="{ active: store.palette.value === item.id }"
-          :aria-checked="store.palette.value === item.id"
-          :data-value="item.id"
-          :style="{
-            '--pv-accent': item.accent,
-            '--pv-dark-accent': item.darkAccent,
-            '--pv-chrome': item.chrome,
-            '--pv-surface': item.surface,
-            '--pv-dark-chrome': item.darkChrome,
-            '--pv-dark-surface': item.darkSurface,
-          }"
-          @click="store.setPalette(item.id)"
-        >
-          <span class="palette-preview" aria-hidden="true">
-            <span class="palette-pv-side">
-              <span class="palette-pv-dot" />
-              <span class="palette-pv-bar" />
-              <span class="palette-pv-bar short" />
-            </span>
-            <span class="palette-pv-main">
-              <span class="palette-pv-pill" />
-              <span class="palette-pv-lines"><i /><i /></span>
-            </span>
-            <span v-if="store.palette.value === item.id" class="palette-check">
-              <Icon name="check" :size="10" :stroke="2.8" />
-            </span>
-          </span>
-          <span class="palette-label">{{ item.label }}</span>
-        </button>
-      </div>
-    </SettingsRow>
-    <SettingsRow
-      :title="t('settings.language.title')"
-      :description="t('settings.language.detail')"
-      setting="language"
-      :stacked="compact"
-      data-testid="language-setting"
-    >
-      <Segmented
-        class="language-control"
-        :model-value="store.language.value"
-        :options="LANGUAGES"
-        size="sm"
-        :label="t('settings.language.title')"
-        data-testid="language-select"
-        @update:model-value="store.setLanguage"
-      />
-    </SettingsRow>
-  </SettingsSection>
-
   <SettingsSection :title="tr('启动')" data-testid="startup-settings">
     <SettingsRow
       :title="tr('打开时自动启动内核')"
@@ -236,116 +126,24 @@ function queryExitIpNow() {
     </SettingsRow>
   </SettingsSection>
 
-  <SettingsSection v-if="app" :title="tr('首页与统计')" data-testid="settings-network">
+  <SettingsSection :title="tr('语言')" data-testid="language-settings">
     <SettingsRow
-      :title="t('settings.exitIp.auto')"
-      :description="t('settings.exitIp.detail')"
-      setting="exit-ip"
+      :title="t('settings.language.title')"
+      :description="t('settings.language.detail')"
+      setting="language"
       :stacked="compact"
-      data-testid="auto-exit-ip-setting"
+      data-testid="language-setting"
     >
-      <div class="traffic-row-actions">
-        <button
-          type="button"
-          class="btn ghost sm"
-          :disabled="!store.connected.value || store.exitIpBusy.value"
-          :title="store.connected.value ? t('exitIp.query') : t('exitIp.offline')"
-          data-testid="manual-exit-ip-btn"
-          @click="queryExitIpNow"
-        >
-          <Icon name="locate" :size="14" />{{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.query') }}
-        </button>
-        <Toggle
-          :model-value="app.auto_exit_ip"
-          :label="t('settings.exitIp.auto')"
-          data-testid="auto-exit-ip-toggle"
-          @update:model-value="store.setAutoExitIp"
-        />
-      </div>
-    </SettingsRow>
-    <SettingsRow
-      :title="t('settings.traffic.title')"
-      :description="t('settings.traffic.detail', { days: store.trafficStats.value?.retention_days ?? 90 })"
-      setting="traffic-history"
-      :stacked="compact"
-      data-testid="traffic-history-setting"
-    >
-      <div class="traffic-row-actions">
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-testid="open-traffic-stats"
-          @click="store.openTrafficStats"
-        >
-          <Icon name="activity" :size="14" />{{ t('settings.traffic.viewButton') }}
-        </button>
-        <Toggle
-          :model-value="app.traffic_history"
-          :label="t('settings.traffic.record')"
-          data-testid="traffic-history-toggle"
-          @update:model-value="store.setTrafficRecording"
-        />
-      </div>
-    </SettingsRow>
-  </SettingsSection>
-
-  <!-- Default-off extras stay folded so the General page looks as before; search opens the fold (R3, R7, R9). -->
-  <SettingsSection
-    v-if="app"
-    collapsible
-    :title="generalAdvancedTitle"
-    :summary="generalAdvancedSummary"
-    data-testid="general-advanced"
-  >
-    <SettingsRow
-      :title="tr('出口 IP 详情')"
-      :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）')"
-      setting="exit-ip-details"
-      data-testid="exit-ip-details-setting"
-    >
-      <Toggle
-        :model-value="Boolean(app.exit_ip_details)"
-        :busy="Boolean(store.busy['pref:exitIpDetails'])"
-        :label="tr('出口 IP 详情')"
-        data-testid="exit-ip-details-toggle"
-        @update:model-value="store.setExitIpDetails"
+      <Segmented
+        class="language-control"
+        :model-value="store.language.value"
+        :options="LANGUAGES"
+        size="sm"
+        :label="t('settings.language.title')"
+        data-testid="language-select"
+        @update:model-value="store.setLanguage"
       />
     </SettingsRow>
-    <!-- Insights read the traffic history, so they only appear while it records (R7). -->
-    <template v-if="app.traffic_history">
-      <SettingsRow
-        :title="tr('流量洞察')"
-        :description="tr('额外按应用和域名统计用量与代理占比，只保存在本机')"
-        setting="traffic-insights"
-        data-testid="traffic-insights-setting"
-      >
-        <Toggle
-          :model-value="Boolean(app.traffic_insights)"
-          :busy="Boolean(store.busy['pref:insights'])"
-          :label="tr('流量洞察')"
-          data-testid="traffic-insights-toggle"
-          @update:model-value="store.setTrafficInsights"
-        />
-      </SettingsRow>
-    </template>
-    <!-- Today's usage also needs the history, but stays reachable while its card is on
-         so the card can always be turned off after the history is (R7, R9). -->
-    <template v-if="app.traffic_history || app.home_today_usage">
-      <SettingsRow
-        :title="tr('首页今日用量')"
-        :description="tr('在首页显示今天的上传与下载用量')"
-        setting="home-today-usage"
-        data-testid="home-today-usage-setting"
-      >
-        <Toggle
-          :model-value="Boolean(app.home_today_usage)"
-          :busy="Boolean(store.busy['pref:todayUsage'])"
-          :label="tr('首页今日用量')"
-          data-testid="home-today-usage-toggle"
-          @update:model-value="store.setHomeTodayUsage"
-        />
-      </SettingsRow>
-    </template>
   </SettingsSection>
 
   <SettingsSection :title="tr('功能')" data-testid="settings-features">
@@ -390,6 +188,8 @@ function queryExitIpNow() {
     </template>
   </Modal>
 
+  <WifiSceneSection :compact="compact" />
+
   <SettingsSection v-if="openShortcuts && !compact" :title="tr('键盘')">
     <SettingsRow
       nav
@@ -401,12 +201,3 @@ function queryExitIpNow() {
     />
   </SettingsSection>
 </template>
-
-<style scoped>
-.traffic-row-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-</style>

@@ -4,20 +4,22 @@ import { tr } from '../../lib/i18n'
 import { paneOf, type CategoryId } from '../../lib/settings/catalog'
 import { useStore } from '../../lib/store'
 import AboutPane from './AboutPane.vue'
-import BehaviorPane from './BehaviorPane.vue'
+import AppearancePane from './AppearancePane.vue'
 import DataPane from './DataPane.vue'
 import DnsPane from './DnsPane.vue'
 import GeneralPane from './GeneralPane.vue'
 import KernelPane from './KernelPane.vue'
 import NetworkPane from './NetworkPane.vue'
+import NodesPane from './NodesPane.vue'
 import ProxyPane from './ProxyPane.vue'
+import StatsPane from './StatsPane.vue'
 import TunPane from './TunPane.vue'
 
 /**
  * Renders the panes belonging to one settings category:
  * - Single pane: rendered directly.
  * - `layout === 'tabs'` (System Proxy & TUN): crisp segmented switcher with live status pills, zero accordions.
- * - `layout === 'stack'` (Network & Speed Test, Backup & About): flat vertical sections, everything immediately visible.
+ * - `layout === 'stack'`: flat vertical sections, everything immediately visible (no category uses it today).
  */
 const props = defineProps<{
   panes: readonly CategoryId[]
@@ -47,11 +49,11 @@ const PANES: Record<CategoryId, Component> = {
   proxy: ProxyPane,
   tun: TunPane,
   network: NetworkPane,
-  behavior: BehaviorPane,
-  // New tab ids (T1 alias interface) render the panes that hold their rows until the settings re-IA lands.
-  nodes: BehaviorPane,
-  appearance: GeneralPane,
-  stats: GeneralPane,
+  nodes: NodesPane,
+  // Legacy tab name; catalog resolves it to `nodes` before it reaches here.
+  behavior: NodesPane,
+  appearance: AppearancePane,
+  stats: StatsPane,
   dns: DnsPane,
   kernel: KernelPane,
   backup: DataPane,

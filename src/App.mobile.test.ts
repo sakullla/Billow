@@ -225,9 +225,9 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="open-dns"] .srow-value').text()).toBe('跟随配置')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
-    await wrapper.find('[data-testid="open-network"]').trigger('click')
+    await wrapper.find('[data-testid="open-nodes"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与测速')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('节点与测速')
     // The subscription User-Agent is a row in the same grouped list, marked once customised.
     const row = wrapper.find('[data-testid="subscription-settings"]')
     expect(row.classes()).toContain('srow')
@@ -245,7 +245,7 @@ describe('phone layout', () => {
     // Update status sits in the about page as a row under the version hero.
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="open-backup"]').trigger('click')
+    await wrapper.find('[data-testid="open-about"]').trigger('click')
     await flushPromises()
     const about = wrapper.find('[data-testid="settings-about"]')
     expect(about.exists()).toBe(true)
@@ -300,7 +300,7 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="clear-logs"]').exists()).toBe(false)
 
     const openMenu = async () => {
-      await wrapper.find('[data-testid="log-more"]').trigger('click')
+      await wrapper.find('.logs [data-testid="page-toolbar-more"]').trigger('click')
       await flushPromises()
     }
     await openMenu()
@@ -421,18 +421,20 @@ describe('phone layout', () => {
     const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
     const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
 
+    // Proxies page rules live in the view's own stylesheet (native redesign).
+    const proxiesStyle = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     // Touch devices must not keep sticky hover box on .group-toggle
-    expect(stylesCss).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.group-toggle:hover/)
+    expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group-toggle:hover/)
     // Mobile fastest pill shows text ("最快") and hides the duplicate zap icon next to group-test
     expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.icon\s*\{\s*display:\s*none;/)
     expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
     // Group title line never wraps into uneven 3-line cards, and the tabbar sits flush at the bottom absorbing the home-indicator safe area
-    expect(redesignCss).toMatch(/\.group-name\s*\{\s*flex-wrap:\s*nowrap;/)
+    expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
     // The docked glass tab bar lives in the native component layer (loaded last).
     const nativeCss = readFileSync(resolve(process.cwd(), 'src/styles/native.css'), 'utf8')
     expect(nativeCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
     // Mobile group-now strips leading airport 【PREFIX】 tags so server names stay readable
-    expect(stylesCss).toMatch(/\.compact\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
+    expect(proxiesStyle).toMatch(/\.compact\s+\.page\.proxies\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
     expect(stylesCss).toMatch(/\.shell\.compact\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
     expect(stylesCss).toMatch(/\.main\s*\{[^}]*overflow-x:\s*hidden;/)
@@ -719,12 +721,16 @@ describe('phone layout', () => {
     // Mobile general category description omits desktop keyboard shortcuts
     expect(wrapper.get('[data-testid="open-general"]').text()).not.toContain('快捷键')
 
-    // Merged Network & Speed pane omits desktop-only extra ports, TCP keep-alive, and process matching on iOS
+    // Ports & LAN omits desktop-only extra ports and TCP keep-alive on iOS
     await wrapper.get('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="open-extra-ports"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="keep-alive-select"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="mixed-port-effective"]').text()).not.toContain('系统代理')
+    // DNS & sniffing omits desktop-only process matching on iOS
+    store.openSettings('dns')
+    await flushPromises()
+    expect(wrapper.find('[data-setting="sniffer"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="process-mode-select"]').exists()).toBe(false)
   })
 

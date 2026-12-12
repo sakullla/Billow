@@ -49,25 +49,25 @@ describe('Exit IP lookup (R40)', () => {
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
     expect(store.app.value?.auto_exit_ip).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
 
     await connect(wrapper)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(false)
 
-    // An off switch keeps the Home card hidden and never sneaks in automatic requests.
+    // An off switch shows no answer on Home and never sneaks in automatic requests.
     void store.selectNode('节点选择', '日本 01')
     await settle(800)
     void store.setMode('global')
     await settle(500)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(false)
 
-    // Enabling auto_exit_ip shows the Home card and queries cleanly.
+    // Enabling auto_exit_ip shows the answer on the Home row and queries cleanly.
     await store.setAutoExitIp(true)
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
   })
 
@@ -78,7 +78,7 @@ describe('Exit IP lookup (R40)', () => {
 
     await store.setAutoExitIp(true)
     await flushPromises()
-    const card = () => wrapper.find('[data-testid="exit-ip-card"]')
+    const card = () => wrapper.find('[data-testid="exit-ip-row"]')
     expect(card().exists()).toBe(true)
     expect(card().find('[data-testid="exit-ip-offline"]').text()).toContain('连接后才能查询')
     expect(exitSpy).not.toHaveBeenCalled()
@@ -91,12 +91,17 @@ describe('Exit IP lookup (R40)', () => {
     expect(card().find('[data-testid="exit-ip-region"]').text()).toBe('Hong Kong')
     expect(card().find('[data-testid="exit-ip-region"]').attributes('title')).toContain('地区')
     expect(card().find('[data-testid="exit-ip-isp"]').text()).toContain('AS15169 Google LLC')
-    const meta = card().find('[data-testid="exit-ip-meta"]').text()
-    expect(meta).toContain('ip.sb')
-    expect(meta).toMatch(/\d{2}:\d{2}:\d{2}/)
     expect(card().find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
     expect(card().find('[data-testid="exit-ip-query"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="exit-ip-refresh"]').trigger('click')
+    // Source and time, copy and re-query live in the sheet the row opens.
+    await card().trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(500)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    const meta = document.querySelector('[data-testid="exit-ip-sheet-meta"]')?.textContent ?? ''
+    expect(meta).toContain('ip.sb')
+    expect(meta).toMatch(/\d{2}:\d{2}:\d{2}/)
+    ;(document.querySelector('[data-testid="exit-ip-sheet-refresh"]') as HTMLButtonElement).click()
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(2)
   })
@@ -120,7 +125,7 @@ describe('Exit IP lookup (R40)', () => {
 
     // Exactly one automatic query, and the result is on screen without a click.
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    const card = wrapper.find('[data-testid="exit-ip-card"]')
+    const card = wrapper.find('[data-testid="exit-ip-row"]')
     expect(card.find('[data-testid="exit-ip-query"]').exists()).toBe(false)
     expect(card.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
     expect(card.find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
@@ -132,13 +137,16 @@ describe('Exit IP lookup (R40)', () => {
     await store.setAutoExitIp(true)
     await flushPromises()
     const exitSpy = vi.spyOn(backend, 'exitIp')
-    const card = wrapper.find('[data-testid="exit-ip-card"]')
+    const card = wrapper.find('[data-testid="exit-ip-row"]')
     expect(card.exists()).toBe(true)
     expect(card.find('[data-testid="exit-ip-offline"]').text()).toContain('连接后才能查询')
-    const button = card.find('[data-testid="exit-ip-query"]')
-    expect(button.attributes('disabled')).toBeDefined()
-    await button.trigger('click')
+    expect(card.find('[data-testid="exit-ip-query"]').exists()).toBe(false)
+    // Opening it explains the state in the sheet instead of querying.
+    await card.trigger('click')
+    await vi.dynamicImportSettled()
     await settle(500)
+    expect(document.querySelector('[data-testid="exit-ip-sheet-offline"]')?.textContent).toContain('连接后才能查询')
+    expect(document.querySelector('[data-testid="exit-ip-sheet-refresh"]')).toBeNull()
     expect(exitSpy).not.toHaveBeenCalled()
   })
 
@@ -159,8 +167,11 @@ describe('Exit IP lookup (R40)', () => {
       expect(wrapper.find('[data-testid="exit-ip-stale"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
       expect(wrapper.find('[data-testid="exit-ip-error"]').text()).toContain('出口 IP 查询超时')
-      await wrapper.find('[data-testid="exit-ip-refresh"]').trigger('click')
+      // Opening the row re-queries an outdated answer.
+      await wrapper.find('[data-testid="exit-ip-row"]').trigger('click')
       await settle(600)
+      store.closeExitIpSheet()
+      await flushPromises()
       expect(wrapper.find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="exit-ip-error"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
@@ -179,12 +190,12 @@ describe('Exit IP lookup (R40)', () => {
     const exitSpy = vi.spyOn(backend, 'exitIp')
     await connect(wrapper)
     await settle(600)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(true)
     expect(store.exitIp.value?.ip).toBe('203.0.113.42')
 
     await store.setAutoExitIp(false)
     await flushPromises()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(false)
     expect(store.exitIp.value).toBeNull()
 
     exitSpy.mockClear()
@@ -194,17 +205,17 @@ describe('Exit IP lookup (R40)', () => {
     await settle(500)
     void store.disconnect()
     await settle(400)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
     await connect(wrapper)
     await settle(800)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(false)
 
-    // Re-enabling restores the card and triggers lookup again.
+    // Re-enabling restores the answer and triggers lookup again.
     await store.setAutoExitIp(true)
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
   })
 
@@ -214,18 +225,19 @@ describe('Exit IP lookup (R40)', () => {
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
     expect(store.app.value?.auto_exit_ip).toBe(false)
-    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
 
     await connect(wrapper)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-value"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-ip-query"]').exists()).toBe(true)
 
-    // Clicking the lightweight trigger queries on demand and reveals the card
-    await wrapper.find('[data-testid="home-exit-ip-trigger"]').trigger('click')
+    // Tapping the row opens the sheet in place and queries on demand.
+    await wrapper.find('[data-testid="exit-ip-row"]').trigger('click')
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(store.exitIpSheetOpen.value).toBe(true)
+    expect(store.page.value).toBe('home')
     expect(wrapper.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
 
     // Switching nodes marks stale without triggering an automatic background query
@@ -234,17 +246,17 @@ describe('Exit IP lookup (R40)', () => {
     expect(exitSpy).toHaveBeenCalledTimes(1)
     expect(wrapper.find('[data-testid="exit-ip-stale"]').exists()).toBe(true)
 
-    // Collapsing returns cleanly to the lightweight trigger
-    await wrapper.find('[data-testid="exit-ip-dismiss"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(true)
+    // Closing the sheet leaves the row in place without extra requests.
+    store.closeExitIpSheet()
+    await settle(300)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(true)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('puts exit IP and traffic history together under 通用 → 首页与统计 on desktop', async () => {
+  it('puts exit IP and traffic history together under 首页与统计 on desktop', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
-    store.openSettings('general')
+    store.openSettings('stats')
     await flushPromises()
 
     const network = wrapper.find('[data-testid="settings-network"]')
@@ -265,13 +277,13 @@ describe('Exit IP lookup (R40)', () => {
     expect(wrapper.findAll('[data-testid="traffic-history-setting"]')).toHaveLength(1)
   })
 
-  it('reaches the same group on the phone through the 通用 category', async () => {
+  it('reaches the same group on the phone through the 首页与统计 category', async () => {
     const { wrapper } = await mountApp({}, 390)
     const store = storeOf(wrapper)
     store.go('settings')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-network"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="open-general"]').trigger('click')
+    await wrapper.find('[data-testid="open-stats"]').trigger('click')
     await flushPromises()
 
     const network = wrapper.find('[data-testid="settings-network"]')

@@ -70,7 +70,8 @@ describe('UI/UX polish', () => {
     const text = card().find('[data-testid="home-group-delay"]').text()
     expect(text).toBe(failed ? '超时' : `${delay} ms`)
 
-    // DIRECT targets have no latency to show.
+    // DIRECT targets have no latency to show (listed after expanding past the first five groups).
+    await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
     expect(wrapper.find('[data-testid="groups-card"] [data-group="国内网站"] [data-testid="home-group-delay"]').text()).toBe('—')
 
     await card().trigger('click')
@@ -81,12 +82,13 @@ describe('UI/UX polish', () => {
     expect(store.page.value).toBe('proxies')
   })
 
-  it('R2: the traffic chart waits for samples and the rate column keys its series', async () => {
+  it('R2: the traffic chart draws from the first sample and the rate column keys its series', async () => {
     const { wrapper } = await mountApp()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1200)
-    expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(true)
-    expect(wrapper.find('.chart-line').exists()).toBe(false)
+    // No "collecting" placeholder (R3 one-screen Home): the curves start over a zero baseline.
+    expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
+    expect(wrapper.findAll('.chart-line')).toHaveLength(2)
 
     await settle(6000)
     expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
@@ -96,13 +98,14 @@ describe('UI/UX polish', () => {
     expect(key).toEqual(['下载', '上传'])
     expect(wrapper.find('[data-testid="chart-legend"]').exists()).toBe(false)
 
-    // A new session starts collecting again instead of reusing the old curve.
+    // A new session starts from a fresh window instead of reusing the old curve.
     const store = storeOf(wrapper)
     void store.disconnect()
     await settle(1200)
     void store.connect()
     await settle(1200)
-    expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(true)
+    expect(store.trafficSamples.value).toBeLessThan(5)
+    expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
   })
 
   it('R3: desktop proxy view controls live cleanly in toolbar and proxies-more menu with checked state', async () => {
@@ -634,6 +637,7 @@ describe('UI/UX polish', () => {
 
       // Home tiles fold the middle hops but keep the server.
       await openPage(wrapper, 'home')
+      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
       const tile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(tile.find('.chain-via').text()).toBe('节点选择')
       expect(tile.find('.chain-more').text()).toBe('+1')
@@ -807,6 +811,7 @@ describe('UI/UX polish', () => {
       await settle(3000)
 
       // 漏网之鱼 → 节点选择 → 自动选择 → exit server: nested group inherits exit server delay instead of "—".
+      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
       const primaryDelay = wrapper.find('[data-group="节点选择"] [data-testid="home-group-delay"]').text()
       const nestedCard = wrapper.find('[data-group="漏网之鱼"]')
       expect(primaryDelay).toMatch(/^\d+ ms$/)
@@ -825,6 +830,7 @@ describe('UI/UX polish', () => {
       await settle(400)
 
       // Home tile shows both the transit server (香港 01) and the landing exit server with 链式 badge.
+      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
       const homeTile = wrapper.find('[data-group="漏网之鱼"] [data-testid="home-group-now"]')
       expect(homeTile.find('[data-testid="chain-relay-badge"]').text()).toBe('链式')
       expect(homeTile.find('[data-testid="chain-relay"]').text()).toBe('香港 01')
@@ -1282,13 +1288,13 @@ describe('UI/UX polish', () => {
       expect(wrapper.find('[data-profile="p1"]').text()).toContain('到期')
       await openPage(wrapper, 'home')
 
-      // Expandable groups on Home when >8 manual groups exist.
-      expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(8)
+      // Expandable groups on Home when more than five manual groups exist.
+      expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
       const expandBtn = wrapper.find('[data-testid="home-groups-expand"]')
       expect(expandBtn.exists()).toBe(true)
       await expandBtn.trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('[data-testid="groups-card"] .group-row').length).toBeGreaterThan(8)
+      expect(wrapper.findAll('[data-testid="groups-card"] .group-row').length).toBeGreaterThan(5)
 
       // Direct mode hero offers 1-click return to rule mode.
       void store.setMode('direct')

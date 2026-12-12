@@ -82,7 +82,7 @@ describe('R42 language setting', () => {
       await settle(80)
       expectEnglish(`page ${page}`)
     }
-    for (const tab of ['general', 'proxy', 'kernel', 'tun', 'network', 'behavior', 'backup', 'about', 'dns']) {
+    for (const tab of ['general', 'appearance', 'stats', 'proxy', 'kernel', 'tun', 'network', 'nodes', 'behavior', 'backup', 'about', 'dns']) {
       store.go('settings')
       store.settingsTab.value = tab
       await settle(80)
