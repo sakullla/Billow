@@ -297,6 +297,24 @@ function profileSubtitle(profile: ProfileItem): string {
   return tr('远程订阅')
 }
 
+type ProfileStatus = { id: 'updating' | 'failed' | 'override' | 'expired' | 'expiring'; label: string; tone: string }
+
+/** One status tag per card: the most urgent state wins (R5). */
+function profileStatus(profile: ProfileItem): ProfileStatus | null {
+  const update = store.profileUpdates[profile.id]?.state
+  if (store.busy[`update:${profile.id}`] || update === 'updating') return { id: 'updating', label: tr('更新中'), tone: 'accent' }
+  if (update === 'failure' || (profile.failure && update !== 'success')) {
+    return { id: 'failed', label: tr('更新失败'), tone: 'danger' }
+  }
+  if (profile.override_error) return { id: 'override', label: tr('覆写有误'), tone: 'danger' }
+  if (profile.expire) {
+    const left = daysLeft(profile.expire)
+    if (left < 0) return { id: 'expired', label: tr('已过期'), tone: 'danger' }
+    if (left <= 7) return { id: 'expiring', label: tr('即将到期'), tone: 'warn' }
+  }
+  return null
+}
+
 function openCustomImport(initial = '') {
   customImportInitial.value = initial
   customImportOpen.value = true
@@ -643,7 +661,7 @@ const ageClear = ref(false)
 const ageInput = ref<HTMLTextAreaElement | null>(null)
 /** Opened from an age failure: the dialog lands on the key field instead of the close button. */
 const ageFocus = ref(false)
-/** age key and User-Agent are rarely touched; they fold away unless set or needed right now. */
+/** age key and User-Agent are rarely touched; they fold away under 「高级」 unless set or needed right now. */
 const advancedOpen = ref(false)
 const savingEdit = ref(false)
 const editDiscardOpen = ref(false)
@@ -795,7 +813,7 @@ function onEditFieldChange(key: EditFieldKey) {
 }
 
 async function focusEditField(key: EditFieldKey) {
-  if (key === 'age' || key === 'userAgent' || key === 'auto') {
+  if (key === 'age' || key === 'userAgent') {
     advancedOpen.value = true
     if (key === 'age' && !ageClear.value) ageEditing.value = true
   }
@@ -828,7 +846,7 @@ function openEdit(profile: ProfileItem, focusAge = false) {
   ageClear.value = false
   ageEditing.value = focusAge || profile.age_recipients.length === 0
   ageFocus.value = focusAge
-  advancedOpen.value = focusAge || Boolean(profile.user_agent) || Boolean(profile.auto_test)
+  advancedOpen.value = focusAge || Boolean(profile.user_agent)
   sessionAgeSecretSaved.value = false
   initialNeedsAgeRefresh.value = ageFailure(profile) || !profile.last_success_ms
 }
@@ -1030,9 +1048,7 @@ async function saveEdit(updateAfter = false) {
       (editFieldStatus('age') === 'failed' ||
         editFieldStatus('age') === 'pending' ||
         editFieldStatus('userAgent') === 'failed' ||
-        editFieldStatus('userAgent') === 'pending' ||
-        editFieldStatus('auto') === 'failed' ||
-        editFieldStatus('auto') === 'pending')
+        editFieldStatus('userAgent') === 'pending')
     ) {
       advancedOpen.value = true
     }
@@ -1797,10 +1813,17 @@ const showRefreshBanner = computed(() => {
               <span v-else-if="compact" class="tag profile-touch-cue" aria-hidden="true">{{ tr('启用') }}</span>
               <span v-else class="profile-switch-hint" aria-hidden="true">{{ tr('点击启用') }}</span>
             </div>
-            <p class="muted small ellipsis">
+            <p class="profile-source ellipsis" data-testid="profile-source">
               {{ profileSubtitle(profile) }}
             </p>
           </div>
+          <span
+            v-if="profileStatus(profile)"
+            class="tag sm profile-status"
+            :class="profileStatus(profile)!.tone"
+            :data-status="profileStatus(profile)!.id"
+            data-testid="profile-status"
+          >{{ profileStatus(profile)!.label }}</span>
           <span v-if="store.busy[`enable:${profile.id}`]" class="spinner sm" />
           <button
             v-if="profile.kind === 'subscription'"
@@ -1904,8 +1927,9 @@ const showRefreshBanner = computed(() => {
             <Icon name="layers" :size="11" />+{{ overlayActiveCount }} {{ tr('自建') }}
           </span>
         </footer>
-        <p v-if="profile.failure && store.profileUpdates[profile.id]?.state !== 'failure'" class="field-error small">
-          <Icon name="alert" :size="13" /> {{ tr(profile.failure) }}
+        <p v-if="profile.failure && store.profileUpdates[profile.id]?.state !== 'failure'" class="field-error small profile-inline-error">
+          <Icon name="alert" :size="13" />
+          <span class="grow min0">{{ tr(profile.failure) }}</span>
           <button
             v-if="ageFailure(profile)"
             type="button"
@@ -1915,9 +1939,20 @@ const showRefreshBanner = computed(() => {
           >
             {{ profile.age_recipients.length ? tr('更换私钥') : tr('填写私钥') }}
           </button>
+          <button
+            v-else-if="profile.kind === 'subscription'"
+            type="button"
+            class="btn ghost sm"
+            data-testid="retry-failure"
+            :disabled="store.busy[`update:${profile.id}`]"
+            @click.stop="store.update(profile.id)"
+          >
+            <Icon name="refresh" :size="13" />{{ tr('重试') }}
+          </button>
         </p>
-        <p v-if="profile.override_error" class="field-error small">
-          <Icon name="alert" :size="13" /> {{ profile.override_error }}
+        <p v-if="profile.override_error" class="field-error small profile-inline-error">
+          <Icon name="alert" :size="13" />
+          <span class="grow min0">{{ profile.override_error }}</span>
           <button
             type="button"
             class="btn ghost sm"
@@ -1938,7 +1973,7 @@ const showRefreshBanner = computed(() => {
             <span class="text-ok"><Icon name="check" :size="13" /> {{ tr('已更新') }}</span>
           </template>
           <template v-else>
-            <span class="field-error" role="alert"><Icon name="alert" :size="13" /> {{ store.profileUpdates[profile.id]?.reason }}</span>
+            <span class="field-error grow min0" role="alert"><Icon name="alert" :size="13" /> {{ store.profileUpdates[profile.id]?.reason }}</span>
             <button
               v-if="/age/i.test(store.profileUpdates[profile.id]?.reason ?? '')"
               type="button"
@@ -1948,11 +1983,34 @@ const showRefreshBanner = computed(() => {
             >
               {{ profile.age_recipients.length ? tr('更换私钥') : tr('填写私钥') }}
             </button>
-            <button v-else type="button" class="btn ghost sm" data-testid="retry-update" @click.stop="store.update(profile.id)">{{ tr('重试') }}</button>
+            <button v-else type="button" class="btn ghost sm" data-testid="retry-update" @click.stop="store.update(profile.id)"><Icon name="refresh" :size="13" />{{ tr('重试') }}</button>
           </template>
         </div>
       </article>
     </div>
+
+    <!-- Secondary entries: quiet, one line, same targets as the ··· menu. -->
+    <nav
+      v-if="snap.profiles.length"
+      class="profiles-tools"
+      :aria-label="tr('配置工具')"
+      data-testid="profiles-tools"
+    >
+      <button type="button" class="profiles-tool" :class="{ warn: overrideLibraryAttention }" data-testid="profiles-tool-override-library" @click="openOverrideLibrary()">
+        <Icon name="layers" :size="14" />
+        <span>{{ tr('覆写库') }}</span>
+        <span v-if="enabledOverrideLibraryCount > 0" class="profiles-tool-count mono">{{ enabledOverrideLibraryCount }}</span>
+      </button>
+      <button type="button" class="profiles-tool" :class="{ warn: store.visualRuleWarnings.value.length > 0 }" data-testid="profiles-tool-visual-rules" @click="openVisualRules()">
+        <Icon name="route" :size="14" />
+        <span>{{ tr('分流规则') }}</span>
+        <span v-if="enabledVisualRulesCount > 0" class="profiles-tool-count mono">{{ enabledVisualRulesCount }}</span>
+      </button>
+      <button type="button" class="profiles-tool" data-testid="profiles-tool-snapshots" @click="openSnapshots()">
+        <Icon name="clock" :size="14" />
+        <span>{{ tr('快照') }}</span>
+      </button>
+    </nav>
 
       <section
         v-if="store.customNodesVisible.value && !store.hasCustomNodes.value && !store.customProfileActive.value"
@@ -2018,7 +2076,7 @@ const showRefreshBanner = computed(() => {
       :initial-focus="ageFocus ? () => ageInput : undefined"
       @close="closeEdit"
     >
-      <form v-if="editing" id="profile-edit-form" class="stack" novalidate @submit.prevent="saveEdit()">
+      <form v-if="editing" id="profile-edit-form" class="pf-form" novalidate @submit.prevent="saveEdit()">
         <div
           v-if="saveAttemptFailed && (partialSaveGroups.saved.length || partialSaveGroups.pending.length)"
           class="banner warn small edit-save-summary"
@@ -2035,216 +2093,226 @@ const showRefreshBanner = computed(() => {
           </div>
         </div>
 
-        <label class="field">
-          <span class="field-label-row">
-            <span>{{ tr('名称') }}</span>
-            <span v-if="editFieldStatus('name') === 'saved'" class="tag ok sm" data-testid="field-state-name"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-            <span v-else-if="editFieldStatus('name') === 'failed'" class="tag danger sm" data-testid="field-state-name"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-            <span v-else-if="editFieldStatus('name') === 'pending'" class="tag warn sm" data-testid="field-state-name"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
-          </span>
-          <input
-            ref="nameInput"
-            v-model="form.name"
-            type="text"
-            maxlength="80"
-            data-testid="profile-edit-name"
-            :aria-invalid="fieldErrors.name ? 'true' : undefined"
-            :aria-describedby="fieldErrors.name ? 'edit-name-error' : undefined"
-            @input="onEditFieldChange('name')"
-          />
-          <p v-if="fieldErrors.name" id="edit-name-error" class="field-error small" role="alert" data-testid="field-error-name">
-            <Icon name="alert" :size="13" />
-            <span>{{ fieldErrors.name }}</span>
-          </p>
-        </label>
+        <section class="pf-group" data-testid="profile-edit-basic">
+          <h3 class="pf-group-title">{{ tr('基本信息') }}</h3>
+          <div class="pf-card">
+            <label class="pf-field">
+              <span class="pf-label-row">
+                <span class="pf-label">{{ tr('名称') }}</span>
+                <span v-if="editFieldStatus('name') === 'saved'" class="tag ok sm" data-testid="field-state-name"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-else-if="editFieldStatus('name') === 'failed'" class="tag danger sm" data-testid="field-state-name"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                <span v-else-if="editFieldStatus('name') === 'pending'" class="tag warn sm" data-testid="field-state-name"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+              </span>
+              <input
+                ref="nameInput"
+                v-model="form.name"
+                class="pf-input"
+                type="text"
+                maxlength="80"
+                data-testid="profile-edit-name"
+                :aria-invalid="fieldErrors.name ? 'true' : undefined"
+                :aria-describedby="fieldErrors.name ? 'edit-name-error' : undefined"
+                @input="onEditFieldChange('name')"
+              />
+              <p v-if="fieldErrors.name" id="edit-name-error" class="field-error pf-error" role="alert" data-testid="field-error-name">
+                <Icon name="alert" :size="13" />
+                <span>{{ fieldErrors.name }}</span>
+              </p>
+            </label>
+            <label v-if="editing.kind === 'subscription'" class="pf-field">
+              <span class="pf-label-row">
+                <span class="pf-label">{{ tr('订阅链接') }}</span>
+                <span v-if="editFieldStatus('url') === 'saved'" class="tag ok sm" data-testid="field-state-url"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                <span v-else-if="editFieldStatus('url') === 'failed'" class="tag danger sm" data-testid="field-state-url"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                <span v-else-if="editFieldStatus('url') === 'pending'" class="tag warn sm" data-testid="field-state-url"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+              </span>
+              <input
+                ref="urlInput"
+                v-model="form.url"
+                class="pf-input mono"
+                type="url"
+                spellcheck="false"
+                data-testid="profile-edit-url"
+                :aria-invalid="fieldErrors.url ? 'true' : undefined"
+                :aria-describedby="fieldErrors.url ? 'edit-url-error' : undefined"
+                @input="onEditFieldChange('url')"
+              />
+              <p v-if="fieldErrors.url" id="edit-url-error" class="field-error pf-error" role="alert" data-testid="field-error-url">
+                <Icon name="alert" :size="13" />
+                <span>{{ fieldErrors.url }}</span>
+              </p>
+            </label>
+          </div>
+          <p v-if="editing.kind === 'local'" class="pf-help">{{ tr('本地配置不会自动更新，内容可在「编辑配置文件」中修改。') }}</p>
+        </section>
         <template v-if="editing.kind === 'subscription'">
-          <label class="field">
-            <span class="field-label-row">
-              <span>{{ tr('订阅链接') }}</span>
-              <span v-if="editFieldStatus('url') === 'saved'" class="tag ok sm" data-testid="field-state-url"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-              <span v-else-if="editFieldStatus('url') === 'failed'" class="tag danger sm" data-testid="field-state-url"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-              <span v-else-if="editFieldStatus('url') === 'pending'" class="tag warn sm" data-testid="field-state-url"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
-            </span>
-            <input
-              ref="urlInput"
-              v-model="form.url"
-              type="url"
-              spellcheck="false"
-              data-testid="profile-edit-url"
-              :aria-invalid="fieldErrors.url ? 'true' : undefined"
-              :aria-describedby="fieldErrors.url ? 'edit-url-error' : undefined"
-              @input="onEditFieldChange('url')"
-            />
-            <p v-if="fieldErrors.url" id="edit-url-error" class="field-error small" role="alert" data-testid="field-error-url">
-              <Icon name="alert" :size="13" />
-              <span>{{ fieldErrors.url }}</span>
-            </p>
-          </label>
-          <div class="field" data-testid="profile-interval-field">
-            <span class="field-label-row">
-              <span>{{ tr('自动更新') }}</span>
-              <span v-if="editFieldStatus('interval') === 'saved'" class="tag ok sm" data-testid="field-state-interval"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-              <span v-else-if="editFieldStatus('interval') === 'failed'" class="tag danger sm" data-testid="field-state-interval"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-              <span v-else-if="editFieldStatus('interval') === 'pending'" class="tag warn sm" data-testid="field-state-interval"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
-            </span>
-            <SelectField
-              :model-value="form.interval"
-              :options="INTERVALS.map((option) => ({ value: option.hours, label: option.label }))"
-              :sheet="compact"
-              :label="tr('自动更新')"
-              class="field-select"
-              @update:model-value="(value) => { form.interval = Number(value); onEditFieldChange('interval') }"
-            />
-            <p v-if="fieldErrors.interval" id="edit-interval-error" class="field-error small" role="alert" data-testid="field-error-interval">
+          <section class="pf-group" data-testid="profile-edit-update">
+            <h3 class="pf-group-title">{{ tr('更新') }}</h3>
+            <div class="pf-card">
+              <div class="pf-row" data-testid="profile-interval-field">
+                <span class="pf-row-text">
+                  <span class="pf-row-title">{{ tr('自动更新') }}</span>
+                  <span v-if="editFieldStatus('interval') === 'saved'" class="tag ok sm" data-testid="field-state-interval"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-else-if="editFieldStatus('interval') === 'failed'" class="tag danger sm" data-testid="field-state-interval"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                  <span v-else-if="editFieldStatus('interval') === 'pending'" class="tag warn sm" data-testid="field-state-interval"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+                </span>
+                <SelectField
+                  :model-value="form.interval"
+                  :options="INTERVALS.map((option) => ({ value: option.hours, label: option.label }))"
+                  :sheet="compact"
+                  :label="tr('自动更新')"
+                  class="field-select pf-select"
+                  @update:model-value="(value) => { form.interval = Number(value); onEditFieldChange('interval') }"
+                />
+              </div>
+              <!-- Subscription auto test and timeout hiding (R6); both default off. -->
+              <div class="pf-row" data-testid="profile-auto-field">
+                <span class="pf-row-text">
+                  <span class="pf-row-title">
+                    {{ tr('更新后自动测速') }}
+                    <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                    <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                    <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+                  </span>
+                  <span class="pf-row-desc">{{ tr('正在使用这个订阅时测速一次，未连接时跳过') }}</span>
+                </span>
+                <Toggle
+                  :model-value="form.autoTest"
+                  :label="tr('更新后自动测速')"
+                  data-testid="profile-auto-test"
+                  @update:model-value="(on) => { form.autoTest = on; onEditFieldChange('auto') }"
+                />
+              </div>
+              <div class="pf-row sub" :class="{ off: !form.autoTest }">
+                <span class="pf-row-text">
+                  <span class="pf-row-title">{{ tr('隐藏连续超时的节点') }}</span>
+                  <span class="pf-row-desc">
+                    {{ form.autoTest ? tr('只在代理页隐藏，可随时恢复；当前选中的节点不会隐藏') : tr('需先开启自动测速') }}
+                  </span>
+                </span>
+                <Toggle
+                  :model-value="form.autoTest && form.autoHide"
+                  :disabled="!form.autoTest"
+                  :label="tr('自动隐藏连续超时节点')"
+                  data-testid="profile-auto-hide"
+                  @update:model-value="(on) => { form.autoHide = on; onEditFieldChange('auto') }"
+                />
+              </div>
+              <div v-if="form.autoTest && form.autoHide" class="pf-row sub" data-testid="profile-hide-threshold-row">
+                <span class="pf-row-text">
+                  <span class="pf-row-title">{{ tr('连续超时次数') }}</span>
+                </span>
+                <SelectField
+                  :model-value="form.hideThreshold"
+                  :options="HIDE_THRESHOLDS.map((value) => ({ value, label: tr('{0} 次', { 0: value }) }))"
+                  :sheet="compact"
+                  :label="tr('连续超时次数')"
+                  class="field-select pf-select"
+                  data-testid="profile-hide-threshold"
+                  @update:model-value="(value) => { form.hideThreshold = Number(value); onEditFieldChange('auto') }"
+                />
+              </div>
+            </div>
+            <p v-if="fieldErrors.interval" id="edit-interval-error" class="field-error pf-error" role="alert" data-testid="field-error-interval">
               <Icon name="alert" :size="13" />
               <span>{{ fieldErrors.interval }}</span>
             </p>
-          </div>
-          <details class="form-fold" data-testid="profile-advanced" :open="advancedOpen || undefined" @toggle="advancedOpen = ($event.target as HTMLDetailsElement).open">
-            <summary>
-              <Icon name="chevron-right" :size="14" />
-              <span class="grow">{{ tr('高级选项') }}</span>
+            <p v-if="fieldErrors.auto" class="field-error pf-error" role="alert" data-testid="field-error-auto">
+              <Icon name="alert" :size="13" />
+              <span>{{ fieldErrors.auto }}</span>
+            </p>
+          </section>
+          <details class="pf-group pf-fold" data-testid="profile-advanced" :open="advancedOpen || undefined" @toggle="advancedOpen = ($event.target as HTMLDetailsElement).open">
+            <summary class="pf-group-title pf-fold-summary">
+              <Icon name="chevron-right" :size="13" class="pf-fold-chevron" />
+              <span class="grow">{{ tr('高级') }}</span>
               <span v-if="editing.age_recipients.length && !ageClear" class="tag sm">{{ tr('已配置私钥') }}</span>
               <span v-if="form.userAgent.trim()" class="tag accent sm">{{ tr('已自定义 UA') }}</span>
-              <span v-if="form.autoTest" class="tag accent sm" data-testid="profile-auto-tag">{{ tr('自动测速') }}</span>
             </summary>
-            <div class="field age-field" data-testid="age-field">
-              <span class="age-field-label field-label-row">
-                <span>{{ tr('age 私钥') }}</span>
-                <span v-if="editFieldStatus('age') === 'saved'" class="tag ok sm" data-testid="field-state-age"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-                <span v-else-if="editFieldStatus('age') === 'failed'" class="tag danger sm" data-testid="field-state-age"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-                <span v-else-if="editFieldStatus('age') === 'pending'" class="tag warn sm" data-testid="field-state-age"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
-              </span>
-              <div v-if="editing.age_recipients.length && !ageEditing" class="age-status" :class="{ clearing: ageClear }" data-testid="age-status">
-                <Icon :name="ageClear ? 'trash' : 'shield'" :size="15" />
-                <span class="grow min0">
-                  <template v-if="ageClear">{{ tr('保存后将清除私钥，加密订阅将无法更新') }}</template>
-                  <template v-else> {{ tr('已配置') }} {{ editing.age_recipients.length }} {{ tr('个 ·') }} <span class="mono" :title="editing.age_recipients.join('\n')">{{ editing.age_recipients.map(shortKey).join('、') }}</span>
-                  </template>
+            <div class="pf-card">
+              <div class="pf-field age-field" data-testid="age-field">
+                <span class="pf-label-row">
+                  <span class="pf-label">{{ tr('age 私钥') }}</span>
+                  <span v-if="editFieldStatus('age') === 'saved'" class="tag ok sm" data-testid="field-state-age"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-else-if="editFieldStatus('age') === 'failed'" class="tag danger sm" data-testid="field-state-age"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                  <span v-else-if="editFieldStatus('age') === 'pending'" class="tag warn sm" data-testid="field-state-age"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
                 </span>
-                <template v-if="ageClear">
-                  <button type="button" class="btn ghost sm" data-testid="age-undo-clear" @click="ageClear = false; onEditFieldChange('age')">{{ tr('撤销') }}</button>
-                </template>
+                <div v-if="editing.age_recipients.length && !ageEditing" class="age-status" :class="{ clearing: ageClear }" data-testid="age-status">
+                  <Icon :name="ageClear ? 'trash' : 'shield'" :size="15" />
+                  <span class="grow min0">
+                    <template v-if="ageClear">{{ tr('保存后将清除私钥，加密订阅将无法更新') }}</template>
+                    <template v-else> {{ tr('已配置') }} {{ editing.age_recipients.length }} {{ tr('个 ·') }} <span class="mono" :title="editing.age_recipients.join('\n')">{{ editing.age_recipients.map(shortKey).join('、') }}</span>
+                    </template>
+                  </span>
+                  <template v-if="ageClear">
+                    <button type="button" class="btn ghost sm" data-testid="age-undo-clear" @click="ageClear = false; onEditFieldChange('age')">{{ tr('撤销') }}</button>
+                  </template>
+                  <template v-else>
+                    <button type="button" class="btn ghost sm" data-testid="age-change" @click="changeAgeKey">{{ tr('更换') }}</button>
+                    <button type="button" class="btn ghost sm danger-text" data-testid="age-clear" @click="ageClear = true; onEditFieldChange('age')">{{ tr('清除') }}</button>
+                  </template>
+                </div>
                 <template v-else>
-                  <button type="button" class="btn ghost sm" data-testid="age-change" @click="changeAgeKey">{{ tr('更换') }}</button>
-                  <button type="button" class="btn ghost sm danger-text" data-testid="age-clear" @click="ageClear = true; onEditFieldChange('age')">{{ tr('清除') }}</button>
+                  <textarea
+                    ref="ageInput"
+                    v-model="ageKey"
+                    class="age-input pf-input mono"
+                    rows="2"
+                    spellcheck="false"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    :placeholder="tr('AGE-SECRET-KEY-1…  订阅内容经 age 加密时填写，可多行')"
+                    :aria-invalid="ageErrorMessage ? 'true' : undefined"
+                    :aria-describedby="ageErrorMessage ? 'edit-age-error age-help' : 'age-help'"
+                    data-testid="age-input"
+                    @input="onEditFieldChange('age')"
+                  />
+                  <button
+                    v-if="editing.age_recipients.length"
+                    type="button"
+                    class="btn ghost sm age-cancel"
+                    @click="ageEditing = false; ageKey = ''; onEditFieldChange('age')"
+                  > {{ tr('保留原私钥') }} </button>
                 </template>
+                <p
+                  v-if="ageErrorMessage"
+                  id="edit-age-error"
+                  class="field-error pf-error"
+                  role="alert"
+                  :data-testid="ageHint ? 'age-hint' : 'field-error-age'"
+                >
+                  <Icon name="alert" :size="13" />
+                  <span>{{ ageErrorMessage }}</span>
+                </p>
+                <p id="age-help" class="pf-help">{{ tr('私钥只保存在本机，用于在更新时解密订阅；界面只显示对应的公钥。') }}</p>
               </div>
-              <template v-else>
-                <textarea
-                  ref="ageInput"
-                  v-model="ageKey"
-                  class="age-input mono"
-                  rows="2"
+              <label class="pf-field">
+                <span class="pf-label-row">
+                  <span class="pf-label">User-Agent</span>
+                  <span v-if="editFieldStatus('userAgent') === 'saved'" class="tag ok sm" data-testid="field-state-userAgent"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
+                  <span v-else-if="editFieldStatus('userAgent') === 'failed'" class="tag danger sm" data-testid="field-state-userAgent"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
+                  <span v-else-if="editFieldStatus('userAgent') === 'pending'" class="tag warn sm" data-testid="field-state-userAgent"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
+                </span>
+                <input
+                  ref="uaInput"
+                  v-model="form.userAgent"
+                  class="pf-input mono"
+                  type="text"
+                  maxlength="256"
+                  :placeholder="inheritedUserAgent"
                   spellcheck="false"
                   autocomplete="off"
-                  autocapitalize="off"
-                  :placeholder="tr('AGE-SECRET-KEY-1…  订阅内容经 age 加密时填写，可多行')"
-                  :aria-invalid="ageErrorMessage ? 'true' : undefined"
-                  :aria-describedby="ageErrorMessage ? 'edit-age-error age-help' : 'age-help'"
-                  data-testid="age-input"
-                  @input="onEditFieldChange('age')"
+                  data-testid="profile-user-agent"
+                  :aria-invalid="fieldErrors.userAgent ? 'true' : undefined"
+                  :aria-describedby="fieldErrors.userAgent ? 'edit-ua-error profile-user-agent-help' : 'profile-user-agent-help'"
+                  @input="onEditFieldChange('userAgent')"
                 />
-                <button
-                  v-if="editing.age_recipients.length"
-                  type="button"
-                  class="btn ghost sm age-cancel"
-                  @click="ageEditing = false; ageKey = ''; onEditFieldChange('age')"
-                > {{ tr('保留原私钥') }} </button>
-              </template>
-              <p
-                v-if="ageErrorMessage"
-                id="edit-age-error"
-                class="field-error small"
-                role="alert"
-                :data-testid="ageHint ? 'age-hint' : 'field-error-age'"
-              >
-                <Icon name="alert" :size="13" />
-                <span>{{ ageErrorMessage }}</span>
-              </p>
-              <p id="age-help" class="muted small">{{ tr('私钥只保存在本机，用于在更新时解密订阅；界面只显示对应的公钥。') }}</p>
-            </div>
-            <label class="field">
-              <span class="field-label-row">
-                <span>User-Agent</span>
-                <span v-if="editFieldStatus('userAgent') === 'saved'" class="tag ok sm" data-testid="field-state-userAgent"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-                <span v-else-if="editFieldStatus('userAgent') === 'failed'" class="tag danger sm" data-testid="field-state-userAgent"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-                <span v-else-if="editFieldStatus('userAgent') === 'pending'" class="tag warn sm" data-testid="field-state-userAgent"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
-              </span>
-              <input
-                ref="uaInput"
-                v-model="form.userAgent"
-                type="text"
-                maxlength="256"
-                :placeholder="inheritedUserAgent"
-                spellcheck="false"
-                autocomplete="off"
-                data-testid="profile-user-agent"
-                :aria-invalid="fieldErrors.userAgent ? 'true' : undefined"
-                :aria-describedby="fieldErrors.userAgent ? 'edit-ua-error profile-user-agent-help' : 'profile-user-agent-help'"
-                @input="onEditFieldChange('userAgent')"
-              />
-              <p v-if="fieldErrors.userAgent" id="edit-ua-error" class="field-error small" role="alert" data-testid="field-error-userAgent">
-                <Icon name="alert" :size="13" />
-                <span>{{ fieldErrors.userAgent }}</span>
-              </p>
-              <p id="profile-user-agent-help" class="muted small field-help">{{ tr('留空使用默认值，下次更新订阅时生效。') }}</p>
-            </label>
-            <!-- Subscription auto test and timeout hiding (R6); both default off. -->
-            <div class="field profile-auto-field" data-testid="profile-auto-field">
-              <span class="field-label-row">
-                <span>{{ tr('订阅更新后') }}</span>
-                <span v-if="editFieldStatus('auto') === 'saved'" class="tag ok sm" data-testid="field-state-auto"><Icon name="check" :size="11" />{{ tr('已保存') }}</span>
-                <span v-else-if="editFieldStatus('auto') === 'failed'" class="tag danger sm" data-testid="field-state-auto"><Icon name="alert" :size="11" />{{ tr('保存失败') }}</span>
-                <span v-else-if="editFieldStatus('auto') === 'pending'" class="tag warn sm" data-testid="field-state-auto"><Icon name="clock" :size="11" />{{ tr('待保存') }}</span>
-              </span>
-              <div class="profile-auto-card">
-                <div class="profile-auto-row">
-                  <span class="profile-auto-text">
-                    <span class="profile-auto-title">{{ tr('自动测速') }}</span>
-                    <span class="muted small">{{ tr('正在使用这个订阅时测速一次，未连接时跳过') }}</span>
-                  </span>
-                  <Toggle
-                    :model-value="form.autoTest"
-                    :label="tr('更新后自动测速')"
-                    data-testid="profile-auto-test"
-                    @update:model-value="(on) => { form.autoTest = on; onEditFieldChange('auto') }"
-                  />
-                </div>
-                <div class="profile-auto-row sub" :class="{ off: !form.autoTest }">
-                  <span class="profile-auto-text">
-                    <span class="profile-auto-title">{{ tr('隐藏连续超时的节点') }}</span>
-                    <span class="muted small">
-                      {{ form.autoTest ? tr('只在代理页隐藏，可随时恢复；当前选中的节点不会隐藏') : tr('需先开启自动测速') }}
-                    </span>
-                  </span>
-                  <Toggle
-                    :model-value="form.autoTest && form.autoHide"
-                    :disabled="!form.autoTest"
-                    :label="tr('自动隐藏连续超时节点')"
-                    data-testid="profile-auto-hide"
-                    @update:model-value="(on) => { form.autoHide = on; onEditFieldChange('auto') }"
-                  />
-                </div>
-                <div v-if="form.autoTest && form.autoHide" class="profile-auto-row sub threshold" data-testid="profile-hide-threshold-row">
-                  <span class="profile-auto-text">
-                    <span class="profile-auto-title">{{ tr('连续超时次数') }}</span>
-                  </span>
-                  <SelectField
-                    :model-value="form.hideThreshold"
-                    :options="HIDE_THRESHOLDS.map((value) => ({ value, label: tr('{0} 次', { 0: value }) }))"
-                    :sheet="compact"
-                    :label="tr('连续超时次数')"
-                    class="field-select profile-threshold-select"
-                    data-testid="profile-hide-threshold"
-                    @update:model-value="(value) => { form.hideThreshold = Number(value); onEditFieldChange('auto') }"
-                  />
-                </div>
-              </div>
-              <p v-if="fieldErrors.auto" class="field-error small" role="alert" data-testid="field-error-auto">
-                <Icon name="alert" :size="13" />
-                <span>{{ fieldErrors.auto }}</span>
-              </p>
+                <p v-if="fieldErrors.userAgent" id="edit-ua-error" class="field-error pf-error" role="alert" data-testid="field-error-userAgent">
+                  <Icon name="alert" :size="13" />
+                  <span>{{ fieldErrors.userAgent }}</span>
+                </p>
+                <p id="profile-user-agent-help" class="pf-help">{{ tr('留空使用默认值，下次更新订阅时生效。') }}</p>
+              </label>
             </div>
           </details>
         </template>
@@ -2576,63 +2644,375 @@ const showRefreshBanner = computed(() => {
 </template>
 
 <style scoped>
-.profile-auto-card {
+/* ── Edit dialog: grouped list form (基本信息 / 更新 / 高级). One field anatomy
+   everywhere: caption label, borderless control on the card, caption help, inline error. ── */
+.pf-form {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--surface-2, transparent);
-  overflow: hidden;
+  gap: 18px;
 }
 
-.profile-auto-row {
+.pf-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pf-group-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0 4px;
+  font-size: var(--type-footnote, 13px);
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.pf-card {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--radius-card, 14px);
+  background: var(--surface-2, var(--sunken));
+  box-shadow: inset 0 0 0 0.5px var(--separator, var(--border));
+}
+
+/* Hairlines inset to the text column, like the app's grouped lists. */
+.pf-card > * + * {
+  background-image: linear-gradient(var(--separator, var(--border)), var(--separator, var(--border)));
+  background-position: right top;
+  background-repeat: no-repeat;
+  background-size: calc(100% - 16px) 0.5px;
+}
+
+.pf-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 14px 10px 16px;
+  min-width: 0;
+}
+
+.pf-label-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 18px;
+}
+
+.pf-label {
+  font-size: var(--type-footnote, 13px);
+  font-weight: 500;
+  color: var(--text-3);
+}
+
+.pf-input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--type-body, 15px);
+}
+
+.pf-input.mono {
+  font-size: var(--type-secondary, 14px);
+}
+
+textarea.pf-input {
+  height: auto;
+  min-height: 52px;
+  padding: 4px 0;
+  line-height: 1.5;
+  resize: vertical;
+  word-break: break-all;
+}
+
+.pf-input:focus,
+.pf-input:focus-visible {
+  border: 0;
+  outline: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.pf-field:focus-within,
+.pf-row:focus-within {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.pf-input[aria-invalid='true'] {
+  border: 0;
+  box-shadow: none;
+}
+
+.pf-field:has(.pf-input[aria-invalid='true']) {
+  box-shadow: inset 2px 0 0 var(--poor);
+}
+
+.pf-help {
+  margin: 0;
+  padding: 0 4px;
+  font-size: var(--type-caption, 12px);
+  line-height: 1.45;
+  color: var(--text-3);
+}
+
+.pf-field .pf-help,
+.pf-field .pf-error {
+  padding: 0;
+}
+
+.pf-error {
+  margin: 0;
+  padding: 0 4px;
+  font-size: var(--type-footnote, 13px);
+}
+
+/* Switch and select rows: title + caption on the left, control on the right. */
+.pf-row {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 11px 14px;
+  min-height: var(--row-min-h, 48px);
+  padding: 9px 14px 9px 16px;
   transition: opacity var(--dur-fast) var(--ease);
 }
 
-.profile-auto-row + .profile-auto-row {
-  border-top: 1px solid var(--border);
-}
-
 /* Options that depend on the automatic test sit one step in. */
-.profile-auto-row.sub {
-  padding-left: 28px;
+.pf-row.sub {
+  padding-left: 30px;
 }
 
-.profile-auto-row.off .profile-auto-text {
+.pf-row.off .pf-row-text {
   opacity: 0.55;
 }
 
-.profile-auto-row.threshold {
-  padding-top: 8px;
-  padding-bottom: 8px;
-}
-
-.profile-auto-text {
-  flex: 1;
-  min-width: 0;
+.pf-row-text {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
-.profile-auto-title {
-  font-size: var(--text-md);
-  font-weight: 600;
+.pf-row-title {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-body, 15px);
   color: var(--text);
 }
 
-.profile-threshold-select {
-  flex: none;
-  width: auto;
-  min-width: 96px;
+.pf-row-desc {
+  font-size: var(--type-caption, 12px);
+  line-height: 1.4;
+  color: var(--text-3);
 }
 
-.field-help {
+.pf-select {
+  flex: none;
+  width: auto;
+  min-width: 120px;
+  max-width: 55%;
+}
+
+.pf-fold > .pf-fold-summary {
+  min-height: 28px;
+  cursor: pointer;
+  list-style: none;
+  border-radius: 6px;
+}
+
+.pf-fold > .pf-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pf-fold-chevron {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.pf-fold[open] .pf-fold-chevron {
+  transform: rotate(90deg);
+}
+
+.pf-fold > .pf-card {
+  margin-top: 0;
+}
+
+.age-field .age-status {
+  margin: 2px 0;
+}
+
+/* ── Subscription cards ── */
+.profile-grid {
+  gap: 12px;
+}
+
+.card.profile {
+  gap: 10px;
+  padding: 14px 16px;
+  border: 0;
+  border-radius: var(--radius-card, 14px);
+  background: var(--surface);
+  background-image: none;
+  box-shadow: var(--card-shadow);
+  transform: none;
+}
+
+.card.profile:hover:not(.current) {
+  transform: none;
+  box-shadow: var(--card-shadow), 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+.card.profile.current {
+  background-image: none;
+  box-shadow: var(--card-shadow), 0 0 0 1.5px var(--accent);
+}
+
+.card.profile.failed:not(.current) {
+  box-shadow: var(--card-shadow), 0 0 0 1px color-mix(in srgb, var(--poor) 40%, transparent);
+}
+
+.profile .sub-icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent, #ffffff);
+}
+
+.profile:not(.current) .sub-icon {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: var(--text-2);
+}
+
+.profile .profile-name strong {
+  font-size: var(--type-title-3, 17px);
+  font-weight: 600;
+}
+
+.profile-source {
+  margin: 1px 0 0;
+  font-size: var(--type-footnote, 13px);
+  color: var(--text-3);
+}
+
+.profile-status {
+  flex: none;
+}
+
+.profile .usage-bar {
+  height: 6px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.profile .usage-bar span {
+  background: var(--accent);
+}
+
+.profile .usage-bar span.warn {
+  background: var(--fair);
+}
+
+.profile .usage-bar span.danger {
+  background: var(--poor);
+}
+
+.profile .usage-text {
+  margin-top: 6px;
+  font-size: var(--type-footnote, 13px);
+}
+
+.profile-foot {
+  gap: 10px;
+  color: var(--text-3);
+  font-size: var(--type-caption, 12px);
+}
+
+.profile-inline-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin: 0;
+}
+
+.profile-inline-error .btn,
+.profile-update .btn {
+  flex: none;
+  margin-left: 0;
+}
+
+/* ── Secondary tools: one quiet line under the cards ── */
+.profiles-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.profiles-tool {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--type-footnote, 13px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.profiles-tool:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+
+.profiles-tool .icon {
+  color: var(--text-3);
+}
+
+.profiles-tool.warn .icon {
+  color: var(--fair-ink, var(--fair));
+}
+
+.profiles-tool-count {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--accent-soft);
+  color: var(--accent-ink, var(--accent));
+  font-size: var(--type-caption, 12px);
+  line-height: 18px;
+  text-align: center;
+}
+
+.compact .profiles-tool {
+  min-height: var(--touch-min, 44px);
+  flex: 1 1 0;
+  justify-content: center;
+  padding: 0 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-row,
+  .pf-fold-chevron {
+    transition: none;
+  }
 }
 
 .profiles-refresh-banner {

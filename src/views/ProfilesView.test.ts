@@ -62,6 +62,10 @@ describe('ProfilesView subscription auto test and timeout hiding (R6, R9)', () =
 
     const advanced = document.querySelector<HTMLDetailsElement>('[data-testid="profile-advanced"]')!
     expect(advanced.open).toBe(false)
+    // The after-update options sit in the 「更新」 group, visible without unfolding 「高级」.
+    const updateGroup = document.querySelector('[data-testid="profile-edit-update"]')!
+    expect(updateGroup.querySelector('[data-testid="profile-auto-test"]')).not.toBeNull()
+    expect(advanced.querySelector('[data-testid="profile-auto-test"]')).toBeNull()
     const autoTest = document.querySelector<HTMLButtonElement>('[data-testid="profile-auto-test"]')!
     const autoHide = () => document.querySelector<HTMLButtonElement>('[data-testid="profile-auto-hide"]')!
     expect(autoTest.getAttribute('aria-checked')).toBe('false')
@@ -96,11 +100,111 @@ describe('ProfilesView subscription auto test and timeout hiding (R6, R9)', () =
     await openMenu(profile.id)
     menuItem('edit')!.click()
     await flushPromises()
-    expect(document.querySelector<HTMLDetailsElement>('[data-testid="profile-advanced"]')!.open).toBe(true)
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="profile-auto-test"]')!.getAttribute('aria-checked')).toBe('true')
+    expect(document.querySelector<HTMLButtonElement>('[data-testid="profile-auto-hide"]')!.getAttribute('aria-checked')).toBe('true')
+    expect(document.querySelector<HTMLDetailsElement>('[data-testid="profile-advanced"]')!.open).toBe(false)
     document.querySelector<HTMLButtonElement>('[data-testid="profile-auto-test"]')!.click()
     await flushPromises()
     document.querySelector<HTMLButtonElement>('[data-testid="save-profile-edit"]')!.click()
     await settle(400)
     expect(save).toHaveBeenLastCalledWith(profile.id, false, false, 3)
+  })
+})
+
+describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', () => {
+  it('shows source host, one status tag per card and an inline retry after a failed update', async () => {
+    const { wrapper, store, backend } = await mountProfiles()
+    const expiring = store.snapshot.value.profiles.find((item) => item.id === 'p2')!
+    const card = () => wrapper.find('[data-profile="p2"]')
+    expect(card().find('[data-testid="profile-source"]').text()).not.toBe('')
+    expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('expiring')
+    expect(expiring.expire).toBeTruthy()
+
+    // An unreachable source turns the card to 更新失败 with an inline retry.
+    const original = backend.refresh
+    backend.refresh = vi.fn(async () => {
+      throw new Error('订阅没有取回')
+    })
+    void store.update('p2')
+    await settle(1500)
+    expect(card().find('[data-testid="profile-status"]').attributes('data-status')).toBe('failed')
+    expect(card().find('[data-testid="profile-status"]').text()).toBe('更新失败')
+    backend.refresh = vi.fn(original)
+    await card().find('[data-testid="retry-update"]').trigger('click')
+    expect(backend.refresh).toHaveBeenCalledWith('p2')
+    await settle(1500)
+  })
+
+  it('keeps override library, visual rules and snapshots reachable from a quiet secondary row and the ··· menu', async () => {
+    const { wrapper } = await mountProfiles()
+    const tools = wrapper.find('[data-testid="profiles-tools"]')
+    expect(tools.exists()).toBe(true)
+    expect(tools.findAll('button').map((item) => item.attributes('data-testid'))).toEqual([
+      'profiles-tool-override-library',
+      'profiles-tool-visual-rules',
+      'profiles-tool-snapshots',
+    ])
+    // The header stays limited to update-all, ··· and 添加.
+    expect(wrapper.find('.head-actions [data-testid="profiles-tool-snapshots"]').exists()).toBe(false)
+
+    await tools.find('[data-testid="profiles-tool-snapshots"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(200)
+    expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
+
+    await wrapper.find('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-visual-rules"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
+  })
+
+  it('groups the edit dialog into 基本信息 / 更新 / 高级 with one error style', async () => {
+    const { profile } = await mountProfiles()
+    await openMenu(profile.id)
+    menuItem('edit')!.click()
+    await flushPromises()
+
+    const basic = document.querySelector('[data-testid="profile-edit-basic"]')!
+    const update = document.querySelector('[data-testid="profile-edit-update"]')!
+    const advanced = document.querySelector<HTMLDetailsElement>('[data-testid="profile-advanced"]')!
+    expect(basic.querySelector('[data-testid="profile-edit-name"]')).not.toBeNull()
+    expect(basic.querySelector('[data-testid="profile-edit-url"]')).not.toBeNull()
+    expect(update.querySelector('[data-testid="profile-interval-field"]')).not.toBeNull()
+    expect(update.querySelector('[data-testid="profile-auto-test"]')).not.toBeNull()
+    expect(advanced.querySelector('[data-testid="age-field"]')).not.toBeNull()
+    expect(advanced.querySelector('[data-testid="profile-user-agent"]')).not.toBeNull()
+    // Every field uses the same anatomy: caption label, control, caption help.
+    expect(document.querySelectorAll('#profile-edit-form .pf-field .pf-label').length).toBe(4)
+
+    const name = document.querySelector<HTMLInputElement>('[data-testid="profile-edit-name"]')!
+    name.value = ''
+    name.dispatchEvent(new Event('input', { bubbles: true }))
+    const url = document.querySelector<HTMLInputElement>('[data-testid="profile-edit-url"]')!
+    url.value = 'ftp://bad'
+    url.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="save-profile-edit"]')!.click()
+    await settle(100)
+    const nameError = document.querySelector('[data-testid="field-error-name"]')!
+    const urlError = document.querySelector('[data-testid="field-error-url"]')!
+    for (const error of [nameError, urlError]) {
+      expect(error.classList.contains('pf-error')).toBe(true)
+      expect(error.getAttribute('role')).toBe('alert')
+    }
+    expect(name.getAttribute('aria-invalid')).toBe('true')
+
+  })
+
+  it('shows only the basic group when editing a local file', async () => {
+    const { store } = await mountProfiles()
+    const local = store.snapshot.value.profiles.find((item) => item.kind === 'local')!
+    await openMenu(local.id)
+    menuItem('edit')!.click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="profile-edit-basic"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="profile-edit-url"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profile-edit-update"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profile-advanced"]')).toBeNull()
   })
 })

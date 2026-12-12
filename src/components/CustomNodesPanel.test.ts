@@ -672,6 +672,8 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     })
     await click('[data-testid="add-profile"]')
     await flushPromises()
+    // QR import lives in the dialog's 扫码 section.
+    await click('[data-testid="add-profile-kind"] [data-value="qr"]')
     expect(find('[data-testid="add-qr-camera"]')).toBeTruthy()
     expect(find('[data-testid="add-qr-image"]')).toBeTruthy()
     expect(find('[data-testid="add-qr-clipboard"]')).toBeTruthy()
@@ -681,6 +683,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(find('[data-testid="add-qr-error"]').textContent).toContain('剪贴板中没有图片')
 
     // Submitting a clash:// install link in Add Profile URL form stages confirmation modal with pending_name
+    await click('[data-testid="add-profile-kind"] [data-value="url"]')
     await setInput('[data-testid="add-url"] input', 'clash://install-config?url=https%3A%2F%2Fmodal.example.com%2Fsub&name=ModalSub')
     find<HTMLFormElement>('[data-testid="add-url"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await waitDemo(150)
@@ -1125,7 +1128,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         },
       ],
     })
-    await click('[data-testid="rules-more-trigger"]')
+    await click('.rules [data-testid="page-toolbar-more"]')
     await click('[data-testid="rule-match-toggle"]')
     await setInput('[data-testid="rule-match-target"]', 'probe.example.com')
     find<HTMLFormElement>('[data-testid="rule-match-form"]').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
@@ -1168,7 +1171,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }
 
     // Bulk action requires confirmation modal
-    await click('[data-testid="apps-menu"]')
+    await click('.apps [data-testid="page-toolbar-more"]')
     const clearItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.includes('清空'))
     if (clearItem && !clearItem.hasAttribute('disabled')) {
       clearItem.click()
