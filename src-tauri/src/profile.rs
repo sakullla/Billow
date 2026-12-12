@@ -4605,22 +4605,18 @@ impl ProfileBook {
         configured.or_else(running).or_else(|| Some(default_tun_device(self.engine).to_string()))
     }
 
-    /// How the leak test can measure on this platform (R2). Android excludes
-    /// Billow from its own VPN and iOS runs the kernel in the extension, so
-    /// live results would describe the bypass: judge from the configuration.
+    /// How traffic reaches the kernel for the leak test (R2, R7.5): Android
+    /// excludes Billow from its own VPN, TUN and the Packet Tunnel capture the
+    /// app's own sockets, and the desktop system proxy only covers
+    /// proxy-aware apps.
     pub fn leak_platform(&self) -> crate::probe::LeakPlatform {
         match self.platform {
-            ClientPlatform::Android => crate::probe::LeakPlatform::ConfigOnly {
-                reason: "app_excluded_from_vpn",
-                routes_ipv6: Some(self.link_model().capture_ipv6),
-                dns_hijack: Some(true),
+            ClientPlatform::Android => crate::probe::LeakPlatform::AppExcluded {
+                routes_ipv6: self.link_model().capture_ipv6,
             },
-            ClientPlatform::Ios => crate::probe::LeakPlatform::ConfigOnly {
-                reason: "platform_config_only",
-                routes_ipv6: None,
-                dns_hijack: Some(true),
-            },
-            _ => crate::probe::LeakPlatform::Measurable,
+            ClientPlatform::Ios | ClientPlatform::MacPacketTunnel => crate::probe::LeakPlatform::Tunnel,
+            ClientPlatform::Desktop if self.takeover.tun => crate::probe::LeakPlatform::Tunnel,
+            ClientPlatform::Desktop => crate::probe::LeakPlatform::SystemProxy,
         }
     }
 
@@ -12748,6 +12744,26 @@ proxy-groups:
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn leak_test_measures_on_every_platform() {
+        use crate::probe::LeakPlatform;
+        let dir = temp_dir("leak-platform");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        assert_eq!(book.leak_platform(), LeakPlatform::SystemProxy);
+        book.takeover.tun = true;
+        assert_eq!(book.leak_platform(), LeakPlatform::Tunnel);
+        for platform in [ClientPlatform::Ios, ClientPlatform::MacPacketTunnel] {
+            book.set_platform(platform);
+            assert_eq!(book.leak_platform(), LeakPlatform::Tunnel);
+        }
+        book.set_platform(ClientPlatform::Android);
+        book.engine = Engine::Rust;
+        assert_eq!(book.leak_platform(), LeakPlatform::AppExcluded { routes_ipv6: true });
+        book.engine = Engine::Mihomo;
+        assert_eq!(book.leak_platform(), LeakPlatform::AppExcluded { routes_ipv6: false });
     }
 
     fn temp_dir(name: &str) -> TempDir {

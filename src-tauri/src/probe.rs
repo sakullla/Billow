@@ -639,35 +639,86 @@ pub fn run_service_probe_with(
 }
 
 // ---------------------------------------------------------------------------
-// Leak judgement (R2)
+// Leak measurement (R2, R7.5)
 // ---------------------------------------------------------------------------
+//
+// Every platform measures for real. Probe traffic enters the kernel through
+// the mixed port (HTTP proxy for TCP, SOCKS5 UDP ASSOCIATE for UDP), so it
+// follows the same rules and outbounds as the traffic of other apps that the
+// TUN / VPN / Packet Tunnel hands to the kernel. Direct requests describe what
+// bypasses the kernel; how to read them depends on [`LeakPlatform`].
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LeakLevel {
+pub enum LeakStatus {
     Safe,
     Risk,
-    Unknown,
+    /// Only for network failures (or cancel): the check could not finish.
+    Incomplete,
 }
+
+/// One fact a conclusion rests on. `kind` is a stable code the UI labels;
+/// `value` is an address or a fact code; `label` is extra context such as
+/// the country and network of a resolver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeakEvidence {
+    pub kind: &'static str,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl LeakEvidence {
+    fn new(kind: &'static str, value: impl Into<String>) -> Self {
+        Self { kind, value: value.into(), label: None }
+    }
+    fn labelled(kind: &'static str, value: impl Into<String>, label: Option<String>) -> Self {
+        Self { kind, value: value.into(), label: label.filter(|text| !text.is_empty()) }
+    }
+}
+
+pub const EVIDENCE_EXIT: &str = "exit";
+pub const EVIDENCE_RESOLVER: &str = "resolver";
+pub const EVIDENCE_IPV6_EXIT: &str = "ipv6_exit";
+pub const EVIDENCE_IPV6_DEVICE: &str = "ipv6_device";
+pub const EVIDENCE_STUN_MAPPED: &str = "stun_mapped";
+pub const EVIDENCE_WEBRTC_CANDIDATE: &str = "webrtc_candidate";
+/// `value` is a fact code (see `FACT_*`).
+pub const EVIDENCE_FACT: &str = "fact";
+
+pub const FACT_VPN_ROUTES_IPV6: &str = "vpn_routes_ipv6";
+pub const FACT_VPN_SKIPS_IPV6: &str = "vpn_skips_ipv6";
+pub const FACT_UDP_REJECTED: &str = "udp_rejected";
+pub const FACT_UDP_NO_RESPONSE: &str = "udp_no_response";
+pub const FACT_SYSTEM_RESOLVER: &str = "system_resolver_checked";
+
+/// Resolver rows shown as evidence at most.
+const EVIDENCE_LIMIT: usize = 8;
 
 /// One leak item. `reason` is a stable code for the UI; `suggestions` are
 /// settings catalogue ids opened with `openSettings(tab, focus)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LeakCheck {
     pub id: &'static str,
-    pub level: LeakLevel,
+    pub status: LeakStatus,
     pub reason: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub evidence: Vec<LeakEvidence>,
     pub suggestions: Vec<&'static str>,
 }
 
 impl LeakCheck {
-    fn new(id: &'static str, level: LeakLevel, reason: &'static str) -> Self {
-        Self { id, level, reason, detail: None, suggestions: Vec::new() }
+    fn new(id: &'static str, status: LeakStatus, reason: &'static str) -> Self {
+        Self { id, status, reason, evidence: Vec::new(), suggestions: Vec::new() }
     }
-    fn detail(mut self, detail: impl Into<String>) -> Self {
-        self.detail = Some(detail.into());
+    fn incomplete(id: &'static str, reason: &'static str) -> Self {
+        Self::new(id, LeakStatus::Incomplete, reason)
+    }
+    fn with(mut self, evidence: LeakEvidence) -> Self {
+        self.evidence.push(evidence);
+        self
+    }
+    fn with_all(mut self, evidence: impl IntoIterator<Item = LeakEvidence>) -> Self {
+        self.evidence.extend(evidence);
         self
     }
     fn suggest(mut self, ids: &[&'static str]) -> Self {
@@ -681,6 +732,16 @@ pub struct LeakReport {
     pub dns: LeakCheck,
     pub ipv6: LeakCheck,
     pub webrtc: LeakCheck,
+}
+
+impl LeakReport {
+    fn all(reason: &'static str) -> Self {
+        Self {
+            dns: LeakCheck::incomplete("dns", reason),
+            ipv6: LeakCheck::incomplete("ipv6", reason),
+            webrtc: LeakCheck::incomplete("webrtc", reason),
+        }
+    }
 }
 
 pub const DNS_SUGGESTIONS: &[&str] = &["tun", "tun-dns-hijack", "dns-override", "dns-mode"];
@@ -714,6 +775,31 @@ impl ExitSide {
         let Ok(wanted) = ip.trim().parse::<std::net::IpAddr>() else { return false };
         self.ips.iter().any(|known| known.trim().parse::<std::net::IpAddr>().is_ok_and(|known| known == wanted))
     }
+
+    fn add_ip(&mut self, ip: &str) {
+        let ip = ip.trim();
+        if ip.parse::<std::net::IpAddr>().is_ok() && !self.has_ip(ip) {
+            self.ips.push(ip.to_string());
+        }
+    }
+
+    fn label(&self) -> Option<String> {
+        place_label(self.country_code.as_deref(), self.network.as_deref())
+    }
+
+    /// The exit addresses as evidence rows (the first carries the place).
+    fn evidence(&self) -> Vec<LeakEvidence> {
+        self.ips
+            .iter()
+            .enumerate()
+            .map(|(index, ip)| LeakEvidence::labelled(EVIDENCE_EXIT, ip.clone(), if index == 0 { self.label() } else { None }))
+            .collect()
+    }
+}
+
+fn place_label(country: Option<&str>, network: Option<&str>) -> Option<String> {
+    let parts: Vec<&str> = [country, network].into_iter().flatten().map(str::trim).filter(|part| !part.is_empty()).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// One DNS resolver reported by the leak-test service.
@@ -724,14 +810,26 @@ pub struct ResolverInfo {
     pub network: Option<String>,
 }
 
-/// Whether a live measurement is possible on this platform, or why not.
+impl ResolverInfo {
+    fn evidence(&self) -> LeakEvidence {
+        LeakEvidence::labelled(EVIDENCE_RESOLVER, self.ip.clone(), place_label(self.country_code.as_deref(), self.network.as_deref()))
+    }
+}
+
+/// How traffic reaches the kernel on this platform, which decides what a
+/// direct (non-proxied) request from the app stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeakPlatform {
-    /// Desktop: the app's own traffic follows the system proxy / TUN.
-    Measurable,
-    /// Android / iOS: the app is excluded from its own VPN, so live results
-    /// would describe the bypass, not the user's traffic. Judged from config.
-    ConfigOnly { reason: &'static str, routes_ipv6: Option<bool>, dns_hijack: Option<bool> },
+    /// Desktop system proxy: proxy-aware apps use the mixed port, everything
+    /// else (system resolver, browser WebRTC, IPv6 of other apps) goes direct.
+    SystemProxy,
+    /// Desktop TUN and the iOS / macOS Packet Tunnel: the app's own sockets
+    /// are captured, so a direct request is what any app would see.
+    Tunnel,
+    /// Android: Billow is excluded from its own VPN, so a direct request
+    /// shows the device's native network; `routes_ipv6` says whether the VPN
+    /// captures `::/0` for every other app.
+    AppExcluded { routes_ipv6: bool },
 }
 
 /// Strip an `AS1234 ` prefix and compare organisation names loosely.
@@ -763,38 +861,29 @@ fn same_network(a: &str, b: &str) -> bool {
 pub fn judge_dns(exit: &ExitSide, resolvers: &[ResolverInfo], hijacked: bool) -> LeakCheck {
     if resolvers.is_empty() {
         return if hijacked {
-            LeakCheck::new("dns", LeakLevel::Safe, "dns_hijacked")
+            LeakCheck::new("dns", LeakStatus::Safe, "dns_hijacked")
         } else {
-            LeakCheck::new("dns", LeakLevel::Unknown, "dns_no_resolvers")
+            LeakCheck::incomplete("dns", "dns_no_resolvers")
         };
     }
     if exit.country_code.is_none() && exit.network.is_none() {
-        return LeakCheck::new("dns", LeakLevel::Unknown, "exit_unknown");
+        return LeakCheck::incomplete("dns", "exit_unknown")
+            .with_all(resolvers.iter().take(EVIDENCE_LIMIT).map(ResolverInfo::evidence));
     }
-    let foreign: Vec<&ResolverInfo> = resolvers
-        .iter()
-        .filter(|resolver| {
-            let same_country = matches!((&resolver.country_code, &exit.country_code), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
-            let same_net = matches!((&resolver.network, &exit.network), (Some(a), Some(b)) if same_network(a, b));
-            !(same_country || same_net)
-        })
-        .collect();
+    let (inside, foreign): (Vec<&ResolverInfo>, Vec<&ResolverInfo>) = resolvers.iter().partition(|resolver| {
+        let same_country = matches!((&resolver.country_code, &exit.country_code), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b));
+        let same_net = matches!((&resolver.network, &exit.network), (Some(a), Some(b)) if same_network(a, b));
+        same_country || same_net
+    });
     if foreign.is_empty() {
-        return LeakCheck::new("dns", LeakLevel::Safe, "dns_exit_side");
+        return LeakCheck::new("dns", LeakStatus::Safe, "dns_exit_side")
+            .with_all(inside.iter().take(EVIDENCE_LIMIT).map(|resolver| resolver.evidence()))
+            .with_all(exit.evidence());
     }
-    let detail = foreign
-        .iter()
-        .map(|resolver| {
-            let mut text = resolver.ip.clone();
-            let extra: Vec<&str> = [resolver.country_code.as_deref(), resolver.network.as_deref()].into_iter().flatten().collect();
-            if !extra.is_empty() {
-                text.push_str(&format!(" ({})", extra.join(", ")));
-            }
-            text
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
-    LeakCheck::new("dns", LeakLevel::Risk, "dns_resolver_outside_exit").detail(detail).suggest(DNS_SUGGESTIONS)
+    LeakCheck::new("dns", LeakStatus::Risk, "dns_resolver_outside_exit")
+        .with_all(foreign.iter().take(EVIDENCE_LIMIT).map(|resolver| resolver.evidence()))
+        .with_all(exit.evidence())
+        .suggest(DNS_SUGGESTIONS)
 }
 
 /// Result of an IPv6-only request made directly (bypassing the proxy).
@@ -806,22 +895,46 @@ pub enum Ipv6Direct {
     Address(String),
 }
 
-/// IPv6: a direct IPv6 request that reaches the internet from an address other
-/// than the exit means IPv6 traffic bypasses the proxy.
-pub fn judge_ipv6(exit: &ExitSide, direct: &Ipv6Direct) -> LeakCheck {
-    match direct {
-        Ipv6Direct::Unreachable => LeakCheck::new("ipv6", LeakLevel::Safe, "ipv6_no_egress"),
-        Ipv6Direct::Address(address) => {
-            let Ok(parsed) = address.trim().parse::<std::net::Ipv6Addr>() else {
-                return LeakCheck::new("ipv6", LeakLevel::Unknown, "ipv6_bad_response");
-            };
+/// IPv6. Where the app's sockets are captured (TUN, Packet Tunnel) or bypass
+/// the kernel like other apps (system proxy), a direct IPv6 request that
+/// leaves from an address other than the exit bypasses the proxy. On Android
+/// the direct request shows the device's native IPv6, which is only a leak
+/// when the VPN does not capture `::/0`.
+pub fn judge_ipv6(exit: &ExitSide, direct: &Ipv6Direct, platform: LeakPlatform) -> LeakCheck {
+    let exit_v6: Vec<LeakEvidence> = exit
+        .ips
+        .iter()
+        .filter(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+        .map(|ip| LeakEvidence::new(EVIDENCE_IPV6_EXIT, ip.clone()))
+        .collect();
+    let address = match direct {
+        Ipv6Direct::Unreachable => {
+            return LeakCheck::new("ipv6", LeakStatus::Safe, "ipv6_no_egress").with_all(exit_v6);
+        }
+        Ipv6Direct::Address(address) => address,
+    };
+    let Ok(parsed) = address.trim().parse::<std::net::Ipv6Addr>() else {
+        return LeakCheck::incomplete("ipv6", "ipv6_bad_response");
+    };
+    let device = LeakEvidence::new(EVIDENCE_IPV6_DEVICE, parsed.to_string());
+    match platform {
+        LeakPlatform::AppExcluded { routes_ipv6: true } => LeakCheck::new("ipv6", LeakStatus::Safe, "ipv6_captured")
+            .with(device)
+            .with(LeakEvidence::new(EVIDENCE_FACT, FACT_VPN_ROUTES_IPV6))
+            .with_all(exit_v6),
+        LeakPlatform::AppExcluded { routes_ipv6: false } => LeakCheck::new("ipv6", LeakStatus::Risk, "ipv6_not_captured")
+            .with(device)
+            .with(LeakEvidence::new(EVIDENCE_FACT, FACT_VPN_SKIPS_IPV6))
+            .suggest(IPV6_SUGGESTIONS),
+        LeakPlatform::SystemProxy | LeakPlatform::Tunnel => {
             if exit.has_ip(&parsed.to_string()) {
-                LeakCheck::new("ipv6", LeakLevel::Safe, "ipv6_via_exit")
+                LeakCheck::new("ipv6", LeakStatus::Safe, "ipv6_via_exit").with(device)
             } else if exit.ips.is_empty() {
-                LeakCheck::new("ipv6", LeakLevel::Unknown, "exit_unknown")
+                LeakCheck::incomplete("ipv6", "exit_unknown").with(device)
             } else {
-                LeakCheck::new("ipv6", LeakLevel::Risk, "ipv6_bypasses_proxy")
-                    .detail(parsed.to_string())
+                LeakCheck::new("ipv6", LeakStatus::Risk, "ipv6_bypasses_proxy")
+                    .with(device)
+                    .with_all(exit.evidence())
                     .suggest(IPV6_SUGGESTIONS)
             }
         }
@@ -852,12 +965,9 @@ fn is_public_ip(ip: &std::net::IpAddr) -> bool {
     }
 }
 
-/// WebRTC: public addresses discovered via STUN must all be exit addresses.
-/// `candidates` is `None` when the WebView has no `RTCPeerConnection`.
-pub fn judge_webrtc(exit: &ExitSide, candidates: Option<&[String]>) -> LeakCheck {
-    let Some(candidates) = candidates else {
-        return LeakCheck::new("webrtc", LeakLevel::Unknown, "webrtc_unsupported");
-    };
+/// WebRTC from WebView candidates (desktop system proxy): public addresses
+/// discovered via STUN must all be exit addresses.
+pub fn judge_webrtc_candidates(exit: &ExitSide, candidates: &[String]) -> LeakCheck {
     let mut public: Vec<std::net::IpAddr> = candidates
         .iter()
         .filter_map(|candidate| candidate.trim().parse::<std::net::IpAddr>().ok())
@@ -866,38 +976,365 @@ pub fn judge_webrtc(exit: &ExitSide, candidates: Option<&[String]>) -> LeakCheck
     public.sort();
     public.dedup();
     if public.is_empty() {
-        return LeakCheck::new("webrtc", LeakLevel::Safe, "webrtc_no_public_candidate");
+        return LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_no_public_candidate");
     }
     if exit.ips.is_empty() {
-        return LeakCheck::new("webrtc", LeakLevel::Unknown, "exit_unknown");
+        return LeakCheck::incomplete("webrtc", "exit_unknown");
     }
     let leaked: Vec<String> = public.iter().filter(|ip| !exit.has_ip(&ip.to_string())).map(ToString::to_string).collect();
     if leaked.is_empty() {
-        LeakCheck::new("webrtc", LeakLevel::Safe, "webrtc_matches_exit")
+        LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_matches_exit")
+            .with_all(public.iter().map(|ip| LeakEvidence::new(EVIDENCE_WEBRTC_CANDIDATE, ip.to_string())))
     } else {
-        LeakCheck::new("webrtc", LeakLevel::Risk, "webrtc_exposes_address")
-            .detail(leaked.join(", "))
+        LeakCheck::new("webrtc", LeakStatus::Risk, "webrtc_exposes_address")
+            .with_all(leaked.into_iter().map(|ip| LeakEvidence::new(EVIDENCE_WEBRTC_CANDIDATE, ip)))
+            .with_all(exit.evidence())
             .suggest(WEBRTC_SUGGESTIONS)
     }
 }
 
-/// Platforms that cannot measure report `unknown` with the reason, plus any
-/// configuration gaps as suggestions.
-pub fn config_only_report(reason: &'static str, routes_ipv6: Option<bool>, dns_hijack: Option<bool>) -> LeakReport {
-    let mut dns = LeakCheck::new("dns", LeakLevel::Unknown, reason);
-    match dns_hijack {
-        Some(true) => dns = dns.detail("config_dns_hijack_on"),
-        Some(false) => dns = dns.detail("config_dns_hijack_off").suggest(&["dns-override", "dns-mode"]),
-        None => {}
-    }
-    let mut ipv6 = LeakCheck::new("ipv6", LeakLevel::Unknown, reason);
-    match routes_ipv6 {
-        Some(true) => ipv6 = ipv6.detail("config_ipv6_routed"),
-        Some(false) => ipv6 = ipv6.detail("config_ipv6_not_routed").suggest(&["ipv6"]),
-        None => {}
-    }
-    LeakReport { dns, ipv6, webrtc: LeakCheck::new("webrtc", LeakLevel::Unknown, reason) }
+/// Outcome of one STUN Binding exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StunOutcome {
+    /// The public address and port the STUN server saw.
+    Mapped(std::net::SocketAddr),
+    /// The SOCKS5 server refused UDP ASSOCIATE.
+    UdpRejected,
+    /// No STUN server answered in time.
+    NoResponse,
+    /// The mixed port itself could not be reached (network failure).
+    ProxyUnreachable(String),
+    Cancelled,
 }
+
+/// WebRTC from a STUN Binding (TUN, VPN, Packet Tunnel, or a direct check
+/// under the system proxy when the WebView has no WebRTC): a mapped address
+/// equal to the exit is safe, any other address is exposed, and UDP that
+/// never gets out cannot expose anything.
+pub fn judge_stun(exit: &ExitSide, outcome: &StunOutcome) -> LeakCheck {
+    match outcome {
+        StunOutcome::Mapped(mapped) => {
+            let ip = mapped.ip().to_string();
+            let evidence = LeakEvidence::new(EVIDENCE_STUN_MAPPED, ip.clone());
+            if exit.has_ip(&ip) {
+                LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_matches_exit").with(evidence)
+            } else if exit.ips.is_empty() {
+                LeakCheck::incomplete("webrtc", "exit_unknown").with(evidence)
+            } else {
+                LeakCheck::new("webrtc", LeakStatus::Risk, "webrtc_exposes_address")
+                    .with(evidence)
+                    .with_all(exit.evidence())
+                    .suggest(WEBRTC_SUGGESTIONS)
+            }
+        }
+        StunOutcome::UdpRejected => LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_udp_blocked")
+            .with(LeakEvidence::new(EVIDENCE_FACT, FACT_UDP_REJECTED)),
+        StunOutcome::NoResponse => LeakCheck::new("webrtc", LeakStatus::Safe, "webrtc_udp_blocked")
+            .with(LeakEvidence::new(EVIDENCE_FACT, FACT_UDP_NO_RESPONSE)),
+        StunOutcome::ProxyUnreachable(_) => LeakCheck::incomplete("webrtc", "request_failed"),
+        StunOutcome::Cancelled => LeakCheck::incomplete("webrtc", REASON_CANCELLED),
+    }
+}
+
+// --- STUN ------------------------------------------------------------------
+
+const STUN_MAGIC: u32 = 0x2112_A442;
+const STUN_BINDING_REQUEST: u16 = 0x0001;
+const STUN_BINDING_SUCCESS: u16 = 0x0101;
+const STUN_ATTR_MAPPED: u16 = 0x0001;
+const STUN_ATTR_XOR_MAPPED: u16 = 0x0020;
+/// How long to wait before resending a Binding Request (UDP may drop it).
+const STUN_RETRANSMIT: Duration = Duration::from_millis(500);
+
+fn stun_transaction_id() -> [u8; 12] {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mixed = nanos ^ ((COUNTER.fetch_add(1, Ordering::SeqCst) as u128) << 96) ^ (std::process::id() as u128) << 64;
+    let bytes = mixed.to_be_bytes();
+    let mut id = [0u8; 12];
+    id.copy_from_slice(&bytes[4..]);
+    id
+}
+
+/// A 20-byte STUN Binding Request (RFC 5389) without attributes.
+pub fn stun_binding_request(transaction: &[u8; 12]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(20);
+    packet.extend_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+    packet.extend_from_slice(&0u16.to_be_bytes());
+    packet.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+    packet.extend_from_slice(transaction);
+    packet
+}
+
+/// The mapped address of a Binding Success response for `transaction`,
+/// preferring XOR-MAPPED-ADDRESS over the legacy MAPPED-ADDRESS.
+pub fn parse_stun_response(packet: &[u8], transaction: &[u8; 12]) -> Option<std::net::SocketAddr> {
+    if packet.len() < 20 || u16::from_be_bytes([packet[0], packet[1]]) != STUN_BINDING_SUCCESS {
+        return None;
+    }
+    if u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]) != STUN_MAGIC || &packet[8..20] != transaction {
+        return None;
+    }
+    let length = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let body = packet.get(20..20 + length)?;
+    let mut legacy = None;
+    let mut offset = 0;
+    while offset + 4 <= body.len() {
+        let kind = u16::from_be_bytes([body[offset], body[offset + 1]]);
+        let size = u16::from_be_bytes([body[offset + 2], body[offset + 3]]) as usize;
+        let value = body.get(offset + 4..offset + 4 + size)?;
+        match kind {
+            STUN_ATTR_XOR_MAPPED => {
+                if let Some(address) = stun_address(value, Some(&packet[4..20])) {
+                    return Some(address);
+                }
+            }
+            STUN_ATTR_MAPPED => legacy = legacy.or_else(|| stun_address(value, None)),
+            _ => {}
+        }
+        offset += 4 + size.div_ceil(4) * 4;
+    }
+    legacy
+}
+
+/// Decode a (XOR-)MAPPED-ADDRESS value; `xor` is the magic cookie followed by
+/// the transaction id.
+fn stun_address(value: &[u8], xor: Option<&[u8]>) -> Option<std::net::SocketAddr> {
+    if value.len() < 4 {
+        return None;
+    }
+    let mut port = u16::from_be_bytes([value[2], value[3]]);
+    if let Some(key) = xor {
+        port ^= u16::from_be_bytes([key[0], key[1]]);
+    }
+    let mut address = value[4..].to_vec();
+    if let Some(key) = xor {
+        for (byte, mask) in address.iter_mut().zip(key.iter()) {
+            *byte ^= mask;
+        }
+    }
+    match (value[1], address.len()) {
+        (0x01, 4) => Some(std::net::SocketAddr::from(([address[0], address[1], address[2], address[3]], port))),
+        (0x02, 16) => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&address);
+            Some(std::net::SocketAddr::from((octets, port)))
+        }
+        _ => None,
+    }
+}
+
+/// `host:port` with an optional `[v6]` host.
+fn split_host_port(server: &str) -> Option<(String, u16)> {
+    let (host, port) = server.trim().rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port.parse().ok()?))
+}
+
+/// SOCKS5 address field (ATYP + address + port).
+fn socks_address(host: &str, port: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            out.push(0x01);
+            out.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            out.push(0x04);
+            out.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let name = &host.as_bytes()[..host.len().min(255)];
+            out.push(0x03);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name);
+        }
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    out
+}
+
+/// Read a SOCKS5 address field from a stream.
+fn read_socks_address(stream: &mut impl Read, atyp: u8) -> std::io::Result<std::net::SocketAddr> {
+    let ip: std::net::IpAddr = match atyp {
+        0x01 => {
+            let mut octets = [0u8; 4];
+            stream.read_exact(&mut octets)?;
+            octets.into()
+        }
+        0x04 => {
+            let mut octets = [0u8; 16];
+            stream.read_exact(&mut octets)?;
+            octets.into()
+        }
+        0x03 => {
+            // A relay announced by name is unusual; read and fall back to the proxy host.
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len)?;
+            let mut name = vec![0u8; len[0] as usize];
+            stream.read_exact(&mut name)?;
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        }
+        _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad socks address")),
+    };
+    let mut port = [0u8; 2];
+    stream.read_exact(&mut port)?;
+    Ok(std::net::SocketAddr::new(ip, u16::from_be_bytes(port)))
+}
+
+/// Strip the SOCKS5 UDP request header (RSV RSV FRAG ATYP ADDR PORT).
+fn socks_udp_payload(datagram: &[u8]) -> Option<&[u8]> {
+    if datagram.len() < 4 || datagram[2] != 0 {
+        return None;
+    }
+    let header = match datagram[3] {
+        0x01 => 4 + 4 + 2,
+        0x04 => 4 + 16 + 2,
+        0x03 => 4 + 1 + *datagram.get(4)? as usize + 2,
+        _ => return None,
+    };
+    datagram.get(header..)
+}
+
+/// Send Binding Requests through `send` to each server in turn and wait for
+/// a matching answer from `receive`, giving each server an equal share of
+/// `timeout`.
+fn stun_exchange(
+    servers: &[String],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    send: &mut dyn FnMut(&str, u16, &[u8]) -> std::io::Result<()>,
+    receive: &mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
+    unwrap: &dyn Fn(&[u8]) -> Option<&[u8]>,
+) -> StunOutcome {
+    let targets: Vec<(String, u16)> = servers.iter().filter_map(|server| split_host_port(server)).collect();
+    if targets.is_empty() {
+        return StunOutcome::NoResponse;
+    }
+    let share = timeout / targets.len() as u32;
+    let mut buffer = [0u8; 1500];
+    for (host, port) in targets {
+        let transaction = stun_transaction_id();
+        let request = stun_binding_request(&transaction);
+        let until = Instant::now() + share;
+        let mut next_send = Instant::now();
+        while Instant::now() < until {
+            if cancel.load(Ordering::SeqCst) {
+                return StunOutcome::Cancelled;
+            }
+            if Instant::now() >= next_send {
+                if send(&host, port, &request).is_err() {
+                    break;
+                }
+                next_send = Instant::now() + STUN_RETRANSMIT;
+            }
+            match receive(&mut buffer) {
+                Ok(size) => {
+                    if let Some(mapped) = unwrap(&buffer[..size]).and_then(|payload| parse_stun_response(payload, &transaction)) {
+                        return StunOutcome::Mapped(mapped);
+                    }
+                }
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    StunOutcome::NoResponse
+}
+
+/// STUN Binding through the kernel: SOCKS5 UDP ASSOCIATE on the mixed port
+/// `proxy`, then Binding Requests to `servers` (`host:port`, tried in order)
+/// through the relay. The UDP then follows the kernel's rules exactly like a
+/// browser's WebRTC traffic captured by TUN / VPN / Packet Tunnel.
+pub fn stun_via_socks5(proxy: std::net::SocketAddr, servers: &[String], timeout: Duration, cancel: &AtomicBool) -> StunOutcome {
+    use std::io::Write;
+    if cancel.load(Ordering::SeqCst) {
+        return StunOutcome::Cancelled;
+    }
+    let connect = timeout.min(Duration::from_secs(3));
+    let mut control = match std::net::TcpStream::connect_timeout(&proxy, connect) {
+        Ok(stream) => stream,
+        Err(error) => return StunOutcome::ProxyUnreachable(error.to_string()),
+    };
+    let _ = control.set_read_timeout(Some(connect));
+    let _ = control.set_write_timeout(Some(connect));
+    let mut greeting = [0u8; 2];
+    if let Err(error) = control.write_all(&[0x05, 0x01, 0x00]).and_then(|_| control.read_exact(&mut greeting)) {
+        return StunOutcome::ProxyUnreachable(error.to_string());
+    }
+    if greeting != [0x05, 0x00] {
+        return StunOutcome::ProxyUnreachable("socks5 handshake refused".into());
+    }
+    // Client address unknown up front: 0.0.0.0:0.
+    let mut associate = vec![0x05, 0x03, 0x00];
+    associate.extend_from_slice(&socks_address("0.0.0.0", 0));
+    let mut reply = [0u8; 4];
+    // A server without UDP support may reject or simply close the request.
+    if control.write_all(&associate).and_then(|_| control.read_exact(&mut reply)).is_err() || reply[0] != 0x05 || reply[1] != 0x00 {
+        return StunOutcome::UdpRejected;
+    }
+    let Ok(mut relay) = read_socks_address(&mut control, reply[3]) else {
+        return StunOutcome::UdpRejected;
+    };
+    if relay.ip().is_unspecified() {
+        relay.set_ip(proxy.ip());
+    }
+    let bind: std::net::SocketAddr = if relay.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
+    let socket = match std::net::UdpSocket::bind(bind) {
+        Ok(socket) => socket,
+        Err(error) => return StunOutcome::ProxyUnreachable(error.to_string()),
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+    let outcome = stun_exchange(
+        servers,
+        timeout,
+        cancel,
+        &mut |host, port, request| {
+            let mut datagram = vec![0x00, 0x00, 0x00];
+            datagram.extend_from_slice(&socks_address(host, port));
+            datagram.extend_from_slice(request);
+            socket.send_to(&datagram, relay).map(|_| ())
+        },
+        &mut |buffer| socket.recv_from(buffer).map(|(size, _)| size),
+        &socks_udp_payload,
+    );
+    // The association lives as long as the control connection.
+    drop(control);
+    outcome
+}
+
+/// STUN Binding straight from this device (no proxy): what a browser's
+/// WebRTC exposes when only the system proxy is set.
+pub fn stun_direct(servers: &[String], timeout: Duration, cancel: &AtomicBool) -> StunOutcome {
+    use std::net::ToSocketAddrs;
+    let socket = match std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+        Ok(socket) => socket,
+        Err(error) => return StunOutcome::ProxyUnreachable(error.to_string()),
+    };
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+    stun_exchange(
+        servers,
+        timeout,
+        cancel,
+        &mut |host, port, request| {
+            let target = (host, port)
+                .to_socket_addrs()?
+                .find(std::net::SocketAddr::is_ipv4)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no IPv4 address"))?;
+            socket.send_to(request, target).map(|_| ())
+        },
+        &mut |buffer| socket.recv_from(buffer).map(|(size, _)| size),
+        &|datagram| Some(datagram),
+    )
+}
+
+// --- Orchestration -----------------------------------------------------------
 
 /// Parse the bash.ws `dnsleak/test/<id>?json` body into the resolvers (type
 /// `dns`) and the addresses the HTTP request arrived from (type `ip`).
@@ -930,13 +1367,22 @@ pub fn dnsleak_from_body(body: &str) -> (Vec<ResolverInfo>, Vec<ResolverInfo>) {
     (resolvers, exits)
 }
 
+/// Unique probe names requested through the kernel per run.
+pub const DNS_PROXIED_PROBES: usize = 6;
+/// Extra names resolved by the system resolver under the system proxy.
+pub const DNS_SYSTEM_PROBES: usize = 4;
+
 /// Endpoints used by [`leak_test_with`]; tests point them at local servers.
 #[derive(Debug, Clone)]
 pub struct LeakEndpoints {
     pub dnsleak_base: String,
     pub dnsleak_domain: String,
     pub ipv6_url: String,
+    /// `host:port`, tried in order.
+    pub stun_servers: Vec<String>,
     pub timeouts: ProbeTimeouts,
+    /// Overall budget of one STUN measurement.
+    pub stun_timeout: Duration,
 }
 
 impl Default for LeakEndpoints {
@@ -945,19 +1391,25 @@ impl Default for LeakEndpoints {
             dnsleak_base: "https://bash.ws".into(),
             dnsleak_domain: "bash.ws".into(),
             ipv6_url: "https://api6.ipify.org/".into(),
+            stun_servers: vec!["stun.l.google.com:19302".into(), "stun.cloudflare.com:3478".into()],
             timeouts: ProbeTimeouts { connect: Duration::from_secs(3), per_request: Duration::from_secs(6) },
+            stun_timeout: Duration::from_secs(4),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct LeakTestInput {
+    /// The mixed port as an HTTP proxy URL.
     pub proxy_url: String,
+    /// The mixed port as a SOCKS5 server (UDP ASSOCIATE for STUN).
+    pub socks_addr: std::net::SocketAddr,
     pub exit: ExitSide,
     pub platform: LeakPlatform,
     /// FakeIP or TUN DNS hijack is active.
     pub dns_hijacked: bool,
     /// STUN candidates gathered by the WebView; `None` when unsupported.
+    /// Only the system-proxy platform uses them.
     pub webrtc_candidates: Option<Vec<String>>,
 }
 
@@ -992,79 +1444,106 @@ pub fn leak_test(input: &LeakTestInput, cancel: &AtomicBool) -> LeakReport {
     leak_test_with(input, &LeakEndpoints::default(), &|hosts| resolve_with_system(hosts, Duration::from_secs(4)), cancel)
 }
 
-/// DNS via bash.ws (id and result fetched through the proxy, probe names
-/// resolved by the app through the system resolver), IPv6 via a direct
-/// IPv6-only request compared with the same request through the proxy, and
-/// WebRTC from the supplied candidates. Never changes any setting.
+/// Request every probe name through the kernel at once; responses are
+/// irrelevant, only the lookups the kernel causes matter.
+fn request_through_kernel(agent: &ureq::Agent, hosts: &[String], cancel: &AtomicBool) {
+    std::thread::scope(|scope| {
+        for host in hosts {
+            scope.spawn(move || {
+                if !cancel.load(Ordering::SeqCst) {
+                    let _ = fetch(agent, &format!("http://{host}/"));
+                }
+            });
+        }
+    });
+}
+
+/// Measure all three items. DNS: unique bash.ws names requested through the
+/// kernel (plus the system resolver under the system proxy), then the
+/// resolvers bash.ws saw compared with the exit. IPv6: api6 through the
+/// proxy and directly, read per [`LeakPlatform`]. WebRTC: a STUN Binding
+/// through SOCKS5 UDP (WebView candidates, or a direct STUN, under the system
+/// proxy). Never changes any setting.
 pub fn leak_test_with(
     input: &LeakTestInput,
     endpoints: &LeakEndpoints,
     resolve: &dyn Fn(Vec<String>),
     cancel: &AtomicBool,
 ) -> LeakReport {
-    if let LeakPlatform::ConfigOnly { reason, routes_ipv6, dns_hijack } = input.platform {
-        return config_only_report(reason, routes_ipv6, dns_hijack);
-    }
     let cancelled = || cancel.load(Ordering::SeqCst);
-    let cancelled_report = || LeakReport {
-        dns: LeakCheck::new("dns", LeakLevel::Unknown, REASON_CANCELLED),
-        ipv6: LeakCheck::new("ipv6", LeakLevel::Unknown, REASON_CANCELLED),
-        webrtc: LeakCheck::new("webrtc", LeakLevel::Unknown, REASON_CANCELLED),
-    };
     let (Ok(proxied), Ok(direct)) = (
         probe_agent(Some(&input.proxy_url), endpoints.timeouts),
         probe_agent(None, endpoints.timeouts),
     ) else {
-        let failed = |id| LeakCheck::new(id, LeakLevel::Unknown, "request_failed");
-        return LeakReport { dns: failed("dns"), ipv6: failed("ipv6"), webrtc: failed("webrtc") };
+        return LeakReport::all("request_failed");
     };
     if cancelled() {
-        return cancelled_report();
+        return LeakReport::all(REASON_CANCELLED);
     }
 
     let mut exit = input.exit.clone();
     let base = endpoints.dnsleak_base.trim_end_matches('/');
     let dns = match text_body(&fetch(&proxied, &format!("{base}/id"))) {
         Some(id) if id.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
-            resolve((1..=10).map(|n| format!("{n}.{id}.{}", endpoints.dnsleak_domain)).collect());
+            let name = |n: usize| format!("{n}.{id}.{}", endpoints.dnsleak_domain);
+            let kernel_names: Vec<String> = (1..=DNS_PROXIED_PROBES).map(name).collect();
+            request_through_kernel(&proxied, &kernel_names, cancel);
+            let system = input.platform == LeakPlatform::SystemProxy;
+            if system && !cancelled() {
+                resolve((DNS_PROXIED_PROBES + 1..=DNS_PROXIED_PROBES + DNS_SYSTEM_PROBES).map(name).collect());
+            }
             if cancelled() {
-                return cancelled_report();
+                return LeakReport::all(REASON_CANCELLED);
             }
             let result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
             if result.status == 200 {
                 let (resolvers, exits) = dnsleak_from_body(&result.body);
+                for seen in &exits {
+                    exit.add_ip(&seen.ip);
+                }
                 if let Some(seen) = exits.first() {
                     exit.country_code = exit.country_code.or_else(|| seen.country_code.clone());
                     exit.network = exit.network.or_else(|| seen.network.clone());
                 }
-                judge_dns(&exit, &resolvers, input.dns_hijacked)
+                let check = judge_dns(&exit, &resolvers, input.dns_hijacked);
+                if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check }
             } else {
-                LeakCheck::new("dns", LeakLevel::Unknown, "request_failed")
+                LeakCheck::incomplete("dns", "request_failed")
             }
         }
-        _ => LeakCheck::new("dns", LeakLevel::Unknown, "request_failed"),
+        _ => LeakCheck::incomplete("dns", "request_failed"),
     };
     if cancelled() {
-        return cancelled_report();
+        return LeakReport::all(REASON_CANCELLED);
     }
 
     // The exit's own IPv6 (if the proxy has one) is an exit address too.
     if let Some(v6) = text_body(&fetch(&proxied, &endpoints.ipv6_url)) {
-        if v6.parse::<std::net::Ipv6Addr>().is_ok() && !exit.has_ip(&v6) {
-            exit.ips.push(v6);
+        if v6.parse::<std::net::Ipv6Addr>().is_ok() {
+            exit.add_ip(&v6);
         }
     }
     if cancelled() {
-        return cancelled_report();
+        return LeakReport::all(REASON_CANCELLED);
     }
     let direct_v6 = fetch(&direct, &endpoints.ipv6_url);
     let ipv6 = match text_body(&direct_v6) {
-        Some(address) => judge_ipv6(&exit, &Ipv6Direct::Address(address)),
-        None if direct_v6.status == 0 => judge_ipv6(&exit, &Ipv6Direct::Unreachable),
-        None => LeakCheck::new("ipv6", LeakLevel::Unknown, "request_failed"),
+        Some(address) => judge_ipv6(&exit, &Ipv6Direct::Address(address), input.platform),
+        None if direct_v6.status == 0 => judge_ipv6(&exit, &Ipv6Direct::Unreachable, input.platform),
+        None => LeakCheck::incomplete("ipv6", "request_failed"),
     };
+    if cancelled() {
+        return LeakReport::all(REASON_CANCELLED);
+    }
 
-    let webrtc = judge_webrtc(&exit, input.webrtc_candidates.as_deref());
+    let webrtc = match (input.platform, input.webrtc_candidates.as_deref()) {
+        (LeakPlatform::SystemProxy, Some(candidates)) => judge_webrtc_candidates(&exit, candidates),
+        (LeakPlatform::SystemProxy, None) => judge_stun(&exit, &stun_direct(&endpoints.stun_servers, endpoints.stun_timeout, cancel)),
+        _ => judge_stun(&exit, &stun_via_socks5(input.socks_addr, &endpoints.stun_servers, endpoints.stun_timeout, cancel)),
+    };
+    if cancelled() {
+        return LeakReport::all(REASON_CANCELLED);
+    }
     LeakReport { dns, ipv6, webrtc }
 }
 
@@ -1373,71 +1852,103 @@ mod tests {
         ResolverInfo { ip: ip.into(), country_code: Some(country.into()), network: Some(network.into()) }
     }
 
+    fn values(check: &LeakCheck, kind: &str) -> Vec<String> {
+        check.evidence.iter().filter(|item| item.kind == kind).map(|item| item.value.clone()).collect()
+    }
+
     #[test]
     fn dns_judgement_compares_resolvers_with_the_exit() {
         let safe = judge_dns(&exit_sg(), &[resolver("8.8.8.8", "SG", "Google LLC"), resolver("1.1.1.1", "US", "DigitalOcean LLC")], false);
-        assert_eq!((safe.level, safe.reason), (LeakLevel::Safe, "dns_exit_side"));
+        assert_eq!((safe.status, safe.reason), (LeakStatus::Safe, "dns_exit_side"));
         assert!(safe.suggestions.is_empty());
+        assert_eq!(values(&safe, EVIDENCE_RESOLVER), ["8.8.8.8", "1.1.1.1"]);
 
+        // A resolver of the local ISP while the exit is abroad is a leak.
         let leak = judge_dns(&exit_sg(), &[resolver("8.8.8.8", "SG", "Google LLC"), resolver("202.96.128.86", "CN", "China Telecom")], false);
-        assert_eq!((leak.level, leak.reason), (LeakLevel::Risk, "dns_resolver_outside_exit"));
-        assert_eq!(leak.detail.as_deref(), Some("202.96.128.86 (CN, China Telecom)"));
+        assert_eq!((leak.status, leak.reason), (LeakStatus::Risk, "dns_resolver_outside_exit"));
+        assert_eq!(leak.evidence[0], LeakEvidence::labelled(EVIDENCE_RESOLVER, "202.96.128.86", Some("CN · China Telecom".into())));
+        assert_eq!(values(&leak, EVIDENCE_EXIT), ["198.51.100.7"]);
         assert_eq!(leak.suggestions, DNS_SUGGESTIONS);
 
-        assert_eq!(judge_dns(&exit_sg(), &[], true).level, LeakLevel::Safe);
-        assert_eq!(judge_dns(&exit_sg(), &[], false).reason, "dns_no_resolvers");
+        assert_eq!(judge_dns(&exit_sg(), &[], true).status, LeakStatus::Safe);
+        let none = judge_dns(&exit_sg(), &[], false);
+        assert_eq!((none.status, none.reason), (LeakStatus::Incomplete, "dns_no_resolvers"));
         assert_eq!(judge_dns(&ExitSide::default(), &[resolver("8.8.8.8", "US", "Google")], false).reason, "exit_unknown");
     }
 
     #[test]
-    fn ipv6_judgement_flags_direct_addresses_outside_the_exit() {
-        assert_eq!(judge_ipv6(&exit_sg(), &Ipv6Direct::Unreachable).level, LeakLevel::Safe);
-        let leak = judge_ipv6(&exit_sg(), &Ipv6Direct::Address("2408:8000::1".into()));
-        assert_eq!((leak.level, leak.reason), (LeakLevel::Risk, "ipv6_bypasses_proxy"));
+    fn ipv6_judgement_reads_the_direct_address_per_platform() {
+        for platform in [LeakPlatform::SystemProxy, LeakPlatform::Tunnel, LeakPlatform::AppExcluded { routes_ipv6: false }] {
+            assert_eq!(judge_ipv6(&exit_sg(), &Ipv6Direct::Unreachable, platform).status, LeakStatus::Safe);
+            assert_eq!(judge_ipv6(&exit_sg(), &Ipv6Direct::Address("garbage".into()), platform).status, LeakStatus::Incomplete);
+        }
+        let leak = judge_ipv6(&exit_sg(), &Ipv6Direct::Address("2408:8000::1".into()), LeakPlatform::Tunnel);
+        assert_eq!((leak.status, leak.reason), (LeakStatus::Risk, "ipv6_bypasses_proxy"));
+        assert_eq!(values(&leak, EVIDENCE_IPV6_DEVICE), ["2408:8000::1"]);
         assert_eq!(leak.suggestions, IPV6_SUGGESTIONS);
         let mut exit = exit_sg();
         exit.ips.push("2400:6180:0:d0::1".into());
-        assert_eq!(judge_ipv6(&exit, &Ipv6Direct::Address("2400:6180:0:D0:0::1".into())).level, LeakLevel::Safe);
-        assert_eq!(judge_ipv6(&exit_sg(), &Ipv6Direct::Address("garbage".into())).level, LeakLevel::Unknown);
-        assert_eq!(judge_ipv6(&ExitSide::default(), &Ipv6Direct::Address("2408::1".into())).reason, "exit_unknown");
+        let via = judge_ipv6(&exit, &Ipv6Direct::Address("2400:6180:0:D0:0::1".into()), LeakPlatform::Tunnel);
+        assert_eq!((via.status, via.reason), (LeakStatus::Safe, "ipv6_via_exit"));
+        assert_eq!(
+            judge_ipv6(&ExitSide::default(), &Ipv6Direct::Address("2408::1".into()), LeakPlatform::SystemProxy).reason,
+            "exit_unknown"
+        );
+
+        // Android: the native address is a leak only while the VPN skips ::/0.
+        let open = judge_ipv6(&exit_sg(), &Ipv6Direct::Address("2408:8000::1".into()), LeakPlatform::AppExcluded { routes_ipv6: false });
+        assert_eq!((open.status, open.reason), (LeakStatus::Risk, "ipv6_not_captured"));
+        assert_eq!(values(&open, EVIDENCE_IPV6_DEVICE), ["2408:8000::1"]);
+        assert_eq!(values(&open, EVIDENCE_FACT), [FACT_VPN_SKIPS_IPV6]);
+        let taken = judge_ipv6(&exit_sg(), &Ipv6Direct::Address("2408:8000::1".into()), LeakPlatform::AppExcluded { routes_ipv6: true });
+        assert_eq!((taken.status, taken.reason), (LeakStatus::Safe, "ipv6_captured"));
+        assert_eq!(values(&taken, EVIDENCE_FACT), [FACT_VPN_ROUTES_IPV6]);
     }
 
     #[test]
-    fn webrtc_judgement_ignores_private_candidates() {
-        assert_eq!(judge_webrtc(&exit_sg(), None).reason, "webrtc_unsupported");
+    fn webrtc_candidate_judgement_ignores_private_candidates() {
         let private = ["192.168.1.2".to_string(), "fe80::1".into(), "198.18.0.1".into(), "not-ip.local".into()];
-        assert_eq!(judge_webrtc(&exit_sg(), Some(&private)).reason, "webrtc_no_public_candidate");
+        assert_eq!(judge_webrtc_candidates(&exit_sg(), &private).reason, "webrtc_no_public_candidate");
         let same = ["198.51.100.7".to_string(), "10.0.0.2".into()];
-        assert_eq!(judge_webrtc(&exit_sg(), Some(&same)).level, LeakLevel::Safe);
-        let leak = ["203.0.113.50".to_string(), "198.51.100.7".into()];
-        let risk = judge_webrtc(&ExitSide { ips: vec!["192.0.2.1".into()], ..exit_sg() }, Some(&["8.8.4.4".to_string()]));
-        assert_eq!((risk.level, risk.detail.as_deref()), (LeakLevel::Risk, Some("8.8.4.4")));
+        assert_eq!(judge_webrtc_candidates(&exit_sg(), &same).status, LeakStatus::Safe);
+        let risk = judge_webrtc_candidates(&ExitSide { ips: vec!["192.0.2.1".into()], ..exit_sg() }, &["8.8.4.4".to_string()]);
+        assert_eq!((risk.status, values(&risk, EVIDENCE_WEBRTC_CANDIDATE)), (LeakStatus::Risk, vec!["8.8.4.4".to_string()]));
         assert_eq!(risk.suggestions, WEBRTC_SUGGESTIONS);
-        // Documentation ranges are not public; the exit match keeps this safe.
-        assert_eq!(judge_webrtc(&exit_sg(), Some(&leak)).level, LeakLevel::Safe);
     }
 
     #[test]
-    fn unmeasurable_platforms_report_unknown_with_reason_and_config_hints() {
-        let report = config_only_report("platform_app_excluded", Some(false), Some(true));
-        for check in [&report.dns, &report.ipv6, &report.webrtc] {
-            assert_eq!((check.level, check.reason), (LeakLevel::Unknown, "platform_app_excluded"));
-        }
-        assert_eq!(report.dns.detail.as_deref(), Some("config_dns_hijack_on"));
-        assert!(report.dns.suggestions.is_empty());
-        assert_eq!(report.ipv6.suggestions, ["ipv6"]);
+    fn stun_judgement_compares_the_mapped_address_with_the_exit() {
+        let mapped = |ip: &str| StunOutcome::Mapped(format!("{ip}:40000").parse().unwrap());
+        let safe = judge_stun(&exit_sg(), &mapped("198.51.100.7"));
+        assert_eq!((safe.status, values(&safe, EVIDENCE_STUN_MAPPED)), (LeakStatus::Safe, vec!["198.51.100.7".to_string()]));
+        let risk = judge_stun(&exit_sg(), &mapped("203.0.113.9"));
+        assert_eq!((risk.status, risk.reason), (LeakStatus::Risk, "webrtc_exposes_address"));
+        assert_eq!(values(&risk, EVIDENCE_STUN_MAPPED), ["203.0.113.9"]);
+        assert_eq!(risk.suggestions, WEBRTC_SUGGESTIONS);
+        let rejected = judge_stun(&exit_sg(), &StunOutcome::UdpRejected);
+        assert_eq!((rejected.status, rejected.reason), (LeakStatus::Safe, "webrtc_udp_blocked"));
+        assert_eq!(judge_stun(&exit_sg(), &StunOutcome::NoResponse).status, LeakStatus::Safe);
+        let failed = judge_stun(&exit_sg(), &StunOutcome::ProxyUnreachable("refused".into()));
+        assert_eq!((failed.status, failed.reason), (LeakStatus::Incomplete, "request_failed"));
+        assert_eq!(judge_stun(&exit_sg(), &StunOutcome::Cancelled).reason, REASON_CANCELLED);
+    }
 
-        let input = LeakTestInput {
-            proxy_url: "http://127.0.0.1:9".into(),
-            exit: exit_sg(),
-            platform: LeakPlatform::ConfigOnly { reason: "platform_app_excluded", routes_ipv6: None, dns_hijack: Some(false) },
-            dns_hijacked: false,
-            webrtc_candidates: None,
-        };
-        // No network access happens on config-only platforms.
-        let report = leak_test_with(&input, &LeakEndpoints::default(), &|_| panic!("must not resolve"), &AtomicBool::new(false));
-        assert_eq!(report.dns.suggestions, ["dns-override", "dns-mode"]);
-        assert_eq!(report.webrtc.level, LeakLevel::Unknown);
+    #[test]
+    fn leak_check_serializes_status_evidence_and_suggestions() {
+        let check = judge_stun(&exit_sg(), &StunOutcome::Mapped("203.0.113.9:1".parse().unwrap()));
+        assert_eq!(
+            serde_json::to_value(&check).unwrap(),
+            serde_json::json!({
+                "id": "webrtc",
+                "status": "risk",
+                "reason": "webrtc_exposes_address",
+                "evidence": [
+                    {"kind": "stun_mapped", "value": "203.0.113.9"},
+                    {"kind": "exit", "value": "198.51.100.7", "label": "SG · AS14061 DigitalOcean, LLC"}
+                ],
+                "suggestions": ["tun", "tun-strict-route"]
+            })
+        );
     }
 
     #[test]
@@ -1453,60 +1964,325 @@ mod tests {
         assert_eq!(dnsleak_from_body("oops"), (Vec::new(), Vec::new()));
     }
 
+    // --- STUN stubs ---------------------------------------------------------
+
+    fn stun_success(request: &[u8], mapped: std::net::SocketAddr) -> Vec<u8> {
+        let key: Vec<u8> = request[4..20].to_vec();
+        let mut value = vec![0x00];
+        let (family, address) = match mapped.ip() {
+            std::net::IpAddr::V4(ip) => (0x01, ip.octets().to_vec()),
+            std::net::IpAddr::V6(ip) => (0x02, ip.octets().to_vec()),
+        };
+        value.push(family);
+        value.extend_from_slice(&(mapped.port() ^ u16::from_be_bytes([key[0], key[1]])).to_be_bytes());
+        value.extend(address.iter().zip(key.iter()).map(|(byte, mask)| byte ^ mask));
+        // An unknown attribute first, to exercise attribute skipping.
+        let mut attributes = vec![0x80, 0x22, 0x00, 0x03, b'b', b'w', b'x', 0x00];
+        attributes.extend_from_slice(&STUN_ATTR_XOR_MAPPED.to_be_bytes());
+        attributes.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        attributes.extend_from_slice(&value);
+        let mut packet = STUN_BINDING_SUCCESS.to_be_bytes().to_vec();
+        packet.extend_from_slice(&(attributes.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&key);
+        packet.extend_from_slice(&attributes);
+        packet
+    }
+
+    /// A STUN server on loopback answering every Binding with `mapped`.
+    fn spawn_stun(mapped: &str) -> String {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        let mapped: std::net::SocketAddr = mapped.parse().unwrap();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 1500];
+            while let Ok((size, from)) = socket.recv_from(&mut buffer) {
+                if size >= 20 && buffer[..2] == STUN_BINDING_REQUEST.to_be_bytes() {
+                    let _ = socket.send_to(&stun_success(&buffer[..size], mapped), from);
+                }
+            }
+        });
+        address.to_string()
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum SocksMode {
+        Relay,
+        Reject,
+        /// Accepts the association but drops every datagram.
+        Blackhole,
+    }
+
+    /// A SOCKS5 server with UDP ASSOCIATE that relays datagrams to IPv4
+    /// targets; it records the targets it relayed to.
+    fn spawn_socks(mode: SocksMode) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let seen = targets.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut control) = stream else { break };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 3];
+                    control.read_exact(&mut head).unwrap();
+                    control.write_all(&[0x05, 0x00]).unwrap();
+                    let mut request = [0u8; 10];
+                    control.read_exact(&mut request).unwrap();
+                    assert_eq!(request[1], 0x03, "UDP ASSOCIATE");
+                    if mode == SocksMode::Reject {
+                        let _ = control.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                        return;
+                    }
+                    let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                    let port = relay.local_addr().unwrap().port();
+                    // Announce 0.0.0.0 like many servers do: the client must use the proxy host.
+                    let mut reply = vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0];
+                    reply.extend_from_slice(&port.to_be_bytes());
+                    control.write_all(&reply).unwrap();
+                    let _ = relay.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buffer = [0u8; 1500];
+                    while let Ok((size, client)) = relay.recv_from(&mut buffer) {
+                        let datagram = buffer[..size].to_vec();
+                        assert_eq!(&datagram[..3], &[0, 0, 0]);
+                        let target = match datagram[3] {
+                            0x01 => std::net::SocketAddr::from((
+                                [datagram[4], datagram[5], datagram[6], datagram[7]],
+                                u16::from_be_bytes([datagram[8], datagram[9]]),
+                            )),
+                            other => panic!("unexpected atyp {other}"),
+                        };
+                        seen.lock().unwrap().push(target.to_string());
+                        if mode == SocksMode::Blackhole {
+                            continue;
+                        }
+                        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(1)));
+                        upstream.send_to(&datagram[10..], target).unwrap();
+                        let mut answer = [0u8; 1500];
+                        if let Ok((n, from)) = upstream.recv_from(&mut answer) {
+                            let mut wrapped = vec![0, 0, 0];
+                            wrapped.extend_from_slice(&socks_address(&from.ip().to_string(), from.port()));
+                            wrapped.extend_from_slice(&answer[..n]);
+                            let _ = relay.send_to(&wrapped, client);
+                        }
+                    }
+                });
+            }
+        });
+        (address, targets)
+    }
+
     #[test]
-    fn leak_test_fetches_through_proxy_and_judges_every_item() {
-        let (proxy, seen, _) = spawn_proxy(|line| {
+    fn stun_messages_round_trip() {
+        let id = stun_transaction_id();
+        let request = stun_binding_request(&id);
+        assert_eq!(request.len(), 20);
+        assert_ne!(stun_transaction_id(), id);
+        let v4: std::net::SocketAddr = "203.0.113.9:54321".parse().unwrap();
+        assert_eq!(parse_stun_response(&stun_success(&request, v4), &id), Some(v4));
+        let v6: std::net::SocketAddr = "[2001:db8::7]:3478".parse().unwrap();
+        assert_eq!(parse_stun_response(&stun_success(&request, v6), &id), Some(v6));
+        // Another transaction, or a truncated packet, is ignored.
+        assert_eq!(parse_stun_response(&stun_success(&stun_binding_request(&[7; 12]), v4), &id), None);
+        assert_eq!(parse_stun_response(&request[..10], &id), None);
+        // Legacy MAPPED-ADDRESS (no XOR).
+        let mut legacy = STUN_BINDING_SUCCESS.to_be_bytes().to_vec();
+        legacy.extend_from_slice(&12u16.to_be_bytes());
+        legacy.extend_from_slice(&request[4..20]);
+        legacy.extend_from_slice(&[0x00, 0x01, 0x00, 0x08, 0x00, 0x01, 0x1f, 0x90, 192, 0, 2, 1]);
+        assert_eq!(parse_stun_response(&legacy, &id), Some("192.0.2.1:8080".parse().unwrap()));
+        assert_eq!(socks_udp_payload(&[0, 0, 0, 1, 1, 2, 3, 4, 0, 80, 9, 9]), Some(&[9u8, 9][..]));
+        assert_eq!(socks_udp_payload(&[0, 0, 1, 1, 1, 2, 3, 4, 0, 80, 9]), None, "fragments are dropped");
+    }
+
+    #[test]
+    fn stun_via_socks5_reads_the_mapped_address_through_the_relay() {
+        let stun = spawn_stun("198.51.100.7:40000");
+        let (socks, targets) = spawn_socks(SocksMode::Relay);
+        // The first server never answers; the backup does.
+        let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let servers = vec![dead.local_addr().unwrap().to_string(), stun.clone()];
+        let outcome = stun_via_socks5(socks, &servers, Duration::from_secs(2), &AtomicBool::new(false));
+        assert_eq!(outcome, StunOutcome::Mapped("198.51.100.7:40000".parse().unwrap()));
+        assert!(targets.lock().unwrap().contains(&stun), "{targets:?}");
+        assert_eq!(judge_stun(&exit_sg(), &outcome).status, LeakStatus::Safe);
+
+        let other = spawn_stun("203.0.113.50:1234");
+        let exposed = stun_via_socks5(socks, &[other], Duration::from_secs(2), &AtomicBool::new(false));
+        assert_eq!(judge_stun(&exit_sg(), &exposed).status, LeakStatus::Risk);
+    }
+
+    #[test]
+    fn stun_via_socks5_treats_refused_or_silent_udp_as_blocked() {
+        let stun = spawn_stun("198.51.100.7:40000");
+        let (reject, _) = spawn_socks(SocksMode::Reject);
+        assert_eq!(stun_via_socks5(reject, &[stun.clone()], Duration::from_secs(1), &AtomicBool::new(false)), StunOutcome::UdpRejected);
+        let (silent, targets) = spawn_socks(SocksMode::Blackhole);
+        let started = Instant::now();
+        assert_eq!(stun_via_socks5(silent, &[stun.clone()], Duration::from_millis(700), &AtomicBool::new(false)), StunOutcome::NoResponse);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(targets.lock().unwrap().len() >= 2, "the request is retransmitted");
+        // Nothing listening on the mixed port is a network failure, not "safe".
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(matches!(stun_via_socks5(closed, &[stun.clone()], Duration::from_secs(1), &AtomicBool::new(false)), StunOutcome::ProxyUnreachable(_)));
+        assert_eq!(stun_via_socks5(silent, &[stun], Duration::from_secs(1), &AtomicBool::new(true)), StunOutcome::Cancelled);
+    }
+
+    #[test]
+    fn stun_direct_reads_the_mapped_address() {
+        let stun = spawn_stun("203.0.113.50:1234");
+        assert_eq!(stun_direct(&[stun], Duration::from_secs(1), &AtomicBool::new(false)), StunOutcome::Mapped("203.0.113.50:1234".parse().unwrap()));
+    }
+
+    // --- end-to-end with local stubs ------------------------------------------
+
+    const RESOLVERS_ISP: &str = r#"[{"ip":"198.51.100.7","country":"SG","asn":"DigitalOcean, LLC","type":"ip"},{"ip":"202.96.128.86","country":"CN","asn":"China Telecom","type":"dns"}]"#;
+    const RESOLVERS_EXIT: &str = r#"[{"ip":"198.51.100.7","country":"SG","asn":"DigitalOcean, LLC","type":"ip"},{"ip":"198.51.100.53","country":"SG","asn":"DigitalOcean, LLC","type":"dns"}]"#;
+
+    /// The bash.ws side through the proxy stub; the proxy has no IPv6 exit.
+    fn spawn_dnsleak(resolvers: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let (proxy, seen, _) = spawn_proxy(move |line| {
             let none = Duration::ZERO;
-            if line.contains("/id ") {
+            if line.contains("bash.invalid/id ") {
                 ("200 OK".into(), "abc123\n".into(), none)
             } else if line.contains("/dnsleak/test/abc123?json") {
-                (
-                    "200 OK".into(),
-                    r#"[{"ip":"198.51.100.7","country":"SG","asn":"DigitalOcean, LLC","type":"ip"},{"ip":"202.96.128.86","country":"CN","asn":"China Telecom","type":"dns"}]"#.into(),
-                    none,
-                )
+                ("200 OK".into(), resolvers.into(), none)
+            } else if line.contains(".abc123.bash.invalid/") {
+                ("404 Not Found".into(), String::new(), none)
             } else {
-                // The proxy has no IPv6 exit.
                 ("502 Bad Gateway".into(), String::new(), none)
             }
         });
-        // Direct IPv6 endpoint (no proxy) that reports a home address.
+        (proxy, seen)
+    }
+
+    /// A direct HTTP endpoint answering with `body` (or 500 when `None`).
+    fn spawn_direct(body: Option<&'static str>) -> String {
         let direct = TcpListener::bind("127.0.0.1:0").unwrap();
-        let direct_url = format!("http://127.0.0.1:{}/", direct.local_addr().unwrap().port());
+        let url = format!("http://127.0.0.1:{}/", direct.local_addr().unwrap().port());
         std::thread::spawn(move || {
             for stream in direct.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let _ = read_request_line(&mut stream);
-                respond(&mut stream, "200 OK", "2408:8000::1");
+                match body {
+                    Some(body) => respond(&mut stream, "200 OK", body),
+                    None => respond(&mut stream, "500 Internal Server Error", ""),
+                }
             }
         });
-        let resolved = Mutex::new(Vec::new());
-        let endpoints = LeakEndpoints {
+        url
+    }
+
+    fn endpoints(ipv6_url: String, stun: Vec<String>) -> LeakEndpoints {
+        LeakEndpoints {
             dnsleak_base: "http://bash.invalid".into(),
             dnsleak_domain: "bash.invalid".into(),
-            ipv6_url: direct_url.clone(),
+            ipv6_url,
+            stun_servers: stun,
             timeouts: ProbeTimeouts { connect: Duration::from_secs(1), per_request: Duration::from_secs(2) },
-        };
-        let input = LeakTestInput {
-            proxy_url: proxy,
-            exit: ExitSide { ips: vec!["198.51.100.7".into()], ..Default::default() },
-            platform: LeakPlatform::Measurable,
-            dns_hijacked: false,
-            webrtc_candidates: Some(vec!["198.51.100.7".into()]),
-        };
-        let report = leak_test_with(&input, &endpoints, &|hosts| resolved.lock().unwrap().extend(hosts), &AtomicBool::new(false));
-        assert_eq!(report.dns.level, LeakLevel::Risk, "{:?}", report.dns);
-        assert_eq!(report.ipv6.level, LeakLevel::Risk, "{:?}", report.ipv6);
-        assert_eq!(report.webrtc.level, LeakLevel::Safe);
-        let resolved = resolved.into_inner().unwrap();
-        assert_eq!(resolved.len(), 10);
-        assert_eq!(resolved[0], "1.abc123.bash.invalid");
-        let seen = seen.lock().unwrap();
-        assert!(seen.iter().any(|line| line.starts_with("GET http://bash.invalid/id ")), "{seen:?}");
-        assert!(seen.iter().any(|line| line.starts_with("GET http://bash.invalid/dnsleak/test/abc123?json ")), "{seen:?}");
-        assert!(seen.iter().any(|line| line.starts_with(&format!("GET {direct_url} "))), "{seen:?}");
+            stun_timeout: Duration::from_millis(1500),
+        }
+    }
 
-        let cancelled = leak_test_with(&input, &endpoints, &|_| {}, &AtomicBool::new(true));
-        assert_eq!(cancelled.dns.reason, REASON_CANCELLED);
+    fn input(proxy: String, socks: std::net::SocketAddr, platform: LeakPlatform) -> LeakTestInput {
+        LeakTestInput {
+            proxy_url: proxy,
+            socks_addr: socks,
+            exit: ExitSide { ips: vec!["198.51.100.7".into()], ..Default::default() },
+            platform,
+            dns_hijacked: false,
+            webrtc_candidates: None,
+        }
+    }
+
+    #[test]
+    fn tunnel_platforms_measure_every_item_through_the_kernel() {
+        let (proxy, seen) = spawn_dnsleak(RESOLVERS_ISP);
+        let direct_url = spawn_direct(Some("2408:8000::1"));
+        let (socks, targets) = spawn_socks(SocksMode::Relay);
+        let stun = spawn_stun("198.51.100.7:40000");
+        let resolved = Mutex::new(Vec::new());
+        let input = input(proxy, socks, LeakPlatform::Tunnel);
+        let report = leak_test_with(&input, &endpoints(direct_url.clone(), vec![stun.clone()]), &|hosts| resolved.lock().unwrap().extend(hosts), &AtomicBool::new(false));
+
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Risk, "dns_resolver_outside_exit"), "{:?}", report.dns);
+        assert_eq!(values(&report.dns, EVIDENCE_RESOLVER), ["202.96.128.86"]);
+        // Exit place came from the bash.ws `ip` row.
+        assert_eq!(report.dns.evidence.iter().find(|e| e.kind == EVIDENCE_EXIT).unwrap().label.as_deref(), Some("SG · DigitalOcean, LLC"));
+        assert_eq!((report.ipv6.status, report.ipv6.reason), (LeakStatus::Risk, "ipv6_bypasses_proxy"), "{:?}", report.ipv6);
+        assert_eq!(values(&report.ipv6, EVIDENCE_IPV6_DEVICE), ["2408:8000::1"]);
+        assert_eq!((report.webrtc.status, report.webrtc.reason), (LeakStatus::Safe, "webrtc_matches_exit"), "{:?}", report.webrtc);
+        assert!(targets.lock().unwrap().contains(&stun));
+
+        // The probe names went through the kernel, not the app's resolver.
+        assert!(resolved.into_inner().unwrap().is_empty());
+        let seen = seen.lock().unwrap();
+        for n in 1..=DNS_PROXIED_PROBES {
+            assert!(seen.iter().any(|line| line.starts_with(&format!("GET http://{n}.abc123.bash.invalid/ "))), "{n}: {seen:?}");
+        }
+        assert!(seen.iter().any(|line| line.starts_with("GET http://bash.invalid/dnsleak/test/abc123?json ")), "{seen:?}");
+    }
+
+    #[test]
+    fn exit_side_resolvers_and_captured_ipv6_are_safe_on_android() {
+        let (proxy, _) = spawn_dnsleak(RESOLVERS_EXIT);
+        let direct_url = spawn_direct(Some("2408:8000::1"));
+        let (socks, _) = spawn_socks(SocksMode::Reject);
+        let stun = spawn_stun("198.51.100.7:40000");
+        let routed = input(proxy.clone(), socks, LeakPlatform::AppExcluded { routes_ipv6: true });
+        let report = leak_test_with(&routed, &endpoints(direct_url.clone(), vec![stun.clone()]), &|_| panic!("no system resolver"), &AtomicBool::new(false));
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"));
+        assert_eq!((report.ipv6.status, report.ipv6.reason), (LeakStatus::Safe, "ipv6_captured"));
+        assert_eq!((report.webrtc.status, report.webrtc.reason), (LeakStatus::Safe, "webrtc_udp_blocked"));
+
+        let skipped = input(proxy, socks, LeakPlatform::AppExcluded { routes_ipv6: false });
+        let report = leak_test_with(&skipped, &endpoints(direct_url, vec![stun]), &|_| {}, &AtomicBool::new(false));
+        assert_eq!((report.ipv6.status, report.ipv6.reason), (LeakStatus::Risk, "ipv6_not_captured"));
+        assert_eq!(values(&report.ipv6, EVIDENCE_IPV6_DEVICE), ["2408:8000::1"]);
+    }
+
+    #[test]
+    fn system_proxy_also_checks_the_system_resolver_and_webview_candidates() {
+        let (proxy, _) = spawn_dnsleak(RESOLVERS_EXIT);
+        let direct_url = spawn_direct(Some("2408:8000::1"));
+        let (socks, targets) = spawn_socks(SocksMode::Relay);
+        let resolved = Mutex::new(Vec::new());
+        let mut desktop = input(proxy.clone(), socks, LeakPlatform::SystemProxy);
+        desktop.webrtc_candidates = Some(vec!["8.8.4.4".into()]);
+        let report = leak_test_with(&desktop, &endpoints(direct_url.clone(), vec![]), &|hosts| resolved.lock().unwrap().extend(hosts), &AtomicBool::new(false));
+        let resolved = resolved.into_inner().unwrap();
+        assert_eq!(resolved.len(), DNS_SYSTEM_PROBES);
+        assert_eq!(resolved[0], format!("{}.abc123.bash.invalid", DNS_PROXIED_PROBES + 1));
+        assert_eq!(values(&report.dns, EVIDENCE_FACT), [FACT_SYSTEM_RESOLVER]);
+        assert_eq!((report.webrtc.status, values(&report.webrtc, EVIDENCE_WEBRTC_CANDIDATE)), (LeakStatus::Risk, vec!["8.8.4.4".to_string()]));
+        assert!(targets.lock().unwrap().is_empty(), "system proxy WebRTC does not use SOCKS5");
+
+        // Without WebView WebRTC the browser path is measured with a direct STUN.
+        desktop.webrtc_candidates = None;
+        let stun = spawn_stun("203.0.113.50:1234");
+        let report = leak_test_with(&desktop, &endpoints(direct_url, vec![stun]), &|_| {}, &AtomicBool::new(false));
+        assert_eq!((report.webrtc.status, values(&report.webrtc, EVIDENCE_STUN_MAPPED)), (LeakStatus::Risk, vec!["203.0.113.50".to_string()]));
+    }
+
+    #[test]
+    fn network_failures_are_incomplete_and_cancel_stops_the_run() {
+        // Neither the proxy nor the mixed port answers.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let direct_url = spawn_direct(None);
+        let stun = spawn_stun("198.51.100.7:40000");
+        let failing = input(format!("http://{dead}"), dead, LeakPlatform::Tunnel);
+        let report = leak_test_with(&failing, &endpoints(direct_url.clone(), vec![stun.clone()]), &|_| {}, &AtomicBool::new(false));
+        for check in [&report.dns, &report.ipv6, &report.webrtc] {
+            assert_eq!((check.status, check.reason), (LeakStatus::Incomplete, "request_failed"), "{check:?}");
+        }
+
+        let (proxy, seen) = spawn_dnsleak(RESOLVERS_EXIT);
+        let cancelled = leak_test_with(&input(proxy, dead, LeakPlatform::Tunnel), &endpoints(direct_url, vec![stun]), &|_| {}, &AtomicBool::new(true));
+        for check in [&cancelled.dns, &cancelled.ipv6, &cancelled.webrtc] {
+            assert_eq!((check.status, check.reason), (LeakStatus::Incomplete, REASON_CANCELLED));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(seen.lock().unwrap().is_empty(), "a cancelled run sends nothing");
     }
 }

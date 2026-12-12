@@ -6,20 +6,22 @@ import Segmented from './Segmented.vue'
 import { tr } from '../lib/i18n'
 import {
   leakCheckLabel,
-  leakDetailLabel,
-  leakLevelLabel,
+  leakEvidenceLabel,
+  leakEvidenceValue,
   leakReasonLabel,
+  leakStatusLabel,
   probeReasonLabel,
   probeStatusLabel,
 } from '../lib/i18n/diagnostics'
 import { entryById, type PlatformContext } from '../lib/settings/catalog'
 import { useStore, type NetworkCheckTab } from '../lib/store'
-import type { LeakCheck, LeakReport, ServiceProbeResult } from '../lib/types'
+import type { LeakCheck, LeakReport, LeakStatus, ServiceProbeResult } from '../lib/types'
 
 /**
  * Network check (R1, R2): service availability through the current exit or
- * node by node, and a DNS / IPv6 / WebRTC leak test. It is loaded on demand,
- * runs only when the user asks, and every check can be cancelled.
+ * node by node, and a DNS / IPv6 / WebRTC leak test measured on every
+ * platform (R7.5). It is loaded on demand, runs only when the user asks, and
+ * every check can be cancelled.
  */
 const emit = defineEmits<{ close: [] }>()
 const store = useStore()
@@ -99,8 +101,18 @@ let leakStop = false
 let stopGathering: (() => void) | null = null
 
 /**
+ * Only the desktop system proxy leaves browser WebRTC outside the kernel, so
+ * only there do the WebView's own STUN candidates matter. TUN, VPN and the
+ * Packet Tunnel are measured by the backend with a STUN Binding over SOCKS5.
+ */
+const gathersWebrtc = computed(() => {
+  const snap = store.snapshot.value
+  return !store.isAndroid.value && !store.isIos.value && !snap.packet_tunnel && !snap.tun
+})
+
+/**
  * STUN candidates the WebView exposes. `null` means this WebView has no
- * WebRTC at all, which the backend reports as unknown rather than safe.
+ * WebRTC at all; the backend then runs a direct STUN Binding instead.
  */
 async function gatherWebrtcCandidates(timeoutMs = 2500): Promise<string[] | null> {
   const Peer = (globalThis as { RTCPeerConnection?: typeof RTCPeerConnection }).RTCPeerConnection
@@ -144,7 +156,7 @@ async function runLeak() {
   leakError.value = null
   leak.value = null
   try {
-    const candidates = await gatherWebrtcCandidates()
+    const candidates = gathersWebrtc.value ? await gatherWebrtcCandidates() : null
     if (disposed) return
     // Cancelled while gathering: the leak test was never sent, so do not start it now.
     if (leakStop) {
@@ -167,11 +179,29 @@ function cancelLeak() {
 
 const leakChecks = computed<LeakCheck[]>(() => (leak.value ? [leak.value.dns, leak.value.ipv6, leak.value.webrtc] : []))
 
-function levelTone(level: string): string {
-  if (level === 'safe') return 'good'
-  if (level === 'risk') return 'poor'
-  return 'muted'
+function statusToneOf(status: LeakStatus): string {
+  if (status === 'safe') return 'good'
+  if (status === 'risk') return 'poor'
+  return 'fair'
 }
+
+/** Any risk wins; otherwise an unfinished item leaves the verdict open. */
+const leakVerdict = computed<{ status: LeakStatus; text: string; hint: string } | null>(() => {
+  const checks = leakChecks.value
+  if (!checks.length) return null
+  const risks = checks.filter((check) => check.status === 'risk').length
+  if (risks) {
+    return {
+      status: 'risk',
+      text: tr('{0} 项有风险', { 0: risks }),
+      hint: tr('部分流量可能绕过代理，按下方建议调整设置'),
+    }
+  }
+  if (checks.some((check) => check.status === 'incomplete')) {
+    return { status: 'incomplete', text: tr('检测未完成'), hint: tr('网络异常导致部分项目没有结论，请稍后重新检测') }
+  }
+  return { status: 'safe', text: tr('未发现泄漏'), hint: tr('DNS、IPv6 与 WebRTC 均经过代理出口') }
+})
 
 const platform = computed<PlatformContext>(() => ({
   android: store.isAndroid.value,
@@ -367,36 +397,60 @@ onBeforeUnmount(() => {
         <div v-else-if="leakRunning" class="netcheck-loading muted small">
           <span class="spinner sm" />{{ tr('检测中…') }}
         </div>
-        <ul v-else-if="leak" class="netcheck-list">
-          <li
-            v-for="check in leakChecks"
-            :key="check.id"
-            class="netcheck-row netcheck-leak"
-            :data-check="check.id"
-            :data-level="check.level"
-          >
-            <div class="netcheck-leak-main grow min0">
-              <div class="netcheck-leak-title">
-                <span class="netcheck-name">{{ leakCheckLabel(check.id) }}</span>
-                <span class="netcheck-badge" :class="levelTone(check.level)">{{ leakLevelLabel(check.level) }}</span>
-              </div>
-              <p class="muted small">{{ leakReasonLabel(check.reason) }}</p>
-              <p v-if="check.detail" class="muted small netcheck-detail">{{ leakDetailLabel(check.detail) }}</p>
-              <div v-if="suggestions(check).length" class="netcheck-suggest">
-                <button
-                  v-for="item in suggestions(check)"
-                  :key="item.id"
-                  type="button"
-                  class="btn ghost sm"
-                  :data-suggestion="item.id"
-                  @click="openSuggestion(item)"
-                >
-                  {{ tr('前往「{0}」', { 0: item.title }) }}<Icon name="chevron-right" :size="13" />
-                </button>
-              </div>
+        <template v-else-if="leak && leakVerdict">
+          <div class="leak-verdict" :class="statusToneOf(leakVerdict.status)" :data-status="leakVerdict.status" data-testid="leak-verdict">
+            <span class="leak-verdict-dot" aria-hidden="true" />
+            <div class="grow min0">
+              <div class="leak-verdict-title">{{ leakVerdict.text }}</div>
+              <div class="leak-verdict-hint small">{{ leakVerdict.hint }}</div>
             </div>
-          </li>
-        </ul>
+          </div>
+          <ul class="netcheck-list">
+            <li
+              v-for="check in leakChecks"
+              :key="check.id"
+              class="netcheck-row netcheck-leak"
+              :data-check="check.id"
+              :data-status="check.status"
+            >
+              <div class="netcheck-leak-main grow min0">
+                <div class="netcheck-leak-title">
+                  <span class="netcheck-name">{{ leakCheckLabel(check.id) }}</span>
+                  <span class="netcheck-badge" :class="statusToneOf(check.status)" data-testid="leak-status">
+                    {{ leakStatusLabel(check.status) }}
+                  </span>
+                </div>
+                <p class="netcheck-reason small">{{ leakReasonLabel(check.reason) }}</p>
+                <dl v-if="check.evidence.length" class="leak-evidence" data-testid="leak-evidence">
+                  <div
+                    v-for="(item, index) in check.evidence"
+                    :key="`${item.kind}-${index}`"
+                    class="leak-evidence-row"
+                    :data-kind="item.kind"
+                  >
+                    <dt class="muted">{{ leakEvidenceLabel(item.kind) }}</dt>
+                    <dd class="min0">
+                      <span :class="{ mono: item.kind !== 'fact' }">{{ leakEvidenceValue(item.kind, item.value) }}</span>
+                      <span v-if="item.label" class="muted leak-evidence-extra">{{ item.label }}</span>
+                    </dd>
+                  </div>
+                </dl>
+                <div v-if="suggestions(check).length" class="netcheck-suggest">
+                  <button
+                    v-for="item in suggestions(check)"
+                    :key="item.id"
+                    type="button"
+                    class="btn ghost sm"
+                    :data-suggestion="item.id"
+                    @click="openSuggestion(item)"
+                  >
+                    {{ tr('前往「{0}」', { 0: item.title }) }}<Icon name="chevron-right" :size="13" />
+                  </button>
+                </div>
+              </div>
+            </li>
+          </ul>
+        </template>
       </section>
     </div>
   </Modal>
@@ -488,6 +542,7 @@ onBeforeUnmount(() => {
 }
 .netcheck-leak {
   align-items: flex-start;
+  padding-block: 12px;
 }
 .netcheck-leak-title {
   display: flex;
@@ -495,11 +550,87 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 8px;
 }
-.netcheck-leak-main p {
+.netcheck-reason {
   margin: 4px 0 0;
+  color: var(--text-2, var(--muted));
 }
-.netcheck-detail {
+.leak-verdict {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  background: var(--sunken);
+  color: var(--text);
+}
+.leak-verdict.good {
+  background: var(--good-soft);
+}
+.leak-verdict.fair {
+  background: var(--fair-soft);
+}
+.leak-verdict.poor {
+  background: var(--poor-soft);
+}
+.leak-verdict-dot {
+  flex-shrink: 0;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.leak-verdict.good .leak-verdict-dot {
+  background: var(--good);
+}
+.leak-verdict.fair .leak-verdict-dot {
+  background: var(--fair);
+}
+.leak-verdict.poor .leak-verdict-dot {
+  background: var(--poor);
+}
+.leak-verdict-title {
+  font-weight: 600;
+}
+.leak-verdict.good .leak-verdict-title {
+  color: var(--good-ink);
+}
+.leak-verdict.fair .leak-verdict-title {
+  color: var(--fair-ink);
+}
+.leak-verdict.poor .leak-verdict-title {
+  color: var(--poor-ink);
+}
+.leak-verdict-hint {
+  margin-top: 2px;
+  color: var(--muted);
+}
+.leak-evidence {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  font-size: 12px;
+}
+.leak-evidence-row {
+  display: grid;
+  grid-template-columns: minmax(88px, auto) 1fr;
+  gap: 10px;
+  align-items: baseline;
+}
+.leak-evidence-row dt {
+  white-space: nowrap;
+}
+.leak-evidence-row dd {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
   word-break: break-all;
+}
+.leak-evidence-extra {
+  word-break: normal;
 }
 .netcheck-suggest {
   display: flex;

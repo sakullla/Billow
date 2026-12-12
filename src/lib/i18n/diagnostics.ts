@@ -51,7 +51,7 @@ export function probeReasonLabel(reason: string | null | undefined): string {
   return pick(PROBE_REASON_LABELS, reason, () => '')
 }
 
-// ── Leak test (R2) ──
+// ── Leak test (R2, R7.5) ──
 
 export const LEAK_CHECK_LABELS: Labels = {
   dns: () => tr('DNS 泄漏'),
@@ -59,10 +59,10 @@ export const LEAK_CHECK_LABELS: Labels = {
   webrtc: () => tr('WebRTC 泄漏'),
 }
 
-export const LEAK_LEVEL_LABELS: Labels = {
+export const LEAK_STATUS_LABELS: Labels = {
   safe: () => tr('安全'),
   risk: () => tr('有风险'),
-  unknown: () => tr('无法判断'),
+  incomplete: () => tr('未完成'),
 }
 
 export const LEAK_REASON_LABELS: Labels = {
@@ -75,42 +75,58 @@ export const LEAK_REASON_LABELS: Labels = {
   ipv6_bad_response: () => tr('IPv6 检测响应异常'),
   ipv6_via_exit: () => tr('IPv6 流量经过代理出口'),
   ipv6_bypasses_proxy: () => tr('IPv6 流量绕过了代理'),
-  webrtc_unsupported: () => tr('当前环境不支持 WebRTC 检测'),
+  ipv6_captured: () => tr('设备有原生 IPv6，但 VPN 已接管 IPv6 流量'),
+  ipv6_not_captured: () => tr('设备有原生 IPv6，VPN 没有接管，其他应用的 IPv6 流量会直连'),
   webrtc_no_public_candidate: () => tr('WebRTC 没有暴露公网地址'),
   webrtc_matches_exit: () => tr('WebRTC 地址与代理出口一致'),
   webrtc_exposes_address: () => tr('WebRTC 暴露了出口以外的地址'),
+  webrtc_udp_blocked: () => tr('UDP 不可达，WebRTC 无法暴露真实地址'),
   request_failed: () => tr('检测请求失败'),
   cancelled: () => tr('已取消'),
   timeout: () => tr('请求超时'),
-  app_excluded_from_vpn: () => tr('Billow 自身不经过 VPN，无法实测，已按配置判断'),
-  platform_app_excluded: () => tr('Billow 自身不经过 VPN，无法实测，已按配置判断'),
-  platform_config_only: () => tr('此平台无法实测，已按配置判断'),
 }
 
-export const LEAK_DETAIL_LABELS: Labels = {
-  config_dns_hijack_on: () => tr('配置已开启 DNS 劫持'),
-  config_dns_hijack_off: () => tr('配置没有开启 DNS 劫持'),
-  config_ipv6_routed: () => tr('配置已接管 IPv6 流量'),
-  config_ipv6_not_routed: () => tr('配置没有接管 IPv6，IPv6 流量可能直连'),
+/** What each evidence row is. */
+export const LEAK_EVIDENCE_LABELS: Labels = {
+  exit: () => tr('代理出口'),
+  resolver: () => tr('DNS 解析器'),
+  ipv6_exit: () => tr('代理 IPv6 出口'),
+  ipv6_device: () => tr('本机 IPv6'),
+  stun_mapped: () => tr('STUN 映射地址'),
+  webrtc_candidate: () => tr('WebRTC 候选地址'),
+  fact: () => tr('依据'),
+}
+
+/** Fact codes carried by `fact` evidence rows. */
+export const LEAK_FACT_LABELS: Labels = {
+  vpn_routes_ipv6: () => tr('VPN 已接管 IPv6（::/0）'),
+  vpn_skips_ipv6: () => tr('VPN 没有接管 IPv6（::/0）'),
+  udp_rejected: () => tr('代理拒绝了 UDP 转发'),
+  udp_no_response: () => tr('STUN 服务器没有经 UDP 回应'),
+  system_resolver_checked: () => tr('已同时检测系统解析器（不走代理的应用）'),
 }
 
 export function leakCheckLabel(id: string): string {
   return pick(LEAK_CHECK_LABELS, id, () => id)
 }
 
-export function leakLevelLabel(level: string): string {
-  return pick(LEAK_LEVEL_LABELS, level, () => tr('无法判断'))
+export function leakStatusLabel(status: string): string {
+  return pick(LEAK_STATUS_LABELS, status, () => tr('未完成'))
 }
 
 export function leakReasonLabel(reason: string): string {
   return pick(LEAK_REASON_LABELS, reason, () => '')
 }
 
-/** Config hints are codes; resolver / candidate lists are shown as sent. */
-export function leakDetailLabel(detail: string | null | undefined): string {
-  if (!detail) return ''
-  const label = LEAK_DETAIL_LABELS[detail]
-  return label ? label() : detail
+export function leakEvidenceLabel(kind: string): string {
+  return pick(LEAK_EVIDENCE_LABELS, kind, () => kind)
+}
+
+/** A fact code is translated; an address is shown as sent. */
+export function leakEvidenceValue(kind: string, value: string): string {
+  if (kind !== 'fact') return value
+  const label = LEAK_FACT_LABELS[value]
+  return label ? label() : value
 }
 
 // ── Insecure nodes (R4) ──

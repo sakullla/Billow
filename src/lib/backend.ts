@@ -321,7 +321,11 @@ export interface Backend {
   serviceProbe(node?: string | null, services?: string[] | null): Promise<ServiceProbeResult[]>
   /** Stop the running service or leak check; false when nothing was running. */
   cancelServiceProbe(): Promise<boolean>
-  /** DNS / IPv6 / WebRTC leak test (R2); `null` candidates mean the WebView has no WebRTC. */
+  /**
+   * DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform. Candidates
+   * matter only under the desktop system proxy; `null` means no WebView WebRTC
+   * (the backend then runs a direct STUN Binding).
+   */
   leakTest(webrtcCandidates: string[] | null): Promise<LeakReport>
   /** Optional ASN / type / risk lookup on the exit IP card (R3). */
   setExitIpDetails(enabled: boolean): Promise<AppInfo>

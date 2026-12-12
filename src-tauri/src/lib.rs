@@ -2890,8 +2890,10 @@ fn cancel_service_probe() -> bool {
     }
 }
 
-/// DNS / IPv6 / WebRTC leak test (R2). `webrtc_candidates` are the STUN
-/// addresses the WebView gathered (`None` without `RTCPeerConnection`).
+/// DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform
+/// through the mixed port. `webrtc_candidates` are the STUN addresses the
+/// WebView gathered (`None` without `RTCPeerConnection`); only the desktop
+/// system proxy uses them.
 #[tauri::command]
 async fn leak_test(app: AppHandle, webrtc_candidates: Option<Vec<String>>) -> Result<probe::LeakReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -2903,14 +2905,12 @@ async fn leak_test(app: AppHandle, webrtc_candidates: Option<Vec<String>>) -> Re
             return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
         };
         let proxy_url = format!("http://127.0.0.1:{port}");
+        let socks_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let cancel = begin_probe();
-        let exit = match platform {
-            probe::LeakPlatform::Measurable => query_exit_ip_with_details(&proxy_url, true)
-                .map(|exit| probe::ExitSide::from_exit_ip(&exit))
-                .unwrap_or_default(),
-            probe::LeakPlatform::ConfigOnly { .. } => probe::ExitSide::default(),
-        };
-        let input = probe::LeakTestInput { proxy_url, exit, platform, dns_hijacked, webrtc_candidates };
+        let exit = query_exit_ip_with_details(&proxy_url, true)
+            .map(|exit| probe::ExitSide::from_exit_ip(&exit))
+            .unwrap_or_default();
+        let input = probe::LeakTestInput { proxy_url, socks_addr, exit, platform, dns_hijacked, webrtc_candidates };
         let report = probe::leak_test(&input, &cancel);
         end_probe(&cancel);
         Ok(report)

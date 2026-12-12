@@ -10,9 +10,10 @@ import {
   IP_TYPE_LABELS,
   KILL_SWITCH_REASON_LABELS,
   LEAK_CHECK_LABELS,
-  LEAK_DETAIL_LABELS,
-  LEAK_LEVEL_LABELS,
+  LEAK_EVIDENCE_LABELS,
+  LEAK_FACT_LABELS,
   LEAK_REASON_LABELS,
+  LEAK_STATUS_LABELS,
   PROBE_REASON_LABELS,
   PROBE_STATUS_LABELS,
   probeReasonLabel,
@@ -146,7 +147,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(body().querySelector('[data-testid="network-check-error"]')!.textContent).toContain('允许按节点检测')
   })
 
-  it('runs the leak test, reports unknown WebRTC without RTCPeerConnection and links to the suggested settings', async () => {
+  it('shows the measured verdict, the evidence behind each item and links to the suggested settings', async () => {
     const { backend, store } = await setup()
     const leak = vi.spyOn(backend, 'leakTest')
     store.openNetworkCheck('leak')
@@ -154,14 +155,25 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     await settle(800)
 
     expect(leak).toHaveBeenCalledWith(null)
+    const verdict = body().querySelector('[data-testid="leak-verdict"]')!
+    expect(verdict.getAttribute('data-status')).toBe('risk')
+    expect(verdict.textContent).toContain('2 项有风险')
     const dns = body().querySelector('[data-check="dns"]')!
-    expect(dns.getAttribute('data-level')).toBe('risk')
+    expect(dns.getAttribute('data-status')).toBe('risk')
+    expect(dns.querySelector('[data-testid="leak-status"]')!.textContent).toContain('有风险')
     expect(dns.textContent).toContain('有解析器位于出口之外')
-    expect(dns.textContent).toContain('223.5.5.5')
-    expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-level')).toBe('safe')
+    const resolver = dns.querySelector('[data-kind="resolver"]')!
+    expect(resolver.textContent).toContain('DNS 解析器')
+    expect(resolver.textContent).toContain('223.5.5.5')
+    expect(resolver.textContent).toContain('CN · AS4134 Chinanet')
+    expect(dns.querySelector('[data-kind="exit"]')!.textContent).toContain('203.0.113.42')
+    expect(dns.querySelector('[data-kind="fact"]')!.textContent).toContain('已同时检测系统解析器')
+    expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-status')).toBe('safe')
+    // Without WebView WebRTC the backend measured a direct STUN Binding instead.
     const webrtc = body().querySelector('[data-check="webrtc"]')!
-    expect(webrtc.getAttribute('data-level')).toBe('unknown')
-    expect(webrtc.textContent).toContain('不支持 WebRTC 检测')
+    expect(webrtc.getAttribute('data-status')).toBe('risk')
+    expect(webrtc.querySelector('[data-kind="stun_mapped"]')!.textContent).toContain('58.217.10.3')
+    expect(body().textContent).not.toContain('按配置判断')
 
     const suggestion = dns.querySelector<HTMLButtonElement>('[data-suggestion="tun"]')!
     expect(suggestion.textContent).toContain('启用 TUN')
@@ -197,8 +209,8 @@ describe('NetworkCheckDialog (R1, R2)', () => {
       await settle(800)
       expect(leak).toHaveBeenCalledWith(['198.51.100.7'])
       const webrtc = body().querySelector('[data-check="webrtc"]')!
-      expect(webrtc.getAttribute('data-level')).toBe('risk')
-      expect(webrtc.textContent).toContain('198.51.100.7')
+      expect(webrtc.getAttribute('data-status')).toBe('risk')
+      expect(webrtc.querySelector('[data-kind="webrtc_candidate"]')!.textContent).toContain('198.51.100.7')
       expect(webrtc.querySelector('[data-suggestion="tun-strict-route"]')).not.toBeNull()
     } finally {
       vi.unstubAllGlobals()
@@ -234,18 +246,64 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     }
   })
 
-  it('judges Android from the configuration and only offers settings that exist there', async () => {
-    const { store } = await setup({ platform: 'android' })
+  it('measures Android for real, shows the device IPv6 the VPN skips and only offers settings that exist there', async () => {
+    const { backend, store } = await setup({ platform: 'android' })
+    const leak = vi.spyOn(backend, 'leakTest')
     store.openNetworkCheck('leak')
     open(store)
     await settle(800)
+    // The kernel runs STUN over SOCKS5 here, so the WebView is not asked.
+    expect(leak).toHaveBeenCalledWith(null)
+    expect(body().textContent).not.toContain('按配置判断')
     const dns = body().querySelector('[data-check="dns"]')!
-    expect(dns.getAttribute('data-level')).toBe('unknown')
-    expect(dns.textContent).toContain('已按配置判断')
-    expect(dns.textContent).toContain('配置已开启 DNS 劫持')
+    expect(dns.getAttribute('data-status')).toBe('safe')
+    expect(dns.querySelector('[data-kind="resolver"]')!.textContent).toContain('203.0.113.53')
     const ipv6 = body().querySelector('[data-check="ipv6"]')!
+    expect(ipv6.getAttribute('data-status')).toBe('risk')
+    expect(ipv6.textContent).toContain('VPN 没有接管')
+    expect(ipv6.querySelector('[data-kind="ipv6_device"]')!.textContent).toContain('2408:8207:18a1::42')
     expect(ipv6.querySelector('[data-suggestion="ipv6"]')).not.toBeNull()
     expect(body().querySelector('[data-suggestion="tun"]')).toBeNull()
+    const webrtc = body().querySelector('[data-check="webrtc"]')!
+    expect(webrtc.getAttribute('data-status')).toBe('safe')
+    expect(webrtc.querySelector('[data-kind="stun_mapped"]')!.textContent).toContain('203.0.113.42')
+    expect(body().querySelector('[data-testid="leak-verdict"]')!.textContent).toContain('1 项有风险')
+  })
+
+  it('reports an incomplete verdict when the checks fail on the network', async () => {
+    const { backend, store } = await setup({ os: 'ios' })
+    const incomplete = (id: 'dns' | 'ipv6' | 'webrtc', reason: string) =>
+      ({ id, status: 'incomplete' as const, reason, evidence: [], suggestions: [] })
+    vi.spyOn(backend, 'leakTest').mockResolvedValue({
+      dns: incomplete('dns', 'request_failed'),
+      ipv6: { id: 'ipv6', status: 'safe', reason: 'ipv6_no_egress', evidence: [], suggestions: [] },
+      webrtc: incomplete('webrtc', 'request_failed'),
+    })
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(800)
+    const verdict = body().querySelector('[data-testid="leak-verdict"]')!
+    expect(verdict.getAttribute('data-status')).toBe('incomplete')
+    expect(verdict.textContent).toContain('检测未完成')
+    const dns = body().querySelector('[data-check="dns"]')!
+    expect(dns.getAttribute('data-status')).toBe('incomplete')
+    expect(dns.textContent).toContain('未完成')
+    expect(dns.textContent).toContain('检测请求失败')
+    expect(body().querySelector('[data-testid="network-check-run-leak"]')!.textContent).toContain('重新检测')
+  })
+
+  it('reports a clean verdict when every item leaves through the exit (iOS Packet Tunnel)', async () => {
+    const { backend, store } = await setup({ os: 'ios' })
+    const leak = vi.spyOn(backend, 'leakTest')
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(800)
+    expect(leak).toHaveBeenCalledWith(null)
+    const verdict = body().querySelector('[data-testid="leak-verdict"]')!
+    expect(verdict.getAttribute('data-status')).toBe('safe')
+    expect(verdict.textContent).toContain('未发现泄漏')
+    expect([...body().querySelectorAll('[data-check]')].map((row) => row.getAttribute('data-status'))).toEqual(['safe', 'safe', 'safe'])
+    expect(body().querySelector('[data-suggestion]')).toBeNull()
   })
 
   it('cancels a running check when the dialog closes', async () => {
@@ -266,9 +324,10 @@ describe('diagnostic code labels', () => {
     PROBE_STATUS_LABELS,
     PROBE_REASON_LABELS,
     LEAK_CHECK_LABELS,
-    LEAK_LEVEL_LABELS,
+    LEAK_STATUS_LABELS,
     LEAK_REASON_LABELS,
-    LEAK_DETAIL_LABELS,
+    LEAK_EVIDENCE_LABELS,
+    LEAK_FACT_LABELS,
     INSECURE_REASON_LABELS,
     IP_TYPE_LABELS,
     IP_RISK_LABELS,
@@ -298,8 +357,19 @@ describe('diagnostic code labels', () => {
     for (const code of ['unsupported_region', 'vpn_blocked', 'originals_only', 'blocked', 'timeout', 'cancelled', 'no_response', 'rate_limited', 'no_region', 'unrecognized']) {
       expect(PROBE_REASON_LABELS[code], code).toBeDefined()
     }
-    for (const code of ['dns_hijacked', 'dns_no_resolvers', 'exit_unknown', 'dns_exit_side', 'dns_resolver_outside_exit', 'ipv6_no_egress', 'ipv6_bad_response', 'ipv6_via_exit', 'ipv6_bypasses_proxy', 'webrtc_unsupported', 'webrtc_no_public_candidate', 'webrtc_matches_exit', 'webrtc_exposes_address', 'request_failed', 'cancelled', 'app_excluded_from_vpn', 'platform_config_only', 'platform_app_excluded']) {
+    // Mirrors the reason, evidence and fact codes of src-tauri/src/probe.rs.
+    for (const code of ['dns_hijacked', 'dns_no_resolvers', 'exit_unknown', 'dns_exit_side', 'dns_resolver_outside_exit', 'ipv6_no_egress', 'ipv6_bad_response', 'ipv6_via_exit', 'ipv6_bypasses_proxy', 'ipv6_captured', 'ipv6_not_captured', 'webrtc_no_public_candidate', 'webrtc_matches_exit', 'webrtc_exposes_address', 'webrtc_udp_blocked', 'request_failed', 'cancelled']) {
       expect(LEAK_REASON_LABELS[code], code).toBeDefined()
+    }
+    for (const code of ['app_excluded_from_vpn', 'platform_config_only', 'platform_app_excluded']) {
+      expect(LEAK_REASON_LABELS[code], `${code} is gone with the config-only path`).toBeUndefined()
+    }
+    for (const code of ['safe', 'risk', 'incomplete']) expect(LEAK_STATUS_LABELS[code], code).toBeDefined()
+    for (const code of ['exit', 'resolver', 'ipv6_exit', 'ipv6_device', 'stun_mapped', 'webrtc_candidate', 'fact']) {
+      expect(LEAK_EVIDENCE_LABELS[code], code).toBeDefined()
+    }
+    for (const code of ['vpn_routes_ipv6', 'vpn_skips_ipv6', 'udp_rejected', 'udp_no_response', 'system_resolver_checked']) {
+      expect(LEAK_FACT_LABELS[code], code).toBeDefined()
     }
     for (const code of ['cert_unverified', 'plaintext', 'weak_cipher']) expect(INSECURE_REASON_LABELS[code], code).toBeDefined()
     for (const code of ['*other*', '*unknown*']) expect(INSIGHT_NAME_LABELS[code], code).toBeDefined()

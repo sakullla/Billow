@@ -1666,37 +1666,63 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   }
 
   /** DNS / IPv6 / WebRTC judgement from the demo takeover state (R2). */
+  /**
+   * Mirrors `probe.rs` (R7.5): every platform measures. The desktop system
+   * proxy uses the WebView candidates (or a direct STUN without WebRTC); TUN,
+   * VPN and the Packet Tunnel run STUN through the kernel's SOCKS5 UDP.
+   */
   function demoLeakReport(candidates: string[] | null, cancelled: boolean): LeakReport {
-    const check = (id: LeakCheck['id'], level: LeakCheck['level'], reason: string, extra: Partial<LeakCheck> = {}): LeakCheck =>
-      ({ id, level, reason, detail: null, suggestions: [], ...extra })
+    const check = (id: LeakCheck['id'], status: LeakCheck['status'], reason: string, extra: Partial<LeakCheck> = {}): LeakCheck =>
+      ({ id, status, reason, evidence: [], suggestions: [], ...extra })
     if (cancelled) {
-      return { dns: check('dns', 'unknown', 'cancelled'), ipv6: check('ipv6', 'unknown', 'cancelled'), webrtc: check('webrtc', 'unknown', 'cancelled') }
-    }
-    if (state.platform === 'android') {
-      const reason = 'app_excluded_from_vpn'
-      return {
-        dns: check('dns', 'unknown', reason, { detail: 'config_dns_hijack_on' }),
-        ipv6: state.settings.ipv6
-          ? check('ipv6', 'unknown', reason, { detail: 'config_ipv6_routed' })
-          : check('ipv6', 'unknown', reason, { detail: 'config_ipv6_not_routed', suggestions: ['ipv6'] }),
-        webrtc: check('webrtc', 'unknown', reason),
-      }
+      return { dns: check('dns', 'incomplete', 'cancelled'), ipv6: check('ipv6', 'incomplete', 'cancelled'), webrtc: check('webrtc', 'incomplete', 'cancelled') }
     }
     const exit = '203.0.113.42'
-    const dns = state.tun
-      ? check('dns', 'safe', 'dns_hijacked')
+    const exitRow = { kind: 'exit', value: exit, label: 'JP · AS2516 KDDI' }
+    const android = state.platform === 'android'
+    const tunnel = android || state.platform === 'ios' || demoPlatform === 'ios' || state.packet_tunnel || state.tun
+    const systemProxy = !tunnel
+    const dns = tunnel
+      ? check('dns', 'safe', 'dns_exit_side', {
+        evidence: [{ kind: 'resolver', value: '203.0.113.53', label: 'JP · AS2516 KDDI' }, exitRow],
+      })
       : check('dns', 'risk', 'dns_resolver_outside_exit', {
-        detail: '223.5.5.5 (CN, AS4134 Chinanet)',
+        evidence: [
+          { kind: 'resolver', value: '223.5.5.5', label: 'CN · AS4134 Chinanet' },
+          exitRow,
+          { kind: 'fact', value: 'system_resolver_checked' },
+        ],
         suggestions: ['tun', 'tun-dns-hijack', 'dns-override', 'dns-mode'],
       })
-    const ipv6 = check('ipv6', 'safe', 'ipv6_no_egress')
+    let ipv6: LeakCheck
+    if (android) {
+      const device = { kind: 'ipv6_device', value: '2408:8207:18a1::42' }
+      ipv6 = state.engine === 'rust'
+        ? check('ipv6', 'safe', 'ipv6_captured', { evidence: [device, { kind: 'fact', value: 'vpn_routes_ipv6' }] })
+        : check('ipv6', 'risk', 'ipv6_not_captured', {
+          evidence: [device, { kind: 'fact', value: 'vpn_skips_ipv6' }],
+          suggestions: ['ipv6', 'dns-ipv6', 'tun'],
+        })
+    } else {
+      ipv6 = check('ipv6', 'safe', 'ipv6_no_egress')
+    }
     let webrtc: LeakCheck
-    if (candidates === null) webrtc = check('webrtc', 'unknown', 'webrtc_unsupported')
-    else if (!candidates.length) webrtc = check('webrtc', 'safe', 'webrtc_no_public_candidate')
-    else if (candidates.every((ip) => ip === exit)) webrtc = check('webrtc', 'safe', 'webrtc_matches_exit')
-    else {
+    if (!systemProxy) {
+      webrtc = check('webrtc', 'safe', 'webrtc_matches_exit', { evidence: [{ kind: 'stun_mapped', value: exit }] })
+    } else if (candidates === null) {
+      // No WebView WebRTC: a direct STUN shows what a browser would expose.
       webrtc = check('webrtc', 'risk', 'webrtc_exposes_address', {
-        detail: candidates.filter((ip) => ip !== exit).join(', '),
+        evidence: [{ kind: 'stun_mapped', value: '58.217.10.3' }, exitRow],
+        suggestions: ['tun', 'tun-strict-route'],
+      })
+    } else if (!candidates.length) webrtc = check('webrtc', 'safe', 'webrtc_no_public_candidate')
+    else if (candidates.every((ip) => ip === exit)) {
+      webrtc = check('webrtc', 'safe', 'webrtc_matches_exit', {
+        evidence: candidates.map((value) => ({ kind: 'webrtc_candidate', value })),
+      })
+    } else {
+      webrtc = check('webrtc', 'risk', 'webrtc_exposes_address', {
+        evidence: [...candidates.filter((ip) => ip !== exit).map((value) => ({ kind: 'webrtc_candidate', value })), exitRow],
         suggestions: ['tun', 'tun-strict-route'],
       })
     }

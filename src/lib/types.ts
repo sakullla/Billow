@@ -787,15 +787,28 @@ export function normalizeServiceProbeResults(raw: unknown): ServiceProbeResult[]
   })
 }
 
-export type LeakLevel = 'safe' | 'risk' | 'unknown'
+/** `incomplete` is only a network failure or a cancel (R7.5). */
+export type LeakStatus = 'safe' | 'risk' | 'incomplete'
 export type LeakCheckId = 'dns' | 'ipv6' | 'webrtc'
+
+/**
+ * One fact a conclusion rests on: `kind` is a code (`exit`, `resolver`,
+ * `ipv6_exit`, `ipv6_device`, `stun_mapped`, `webrtc_candidate`, `fact`),
+ * `value` an address or (for `fact`) a fact code, `label` extra context such
+ * as the country and network of a resolver.
+ */
+export interface LeakEvidence {
+  kind: string
+  value: string
+  label?: string
+}
 
 /** One leak item; `suggestions` are settings catalogue ids. */
 export interface LeakCheck {
   id: LeakCheckId
-  level: LeakLevel
+  status: LeakStatus
   reason: string
-  detail: string | null
+  evidence: LeakEvidence[]
   suggestions: string[]
 }
 
@@ -807,12 +820,19 @@ export interface LeakReport {
 
 function normalizeLeakCheck(raw: unknown, id: LeakCheckId): LeakCheck {
   const value = obj(raw)
-  const level = str(value.level)
+  const status = str(value.status)
   return {
     id,
-    level: level === 'safe' || level === 'risk' ? level : 'unknown',
+    status: status === 'safe' || status === 'risk' ? status : 'incomplete',
     reason: str(value.reason) || 'request_failed',
-    detail: optStr(value.detail),
+    evidence: list(value.evidence).flatMap((item) => {
+      const row = obj(item)
+      const kind = str(row.kind)
+      const text = str(row.value)
+      if (!kind || !text) return []
+      const label = optStr(row.label)
+      return [label ? { kind, value: text, label } : { kind, value: text }]
+    }),
     suggestions: strings(value.suggestions).filter(Boolean),
   }
 }
