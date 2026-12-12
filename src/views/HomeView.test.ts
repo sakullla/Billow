@@ -719,11 +719,23 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     await flushPromises()
     expect(store.networkCheck.value?.tab).toBe('services')
 
-    // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead.
+    // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead,
+    // honors >=44pt mobile touch targets, allows full-width wrapping Quick Action titles,
+    // and scopes the telemetry live divider strictly when a preceding node row exists.
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toContain('var(--hero-glow)')
     expect(css).not.toContain('backdrop-filter')
+    expect(css).toMatch(/\.compact \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(css).toMatch(/:root\[data-platform='ios'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(css).toMatch(/:root\[data-platform='android'\] \.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(css).toMatch(/\.compact \.home-tool-title\s*\{[^}]*white-space:\s*normal/s)
+    expect(css).toMatch(/\.home-telemetry > \* \+ \.home-telemetry-live\s*\{[^}]*border-top:/s)
+    expect(css).not.toMatch(/^\.home-telemetry-live\s*\{[^}]*border-top:/ms)
+    expect(connTile.find('.home-tool-top .home-tool-title').exists()).toBe(false)
+    expect(connTile.find('.home-tool-inner > .home-tool-title').exists()).toBe(true)
+    expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
+    expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(true)
   })
 
   it('localizes the 2-tile Quick Action strip cleanly in English across disconnected and connected states', async () => {

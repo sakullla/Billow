@@ -876,60 +876,60 @@ onBeforeUnmount(() => {
                     :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }"
                     @click="toggleSystemProxyTile"
                   >
-                    <span class="home-takeover-icon" :class="{ active: snap.system_proxy }" aria-hidden="true"><Icon name="monitor" :size="15" /></span>
-                    <span class="home-takeover-text">
+                    <div class="home-takeover-head">
+                      <span class="home-takeover-icon" :class="{ active: snap.system_proxy }" aria-hidden="true"><Icon name="monitor" :size="14" /></span>
                       <span class="home-takeover-title">{{ tr('系统代理') }}</span>
-                      <span class="home-takeover-sub">{{ proxySubtitle }}</span>
-                    </span>
-                    <span class="home-takeover-actions" @click.stop>
-                      <button
-                        type="button"
-                        class="icon-btn xs"
-                        :title="tr('系统代理设置')"
-                        :aria-label="tr('系统代理设置')"
-                        data-testid="proxy-settings-link"
-                        @click="store.openSettings('proxy')"
-                      >
-                        <Icon name="sliders" :size="13" />
-                      </button>
-                      <Toggle
-                        :model-value="snap.system_proxy"
-                        :busy="store.busy.proxy"
-                        :label="tr('系统代理')"
-                        data-testid="toggle-proxy"
-                        @update:model-value="store.setSystemProxy"
-                      />
-                    </span>
+                      <span class="home-takeover-actions" @click.stop>
+                        <button
+                          type="button"
+                          class="icon-btn xs"
+                          :title="tr('系统代理设置')"
+                          :aria-label="tr('系统代理设置')"
+                          data-testid="proxy-settings-link"
+                          @click="store.openSettings('proxy')"
+                        >
+                          <Icon name="sliders" :size="13" />
+                        </button>
+                        <Toggle
+                          :model-value="snap.system_proxy"
+                          :busy="store.busy.proxy"
+                          :label="tr('系统代理')"
+                          data-testid="toggle-proxy"
+                          @update:model-value="store.setSystemProxy"
+                        />
+                      </span>
+                    </div>
+                    <span class="home-takeover-sub">{{ proxySubtitle }}</span>
                   </div>
                   <div
                     class="home-takeover-cell"
                     :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }"
                     @click="toggleTunTile"
                   >
-                    <span class="home-takeover-icon" :class="{ active: snap.tun }" aria-hidden="true"><Icon name="shield" :size="15" /></span>
-                    <span class="home-takeover-text">
+                    <div class="home-takeover-head">
+                      <span class="home-takeover-icon" :class="{ active: snap.tun }" aria-hidden="true"><Icon name="shield" :size="14" /></span>
                       <span class="home-takeover-title">{{ tr('TUN 模式') }}</span>
-                      <span class="home-takeover-sub">{{ tunSubtitle }}</span>
-                    </span>
-                    <span class="home-takeover-actions" @click.stop>
-                      <button
-                        type="button"
-                        class="icon-btn xs"
-                        :title="tr('TUN 设置')"
-                        :aria-label="tr('TUN 设置')"
-                        data-testid="tun-settings-link"
-                        @click="store.openSettings('tun')"
-                      >
-                        <Icon name="sliders" :size="13" />
-                      </button>
-                      <Toggle
-                        :model-value="snap.tun"
-                        :busy="store.busy.tun"
-                        :label="tr('TUN 模式')"
-                        data-testid="toggle-tun"
-                        @update:model-value="store.setTun"
-                      />
-                    </span>
+                      <span class="home-takeover-actions" @click.stop>
+                        <button
+                          type="button"
+                          class="icon-btn xs"
+                          :title="tr('TUN 设置')"
+                          :aria-label="tr('TUN 设置')"
+                          data-testid="tun-settings-link"
+                          @click="store.openSettings('tun')"
+                        >
+                          <Icon name="sliders" :size="13" />
+                        </button>
+                        <Toggle
+                          :model-value="snap.tun"
+                          :busy="store.busy.tun"
+                          :label="tr('TUN 模式')"
+                          data-testid="toggle-tun"
+                          @update:model-value="store.setTun"
+                        />
+                      </span>
+                    </div>
+                    <span class="home-takeover-sub">{{ tunSubtitle }}</span>
                   </div>
                 </div>
               </div>
@@ -1021,9 +1021,10 @@ onBeforeUnmount(() => {
                   <span class="home-tool-icon" :class="{ active: snap.connected && snap.connection_total > 0 }" aria-hidden="true">
                     <Icon name="activity" :size="15" />
                   </span>
-                  <span class="home-tool-title">{{ tr('活动连接') }}</span>
                   <span v-if="snap.connected" class="home-tool-metric mono" data-testid="runtime-connections">{{ snap.connection_total }}</span>
+                  <Icon v-else name="chevron-right" :size="14" class="home-chevron" />
                 </span>
+                <span class="home-tool-title">{{ tr('活动连接') }}</span>
                 <span v-if="snap.connected" class="home-tool-sub home-runtime">
                   <span v-if="snap.kernel_memory != null" data-testid="runtime-memory">{{ formatBytes(snap.kernel_memory) }}</span>
                   <span v-if="kernelVersion" data-testid="runtime-kernel">{{ kernelVersion }}</span>
@@ -1043,9 +1044,9 @@ onBeforeUnmount(() => {
                   <span class="home-tool-icon" aria-hidden="true">
                     <Icon name="shield-check" :size="15" />
                   </span>
-                  <span class="home-tool-title">{{ tr('网络检测') }}</span>
                   <Icon name="chevron-right" :size="14" class="home-chevron" />
                 </span>
+                <span class="home-tool-title">{{ tr('网络检测') }}</span>
                 <span class="home-tool-sub">{{ tr('服务可用性') }}</span>
               </span>
             </button>

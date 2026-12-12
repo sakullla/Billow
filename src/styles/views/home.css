@@ -210,9 +210,10 @@
     transform var(--dur-fast) var(--ease);
 }
 .compact .home-power {
-  min-width: 88px;
-  height: 40px;
-  padding: 0 15px;
+  min-width: 92px;
+  min-height: var(--touch-min);
+  height: auto;
+  padding: 0 16px;
 }
 .home-power .connect-glyph {
   display: inline-grid;
@@ -260,12 +261,14 @@
   box-shadow: none;
 }
 :root[data-platform='android'] .home-power {
-  height: 42px;
+  min-height: var(--touch-min);
+  height: var(--touch-min);
   padding: 0 18px;
   border-radius: var(--radius-pill);
 }
 :root[data-platform='ios'] .home-power {
-  height: 40px;
+  min-height: var(--touch-min);
+  height: var(--touch-min);
   border-radius: var(--radius-pill);
   box-shadow: none;
 }
@@ -357,16 +360,15 @@
 }
 .home-takeover-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
 }
 .home-takeover-cell {
   display: flex;
-  align-items: center;
-  gap: 9px;
+  flex-direction: column;
+  gap: 5px;
   min-width: 0;
-  min-height: 46px;
-  padding: 7px 9px;
+  padding: 8px 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--card-border-subtle);
   background: var(--surface);
@@ -383,13 +385,19 @@
 .home-takeover-cell.busy {
   cursor: progress;
 }
+.home-takeover-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
 .home-takeover-icon {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-sm);
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
   background: var(--surface-2);
   color: var(--text-2);
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
@@ -398,14 +406,9 @@
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
-.home-takeover-text {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
 .home-takeover-title {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--text);
   font-size: var(--type-secondary);
@@ -415,10 +418,13 @@
   white-space: nowrap;
 }
 .home-takeover-sub {
+  display: block;
+  width: 100%;
+  min-width: 0;
   overflow: hidden;
   color: var(--text-3);
   font-size: var(--type-caption);
-  line-height: 1.25;
+  line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -426,7 +432,7 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 
 /* ───────────── 2. Unified Node & Live Telemetry Card ───────────── */
@@ -533,9 +539,11 @@
   flex-direction: column;
   gap: 8px;
   padding: 10px 14px 12px;
+}
+.home-telemetry > * + .home-telemetry-live {
   border-top: 1px solid var(--separator);
 }
-:root[data-platform='ios'] .home-telemetry-live {
+:root[data-platform='ios'] .home-telemetry > * + .home-telemetry-live {
   border-top-width: 0.5px;
 }
 .compact .home-telemetry-live {
@@ -640,14 +648,16 @@
 .home-tool-inner {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
   width: 100%;
   min-width: 0;
 }
 .home-tool-top {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  margin-bottom: 3px;
   min-width: 0;
 }
 .home-tool-icon {
@@ -668,7 +678,7 @@
   color: var(--accent-ink);
 }
 .home-tool-title {
-  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   overflow: hidden;
   color: var(--text);
@@ -678,11 +688,19 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.compact .home-tool-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
 .home-tool-metric {
   flex: none;
   color: var(--accent-ink);
-  font-size: var(--type-secondary);
+  font-size: var(--type-title-3);
   font-weight: 700;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
 }
 .home-tool-sub {
