@@ -152,8 +152,9 @@
   font-weight: 600;
 }
 .node-tag.chained {
-  background: var(--fair-soft);
+  background: transparent;
   color: var(--fair-ink);
+  font-weight: 560;
 }
 
 /* ───────────── Profiles Wallet ───────────── */

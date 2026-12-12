@@ -3207,8 +3207,15 @@ textarea.pf-input {
 }
 
 :global(.compact .page.profiles .page-head) {
+  flex-wrap: wrap;
   align-items: flex-start;
   row-gap: 10px;
+}
+
+:global(.compact .page.profiles .page-head > .min0) {
+  flex: 1 1 100%;
+  min-width: 0;
+  max-width: 100%;
 }
 
 :global(.compact .page.profiles .page-head .head-actions) {

@@ -307,4 +307,13 @@ describe('ProxiesView native layout', () => {
       .join('\n')
     expect(shared).not.toMatch(/\.page\.proxies|\.proxies-toolbar|\.group-toggle|\.nodes[\s.:{]/)
   })
+
+  it('keeps desktop auto/smart group cues flush beside ChainPath and strips box fill from chained node metadata', () => {
+    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s*\{[^}]*container-type:\s*inline-size;/)
+    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
+    expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
+  })
 })

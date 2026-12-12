@@ -1,4 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
@@ -226,5 +228,11 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     menuItem('override')!.click()
     await settle(100)
     expect(document.querySelector('[role="dialog"]')?.getAttribute('data-detent')).toBe('tall')
+  })
+
+  it('wraps compact mobile header so the title block and action row align without horizontal overflow', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
+    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*wrap;/)
+    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
   })
 })

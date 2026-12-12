@@ -2914,7 +2914,8 @@ onBeforeUnmount(() => {
   font-size: var(--type-footnote);
   white-space: nowrap;
 }
-.page.proxies .group-now > .icon {
+.page.proxies .group-now > .icon,
+.page.proxies .group-now > .muted {
   flex: none;
   color: var(--text-3);
 }
@@ -2923,13 +2924,10 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* .chain-box is a size container: it needs a real flex basis so @container (max-width: 299px) folds exit-first. */
+/* Compact: .chain-box is the inline-size container so @container (max-width: 299px) folds exit-first. */
 .page.proxies .group-now .chain-box {
   flex: 1 1 0;
   min-width: 0;
-}
-.shell:not(.compact) .page.proxies .group-now .chain-box {
-  text-align: right;
 }
 .page.proxies .group-now .chain-exit {
   color: var(--text);
@@ -2949,9 +2947,18 @@ onBeforeUnmount(() => {
   flex: 0 1 auto;
   max-width: 46%;
 }
+/* Desktop: .group-now owns inline-size containment so right-aligned cues (cpu icon, 最近常用) sit flush beside the node name. */
 .shell:not(.compact) .page.proxies .group-now {
   flex: 1 1 auto;
   justify-content: flex-end;
+  container-type: inline-size;
+}
+.shell:not(.compact) .page.proxies .group-now .chain-box {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  container-type: normal;
 }
 .compact .page.proxies .group-count + .group-health::before {
   content: none;
@@ -3289,7 +3296,9 @@ onBeforeUnmount(() => {
   margin: 0;
 }
 .page.proxies .node-tag.chained {
+  background: transparent;
   color: var(--fair-ink);
+  font-weight: 560;
 }
 .page.proxies .node-via-target {
   margin-left: 5px;
