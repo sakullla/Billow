@@ -71,6 +71,8 @@ import {
   type InsightsView,
   type KillSwitchStatus,
   type LeakReport,
+  type LeakTestItemEvent,
+  type ServiceProbeItemEvent,
   type ServiceProbeResult,
   type VisualRule,
   type VisualRulesPreview,
@@ -562,6 +564,8 @@ export function createStore(backend: Backend) {
   let unlistenSyncState: (() => void) | null = null
   let unlistenShell: (() => void) | null = null
   let unlistenKillSwitch: (() => void) | null = null
+  let unlistenServiceProbeItem: (() => void) | null = null
+  let unlistenLeakTestItem: (() => void) | null = null
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
@@ -1077,8 +1081,15 @@ export function createStore(backend: Backend) {
     return backend.exportTrafficStats(filename, content)
   }
 
-  // ── Network check (R1, R2) ──
+  // ── Network check (R1, R2, R8) ──
   let networkCheckSeq = 0
+  let probeRunSeq = 0
+  let activeServiceProbeRunId: number | null = null
+  let retiredServiceProbeRunId = 0
+  let activeLeakTestRunId: number | null = null
+  let retiredLeakTestRunId = 0
+  const serviceProbeSubscribers = new Set<(event: ServiceProbeItemEvent) => void>()
+  const leakTestSubscribers = new Set<(event: LeakTestItemEvent) => void>()
 
   /**
    * Open the lazily loaded network check dialog. A node or group check passes
@@ -1093,17 +1104,113 @@ export function createStore(backend: Backend) {
     networkCheck.value = null
   }
 
+  /** Monotonic run identifier for correlating progressive network-check events. */
+  function nextProbeRunId(): number {
+    probeRunSeq += 1
+    return probeRunSeq
+  }
+
+  function dispatchServiceProbeItem(event: ServiceProbeItemEvent) {
+    if (event.run_id !== null) {
+      if (event.run_id <= retiredServiceProbeRunId) return
+      if (activeServiceProbeRunId !== null && event.run_id !== activeServiceProbeRunId) return
+    }
+    serviceProbeSubscribers.forEach((handler) => handler(event))
+  }
+
+  function dispatchLeakTestItem(event: LeakTestItemEvent) {
+    if (event.run_id !== null) {
+      if (event.run_id <= retiredLeakTestRunId) return
+      if (activeLeakTestRunId !== null && event.run_id !== activeLeakTestRunId) return
+    }
+    leakTestSubscribers.forEach((handler) => handler(event))
+  }
+
+  function onServiceProbeItem(
+    handler: (event: ServiceProbeItemEvent) => void,
+    expectedRunId?: number | null,
+  ): () => void {
+    const wrapped =
+      expectedRunId == null
+        ? handler
+        : (event: ServiceProbeItemEvent) => {
+            if (event.run_id === expectedRunId) handler(event)
+          }
+    serviceProbeSubscribers.add(wrapped)
+    return () => {
+      serviceProbeSubscribers.delete(wrapped)
+    }
+  }
+
+  function onLeakTestItem(
+    handler: (event: LeakTestItemEvent) => void,
+    expectedRunId?: number | null,
+  ): () => void {
+    const wrapped =
+      expectedRunId == null
+        ? handler
+        : (event: LeakTestItemEvent) => {
+            if (event.run_id === expectedRunId) handler(event)
+          }
+    leakTestSubscribers.add(wrapped)
+    return () => {
+      leakTestSubscribers.delete(wrapped)
+    }
+  }
+
   /** Diagnostics run outside the action queue so they never hold other controls. */
-  function serviceProbe(node?: string | null, services?: string[] | null): Promise<ServiceProbeResult[]> {
-    return backend.serviceProbe(node ?? null, services ?? null)
+  async function serviceProbe(
+    node?: string | null,
+    services?: string[] | null,
+    runId?: number | null,
+  ): Promise<ServiceProbeResult[]> {
+    if (runId != null) {
+      if (activeServiceProbeRunId !== null && activeServiceProbeRunId !== runId) {
+        retiredServiceProbeRunId = Math.max(retiredServiceProbeRunId, activeServiceProbeRunId)
+      }
+      activeServiceProbeRunId = runId
+    }
+    try {
+      return await (runId == null
+        ? backend.serviceProbe(node ?? null, services ?? null)
+        : backend.serviceProbe(node ?? null, services ?? null, runId))
+    } finally {
+      if (runId != null && activeServiceProbeRunId === runId) {
+        retiredServiceProbeRunId = Math.max(retiredServiceProbeRunId, runId)
+        activeServiceProbeRunId = null
+      }
+    }
   }
 
   function cancelServiceProbe(): Promise<boolean> {
+    if (activeServiceProbeRunId !== null) {
+      retiredServiceProbeRunId = Math.max(retiredServiceProbeRunId, activeServiceProbeRunId)
+      activeServiceProbeRunId = null
+    }
+    if (activeLeakTestRunId !== null) {
+      retiredLeakTestRunId = Math.max(retiredLeakTestRunId, activeLeakTestRunId)
+      activeLeakTestRunId = null
+    }
     return backend.cancelServiceProbe().catch(() => false)
   }
 
-  function leakTest(webrtcCandidates: string[] | null): Promise<LeakReport> {
-    return backend.leakTest(webrtcCandidates)
+  async function leakTest(webrtcCandidates: string[] | null, runId?: number | null): Promise<LeakReport> {
+    if (runId != null) {
+      if (activeLeakTestRunId !== null && activeLeakTestRunId !== runId) {
+        retiredLeakTestRunId = Math.max(retiredLeakTestRunId, activeLeakTestRunId)
+      }
+      activeLeakTestRunId = runId
+    }
+    try {
+      return await (runId == null
+        ? backend.leakTest(webrtcCandidates)
+        : backend.leakTest(webrtcCandidates, runId))
+    } finally {
+      if (runId != null && activeLeakTestRunId === runId) {
+        retiredLeakTestRunId = Math.max(retiredLeakTestRunId, runId)
+        activeLeakTestRunId = null
+      }
+    }
   }
 
   /** Store one of the default-off app preferences; a failure only reports the reason. */
@@ -2081,6 +2188,36 @@ export function createStore(backend: Backend) {
       }
     }
     if (!isCurrent(session)) return
+    if (backend.onServiceProbeItem) {
+      try {
+        const release = await backend.onServiceProbeItem((event) => {
+          if (isCurrent(session)) dispatchServiceProbeItem(event)
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenServiceProbeItem = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
+    if (backend.onLeakTestItem) {
+      try {
+        const release = await backend.onLeakTestItem((event) => {
+          if (isCurrent(session)) dispatchLeakTestItem(event)
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenLeakTestItem = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
     if (typeof window !== 'undefined') {
       window.addEventListener('billow-ios-vpn-status', onIosNativeSync)
@@ -2127,6 +2264,16 @@ export function createStore(backend: Backend) {
     unlistenShell = null
     unlistenKillSwitch?.()
     unlistenKillSwitch = null
+    unlistenServiceProbeItem?.()
+    unlistenServiceProbeItem = null
+    unlistenLeakTestItem?.()
+    unlistenLeakTestItem = null
+    serviceProbeSubscribers.clear()
+    leakTestSubscribers.clear()
+    activeServiceProbeRunId = null
+    retiredServiceProbeRunId = 0
+    activeLeakTestRunId = null
+    retiredLeakTestRunId = 0
     networkCheck.value = null
     trafficInsights.value = null
     toastTimers.forEach((timer) => clearTimeout(timer))
@@ -3206,13 +3353,16 @@ export function createStore(backend: Backend) {
     setTrafficRecording,
     clearTrafficHistory,
     exportTrafficStats,
-    /** Network check dialog and its commands (R1, R2). */
+    /** Network check dialog and its commands (R1, R2, R8). */
     networkCheck,
     openNetworkCheck,
     closeNetworkCheck,
+    nextProbeRunId,
     serviceProbe,
     cancelServiceProbe,
+    onServiceProbeItem,
     leakTest,
+    onLeakTestItem,
     /** Default-off preferences (R3, R4, R7). */
     setExitIpDetails,
     setInsecureNodeMarks,

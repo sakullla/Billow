@@ -47,6 +47,8 @@ import {
   type KillSwitchEvent,
   type LeakCheck,
   type LeakReport,
+  type LeakTestItemEvent,
+  type ServiceProbeItemEvent,
   type ServiceProbeResult,
   PROBE_SERVICES,
   type HotkeyAction,
@@ -398,7 +400,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let killSwitchBlocking = Boolean(options.killSwitchBlocking)
   const killSwitchListeners = new Set<(event: KillSwitchEvent) => void>()
   /** Diagnostics in flight (R1, R2); `cancel_service_probe` flips the flag. */
-  let probeCancel: { cancelled: boolean } | null = null
+  let probeCancel: { cancelled: boolean; wake?: () => void } | null = null
+  const serviceProbeListeners = new Set<(event: ServiceProbeItemEvent) => void>()
+  const leakTestListeners = new Set<(event: LeakTestItemEvent) => void>()
   /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
   let insightsCleared = false
   let linuxTunReady = Boolean(options.linuxTunReady)
@@ -1641,6 +1645,36 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
 
   const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
+  function waitCancelable(ms: number, flag: { cancelled: boolean; wake?: () => void }): Promise<void> {
+    if (flag.cancelled || ms <= 0) return Promise.resolve()
+    return new Promise((resolve) => {
+      const finish = () => {
+        if (flag.wake === wake) flag.wake = undefined
+        resolve()
+      }
+      const timer = setTimeout(finish, ms)
+      const wake = () => {
+        clearTimeout(timer)
+        finish()
+      }
+      flag.wake = wake
+    })
+  }
+
+  function demoLeakExitIp(): ExitIpInfo {
+    return {
+      ip: '203.0.113.42',
+      region: latinText('日本'),
+      isp: 'AS2516 KDDI',
+      service: 'ip.sb',
+      time_ms: Date.now(),
+      asn_org: 'AS2516 KDDI',
+      ip_type: 'datacenter',
+      risk: 'low',
+      country_code: 'JP',
+    }
+  }
+
   /** Country code the demo exit reports for a node name (R1, R3). */
   function demoRegionCode(node: string): string {
     const name = delatinName(node)
@@ -1685,6 +1719,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const dns = tunnel
       ? check('dns', 'safe', 'dns_exit_side', {
         evidence: [{ kind: 'resolver', value: '203.0.113.53', label: 'JP · AS2516 KDDI' }, exitRow],
+        elapsed_ms: 164,
       })
       : check('dns', 'risk', 'dns_resolver_outside_exit', {
         evidence: [
@@ -1693,37 +1728,48 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           { kind: 'fact', value: 'system_resolver_checked' },
         ],
         suggestions: ['tun', 'tun-dns-hijack', 'dns-override', 'dns-mode'],
+        elapsed_ms: 164,
       })
     let ipv6: LeakCheck
     if (android) {
       const device = { kind: 'ipv6_device', value: '2408:8207:18a1::42' }
       ipv6 = state.engine === 'rust'
-        ? check('ipv6', 'safe', 'ipv6_captured', { evidence: [device, { kind: 'fact', value: 'vpn_routes_ipv6' }] })
+        ? check('ipv6', 'safe', 'ipv6_captured', {
+          evidence: [device, { kind: 'fact', value: 'vpn_routes_ipv6' }],
+          elapsed_ms: 118,
+        })
         : check('ipv6', 'risk', 'ipv6_not_captured', {
           evidence: [device, { kind: 'fact', value: 'vpn_skips_ipv6' }],
           suggestions: ['ipv6', 'dns-ipv6', 'tun'],
+          elapsed_ms: 118,
         })
     } else {
-      ipv6 = check('ipv6', 'safe', 'ipv6_no_egress')
+      ipv6 = check('ipv6', 'safe', 'ipv6_no_egress', { elapsed_ms: 118 })
     }
     let webrtc: LeakCheck
     if (!systemProxy) {
-      webrtc = check('webrtc', 'safe', 'webrtc_matches_exit', { evidence: [{ kind: 'stun_mapped', value: exit }] })
+      webrtc = check('webrtc', 'safe', 'webrtc_matches_exit', {
+        evidence: [{ kind: 'stun_mapped', value: exit }],
+        elapsed_ms: 142,
+      })
     } else if (candidates === null) {
       // No WebView WebRTC: a direct STUN shows what a browser would expose.
       webrtc = check('webrtc', 'risk', 'webrtc_exposes_address', {
         evidence: [{ kind: 'stun_mapped', value: '58.217.10.3' }, exitRow],
         suggestions: ['tun', 'tun-strict-route'],
+        elapsed_ms: 142,
       })
-    } else if (!candidates.length) webrtc = check('webrtc', 'safe', 'webrtc_no_public_candidate')
+    } else if (!candidates.length) webrtc = check('webrtc', 'safe', 'webrtc_no_public_candidate', { elapsed_ms: 142 })
     else if (candidates.every((ip) => ip === exit)) {
       webrtc = check('webrtc', 'safe', 'webrtc_matches_exit', {
         evidence: candidates.map((value) => ({ kind: 'webrtc_candidate', value })),
+        elapsed_ms: 142,
       })
     } else {
       webrtc = check('webrtc', 'risk', 'webrtc_exposes_address', {
         evidence: [...candidates.filter((ip) => ip !== exit).map((value) => ({ kind: 'webrtc_candidate', value })), exitRow],
         suggestions: ['tun', 'tun-strict-route'],
+        elapsed_ms: 142,
       })
     }
     return { dns, ipv6, webrtc }
@@ -2302,20 +2348,33 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return null
     },
 
-    async serviceProbe(node, services) {
+    async serviceProbe(node, services, runId) {
       if (!state.connected) throw new Error('还没有连接，连接后才能检测')
       if (node && !state.settings.node_probe) {
         throw new Error('按节点检测不可用：请先在设置中开启「允许按节点检测」并重新连接')
       }
       if (probeCancel) throw new Error('已有检测正在进行')
-      const flag = { cancelled: false }
+      const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
       probeCancel = flag
       try {
-        await wait(400)
         const exitNode = node ? delatinName(node) : catalog().find((group) => group.name === '节点选择')?.now ?? ''
         const region = demoRegionCode(exitNode)
         const wanted = services?.length ? PROBE_SERVICES.filter((item) => services.includes(item.id)) : PROBE_SERVICES
-        return wanted.map((service, index) => demoServiceVerdict(service, region, flag.cancelled, 120 + index * 37))
+        const results: ServiceProbeResult[] = []
+        for (const [index, service] of wanted.entries()) {
+          if (!flag.cancelled) {
+            await waitCancelable(index === 0 ? 80 : 35, flag)
+          }
+          const result = demoServiceVerdict(service, region, flag.cancelled, flag.cancelled ? 0 : 120 + index * 37)
+          results.push(result)
+          const event: ServiceProbeItemEvent = {
+            run_id: runId ?? null,
+            node: node ?? null,
+            result,
+          }
+          serviceProbeListeners.forEach((handler) => handler(event))
+        }
+        return results
       } finally {
         if (probeCancel === flag) probeCancel = null
       }
@@ -2323,18 +2382,82 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async cancelServiceProbe() {
       if (!probeCancel) return false
       probeCancel.cancelled = true
+      probeCancel.wake?.()
       return true
     },
-    async leakTest(webrtcCandidates) {
+    async onServiceProbeItem(handler) {
+      serviceProbeListeners.add(handler)
+      return () => serviceProbeListeners.delete(handler)
+    },
+    async leakTest(webrtcCandidates, runId) {
       if (!state.connected) throw new Error('还没有连接，连接后才能检测')
-      const flag = { cancelled: false }
+      if (probeCancel) {
+        probeCancel.cancelled = true
+        probeCancel.wake?.()
+      }
+      const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
       probeCancel = flag
+      const emitLeak = (event: LeakTestItemEvent) => {
+        leakTestListeners.forEach((handler) => handler(event))
+      }
+      const cancelledCheck = (id: LeakCheck['id']): LeakCheck => ({
+        id,
+        status: 'incomplete',
+        reason: 'cancelled',
+        evidence: [],
+        suggestions: [],
+      })
       try {
-        await wait(500)
-        return demoLeakReport(webrtcCandidates, flag.cancelled)
+        const expected = demoLeakReport(webrtcCandidates, false)
+        const resolvedRunId = runId ?? null
+
+        await waitCancelable(80, flag)
+        if (flag.cancelled) {
+          const dns = cancelledCheck('dns')
+          const ipv6 = cancelledCheck('ipv6')
+          const webrtc = cancelledCheck('webrtc')
+          emitLeak({ run_id: resolvedRunId, phase: 'dns', check: dns })
+          emitLeak({ run_id: resolvedRunId, phase: 'ipv6', check: ipv6 })
+          emitLeak({ run_id: resolvedRunId, phase: 'webrtc', check: webrtc })
+          return { dns, ipv6, webrtc }
+        }
+        emitLeak({ run_id: resolvedRunId, phase: 'exit_ip', exit_ip: demoLeakExitIp() })
+
+        await waitCancelable(120, flag)
+        if (flag.cancelled) {
+          const dns = cancelledCheck('dns')
+          const ipv6 = cancelledCheck('ipv6')
+          const webrtc = cancelledCheck('webrtc')
+          emitLeak({ run_id: resolvedRunId, phase: 'dns', check: dns })
+          emitLeak({ run_id: resolvedRunId, phase: 'ipv6', check: ipv6 })
+          emitLeak({ run_id: resolvedRunId, phase: 'webrtc', check: webrtc })
+          return { dns, ipv6, webrtc }
+        }
+        const dns = expected.dns
+        emitLeak({ run_id: resolvedRunId, phase: 'dns', check: dns })
+
+        await waitCancelable(120, flag)
+        if (flag.cancelled) {
+          const ipv6 = cancelledCheck('ipv6')
+          const webrtc = cancelledCheck('webrtc')
+          emitLeak({ run_id: resolvedRunId, phase: 'ipv6', check: ipv6 })
+          emitLeak({ run_id: resolvedRunId, phase: 'webrtc', check: webrtc })
+          return { dns, ipv6, webrtc }
+        }
+        const ipv6 = expected.ipv6
+        emitLeak({ run_id: resolvedRunId, phase: 'ipv6', check: ipv6 })
+
+        await waitCancelable(120, flag)
+        const webrtc = flag.cancelled ? cancelledCheck('webrtc') : expected.webrtc
+        emitLeak({ run_id: resolvedRunId, phase: 'webrtc', check: webrtc })
+        return { dns, ipv6, webrtc }
       } finally {
         if (probeCancel === flag) probeCancel = null
       }
+    },
+    async onLeakTestItem(handler) {
+      leakTestListeners.add(handler)
+      return () => leakTestListeners.delete(handler)
     },
     async setExitIpDetails(enabled) {
       app = { ...app, exit_ip_details: enabled }

@@ -495,6 +495,16 @@ pub struct ServiceProbeResult {
     pub elapsed_ms: u64,
 }
 
+/// Progressive event emitted as each service check completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceProbeItemEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    pub result: ServiceProbeResult,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeTimeouts {
     pub connect: Duration,
@@ -598,6 +608,18 @@ pub fn run_service_probe_with(
     cancel: &AtomicBool,
     timeouts: ProbeTimeouts,
 ) -> Result<Vec<ServiceProbeResult>, String> {
+    run_service_probe_streaming(proxy_url, services, cancel, timeouts, &|_| {})
+}
+
+/// Like [`run_service_probe_with`], invoking `on_item` as soon as each
+/// individual service completes so callers can stream progress in real time.
+pub fn run_service_probe_streaming(
+    proxy_url: &str,
+    services: &[ServiceProbe],
+    cancel: &AtomicBool,
+    timeouts: ProbeTimeouts,
+    on_item: &(dyn Fn(&ServiceProbeResult) + Sync),
+) -> Result<Vec<ServiceProbeResult>, String> {
     let agent = probe_agent(Some(proxy_url), timeouts)?;
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<ServiceProbeResult>>> = Mutex::new(vec![None; services.len()]);
@@ -617,6 +639,7 @@ pub fn run_service_probe_with(
                 } else {
                     probe_one(&agent, service, cancel)
                 };
+                on_item(&result);
                 if let Ok(mut slots) = slots.lock() {
                     slots[index] = Some(result);
                 }
@@ -704,13 +727,15 @@ pub struct LeakCheck {
     pub reason: &'static str,
     pub evidence: Vec<LeakEvidence>,
     pub suggestions: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 impl LeakCheck {
     fn new(id: &'static str, status: LeakStatus, reason: &'static str) -> Self {
-        Self { id, status, reason, evidence: Vec::new(), suggestions: Vec::new() }
+        Self { id, status, reason, evidence: Vec::new(), suggestions: Vec::new(), elapsed_ms: None }
     }
-    fn incomplete(id: &'static str, reason: &'static str) -> Self {
+    pub fn incomplete(id: &'static str, reason: &'static str) -> Self {
         Self::new(id, LeakStatus::Incomplete, reason)
     }
     fn with(mut self, evidence: LeakEvidence) -> Self {
@@ -725,6 +750,31 @@ impl LeakCheck {
         self.suggestions = ids.to_vec();
         self
     }
+    fn with_elapsed(mut self, elapsed_ms: u64) -> Self {
+        self.elapsed_ms = Some(elapsed_ms);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeakTestPhase {
+    ExitIp,
+    Dns,
+    Ipv6,
+    Webrtc,
+}
+
+/// Progressive event emitted as each phase of a leak test finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeakTestItemEvent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    pub phase: LeakTestPhase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<ExitIp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<LeakCheck>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -735,7 +785,7 @@ pub struct LeakReport {
 }
 
 impl LeakReport {
-    fn all(reason: &'static str) -> Self {
+    pub fn all(reason: &'static str) -> Self {
         Self {
             dns: LeakCheck::incomplete("dns", reason),
             ipv6: LeakCheck::incomplete("ipv6", reason),
@@ -1503,7 +1553,23 @@ fn resolve_with_system(hosts: Vec<String>, deadline: Duration) {
 
 /// Run the leak test with the default endpoints and the system resolver.
 pub fn leak_test(input: &LeakTestInput, cancel: &AtomicBool) -> LeakReport {
-    leak_test_with(input, &LeakEndpoints::default(), &|hosts| resolve_with_system(hosts, Duration::from_secs(4)), cancel)
+    leak_test_streaming_default(input, cancel, &|_, _| {})
+}
+
+/// Run the leak test with default endpoints while streaming each completed
+/// phase to `on_phase`.
+pub fn leak_test_streaming_default(
+    input: &LeakTestInput,
+    cancel: &AtomicBool,
+    on_phase: &dyn Fn(LeakTestPhase, &LeakCheck),
+) -> LeakReport {
+    leak_test_streaming(
+        input,
+        &LeakEndpoints::default(),
+        &|hosts| resolve_with_system(hosts, Duration::from_secs(4)),
+        cancel,
+        on_phase,
+    )
 }
 
 /// Request every probe name through the kernel at once; responses are
@@ -1547,60 +1613,97 @@ pub fn leak_test_with(
     resolve: &dyn Fn(Vec<String>),
     cancel: &AtomicBool,
 ) -> LeakReport {
+    leak_test_streaming(input, endpoints, resolve, cancel, &|_, _| {})
+}
+
+/// Like [`leak_test_with`], streaming each completed phase via `on_phase`,
+/// recording per-check `elapsed_ms`, and preserving completed phases if
+/// `cancel` is signalled mid-run.
+pub fn leak_test_streaming(
+    input: &LeakTestInput,
+    endpoints: &LeakEndpoints,
+    resolve: &dyn Fn(Vec<String>),
+    cancel: &AtomicBool,
+    on_phase: &dyn Fn(LeakTestPhase, &LeakCheck),
+) -> LeakReport {
     let cancelled = || cancel.load(Ordering::SeqCst);
     let (Ok(proxied), Ok(direct)) = (
         probe_agent(Some(&input.proxy_url), endpoints.timeouts),
         probe_agent(None, endpoints.timeouts),
     ) else {
-        return LeakReport::all("request_failed");
+        let report = LeakReport::all("request_failed");
+        on_phase(LeakTestPhase::Dns, &report.dns);
+        on_phase(LeakTestPhase::Ipv6, &report.ipv6);
+        on_phase(LeakTestPhase::Webrtc, &report.webrtc);
+        return report;
     };
     if cancelled() {
-        return LeakReport::all(REASON_CANCELLED);
+        let report = LeakReport::all(REASON_CANCELLED);
+        on_phase(LeakTestPhase::Dns, &report.dns);
+        on_phase(LeakTestPhase::Ipv6, &report.ipv6);
+        on_phase(LeakTestPhase::Webrtc, &report.webrtc);
+        return report;
     }
 
+    let dns_started = Instant::now();
     let mut exit = input.exit.clone();
     let base = endpoints.dnsleak_base.trim_end_matches('/');
     let dns = match text_body(&fetch(&proxied, &format!("{base}/id"))) {
         Some(id) if id.bytes().all(|byte| byte.is_ascii_alphanumeric()) => {
-            let name = |n: usize| format!("{n}.{id}.{}", endpoints.dnsleak_domain);
-            let kernel_names: Vec<String> = (1..=DNS_PROXIED_PROBES).map(name).collect();
-            let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
-            let local = std::thread::scope(|scope| {
-                let local = endpoints
-                    .dnsleak_direct_base
-                    .as_deref()
-                    .map(|direct_base| scope.spawn(|| local_network(&direct, direct_base, cancel)));
-                request_through_kernel(&proxied, &kernel_names, cancel);
-                if system && !cancelled() {
-                    resolve((DNS_PROXIED_PROBES + 1..=DNS_PROXIED_PROBES + DNS_SYSTEM_PROBES).map(name).collect());
-                }
-                local.and_then(|handle| handle.join().ok().flatten())
-            });
             if cancelled() {
-                return LeakReport::all(REASON_CANCELLED);
-            }
-            let result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
-            if result.status == 200 {
-                let (resolvers, exits) = dnsleak_from_body(&result.body);
-                for seen in &exits {
-                    exit.add_ip(&seen.ip);
-                }
-                if let Some(seen) = exits.first() {
-                    exit.country_code = exit.country_code.or_else(|| seen.country_code.clone());
-                    exit.network = exit.network.or_else(|| seen.network.clone());
-                }
-                let check = judge_dns(&exit, local.as_ref(), &resolvers, input.dns_hijacked);
-                if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check }
+                LeakCheck::incomplete("dns", REASON_CANCELLED)
             } else {
-                LeakCheck::incomplete("dns", "request_failed")
+                let name = |n: usize| format!("{n}.{id}.{}", endpoints.dnsleak_domain);
+                let kernel_names: Vec<String> = (1..=DNS_PROXIED_PROBES).map(name).collect();
+                let system = matches!(input.platform, LeakPlatform::SystemProxy | LeakPlatform::Tunnel);
+                let local = std::thread::scope(|scope| {
+                    let local = endpoints
+                        .dnsleak_direct_base
+                        .as_deref()
+                        .map(|direct_base| scope.spawn(|| local_network(&direct, direct_base, cancel)));
+                    request_through_kernel(&proxied, &kernel_names, cancel);
+                    if system && !cancelled() {
+                        resolve((DNS_PROXIED_PROBES + 1..=DNS_PROXIED_PROBES + DNS_SYSTEM_PROBES).map(name).collect());
+                    }
+                    local.and_then(|handle| handle.join().ok().flatten())
+                });
+                if cancelled() {
+                    LeakCheck::incomplete("dns", REASON_CANCELLED)
+                } else {
+                    let result = fetch(&proxied, &format!("{base}/dnsleak/test/{id}?json"));
+                    if result.status == 200 {
+                        let (resolvers, exits) = dnsleak_from_body(&result.body);
+                        for seen in &exits {
+                            exit.add_ip(&seen.ip);
+                        }
+                        if let Some(seen) = exits.first() {
+                            exit.country_code = exit.country_code.or_else(|| seen.country_code.clone());
+                            exit.network = exit.network.or_else(|| seen.network.clone());
+                        }
+                        let check = judge_dns(&exit, local.as_ref(), &resolvers, input.dns_hijacked);
+                        if system { check.with(LeakEvidence::new(EVIDENCE_FACT, FACT_SYSTEM_RESOLVER)) } else { check }
+                    } else if cancelled() {
+                        LeakCheck::incomplete("dns", REASON_CANCELLED)
+                    } else {
+                        LeakCheck::incomplete("dns", "request_failed")
+                    }
+                }
             }
         }
+        _ if cancelled() => LeakCheck::incomplete("dns", REASON_CANCELLED),
         _ => LeakCheck::incomplete("dns", "request_failed"),
-    };
+    }
+    .with_elapsed(dns_started.elapsed().as_millis() as u64);
+    on_phase(LeakTestPhase::Dns, &dns);
     if cancelled() {
-        return LeakReport::all(REASON_CANCELLED);
+        let ipv6 = LeakCheck::incomplete("ipv6", REASON_CANCELLED);
+        let webrtc = LeakCheck::incomplete("webrtc", REASON_CANCELLED);
+        on_phase(LeakTestPhase::Ipv6, &ipv6);
+        on_phase(LeakTestPhase::Webrtc, &webrtc);
+        return LeakReport { dns, ipv6, webrtc };
     }
 
+    let ipv6_started = Instant::now();
     // The exit's own IPv6 (if the proxy has one) is an exit address too.
     if let Some(v6) = text_body(&fetch(&proxied, &endpoints.ipv6_url)) {
         if v6.parse::<std::net::Ipv6Addr>().is_ok() {
@@ -1608,11 +1711,17 @@ pub fn leak_test_with(
         }
     }
     if cancelled() {
-        return LeakReport::all(REASON_CANCELLED);
+        let ipv6 = LeakCheck::incomplete("ipv6", REASON_CANCELLED)
+            .with_elapsed(ipv6_started.elapsed().as_millis() as u64);
+        let webrtc = LeakCheck::incomplete("webrtc", REASON_CANCELLED);
+        on_phase(LeakTestPhase::Ipv6, &ipv6);
+        on_phase(LeakTestPhase::Webrtc, &webrtc);
+        return LeakReport { dns, ipv6, webrtc };
     }
     let direct_v6 = fetch(&direct, &endpoints.ipv6_url);
     let ipv6 = match text_body(&direct_v6) {
         Some(address) => judge_ipv6(&exit, &Ipv6Direct::Address(address), input.platform),
+        None if cancelled() => LeakCheck::incomplete("ipv6", REASON_CANCELLED),
         // A transport failure only proves "no IPv6" when the routing table
         // has no public IPv6 source; otherwise it is a network failure
         // (timeout, DNS, endpoint down).
@@ -1620,19 +1729,23 @@ pub fn leak_test_with(
             judge_ipv6(&exit, &Ipv6Direct::Unreachable, input.platform)
         }
         None => LeakCheck::incomplete("ipv6", "request_failed"),
-    };
+    }
+    .with_elapsed(ipv6_started.elapsed().as_millis() as u64);
+    on_phase(LeakTestPhase::Ipv6, &ipv6);
     if cancelled() {
-        return LeakReport::all(REASON_CANCELLED);
+        let webrtc = LeakCheck::incomplete("webrtc", REASON_CANCELLED);
+        on_phase(LeakTestPhase::Webrtc, &webrtc);
+        return LeakReport { dns, ipv6, webrtc };
     }
 
+    let webrtc_started = Instant::now();
     let webrtc = match (input.platform, input.webrtc_candidates.as_deref()) {
         (LeakPlatform::SystemProxy, Some(candidates)) => judge_webrtc_candidates(&exit, candidates),
         (LeakPlatform::SystemProxy, None) => judge_stun(&exit, &stun_direct(&endpoints.stun_servers, endpoints.stun_timeout, cancel)),
         _ => judge_stun(&exit, &stun_via_socks5(input.socks_addr, &endpoints.stun_servers, endpoints.stun_timeout, cancel)),
-    };
-    if cancelled() {
-        return LeakReport::all(REASON_CANCELLED);
     }
+    .with_elapsed(webrtc_started.elapsed().as_millis() as u64);
+    on_phase(LeakTestPhase::Webrtc, &webrtc);
     LeakReport { dns, ipv6, webrtc }
 }
 
@@ -2497,5 +2610,155 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(50));
         assert!(seen.lock().unwrap().is_empty(), "a cancelled run sends nothing");
+    }
+
+    #[test]
+    fn service_probe_streams_items_progressively_and_preserves_order() {
+        let (proxy, _, _) = spawn_proxy(|line| {
+            if line.contains("slow.invalid") {
+                ("200 OK".into(), "ok:US".into(), Duration::from_millis(180))
+            } else {
+                ("200 OK".into(), "ok:JP".into(), Duration::from_millis(10))
+            }
+        });
+        static SLOW: &[&str] = &["http://slow.invalid/a"];
+        static FAST: &[&str] = &["http://fast.invalid/a"];
+        let services = vec![fake_service("slow", SLOW), fake_service("fast", FAST)];
+        let streamed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let results = run_service_probe_streaming(
+            &proxy,
+            &services,
+            &AtomicBool::new(false),
+            ProbeTimeouts::default(),
+            &|item| streamed.lock().unwrap().push(item.id.clone()),
+        )
+        .unwrap();
+        assert_eq!(results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["slow", "fast"]);
+        assert_eq!(*streamed.lock().unwrap(), vec!["fast".to_string(), "slow".to_string()]);
+    }
+
+    #[test]
+    fn leak_test_records_elapsed_ms_and_streams_each_phase_in_order() {
+        let (proxy, _) = spawn_dnsleak(RESOLVERS_EXIT);
+        let direct_url = spawn_direct(Some("2408:8000::1"));
+        let (socks, _) = spawn_socks(SocksMode::Relay);
+        let stun = spawn_stun("198.51.100.7:40000");
+        let phases: Mutex<Vec<(LeakTestPhase, LeakStatus, Option<u64>)>> = Mutex::new(Vec::new());
+        let report = leak_test_streaming(
+            &input(proxy, socks, LeakPlatform::Tunnel),
+            &endpoints(direct_url, vec![stun]),
+            &|_| {},
+            &AtomicBool::new(false),
+            &|phase, check| phases.lock().unwrap().push((phase, check.status, check.elapsed_ms)),
+        );
+        assert!(report.dns.elapsed_ms.is_some());
+        assert!(report.ipv6.elapsed_ms.is_some());
+        assert!(report.webrtc.elapsed_ms.is_some());
+        let seen = phases.into_inner().unwrap();
+        assert_eq!(
+            seen.iter().map(|(phase, status, _)| (*phase, *status)).collect::<Vec<_>>(),
+            vec![
+                (LeakTestPhase::Dns, LeakStatus::Safe),
+                (LeakTestPhase::Ipv6, LeakStatus::Risk),
+                (LeakTestPhase::Webrtc, LeakStatus::Safe),
+            ]
+        );
+        assert!(seen.iter().all(|(_, _, elapsed)| elapsed.is_some()));
+    }
+
+    #[test]
+    fn leak_test_cancel_mid_run_preserves_completed_phases() {
+        // Cancel right after DNS finishes: DNS stays intact while IPv6 and WebRTC are marked cancelled.
+        let (proxy, _) = spawn_dnsleak(RESOLVERS_EXIT);
+        let direct_url = spawn_direct(Some("2408:8000::1"));
+        let (socks, targets) = spawn_socks(SocksMode::Relay);
+        let stun = spawn_stun("198.51.100.7:40000");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_dns = cancel.clone();
+        let phases: Mutex<Vec<(LeakTestPhase, LeakStatus, &'static str)>> = Mutex::new(Vec::new());
+        let report = leak_test_streaming(
+            &input(proxy.clone(), socks, LeakPlatform::Tunnel),
+            &endpoints(direct_url.clone(), vec![stun.clone()]),
+            &|_| {},
+            &cancel,
+            &|phase, check| {
+                phases.lock().unwrap().push((phase, check.status, check.reason));
+                if phase == LeakTestPhase::Dns {
+                    cancel_on_dns.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"));
+        assert!(report.dns.elapsed_ms.is_some());
+        assert_eq!((report.ipv6.status, report.ipv6.reason), (LeakStatus::Incomplete, REASON_CANCELLED));
+        assert_eq!((report.webrtc.status, report.webrtc.reason), (LeakStatus::Incomplete, REASON_CANCELLED));
+        assert!(targets.lock().unwrap().is_empty(), "cancelled before WebRTC: STUN not sent");
+        assert_eq!(
+            *phases.lock().unwrap(),
+            vec![
+                (LeakTestPhase::Dns, LeakStatus::Safe, "dns_exit_side"),
+                (LeakTestPhase::Ipv6, LeakStatus::Incomplete, REASON_CANCELLED),
+                (LeakTestPhase::Webrtc, LeakStatus::Incomplete, REASON_CANCELLED),
+            ]
+        );
+
+        // Cancel right after IPv6 finishes: DNS and IPv6 stay intact while only WebRTC is cancelled.
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel_on_ipv6 = cancel2.clone();
+        let report2 = leak_test_streaming(
+            &input(proxy, socks, LeakPlatform::Tunnel),
+            &endpoints(direct_url, vec![stun]),
+            &|_| {},
+            &cancel2,
+            &|phase, _| {
+                if phase == LeakTestPhase::Ipv6 {
+                    cancel_on_ipv6.store(true, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!((report2.dns.status, report2.dns.reason), (LeakStatus::Safe, "dns_exit_side"));
+        assert_eq!((report2.ipv6.status, report2.ipv6.reason), (LeakStatus::Risk, "ipv6_bypasses_proxy"));
+        assert!(report2.ipv6.elapsed_ms.is_some());
+        assert_eq!((report2.webrtc.status, report2.webrtc.reason), (LeakStatus::Incomplete, REASON_CANCELLED));
+    }
+
+    #[test]
+    fn streaming_events_serialize_with_optional_run_id_and_elapsed_ms() {
+        let probe_ev = ServiceProbeItemEvent {
+            run_id: Some(7),
+            node: Some("JP 01".into()),
+            result: ServiceProbeResult {
+                id: "chatgpt".into(),
+                name: "ChatGPT".into(),
+                verdict: ProbeVerdict::available(Some("JP".into())),
+                elapsed_ms: 145,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&probe_ev).unwrap(),
+            serde_json::json!({
+                "run_id": 7,
+                "node": "JP 01",
+                "result": {
+                    "id": "chatgpt",
+                    "name": "ChatGPT",
+                    "status": "available",
+                    "region": "JP",
+                    "elapsed_ms": 145
+                }
+            })
+        );
+        let check = judge_stun(&exit_sg(), &StunOutcome::Mapped("198.51.100.7:1".parse().unwrap())).with_elapsed(88);
+        let leak_ev = LeakTestItemEvent {
+            run_id: Some(9),
+            phase: LeakTestPhase::Webrtc,
+            exit_ip: None,
+            check: Some(check),
+        };
+        let value = serde_json::to_value(&leak_ev).unwrap();
+        assert_eq!(value["run_id"], 9);
+        assert_eq!(value["phase"], "webrtc");
+        assert!(value.get("exit_ip").is_none());
+        assert_eq!(value["check"]["elapsed_ms"], 88);
     }
 }

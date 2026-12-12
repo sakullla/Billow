@@ -2773,6 +2773,30 @@ fn query_exit_ip_with_details(proxy: &str, details: bool) -> Result<diagnostics:
     Ok(exit)
 }
 
+/// Same as [`query_exit_ip_with_details`], checking `cancel` before and between
+/// requests so cancelling a leak test stops exit-IP lookup as early as possible.
+fn query_exit_ip_with_details_cancelable(
+    proxy: &str,
+    details: bool,
+    cancel: &AtomicBool,
+) -> Option<diagnostics::ExitIp> {
+    if cancel.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut exit = diagnostics::query_exit_ip(proxy, std::time::Duration::from_secs(8)).ok()?;
+    if cancel.load(Ordering::SeqCst) {
+        return None;
+    }
+    if details {
+        let extra = diagnostics::query_exit_ip_details(proxy, std::time::Duration::from_millis(2500), &exit.ip);
+        diagnostics::apply_exit_ip_details(&mut exit, extra);
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(exit)
+}
+
 // ---------------------------------------------------------------------------
 // Network checks (R1, R2): service availability and leak tests. Every check
 // runs on a worker thread without the profile lock, never starts the kernel
@@ -2821,19 +2845,38 @@ fn node_service_probe_with(
     services: &[probe::ServiceProbe],
     cancel: &AtomicBool,
 ) -> Result<Vec<probe::ServiceProbeResult>, String> {
+    node_service_probe_streaming(lock, endpoint, probe_port, node, services, cancel, &|_| {})
+}
+
+fn node_service_probe_streaming(
+    lock: &Mutex<()>,
+    endpoint: &nodes::ControllerEndpoint,
+    probe_port: u16,
+    node: &str,
+    services: &[probe::ServiceProbe],
+    cancel: &AtomicBool,
+    on_item: &(dyn Fn(&probe::ServiceProbeResult) + Sync),
+) -> Result<Vec<probe::ServiceProbeResult>, String> {
     let _guard = match lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return Err(i18n::tr(i18n::Key::NodeProbeBusy).to_string()),
     };
     nodes::put_selection(endpoint, nodes::PROBE_GROUP, node)?;
-    probe::run_service_probe(&format!("http://127.0.0.1:{probe_port}"), services, cancel)
+    probe::run_service_probe_streaming(
+        &format!("http://127.0.0.1:{probe_port}"),
+        services,
+        cancel,
+        probe::ProbeTimeouts::default(),
+        on_item,
+    )
 }
 
 fn service_probe_inner(
     app: &AppHandle,
     node: Option<String>,
     services: Option<Vec<String>>,
+    run_id: Option<u64>,
 ) -> Result<Vec<probe::ServiceProbeResult>, String> {
     let services = probe::services_by_ids(&services.unwrap_or_default());
     let target = with_profile(app, |session| {
@@ -2856,9 +2899,28 @@ fn service_probe_inner(
         }
     })?;
     let cancel = begin_probe();
+    let emit_node = node.clone();
+    let on_item = |result: &probe::ServiceProbeResult| {
+        let _ = app.emit(
+            "service-probe-item",
+            probe::ServiceProbeItemEvent {
+                run_id,
+                node: emit_node.clone(),
+                result: result.clone(),
+            },
+        );
+    };
     let result = match (target, node.as_deref()) {
-        ((Some(endpoint), port), Some(node)) => node_service_probe(&endpoint, port, node, &services, &cancel),
-        ((_, port), _) => probe::run_service_probe(&format!("http://127.0.0.1:{port}"), &services, &cancel),
+        ((Some(endpoint), port), Some(node)) => {
+            node_service_probe_streaming(&NODE_PROBE_LOCK, &endpoint, port, node, &services, &cancel, &on_item)
+        }
+        ((_, port), _) => probe::run_service_probe_streaming(
+            &format!("http://127.0.0.1:{port}"),
+            &services,
+            &cancel,
+            probe::ProbeTimeouts::default(),
+            &on_item,
+        ),
     };
     end_probe(&cancel);
     result
@@ -2872,8 +2934,9 @@ async fn service_probe(
     app: AppHandle,
     node: Option<String>,
     services: Option<Vec<String>>,
+    run_id: Option<u64>,
 ) -> Result<Vec<probe::ServiceProbeResult>, String> {
-    tauri::async_runtime::spawn_blocking(move || service_probe_inner(&app, node, services))
+    tauri::async_runtime::spawn_blocking(move || service_probe_inner(&app, node, services, run_id))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -2890,12 +2953,65 @@ fn cancel_service_probe() -> bool {
     }
 }
 
+fn leak_test_with_runner<FExit, FRun, FEmit>(
+    proxy_url: String,
+    socks_addr: std::net::SocketAddr,
+    platform: probe::LeakPlatform,
+    dns_hijacked: bool,
+    webrtc_candidates: Option<Vec<String>>,
+    run_id: Option<u64>,
+    cancel: &AtomicBool,
+    lookup_exit_ip: FExit,
+    run_leak: FRun,
+    emit_event: FEmit,
+) -> probe::LeakReport
+where
+    FExit: FnOnce(&str, &AtomicBool) -> Option<diagnostics::ExitIp>,
+    FRun: FnOnce(&probe::LeakTestInput, &AtomicBool, &dyn Fn(probe::LeakTestPhase, &probe::LeakCheck)) -> probe::LeakReport,
+    FEmit: Fn(probe::LeakTestItemEvent),
+{
+    let emit_cancelled = |emit: &FEmit| -> probe::LeakReport {
+        let report = probe::LeakReport::all(probe::REASON_CANCELLED);
+        emit(probe::LeakTestItemEvent { run_id, phase: probe::LeakTestPhase::Dns, exit_ip: None, check: Some(report.dns.clone()) });
+        emit(probe::LeakTestItemEvent { run_id, phase: probe::LeakTestPhase::Ipv6, exit_ip: None, check: Some(report.ipv6.clone()) });
+        emit(probe::LeakTestItemEvent { run_id, phase: probe::LeakTestPhase::Webrtc, exit_ip: None, check: Some(report.webrtc.clone()) });
+        report
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return emit_cancelled(&emit_event);
+    }
+    let exit_ip = lookup_exit_ip(&proxy_url, cancel);
+    if cancel.load(Ordering::SeqCst) {
+        return emit_cancelled(&emit_event);
+    }
+    let exit = exit_ip.as_ref().map(probe::ExitSide::from_exit_ip).unwrap_or_default();
+    emit_event(probe::LeakTestItemEvent {
+        run_id,
+        phase: probe::LeakTestPhase::ExitIp,
+        exit_ip,
+        check: None,
+    });
+    let input = probe::LeakTestInput { proxy_url, socks_addr, exit, platform, dns_hijacked, webrtc_candidates };
+    run_leak(&input, cancel, &|phase, check| {
+        emit_event(probe::LeakTestItemEvent {
+            run_id,
+            phase,
+            exit_ip: None,
+            check: Some(check.clone()),
+        });
+    })
+}
+
 /// DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform
 /// through the mixed port. `webrtc_candidates` are the STUN addresses the
 /// WebView gathered (`None` without `RTCPeerConnection`); only the desktop
 /// system proxy uses them.
 #[tauri::command]
-async fn leak_test(app: AppHandle, webrtc_candidates: Option<Vec<String>>) -> Result<probe::LeakReport, String> {
+async fn leak_test(
+    app: AppHandle,
+    webrtc_candidates: Option<Vec<String>>,
+    run_id: Option<u64>,
+) -> Result<probe::LeakReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (port, platform, dns_hijacked) = with_profile(&app, |session| {
             let book = &session.book;
@@ -2907,11 +3023,20 @@ async fn leak_test(app: AppHandle, webrtc_candidates: Option<Vec<String>>) -> Re
         let proxy_url = format!("http://127.0.0.1:{port}");
         let socks_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let cancel = begin_probe();
-        let exit = query_exit_ip_with_details(&proxy_url, true)
-            .map(|exit| probe::ExitSide::from_exit_ip(&exit))
-            .unwrap_or_default();
-        let input = probe::LeakTestInput { proxy_url, socks_addr, exit, platform, dns_hijacked, webrtc_candidates };
-        let report = probe::leak_test(&input, &cancel);
+        let report = leak_test_with_runner(
+            proxy_url,
+            socks_addr,
+            platform,
+            dns_hijacked,
+            webrtc_candidates,
+            run_id,
+            &cancel,
+            |proxy, cancel| query_exit_ip_with_details_cancelable(proxy, true, cancel),
+            probe::leak_test_streaming_default,
+            |event| {
+                let _ = app.emit("leak-test-item", event);
+            },
+        );
         end_probe(&cancel);
         Ok(report)
     })
@@ -9499,6 +9624,119 @@ rules:
         end_probe(&second);
         assert!(!cancel_service_probe(), "nothing left to cancel");
         end_probe(&first);
+    }
+
+    #[test]
+    fn node_service_probe_streams_items_with_hidden_probe_group() {
+        let (port, _seen) = recording_server();
+        let endpoint = nodes::ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let services = probe::services_by_ids(&["chatgpt".to_string(), "steam".to_string()]);
+        let cancel = AtomicBool::new(false);
+        let lock = Mutex::new(());
+        let streamed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let results = node_service_probe_streaming(&lock, &endpoint, port, "JP 01", &services, &cancel, &|item| {
+            streamed.lock().unwrap().push(item.id.clone());
+        })
+        .unwrap();
+        assert_eq!(results.len(), 2);
+        let mut ids = streamed.into_inner().unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["chatgpt".to_string(), "steam".to_string()]);
+    }
+
+    #[test]
+    fn leak_test_observes_cancel_before_and_after_exit_ip_lookup() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7890));
+        // Pre-cancelled: neither exit IP lookup nor leak checks run.
+        let pre_cancel = AtomicBool::new(true);
+        let events: Mutex<Vec<probe::LeakTestItemEvent>> = Mutex::new(Vec::new());
+        let report = leak_test_with_runner(
+            "http://127.0.0.1:7890".into(),
+            addr,
+            probe::LeakPlatform::Tunnel,
+            false,
+            None,
+            Some(11),
+            &pre_cancel,
+            |_, _| panic!("exit IP lookup must not run when already cancelled"),
+            |_, _, _| panic!("leak checks must not run when already cancelled"),
+            |ev| events.lock().unwrap().push(ev),
+        );
+        assert_eq!(report.dns.reason, probe::REASON_CANCELLED);
+        assert_eq!(report.ipv6.reason, probe::REASON_CANCELLED);
+        assert_eq!(report.webrtc.reason, probe::REASON_CANCELLED);
+        let seen = events.into_inner().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.iter().all(|ev| ev.run_id == Some(11)));
+
+        // Cancelled during exit-IP lookup: skips DNS/IPv6/WebRTC and emits cancelled checks.
+        let mid_cancel = AtomicBool::new(false);
+        let events2: Mutex<Vec<probe::LeakTestItemEvent>> = Mutex::new(Vec::new());
+        let report2 = leak_test_with_runner(
+            "http://127.0.0.1:7890".into(),
+            addr,
+            probe::LeakPlatform::Tunnel,
+            false,
+            None,
+            Some(12),
+            &mid_cancel,
+            |_, flag| {
+                flag.store(true, Ordering::SeqCst);
+                None
+            },
+            |_, _, _| panic!("leak checks must not run if cancelled during exit-IP lookup"),
+            |ev| events2.lock().unwrap().push(ev),
+        );
+        assert_eq!(report2.dns.reason, probe::REASON_CANCELLED);
+        assert_eq!(report2.ipv6.reason, probe::REASON_CANCELLED);
+        assert_eq!(report2.webrtc.reason, probe::REASON_CANCELLED);
+        assert!(events2.into_inner().unwrap().iter().all(|ev| ev.phase != probe::LeakTestPhase::ExitIp));
+
+        // Normal flow: emits exit_ip phase first with run_id, then streams each check phase.
+        let ok_cancel = AtomicBool::new(false);
+        let events3: Mutex<Vec<probe::LeakTestItemEvent>> = Mutex::new(Vec::new());
+        let sample_exit = diagnostics::ExitIp {
+            ip: "203.0.113.42".into(),
+            region: "JP".into(),
+            isp: "KDDI".into(),
+            service: "ip.sb".into(),
+            time_ms: 1000,
+            country_code: Some("JP".into()),
+            ..Default::default()
+        };
+        let _report3 = leak_test_with_runner(
+            "http://127.0.0.1:7890".into(),
+            addr,
+            probe::LeakPlatform::Tunnel,
+            true,
+            None,
+            Some(13),
+            &ok_cancel,
+            |_, _| Some(sample_exit.clone()),
+            |input, _, on_phase| {
+                assert_eq!(input.exit.ips, vec!["203.0.113.42".to_string()]);
+                let dns = probe::LeakCheck::incomplete("dns", "request_failed");
+                on_phase(probe::LeakTestPhase::Dns, &dns);
+                let ipv6 = probe::LeakCheck::incomplete("ipv6", "request_failed");
+                on_phase(probe::LeakTestPhase::Ipv6, &ipv6);
+                let webrtc = probe::LeakCheck::incomplete("webrtc", "request_failed");
+                on_phase(probe::LeakTestPhase::Webrtc, &webrtc);
+                probe::LeakReport { dns, ipv6, webrtc }
+            },
+            |ev| events3.lock().unwrap().push(ev),
+        );
+        let seen3 = events3.into_inner().unwrap();
+        assert_eq!(
+            seen3.iter().map(|ev| ev.phase).collect::<Vec<_>>(),
+            vec![
+                probe::LeakTestPhase::ExitIp,
+                probe::LeakTestPhase::Dns,
+                probe::LeakTestPhase::Ipv6,
+                probe::LeakTestPhase::Webrtc,
+            ]
+        );
+        assert_eq!(seen3[0].run_id, Some(13));
+        assert_eq!(seen3[0].exit_ip, Some(sample_exit));
     }
 
     #[test]

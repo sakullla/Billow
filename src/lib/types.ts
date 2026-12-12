@@ -745,17 +745,19 @@ const EXIT_IP_RISKS = ['low', 'medium', 'high']
 
 // ── Network diagnostics (R1, R2) ──
 
+export type ProbeCategory = 'ai' | 'streaming' | 'gaming'
+
 /** Built-in service ids, in the order the backend checks them. */
 export const PROBE_SERVICES = [
-  { id: 'chatgpt', name: 'ChatGPT' },
-  { id: 'claude', name: 'Claude' },
-  { id: 'gemini', name: 'Gemini' },
-  { id: 'netflix', name: 'Netflix' },
-  { id: 'youtube_premium', name: 'YouTube Premium' },
-  { id: 'disney_plus', name: 'Disney+' },
-  { id: 'spotify', name: 'Spotify' },
-  { id: 'tiktok', name: 'TikTok' },
-  { id: 'steam', name: 'Steam' },
+  { id: 'chatgpt', name: 'ChatGPT', category: 'ai' as ProbeCategory },
+  { id: 'claude', name: 'Claude', category: 'ai' as ProbeCategory },
+  { id: 'gemini', name: 'Gemini', category: 'ai' as ProbeCategory },
+  { id: 'netflix', name: 'Netflix', category: 'streaming' as ProbeCategory },
+  { id: 'youtube_premium', name: 'YouTube Premium', category: 'streaming' as ProbeCategory },
+  { id: 'disney_plus', name: 'Disney+', category: 'streaming' as ProbeCategory },
+  { id: 'spotify', name: 'Spotify', category: 'streaming' as ProbeCategory },
+  { id: 'tiktok', name: 'TikTok', category: 'streaming' as ProbeCategory },
+  { id: 'steam', name: 'Steam', category: 'gaming' as ProbeCategory },
 ] as const
 
 export type ProbeStatus = 'available' | 'restricted' | 'unavailable' | 'failed'
@@ -770,26 +772,51 @@ export interface ServiceProbeResult {
   elapsed_ms: number
 }
 
+export function normalizeServiceProbeResult(raw: unknown): ServiceProbeResult | null {
+  const row = obj(raw)
+  const id = str(row.id)
+  if (!id) return null
+  const status = str(row.status)
+  return {
+    id,
+    name: str(row.name) || id,
+    status: status === 'available' || status === 'restricted' || status === 'unavailable' ? status : 'failed',
+    region: optStr(row.region),
+    reason: optStr(row.reason),
+    elapsed_ms: num(row.elapsed_ms) ?? 0,
+  }
+}
+
 export function normalizeServiceProbeResults(raw: unknown): ServiceProbeResult[] {
   return list(raw).flatMap((item) => {
-    const row = obj(item)
-    const id = str(row.id)
-    if (!id) return []
-    const status = str(row.status)
-    return [{
-      id,
-      name: str(row.name) || id,
-      status: status === 'available' || status === 'restricted' || status === 'unavailable' ? status : 'failed',
-      region: optStr(row.region),
-      reason: optStr(row.reason),
-      elapsed_ms: num(row.elapsed_ms) ?? 0,
-    } satisfies ServiceProbeResult]
+    const normalized = normalizeServiceProbeResult(item)
+    return normalized ? [normalized] : []
   })
+}
+
+/** Progressive `service-probe-item` event emitted as each service finishes. */
+export interface ServiceProbeItemEvent {
+  run_id: number | null
+  node: string | null
+  result: ServiceProbeResult
+}
+
+export function normalizeServiceProbeItemEvent(raw: unknown): ServiceProbeItemEvent | null {
+  const value = obj(raw)
+  const result = normalizeServiceProbeResult(value.result)
+  if (!result) return null
+  const runId = num(value.run_id)
+  return {
+    run_id: runId !== null ? Math.trunc(runId) : null,
+    node: optStr(value.node),
+    result,
+  }
 }
 
 /** `incomplete` is only a network failure or a cancel (R7.5). */
 export type LeakStatus = 'safe' | 'risk' | 'incomplete'
 export type LeakCheckId = 'dns' | 'ipv6' | 'webrtc'
+export type LeakTestPhase = 'exit_ip' | LeakCheckId
 
 /**
  * One fact a conclusion rests on: `kind` is a code (`exit`, `resolver`,
@@ -810,6 +837,8 @@ export interface LeakCheck {
   reason: string
   evidence: LeakEvidence[]
   suggestions: string[]
+  /** Duration of this check in milliseconds; omitted when skipped or from older hosts. */
+  elapsed_ms?: number | null
 }
 
 export interface LeakReport {
@@ -818,9 +847,18 @@ export interface LeakReport {
   webrtc: LeakCheck
 }
 
-function normalizeLeakCheck(raw: unknown, id: LeakCheckId): LeakCheck {
+/** Progressive `leak-test-item` event emitted as each leak-test phase completes. */
+export interface LeakTestItemEvent {
+  run_id: number | null
+  phase: LeakTestPhase
+  exit_ip?: ExitIpInfo | null
+  check?: LeakCheck | null
+}
+
+export function normalizeLeakCheck(raw: unknown, id: LeakCheckId): LeakCheck {
   const value = obj(raw)
   const status = str(value.status)
+  const elapsed = num(value.elapsed_ms)
   return {
     id,
     status: status === 'safe' || status === 'risk' ? status : 'incomplete',
@@ -834,6 +872,7 @@ function normalizeLeakCheck(raw: unknown, id: LeakCheckId): LeakCheck {
       return [label ? { kind, value: text, label } : { kind, value: text }]
     }),
     suggestions: strings(value.suggestions).filter(Boolean),
+    ...(elapsed !== null && { elapsed_ms: Math.trunc(elapsed) }),
   }
 }
 
@@ -844,6 +883,23 @@ export function normalizeLeakReport(raw: unknown): LeakReport {
     ipv6: normalizeLeakCheck(value.ipv6, 'ipv6'),
     webrtc: normalizeLeakCheck(value.webrtc, 'webrtc'),
   }
+}
+
+export function normalizeLeakTestItemEvent(raw: unknown): LeakTestItemEvent | null {
+  const value = obj(raw)
+  const phase = str(value.phase)
+  if (phase !== 'exit_ip' && phase !== 'dns' && phase !== 'ipv6' && phase !== 'webrtc') return null
+  const runId = num(value.run_id)
+  const base: LeakTestItemEvent = {
+    run_id: runId !== null ? Math.trunc(runId) : null,
+    phase,
+  }
+  if (phase === 'exit_ip') {
+    base.exit_ip = value.exit_ip != null ? normalizeExitIp(value.exit_ip) : null
+  } else if (value.check != null) {
+    base.check = normalizeLeakCheck(value.check, phase)
+  }
+  return base
 }
 
 // ── Traffic insights (R7) ──

@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CUSTOM_PROFILE_ID,
   HOTKEY_ACTIONS,
+  PROBE_SERVICES,
   formatVisualRuleLine,
   isCidrEntry,
   isPortEntry,
@@ -10,9 +11,13 @@ import {
   normalizeDnsQueryResult,
   normalizeIcon,
   normalizeKernel,
+  normalizeLeakCheck,
+  normalizeLeakReport,
+  normalizeLeakTestItemEvent,
   normalizeOverridePreview,
   normalizeParseNodesResult,
   normalizeRuleRow,
+  normalizeServiceProbeItemEvent,
   normalizeSnapshot,
   normalizeSnapshotDiffView,
   normalizeSnapshotMeta,
@@ -21,8 +26,13 @@ import {
   normalizeWifiSceneStatus,
   normalizeWinServiceStatus,
   visualRuleSupportsNoResolve,
+  type LeakTestItemEvent,
+  type ServiceProbeItemEvent,
 } from './types'
-import { resolvePage } from './store'
+import { createDemoBackend } from './demo'
+import { applyLocale } from './i18n'
+import { leakPhaseLabel, probeCategoryLabel, probeElapsedLabel } from './i18n/diagnostics'
+import { createStore, resolvePage } from './store'
 
 describe('normalizeSnapshot', () => {
   it('reuses a catalog at the same revision and clears it when the new revision is empty', () => {
@@ -524,5 +534,236 @@ describe('settings for TUN routes, sniffing and extra listeners (R32–R34)', ()
     expect(HOTKEY_ACTIONS).toContain('test-all')
     expect(HOTKEY_ACTIONS).toContain('refresh-all')
     expect(HOTKEY_ACTIONS).toContain('copy-proxy-env')
+  })
+})
+
+describe('Network check progressive streaming bridge (R8)', () => {
+  afterEach(() => {
+    applyLocale('zh-CN')
+    vi.useRealTimers()
+  })
+
+  it('normalizes service-probe-item, leak-test-item, and LeakCheck elapsed_ms safely', () => {
+    expect(PROBE_SERVICES.filter((s) => s.category === 'ai').map((s) => s.id)).toEqual(['chatgpt', 'claude', 'gemini'])
+    expect(PROBE_SERVICES.filter((s) => s.category === 'streaming').map((s) => s.id)).toEqual([
+      'netflix',
+      'youtube_premium',
+      'disney_plus',
+      'spotify',
+      'tiktok',
+    ])
+    expect(PROBE_SERVICES.filter((s) => s.category === 'gaming').map((s) => s.id)).toEqual(['steam'])
+
+    expect(
+      normalizeServiceProbeItemEvent({
+        run_id: 7,
+        node: 'JP 01',
+        result: { id: 'chatgpt', name: 'ChatGPT', status: 'available', region: 'JP', elapsed_ms: 145 },
+      }),
+    ).toEqual({
+      run_id: 7,
+      node: 'JP 01',
+      result: { id: 'chatgpt', name: 'ChatGPT', status: 'available', region: 'JP', reason: null, elapsed_ms: 145 },
+    })
+    expect(normalizeServiceProbeItemEvent({ run_id: 7, result: { id: '' } })).toBeNull()
+    expect(normalizeServiceProbeItemEvent(null)).toBeNull()
+
+    const checkWithMs = normalizeLeakCheck({ status: 'safe', reason: 'dns_exit_side', elapsed_ms: 164.8 }, 'dns')
+    expect(checkWithMs.elapsed_ms).toBe(164)
+    const checkWithoutMs = normalizeLeakCheck({ status: 'incomplete', reason: 'cancelled' }, 'ipv6')
+    expect('elapsed_ms' in checkWithoutMs).toBe(false)
+
+    const report = normalizeLeakReport({
+      dns: { status: 'safe', reason: 'dns_exit_side', elapsed_ms: 150 },
+      ipv6: { status: 'risk', reason: 'ipv6_bypasses_proxy', elapsed_ms: 90 },
+      webrtc: { status: 'incomplete', reason: 'cancelled' },
+    })
+    expect(report.dns.elapsed_ms).toBe(150)
+    expect(report.ipv6.elapsed_ms).toBe(90)
+    expect(report.webrtc.elapsed_ms).toBeUndefined()
+
+    const exitEvent = normalizeLeakTestItemEvent({
+      run_id: 12,
+      phase: 'exit_ip',
+      exit_ip: { ip: '203.0.113.42', region: 'JP', isp: 'KDDI', service: 'ip.sb', time_ms: 1000, country_code: 'JP' },
+    })
+    expect(exitEvent).toMatchObject({ run_id: 12, phase: 'exit_ip', exit_ip: { ip: '203.0.113.42', country_code: 'JP' } })
+
+    const phaseEvent = normalizeLeakTestItemEvent({
+      run_id: 12,
+      phase: 'dns',
+      check: { status: 'safe', reason: 'dns_exit_side', elapsed_ms: 111 },
+    })
+    expect(phaseEvent).toMatchObject({
+      run_id: 12,
+      phase: 'dns',
+      check: { id: 'dns', status: 'safe', elapsed_ms: 111 },
+    })
+    expect(normalizeLeakTestItemEvent({ run_id: 12, phase: 'unknown' })).toBeNull()
+  })
+
+  it('translates diagnostic categories, leak phases, and formats latency in both languages', () => {
+    applyLocale('zh-CN')
+    expect(probeCategoryLabel('ai')).toBe('AI 服务')
+    expect(probeCategoryLabel('streaming')).toBe('流媒体与内容')
+    expect(probeCategoryLabel('gaming')).toBe('游戏平台')
+    expect(leakPhaseLabel('exit_ip')).toBe('代理出口')
+    expect(leakPhaseLabel('dns')).toBe('DNS 泄漏')
+    expect(probeElapsedLabel(186.4)).toBe('186 ms')
+    expect(probeElapsedLabel(null)).toBe('')
+
+    applyLocale('en')
+    expect(probeCategoryLabel('ai')).toBe('AI Services')
+    expect(probeCategoryLabel('streaming')).toBe('Streaming & Media')
+    expect(probeCategoryLabel('gaming')).toBe('Gaming')
+    expect(leakPhaseLabel('exit_ip')).toBe('Proxy exit')
+    expect(leakPhaseLabel('dns')).toBe('DNS leak')
+  })
+
+  it('streams demo serviceProbe & leakTest progressively and preserves completed leak phases on cancel', async () => {
+    vi.useFakeTimers()
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    try {
+      await store.start()
+      const connectTask = store.connect()
+      await vi.advanceTimersByTimeAsync(800)
+      await connectTask
+
+      // Progressive serviceProbe streaming
+      const seenServices: ServiceProbeItemEvent[] = []
+      const run1 = store.nextProbeRunId()
+      const offService = store.onServiceProbeItem((ev) => seenServices.push(ev), run1)
+      const probePromise = store.serviceProbe(null, ['chatgpt', 'netflix', 'steam'], run1)
+      await vi.advanceTimersByTimeAsync(85)
+      expect(seenServices.map((e) => e.result.id)).toEqual(['chatgpt'])
+      expect(seenServices[0]?.run_id).toBe(run1)
+      await vi.advanceTimersByTimeAsync(200)
+      const finalServices = await probePromise
+      offService()
+      expect(finalServices.map((r) => r.id)).toEqual(['chatgpt', 'netflix', 'steam'])
+      expect(seenServices.map((e) => e.result.id)).toEqual(['chatgpt', 'netflix', 'steam'])
+
+      // Progressive leakTest streaming + mid-run cancel preserving completed DNS phase
+      const seenPhases: LeakTestItemEvent[] = []
+      const run2 = store.nextProbeRunId()
+      const offLeak = store.onLeakTestItem((ev) => seenPhases.push(ev), run2)
+      const leakPromise = store.leakTest(null, run2)
+      await vi.advanceTimersByTimeAsync(85)
+      expect(seenPhases.map((e) => e.phase)).toEqual(['exit_ip'])
+      expect(seenPhases[0]?.exit_ip?.ip).toBe('203.0.113.42')
+
+      await vi.advanceTimersByTimeAsync(125)
+      expect(seenPhases.map((e) => e.phase)).toEqual(['exit_ip', 'dns'])
+      expect(seenPhases[1]?.check?.status).toBe('risk')
+      expect(seenPhases[1]?.check?.elapsed_ms).toBeGreaterThan(0)
+
+      // Cancel during IPv6 phase: completed DNS stays intact, IPv6 & WebRTC marked cancelled
+      await store.cancelServiceProbe()
+      await vi.advanceTimersByTimeAsync(50)
+      const partial = await leakPromise
+      offLeak()
+      expect(partial.dns.status).toBe('risk')
+      expect(partial.dns.elapsed_ms).toBeGreaterThan(0)
+      expect(partial.ipv6).toMatchObject({ id: 'ipv6', status: 'incomplete', reason: 'cancelled' })
+      expect(partial.webrtc).toMatchObject({ id: 'webrtc', status: 'incomplete', reason: 'cancelled' })
+    } finally {
+      store.stop()
+    }
+  })
+
+  it('drops stale service-probe-item and leak-test-item events from retired run_ids', async () => {
+    const hooks: {
+      service: ((ev: ServiceProbeItemEvent) => void) | null
+      leak: ((ev: LeakTestItemEvent) => void) | null
+    } = { service: null, leak: null }
+    const base = createDemoBackend()
+    const backend = {
+      ...base,
+      async onServiceProbeItem(handler: (ev: ServiceProbeItemEvent) => void) {
+        hooks.service = handler
+        return () => {
+          hooks.service = null
+        }
+      },
+      async onLeakTestItem(handler: (ev: LeakTestItemEvent) => void) {
+        hooks.leak = handler
+        return () => {
+          hooks.leak = null
+        }
+      },
+      serviceProbe: vi.fn(
+        () =>
+          new Promise<never>(() => {
+            /* intentionally pending while testing live filtering */
+          }),
+      ),
+      leakTest: vi.fn(
+        () =>
+          new Promise<never>(() => {
+            /* intentionally pending while testing live filtering */
+          }),
+      ),
+    }
+    const store = createStore(backend)
+    try {
+      await store.start()
+      const receivedServices: number[] = []
+      const receivedLeaks: number[] = []
+      const offS = store.onServiceProbeItem((ev) => {
+        if (ev.run_id != null) receivedServices.push(ev.run_id)
+      })
+      const offL = store.onLeakTestItem((ev) => {
+        if (ev.run_id != null) receivedLeaks.push(ev.run_id)
+      })
+
+      const s1 = store.nextProbeRunId()
+      void store.serviceProbe(null, null, s1)
+      hooks.service?.({
+        run_id: s1,
+        node: null,
+        result: { id: 'chatgpt', name: 'ChatGPT', status: 'available', region: 'US', reason: null, elapsed_ms: 100 },
+      })
+      await store.cancelServiceProbe()
+      // Late event from cancelled s1 must be dropped.
+      hooks.service?.({
+        run_id: s1,
+        node: null,
+        result: { id: 'claude', name: 'Claude', status: 'available', region: 'US', reason: null, elapsed_ms: 110 },
+      })
+      const s2 = store.nextProbeRunId()
+      void store.serviceProbe(null, null, s2)
+      hooks.service?.({
+        run_id: s1,
+        node: null,
+        result: { id: 'gemini', name: 'Gemini', status: 'available', region: 'US', reason: null, elapsed_ms: 120 },
+      })
+      hooks.service?.({
+        run_id: s2,
+        node: null,
+        result: { id: 'chatgpt', name: 'ChatGPT', status: 'available', region: 'US', reason: null, elapsed_ms: 95 },
+      })
+      expect(receivedServices).toEqual([s1, s2])
+
+      const l1 = store.nextProbeRunId()
+      void store.leakTest(null, l1)
+      hooks.leak?.({ run_id: l1, phase: 'exit_ip', exit_ip: null })
+      await store.cancelServiceProbe()
+      hooks.leak?.({
+        run_id: l1,
+        phase: 'dns',
+        check: { id: 'dns', status: 'safe', reason: 'dns_exit_side', evidence: [], suggestions: [], elapsed_ms: 50 },
+      })
+      const l2 = store.nextProbeRunId()
+      void store.leakTest(null, l2)
+      hooks.leak?.({ run_id: l1, phase: 'ipv6', check: { id: 'ipv6', status: 'safe', reason: 'ipv6_no_egress', evidence: [], suggestions: [] } })
+      hooks.leak?.({ run_id: l2, phase: 'exit_ip', exit_ip: null })
+      expect(receivedLeaks).toEqual([l1, l2])
+
+      offS()
+      offL()
+    } finally {
+      store.stop()
+    }
   })
 })

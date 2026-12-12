@@ -1,4 +1,6 @@
-import { tr } from './index'
+import { locale, tr } from './index'
+
+const bilingual = (zh: string, en: string) => () => (locale.value === 'en' ? en : zh)
 
 /**
  * Labels for the machine codes the diagnostics, protection and insight
@@ -37,6 +39,22 @@ export const PROBE_REASON_LABELS: Labels = {
   unrecognized: () => tr('无法识别服务响应'),
   unknown_service: () => tr('未知服务'),
   request_failed: () => tr('检测请求失败'),
+}
+
+export const PROBE_CATEGORY_LABELS: Labels = {
+  ai: bilingual('AI 服务', 'AI Services'),
+  streaming: bilingual('流媒体与内容', 'Streaming & Media'),
+  gaming: bilingual('游戏平台', 'Gaming'),
+}
+
+export function probeCategoryLabel(category: string): string {
+  return pick(PROBE_CATEGORY_LABELS, category, () => category)
+}
+
+/** Compact tabular latency label for service probe & leak checks (`186 ms`). */
+export function probeElapsedLabel(elapsedMs: number | null | undefined): string {
+  if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0) return ''
+  return `${Math.round(elapsedMs)} ms`
 }
 
 export function probeStatusLabel(status: string): string {
@@ -105,6 +123,17 @@ export const LEAK_FACT_LABELS: Labels = {
   udp_rejected: () => tr('代理拒绝了 UDP 转发'),
   udp_no_response: () => tr('STUN 服务器没有经 UDP 回应'),
   system_resolver_checked: () => tr('已同时经系统解析器检测（其他应用的解析路径）'),
+}
+
+export const LEAK_PHASE_LABELS: Labels = {
+  exit_ip: () => tr('代理出口'),
+  dns: () => tr('DNS 泄漏'),
+  ipv6: () => tr('IPv6 泄漏'),
+  webrtc: () => tr('WebRTC 泄漏'),
+}
+
+export function leakPhaseLabel(phase: string): string {
+  return pick(LEAK_PHASE_LABELS, phase, () => phase)
 }
 
 export function leakCheckLabel(id: string): string {

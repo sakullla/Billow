@@ -24,6 +24,8 @@ import {
   normalizeKillSwitchEvent,
   normalizeKillSwitchStatus,
   normalizeLeakReport,
+  normalizeLeakTestItemEvent,
+  normalizeServiceProbeItemEvent,
   normalizeServiceProbeResults,
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
@@ -82,6 +84,8 @@ import {
   type KillSwitchEvent,
   type KillSwitchStatus,
   type LeakReport,
+  type LeakTestItemEvent,
+  type ServiceProbeItemEvent,
   type ServiceProbeResult,
   type UwpApp,
   type VisualRule,
@@ -318,15 +322,19 @@ export interface Backend {
    * when `node` is given and per-node checks are on. A group check is the
    * caller looping node by node. Rejects when disconnected or busy.
    */
-  serviceProbe(node?: string | null, services?: string[] | null): Promise<ServiceProbeResult[]>
+  serviceProbe(node?: string | null, services?: string[] | null, runId?: number | null): Promise<ServiceProbeResult[]>
   /** Stop the running service or leak check; false when nothing was running. */
   cancelServiceProbe(): Promise<boolean>
+  /** Progressive `service-probe-item` stream emitted as each service check completes. */
+  onServiceProbeItem?(handler: (event: ServiceProbeItemEvent) => void): Promise<() => void>
   /**
    * DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform. Candidates
    * matter only under the desktop system proxy; `null` means no WebView WebRTC
    * (the backend then runs a direct STUN Binding).
    */
-  leakTest(webrtcCandidates: string[] | null): Promise<LeakReport>
+  leakTest(webrtcCandidates: string[] | null, runId?: number | null): Promise<LeakReport>
+  /** Progressive `leak-test-item` stream emitted as exit IP / DNS / IPv6 / WebRTC finish. */
+  onLeakTestItem?(handler: (event: LeakTestItemEvent) => void): Promise<() => void>
   /** Optional ASN / type / risk lookup on the exit IP card (R3). */
   setExitIpDetails(enabled: boolean): Promise<AppInfo>
   /** Static insecure node marks in the node catalog (R4). */
@@ -811,13 +819,36 @@ function createTauriBackend(): Backend {
     clearTrafficHistory: () => call<void>('clear_traffic_history'),
     exportTrafficStats: (filename, content) =>
       call<string>('export_traffic_stats', { filename, content }),
-    serviceProbe: async (node, services) =>
+    serviceProbe: async (node, services, runId) =>
       normalizeServiceProbeResults(
-        await call<unknown>('service_probe', { node: node ?? null, services: services ?? null }),
+        await call<unknown>('service_probe', {
+          node: node ?? null,
+          services: services ?? null,
+          ...(runId != null ? { runId } : {}),
+        }),
       ),
     cancelServiceProbe: async () => Boolean(await call<unknown>('cancel_service_probe')),
-    leakTest: async (webrtcCandidates) =>
-      normalizeLeakReport(await call<unknown>('leak_test', { webrtcCandidates })),
+    async onServiceProbeItem(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('service-probe-item', (event) => {
+        const parsed = normalizeServiceProbeItemEvent(event.payload)
+        if (parsed) handler(parsed)
+      })
+    },
+    leakTest: async (webrtcCandidates, runId) =>
+      normalizeLeakReport(
+        await call<unknown>('leak_test', {
+          webrtcCandidates,
+          ...(runId != null ? { runId } : {}),
+        }),
+      ),
+    async onLeakTestItem(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('leak-test-item', (event) => {
+        const parsed = normalizeLeakTestItemEvent(event.payload)
+        if (parsed) handler(parsed)
+      })
+    },
     setExitIpDetails: (enabled) => call<AppInfo>('set_exit_ip_details', { enabled }),
     setInsecureNodeMarks: (enabled) => call<AppInfo>('set_insecure_node_marks', { enabled }),
     setTrafficInsights: (enabled) => call<AppInfo>('set_traffic_insights', { enabled }),
