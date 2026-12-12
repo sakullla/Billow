@@ -420,6 +420,27 @@
   border-radius: var(--radius-control);
   background: var(--surface-2);
 }
+.lan-address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+}
+.lan-pass {
+  position: relative;
+  display: flex;
+}
+.lan-pass .input {
+  width: 100%;
+  padding-right: 32px;
+}
+.lan-pass .icon-btn {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+}
 .lan-addresses {
   display: flex;
   flex-wrap: wrap;
@@ -437,10 +458,21 @@
   background: var(--surface-2);
   color: var(--text);
   font-size: var(--text-sm);
+  transition: border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 button.copy-chip:hover {
   border-color: var(--accent);
   color: var(--accent-ink);
+}
+.copy-chip.static {
+  color: var(--text-2);
+}
+.lan-refresh {
+  color: var(--text-2);
+}
+.lan-refresh:disabled {
+  opacity: 0.6;
+  cursor: wait;
 }
 .lan-guide {
   margin-top: 8px;
@@ -457,10 +489,22 @@ button.copy-chip:hover {
   padding: 7px 10px;
   cursor: pointer;
   list-style: none;
+  color: var(--text-2);
   font-weight: 500;
+  user-select: none;
 }
 .lan-guide-summary::-webkit-details-marker {
   display: none;
+}
+.lan-guide-summary:hover {
+  color: var(--text);
+}
+.lan-guide-chevron {
+  margin-left: auto;
+  transition: transform var(--dur-fast) var(--ease);
+}
+.lan-guide[open] .lan-guide-chevron {
+  transform: rotate(180deg);
 }
 .lan-guide-steps {
   margin: 0;

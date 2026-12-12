@@ -136,7 +136,12 @@ function onChainClick(event: Event) {
 
 function onOutsidePointerDown(event: Event) {
   const target = event.target as Node | null
-  if (rootEl.value && target && rootEl.value.contains(target)) return
+  if (
+    (rootEl.value && target && rootEl.value.contains(target)) ||
+    (detailEl.value && target && detailEl.value.contains(target))
+  ) {
+    return
+  }
   closeExpanded()
 }
 
@@ -259,27 +264,29 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       </template>
       <span class="chain-exit" :class="{ 'outbound-pill': pill }" :data-policy="pill ? exit.toUpperCase() : undefined"><template v-if="exitParts.prefix"><span class="chain-exit-prefix">{{ exitParts.prefix }}</span>{{ exitParts.rest }}</template><template v-else>{{ exit || '—' }}</template></span>
     </span>
-    <span
-      v-if="expanded"
-      ref="detailEl"
-      class="chain-detail"
-      :style="popoverStyle"
-      role="status"
-      :aria-label="full"
-      data-testid="chain-detail"
-      @click="toggleExpanded"
-    >
-      <span
-        v-for="(hop, index) in hops"
-        :key="`d:${index}:${hop}`"
-        class="chain-detail-row"
-        :class="stepRole(hop, index).kind"
+    <Teleport to="body">
+      <div
+        v-if="expanded"
+        ref="detailEl"
+        class="chain-detail"
+        :style="popoverStyle"
+        role="status"
+        :aria-label="full"
+        data-testid="chain-detail"
+        @click="toggleExpanded"
       >
-        <span class="chain-detail-dot" aria-hidden="true" />
-        <span class="chain-detail-name">{{ hop }}</span>
-        <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role" :class="stepRole(hop, index).kind">{{ stepRole(hop, index).label }}</span>
-      </span>
-    </span>
+        <div
+          v-for="(hop, index) in hops"
+          :key="`d:${index}:${hop}`"
+          class="chain-detail-row"
+          :class="stepRole(hop, index).kind"
+        >
+          <span class="chain-detail-dot" aria-hidden="true" />
+          <span class="chain-detail-name">{{ hop }}</span>
+          <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role" :class="stepRole(hop, index).kind">{{ stepRole(hop, index).label }}</span>
+        </div>
+      </div>
+    </Teleport>
   </span>
 </template>
 
@@ -292,88 +299,5 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
 .chain-relay-glyph {
   flex: none;
   opacity: 0.85;
-}
-
-.chain-detail {
-  position: fixed;
-  z-index: var(--z-popover, 60);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: min(260px, calc(100vw - 32px));
-  max-width: min(340px, calc(100vw - 32px));
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--border-input);
-  box-shadow: var(--shadow-lg), var(--card-highlight);
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--text-2);
-  white-space: normal;
-  cursor: pointer;
-}
-
-.chain-detail-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.chain-detail-dot {
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--border-strong);
-}
-
-.chain-detail-row.relay .chain-detail-dot {
-  background: var(--fair);
-}
-
-.chain-detail-row.exit .chain-detail-dot {
-  background: var(--accent);
-}
-
-.chain-detail-name {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  font-weight: 500;
-}
-
-.chain-detail-row.relay .chain-detail-name {
-  color: var(--text);
-  font-weight: 560;
-}
-
-.chain-detail-row.exit .chain-detail-name {
-  color: var(--text);
-  font-weight: 640;
-}
-
-.chain-detail-role {
-  flex: none;
-  flex-shrink: 0;
-  white-space: nowrap;
-  padding: 1px 6px;
-  border-radius: 5px;
-  background: var(--sunken);
-  color: var(--text-3);
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-.chain-detail-role.relay {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-
-.chain-detail-role.exit {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
 }
 </style>

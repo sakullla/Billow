@@ -778,7 +778,7 @@ describe('phone layout', () => {
     expect(header.get('h1').classes()).toContain('sr-only')
   })
 
-  it('renders ChainPath expanded detail as a floating step list with non-wrapping role badges', async () => {
+  it('renders ChainPath expanded detail as a teleported floating step list with non-wrapping role badges', async () => {
     const ChainPath = (await import('./components/ChainPath.vue')).default
     const wrapper = mount(ChainPath, {
       attachTo: document.body,
@@ -792,23 +792,26 @@ describe('phone layout', () => {
 
     expect(wrapper.get('[data-testid="chain-relay-badge"]').text()).toBe('链式')
     expect(wrapper.get('.chain-exit').text()).toBe('🇺🇸 落地出口节点-01')
-    expect(wrapper.find('[data-testid="chain-detail"]').exists()).toBe(false)
+    expect(document.body.querySelector('[data-testid="chain-detail"]')).toBeNull()
 
     await wrapper.get('[data-testid="chain-relay-badge"]').trigger('click')
     await flushPromises()
 
-    const detail = wrapper.get('[data-testid="chain-detail"]')
-    const roles = detail.findAll('.chain-detail-role').map((el) => el.text())
-    expect(roles).toEqual(['策略组', '中转', '出口'])
-    for (const role of detail.findAll('.chain-detail-role')) {
-      expect(role.classes()).toContain('chain-step-role')
+    // Teleported directly under document.body to escape container-type/overflow clipping.
+    const detail = document.body.querySelector<HTMLElement>('[data-testid="chain-detail"]')!
+    expect(detail).not.toBeNull()
+    expect(detail.parentElement).toBe(document.body)
+    const roleEls = [...detail.querySelectorAll('.chain-detail-role')]
+    expect(roleEls.map((el) => el.textContent)).toEqual(['策略组', '中转', '出口'])
+    for (const role of roleEls) {
+      expect(role.classList.contains('chain-step-role')).toBe(true)
     }
-    expect(detail.attributes('style')).toContain('left:')
-    expect(detail.attributes('style')).toContain('top:')
+    expect(detail.getAttribute('style')).toContain('left:')
+    expect(detail.getAttribute('style')).toContain('top:')
 
     // Escape closes the floating popover cleanly.
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     await flushPromises()
-    expect(wrapper.find('[data-testid="chain-detail"]').exists()).toBe(false)
+    expect(document.body.querySelector('[data-testid="chain-detail"]')).toBeNull()
   })
 })

@@ -83,10 +83,13 @@ describe('design system & stylesheet guards', () => {
     expect(base).toContain('.modal-grabber')
     expect(base).toMatch(/\.modal:not\(\.has-footer\)\s+\.modal-body\s*\{[^}]*var\(--safe-bottom\)/)
 
-    // Exit-first ChainPath: no shrink-floor inversion (min-width: 2.5em) and non-wrapping role badges.
+    // Exit-first ChainPath: no shrink-floor inversion (min-width: 2.5em), teleported detail above modals, and non-wrapping role badges.
     expect(base).not.toContain('min-width: 2.5em')
     expect(base).toMatch(/\.chain-exit\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
     expect(base).toMatch(/\.chain-step-role\s*\{[^}]*white-space:\s*nowrap;/)
+    expect(base).toMatch(/\.chain-detail\s*\{[^}]*z-index:\s*var\(--z-select,\s*150\)/)
+    const chainPathVue = readFileSync(join(__dirname, 'components', 'ChainPath.vue'), 'utf8')
+    expect(chainPathVue).toContain('<Teleport to="body">')
 
     // Reduced-motion opt-out.
     expect(base).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
