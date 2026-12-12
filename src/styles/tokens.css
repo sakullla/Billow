@@ -1,60 +1,67 @@
 /* ═══════════════════════════════════════════════════════════════════════════
    Billow design tokens — the single source of truth.
-   System-native refined style: neutral grouped surfaces (iOS/macOS-like),
-   one accent from the active palette, semantic good/fair/poor colors.
-   Loaded first. No other stylesheet may redefine these tokens; palettes.css
-   only overrides accent/tint tokens. Base values are mirrored in
-   src/lib/palettes.ts (PALETTE_META) for the native system bars.
+   Modern Proxy Dashboard (Surge / Stash) visual language: crisp neutral canvas,
+   elevated cards, tabular-nums telemetry, subtle ambient brand glow, and
+   high-opacity mobile navigation surfaces.
+   Loaded first in src/main.ts. No other stylesheet may redefine these base
+   tokens; palettes.css only overrides accent/tint/glow tokens. Base surface &
+   accent values are mirrored in src/lib/palettes.ts (PALETTE_META) for native
+   system chrome.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 :root {
   color-scheme: light;
 
   /* ── Surfaces ── */
-  --bg: #f2f2f7;
-  --chrome: #e8e8ed;
+  --bg: #f4f5f8;
+  --chrome: #eceef3;
   --surface: #ffffff;
-  --surface-2: #f7f7fa;
-  --sunken: #ebebf0;
+  --surface-2: #f7f8fb;
+  --sunken: #e9ecf2;
   --surface-tint: color-mix(in srgb, var(--surface) 88%, var(--bg));
-  --hover: rgba(60, 60, 67, 0.06);
-  --separator: rgba(60, 60, 67, 0.16);
-  --border: rgba(60, 60, 67, 0.12);
-  --border-input: rgba(60, 60, 67, 0.2);
-  --border-strong: #8e8e93;
-  --card-border: rgba(60, 60, 67, 0.1);
-  --card-border-subtle: rgba(60, 60, 67, 0.07);
-  --card-highlight: inset 0 0 0 0 transparent;
-  --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-  --glass: rgba(249, 249, 251, 0.78);
-  --glass-border: rgba(60, 60, 67, 0.14);
-  --glass-blur: saturate(180%) blur(20px);
+  --hover: rgba(17, 19, 24, 0.055);
+  --separator: rgba(17, 19, 24, 0.11);
+  --border: rgba(17, 19, 24, 0.09);
+  --border-input: rgba(17, 19, 24, 0.16);
+  --border-strong: #8a909e;
+  --card-border: rgba(15, 23, 42, 0.08);
+  --card-border-subtle: rgba(15, 23, 42, 0.055);
+  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px -6px rgba(15, 23, 42, 0.06);
+  --glass: rgba(252, 253, 255, 0.92);
+  --tabbar-bg: rgba(255, 255, 255, 0.95);
+  --glass-border: rgba(15, 23, 42, 0.1);
+  --glass-blur: saturate(180%) blur(16px);
   --page-wash: none;
-  --overlay-bg: rgba(0, 0, 0, 0.32);
-  --overlay-rgb: 0, 0, 0;
-  --toggle-off: #e3e3e8;
+  --overlay-rgb: 12, 16, 24;
+  --overlay-alpha: 0.34;
+  --overlay-bg: rgba(12, 16, 24, 0.34);
+  --toggle-off: #dce0e8;
   --toggle-knob-off: #ffffff;
-  --toggle-knob-spinner: #3c3c43;
+  --toggle-knob-spinner: #3b404c;
 
   /* ── Text ── */
-  --text: #111114;
-  --text-2: #3c3c43;
-  --text-3: #6e6e73;
-  --text-4: rgba(60, 60, 67, 0.4);
+  --text: #111318;
+  --text-2: #3b404c;
+  --text-3: #5c6270;
+  --text-4: rgba(59, 64, 76, 0.42);
   --muted: var(--text-3);
 
   /* ── Accent (default palette: teal / 碧潮; overridden by palettes.css) ── */
   --accent: #24756f;
   --accent-hover: #1d625d;
   --accent-ink: #1d625d;
-  --accent-soft: rgba(36, 117, 111, 0.1);
+  --accent-soft: rgba(36, 117, 111, 0.11);
+  --accent-tint: color-mix(in srgb, var(--accent) 8%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 26%, transparent);
   --accent-ring: color-mix(in srgb, var(--accent) 52%, transparent);
   --on-accent: #ffffff;
   --primary-fill: var(--accent);
-  --primary-shadow: none;
+  --primary-shadow: 0 4px 12px -4px color-mix(in srgb, var(--accent) 42%, transparent);
   --brand-tile: linear-gradient(145deg, #318c84 0%, #24756f 54%, #1a5953 100%);
   --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 1px 2px rgba(0, 0, 0, 0.08);
-  --hero-wash: none;
+  --hero-glow: radial-gradient(ellipse 80% 60% at 14% 0%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 70%);
+  --hero-wash: var(--hero-glow);
   --flow-gradient: linear-gradient(90deg, var(--accent), var(--data-down));
   --flow-gradient-warn: linear-gradient(90deg, var(--fair), var(--poor));
 
@@ -66,7 +73,7 @@
   --fair-soft: rgba(217, 144, 26, 0.13);
   --fair-ink: #9a5f0c;
   --poor: #e5484d;
-  --poor-soft: rgba(229, 72, 77, 0.1);
+  --poor-soft: rgba(229, 72, 77, 0.11);
   --poor-ink: #c1272d;
   --danger-bg: #c93b3b;
   --danger-hover: #b33232;
@@ -81,10 +88,10 @@
   --tint-amber-ink: #8f5410;
 
   --segment-active-bg: #ffffff;
-  --segment-active-border: rgba(0, 0, 0, 0.04);
-  --toast-bg: rgba(28, 28, 30, 0.92);
-  --toast-fg: #f5f5f7;
-  --toast-border: rgba(255, 255, 255, 0.08);
+  --segment-active-border: rgba(15, 23, 42, 0.06);
+  --toast-bg: rgba(20, 23, 30, 0.94);
+  --toast-fg: #f3f5f8;
+  --toast-border: rgba(255, 255, 255, 0.09);
   --toast-error-bg: #c1272d;
   --toast-error-fg: #ffffff;
   --toast-error-border: rgba(255, 255, 255, 0.16);
@@ -107,14 +114,13 @@
   --text-xl: 20px;
   --text-2xl: 26px;
   --text-3xl: 30px;
-  /* Semantic type scale (large title / title / title 3 / body / secondary / footnote / caption) */
-  --type-large-title: 30px;
+  --type-large-title: 28px;
   --type-title: 20px;
-  --type-title-3: 17px;
-  --type-body: 15px;
-  --type-secondary: 14px;
-  --type-footnote: 13px;
-  --type-caption: 12px;
+  --type-title-3: 16.5px;
+  --type-body: 14.5px;
+  --type-secondary: 13.5px;
+  --type-footnote: 12.5px;
+  --type-caption: 11.5px;
   --leading-tight: 1.22;
   --leading-normal: 1.45;
   --leading-relaxed: 1.6;
@@ -126,13 +132,13 @@
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
-  --page-pad: 24px;
-  --page-pad-x: 28px;
+  --page-pad: 22px;
+  --page-pad-x: 26px;
   --card-pad: 16px;
   --row-gap: 14px;
   --row-min-h: 48px;
   --touch-min: 44px;
-  --content-max: 1080px;
+  --content-max: 1120px;
 
   /* ── Radii ── */
   --radius-xs: 6px;
@@ -140,7 +146,7 @@
   --radius-control: 10px;
   --radius-card: 14px;
   --radius-panel: 16px;
-  --radius-sheet: 16px;
+  --radius-sheet: 18px;
   --radius-pill: 999px;
 
   /* ── Motion ── */
@@ -150,15 +156,27 @@
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
 
   /* ── Elevation ── */
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
-  --shadow-md: 0 8px 24px -8px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.05);
-  --shadow-lg: 0 24px 60px -16px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.06);
-  --dock-shadow: none;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 8px 24px -8px rgba(15, 23, 42, 0.14), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --shadow-lg: 0 24px 60px -16px rgba(15, 23, 42, 0.26), 0 2px 8px rgba(15, 23, 42, 0.06);
+  --dock-shadow: 0 -2px 12px rgba(15, 23, 42, 0.06);
+
+  /* ── Z-index scale ── */
+  --z-sticky: 20;
+  --z-bar: 24;
+  --z-nav: 26;
+  --z-tabbar: 30;
+  --z-menu: 45;
+  --z-popover: 60;
+  --z-overlay: 100;
+  --z-sheet-menu: 110;
+  --z-select: 150;
+  --z-toast: 200;
 
   /* ── Layout ── */
-  --sidebar: 228px;
-  --sidebar-collapsed: 72px;
-  --tabbar-h: 50px;
+  --sidebar: 232px;
+  --sidebar-collapsed: 68px;
+  --tabbar-h: 52px;
   --dock-clearance: calc(var(--tabbar-h) + var(--safe-bottom));
 
   /* ── Safe areas ── */
@@ -171,38 +189,47 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     color-scheme: dark;
-    --bg: #000000;
-    --chrome: #161618;
-    --surface: #1c1c1e;
-    --surface-2: #2c2c2e;
-    --sunken: #121214;
-    --hover: rgba(235, 235, 245, 0.07);
-    --separator: rgba(84, 84, 88, 0.48);
-    --border: rgba(84, 84, 88, 0.4);
-    --border-input: rgba(235, 235, 245, 0.16);
-    --border-strong: #636366;
-    --card-border: rgba(255, 255, 255, 0.06);
-    --card-border-subtle: rgba(255, 255, 255, 0.045);
-    --card-shadow: none;
-    --glass: rgba(22, 22, 24, 0.78);
-    --glass-border: rgba(255, 255, 255, 0.1);
-    --overlay-bg: rgba(0, 0, 0, 0.56);
-    --toggle-off: #39393d;
-    --toggle-knob-off: #f5f5f7;
-    --toggle-knob-spinner: #1c1c1e;
+    --bg: #0c0e13;
+    --chrome: #11141b;
+    --surface: #161a23;
+    --surface-2: #1c212d;
+    --sunken: #232938;
+    --surface-tint: color-mix(in srgb, var(--surface) 88%, var(--bg));
+    --hover: rgba(243, 245, 248, 0.065);
+    --separator: rgba(255, 255, 255, 0.09);
+    --border: rgba(255, 255, 255, 0.085);
+    --border-input: rgba(255, 255, 255, 0.14);
+    --border-strong: #586070;
+    --card-border: rgba(255, 255, 255, 0.08);
+    --card-border-subtle: rgba(255, 255, 255, 0.055);
+    --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+    --glass: rgba(17, 20, 27, 0.92);
+    --tabbar-bg: rgba(17, 20, 27, 0.95);
+    --glass-border: rgba(255, 255, 255, 0.09);
+    --overlay-rgb: 4, 6, 10;
+    --overlay-alpha: 0.58;
+    --overlay-bg: rgba(4, 6, 10, 0.58);
+    --toggle-off: #313849;
+    --toggle-knob-off: #f3f5f8;
+    --toggle-knob-spinner: #161a23;
 
-    --text: #f5f5f7;
-    --text-2: #d1d1d6;
-    --text-3: #98989f;
-    --text-4: rgba(235, 235, 245, 0.34);
+    --text: #f3f5f8;
+    --text-2: #cdd2dc;
+    --text-3: #949ba8;
+    --text-4: rgba(205, 210, 220, 0.36);
 
     --accent: #54aea5;
     --accent-hover: #69bab2;
     --accent-ink: #76c3bb;
     --accent-soft: rgba(84, 174, 165, 0.16);
+    --accent-tint: color-mix(in srgb, var(--accent) 13%, transparent);
+    --accent-border: color-mix(in srgb, var(--accent) 32%, transparent);
     --on-accent: #0c2220;
     --brand-tile: linear-gradient(145deg, #54aea5 0%, #2f827a 54%, #1f5e58 100%);
     --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.05);
+    --hero-glow: radial-gradient(ellipse 80% 60% at 14% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 72%);
+    --hero-wash: var(--hero-glow);
 
     --good: #3ec26b;
     --good-soft: rgba(62, 194, 107, 0.16);
@@ -220,10 +247,10 @@
     --tint-amber: rgba(240, 165, 48, 0.16);
     --tint-amber-ink: #f5bd62;
 
-    --segment-active-bg: #636366;
-    --segment-active-border: rgba(255, 255, 255, 0.06);
-    --toast-bg: rgba(44, 44, 46, 0.96);
-    --toast-fg: #f5f5f7;
+    --segment-active-bg: #2b3244;
+    --segment-active-border: rgba(255, 255, 255, 0.08);
+    --toast-bg: rgba(28, 33, 45, 0.96);
+    --toast-fg: #f3f5f8;
     --toast-border: rgba(255, 255, 255, 0.1);
     --toast-error-bg: rgba(170, 40, 46, 0.95);
     --toast-error-border: rgba(255, 138, 143, 0.28);
@@ -232,46 +259,56 @@
     --data-down: #5caad1;
     --data-up: #8c8aff;
 
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-    --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.6);
-    --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.72);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.42);
+    --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.62);
+    --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.76);
+    --dock-shadow: 0 -4px 16px rgba(0, 0, 0, 0.36);
   }
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg: #000000;
-  --chrome: #161618;
-  --surface: #1c1c1e;
-  --surface-2: #2c2c2e;
-  --sunken: #121214;
-  --hover: rgba(235, 235, 245, 0.07);
-  --separator: rgba(84, 84, 88, 0.48);
-  --border: rgba(84, 84, 88, 0.4);
-  --border-input: rgba(235, 235, 245, 0.16);
-  --border-strong: #636366;
-  --card-border: rgba(255, 255, 255, 0.06);
-  --card-border-subtle: rgba(255, 255, 255, 0.045);
-  --card-shadow: none;
-  --glass: rgba(22, 22, 24, 0.78);
-  --glass-border: rgba(255, 255, 255, 0.1);
-  --overlay-bg: rgba(0, 0, 0, 0.56);
-  --toggle-off: #39393d;
-  --toggle-knob-off: #f5f5f7;
-  --toggle-knob-spinner: #1c1c1e;
+  --bg: #0c0e13;
+  --chrome: #11141b;
+  --surface: #161a23;
+  --surface-2: #1c212d;
+  --sunken: #232938;
+  --surface-tint: color-mix(in srgb, var(--surface) 88%, var(--bg));
+  --hover: rgba(243, 245, 248, 0.065);
+  --separator: rgba(255, 255, 255, 0.09);
+  --border: rgba(255, 255, 255, 0.085);
+  --border-input: rgba(255, 255, 255, 0.14);
+  --border-strong: #586070;
+  --card-border: rgba(255, 255, 255, 0.08);
+  --card-border-subtle: rgba(255, 255, 255, 0.055);
+  --card-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --glass: rgba(17, 20, 27, 0.92);
+  --tabbar-bg: rgba(17, 20, 27, 0.95);
+  --glass-border: rgba(255, 255, 255, 0.09);
+  --overlay-rgb: 4, 6, 10;
+  --overlay-alpha: 0.58;
+  --overlay-bg: rgba(4, 6, 10, 0.58);
+  --toggle-off: #313849;
+  --toggle-knob-off: #f3f5f8;
+  --toggle-knob-spinner: #161a23;
 
-  --text: #f5f5f7;
-  --text-2: #d1d1d6;
-  --text-3: #98989f;
-  --text-4: rgba(235, 235, 245, 0.34);
+  --text: #f3f5f8;
+  --text-2: #cdd2dc;
+  --text-3: #949ba8;
+  --text-4: rgba(205, 210, 220, 0.36);
 
   --accent: #54aea5;
   --accent-hover: #69bab2;
   --accent-ink: #76c3bb;
   --accent-soft: rgba(84, 174, 165, 0.16);
+  --accent-tint: color-mix(in srgb, var(--accent) 13%, transparent);
+  --accent-border: color-mix(in srgb, var(--accent) 32%, transparent);
   --on-accent: #0c2220;
   --brand-tile: linear-gradient(145deg, #54aea5 0%, #2f827a 54%, #1f5e58 100%);
   --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --hero-glow: radial-gradient(ellipse 80% 60% at 14% 0%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 72%);
+  --hero-wash: var(--hero-glow);
 
   --good: #3ec26b;
   --good-soft: rgba(62, 194, 107, 0.16);
@@ -289,10 +326,10 @@
   --tint-amber: rgba(240, 165, 48, 0.16);
   --tint-amber-ink: #f5bd62;
 
-  --segment-active-bg: #636366;
-  --segment-active-border: rgba(255, 255, 255, 0.06);
-  --toast-bg: rgba(44, 44, 46, 0.96);
-  --toast-fg: #f5f5f7;
+  --segment-active-bg: #2b3244;
+  --segment-active-border: rgba(255, 255, 255, 0.08);
+  --toast-bg: rgba(28, 33, 45, 0.96);
+  --toast-fg: #f3f5f8;
   --toast-border: rgba(255, 255, 255, 0.1);
   --toast-error-bg: rgba(170, 40, 46, 0.95);
   --toast-error-border: rgba(255, 138, 143, 0.28);
@@ -301,9 +338,10 @@
   --data-down: #5caad1;
   --data-up: #8c8aff;
 
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.6);
-  --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.72);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.42);
+  --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.62);
+  --shadow-lg: 0 26px 64px -12px rgba(0, 0, 0, 0.76);
+  --dock-shadow: 0 -4px 16px rgba(0, 0, 0, 0.36);
 }
 
 /* ── Compact (phone-width) density ── */
@@ -312,9 +350,9 @@
   --page-pad-x: 16px;
   --card-pad: 14px;
   --row-gap: 12px;
-  --radius-card: 12px;
+  --radius-card: 14px;
   --text-base: 15px;
-  --row-min-h: 44px;
+  --row-min-h: 46px;
 }
 
 /* ── iOS: system UI font and Dynamic-Type-like scale ── */
@@ -330,9 +368,9 @@
   --text-xl: 22px;
   --text-2xl: 28px;
   --text-3xl: 32px;
-  --type-large-title: 32px;
-  --type-body: 16px;
-  --tabbar-h: 50px;
+  --type-large-title: 30px;
+  --type-body: 15.5px;
+  --tabbar-h: 52px;
 }
 @media (max-height: 500px) and (orientation: landscape) {
   :root[data-ios-compact] {

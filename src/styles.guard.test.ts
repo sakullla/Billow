@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
@@ -10,11 +10,8 @@ function vueFiles(dir: string): string[] {
   })
 }
 
-describe('scoped styles', () => {
-  it('never follow a bare :global() with more selector text', () => {
-    // Vue compiles `:global(.a) .b` to just `.a`, silently styling every `.a`
-    // (this once gave the whole compact shell a pill radius). Wrap the full
-    // selector instead: `:global(.a .b)`.
+describe('design system & stylesheet guards', () => {
+  it('never follow a bare :global() with more selector text in Vue scoped styles', () => {
     const offenders = vueFiles(join(__dirname))
       .flatMap((file) =>
         readFileSync(file, 'utf8')
@@ -26,38 +23,72 @@ describe('scoped styles', () => {
     expect(offenders).toEqual([])
   })
 
-  it('preserves warning border styling on .sync-conflict-box in v5.css', () => {
-    const v5 = readFileSync(join(__dirname, 'styles', 'v5.css'), 'utf8')
-    expect(v5).not.toContain('.sync-conflict-box')
-  })
+  it('imports only the 4 unified design system stylesheets in src/main.ts and removes all 6 legacy sheets', () => {
+    const main = readFileSync(join(__dirname, 'main.ts'), 'utf8')
+    const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
+    expect(imports).toEqual([
+      'styles/tokens.css',
+      'styles/palettes.css',
+      'styles/base.css',
+      'styles/views.css',
+    ])
 
-  it('uses --ime-lift instead of raw --native-ime for bottom sheet keyboard lift in redesign.css', () => {
-    const redesign = readFileSync(join(__dirname, 'styles', 'redesign.css'), 'utf8')
-    expect(redesign).toContain('var(--ime-lift')
-    // Ensure .modal-backdrop.sheet rules do not apply raw --native-ime (which causes Android double-lift)
-    const sheetBlock = redesign.match(/\.modal-backdrop\.sheet\b[\s\S]*?\n\}/g) ?? []
-    for (const block of sheetBlock) {
-      expect(block).not.toContain('--native-ime')
+    for (const legacy of [
+      'styles.css',
+      'styles/redesign.css',
+      'styles/v5.css',
+      'styles/native.css',
+      'styles/home.css',
+      'styles/settings.css',
+    ]) {
+      expect(existsSync(join(__dirname, legacy)), `${legacy} should be removed`).toBe(false)
     }
   })
 
-  it('loads tokens first and the native component layer last', () => {
-    const main = readFileSync(join(__dirname, 'main.ts'), 'utf8')
-    const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
-    expect(imports[0]).toBe('styles/tokens.css')
-    expect(imports.at(-1)).toBe('styles/native.css')
+  it('preserves warning border styling on .sync-conflict-box and removes rainbow .cat-icon tiles', () => {
+    const settingsCss = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
+    expect(settingsCss).toMatch(/\.sync-conflict-box\s*\{[^}]*border-color:/)
+    expect(settingsCss).not.toMatch(/\.cat-icon\.(blue|amber|violet|green|orange|indigo|teal)\b/)
   })
 
-  it('keeps the native layer rules that shared components depend on', () => {
-    const native = readFileSync(join(__dirname, 'styles', 'native.css'), 'utf8')
-    // Scrollable segmented rows scroll sideways instead of clipping (narrow screens).
-    expect(native).toMatch(/\.segmented\.scrollable[^{]*\{[^}]*overflow-x:\s*auto/)
-    // Compact menus are bottom action sheets with a backdrop and cancel button.
-    expect(native).toMatch(/\.menu\.sheet\s*\{[^}]*position:\s*fixed/)
-    expect(native).toContain('.menu-sheet-backdrop')
-    expect(native).toContain('.menu-sheet-cancel')
-    // Collapsing large title bar and reduced-motion opt-out.
-    expect(native).toMatch(/\.mobile-nav-bar\.visible\s*\{/)
-    expect(native).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
+  it('uses --ime-lift instead of raw --native-ime for mobile keyboard lift in base.css', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    expect(base).toContain('var(--ime-lift, 0px)')
+    expect(base).not.toContain('var(--native-ime')
+  })
+
+  it('keeps shared component, shell, modal detent, menu, and exit-first ChainPath invariants in base.css', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+
+    // Scrollable segmented rows scroll sideways instead of clipping on narrow screens.
+    expect(base).toMatch(/\.segmented\.scrollable[^{]*\{[^}]*overflow-x:\s*auto/)
+
+    // Menus & mobile action sheets.
+    expect(base).toMatch(/\.menu\.sheet\s*\{[^}]*position:\s*fixed/)
+    expect(base).toContain('.menu-sheet-backdrop')
+    expect(base).toContain('.menu-sheet-cancel')
+    expect(base).toContain('.menu-trigger-dot')
+    expect(base).toContain('.menu-trigger-badge')
+    expect(base).toMatch(/\.menu\s*\{[^}]*max-width:\s*var\(--menu-max-w,\s*min\(260px,\s*calc\(100vw - 16px\)\)\)/)
+    expect(base).toMatch(/\.menu\s*\{[^}]*--menu-shift-x/)
+
+    // High-opacity mobile tabbar (no bleed-through) + collapsing large title bar.
+    expect(base).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*background:\s*var\(--tabbar-bg\)/)
+    expect(base).toMatch(/\.mobile-nav-bar\.visible\s*\{/)
+
+    // Modal sheet detents, grabber, and single --safe-bottom padding (not on .modal itself).
+    expect(base).toContain('.modal.detent-auto')
+    expect(base).toContain('.modal.detent-medium')
+    expect(base).toContain('.modal.detent-tall')
+    expect(base).toContain('.modal-grabber')
+    expect(base).toMatch(/\.modal:not\(\.has-footer\)\s+\.modal-body\s*\{[^}]*var\(--safe-bottom\)/)
+
+    // Exit-first ChainPath: no shrink-floor inversion (min-width: 2.5em) and non-wrapping role badges.
+    expect(base).not.toContain('min-width: 2.5em')
+    expect(base).toMatch(/\.chain-exit\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
+    expect(base).toMatch(/\.chain-step-role\s*\{[^}]*white-space:\s*nowrap;/)
+
+    // Reduced-motion opt-out.
+    expect(base).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
 })

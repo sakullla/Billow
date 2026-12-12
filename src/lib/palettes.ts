@@ -31,17 +31,17 @@ export interface PaletteMeta {
  * tint; graphite stays neutral.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f2f2f7',
-  chrome: '#e8e8ed',
+  bg: '#f4f5f8',
+  chrome: '#eceef3',
   surface: '#ffffff',
-  text: '#111114',
+  text: '#111318',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#000000',
-  chrome: '#161618',
-  surface: '#1c1c1e',
-  text: '#f5f5f7',
+  bg: '#0c0e13',
+  chrome: '#11141b',
+  surface: '#161a23',
+  text: '#f3f5f8',
 } as const
 
 /**

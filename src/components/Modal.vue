@@ -26,6 +26,8 @@ const props = withDefaults(
     title: string
     open?: boolean
     wide?: boolean
+    /** Sheet height preset on compact viewports (`auto`: >=36dvh, `medium`: >=56dvh, `tall`: 88dvh / 760px desktop). */
+    detent?: 'auto' | 'medium' | 'tall'
     subtitle?: string
     /** Return false (or resolve false) to keep the dialog open, e.g. unsaved editor changes. */
     beforeClose?: () => boolean | Promise<boolean>
@@ -33,7 +35,7 @@ const props = withDefaults(
     initialFocus?: () => HTMLElement | null | undefined
     closeOnBackdrop?: boolean
   }>(),
-  { open: true, closeOnBackdrop: true },
+  { open: true, detent: 'auto', closeOnBackdrop: true },
 )
 const emit = defineEmits<{ close: [] }>()
 
@@ -68,6 +70,17 @@ function onAfterLeave() {
   dragging.value = false
 }
 
+function readOverlayBaseAlpha(): number {
+  if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--overlay-alpha').trim()
+    const parsed = Number.parseFloat(raw)
+    if (Number.isFinite(parsed) && parsed > 0 && parsed <= 1) return parsed
+    const theme = document.documentElement.getAttribute('data-theme')
+    if (theme === 'dark') return 0.58
+  }
+  return 0.34
+}
+
 const sheetStyle = computed(() => {
   if (dragY.value <= 0) return undefined
   return dragging.value
@@ -76,9 +89,10 @@ const sheetStyle = computed(() => {
 })
 const overlayStyle = computed(() => {
   if (dragY.value <= 0) return undefined
-  const alpha = Math.max(0.08, 0.46 * (1 - dragY.value / 340))
+  const baseAlpha = readOverlayBaseAlpha()
+  const alpha = Math.max(0.06, baseAlpha * (1 - dragY.value / 340))
   return {
-    background: `rgba(var(--overlay-rgb, 12, 18, 20), ${alpha.toFixed(3)})`,
+    background: `rgba(var(--overlay-rgb, 12, 16, 24), ${alpha.toFixed(3)})`,
     ...(dragging.value ? { transition: 'none' } : {}),
   }
 })
@@ -92,7 +106,7 @@ function onSheetTouchStart(event: TouchEvent) {
   if (!isSheetViewport() || props.closeOnBackdrop === false || event.touches.length !== 1) return
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"], [role="slider"]')) return
-  const inHeader = Boolean(target?.closest('.modal-head'))
+  const inHeader = Boolean(target?.closest('.modal-head, .modal-grabber'))
   const atTop = !bodyEl.value || bodyEl.value.scrollTop <= 0
   if (!inHeader && !atTop) return
   const touch = event.touches[0]!
@@ -199,7 +213,8 @@ function resolveInitialFocus(): HTMLElement | null | undefined {
         <section
           ref="panel"
           class="modal"
-          :class="{ wide, dragging }"
+          :class="[`detent-${detent}`, { wide, dragging, 'has-footer': Boolean($slots.footer) }]"
+          :data-detent="detent"
           :style="sheetStyle"
           role="dialog"
           aria-modal="true"
@@ -210,13 +225,16 @@ function resolveInitialFocus(): HTMLElement | null | undefined {
           @touchend="onSheetTouchEnd"
           @touchcancel="onSheetTouchCancel"
         >
+          <div class="modal-grabber" aria-hidden="true">
+            <span class="modal-grabber-bar" />
+          </div>
           <header class="modal-head">
-            <div>
+            <div class="min0">
               <h2 :id="titleId">{{ title }}</h2>
               <p v-if="subtitle" :id="subtitleId" class="muted small">{{ subtitle }}</p>
             </div>
             <button type="button" class="icon-btn" :aria-label="tr('关闭')" @click="requestClose">
-              <Icon name="x" />
+              <Icon name="x" :size="16" />
             </button>
           </header>
           <div ref="bodyEl" class="modal-body">

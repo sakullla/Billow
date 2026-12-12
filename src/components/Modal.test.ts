@@ -152,6 +152,50 @@ describe('Modal', () => {
     expect(modal.style.transform).toBe('')
     wrapper.unmount()
   })
+
+  it('supports detent presets, renders mobile grabber handle, tracks footer class, and syncs drag backdrop alpha', async () => {
+    document.documentElement.classList.add('compact')
+    document.documentElement.style.setProperty('--overlay-alpha', '0.58')
+    try {
+      const tall = mount(Modal, {
+        attachTo: document.body,
+        props: { title: '网络检测', open: true, detent: 'tall', wide: true },
+        slots: { default: '<p>内容</p>' },
+      })
+      await settle()
+      const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(dialog.getAttribute('data-detent')).toBe('tall')
+      expect(dialog.classList.contains('detent-tall')).toBe(true)
+      expect(dialog.classList.contains('wide')).toBe(true)
+      expect(dialog.classList.contains('has-footer')).toBe(false)
+      const grabber = dialog.querySelector<HTMLElement>('.modal-grabber')!
+      expect(grabber).not.toBeNull()
+
+      // Dragging from the grabber syncs backdrop opacity with --overlay-alpha.
+      const touch = (clientY: number) => [{ clientX: 120, clientY } as Touch]
+      grabber.dispatchEvent(new TouchEvent('touchstart', { touches: touch(100), bubbles: true }))
+      grabber.dispatchEvent(new TouchEvent('touchmove', { touches: touch(134), bubbles: true, cancelable: true }))
+      await nextTick()
+      const overlay = document.body.querySelector<HTMLElement>('.overlay')!
+      // 0.58 * (1 - 34/340) = 0.522
+      expect(overlay.style.background).toContain('0.522')
+      tall.unmount()
+
+      const mediumWithFooter = mount(Modal, {
+        attachTo: document.body,
+        props: { title: '中型抽屉', open: true, detent: 'medium' },
+        slots: { default: '<p>正文</p>', footer: '<button type="button">保存</button>' },
+      })
+      await settle()
+      const mediumDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(mediumDialog.getAttribute('data-detent')).toBe('medium')
+      expect(mediumDialog.classList.contains('detent-medium')).toBe(true)
+      expect(mediumDialog.classList.contains('has-footer')).toBe(true)
+      mediumWithFooter.unmount()
+    } finally {
+      document.documentElement.style.removeProperty('--overlay-alpha')
+    }
+  })
 })
 
 describe('SelectField accessibility and viewport dismissal', () => {

@@ -81,6 +81,11 @@ const PATHS: Record<string, string> = {
   'wrap-text': 'M3 6h18M3 12h15a3 3 0 1 1 0 6h-4M16 16l-2 2 2 2M3 18h7',
   lock: 'M7 11V7a5 5 0 0 1 10 0v4M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2Z',
   star: 'm12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2Z',
+  wifi: 'M5 12.55a11 11 0 0 1 14.08 0M1.42 9a16 16 0 0 1 21.16 0M8.53 16.11a6 6 0 0 1 6.95 0M12 20h.01',
+  'shield-check': 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10ZM9 12l2 2 4-4',
+  'shield-alert': 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10ZM12 8v4M12 16h.01',
+  'check-circle': 'M22 11.08V12a10 10 0 1 1-5.93-9.14M22 4 12 14.01l-3-3',
+  server: 'M4 4h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2ZM6 8h.01M6 18h.01',
 }
 
 // Kernel proxy-group types reuse the built-in group icons, so a group without a
@@ -102,7 +107,7 @@ import { computed } from 'vue'
 // or 30/40 (empty states and the power action) without a second scale to maintain.
 const props = withDefaults(defineProps<{ name: string; size?: number; stroke?: number; label?: string }>(), {
   size: 18,
-  stroke: 1.8,
+  stroke: 1.75,
 })
 
 const d = computed(() => PATHS[props.name] ?? PATHS[ALIASES[props.name] ?? ''] ?? PATHS.info)

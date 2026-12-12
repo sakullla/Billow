@@ -138,6 +138,7 @@ const hasRuleReturn = computed(
 const showBack = computed(
   () => compact.value && (TOOL_PAGES.includes(store.page.value) || hasConnectionReturn.value || hasRuleReturn.value),
 )
+provide('mobileBackBar', showBack)
 /** Desktop shows a contextual return bar only when drilling from connection detail or rules into another page (R4, R5). */
 const showDesktopConnectionReturn = computed(() => !compact.value && hasConnectionReturn.value)
 const showDesktopRuleReturn = computed(() => !compact.value && !hasConnectionReturn.value && hasRuleReturn.value)
@@ -907,7 +908,7 @@ defineExpose({ store })
             :data-page="item.id"
             @click="store.go(item.id)"
           >
-            <Icon :name="item.icon" />
+            <Icon :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 1.9 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
             <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connection_total }}</span>
           </button>
@@ -924,7 +925,7 @@ defineExpose({ store })
           :data-page="settingsPage.id"
           @click="store.go(settingsPage.id)"
         >
-          <Icon :name="settingsPage.icon" />
+          <Icon :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 1.9 : 1.75" />
           <span class="nav-item-label">{{ settingsPage.label }}</span>
           <span v-if="store.appUpdate.offer.value" class="tag nav-update-tag">{{ tr('更新') }}</span>
         </button>
@@ -997,7 +998,7 @@ defineExpose({ store })
           <span>{{ backLabel }}</span>
         </button>
         <span v-if="backTitle" class="back-bar-title ellipsis" aria-hidden="true">{{ backTitle }}</span>
-        <span class="back-bar-spacer" aria-hidden="true" />
+        <div id="mobile-back-actions" class="back-bar-actions" data-testid="mobile-back-actions" />
       </div>
       <div v-else-if="showDesktopConnectionReturn" class="back-bar context-return-bar">
         <button type="button" class="back-btn" data-testid="connection-return" @click="goBack">
@@ -1089,7 +1090,7 @@ defineExpose({ store })
         @click="selectMobileTab(item.id)"
       >
         <span class="tab-icon-wrap">
-          <Icon :name="item.icon" :size="22" :stroke="isTabCurrent(item.id) ? 2.15 : 1.75" />
+          <Icon :name="item.icon" :size="21" :stroke="isTabCurrent(item.id) ? 1.9 : 1.75" />
         </span>
         <span class="tab-label">{{ item.label }}</span>
       </button>

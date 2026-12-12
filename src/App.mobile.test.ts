@@ -147,23 +147,22 @@ describe('phone layout', () => {
     expect(vpnConnect).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps list ends reachable above the dock and inside the picker sheet (R8)', () => {
-    // Layout is absent in happy-dom, so guard the rules that create the clearance.
-    const css = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
-    expect(css.length, 'raw stylesheet').toBeGreaterThan(1000)
-    const rule = (selector: string) => {
-      const at = css.lastIndexOf(`${selector} {`)
+  it('keeps list ends reachable above the high-opacity dock and inside the picker sheet (R8)', () => {
+    // Layout is absent in happy-dom, so guard the rules that create the clearance and prevent bleed-through.
+    const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
+    expect(baseCss.length, 'base stylesheet').toBeGreaterThan(1000)
+    const rule = (css: string, selector: string) => {
+      const at = css.lastIndexOf(`\n${selector} {`)
       expect(at, selector).toBeGreaterThan(-1)
-      return css.slice(at, css.indexOf('}', at))
+      return css.slice(at + 1, css.indexOf('}', at))
     }
-    expect(rule('.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\)/)
-    // The native layer loads last and owns the final clearance under the docked tab bar.
-    const nativeCss = readFileSync(resolve(process.cwd(), 'src/styles/native.css'), 'utf8')
-    const nativePage = nativeCss.slice(nativeCss.lastIndexOf('.compact .page {'))
-    expect(nativePage.slice(0, nativePage.indexOf('}'))).toMatch(/padding-bottom:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\)/)
+    expect(rule(baseCss, '.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\)/)
+    expect(rule(baseCss, '.compact .tabbar')).toMatch(/background:\s*var\(--tabbar-bg\)/)
+    expect(tokensCss).toMatch(/--tabbar-bg:\s*rgba\([^)]*0\.95\)/)
     // The picker list scrolls with the sheet body, never in a nested box that could clip its last row.
-    expect(rule('.node-picker-list')).not.toMatch(/max-height|overflow/)
-    expect(css).not.toMatch(/\.compact \.node-picker-list\s*\{[^}]*max-height/)
+    expect(rule(baseCss, '.node-picker-list')).not.toMatch(/max-height|overflow/)
+    expect(baseCss).not.toMatch(/\.compact \.node-picker-list\s*\{[^}]*max-height/)
   })
 
   it('keeps a quiet, tappable latency slot on untested proxy rows', async () => {
@@ -419,27 +418,25 @@ describe('phone layout', () => {
   })
 
   it('keeps mobile proxy controls reachable before and after a speed test', async () => {
-    const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
-    const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
+    const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+    const proxiesProfilesCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
 
-    // Proxies page rules live in the view's own stylesheet (native redesign).
+    // Proxies page rules live in the view's own stylesheet and views/proxies-profiles.css.
     const proxiesStyle = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     // Touch devices must not keep sticky hover box on .group-toggle
     expect(proxiesStyle).toMatch(/@media\s*\(hover:\s*hover\)\s*\{\s*\.page\.proxies\s+\.group-toggle:hover/)
     // Mobile fastest pill shows text ("最快") and hides the duplicate zap icon next to group-test
-    expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.icon\s*\{\s*display:\s*none;/)
-    expect(redesignCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
+    expect(proxiesProfilesCss).toMatch(/\.compact\s+\.group-fastest\s+\.icon\s*\{\s*display:\s*none;/)
+    expect(proxiesProfilesCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
     // Group title line never wraps into uneven 3-line cards, and the tabbar sits flush at the bottom absorbing the home-indicator safe area
     expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
-    // The docked glass tab bar lives in the native component layer (loaded last).
-    const nativeCss = readFileSync(resolve(process.cwd(), 'src/styles/native.css'), 'utf8')
-    expect(nativeCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
+    expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
     // Mobile group-now strips leading airport 【PREFIX】 tags so server names stay readable
     expect(proxiesStyle).toMatch(/\.compact\s+\.page\.proxies\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways
-    expect(stylesCss).toMatch(/\.shell\.compact\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
-    expect(stylesCss).toMatch(/\.main\s*\{[^}]*overflow-x:\s*hidden;/)
-    expect(stylesCss).toMatch(/\.main\s*\{[^}]*min-width:\s*0;/)
+    expect(baseCss).toMatch(/\.shell\.compact\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+    expect(baseCss).toMatch(/\.main\s*\{[^}]*overflow-x:\s*hidden;/)
+    expect(baseCss).toMatch(/\.main\s*\{[^}]*min-width:\s*0;/)
 
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
     expect(proxiesVue).toMatch(/\.proxy-filter-drawer\s*\{[^}]*min-width:\s*0;/)
@@ -766,5 +763,52 @@ describe('phone layout', () => {
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
+  })
+
+  it('shows a single visible title and back-bar action teleport slot on mobile secondary pages', async () => {
+    const { wrapper } = await mountPhone()
+    const store = storeOf(wrapper)
+    store.go('connections')
+    await settle(60)
+
+    expect(wrapper.get('.back-bar-title').text()).toBe('连接')
+    expect(wrapper.find('#mobile-back-actions').exists()).toBe(true)
+    const header = wrapper.get('.large-title-header')
+    expect(header.classes()).toContain('is-compact-bar')
+    expect(header.get('h1').classes()).toContain('sr-only')
+  })
+
+  it('renders ChainPath expanded detail as a floating step list with non-wrapping role badges', async () => {
+    const ChainPath = (await import('./components/ChainPath.vue')).default
+    const wrapper = mount(ChainPath, {
+      attachTo: document.body,
+      props: {
+        hops: ['自动选择', '🇸🇬 中转 01', '🇺🇸 落地出口节点-01'],
+        groups: new Set(['自动选择']),
+        fold: true,
+      },
+    })
+    mounted.push(wrapper)
+
+    expect(wrapper.get('[data-testid="chain-relay-badge"]').text()).toBe('链式')
+    expect(wrapper.get('.chain-exit').text()).toBe('🇺🇸 落地出口节点-01')
+    expect(wrapper.find('[data-testid="chain-detail"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="chain-relay-badge"]').trigger('click')
+    await flushPromises()
+
+    const detail = wrapper.get('[data-testid="chain-detail"]')
+    const roles = detail.findAll('.chain-detail-role').map((el) => el.text())
+    expect(roles).toEqual(['策略组', '中转', '出口'])
+    for (const role of detail.findAll('.chain-detail-role')) {
+      expect(role.classes()).toContain('chain-step-role')
+    }
+    expect(detail.attributes('style')).toContain('left:')
+    expect(detail.attributes('style')).toContain('top:')
+
+    // Escape closes the floating popover cleanly.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chain-detail"]').exists()).toBe(false)
   })
 })

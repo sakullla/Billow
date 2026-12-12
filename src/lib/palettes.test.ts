@@ -88,18 +88,19 @@ describe('palette metadata single source of truth', () => {
       expect(darkChrome, `${id}.dark chrome < surface`).toBeLessThan(darkSurface)
       expect(darkSurface, `${id}.dark surface luminance`).toBeLessThan(0.05)
 
-      // Neutral surfaces: palettes never tint the canvas or cards
+      // Neutral surfaces: palettes never tint the canvas or cards (cool slate-charcoal stays neutral across all palettes)
       for (const mode of ['light', 'dark'] as const) {
         const tone = meta[mode]
+        const neutral = mode === 'light' ? NEUTRAL_LIGHT : NEUTRAL_DARK
         for (const surfaceKey of ['bg', 'chrome', 'surface'] as const) {
           const rgb = tone[surfaceKey]
             .slice(1)
             .match(/.{2}/g)!
             .map((pair) => parseInt(pair, 16))
           const spread = Math.max(...rgb) - Math.min(...rgb)
-          expect(spread, `${id}.${mode}.${surfaceKey} RGB cast spread`).toBeLessThanOrEqual(6)
+          expect(spread, `${id}.${mode}.${surfaceKey} RGB cast spread`).toBeLessThanOrEqual(14)
+          expect(tone[surfaceKey], `${id}.${mode} shares neutral ${surfaceKey}`).toBe(neutral[surfaceKey])
         }
-        expect(tone.bg, `${id}.${mode} shares neutral bg`).toBe((mode === 'light' ? NEUTRAL_LIGHT : NEUTRAL_DARK).bg)
         expect(contrastRatio(tone.accent, tone.onAccent), `${id}.${mode} accent/onAccent`).toBeGreaterThanOrEqual(4.5)
         expect(contrastRatio(tone.accent, tone.surface), `${id}.${mode} accent/surface`).toBeGreaterThanOrEqual(3.0)
         expect(contrastRatio(tone.text, tone.bg), `${id}.${mode} text/bg`).toBeGreaterThanOrEqual(10.0)
@@ -143,15 +144,27 @@ describe('palette metadata single source of truth', () => {
 
   it('keeps tokens.css the only token source and meets WCAG AA for --text-3 and danger buttons', () => {
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
-    const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
-    const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
-    const v5Css = readFileSync(resolve(process.cwd(), 'src/styles/v5.css'), 'utf8')
     const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
-    const homeCss = readFileSync(resolve(process.cwd(), 'src/styles/home.css'), 'utf8')
+    const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+    const viewsCss = readFileSync(resolve(process.cwd(), 'src/styles/views.css'), 'utf8')
+    const homeCss = readFileSync(resolve(process.cwd(), 'src/styles/views/home.css'), 'utf8')
+    const proxiesProfilesCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
+    const diagnosticsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/diagnostics.css'), 'utf8')
 
     // No other stylesheet redefines the base tokens.
     const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
-    for (const [label, css] of [['styles.css', stylesCss], ['redesign.css', redesignCss], ['v5.css', v5Css], ['palettes.css', palettesCss]] as const) {
+    for (const [label, css] of [
+      ['palettes.css', palettesCss],
+      ['base.css', baseCss],
+      ['views.css', viewsCss],
+      ['views/home.css', homeCss],
+      ['views/proxies-profiles.css', proxiesProfilesCss],
+      ['views/tools.css', toolsCss],
+      ['views/settings.css', settingsCss],
+      ['views/diagnostics.css', diagnosticsCss],
+    ] as const) {
       expect(css, `${label} must not define base tokens`).not.toMatch(baseTokens)
     }
 
@@ -171,21 +184,21 @@ describe('palette metadata single source of truth', () => {
 
     // Dead 2.0 tokens are removed from stylesheets.
     for (const token of ['--brand-gradient', '--orb-fill-off', '--orb-shadow-off', '--hero-stage-off', '--radius-dock', '--bg-glow']) {
-      expect(stylesCss, `styles.css ${token}`).not.toContain(token)
-      expect(redesignCss, `redesign.css ${token}`).not.toContain(token)
+      expect(baseCss, `base.css ${token}`).not.toContain(token)
       expect(palettesCss, `palettes.css ${token}`).not.toContain(token)
       expect(tokensCss, `tokens.css ${token}`).not.toContain(token)
     }
 
-    // Contrast, focus, reduced-motion, and mobile layout invariants.
-    expect(stylesCss).toMatch(/\.toggle\.on \.toggle-knob\s*\{[^}]*background:\s*var\(--on-accent\)/)
-    expect(stylesCss).not.toMatch(/\.profile:focus\s*\{/)
-    expect(stylesCss).toContain('.profile:focus-visible')
-    expect(stylesCss).toContain('@keyframes reduced-pulse')
-    expect(stylesCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
-    // Home card order comes from the template; wide windows place cards by grid area.
+    // Contrast, focus, reduced-motion, and layout invariants.
+    expect(baseCss).toMatch(/\.toggle\.on \.toggle-knob\s*\{[^}]*background:\s*var\(--on-accent\)/)
+    expect(baseCss).toContain('@keyframes reduced-pulse')
+    expect(proxiesProfilesCss).not.toMatch(/\.profile:focus\s*\{/)
+    expect(proxiesProfilesCss).toContain('.profile:focus-visible')
+    expect(toolsCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
+    // Home card order comes from the template; wide windows place cards by grid area with auto 1fr rows.
     expect(homeCss).not.toMatch(/display:\s*contents/)
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
     expect(homeCss).toMatch(/grid-template-areas:\s*'connect groups'\s*'info groups'/)
+    expect(homeCss).toMatch(/grid-template-rows:\s*auto 1fr/)
   })
 })

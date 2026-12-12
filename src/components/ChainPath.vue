@@ -1,14 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { splitNodePrefix } from '../lib/format'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
 
 /**
- * A proxy chain in reading order: the group a rule or selector starts from first,
- * any upstream transit server (`dialer-proxy` / `relay`), and the exit server last.
- * Inline keeps the server relay readable and folds policy groups first; steps lists
- * every hop with its role (`策略组` / `中转` / `出口`).
+ * Exit-first proxy chain display:
+ * - Prioritizes the final exit server name (`flex: 1 1 auto; min-width: 0`) so it
+ *   never collapses to 1–3 chars behind policy groups or relay hops.
+ * - On narrow viewports (`< 300px` container), folds policy groups and relay text
+ *   cleanly behind a compact `链式` badge (or `+N` count), while wide desktop slots
+ *   show `relay → exit` with relay truncating first.
+ * - Tap-to-expand `[data-testid="chain-detail"]` renders as a viewport-clamped
+ *   floating popover with horizontal non-wrapping step role badges (`策略组`/`中转`/`出口`),
+ *   so it never stretches or distorts parent card rows.
  */
 const props = defineProps<{
   hops: readonly string[]
@@ -17,7 +22,7 @@ const props = defineProps<{
   variant?: 'inline' | 'steps'
   /** Style the exit like the connection table's outbound pill. */
   pill?: boolean
-  /** In a narrow slot, fold policy groups first rather than clipping the server name. */
+  /** In a narrow slot, fold policy groups and relay text cleanly to preserve exit legibility. */
   fold?: boolean
   /** Allow tapping anywhere on a multi-hop inline chain to toggle full path details. */
   expandable?: boolean
@@ -71,7 +76,47 @@ const canExpand = computed(
 )
 
 const rootEl = ref<HTMLElement | null>(null)
+const detailEl = ref<HTMLElement | null>(null)
 const expanded = ref(false)
+const popoverStyle = ref<Record<string, string>>({})
+
+function updatePopoverPosition() {
+  if (typeof window === 'undefined' || !rootEl.value) {
+    popoverStyle.value = {}
+    return
+  }
+  const rect = rootEl.value.getBoundingClientRect()
+  const vw = window.innerWidth || 390
+  const vh = window.innerHeight || 844
+  const margin = 16
+  const maxW = Math.min(340, Math.max(220, vw - margin * 2))
+  const measuredW = detailEl.value?.offsetWidth || Math.min(280, maxW)
+  const measuredH = detailEl.value?.offsetHeight || 120
+
+  // Graceful fallback in jsdom/happy-dom where layout rects are zeroed.
+  if (rect.width === 0 && rect.height === 0) {
+    popoverStyle.value = { left: `${margin}px`, top: `${margin}px` }
+    return
+  }
+
+  let left = rect.left
+  if (left + measuredW > vw - margin) {
+    left = vw - margin - measuredW
+  }
+  left = Math.max(margin, left)
+
+  const gap = 6
+  const spaceBelow = vh - rect.bottom - margin
+  const placeAbove = spaceBelow < measuredH + gap && rect.top > measuredH + margin
+  const top = placeAbove
+    ? Math.max(margin, rect.top - measuredH - gap)
+    : Math.min(vh - margin - measuredH, rect.bottom + gap)
+
+  popoverStyle.value = {
+    left: `${Math.round(left)}px`,
+    top: `${Math.round(Math.max(margin, top))}px`,
+  }
+}
 
 function closeExpanded() {
   expanded.value = false
@@ -99,17 +144,30 @@ function onEscapeKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') closeExpanded()
 }
 
+function onViewportChange() {
+  closeExpanded()
+}
+
 function detachListeners() {
-  if (typeof document === 'undefined') return
-  document.removeEventListener('pointerdown', onOutsidePointerDown, true)
-  document.removeEventListener('keydown', onEscapeKeydown)
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', onOutsidePointerDown, true)
+    document.removeEventListener('keydown', onEscapeKeydown)
+    document.removeEventListener('scroll', onViewportChange, true)
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', onViewportChange)
+  }
 }
 
 watch(expanded, (open) => {
   if (typeof document === 'undefined') return
   if (open) {
+    updatePopoverPosition()
+    void nextTick(updatePopoverPosition)
     document.addEventListener('pointerdown', onOutsidePointerDown, true)
     document.addEventListener('keydown', onEscapeKeydown)
+    document.addEventListener('scroll', onViewportChange, true)
+    window.addEventListener('resize', onViewportChange)
   } else {
     detachListeners()
   }
@@ -147,7 +205,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
       <span class="chain-step-name">{{ hop }}</span>
       <span
         v-if="stepRole(hop, index).label"
-        class="chain-step-tag"
+        class="chain-step-tag chain-step-role"
         :class="stepRole(hop, index).kind"
       >{{ stepRole(hop, index).label }}</span>
     </li>
@@ -195,7 +253,7 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
           :title="tr('点击查看完整链路')"
           data-testid="chain-relay-badge"
           @click="toggleExpanded"
-        >{{ tr('链式') }}</span>
+        ><Icon name="link" :size="10" :stroke="2" class="chain-relay-glyph" />{{ tr('链式') }}</span>
         <span class="chain-relay" data-testid="chain-relay">{{ lastRelay }}</span>
         <span class="chain-relay-arrow" aria-hidden="true">→</span>
       </template>
@@ -203,83 +261,119 @@ function stepRole(hop: string, index: number): { kind: 'exit' | 'relay' | 'group
     </span>
     <span
       v-if="expanded"
+      ref="detailEl"
       class="chain-detail"
+      :style="popoverStyle"
       role="status"
       :aria-label="full"
       data-testid="chain-detail"
       @click="toggleExpanded"
     >
-      <template v-for="(hop, index) in hops" :key="`d:${index}:${hop}`">
-        <span v-if="index > 0" class="chain-detail-sep" aria-hidden="true">→</span>
-        <span class="chain-detail-hop" :class="stepRole(hop, index).kind">
-          <span>{{ hop }}</span>
-          <span v-if="stepRole(hop, index).label" class="chain-detail-role">{{ stepRole(hop, index).label }}</span>
-        </span>
-      </template>
+      <span
+        v-for="(hop, index) in hops"
+        :key="`d:${index}:${hop}`"
+        class="chain-detail-row"
+        :class="stepRole(hop, index).kind"
+      >
+        <span class="chain-detail-dot" aria-hidden="true" />
+        <span class="chain-detail-name">{{ hop }}</span>
+        <span v-if="stepRole(hop, index).label" class="chain-detail-role chain-step-role" :class="stepRole(hop, index).kind">{{ stepRole(hop, index).label }}</span>
+      </span>
     </span>
   </span>
 </template>
 
 <style scoped>
-.chain-expanded {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  max-width: 100%;
-  white-space: normal;
-}
-
 .chain-expandable,
 .chain-trigger {
   cursor: pointer;
 }
 
+.chain-relay-glyph {
+  flex: none;
+  opacity: 0.85;
+}
+
 .chain-detail {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 3px 5px;
-  max-width: 100%;
-  padding: 5px 8px;
-  border-radius: 8px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  font-size: 11.5px;
+  position: fixed;
+  z-index: var(--z-popover, 60);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: min(260px, calc(100vw - 32px));
+  max-width: min(340px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border-input);
+  box-shadow: var(--shadow-lg), var(--card-highlight);
+  font-size: 12px;
   line-height: 1.4;
   color: var(--text-2);
   white-space: normal;
-  word-break: break-word;
   cursor: pointer;
 }
 
-.chain-detail-hop {
-  display: inline-flex;
+.chain-detail-row {
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
 }
 
-.chain-detail-hop.exit {
-  color: var(--text);
-  font-weight: 600;
+.chain-detail-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
 }
 
-.chain-detail-hop.relay {
-  color: var(--accent-ink);
+.chain-detail-row.relay .chain-detail-dot {
+  background: var(--fair);
+}
+
+.chain-detail-row.exit .chain-detail-dot {
+  background: var(--accent);
+}
+
+.chain-detail-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+
+.chain-detail-row.relay .chain-detail-name {
+  color: var(--text);
   font-weight: 560;
+}
+
+.chain-detail-row.exit .chain-detail-name {
+  color: var(--text);
+  font-weight: 640;
 }
 
 .chain-detail-role {
-  padding: 0 4px;
-  border-radius: 4px;
+  flex: none;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 5px;
   background: var(--sunken);
   color: var(--text-3);
-  font-size: 10px;
-  font-weight: 560;
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
-.chain-detail-sep {
-  color: var(--text-3);
+.chain-detail-role.relay {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+}
+
+.chain-detail-role.exit {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 </style>

@@ -1,0 +1,36 @@
+/* ═══════════════════════════════════════════════════════════════════════════
+   Diagnostics Center — Network Check, Exit IP Sheet, Traffic Stats & DNS Query.
+   Shared container tokens and helper primitives; component-specific layout
+   expands here in T7.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+.diag-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.diag-section-label {
+  font-size: var(--text-xs);
+  font-weight: 640;
+  letter-spacing: 0.03em;
+  color: var(--text-3);
+}
+.diag-mono-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.diag-mono-table th,
+.diag-mono-table td {
+  padding: 6px 8px;
+  border-top: 1px solid var(--separator);
+  text-align: left;
+  vertical-align: top;
+}
+.diag-mono-table tr:first-child th,
+.diag-mono-table tr:first-child td {
+  border-top: 0;
+}
