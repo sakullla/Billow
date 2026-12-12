@@ -4,9 +4,11 @@ import { formatSpeed } from '../lib/format'
 import { tr } from '../lib/i18n'
 import Icon from './Icon.vue'
 
-/** `collecting` hides the curves until the session has enough samples to show a trend (R2). */
-/** `hideLegend` is for hosts that already label both series (Home's rate column), so the key is not shown twice. */
-const props = defineProps<{ up: number[]; down: number[]; height?: number; collecting?: boolean; hideLegend?: boolean }>()
+/**
+ * The window is pre-filled with zeros, so a fresh session draws the samples it
+ * has over a flat baseline instead of a "collecting" placeholder (R3).
+ * `hideLegend` is for hosts that already label both series (Home's rate column), so the key is not shown twice. */
+const props = defineProps<{ up: number[]; down: number[]; height?: number; hideLegend?: boolean }>()
 
 const W = 600
 const H = computed(() => props.height ?? 140)
@@ -136,7 +138,6 @@ const inspected = computed(() => {
 let touchActive = false
 
 function updateHoverFromEvent(event: PointerEvent) {
-  if (props.collecting) return
   const el = chartEl.value
   const count = sampleCount.value
   if (!el || count < 2) return
@@ -191,14 +192,12 @@ onBeforeUnmount(() => {
 
 // The chart is the summary of the last minute, so the accessible name carries the numbers.
 const label = computed(() =>
-  props.collecting
-    ? tr('正在采集流量数据')
-    : tr('最近一分钟流量，峰值 {0}，当前下载 {1}，上传 {2}', { 0: formatSpeed(highest.value), 1: formatSpeed(last(props.down)), 2: formatSpeed(last(props.up)) }),
+  tr('最近一分钟流量，峰值 {0}，当前下载 {1}，上传 {2}', { 0: formatSpeed(highest.value), 1: formatSpeed(last(props.down)), 2: formatSpeed(last(props.up)) }),
 )
 </script>
 
 <template>
-  <div class="chart-wrap" :class="{ idle: !collecting && highest === 0 }">
+  <div class="chart-wrap" :class="{ idle: highest === 0 }">
     <!-- One header row: the legend, swapped for the hovered sample's readout, so nothing ever stacks. -->
     <div class="chart-head" :class="{ inspecting: Boolean(inspected) }">
       <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
@@ -212,7 +211,7 @@ const label = computed(() =>
         <span class="legend-item up"><Icon name="up" :size="12" />{{ tr('上传') }}</span>
       </div>
       <span class="chart-head-end">
-        <span v-if="!collecting && highest > 0" class="chart-peak" aria-hidden="true" :title="tr('最近一分钟内的最高速率（下载或上传）')" data-testid="chart-peak"> {{ tr('峰值') }} {{ formatSpeed(highest) }}
+        <span v-if="highest > 0" class="chart-peak" aria-hidden="true" :title="tr('最近一分钟内的最高速率（下载或上传）')" data-testid="chart-peak"> {{ tr('峰值') }} {{ formatSpeed(highest) }}
         </span>
         <slot name="head-end" />
       </span>
@@ -238,12 +237,10 @@ const label = computed(() =>
         </defs>
         <!-- One quiet mid guide instead of a dashed grid; the curves carry the information. -->
         <line x1="0" :x2="W" :y1="H / 2" :y2="H / 2" class="chart-grid" vector-effect="non-scaling-stroke" />
-        <template v-if="!collecting">
-          <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
-          <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />
-          <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-          <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
-        </template>
+        <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
+        <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />
+        <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />
+        <path :d="upLine" class="chart-line up" vector-effect="non-scaling-stroke" stroke-linecap="round" />
         <line
           v-if="inspected"
           :x1="inspected.svgX"
@@ -254,8 +251,7 @@ const label = computed(() =>
           vector-effect="non-scaling-stroke"
         />
       </svg>
-      <p v-if="collecting" class="chart-collecting small" role="status" data-testid="chart-collecting">{{ tr('正在采集流量…') }}</p>
-      <template v-if="inspected && !collecting">
+      <template v-if="inspected">
         <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
         <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
       </template>

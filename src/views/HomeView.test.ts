@@ -82,55 +82,53 @@ describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () =>
     expect(store.trafficStatsOpen.value).toBe(true)
   })
 
-  it('hides the Exit IP card when auto_exit_ip is off and shows/auto-queries it only when enabled', async () => {
+  it('keeps the Exit IP row request-free while auto_exit_ip is off and auto-queries only when enabled', async () => {
     const { wrapper, store, backend } = await mountHome()
     const exitSpy = vi.spyOn(backend, 'exitIp')
+    const row = () => wrapper.find('[data-testid="exit-ip-row"]')
 
-    // Offline + auto-query off -> card stays hidden and makes no request.
+    // Offline + auto-query off -> row stays hidden and makes no request.
     expect(store.autoExitIp.value).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(row().exists()).toBe(false)
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // Connect with auto-query off -> card stays hidden with zero background requests.
+    // Connect with auto-query off -> the row offers a lookup but sends zero background requests.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(row().find('[data-testid="exit-ip-query"]').exists()).toBe(true)
+    await settle(800)
     expect(exitSpy).not.toHaveBeenCalled()
 
-    // Enabling auto_exit_ip reveals the card and triggers lookup while connected.
+    // Enabling auto_exit_ip triggers the lookup while connected.
     await store.setAutoExitIp(true)
     await settle(600)
-    const card = () => wrapper.find('[data-testid="exit-ip-card"]')
-    expect(card().exists()).toBe(true)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(card().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
-    expect(card().find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
+    expect(row().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(row().find('[data-testid="exit-ip-stale"]').exists()).toBe(false)
 
-    // Manual refresh handles failure by keeping previous IP, then recovers on retry.
+    // A failed refresh keeps the previous IP and shows the reason, then recovers.
     exitSpy.mockRejectedValueOnce(new Error('出口 IP 查询超时'))
-    await card().find('[data-testid="exit-ip-refresh"]').trigger('click')
+    void store.queryExitIp({ manual: false })
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(2)
-    expect(card().find('[data-testid="exit-ip-error"]').text()).toContain('出口 IP 查询超时')
-    expect(card().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
-
-    await card().find('[data-testid="exit-ip-refresh"]').trigger('click')
+    expect(row().find('[data-testid="exit-ip-error"]').text()).toContain('出口 IP 查询超时')
+    expect(row().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    void store.queryExitIp({ manual: false })
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(3)
-    expect(card().find('[data-testid="exit-ip-error"]').exists()).toBe(false)
+    expect(row().find('[data-testid="exit-ip-error"]').exists()).toBe(false)
 
-    // Disconnecting keeps the card visible with an offline note while auto_exit_ip stays enabled.
+    // Disconnecting keeps the row with an offline note while auto_exit_ip stays enabled.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(800)
     expect(store.connected.value).toBe(false)
-    expect(card().exists()).toBe(true)
-    expect(card().find('[data-testid="exit-ip-offline"]').exists()).toBe(true)
+    expect(row().find('[data-testid="exit-ip-offline"]').exists()).toBe(true)
 
-    // Turning auto_exit_ip off hides the card again.
+    // Turning auto_exit_ip off hides the row again.
     await store.setAutoExitIp(false)
     await flushPromises()
-    expect(card().exists()).toBe(false)
+    expect(row().exists()).toBe(false)
   })
 
   it('renders localized English labels for Exit IP and Traffic Stats when enabled', async () => {
@@ -140,15 +138,15 @@ describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () =>
     await flushPromises()
 
     expect(wrapper.find('[data-testid="home-traffic-stats"]').text()).toContain('Traffic stats')
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-ip-row"]').text()).toContain('Exit IP')
 
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(wrapper.find('[data-testid="home-traffic-stats"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="open-traffic-stats"]').exists()).toBe(true)
-    const card = wrapper.find('[data-testid="exit-ip-card"]')
-    expect(card.exists()).toBe(true)
-    expect(card.find('[data-testid="exit-ip-refresh"]').exists()).toBe(true)
+    const row = wrapper.find('[data-testid="exit-ip-row"]')
+    expect(row.exists()).toBe(true)
+    expect(row.find('[data-testid="exit-ip-value"]').exists()).toBe(true)
   })
 })
 
@@ -323,7 +321,7 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     expect(wrapper.find('[data-testid="stop-failed-session"]').exists()).toBe(true)
   })
 
-  it('shows spinner during iOS checkingVpn, toggles exit IP auto-query, and supports TrafficChart pointerdown', async () => {
+  it('shows spinner during iOS checkingVpn, opens the exit IP sheet in place, and supports TrafficChart pointerdown', async () => {
     const ios = await mountHome({}, true)
     ios.store.snapshot.value = {
       ...ios.store.snapshot.value,
@@ -339,13 +337,13 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
 
-    const autoToggle = wrapper.find('[data-testid="exit-ip-auto-toggle"]')
-    expect(autoToggle.exists()).toBe(true)
-    expect(autoToggle.attributes('aria-pressed')).toBe('true')
-    await autoToggle.trigger('click')
+    // The row opens the sheet over Home; a fresh answer is shown without asking again.
+    const exitSpy = vi.spyOn(store.backend, 'exitIp')
+    await wrapper.find('[data-testid="exit-ip-row"]').trigger('click')
     await settle(300)
-    expect(store.autoExitIp.value).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    expect(store.exitIpSheetOpen.value).toBe(true)
+    expect(store.page.value).toBe('home')
+    expect(exitSpy).not.toHaveBeenCalled()
 
     // TrafficChart supports pointerdown for touch inspection.
     store.trafficSamples.value = 10
@@ -397,49 +395,33 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
 })
 
 describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
-  it('offers an on-demand Exit IP trigger when auto_exit_ip is off, with dismiss and enable-auto controls', async () => {
+  it('looks up the exit IP on demand from the row when auto_exit_ip is off', async () => {
     const { wrapper, store, backend } = await mountHome()
     const exitSpy = vi.spyOn(backend, 'exitIp')
 
-    // Disconnected + auto_exit_ip off: neither trigger nor card renders.
-    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
+    // Disconnected + auto_exit_ip off: no row.
+    expect(wrapper.find('[data-testid="exit-ip-row"]').exists()).toBe(false)
 
-    // Connected + auto_exit_ip off: trigger renders, zero background requests.
+    // Connected + auto_exit_ip off: row offers the lookup, zero background requests.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(exitSpy).not.toHaveBeenCalled()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
-    const trigger = wrapper.find('[data-testid="home-exit-ip-trigger"]')
-    expect(trigger.exists()).toBe(true)
+    const row = () => wrapper.find('[data-testid="exit-ip-row"]')
+    expect(row().find('[data-testid="exit-ip-query"]').exists()).toBe(true)
 
-    // Clicking trigger runs a single manual query and shows the temporary card with dismiss & auto-enable.
-    await trigger.trigger('click')
+    // One tap opens the sheet and runs a single manual query; the row shows the answer.
+    await row().trigger('click')
+    await settle(600)
+    expect(store.exitIpSheetOpen.value).toBe(true)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(row().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(row().find('[data-testid="exit-ip-query"]').exists()).toBe(false)
+
+    // Reopening with a current answer does not ask again.
+    store.closeExitIpSheet()
+    await row().trigger('click')
     await settle(600)
     expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(false)
-    const card = wrapper.find('[data-testid="exit-ip-card"]')
-    expect(card.exists()).toBe(true)
-    expect(card.find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
-    expect(card.find('[data-testid="exit-ip-auto-toggle"]').attributes('aria-pressed')).toBe('false')
-    expect(card.find('[data-testid="exit-ip-dismiss"]').exists()).toBe(true)
-
-    // Dismissing hides the temporary card and restores the lightweight trigger without extra requests.
-    await card.find('[data-testid="exit-ip-dismiss"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="exit-ip-card"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="home-exit-ip-trigger"]').exists()).toBe(true)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-
-    // Trigger again, then turn on auto_exit_ip directly from the card.
-    await wrapper.find('[data-testid="home-exit-ip-trigger"]').trigger('click')
-    await settle(600)
-    expect(exitSpy).toHaveBeenCalledTimes(2)
-    await wrapper.find('[data-testid="exit-ip-auto-toggle"]').trigger('click')
-    await flushPromises()
-    expect(store.autoExitIp.value).toBe(true)
-    expect(wrapper.find('[data-testid="exit-ip-dismiss"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="exit-ip-auto-toggle"]').attributes('aria-pressed')).toBe('true')
   })
 
   it('persists pinned groups through the store backend and reacts to store updates', async () => {
@@ -478,8 +460,8 @@ describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
     expect(badge.text()).toContain('Wi-Fi 场景已生效')
     expect(badge.text()).toContain('HomeRouter-5G')
     await badge.trigger('click')
+    // The focused row decides the settings tab (catalog-owned), so only page and focus are asserted here.
     expect(store.page.value).toBe('settings')
-    expect(store.settingsTab.value).toBe('network')
     expect(store.settingsFocus.value).toBe('wifi-scene')
 
     // Trigger WebDAV sync conflict.
@@ -510,86 +492,109 @@ describe('HomeView competitive parity upgrades (R5, R6, R7)', () => {
   })
 })
 
-describe('HomeView visual decluttering & Hero focus (R4)', () => {
-  it('surfaces active outbound mode in the Hero headline alongside status, node and live traffic while decluttering auxiliary cards', async () => {
+describe('HomeView one-screen layout (R3)', () => {
+  it('keeps status, power, node, mode and live rates in the connect card with two-step switching', async () => {
     const { wrapper, store, backend } = await mountHome()
+    const card = () => wrapper.find('[data-testid="home-status"]')
 
-    // Hero surfaces status + outbound mode badge + active node pill.
-    expect(wrapper.find('[data-testid="status"]').text()).toBe('未连接')
-    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('规则')
-    expect(wrapper.find('[data-testid="hero-node-pill"]').exists()).toBe(true)
-
-    // Secondary topbar utilities are styled as quiet inline actions while profile selector remains reachable.
-    expect(wrapper.find('[data-testid="copy-proxy-cmd"]').classes()).toContain('hero-util-btn')
-    expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
-
-    // Auxiliary cards adopt the calmer secondary tier while preserving all core actions.
-    for (const id of ['control-card', 'profile-card', 'groups-card']) {
-      expect(wrapper.find(`[data-testid="${id}"]`).classes()).toContain('home-aux-card')
+    expect(card().find('[data-testid="status"]').text()).toBe('未连接')
+    for (const id of ['power', 'hero-node-pill', 'mode-segmented']) {
+      expect(card().find(`[data-testid="${id}"]`).exists()).toBe(true)
     }
+    expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
+    expect(wrapper.find('.large-title-header h1').text()).toBe('Billow')
 
-    // Switching mode updates the Hero mode badge immediately and preserves direct-mode shortcut.
-    await wrapper.find('[data-testid="mode-segmented"] [data-value="global"]').trigger('click')
+    // Mode: one tap on a segment; direct mode keeps the one-tap return to rule mode.
+    const segment = (id: string) => card().find(`[data-testid="mode-segmented"] [data-value="${id}"]`)
+    expect(segment('rule').attributes('aria-checked')).toBe('true')
+    await segment('global').trigger('click')
     await settle(300)
-    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('全局')
-
-    await wrapper.find('[data-testid="mode-segmented"] [data-value="direct"]').trigger('click')
+    expect(store.snapshot.value.mode).toBe('global')
+    await segment('direct').trigger('click')
     await settle(300)
-    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('直连')
-    expect(wrapper.find('[data-testid="home-switch-rule"]').exists()).toBe(true)
-
+    expect(store.snapshot.value.mode).toBe('direct')
     await wrapper.find('[data-testid="home-switch-rule"]').trigger('click')
     await settle(300)
-    expect(wrapper.find('[data-testid="hero-mode-badge"]').text()).toBe('规则')
+    expect(store.snapshot.value.mode).toBe('rule')
 
-    // Connecting activates live traffic, runtime strip, and quiet on-demand Exit IP utility without background queries.
+    // Node: tap the node row, then a node in the picker.
+    await card().find('[data-testid="hero-node-pill"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
+
+    // Connecting shows rates and this session's usage at once, with no "collecting" placeholder.
     const exitSpy = vi.spyOn(backend, 'exitIp')
-    await wrapper.find('[data-testid="power"]').trigger('click')
+    store.trafficSamples.value = 0
+    await card().find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(store.connected.value).toBe(true)
-    expect(wrapper.find('[data-testid="rates"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="traffic-card"]').exists()).toBe(true)
+    const rates = card().find('[data-testid="rates"]')
+    expect(rates.exists()).toBe(true)
+    expect(rates.text()).toContain('本次')
+    expect(card().find('[data-testid="traffic-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="chart-collecting"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('正在采集流量')
     expect(wrapper.find('[data-testid="runtime"]').exists()).toBe(true)
     expect(exitSpy).not.toHaveBeenCalled()
 
-    const exitTrigger = wrapper.find('[data-testid="home-exit-ip-trigger"]')
-    expect(exitTrigger.exists()).toBe(true)
-    expect(exitTrigger.classes()).toContain('hero-util-btn')
-    await exitTrigger.trigger('click')
-    await settle(600)
-    expect(exitSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.find('[data-testid="exit-ip-card"]').classes()).toContain('home-aux-card')
+    // Disconnect is the same single control.
+    await card().find('[data-testid="power"]').trigger('click')
+    await settle(800)
+    expect(store.connected.value).toBe(false)
+  })
+
+  it('orders cards by template: connect card, proxy groups, then info rows; no reordering hooks', async () => {
+    const { wrapper } = await mountHome({}, true)
+    const grid = wrapper.find('.home-grid')
+    const order = grid.findAll(':scope > *').map((el) => el.attributes('data-testid') ?? (el.classes().includes('home-info') ? 'home-info' : el.classes()[0]))
+    expect(order).toEqual(['home-status', 'groups-card', 'home-info'])
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/home.css`, 'utf8')
+    expect(css).not.toMatch(/display:\s*contents/)
+    expect(css).not.toMatch(/(^|[;{\s])order:/m)
+  })
+
+  it('lists at most five groups on Home and expands the rest in place', async () => {
+    const { wrapper, store } = await mountHome()
+    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: Array.from({ length: 7 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
+    }
+    await flushPromises()
+    const rows = () => wrapper.findAll('[data-testid="groups-card"] .group-row')
+    expect(rows()).toHaveLength(5)
+    const expand = wrapper.find('[data-testid="home-groups-expand"]')
+    expect(expand.text()).toContain('2')
+    await expand.trigger('click')
+    expect(rows()).toHaveLength(7)
   })
 })
 
 describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
-  it('keeps the basic exit IP card while details are off and adds organisation, type, risk and flag when on', async () => {
+  it('keeps the exit IP row to region and carrier, adding the flag only while details are on', async () => {
     const { wrapper, store } = await mountHome()
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     await store.setAutoExitIp(true)
     await settle(600)
-    const card = () => wrapper.find('[data-testid="exit-ip-card"]')
-    expect(card().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
-    expect(card().find('[data-testid="exit-ip-details"]').exists()).toBe(false)
-    expect(card().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
+    const row = () => wrapper.find('[data-testid="exit-ip-row"]')
+    expect(row().find('[data-testid="exit-ip-value"]').text()).toBe('203.0.113.42')
+    expect(row().find('[data-testid="exit-ip-region"]').exists()).toBe(true)
+    expect(row().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
 
     await store.setExitIpDetails(true)
     await settle(600)
-    expect(card().find('[data-testid="exit-ip-org"]').text()).toBe('Google LLC')
-    expect(card().find('[data-testid="exit-ip-type"]').text()).toBe('数据中心')
-    expect(card().find('[data-testid="exit-ip-risk"]').text()).toBe('低风险')
-    expect(card().find('[data-testid="exit-ip-flag"]').text()).toMatch(/^[\u{1F1E6}-\u{1F1FF}]{2}$/u)
+    expect(row().find('[data-testid="exit-ip-flag"]').text()).toMatch(/^[\u{1F1E6}-\u{1F1FF}]{2}$/u)
 
-    // Missing fields leave only the basic lines.
-    store.exitIp.value = { ...store.exitIp.value!, asn_org: undefined, ip_type: undefined, risk: undefined, country_code: undefined }
+    // A missing country code leaves only the basic line.
+    store.exitIp.value = { ...store.exitIp.value!, country_code: undefined }
     await flushPromises()
-    expect(card().find('[data-testid="exit-ip-details"]').exists()).toBe(false)
-    expect(card().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
+    expect(row().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
 
     await store.setExitIpDetails(false)
     await settle(100)
-    expect(card().find('[data-testid="exit-ip-details"]').exists()).toBe(false)
+    expect(row().find('[data-testid="exit-ip-flag"]').exists()).toBe(false)
   })
 
   it('renders no today usage card and reads nothing until the Home card is turned on', async () => {

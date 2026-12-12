@@ -5,6 +5,7 @@ import BrandMark from '../components/BrandMark.vue'
 import EmptyState from '../components/EmptyState.vue'
 import GroupIcon from '../components/GroupIcon.vue'
 import Icon from '../components/Icon.vue'
+import LargeTitleHeader from '../components/LargeTitleHeader.vue'
 import Modal from '../components/Modal.vue'
 import NodePickerModal from '../components/NodePickerModal.vue'
 import Segmented from '../components/Segmented.vue'
@@ -17,7 +18,6 @@ import {
   effectiveGroupDelay,
   formatBytes,
   formatDate,
-  formatClock,
   formatRelative,
   formatSpeed,
   canPickNode,
@@ -31,8 +31,7 @@ import {
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
-import { ipRiskLabel, ipTypeLabel } from '../lib/i18n/diagnostics'
-import type { ExitIpInfo, Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
+import type { Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -53,8 +52,8 @@ const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
   { id: 'global', get label() { return tr('全局') }, get hint() { return tr('全部流量走当前节点') }, icon: 'globe' },
   { id: 'direct', get label() { return tr('直连') }, get hint() { return tr('新连接都不经过代理') }, icon: 'zap' },
 ]
-/** Seconds of samples before the chart replaces its "collecting" note with curves (R2). */
-const MIN_CHART_SAMPLES = 5
+/** Home lists at most this many groups before the expand row; the rest stay one tap away (R3). */
+const HOME_GROUP_LIMIT = 5
 const MODE_OPTIONS = MODES.map(({ id, label, icon }) => ({ id, label, icon }))
 
 const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
@@ -124,16 +123,12 @@ const hasSyncConflict = computed(
 )
 const syncConflictDevice = computed(() => store.syncStatus.value.conflict?.remote_device?.trim() || '')
 
-const showExitIpCard = computed(
-  () =>
-    store.autoExitIp.value ||
-    (snap.value.connected &&
-      (store.exitIpManual.value ||
-        store.exitIpBusy.value ||
-        Boolean(store.exitIp.value) ||
-        Boolean(store.exitIpError.value))),
-)
-const showExitIpTrigger = computed(() => snap.value.connected && !showExitIpCard.value)
+/**
+ * The exit IP row is there while automatic lookup is on, or while connected so a
+ * lookup is one tap away. Showing it never asks: only automatic mode or opening
+ * the sheet sends a request (R3).
+ */
+const showExitIpRow = computed(() => store.autoExitIp.value || snap.value.connected)
 
 /** Regional indicator pair for an ISO country code; drawn by the system font, no network asset. */
 function countryFlag(code: string | undefined): string {
@@ -141,22 +136,10 @@ function countryFlag(code: string | undefined): string {
   return String.fromCodePoint(...[...code].map((letter) => 0x1f1e6 + letter.charCodeAt(0) - 65))
 }
 
-/**
- * ipapi.is details on the exit IP card (R3). Only while the preference is on and the
- * lookup returned them; otherwise the card keeps its basic two lines.
- */
-const exitIpDetails = computed(() => {
-  const info: ExitIpInfo | null = store.exitIp.value
-  if (!info || !store.app.value?.exit_ip_details) return null
-  const flag = countryFlag(info.country_code)
-  const parts = [
-    info.asn_org ? { key: 'org', text: info.asn_org } : null,
-    info.ip_type ? { key: 'type', text: ipTypeLabel(info.ip_type) } : null,
-    info.risk ? { key: 'risk', text: ipRiskLabel(info.risk), tone: info.risk } : null,
-  ].filter((part): part is { key: string; text: string; tone?: string } => part !== null)
-  if (!flag && !parts.length) return null
-  return { flag, parts }
-})
+/** Flag before the region while exit IP details are on; the full details live in the sheet. */
+const exitIpFlag = computed(() =>
+  store.app.value?.exit_ip_details ? countryFlag(store.exitIp.value?.country_code) : '',
+)
 
 /**
  * 今日用量 (R7): read from the existing traffic history only while the card is on;
@@ -239,8 +222,10 @@ const allPickableGroups = computed(() => {
   }
   return [...pinned, ...rest]
 })
-const manualGroups = computed(() => (showAllGroups.value ? allPickableGroups.value : allPickableGroups.value.slice(0, 8)))
-const hiddenGroupCount = computed(() => Math.max(0, allPickableGroups.value.length - 8))
+const manualGroups = computed(() =>
+  showAllGroups.value ? allPickableGroups.value : allPickableGroups.value.slice(0, HOME_GROUP_LIMIT),
+)
+const hiddenGroupCount = computed(() => Math.max(0, allPickableGroups.value.length - HOME_GROUP_LIMIT))
 const primaryGroup = computed(() => {
   const groups = allPickableGroups.value
   if (!groups.length) return null
@@ -498,9 +483,6 @@ const runtime = computed(() => {
   if (snap.value.connected) {
     items.push({ key: 'connections', get label() { return tr('活动连接') }, value: String(snap.value.connection_total) })
   }
-  if (snap.value.kernel_uptime_secs != null) {
-    items.push({ key: 'uptime', get label() { return tr('运行时长') }, value: uptimeText(snap.value.kernel_uptime_secs) })
-  }
   if (snap.value.kernel_memory != null) {
     items.push({ key: 'memory', get label() { return tr('内核内存') }, value: formatBytes(snap.value.kernel_memory) })
   }
@@ -508,6 +490,10 @@ const runtime = computed(() => {
   if (version) items.push({ key: 'kernel', get label() { return tr('内核版本') }, value: version })
   return items
 })
+/** Session length sits on the status line, next to how traffic is taken over. */
+const uptimeLabel = computed(() =>
+  snap.value.connected && snap.value.kernel_uptime_secs != null ? uptimeText(snap.value.kernel_uptime_secs) : null,
+)
 
 const takeoverSummary = computed(() => {
   if (store.isAndroid.value || snap.value.packet_tunnel) return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
@@ -621,8 +607,6 @@ function onPrimary() {
 
 const portCopied = ref(false)
 let portCopiedTimer: ReturnType<typeof setTimeout> | null = null
-const exitIpCopied = ref(false)
-let exitIpCopiedTimer: ReturnType<typeof setTimeout> | null = null
 
 async function onCopyProxyEnv() {
   await store.copyProxyEnv()
@@ -631,18 +615,6 @@ async function onCopyProxyEnv() {
   portCopiedTimer = setTimeout(() => {
     portCopied.value = false
     portCopiedTimer = null
-  }, 1600)
-}
-
-async function onCopyExitIp() {
-  const ip = store.exitIp.value?.ip
-  if (!ip) return
-  await store.copyText(ip, t('exitIp.copied'))
-  exitIpCopied.value = true
-  if (exitIpCopiedTimer) clearTimeout(exitIpCopiedTimer)
-  exitIpCopiedTimer = setTimeout(() => {
-    exitIpCopied.value = false
-    exitIpCopiedTimer = null
   }, 1600)
 }
 
@@ -659,8 +631,6 @@ function toggleTunTile() {
 onBeforeUnmount(() => {
   if (portCopiedTimer) clearTimeout(portCopiedTimer)
   portCopiedTimer = null
-  if (exitIpCopiedTimer) clearTimeout(exitIpCopiedTimer)
-  exitIpCopiedTimer = null
 })
 </script>
 
@@ -715,260 +685,288 @@ onBeforeUnmount(() => {
 
     <section
       v-if="!store.hasProfiles.value"
-      class="card welcome"
+      class="card home-welcome"
       :class="{ over: welcomeDragging && allowWelcomeDrag }"
       data-testid="welcome"
       @dragover.prevent="onWelcomeDragOver"
       @dragleave="onWelcomeDragLeave"
       @drop.prevent="onWelcomeDrop"
     >
-      <div class="welcome-emblem">
-        <BrandMark size="lg" />
-      </div>
-      <h1 class="status-word" data-testid="status">{{ tr('欢迎使用 Billow') }}</h1>
-      <p class="hero-sub muted">{{ tr('轻量、纯净的现代网络代理客户端，导入一份配置即可开始') }}</p>
-      <button type="button" class="connect-control" data-testid="power" @click="store.adding.value = true">
-        <span class="connect-glyph"><Icon name="plus" :size="22" :stroke="2.2" /></span>
+      <BrandMark size="lg" />
+      <h1 class="home-welcome-title" data-testid="status">{{ tr('欢迎使用 Billow') }}</h1>
+      <p class="home-welcome-sub">{{ tr('轻量、纯净的现代网络代理客户端，导入一份配置即可开始') }}</p>
+      <button type="button" class="btn primary home-welcome-add" data-testid="power" @click="store.adding.value = true">
+        <Icon name="plus" :size="16" :stroke="2.2" />
         <span class="connect-label">{{ tr('添加配置') }}</span>
       </button>
-      <div class="welcome-steps" aria-hidden="true">
-        <span><Icon name="link" :size="13" />{{ tr('粘贴订阅链接') }}</span>
-        <span><Icon name="file" :size="13" />{{ allowWelcomeDrag ? tr('拖入本地文件') : tr('选择本地文件') }}</span>
-        <span><Icon name="zap" :size="13" />{{ tr('一键开启分流') }}</span>
-      </div>
-      <p class="muted small welcome-hint" data-testid="import-hint">
+      <ul class="home-welcome-steps" aria-hidden="true">
+        <li><Icon name="link" :size="13" />{{ tr('粘贴订阅链接') }}</li>
+        <li><Icon name="file" :size="13" />{{ allowWelcomeDrag ? tr('拖入本地文件') : tr('选择本地文件') }}</li>
+        <li><Icon name="zap" :size="13" />{{ tr('一键开启分流') }}</li>
+      </ul>
+      <p class="home-welcome-hint" data-testid="import-hint">
         {{ allowWelcomeDrag ? tr('支持订阅链接与 Clash / Mihomo YAML 文件；也可直接将配置文件拖入此处。') : tr('支持订阅链接与 Clash / Mihomo YAML 文件。') }}
       </p>
     </section>
 
-    <div v-else class="home-layout">
-      <!-- Unified Cockpit Hero: state, 1-tap profile/node pills, primary power orb/trigger, live rates, chart & runtime -->
-      <!-- Tide hero: state, the power orb, the exit node and live traffic. The card fills with the accent tide while traffic flows through Billow. -->
-      <section class="card hero" :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]" data-testid="home-status">
-        <div class="hero-tide" aria-hidden="true">
-          <span class="tide-glow" />
-          <svg class="tide-waves" viewBox="0 0 400 80" preserveAspectRatio="none">
-            <path class="tide-wave a" d="M0 46 C 60 30 120 62 200 44 S 340 26 400 40 L 400 80 L 0 80 Z" />
-            <path class="tide-wave b" d="M0 56 C 80 42 150 70 230 54 S 350 44 400 58 L 400 80 L 0 80 Z" />
-          </svg>
-        </div>
-        <div class="hero-topbar">
-          <div class="hero-status-group">
-            <span class="hero-status-pill">
-              <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" aria-hidden="true" />
-              <span v-else-if="takeoverOn && !store.connecting.value && !checkingVpn" class="live-dot" aria-hidden="true" />
-              <span v-else-if="store.connecting.value || checkingVpn" class="spinner xs" aria-hidden="true" />
-              <span v-else class="idle-dot" aria-hidden="true" />
-              <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
-            </span>
-            <button
-              v-if="wifiSceneActive"
-              type="button"
-              class="hero-scene-badge"
-              :title="wifiSceneTitle"
-              data-testid="home-wifi-scene-badge"
-              @click="store.openSettings('network', 'wifi-scene')"
-            >
-              <Icon name="network" :size="12" />
-              <span>{{ tr('Wi-Fi 场景已生效') }}</span>
-              <span v-if="wifiSceneSsid" class="hero-scene-ssid ellipsis">{{ wifiSceneSsid }}</span>
-            </button>
-          </div>
-          <div class="hero-pills-right">
-            <button
-              v-if="showExitIpTrigger"
-              type="button"
-              class="hero-exit-ip-btn hero-util-btn"
-              :title="t('exitIp.onDemandHint')"
-              :aria-label="t('exitIp.query')"
-              data-testid="home-exit-ip-trigger"
-              @click="store.queryExitIp({ manual: true })"
-            >
-              <Icon name="globe" :size="13" />
-              <span>{{ tr('查出口 IP') }}</span>
-            </button>
-            <button
-              v-if="trafficHistoryEnabled && !snap.connected"
-              type="button"
-              class="hero-stats-btn hero-util-btn"
-              :title="t('settings.traffic.viewButton')"
-              :aria-label="t('settings.traffic.viewButton')"
-              data-testid="home-traffic-stats"
-              @click="store.openTrafficStats()"
-            >
-              <Icon name="activity" :size="13" />
-              <span>{{ t('traffic.viewStats') }}</span>
-            </button>
-            <button
-              v-if="desktop && snap.mixed_port"
-              type="button"
-              class="hero-port-btn hero-util-btn mono"
-              :class="{ copied: portCopied }"
-              :title="tr('点击复制终端环境变量 (127.0.0.1:{0})', { 0: snap.mixed_port })"
-              data-testid="copy-proxy-cmd"
-              @click="onCopyProxyEnv"
-            >
-              <span>:{{ snap.mixed_port }}</span>
-              <Icon :name="portCopied ? 'check' : 'copy'" :size="12" />
-            </button>
-            <button
-              v-if="activeProfileLabel"
-              type="button"
-              class="hero-profile-pill"
-              data-testid="mobile-profile-trigger"
-              :aria-label="tr('当前配置：{0}，点击切换配置', { 0: activeProfileLabel })"
-              :title="tr('当前配置：{0}（点击切换配置）', { 0: activeProfileLabel })"
-              @click="snap.profiles.length ? openProfileSheet() : store.go('profiles')"
-            >
-              <Icon :name="profile ? (profile.kind === 'local' ? 'file' : 'link') : 'layers'" :size="13" />
-              <span class="hero-profile ellipsis">{{ activeProfileLabel }}</span>
-              <Icon name="chevron-down" :size="13" />
-            </button>
-          </div>
-        </div>
+    <template v-else>
+      <LargeTitleHeader title="Billow" class="home-title">
+        <template #actions>
+          <button
+            v-if="desktop && snap.mixed_port"
+            type="button"
+            class="home-pill mono"
+            :class="{ copied: portCopied }"
+            :title="tr('点击复制终端环境变量 (127.0.0.1:{0})', { 0: snap.mixed_port })"
+            data-testid="copy-proxy-cmd"
+            @click="onCopyProxyEnv"
+          >
+            <span>:{{ snap.mixed_port }}</span>
+            <Icon :name="portCopied ? 'check' : 'copy'" :size="12" />
+          </button>
+          <button
+            v-if="activeProfileLabel"
+            type="button"
+            class="home-pill home-profile-pill"
+            data-testid="mobile-profile-trigger"
+            :aria-label="tr('当前配置：{0}，点击切换配置', { 0: activeProfileLabel })"
+            :title="tr('当前配置：{0}（点击切换配置）', { 0: activeProfileLabel })"
+            @click="snap.profiles.length ? openProfileSheet() : store.go('profiles')"
+          >
+            <Icon :name="profile ? (profile.kind === 'local' ? 'file' : 'link') : 'layers'" :size="13" />
+            <span class="home-pill-text">{{ activeProfileLabel }}</span>
+            <Icon name="chevron-down" :size="13" />
+          </button>
+        </template>
+      </LargeTitleHeader>
 
-        <div class="hero-main">
-          <div class="hero-action" data-testid="home-action">
-            <button
-              type="button"
-              class="connect-control"
-              :class="status.tone"
-              :disabled="store.connecting.value || checkingVpn"
-              :aria-busy="store.connecting.value || checkingVpn || undefined"
-              data-testid="power"
-              @click="onPrimary"
-            >
-              <span class="connect-halo" aria-hidden="true" />
-              <span class="connect-glyph">
-                <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
-                <Icon v-else :name="connectIcon" :size="compact ? 34 : 30" :stroke="2.2" />
-              </span>
-              <span class="connect-label">{{ connectLabel }}</span>
-            </button>
-          </div>
-
-          <div class="hero-state">
-            <div class="hero-headline">
-              <h1 class="status-word" data-testid="status">{{ status.word }}</h1>
-              <span v-if="activeMode" class="hero-mode-badge" data-testid="hero-mode-badge">
-                <Icon :name="activeMode.icon" :size="12" aria-hidden="true" />
-                <span>{{ activeMode.label }}</span>
-              </span>
+      <!-- Template order is the phone order; desktop places the same cards in two columns by grid area. -->
+      <div class="home-grid">
+        <section
+          class="card home-connect"
+          :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]"
+          data-testid="home-status"
+        >
+          <div class="home-connect-top">
+            <div class="home-connect-state">
+              <h2 class="home-status-word" data-testid="status">{{ status.word }}</h2>
+              <p class="home-status-line">
+                <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" class="home-status-alert" aria-hidden="true" />
+                <span v-else class="home-status-dot" aria-hidden="true" />
+                <span class="home-status-text">
+                  <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
+                  <span v-if="uptimeLabel" data-testid="runtime-uptime"> · {{ uptimeLabel }}</span>
+                </span>
+              </p>
             </div>
-            <p v-if="store.connectStage.value" class="hero-sub muted" role="status">{{ store.connectStage.value }}</p>
-            <div v-else class="hero-context">
+            <div class="home-action" data-testid="home-action">
               <button
-                v-if="primaryGroup && snap.mode !== 'direct'"
                 type="button"
-                class="hero-node-pill"
-                data-testid="hero-node-pill"
-                :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
-                @click="openNodePicker(primaryGroup.name)"
+                class="home-power"
+                :class="status.tone"
+                :disabled="store.connecting.value || checkingVpn"
+                :aria-busy="store.connecting.value || checkingVpn || undefined"
+                data-testid="power"
+                @click="onPrimary"
               >
-                <span class="hero-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
-                  <template v-if="heroFlag">{{ heroFlag }}</template>
-                  <Icon v-else name="globe" :size="18" />
+                <span class="connect-glyph">
+                  <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
+                  <Icon v-else :name="connectIcon" :size="24" :stroke="2.3" />
                 </span>
-                <span class="hero-node-text">
-                  <!-- Phones show only the server (or relay → server) the traffic leaves through. -->
-                  <ChainPath class="hero-node-name" :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])" :groups="groupNames" />
-                  <span class="hero-node-group">{{ primaryGroup.name }}</span>
-                </span>
-                <span
-                  v-if="primaryDelay.tone !== 'none'"
-                  class="hero-node-delay mono"
-                  :class="primaryDelay.tone"
-                >{{ primaryDelay.text }}</span>
-                <Icon name="chevron-right" :size="16" class="hero-node-chevron" />
+                <span class="connect-label">{{ connectLabel }}</span>
               </button>
-              <p v-else-if="snap.mode === 'direct'" class="hero-sub muted">
-                <span>{{ tr('当前直连出站 · 不经过代理节点') }}</span>
-                <button
-                  type="button"
-                  class="link-btn"
-                  :disabled="modeBusy"
-                  data-testid="home-switch-rule"
-                  @click="store.setMode('rule')"
-                >{{ tr('切回规则模式') }}</button>
-              </p>
-              <p v-else-if="!profile && !snap.custom_profile_active" class="hero-sub muted">{{ tr('选择一份配置后即可开启代理') }}</p>
-              <p v-else class="hero-sub muted">
-                <span>{{ activeMode ? tr('{0}模式', { 0: activeMode.label }) : tr('就绪') }}</span>
-                <template v-if="snap.connected && snap.running_engine">
-                  <span>· {{ tr('{0} 内核', { 0: snap.running_engine === 'rust' ? 'Rust' : 'Mihomo' }) }}</span>
-                </template>
-                <template v-if="store.isAndroid.value && snap.mixed_port">
-                  <span>{{ tr('· 端口') }} {{ snap.mixed_port }}</span>
-                </template>
-              </p>
             </div>
           </div>
-        </div>
 
-        <div v-if="showBareTakeoverActions" class="hero-bare-actions" data-testid="hero-bare-actions">
-          <template v-if="store.isAndroid.value">
-            <button
-              type="button"
-              class="btn primary sm"
-              :disabled="store.connecting.value"
-              :aria-busy="store.connecting.value || undefined"
-              data-testid="hero-enable-vpn"
-              @click="store.connect()"
-            >
-              <Icon name="shield" :size="14" />
-              <span>{{ tr('启用') }} VPN</span>
-            </button>
-          </template>
-          <template v-else-if="!showDesktopTakeoverCard">
-            <button
-              type="button"
-              class="btn primary sm"
-              :disabled="Boolean(store.busy.proxy)"
-              :aria-busy="Boolean(store.busy.proxy) || undefined"
-              data-testid="hero-enable-proxy"
-              @click="store.setSystemProxy(true)"
-            >
-              <span v-if="store.busy.proxy" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="monitor" :size="14" />
-              <span>{{ tr('启用系统代理') }}</span>
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              :disabled="Boolean(store.busy.tun)"
-              :aria-busy="Boolean(store.busy.tun) || undefined"
-              data-testid="hero-enable-tun"
-              @click="store.setTun(true)"
-            >
-              <span v-if="store.busy.tun" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="shield" :size="14" />
-              <span>{{ tr('启用 TUN') }}</span>
-            </button>
-          </template>
-          <button v-if="!failureText && !connected" type="button" class="btn ghost sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
-        </div>
+          <p v-if="store.connectStage.value" class="home-stage" role="status">{{ store.connectStage.value }}</p>
 
-        <!-- Live traffic: two rate tiles over one shared chart. -->
-        <Transition name="hero-reveal">
-          <div v-if="snap.connected" class="hero-traffic">
-            <div class="hero-rates" data-testid="rates">
-              <div class="rate down">
-                <span class="rate-label"><span class="rate-icon"><Icon name="down" :size="12" :stroke="2.6" /></span>{{ tr('下载') }}</span>
-                <span class="rate-value">{{ speedParts(snap.download).value }}<span class="rate-unit">{{ speedParts(snap.download).unit }}</span></span>
-                <span v-if="snap.download_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.download_total) }}</span>
+          <button
+            v-if="wifiSceneActive"
+            type="button"
+            class="home-scene-badge"
+            :title="wifiSceneTitle"
+            data-testid="home-wifi-scene-badge"
+            @click="store.openSettings('network', 'wifi-scene')"
+          >
+            <Icon name="network" :size="12" />
+            <span>{{ tr('Wi-Fi 场景已生效') }}</span>
+            <span v-if="wifiSceneSsid" class="home-scene-ssid">{{ wifiSceneSsid }}</span>
+          </button>
+
+          <div v-if="showBareTakeoverActions" class="home-bare-actions" data-testid="hero-bare-actions">
+            <template v-if="store.isAndroid.value">
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="store.connecting.value"
+                :aria-busy="store.connecting.value || undefined"
+                data-testid="hero-enable-vpn"
+                @click="store.connect()"
+              >
+                <Icon name="shield" :size="14" />
+                <span>{{ tr('启用') }} VPN</span>
+              </button>
+            </template>
+            <template v-else-if="!showDesktopTakeoverCard">
+              <button
+                type="button"
+                class="btn primary sm"
+                :disabled="Boolean(store.busy.proxy)"
+                :aria-busy="Boolean(store.busy.proxy) || undefined"
+                data-testid="hero-enable-proxy"
+                @click="store.setSystemProxy(true)"
+              >
+                <span v-if="store.busy.proxy" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="monitor" :size="14" />
+                <span>{{ tr('启用系统代理') }}</span>
+              </button>
+              <button
+                type="button"
+                class="btn ghost sm"
+                :disabled="Boolean(store.busy.tun)"
+                :aria-busy="Boolean(store.busy.tun) || undefined"
+                data-testid="hero-enable-tun"
+                @click="store.setTun(true)"
+              >
+                <span v-if="store.busy.tun" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="shield" :size="14" />
+                <span>{{ tr('启用 TUN') }}</span>
+              </button>
+            </template>
+            <button v-if="!failureText && !connected" type="button" class="btn ghost sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
+          </div>
+
+          <!-- Current node: one tap opens the picker in place. -->
+          <button
+            v-if="primaryGroup && snap.mode !== 'direct'"
+            type="button"
+            class="home-node"
+            data-testid="hero-node-pill"
+            :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
+            @click="openNodePicker(primaryGroup.name)"
+          >
+            <span class="home-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
+              <template v-if="heroFlag">{{ heroFlag }}</template>
+              <Icon v-else name="globe" :size="17" />
+            </span>
+            <span class="home-node-text">
+              <!-- Phones show only the server (or relay → server) the traffic leaves through. -->
+              <ChainPath class="home-node-name" :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])" :groups="groupNames" />
+              <span class="home-node-group">{{ primaryGroup.name }}</span>
+            </span>
+            <span v-if="primaryDelay.tone !== 'none'" class="home-node-delay mono" :class="primaryDelay.tone">{{ primaryDelay.text }}</span>
+            <Icon name="chevron-right" :size="16" class="home-chevron" />
+          </button>
+          <p v-else-if="snap.mode === 'direct'" class="home-node-note">
+            <span>{{ tr('当前直连出站 · 不经过代理节点') }}</span>
+            <button
+              type="button"
+              class="link-btn"
+              :disabled="modeBusy"
+              data-testid="home-switch-rule"
+              @click="store.setMode('rule')"
+            >{{ tr('切回规则模式') }}</button>
+          </p>
+          <p v-else-if="!profile && !snap.custom_profile_active" class="home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
+
+          <div class="home-controls" data-testid="control-card">
+            <div class="home-mode" data-testid="mode-card">
+              <div class="home-mode-seg" data-testid="mode-segmented">
+                <Segmented
+                  :model-value="snap.mode"
+                  :options="MODE_OPTIONS"
+                  :label="tr('出站模式')"
+                  :disabled="modeBusy"
+                  block
+                  @update:model-value="store.setMode"
+                />
               </div>
-              <div class="rate up">
-                <span class="rate-label"><span class="rate-icon"><Icon name="up" :size="12" :stroke="2.6" /></span>{{ tr('上传') }}</span>
-                <span class="rate-value">{{ speedParts(snap.upload).value }}<span class="rate-unit">{{ speedParts(snap.upload).unit }}</span></span>
-                <span v-if="snap.upload_total != null" class="rate-total">{{ tr('本次') }} {{ formatBytes(snap.upload_total) }}</span>
+              <p class="home-mode-hint" aria-live="polite" data-testid="mode-hint">{{ modeBusy ? tr('切换中…') : modeHint }}</p>
+            </div>
+
+            <div v-if="showDesktopTakeoverCard" class="home-takeover" data-testid="takeover-card">
+              <p
+                class="home-takeover-hint"
+                :class="{ 'text-warn': snap.kernel_running && !takeoverOn }"
+                data-testid="takeover-hint"
+              >
+                <Icon v-if="snap.kernel_running && !takeoverOn" name="alert" :size="13" aria-hidden="true" />
+                <span>{{ takeoverSummary }}</span>
+              </p>
+              <div class="home-takeover-row" :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }" @click="toggleSystemProxyTile">
+                <span class="list-row-icon" aria-hidden="true"><Icon name="monitor" :size="15" /></span>
+                <span class="home-row-main">
+                  <span class="home-row-title">{{ tr('系统代理') }}</span>
+                  <span class="home-row-sub">{{ proxySubtitle }}</span>
+                </span>
+                <span class="home-takeover-actions" @click.stop>
+                  <button
+                    type="button"
+                    class="icon-btn sm"
+                    :title="tr('系统代理设置')"
+                    :aria-label="tr('系统代理设置')"
+                    data-testid="proxy-settings-link"
+                    @click="store.openSettings('proxy')"
+                  >
+                    <Icon name="sliders" :size="14" />
+                  </button>
+                  <Toggle
+                    :model-value="snap.system_proxy"
+                    :busy="store.busy.proxy"
+                    :label="tr('系统代理')"
+                    data-testid="toggle-proxy"
+                    @update:model-value="store.setSystemProxy"
+                  />
+                </span>
+              </div>
+              <div class="home-takeover-row" :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }" @click="toggleTunTile">
+                <span class="list-row-icon tone-violet" aria-hidden="true"><Icon name="shield" :size="15" /></span>
+                <span class="home-row-main">
+                  <span class="home-row-title">{{ tr('TUN 模式') }}</span>
+                  <span class="home-row-sub">{{ tunSubtitle }}</span>
+                </span>
+                <span class="home-takeover-actions" @click.stop>
+                  <button
+                    type="button"
+                    class="icon-btn sm"
+                    :title="tr('TUN 设置')"
+                    :aria-label="tr('TUN 设置')"
+                    data-testid="tun-settings-link"
+                    @click="store.openSettings('tun')"
+                  >
+                    <Icon name="sliders" :size="14" />
+                  </button>
+                  <Toggle
+                    :model-value="snap.tun"
+                    :busy="store.busy.tun"
+                    :label="tr('TUN 模式')"
+                    data-testid="toggle-tun"
+                    @update:model-value="store.setTun"
+                  />
+                </span>
               </div>
             </div>
-            <div class="hero-chart" data-testid="traffic-card">
+          </div>
+
+          <!-- Live rates from the first second; the mini chart draws what it has over a zero baseline. -->
+          <div v-if="snap.connected" class="home-traffic">
+            <div class="home-rates" data-testid="rates">
+              <div class="home-rate down">
+                <span class="rate-label"><Icon name="down" :size="13" :stroke="2.6" class="home-rate-icon" /><span class="sr-only">{{ tr('下载') }}</span></span>
+                <span class="home-rate-value mono">{{ speedParts(snap.download).value }}<small>{{ speedParts(snap.download).unit }}</small></span>
+                <span v-if="snap.download_total != null" class="home-rate-total">{{ tr('本次') }} {{ formatBytes(snap.download_total) }}</span>
+              </div>
+              <div class="home-rate up">
+                <span class="rate-label"><Icon name="up" :size="13" :stroke="2.6" class="home-rate-icon" /><span class="sr-only">{{ tr('上传') }}</span></span>
+                <span class="home-rate-value mono">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
+                <span v-if="snap.upload_total != null" class="home-rate-total">{{ tr('本次') }} {{ formatBytes(snap.upload_total) }}</span>
+              </div>
+            </div>
+            <div class="home-chart" data-testid="traffic-card">
               <TrafficChart
                 :up="store.traffic.value.up"
                 :down="store.traffic.value.down"
-                :height="compact ? 52 : 72"
-                :collecting="store.trafficSamples.value < MIN_CHART_SAMPLES"
+                :height="compact ? 36 : 96"
                 hide-legend
               >
                 <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
@@ -980,501 +978,327 @@ onBeforeUnmount(() => {
               </TrafficChart>
             </div>
           </div>
-        </Transition>
+        </section>
 
-        <!-- Connections and uptime lead; kernel memory and version stay as a quiet footnote. -->
-        <Transition name="hero-reveal">
-          <dl v-if="snap.connected && runtime.length" class="runtime" data-testid="runtime">
-            <div
-              v-for="item in runtime"
-              :key="item.key"
-              class="runtime-item"
-              :class="{ minor: item.key === 'memory' || item.key === 'kernel' }"
-              :data-testid="`runtime-${item.key}`"
-            >
-              <dt>{{ item.label }}</dt>
-              <dd>
-                <button v-if="item.key === 'connections'" type="button" class="runtime-link" @click="store.go('connections')">
-                  {{ item.value }}<Icon name="chevron-right" :size="13" />
-                </button>
-                <template v-else>{{ item.value }}</template>
-              </dd>
-            </div>
-          </dl>
-        </Transition>
-      </section>
-
-      <div class="home-columns">
-        <div class="home-col">
-          <!-- Control Center: Outbound Mode + Tactile Traffic Takeover Bento Tiles -->
-          <section class="card home-aux-card control-card" data-testid="control-card">
-            <div class="control-block" data-testid="mode-card">
-              <header class="control-head">
-                <h2>{{ tr('出站模式') }}</h2>
-                <p class="mode-hint" aria-live="polite" data-testid="mode-hint">{{ modeBusy ? tr('切换中…') : modeHint }}</p>
-              </header>
-              <div class="mode-segmented" data-testid="mode-segmented">
-                <Segmented
-                  :model-value="snap.mode"
-                  :options="MODE_OPTIONS"
-                  :label="tr('出站模式')"
-                  :disabled="modeBusy"
-                  @update:model-value="store.setMode"
-                />
-              </div>
-            </div>
-
-            <div v-if="desktop && !snap.packet_tunnel" class="control-block takeover" data-testid="takeover-card">
-              <header class="control-head">
-                <h2>{{ tr('流量接管') }}</h2>
-                <p
-                  class="mode-hint takeover-hint-text"
-                  :class="{ 'text-warn': snap.kernel_running && !takeoverOn }"
-                  data-testid="takeover-hint"
-                >
-                  <Icon v-if="snap.kernel_running && !takeoverOn" name="alert" :size="13" aria-hidden="true" />
-                  <span>{{ takeoverSummary }}</span>
-                </p>
-              </header>
-              <div class="takeover-list">
-                <div
-                  class="takeover-row"
-                  :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }"
-                  @click="toggleSystemProxyTile"
-                >
-                  <span class="takeover-icon"><Icon name="monitor" :size="16" /></span>
-                  <div class="takeover-body">
-                    <strong>{{ tr('系统代理') }}</strong>
-                    <p class="ellipsis">{{ proxySubtitle }}</p>
-                  </div>
-                  <div class="takeover-actions" @click.stop>
-                    <button
-                      type="button"
-                      class="icon-btn sm"
-                      :title="tr('系统代理设置')"
-                      :aria-label="tr('系统代理设置')"
-                      data-testid="proxy-settings-link"
-                      @click="store.openSettings('proxy')"
-                    >
-                      <Icon name="sliders" :size="14" />
-                    </button>
-                    <Toggle
-                      :model-value="snap.system_proxy"
-                      :busy="store.busy.proxy"
-                      :label="tr('系统代理')"
-                      data-testid="toggle-proxy"
-                      @update:model-value="store.setSystemProxy"
-                    />
-                  </div>
-                </div>
-
-                <div
-                  class="takeover-row"
-                  :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }"
-                  @click="toggleTunTile"
-                >
-                  <span class="takeover-icon"><Icon name="shield" :size="16" /></span>
-                  <div class="takeover-body">
-                    <strong>{{ tr('TUN 模式') }}</strong>
-                    <p class="ellipsis">{{ tunSubtitle }}</p>
-                  </div>
-                  <div class="takeover-actions" @click.stop>
-                    <button
-                      type="button"
-                      class="icon-btn sm"
-                      :title="tr('TUN 设置')"
-                      :aria-label="tr('TUN 设置')"
-                      data-testid="tun-settings-link"
-                      @click="store.openSettings('tun')"
-                    >
-                      <Icon name="sliders" :size="14" />
-                    </button>
-                    <Toggle
-                      :model-value="snap.tun"
-                      :busy="store.busy.tun"
-                      :label="tr('TUN 模式')"
-                      data-testid="toggle-tun"
-                      @update:model-value="store.setTun"
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section class="card home-aux-card home-subscription" data-testid="profile-card">
-            <header class="card-head">
-              <h2>{{ tr('当前配置') }}</h2>
-              <button type="button" class="btn ghost sm" @click="store.go('profiles')">{{ tr('管理') }}<Icon name="chevron-right" :size="14" /></button>
-            </header>
-            <template v-if="profile">
-              <div class="sub-head">
-                <span class="sub-icon"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" /></span>
-                <div class="grow min0">
-                  <strong class="ellipsis">{{ profile.name }}</strong>
-                  <p class="muted small">
-                    {{ profile.kind === 'local' ? tr('本地配置') : tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) }}
-                    <template v-if="profile.proxy_count"> · {{ profile.proxy_count }} {{ tr('个节点') }}</template>
-                  </p>
-                </div>
-                <button
-                  v-if="profile.kind === 'subscription'"
-                  type="button"
-                  class="btn ghost sm"
-                  :disabled="updateBusy"
-                  :aria-busy="updateBusy || undefined"
-                  data-testid="update-subscription"
-                  @click="store.update(profile.id)"
-                >
-                  <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="refresh" :size="14" />
-                  {{ updateBusy ? tr('更新中') : tr('更新') }}
-                </button>
-              </div>
-              <div v-if="usage != null || profile.expire" class="usage">
-                <div v-if="usage != null" class="usage-bar">
-                  <span
-                    :style="{ width: `${usage > 0 ? Math.max(usage, 1.5) : 0}%` }"
-                    :class="{
-                      danger: usage >= 98 || (expireDays != null && expireDays < 0),
-                      warn: usage > 85 && usage < 98 && (expireDays == null || expireDays >= 0),
-                    }"
-                  />
-                </div>
-                <div class="usage-text small">
-                  <span v-if="usage != null" class="mono">
-                    {{ formatBytes(profile.used) }} / {{ formatBytes(profile.total) }}
-                    <span v-if="remainingBytes != null" class="muted">{{ tr('· 剩 {0}', { 0: formatBytes(remainingBytes) }) }}</span>
-                  </span>
-                  <span v-else class="muted">{{ tr('不限流量') }}</span>
-                  <span
-                    v-if="profile.expire"
-                    :class="{
-                      'text-error': expireDays != null && expireDays < 0,
-                      'text-warn': expireDays != null && expireDays >= 0 && expireDays <= 7,
-                    }"
-                  >
-                    {{ expireDays != null && expireDays < 0 ? tr('已过期') : tr('{0} 到期 · 剩 {1} 天', { 0: formatDate(profile.expire), 1: expireDays }) }}
-                  </span>
-                </div>
-              </div>
-              <div v-else-if="infoNodeQuota" class="usage" data-testid="home-info-quota">
-                <div v-if="infoNodeQuota.usage" class="usage-bar">
-                  <span
-                    :style="{ width: `${infoNodeQuota.usage.percent > 0 ? Math.max(infoNodeQuota.usage.percent, 1.5) : 0}%` }"
-                    :class="{
-                      danger: infoNodeQuota.usage.percent >= 98,
-                      warn: infoNodeQuota.usage.percent > 85 && infoNodeQuota.usage.percent < 98,
-                    }"
-                  />
-                </div>
-                <div class="usage-text small">
-                  <span v-if="infoNodeQuota.usage" class="mono">
-                    {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
-                    <span v-if="infoNodeQuota.remaining" class="muted">{{ tr('· 剩 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
-                  </span>
-                  <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
-                  <span v-if="infoNodeQuota.expire">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
-                  <span v-else-if="infoNodeQuota.resetDays" class="muted">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
-                </div>
-              </div>
-              <p v-else class="muted small">{{ tr('本地或无流量统计信息') }}</p>
-              <p v-if="profile.failure" class="field-error home-profile-failure" role="alert">
-                <Icon name="alert" :size="13" />
-                <span class="grow">{{ tr(profile.failure) }}</span>
-                <button
-                  v-if="profile.kind === 'subscription'"
-                  type="button"
-                  class="btn ghost sm"
-                  :disabled="updateBusy"
-                  :aria-busy="updateBusy || undefined"
-                  data-testid="home-profile-retry"
-                  @click="store.update(profile.id)"
-                >
-                  <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
-                  {{ updateBusy ? tr('更新中') : tr('重试') }}
-                </button>
-              </p>
-              <p v-if="profile.override_error" class="field-error">
-                <Icon name="alert" :size="13" /> {{ tr(profile.override_error) }}
-                <button type="button" class="btn ghost sm" data-testid="home-override-fix" @click="openProfileOverride(profile.id)">{{ tr('修改覆写') }}</button>
-              </p>
-            </template>
-            <template v-else-if="snap.custom_profile_active">
-              <div class="sub-head" data-testid="home-custom-profile-summary">
-                <span class="sub-icon"><Icon name="layers" /></span>
-                <div class="grow min0">
-                  <strong class="ellipsis">{{ t('customNodes.standaloneActive') }}</strong>
-                  <p class="muted small">
-                    {{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}
-                  </p>
-                </div>
-              </div>
-              <p class="muted small">{{ tr('未依赖远程订阅，可在配置页增删节点或配置落地分流规则') }}</p>
-            </template>
-            <p v-else-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="empty-line muted" data-testid="home-custom-only-hint">
-              {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
-            </p>
-            <p v-else class="empty-line muted">{{ tr('还没有启用配置，去配置页选择一份') }}</p>
-          </section>
-
-          <!-- Exit IP (R40, R7): shown when auto_exit_ip is enabled, or temporarily after a manual on-demand query. -->
-          <section
-            v-if="showExitIpCard"
-            class="card home-aux-card exit-ip-card"
-            :class="{ stale: store.exitIpStale.value }"
-            data-testid="exit-ip-card"
-          >
-            <header class="card-head">
-              <h2>
-                {{ t('exitIp.title') }}
-                <span v-if="store.exitIpStale.value" class="tag sm warn" data-testid="exit-ip-stale">{{ t('exitIp.changed') }}</span>
-              </h2>
-              <div class="card-head-actions">
-                <button
-                  type="button"
-                  class="chip-btn exit-ip-auto-chip"
-                  :class="{ active: store.autoExitIp.value }"
-                  :aria-pressed="store.autoExitIp.value"
-                  :title="store.autoExitIp.value ? tr('关闭自动查询出口 IP') : tr('开启连接或切节点后自动查询出口 IP')"
-                  data-testid="exit-ip-auto-toggle"
-                  @click="store.setAutoExitIp(!store.autoExitIp.value)"
-                >
-                  {{ store.autoExitIp.value ? tr('自动查询') : tr('开启自动查询') }}
-                </button>
-                <button
-                  v-if="store.exitIp.value"
-                  type="button"
-                  class="btn ghost sm"
-                  :class="{ 'accent-text': store.exitIpStale.value }"
-                  :disabled="!snap.connected || store.exitIpBusy.value"
-                  :aria-busy="store.exitIpBusy.value || undefined"
-                  data-testid="exit-ip-refresh"
-                  @click="store.queryExitIp({ manual: !store.autoExitIp.value })"
-                >
-                  <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="refresh" :size="14" />
-                  {{ store.exitIpBusy.value ? t('exitIp.querying') : t('exitIp.refresh') }}
-                </button>
-                <button
-                  v-if="!store.autoExitIp.value"
-                  type="button"
-                  class="icon-btn sm"
-                  :title="tr('收起')"
-                  :aria-label="tr('收起')"
-                  data-testid="exit-ip-dismiss"
-                  @click="store.clearExitIp()"
-                >
-                  <Icon name="x" :size="14" />
-                </button>
-              </div>
-            </header>
-            <div v-if="store.exitIp.value" class="sub-head exit-ip-result" data-testid="exit-ip-result">
-              <span class="sub-icon"><Icon name="globe" /></span>
-              <div class="grow min0">
-                <button
-                  type="button"
-                  class="exit-ip-value mono"
-                  :class="{ copied: exitIpCopied }"
-                  :title="t('exitIp.copy')"
-                  data-testid="exit-ip-copy"
-                  @click="onCopyExitIp"
-                >
-                  <span data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span><Icon :name="exitIpCopied ? 'check' : 'copy'" :size="12" class="exit-ip-copy-icon" />
-                </button>
-                <p class="muted small ellipsis exit-ip-line">
-                  <span v-if="exitIpDetails?.flag" class="exit-ip-flag" aria-hidden="true" data-testid="exit-ip-flag">{{ exitIpDetails.flag }}</span>
-                  <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
-                  <span aria-hidden="true"> · </span>
-                  <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
-                </p>
-                <p v-if="exitIpDetails?.parts.length" class="small exit-ip-details" data-testid="exit-ip-details">
-                  <span
-                    v-for="part in exitIpDetails.parts"
-                    :key="part.key"
-                    class="exit-ip-detail"
-                    :class="part.tone ? `risk-${part.tone}` : undefined"
-                    :title="part.text"
-                    :data-testid="`exit-ip-${part.key}`"
-                  >{{ part.text }}</span>
-                </p>
-              </div>
-            </div>
-            <p v-if="store.exitIp.value" class="muted small exit-ip-meta" data-testid="exit-ip-meta">
-              {{ t('exitIp.meta', { service: store.exitIp.value.service, time: formatClock(store.exitIp.value.time_ms) }) }}
-            </p>
-            <p v-if="store.exitIpError.value" class="field-error small exit-ip-note" role="alert" data-testid="exit-ip-error">
-              <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
-            </p>
-            <p v-if="!snap.connected" class="muted small exit-ip-note" data-testid="exit-ip-offline">
-              {{ t('exitIp.offline') }}
-            </p>
-            <button
-              v-if="!store.exitIp.value"
-              type="button"
-              class="btn sm block exit-ip-query"
-              :disabled="!snap.connected || store.exitIpBusy.value"
-              :aria-busy="store.exitIpBusy.value || undefined"
-              data-testid="exit-ip-query"
-              @click="store.queryExitIp({ manual: !store.autoExitIp.value })"
-            >
-              <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
-              <Icon v-else name="globe" :size="14" />
-              {{
-                store.exitIpBusy.value
-                  ? t('exitIp.querying')
-                  : store.exitIpError.value
-                    ? t('exitIp.retry')
-                    : t('exitIp.query')
-              }}
-            </button>
-          </section>
-
-          <!-- 今日用量 (R7): rendered only while the Home card preference is on. -->
-          <section v-if="todayUsageOn" class="card home-aux-card today-usage-card" data-testid="today-usage-card">
-            <header class="card-head">
-              <h2>{{ tr('今日用量') }}</h2>
+        <section class="home-section home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
+          <header class="home-section-head">
+            <h2>
+              {{ tr('代理组') }}<span v-if="allPickableGroups.length" class="home-count">{{ allPickableGroups.length }}</span>
+              <span v-if="snap.mode === 'direct' && manualGroups.length" class="tag sm">{{ tr('直连中') }}</span>
+            </h2>
+            <div class="home-section-actions">
               <button
-                v-if="trafficHistoryEnabled || todaySummary?.total"
+                v-if="snap.connected && manualGroups.length && testBusy"
                 type="button"
-                class="btn ghost sm"
-                data-testid="today-usage-open"
-                @click="store.openTrafficStats()"
-              >{{ t('settings.traffic.open') }}<Icon name="chevron-right" :size="14" /></button>
-            </header>
-            <template v-if="todaySummary && (trafficHistoryEnabled || todaySummary.total)">
-              <div class="today-usage-figures">
-                <div class="today-usage-figure">
-                  <span class="muted small"><Icon name="down" :size="12" class="today-usage-icon down" />{{ tr('下载') }}</span>
-                  <strong class="mono" data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</strong>
-                </div>
-                <div class="today-usage-figure">
-                  <span class="muted small"><Icon name="up" :size="12" class="today-usage-icon up" />{{ tr('上传') }}</span>
-                  <strong class="mono" data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</strong>
-                </div>
-              </div>
-              <div v-if="todaySummary.proxyShare != null" class="today-usage-share" data-testid="today-usage-share">
-                <div class="usage-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="todaySummary.proxyShare" :aria-label="tr('代理占比')">
-                  <span :style="{ width: `${todaySummary.proxyShare}%` }" />
-                </div>
-                <span class="muted small">{{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}</span>
-              </div>
-              <p v-else class="muted small" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</p>
-            </template>
-            <p v-else-if="todayUsage" class="muted small today-usage-off" data-testid="today-usage-off">
-              <span class="grow">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
+                class="link-btn"
+                data-testid="home-cancel-test"
+                @click="store.cancelNodeTest()"
+              >{{ tr('取消') }}</button>
               <button
+                v-if="snap.connected && manualGroups.length"
                 type="button"
-                class="btn ghost sm"
-                data-testid="today-usage-enable"
-                @click="store.setTrafficRecording(true)"
-              >{{ t('traffic.enable') }}</button>
-            </p>
-          </section>
-        </div>
-
-        <div class="home-col">
-          <section class="card home-aux-card home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
-            <header class="card-head">
-              <h2> {{ tr('代理组') }}<span v-if="allPickableGroups.length" class="card-count">{{ allPickableGroups.length }}</span>
-                <span v-if="snap.mode === 'direct' && manualGroups.length" class="tag sm">{{ tr('直连中') }}</span>
-              </h2>
-              <div class="card-head-actions">
-                <!-- Fills the delay slots below without a detour through the proxy page. -->
-                <button
-                  v-if="snap.connected && manualGroups.length && testBusy"
-                  type="button"
-                  class="btn ghost sm"
-                  data-testid="home-cancel-test"
-                  @click="store.cancelNodeTest()"
-                >
-                  <Icon name="x" :size="13" />
-                  {{ tr('取消') }}
-                </button>
-                <button
-                  v-if="snap.connected && manualGroups.length"
-                  type="button"
-                  class="btn ghost sm"
-                  :disabled="testBlocked"
-                  :aria-busy="testBusy || undefined"
-                  :title="homeTestTitle"
-                  data-testid="home-test-all"
-                  @click="store.testAll()"
-                >
-                  <span v-if="testBusy" class="spinner xs" aria-hidden="true" />
-                  <Icon v-else name="zap" :size="14" />
-                  {{ testBusy ? tr('测速中') : tr('测速') }}
-                </button>
-                <button type="button" class="btn ghost sm" @click="store.go('proxies')">{{ tr('查看全部') }}<Icon name="chevron-right" :size="14" /></button>
-              </div>
-            </header>
-            <p v-if="snap.mode === 'direct' && manualGroups.length" class="card-note muted small">{{ tr('当前为直连模式，新发起的连接不经过代理组') }}</p>
-            <p v-if="!manualGroups.length" class="empty-line muted">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
-            <div v-else class="home-groups-grid">
-              <div
-                v-for="group in manualGroups"
-                :key="group.name"
-                role="button"
-                tabindex="0"
-                class="group-row"
-                :class="{ pinned: isGroupPinned(group.name) }"
-                :data-group="group.name"
-                @click="openNodePicker(group.name)"
-                @keydown="onGroupCardKeydown($event, group.name)"
+                class="link-btn"
+                :disabled="testBlocked"
+                :aria-busy="testBusy || undefined"
+                :title="homeTestTitle"
+                data-testid="home-test-all"
+                @click="store.testAll()"
               >
-                <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
-                <div class="group-row-text">
-                  <span class="group-row-head">
-                    <span class="group-row-name" :title="group.name">{{ group.name }}</span>
-                    <span v-if="autoTypeLabel(group)" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
-                    <span
-                      v-if="group.fixed"
-                      class="tag sm accent"
-                      :title="tr('已固定使用 {0}', { 0: group.fixed })"
-                      data-testid="home-group-fixed"
-                    >{{ tr('已固定') }}</span>
-                  </span>
-                  <span class="group-row-now">
-                    <ChainPath :hops="hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
-                  </span>
-                </div>
-                <span class="group-row-side">
-                  <button
-                    type="button"
-                    class="icon-btn xs group-pin-btn"
-                    :class="{ active: isGroupPinned(group.name) }"
-                    :aria-pressed="isGroupPinned(group.name)"
-                    :aria-label="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
-                    :title="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
-                    :data-testid="`pin-group-${group.name}`"
-                    @click.stop="togglePinGroup(group.name)"
-                    @keydown.stop
-                  >
-                    <Icon name="pin" :size="12" />
-                  </button>
+                <span v-if="testBusy" class="spinner xs" aria-hidden="true" />
+                {{ testBusy ? tr('测速中') : tr('测速') }}
+              </button>
+              <button type="button" class="link-btn" @click="store.go('proxies')">{{ tr('查看全部') }}</button>
+            </div>
+          </header>
+          <p v-if="snap.mode === 'direct' && manualGroups.length" class="home-section-foot">{{ tr('当前为直连模式，新发起的连接不经过代理组') }}</p>
+          <div class="card home-list">
+            <p v-if="!manualGroups.length" class="home-empty">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
+            <div
+              v-for="group in manualGroups"
+              :key="group.name"
+              role="button"
+              tabindex="0"
+              class="group-row"
+              :class="{ pinned: isGroupPinned(group.name) }"
+              :data-group="group.name"
+              @click="openNodePicker(group.name)"
+              @keydown="onGroupCardKeydown($event, group.name)"
+            >
+              <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
+              <span class="group-row-text">
+                <span class="group-row-head">
+                  <span class="group-row-name" :title="group.name">{{ group.name }}</span>
+                  <span v-if="autoTypeLabel(group)" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
                   <span
-                    class="delay home-group-delay mono"
-                    :class="groupDelay(group).tone"
-                    data-testid="home-group-delay"
-                  >{{ groupDelay(group).text }}</span>
-                  <Icon name="chevron-right" :size="14" class="group-row-arrow" />
+                    v-if="group.fixed"
+                    class="tag sm accent"
+                    :title="tr('已固定使用 {0}', { 0: group.fixed })"
+                    data-testid="home-group-fixed"
+                  >{{ tr('已固定') }}</span>
                 </span>
-              </div>
+                <span class="group-row-now">
+                  <ChainPath :hops="hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
+                </span>
+              </span>
+              <span class="group-row-side">
+                <button
+                  type="button"
+                  class="icon-btn xs group-pin-btn"
+                  :class="{ active: isGroupPinned(group.name) }"
+                  :aria-pressed="isGroupPinned(group.name)"
+                  :aria-label="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
+                  :title="isGroupPinned(group.name) ? tr('取消置顶') : tr('置顶')"
+                  :data-testid="`pin-group-${group.name}`"
+                  @click.stop="togglePinGroup(group.name)"
+                  @keydown.stop
+                >
+                  <Icon name="pin" :size="12" />
+                </button>
+                <span class="delay home-group-delay mono" :class="groupDelay(group).tone" data-testid="home-group-delay">{{ groupDelay(group).text }}</span>
+                <Icon name="chevron-right" :size="14" class="home-chevron" />
+              </span>
             </div>
             <button
               v-if="hiddenGroupCount > 0"
               type="button"
-              class="btn ghost sm block home-groups-more"
+              class="home-more"
               data-testid="home-groups-expand"
               @click="showAllGroups = !showAllGroups"
             >
-              <Icon :name="showAllGroups ? 'up' : 'chevron-down'" :size="14" />
               {{ showAllGroups ? tr('收起其余代理组') : tr('展开其余 {0} 个代理组', { 0: hiddenGroupCount }) }}
+              <Icon :name="showAllGroups ? 'up' : 'chevron-down'" :size="14" />
             </button>
-          </section>
-        </div>
+          </div>
+        </section>
+
+        <section class="home-section home-info">
+          <div class="card home-list">
+            <!-- Profile: name, freshness, quota and expiry; errors stay inline with their fix. -->
+            <div class="home-row home-profile" data-testid="profile-card">
+              <template v-if="profile">
+                <span class="list-row-icon" aria-hidden="true"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" :size="15" /></span>
+                <span class="home-row-main">
+                  <span class="home-row-title">{{ profile.name }}</span>
+                  <span class="home-row-sub">
+                    {{ profile.kind === 'local' ? tr('本地配置') : tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) }}
+                    <template v-if="profile.proxy_count"> · {{ profile.proxy_count }} {{ tr('个节点') }}</template>
+                  </span>
+                  <span v-if="usage != null || profile.expire" class="home-usage">
+                    <span v-if="usage != null" class="usage-bar">
+                      <span
+                        :style="{ width: `${usage > 0 ? Math.max(usage, 1.5) : 0}%` }"
+                        :class="{
+                          danger: usage >= 98 || (expireDays != null && expireDays < 0),
+                          warn: usage > 85 && usage < 98 && (expireDays == null || expireDays >= 0),
+                        }"
+                      />
+                    </span>
+                    <span class="home-usage-text">
+                      <span v-if="usage != null" class="mono">
+                        {{ formatBytes(profile.used) }} / {{ formatBytes(profile.total) }}
+                        <span v-if="remainingBytes != null">{{ tr('· 剩 {0}', { 0: formatBytes(remainingBytes) }) }}</span>
+                      </span>
+                      <span v-else>{{ tr('不限流量') }}</span>
+                      <span
+                        v-if="profile.expire"
+                        :class="{
+                          'text-error': expireDays != null && expireDays < 0,
+                          'text-warn': expireDays != null && expireDays >= 0 && expireDays <= 7,
+                        }"
+                      >
+                        {{ expireDays != null && expireDays < 0 ? tr('已过期') : tr('{0} 到期 · 剩 {1} 天', { 0: formatDate(profile.expire), 1: expireDays }) }}
+                      </span>
+                    </span>
+                  </span>
+                  <span v-else-if="infoNodeQuota" class="home-usage" data-testid="home-info-quota">
+                    <span v-if="infoNodeQuota.usage" class="usage-bar">
+                      <span
+                        :style="{ width: `${infoNodeQuota.usage.percent > 0 ? Math.max(infoNodeQuota.usage.percent, 1.5) : 0}%` }"
+                        :class="{
+                          danger: infoNodeQuota.usage.percent >= 98,
+                          warn: infoNodeQuota.usage.percent > 85 && infoNodeQuota.usage.percent < 98,
+                        }"
+                      />
+                    </span>
+                    <span class="home-usage-text">
+                      <span v-if="infoNodeQuota.usage" class="mono">
+                        {{ infoNodeQuota.usage.used }} / {{ infoNodeQuota.usage.total }}
+                        <span v-if="infoNodeQuota.remaining">{{ tr('· 剩 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
+                      </span>
+                      <span v-else-if="infoNodeQuota.remaining" class="mono">{{ tr('剩余 {0}', { 0: infoNodeQuota.remaining.value }) }}</span>
+                      <span v-if="infoNodeQuota.expire">{{ tr('到期 {0}', { 0: infoNodeQuota.expire.value }) }}</span>
+                      <span v-else-if="infoNodeQuota.resetDays">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
+                    </span>
+                  </span>
+                  <span v-if="profile.failure" class="field-error home-profile-failure" role="alert">
+                    <Icon name="alert" :size="13" />
+                    <span class="grow">{{ tr(profile.failure) }}</span>
+                    <button
+                      v-if="profile.kind === 'subscription'"
+                      type="button"
+                      class="link-btn"
+                      :disabled="updateBusy"
+                      :aria-busy="updateBusy || undefined"
+                      data-testid="home-profile-retry"
+                      @click="store.update(profile.id)"
+                    >
+                      <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
+                      {{ updateBusy ? tr('更新中') : tr('重试') }}
+                    </button>
+                  </span>
+                  <span v-if="profile.override_error" class="field-error home-profile-failure">
+                    <Icon name="alert" :size="13" />
+                    <span class="grow">{{ tr(profile.override_error) }}</span>
+                    <button type="button" class="link-btn" data-testid="home-override-fix" @click="openProfileOverride(profile.id)">{{ tr('修改覆写') }}</button>
+                  </span>
+                </span>
+                <span class="home-row-trailing">
+                  <button
+                    v-if="profile.kind === 'subscription'"
+                    type="button"
+                    class="link-btn home-update"
+                    :disabled="updateBusy"
+                    :aria-busy="updateBusy || undefined"
+                    data-testid="update-subscription"
+                    @click="store.update(profile.id)"
+                  >
+                    <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
+                    {{ updateBusy ? tr('更新中') : tr('更新') }}
+                  </button>
+                  <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" data-testid="home-profile-manage" @click="store.go('profiles')">
+                    <Icon name="chevron-right" :size="16" />
+                  </button>
+                </span>
+              </template>
+              <template v-else-if="snap.custom_profile_active">
+                <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+                <span class="home-row-main" data-testid="home-custom-profile-summary">
+                  <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
+                  <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
+                  <span class="home-row-sub">{{ tr('未依赖远程订阅，可在配置页增删节点或配置落地分流规则') }}</span>
+                </span>
+                <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" @click="store.go('profiles')">
+                  <Icon name="chevron-right" :size="16" />
+                </button>
+              </template>
+              <template v-else>
+                <span class="list-row-icon tone-gray" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+                <span v-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="home-row-main home-row-sub" data-testid="home-custom-only-hint">
+                  {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
+                </span>
+                <span v-else class="home-row-main home-row-sub">{{ tr('还没有启用配置，去配置页选择一份') }}</span>
+                <button type="button" class="icon-btn sm" :title="tr('管理')" :aria-label="tr('管理')" @click="store.go('profiles')">
+                  <Icon name="chevron-right" :size="16" />
+                </button>
+              </template>
+            </div>
+
+            <!-- Exit IP (R3, R7): one row; the sheet holds copy, details and re-query. -->
+            <button
+              v-if="showExitIpRow"
+              type="button"
+              class="home-row home-row-btn"
+              :class="{ stale: store.exitIpStale.value }"
+              data-testid="exit-ip-row"
+              @click="store.openExitIpSheet()"
+            >
+              <span class="list-row-icon tone-good" aria-hidden="true"><Icon name="globe" :size="15" /></span>
+              <span class="home-row-main">
+                <span class="home-row-title">
+                  {{ t('exitIp.title') }}
+                  <span v-if="store.exitIpStale.value" class="tag sm warn" data-testid="exit-ip-stale">{{ t('exitIp.changed') }}</span>
+                </span>
+                <span v-if="!snap.connected" class="home-row-sub" data-testid="exit-ip-offline">{{ t('exitIp.offline') }}</span>
+                <span v-else-if="store.exitIpError.value && !store.exitIpBusy.value" class="home-row-sub text-error" role="alert" data-testid="exit-ip-error">{{ tr(store.exitIpError.value) }}</span>
+                <span v-else-if="store.exitIp.value" class="home-row-sub">
+                  <span v-if="exitIpFlag" class="home-flag" aria-hidden="true" data-testid="exit-ip-flag">{{ exitIpFlag }}</span>
+                  <span data-testid="exit-ip-region" :title="t('exitIp.region', { region: store.exitIp.value.region || '—' })">{{ store.exitIp.value.region || '—' }}</span>
+                  <span aria-hidden="true"> · </span>
+                  <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
+                </span>
+                <span v-else class="home-row-sub">{{ t('exitIp.onDemandHint') }}</span>
+              </span>
+              <span class="home-row-value mono">
+                <span v-if="store.exitIpBusy.value" class="spinner xs" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />
+                <span v-else-if="store.exitIp.value" data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span>
+                <span v-else-if="snap.connected" class="home-row-action" data-testid="exit-ip-query">{{ t('exitIp.query') }}</span>
+              </span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
+            </button>
+
+            <!-- 今日用量 (R7): only while the Home preference is on. -->
+            <div v-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
+              <span class="list-row-icon tone-fair" aria-hidden="true"><Icon name="activity" :size="15" /></span>
+              <template v-if="todaySummary && (trafficHistoryEnabled || todaySummary.total)">
+                <span class="home-row-main">
+                  <span class="home-row-title">{{ tr('今日用量') }}</span>
+                  <span v-if="todaySummary.proxyShare != null" class="home-row-sub" data-testid="today-usage-share">
+                    {{ tr('代理 {0}% · 直连 {1}%', { 0: todaySummary.proxyShare, 1: 100 - todaySummary.proxyShare }) }}
+                  </span>
+                  <span v-else class="home-row-sub" data-testid="today-usage-empty">{{ tr('今天还没有记录到流量') }}</span>
+                </span>
+                <span class="home-row-value home-today mono">
+                  <span><Icon name="down" :size="11" class="home-rate-icon down" /><span data-testid="today-usage-download">{{ formatBytes(todaySummary.download) }}</span></span>
+                  <span><Icon name="up" :size="11" class="home-rate-icon up" /><span data-testid="today-usage-upload">{{ formatBytes(todaySummary.upload) }}</span></span>
+                </span>
+                <button
+                  type="button"
+                  class="icon-btn sm"
+                  :title="t('settings.traffic.open')"
+                  :aria-label="t('settings.traffic.open')"
+                  data-testid="today-usage-open"
+                  @click="store.openTrafficStats()"
+                ><Icon name="chevron-right" :size="16" /></button>
+              </template>
+              <template v-else>
+                <span class="home-row-main">
+                  <span class="home-row-title">{{ tr('今日用量') }}</span>
+                  <span v-if="todayUsage" class="home-row-sub" data-testid="today-usage-off">{{ tr('今日用量来自流量历史，开启记录后开始统计') }}</span>
+                </span>
+                <button
+                  v-if="todayUsage"
+                  type="button"
+                  class="link-btn"
+                  data-testid="today-usage-enable"
+                  @click="store.setTrafficRecording(true)"
+                >{{ t('traffic.enable') }}</button>
+              </template>
+            </div>
+
+            <!-- Traffic stats while disconnected; when connected the chart header carries the entry. -->
+            <button
+              v-if="trafficHistoryEnabled && !snap.connected"
+              type="button"
+              class="home-row home-row-btn"
+              data-testid="home-traffic-stats"
+              @click="store.openTrafficStats()"
+            >
+              <span class="list-row-icon tone-violet" aria-hidden="true"><Icon name="bar-chart" :size="15" /></span>
+              <span class="home-row-main"><span class="home-row-title">{{ t('traffic.viewStats') }}</span></span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
+            </button>
+
+            <!-- Runtime: connections · memory · kernel version; opens the connections page. -->
+            <button
+              v-if="snap.connected && runtime.length"
+              type="button"
+              class="home-row home-row-btn"
+              data-testid="runtime"
+              @click="store.go('connections')"
+            >
+              <span class="list-row-icon tone-gray" aria-hidden="true"><Icon name="cpu" :size="15" /></span>
+              <span class="home-row-main">
+                <span class="home-row-title">{{ tr('运行信息') }}</span>
+                <span class="home-row-sub home-runtime">
+                  <span v-for="item in runtime" :key="item.key" :data-testid="`runtime-${item.key}`">{{ item.label }} {{ item.value }}</span>
+                </span>
+              </span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
+            </button>
+          </div>
+        </section>
       </div>
-    </div>
+    </template>
 
     <Modal
       :open="profileSheetOpen"
@@ -1651,221 +1475,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.hero-stats-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  flex: none;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  font-weight: 580;
-  -webkit-tap-highlight-color: transparent;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
-}
-
-.hero-stats-btn .icon {
-  flex: none;
-  color: var(--text-3);
-}
-
-.hero-stats-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.hero-stats-btn:hover .icon {
-  color: var(--text-2);
-}
-
-.hero-stats-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-:global(.compact .hero-stats-btn) {
-  padding: 0 8px;
-}
-
-.exit-ip-auto-chip {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 11px;
-  border-radius: var(--radius-pill);
-  color: var(--text-3);
-  border-color: var(--border);
-  background: transparent;
-}
-
-.exit-ip-auto-chip.active {
-  color: var(--accent-ink);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
-  background: var(--accent-soft);
-}
-
-.exit-ip-result {
-  margin-bottom: 0;
-}
-
-.exit-ip-value {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  font-size: var(--text-lg);
-  font-weight: 650;
-  color: var(--text);
-  border-radius: 6px;
-  padding: 0 4px;
-  margin: 0 -4px;
-  transition: background var(--dur-fast) var(--ease);
-}
-
-.exit-ip-value > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.exit-ip-value:hover {
-  background: var(--hover);
-}
-
-.exit-ip-copy-icon {
-  flex: none;
-  color: var(--muted);
-  opacity: 0.55;
-  transition: opacity var(--dur-fast) var(--ease);
-}
-
-.exit-ip-value:hover .exit-ip-copy-icon,
-.exit-ip-value:focus-visible .exit-ip-copy-icon,
-.exit-ip-value.copied .exit-ip-copy-icon {
-  opacity: 1;
-}
-
-.exit-ip-value.copied .exit-ip-copy-icon {
-  color: var(--good);
-}
-
-@media (hover: none) {
-  .exit-ip-copy-icon {
-    opacity: 0.55;
-  }
-}
-
-.exit-ip-line {
-  margin-top: 2px;
-}
-
-.exit-ip-flag {
-  margin-right: 4px;
-}
-
-/* ipapi.is details (R3): one quiet wrapped line of small chips. */
-.exit-ip-details {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 6px;
-  margin-top: 6px;
-}
-
-.exit-ip-detail {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
-  color: var(--text-2);
-  font-size: var(--text-xs);
-}
-
-.exit-ip-detail.risk-low {
-  color: var(--good-ink, var(--text-2));
-}
-
-.exit-ip-detail.risk-medium {
-  color: var(--fair-ink);
-}
-
-.exit-ip-detail.risk-high {
-  color: var(--poor-ink, var(--poor));
-}
-
-/* 今日用量 (R7). */
-.today-usage-figures {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.today-usage-figure {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.today-usage-figure span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.today-usage-figure strong {
-  font-size: var(--text-lg);
-  font-variant-numeric: tabular-nums;
-}
-
-.today-usage-icon.down {
-  color: var(--data-down);
-}
-
-.today-usage-icon.up {
-  color: var(--data-up);
-}
-
-.today-usage-share {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 12px;
-}
-
-.today-usage-off {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.exit-ip-card.stale .exit-ip-value,
-.exit-ip-card.stale .exit-ip-line {
-  opacity: 0.6;
-}
-
-.exit-ip-meta {
-  margin-top: 10px;
-  font-size: var(--text-xs);
-}
-
-.exit-ip-note {
-  margin-top: 8px;
-}
-
-.exit-ip-query {
-  margin-top: 10px;
-}
-
-.accent-text {
-  color: var(--accent-ink);
-}
-
 .profile-sheet-search {
   margin-bottom: 4px;
 }
@@ -1900,5 +1509,4 @@ onBeforeUnmount(() => {
 .profile-sheet-refresh-note.ok {
   color: var(--good-ink);
 }
-
 </style>
