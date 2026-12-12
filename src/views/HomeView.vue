@@ -142,6 +142,14 @@ const exitIpFlag = computed(() =>
   store.app.value?.exit_ip_details ? countryFlag(store.exitIp.value?.country_code) : '',
 )
 
+/** Compact read-only summary for the Home Quick Tools Exit IP tile (never triggers a background request). */
+const exitIpToolSummary = computed(() => {
+  if (store.exitIpBusy.value) return t('exitIp.querying')
+  const info = store.exitIp.value
+  if (info) return info.region?.trim() || info.ip
+  return snap.value.connected ? tr('按需查询') : tr('未连接')
+})
+
 /**
  * 今日用量 (R7): read from the existing traffic history only while the card is on;
  * refreshed on mount, when turned on and when the connection changes, never on a timer.
@@ -743,105 +751,112 @@ onBeforeUnmount(() => {
 
       <!-- Template order is the phone order; desktop places the same cards in two columns by grid area. -->
       <div class="home-grid">
-        <section
-          class="card home-connect"
+        <div
+          class="home-connect"
           :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]"
           data-testid="home-status"
         >
-          <div class="home-connect-top">
-            <div class="home-connect-state">
-              <h2 class="home-status-word" data-testid="status">{{ status.word }}</h2>
-              <p class="home-status-line">
-                <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" class="home-status-alert" aria-hidden="true" />
-                <span v-else class="home-status-dot" aria-hidden="true" />
-                <span class="home-status-text">
-                  <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
-                  <span v-if="uptimeLabel" data-testid="runtime-uptime"> · {{ uptimeLabel }}</span>
-                </span>
-              </p>
-            </div>
-            <div class="home-action" data-testid="home-action">
-              <button
-                type="button"
-                class="home-power"
-                :class="status.tone"
-                :disabled="store.connecting.value || checkingVpn"
-                :aria-busy="store.connecting.value || checkingVpn || undefined"
-                data-testid="power"
-                @click="onPrimary"
-              >
-                <span class="connect-glyph">
-                  <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
-                  <Icon v-else :name="connectIcon" :size="24" :stroke="2.3" />
-                </span>
-                <span class="connect-label">{{ connectLabel }}</span>
-              </button>
-            </div>
-          </div>
-
-          <p v-if="store.connectStage.value" class="home-stage" role="status">{{ store.connectStage.value }}</p>
-
-          <button
-            v-if="wifiSceneActive"
-            type="button"
-            class="home-scene-badge"
-            :title="wifiSceneTitle"
-            data-testid="home-wifi-scene-badge"
-            @click="store.openSettings('network', 'wifi-scene')"
+          <!-- 1. Hero Connection Bento Card -->
+          <section
+            class="bento-card home-hero"
+            :class="[status.tone, { bare: snap.kernel_running && !takeoverOn }]"
+            data-testid="home-hero"
           >
-            <Icon name="network" :size="12" />
-            <span>{{ tr('Wi-Fi 场景已生效') }}</span>
-            <span v-if="wifiSceneSsid" class="home-scene-ssid">{{ wifiSceneSsid }}</span>
-          </button>
+            <div class="home-connect-top">
+              <div class="home-connect-state">
+                <h2 class="home-status-word" data-testid="status">{{ status.word }}</h2>
+                <p class="home-status-line">
+                  <Icon v-if="snap.kernel_running && !takeoverOn && !store.connecting.value && !checkingVpn" name="alert" :size="13" class="home-status-alert" aria-hidden="true" />
+                  <span v-else class="home-status-dot" aria-hidden="true" />
+                  <span class="home-status-text">
+                    <span data-testid="hero-eyebrow">{{ heroEyebrow }}</span>
+                    <span v-if="uptimeLabel" data-testid="runtime-uptime"> · {{ uptimeLabel }}</span>
+                  </span>
+                </p>
+              </div>
+              <div class="home-action" data-testid="home-action">
+                <button
+                  type="button"
+                  class="home-power"
+                  :class="status.tone"
+                  :disabled="store.connecting.value || checkingVpn"
+                  :aria-busy="store.connecting.value || checkingVpn || undefined"
+                  data-testid="power"
+                  @click="onPrimary"
+                >
+                  <span class="connect-glyph">
+                    <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
+                    <Icon v-else :name="connectIcon" :size="24" :stroke="2.2" />
+                  </span>
+                  <span class="connect-label">{{ connectLabel }}</span>
+                </button>
+              </div>
+            </div>
 
-          <div v-if="showBareTakeoverActions" class="home-bare-actions" data-testid="hero-bare-actions">
-            <template v-if="store.isAndroid.value">
-              <button
-                type="button"
-                class="btn primary sm"
-                :disabled="store.connecting.value"
-                :aria-busy="store.connecting.value || undefined"
-                data-testid="hero-enable-vpn"
-                @click="store.connect()"
-              >
-                <Icon name="shield" :size="14" />
-                <span>{{ tr('启用') }} VPN</span>
-              </button>
-            </template>
-            <template v-else-if="!showDesktopTakeoverCard">
-              <button
-                type="button"
-                class="btn primary sm"
-                :disabled="Boolean(store.busy.proxy)"
-                :aria-busy="Boolean(store.busy.proxy) || undefined"
-                data-testid="hero-enable-proxy"
-                @click="store.setSystemProxy(true)"
-              >
-                <span v-if="store.busy.proxy" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="monitor" :size="14" />
-                <span>{{ tr('启用系统代理') }}</span>
-              </button>
-              <button
-                type="button"
-                class="btn ghost sm"
-                :disabled="Boolean(store.busy.tun)"
-                :aria-busy="Boolean(store.busy.tun) || undefined"
-                data-testid="hero-enable-tun"
-                @click="store.setTun(true)"
-              >
-                <span v-if="store.busy.tun" class="spinner xs" aria-hidden="true" />
-                <Icon v-else name="shield" :size="14" />
-                <span>{{ tr('启用 TUN') }}</span>
-              </button>
-            </template>
-            <button v-if="!failureText && !connected" type="button" class="btn ghost sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
-          </div>
+            <p v-if="store.connectStage.value" class="home-stage" role="status">{{ store.connectStage.value }}</p>
 
-          <!-- Current node: one tap opens the picker in place. -->
+            <button
+              v-if="wifiSceneActive"
+              type="button"
+              class="home-scene-badge"
+              :title="wifiSceneTitle"
+              data-testid="home-wifi-scene-badge"
+              @click="store.openSettings('network', 'wifi-scene')"
+            >
+              <Icon name="network" :size="12" />
+              <span>{{ tr('Wi-Fi 场景已生效') }}</span>
+              <span v-if="wifiSceneSsid" class="home-scene-ssid">{{ wifiSceneSsid }}</span>
+            </button>
+
+            <div v-if="showBareTakeoverActions" class="home-bare-actions" data-testid="hero-bare-actions">
+              <template v-if="store.isAndroid.value">
+                <button
+                  type="button"
+                  class="btn primary sm"
+                  :disabled="store.connecting.value"
+                  :aria-busy="store.connecting.value || undefined"
+                  data-testid="hero-enable-vpn"
+                  @click="store.connect()"
+                >
+                  <Icon name="shield" :size="14" />
+                  <span>{{ tr('启用') }} VPN</span>
+                </button>
+              </template>
+              <template v-else-if="!showDesktopTakeoverCard">
+                <button
+                  type="button"
+                  class="btn primary sm"
+                  :disabled="Boolean(store.busy.proxy)"
+                  :aria-busy="Boolean(store.busy.proxy) || undefined"
+                  data-testid="hero-enable-proxy"
+                  @click="store.setSystemProxy(true)"
+                >
+                  <span v-if="store.busy.proxy" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="monitor" :size="14" />
+                  <span>{{ tr('启用系统代理') }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :disabled="Boolean(store.busy.tun)"
+                  :aria-busy="Boolean(store.busy.tun) || undefined"
+                  data-testid="hero-enable-tun"
+                  @click="store.setTun(true)"
+                >
+                  <span v-if="store.busy.tun" class="spinner xs" aria-hidden="true" />
+                  <Icon v-else name="shield" :size="14" />
+                  <span>{{ tr('启用 TUN') }}</span>
+                </button>
+              </template>
+              <button v-if="!failureText && !connected" type="button" class="btn ghost sm" data-testid="stop-bare-kernel" @click="store.disconnect()">{{ tr('停止') }}</button>
+            </div>
+          </section>
+
+          <!-- 2. Active Exit Node Bento Card: one tap opens the picker in place; exit-first ChainPath with fold. -->
           <button
             v-if="primaryGroup && snap.mode !== 'direct'"
             type="button"
-            class="home-node"
+            class="bento-card home-node"
             data-testid="hero-node-pill"
             :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
             @click="openNodePicker(primaryGroup.name)"
@@ -851,15 +866,21 @@ onBeforeUnmount(() => {
               <Icon v-else name="globe" :size="17" />
             </span>
             <span class="home-node-text">
-              <!-- Phones show only the server (or relay → server) the traffic leaves through. -->
-              <ChainPath class="home-node-name" :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])" :groups="groupNames" />
+              <!-- Exit-first legible ChainPath; folds multi-hop/relay clutter cleanly on narrow viewports. -->
+              <ChainPath
+                class="home-node-name"
+                :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])"
+                :groups="groupNames"
+                fold
+              />
               <span class="home-node-group">{{ primaryGroup.name }}</span>
             </span>
-            <span v-if="primaryDelay.tone !== 'none'" class="home-node-delay mono" :class="primaryDelay.tone">{{ primaryDelay.text }}</span>
+            <span v-if="primaryDelay.tone !== 'none'" class="delay home-node-delay mono" :class="primaryDelay.tone">{{ primaryDelay.text }}</span>
             <Icon name="chevron-right" :size="16" class="home-chevron" />
           </button>
-          <p v-else-if="snap.mode === 'direct'" class="home-node-note">
-            <span>{{ tr('当前直连出站 · 不经过代理节点') }}</span>
+          <div v-else-if="snap.mode === 'direct'" class="bento-card home-node-note">
+            <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
+            <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
             <button
               type="button"
               class="link-btn"
@@ -867,11 +888,12 @@ onBeforeUnmount(() => {
               data-testid="home-switch-rule"
               @click="store.setMode('rule')"
             >{{ tr('切回规则模式') }}</button>
-          </p>
-          <p v-else-if="!profile && !snap.custom_profile_active" class="home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
+          </div>
+          <p v-else-if="!profile && !snap.custom_profile_active" class="bento-card home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
 
+          <!-- 3. Core Controls Bento: Mode Card + (desktop) Takeover Card -->
           <div class="home-controls" data-testid="control-card">
-            <div class="home-mode" data-testid="mode-card">
+            <div class="bento-card home-mode-card" data-testid="mode-card">
               <div class="home-mode-seg" data-testid="mode-segmented">
                 <Segmented
                   :model-value="snap.mode"
@@ -885,7 +907,7 @@ onBeforeUnmount(() => {
               <p class="home-mode-hint" aria-live="polite" data-testid="mode-hint">{{ modeBusy ? tr('切换中…') : modeHint }}</p>
             </div>
 
-            <div v-if="showDesktopTakeoverCard" class="home-takeover" data-testid="takeover-card">
+            <div v-if="showDesktopTakeoverCard" class="bento-card home-takeover-card" data-testid="takeover-card">
               <p
                 class="home-takeover-hint"
                 :class="{ 'text-warn': snap.kernel_running && !takeoverOn }"
@@ -894,71 +916,73 @@ onBeforeUnmount(() => {
                 <Icon v-if="snap.kernel_running && !takeoverOn" name="alert" :size="13" aria-hidden="true" />
                 <span>{{ takeoverSummary }}</span>
               </p>
-              <div class="home-takeover-row" :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }" @click="toggleSystemProxyTile">
-                <span class="list-row-icon" aria-hidden="true"><Icon name="monitor" :size="15" /></span>
-                <span class="home-row-main">
-                  <span class="home-row-title">{{ tr('系统代理') }}</span>
-                  <span class="home-row-sub">{{ proxySubtitle }}</span>
-                </span>
-                <span class="home-takeover-actions" @click.stop>
-                  <button
-                    type="button"
-                    class="icon-btn sm"
-                    :title="tr('系统代理设置')"
-                    :aria-label="tr('系统代理设置')"
-                    data-testid="proxy-settings-link"
-                    @click="store.openSettings('proxy')"
-                  >
-                    <Icon name="sliders" :size="14" />
-                  </button>
-                  <Toggle
-                    :model-value="snap.system_proxy"
-                    :busy="store.busy.proxy"
-                    :label="tr('系统代理')"
-                    data-testid="toggle-proxy"
-                    @update:model-value="store.setSystemProxy"
-                  />
-                </span>
-              </div>
-              <div class="home-takeover-row" :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }" @click="toggleTunTile">
-                <span class="list-row-icon tone-violet" aria-hidden="true"><Icon name="shield" :size="15" /></span>
-                <span class="home-row-main">
-                  <span class="home-row-title">{{ tr('TUN 模式') }}</span>
-                  <span class="home-row-sub">{{ tunSubtitle }}</span>
-                </span>
-                <span class="home-takeover-actions" @click.stop>
-                  <button
-                    type="button"
-                    class="icon-btn sm"
-                    :title="tr('TUN 设置')"
-                    :aria-label="tr('TUN 设置')"
-                    data-testid="tun-settings-link"
-                    @click="store.openSettings('tun')"
-                  >
-                    <Icon name="sliders" :size="14" />
-                  </button>
-                  <Toggle
-                    :model-value="snap.tun"
-                    :busy="store.busy.tun"
-                    :label="tr('TUN 模式')"
-                    data-testid="toggle-tun"
-                    @update:model-value="store.setTun"
-                  />
-                </span>
+              <div class="home-takeover-list">
+                <div class="home-takeover-row" :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }" @click="toggleSystemProxyTile">
+                  <span class="list-row-icon" :class="{ active: snap.system_proxy }" aria-hidden="true"><Icon name="monitor" :size="15" /></span>
+                  <span class="home-row-main">
+                    <span class="home-row-title">{{ tr('系统代理') }}</span>
+                    <span class="home-row-sub">{{ proxySubtitle }}</span>
+                  </span>
+                  <span class="home-takeover-actions" @click.stop>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      :title="tr('系统代理设置')"
+                      :aria-label="tr('系统代理设置')"
+                      data-testid="proxy-settings-link"
+                      @click="store.openSettings('proxy')"
+                    >
+                      <Icon name="sliders" :size="14" />
+                    </button>
+                    <Toggle
+                      :model-value="snap.system_proxy"
+                      :busy="store.busy.proxy"
+                      :label="tr('系统代理')"
+                      data-testid="toggle-proxy"
+                      @update:model-value="store.setSystemProxy"
+                    />
+                  </span>
+                </div>
+                <div class="home-takeover-row" :class="{ active: snap.tun, busy: Boolean(store.busy.tun) }" @click="toggleTunTile">
+                  <span class="list-row-icon" :class="{ active: snap.tun }" aria-hidden="true"><Icon name="shield" :size="15" /></span>
+                  <span class="home-row-main">
+                    <span class="home-row-title">{{ tr('TUN 模式') }}</span>
+                    <span class="home-row-sub">{{ tunSubtitle }}</span>
+                  </span>
+                  <span class="home-takeover-actions" @click.stop>
+                    <button
+                      type="button"
+                      class="icon-btn sm"
+                      :title="tr('TUN 设置')"
+                      :aria-label="tr('TUN 设置')"
+                      data-testid="tun-settings-link"
+                      @click="store.openSettings('tun')"
+                    >
+                      <Icon name="sliders" :size="14" />
+                    </button>
+                    <Toggle
+                      :model-value="snap.tun"
+                      :busy="store.busy.tun"
+                      :label="tr('TUN 模式')"
+                      data-testid="toggle-tun"
+                      @update:model-value="store.setTun"
+                    />
+                  </span>
+                </div>
               </div>
             </div>
           </div>
 
-          <!-- Live rates from the first second; the mini chart draws what it has over a zero baseline. -->
-          <div v-if="snap.connected" class="home-traffic">
+          <!-- 4. Live Throughput & Gradient-Area Traffic Bento Card -->
+          <div v-if="snap.connected" class="bento-card home-traffic-card">
             <div class="home-rates" data-testid="rates">
               <div class="home-rate down">
-                <span class="rate-label"><Icon name="down" :size="13" :stroke="2.6" class="home-rate-icon" /><span class="sr-only">{{ tr('下载') }}</span></span>
+                <span class="rate-label"><Icon name="down" :size="13" :stroke="2.4" class="home-rate-icon" /><span class="sr-only">{{ tr('下载') }}</span></span>
                 <span class="home-rate-value mono">{{ speedParts(snap.download).value }}<small>{{ speedParts(snap.download).unit }}</small></span>
                 <span v-if="snap.download_total != null" class="home-rate-total">{{ tr('本次') }} {{ formatBytes(snap.download_total) }}</span>
               </div>
               <div class="home-rate up">
-                <span class="rate-label"><Icon name="up" :size="13" :stroke="2.6" class="home-rate-icon" /><span class="sr-only">{{ tr('上传') }}</span></span>
+                <span class="rate-label"><Icon name="up" :size="13" :stroke="2.4" class="home-rate-icon" /><span class="sr-only">{{ tr('上传') }}</span></span>
                 <span class="home-rate-value mono">{{ speedParts(snap.upload).value }}<small>{{ speedParts(snap.upload).unit }}</small></span>
                 <span v-if="snap.upload_total != null" class="home-rate-total">{{ tr('本次') }} {{ formatBytes(snap.upload_total) }}</span>
               </div>
@@ -967,7 +991,7 @@ onBeforeUnmount(() => {
               <TrafficChart
                 :up="store.traffic.value.up"
                 :down="store.traffic.value.down"
-                :height="compact ? 36 : 96"
+                :height="compact ? 48 : 88"
                 hide-legend
               >
                 <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
@@ -979,7 +1003,50 @@ onBeforeUnmount(() => {
               </TrafficChart>
             </div>
           </div>
-        </section>
+
+          <!-- 5. Quick Tools Bento Strip (3 compact actionable tiles: Connections, Exit IP, Network Check) -->
+          <div class="home-tools-strip" data-testid="home-quick-tools">
+            <button
+              type="button"
+              class="bento-card home-tool-tile"
+              :class="{ active: snap.connected && snap.connection_total > 0 }"
+              data-testid="home-tool-connections"
+              @click="store.go('connections')"
+            >
+              <span class="home-tool-icon" :class="{ active: snap.connected && snap.connection_total > 0 }" aria-hidden="true">
+                <Icon name="activity" :size="15" />
+              </span>
+              <span class="home-tool-title">{{ tr('活动连接') }}</span>
+              <span class="home-tool-sub" :class="{ mono: snap.connected }">{{ snap.connected ? snap.connection_total : tr('未连接') }}</span>
+            </button>
+            <button
+              type="button"
+              class="bento-card home-tool-tile"
+              :class="{ active: Boolean(store.exitIp.value) }"
+              data-testid="home-tool-exit-ip"
+              @click="store.openExitIpSheet()"
+            >
+              <span class="home-tool-icon" :class="{ active: Boolean(store.exitIp.value) }" aria-hidden="true">
+                <span v-if="store.exitIpBusy.value" class="spinner xs" />
+                <Icon v-else name="globe" :size="15" />
+              </span>
+              <span class="home-tool-title">{{ t('exitIp.title') }}</span>
+              <span class="home-tool-sub" :class="{ mono: Boolean(store.exitIp.value && !store.exitIp.value.region) }">{{ exitIpToolSummary }}</span>
+            </button>
+            <button
+              type="button"
+              class="bento-card home-tool-tile"
+              data-testid="home-tool-network-check"
+              @click="store.openNetworkCheck('services')"
+            >
+              <span class="home-tool-icon" aria-hidden="true">
+                <Icon name="shield-check" :size="15" />
+              </span>
+              <span class="home-tool-title">{{ tr('网络检测') }}</span>
+              <span class="home-tool-sub">{{ tr('服务可用性') }}</span>
+            </button>
+          </div>
+        </div>
 
         <section class="home-section home-groups" :class="{ 'direct-dim': snap.mode === 'direct' }" data-testid="groups-card">
           <header class="home-section-head">
@@ -1183,7 +1250,7 @@ onBeforeUnmount(() => {
                 </button>
               </template>
               <template v-else>
-                <span class="list-row-icon tone-gray" aria-hidden="true"><Icon name="layers" :size="15" /></span>
+                <span class="list-row-icon" aria-hidden="true"><Icon name="layers" :size="15" /></span>
                 <span v-if="!snap.profiles.length && snap.custom_nodes.nodes.length > 0" class="home-row-main home-row-sub" data-testid="home-custom-only-hint">
                   {{ tr('当前有 {0} 个自建节点，点击连接即可启用纯自建模式', { 0: snap.custom_nodes.nodes.length }) }}
                 </span>
@@ -1203,7 +1270,7 @@ onBeforeUnmount(() => {
               data-testid="exit-ip-row"
               @click="store.openExitIpSheet()"
             >
-              <span class="list-row-icon tone-good" aria-hidden="true"><Icon name="globe" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="globe" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">
                   {{ t('exitIp.title') }}
@@ -1229,7 +1296,7 @@ onBeforeUnmount(() => {
 
             <!-- 今日用量 (R7): only while the Home preference is on. -->
             <div v-if="todayUsageOn" class="home-row" data-testid="today-usage-card">
-              <span class="list-row-icon tone-fair" aria-hidden="true"><Icon name="activity" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="activity" :size="15" /></span>
               <template v-if="todaySummary && (trafficHistoryEnabled || todaySummary.total)">
                 <span class="home-row-main">
                   <span class="home-row-title">{{ tr('今日用量') }}</span>
@@ -1274,7 +1341,7 @@ onBeforeUnmount(() => {
               data-testid="home-traffic-stats"
               @click="store.openTrafficStats()"
             >
-              <span class="list-row-icon tone-violet" aria-hidden="true"><Icon name="bar-chart" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="bar-chart" :size="15" /></span>
               <span class="home-row-main"><span class="home-row-title">{{ t('traffic.viewStats') }}</span></span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
@@ -1287,7 +1354,7 @@ onBeforeUnmount(() => {
               data-testid="runtime"
               @click="store.go('connections')"
             >
-              <span class="list-row-icon tone-gray" aria-hidden="true"><Icon name="cpu" :size="15" /></span>
+              <span class="list-row-icon" aria-hidden="true"><Icon name="cpu" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ tr('运行信息') }}</span>
                 <span class="home-row-sub home-runtime">
@@ -1305,6 +1372,7 @@ onBeforeUnmount(() => {
       :open="profileSheetOpen"
       :title="tr('切换配置')"
       :subtitle="tr('选择后立即启用，无需离开首页')"
+      detent="medium"
       :before-close="() => !isSheetSwitching"
       :initial-focus="sheetInitialFocus"
       @close="closeProfileSheet"

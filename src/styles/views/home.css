@@ -1,12 +1,16 @@
 /* ═══════════════════════════════════════════════════════════════════════════
-   Home View — Surge / Stash Modular Bento Dashboard baseline.
+   Home View — Surge / Stash Modular Bento Dashboard.
    Template order matches mobile order; wide desktop places regions by grid area
-   with grid-template-rows: auto 1fr and align-items: start so info sits right
-   below the connect stack with zero vertical blank gap when groups expand.
+   with grid-template-rows: auto 1fr and align-items: start so Subscription/Info
+   always sits directly beneath the Connect/Bento column with zero vertical blank
+   gap when Proxy Groups expands.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 .page.home {
   gap: var(--space-4);
+}
+.compact .page.home {
+  gap: var(--space-3);
 }
 
 /* ───────────── Title capsules ───────────── */
@@ -27,6 +31,7 @@
   font-weight: 500;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
+  transition: color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 .home-pill:hover {
   color: var(--text);
@@ -45,12 +50,15 @@
   max-width: 52vw;
 }
 
-/* ───────────── Layout ───────────── */
+/* ───────────── Top-Level Adaptive Grid (Zero Blank-Hole Desktop Fix) ───────────── */
 .home-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-4);
   align-items: start;
+}
+.compact .home-grid {
+  gap: var(--space-3);
 }
 @media (min-width: 1024px) {
   .shell:not(.compact) .home-grid {
@@ -59,6 +67,7 @@
     grid-template-areas:
       'connect groups'
       'info groups';
+    gap: var(--space-4);
     align-items: start;
   }
   .shell:not(.compact) .home-connect { grid-area: connect; }
@@ -66,17 +75,30 @@
   .shell:not(.compact) .home-info { grid-area: info; }
 }
 
-/* ───────────── Connect card ───────────── */
+/* ───────────── Left / Primary Modular Bento Stack ───────────── */
 .home-connect {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-3);
   min-width: 0;
-  padding: 16px;
 }
-.home-connect.on:not(.bare) {
+
+/* 1. Hero Connection Card */
+.home-hero {
+  position: relative;
+  gap: 12px;
+  padding: 16px 18px;
+  transition: border-color var(--dur-base) var(--ease), background var(--dur-base) var(--ease);
+}
+.compact .home-hero {
+  padding: 14px 16px;
+}
+.home-hero.on:not(.bare) {
   background-image: var(--hero-glow);
   border-color: var(--accent-border);
+}
+.home-hero.bare {
+  border-color: color-mix(in srgb, var(--fair) 34%, var(--card-border));
 }
 .home-connect-top {
   display: flex;
@@ -90,15 +112,15 @@
 .home-status-word {
   margin: 0;
   font-size: var(--type-title);
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  font-weight: 720;
+  letter-spacing: -0.024em;
   line-height: 1.2;
 }
 .home-status-line {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 3px 0 0;
+  margin: 4px 0 0;
   color: var(--text-3);
   font-size: var(--type-footnote);
 }
@@ -111,10 +133,20 @@
   height: 7px;
   border-radius: 50%;
   background: var(--text-4);
+  transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
-.home-connect.on .home-status-dot { background: var(--good); }
-.home-connect.pending .home-status-dot { background: var(--fair); }
-.home-status-alert { flex: none; color: var(--fair-ink); }
+.home-hero.on .home-status-dot {
+  background: var(--good);
+  box-shadow: 0 0 0 3px var(--good-soft);
+}
+.home-hero.pending .home-status-dot {
+  background: var(--fair);
+  box-shadow: 0 0 0 3px var(--fair-soft);
+}
+.home-status-alert {
+  flex: none;
+  color: var(--fair-ink);
+}
 
 .home-action {
   flex: none;
@@ -123,7 +155,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  min-width: var(--touch-min);
   padding: 0;
   border: 0;
   background: transparent;
@@ -135,25 +168,34 @@
 .home-power .connect-glyph {
   display: grid;
   place-items: center;
-  width: 56px;
-  height: 56px;
+  width: 58px;
+  height: 58px;
   border-radius: 50%;
+  border: 1px solid var(--card-border);
   background: var(--sunken);
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  box-shadow: var(--card-highlight);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+.compact .home-power .connect-glyph {
+  width: 54px;
+  height: 54px;
 }
 .home-power .connect-label {
   color: var(--text-3);
   font-size: var(--type-caption);
+  font-weight: 560;
   line-height: 1.1;
 }
 .home-power:hover:not(:disabled) .connect-glyph {
   background: color-mix(in srgb, var(--accent) 14%, var(--sunken));
+  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .home-power.on .connect-glyph {
   background: var(--accent);
+  border-color: transparent;
   color: var(--on-accent);
-  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 40%, transparent);
+  box-shadow: 0 6px 20px -2px color-mix(in srgb, var(--accent) 44%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 .home-power.on:hover:not(:disabled) .connect-glyph {
   background: var(--accent-hover);
@@ -161,6 +203,7 @@
 }
 .home-power.pending .connect-glyph {
   background: var(--accent-soft);
+  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .home-power:active:not(:disabled) .connect-glyph {
@@ -178,7 +221,7 @@
 }
 
 .home-stage {
-  margin: -6px 0 0;
+  margin: -4px 0 0;
   color: var(--text-3);
   font-size: var(--type-footnote);
 }
@@ -189,15 +232,15 @@
   gap: 5px;
   max-width: 100%;
   height: 26px;
-  margin-top: -6px;
+  margin-top: -2px;
   padding: 0 10px;
-  border: 0;
+  border: 1px solid var(--accent-border);
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-ink);
   font: inherit;
   font-size: var(--type-caption);
-  font-weight: 500;
+  font-weight: 560;
   cursor: pointer;
 }
 .home-scene-ssid {
@@ -205,46 +248,51 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  opacity: 0.8;
+  opacity: 0.85;
 }
 .home-bare-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-top: -4px;
 }
 
-/* Current node pill */
+/* 2. Active Exit Node Bento Card */
 .home-node {
-  display: flex;
+  flex-direction: row;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
-  min-height: 52px;
-  padding: 8px 10px 8px 8px;
-  border: 1px solid var(--card-border-subtle);
-  border-radius: 12px;
-  background: var(--surface-2);
+  min-height: 60px;
+  padding: 11px 12px 11px 14px;
   color: var(--text);
   font: inherit;
   text-align: left;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
 .home-node:hover {
-  background: var(--sunken);
-  border-color: var(--border);
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+  border-color: var(--border-input);
+}
+.home-node:active {
+  transform: scale(0.992);
 }
 .home-node-badge {
   display: grid;
   flex: none;
   place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.compact .home-node-badge {
   width: 34px;
   height: 34px;
-  border-radius: 50%;
-  background: var(--surface);
-  color: var(--text-3);
+  border-radius: 10px;
 }
 .home-node-badge.flag {
   font-size: 20px;
@@ -252,17 +300,18 @@
 }
 .home-node-text {
   display: flex;
-  flex: 1;
+  flex: 1 1 auto;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 .home-node-name {
+  display: block;
   min-width: 0;
-  overflow: hidden;
+  max-width: 100%;
   font-size: var(--type-body);
-  font-weight: 600;
-  white-space: nowrap;
+  font-weight: 620;
+  line-height: 1.3;
 }
 .home-node-group {
   overflow: hidden;
@@ -273,24 +322,21 @@
 }
 .home-node-delay {
   flex: none;
-  font-size: var(--type-secondary);
-  font-weight: 600;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--type-caption);
+  font-weight: 640;
   font-variant-numeric: tabular-nums;
 }
-.home-node-delay.good { color: var(--good-ink); }
-.home-node-delay.fair { color: var(--fair-ink); }
-.home-node-delay.poor,
-.home-node-delay.fail { color: var(--poor-ink); }
 .home-node-note {
-  display: flex;
+  flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 8px;
+  gap: 8px 10px;
   margin: 0;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--surface-2);
-  color: var(--text-3);
+  padding: 12px 14px;
+  color: var(--text-2);
   font-size: var(--type-footnote);
 }
 .home-chevron {
@@ -298,22 +344,25 @@
   color: var(--text-4);
 }
 
-/* Mode and (desktop) takeover */
+/* 3. Core Controls Bento: Mode Card + (Desktop) Takeover Card */
 .home-controls {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.home-mode-card {
+  gap: 6px;
+  padding: 12px 14px;
 }
 .home-mode-hint {
-  margin: 6px 2px 0;
+  margin: 2px 2px 0;
   color: var(--text-3);
   font-size: var(--type-caption);
 }
-.home-takeover {
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--separator);
-  padding-top: 10px;
+.home-takeover-card {
+  gap: 4px;
+  padding: 12px 14px 8px;
 }
 .home-takeover-hint {
   display: flex;
@@ -322,15 +371,28 @@
   margin: 0 2px 4px;
   color: var(--text-3);
   font-size: var(--type-caption);
+  font-weight: 560;
+}
+.home-takeover-list {
+  display: flex;
+  flex-direction: column;
+}
+.home-takeover-list > * + * {
+  border-top: 0.5px solid var(--separator);
 }
 .home-takeover-row {
   display: flex;
   align-items: center;
   gap: 12px;
   min-height: 48px;
-  padding: 6px 2px;
+  padding: 7px 6px;
+  margin: 0 -6px;
   border-radius: 10px;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+.home-takeover-row:hover {
+  background: var(--hover);
 }
 .home-takeover-row.busy {
   cursor: progress;
@@ -342,44 +404,62 @@
   gap: 6px;
 }
 
-/* Live traffic */
-.home-traffic {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--separator);
+/* 4. Live Throughput & Gradient-Area Traffic Bento Card */
+.home-traffic-card {
+  gap: 10px;
+  padding: 14px 16px;
+}
+.compact .home-traffic-card {
+  padding: 12px 14px;
 }
 .home-rates {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 .home-rate {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
-  column-gap: 6px;
+  column-gap: 7px;
+  row-gap: 1px;
   min-width: 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
 }
-.home-rate-icon { flex: none; }
+.compact .home-rate {
+  padding: 8px 10px;
+}
+.home-rate-icon {
+  flex: none;
+}
 .home-rate-icon.down,
-.home-rate.down .home-rate-icon { color: var(--data-down); }
+.home-rate.down .home-rate-icon {
+  color: var(--data-down);
+}
 .home-rate-icon.up,
-.home-rate.up .home-rate-icon { color: var(--data-up); }
+.home-rate.up .home-rate-icon {
+  color: var(--data-up);
+}
 .home-rate-value {
   overflow: hidden;
   font-size: 20px;
-  font-weight: 660;
-  letter-spacing: -0.01em;
+  font-weight: 680;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.compact .home-rate-value {
+  font-size: 18px;
 }
 .home-rate-value small {
   margin-left: 3px;
   color: var(--text-3);
   font-size: var(--type-caption);
-  font-weight: 500;
+  font-weight: 520;
 }
 .home-rate-total {
   grid-column: 2;
@@ -387,17 +467,85 @@
   color: var(--text-3);
   font-size: var(--type-caption);
   font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .home-chart {
   min-width: 0;
 }
 
-/* ───────────── Inset grouped sections ───────────── */
+/* 5. Quick Tools Bento Strip (3 compact actionable tiles) */
+.home-tools-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  min-width: 0;
+}
+.home-tool-tile {
+  align-items: flex-start;
+  gap: 3px;
+  min-height: 78px;
+  padding: 11px 12px;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.compact .home-tool-tile {
+  min-height: 74px;
+  padding: 10px;
+}
+.home-tool-tile:hover {
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+  border-color: var(--border-input);
+}
+.home-tool-tile:active {
+  transform: scale(0.98);
+}
+.home-tool-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-bottom: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
+  color: var(--text-2);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.home-tool-icon.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+.home-tool-title {
+  width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--type-footnote);
+  font-weight: 620;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-tool-sub {
+  width: 100%;
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--type-caption);
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ───────────── Inset grouped sections (Proxy Groups & Info) ───────────── */
 .home-section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 .home-section-head {
@@ -406,7 +554,7 @@
   justify-content: space-between;
   gap: var(--space-3);
   min-height: 24px;
-  padding: 0 4px 0 12px;
+  padding: 0 4px 0 8px;
 }
 .home-section-head h2 {
   display: inline-flex;
@@ -415,7 +563,8 @@
   margin: 0;
   color: var(--text-3);
   font-size: var(--type-footnote);
-  font-weight: 600;
+  font-weight: 640;
+  letter-spacing: 0.01em;
 }
 .home-count {
   color: var(--text-4);
@@ -441,7 +590,7 @@
 }
 .home-section-foot {
   margin: 0;
-  padding: 0 12px;
+  padding: 0 8px;
   color: var(--text-3);
   font-size: var(--type-caption);
 }
@@ -479,10 +628,12 @@
   min-height: 44px;
   border: 0;
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-ink);
   font: inherit;
   font-size: var(--type-secondary);
+  font-weight: 560;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
 }
 .home-more::before {
   left: 16px;
@@ -496,8 +647,8 @@
   display: flex;
   align-items: center;
   gap: 12px;
-  min-height: 52px;
-  padding: 7px 12px 7px 14px;
+  min-height: 54px;
+  padding: 8px 12px 8px 14px;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   transition: background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
@@ -510,9 +661,13 @@
   outline-offset: -2px;
 }
 .home-groups .group-row-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
   width: 30px;
   height: 30px;
   border-radius: 8px;
+  border: 1px solid var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--text-2);
 }
@@ -520,7 +675,7 @@
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 .group-row-head {
@@ -537,6 +692,7 @@
   min-width: 0;
   overflow: hidden;
   font-size: var(--type-body);
+  font-weight: 560;
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -587,7 +743,7 @@
 }
 @media (hover: none) {
   .group-pin-btn {
-    opacity: 0.32;
+    opacity: 0.36;
   }
 }
 .group-pin-btn.active {
@@ -601,19 +757,20 @@
   opacity: 1;
 }
 
-/* Info rows */
+/* Info rows (Subscription, Exit IP detail, Today Usage, Disconnected Traffic Stats, Runtime) */
 .home-row {
   display: flex;
   align-items: center;
   gap: 12px;
   width: 100%;
   min-height: 52px;
-  padding: 9px 12px 9px 14px;
+  padding: 10px 12px 10px 14px;
   border: 0;
   background: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
+  transition: background var(--dur-fast) var(--ease);
 }
 .home-row-btn {
   cursor: pointer;
@@ -625,7 +782,7 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 .home-row-title {
@@ -635,6 +792,7 @@
   min-width: 0;
   overflow: hidden;
   font-size: var(--type-body);
+  font-weight: 560;
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -662,8 +820,9 @@
   white-space: nowrap;
 }
 .home-row-action {
-  color: var(--accent);
+  color: var(--accent-ink);
   font-family: var(--font);
+  font-weight: 560;
 }
 .home-row-trailing {
   display: inline-flex;
@@ -706,12 +865,27 @@
 .home-usage {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  margin-top: 6px;
+  gap: 5px;
+  margin-top: 7px;
 }
 .home-usage .usage-bar {
   display: block;
-  height: 4px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--sunken);
+  overflow: hidden;
+}
+.home-usage .usage-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--flow-gradient);
+}
+.home-usage .usage-bar > span.warn {
+  background: var(--flow-gradient-warn);
+}
+.home-usage .usage-bar > span.danger {
+  background: var(--poor);
 }
 .home-usage-text {
   display: flex;
@@ -864,16 +1038,20 @@
   stroke-width: 1;
   stroke-dasharray: 2 4;
 }
+.chart-base {
+  stroke: var(--separator);
+  stroke-width: 1;
+}
 .chart-line {
   fill: none;
-  stroke-width: 1.8;
+  stroke-width: 2;
   stroke-linejoin: round;
   transition: opacity var(--dur-base) var(--ease);
 }
 .chart-line.down { stroke: var(--data-down); }
 .chart-line.up { stroke: var(--data-up); }
 .chart-wrap.idle .chart-line {
-  opacity: 0.28;
+  opacity: 0.3;
 }
 .chart-wrap.idle .chart-area {
   display: none;
@@ -971,4 +1149,12 @@
 }
 .compact .profile-sheet-error {
   padding-left: var(--space-3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-power:active:not(:disabled) .connect-glyph,
+  .home-node:active,
+  .home-tool-tile:active {
+    transform: none;
+  }
 }

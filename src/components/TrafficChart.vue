@@ -227,16 +227,19 @@ const label = computed(() =>
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
         <defs>
           <linearGradient :id="`${uid}-down`" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-down)" stop-opacity="0.26" />
+            <stop offset="0%" stop-color="var(--data-down)" stop-opacity="0.30" />
+            <stop offset="58%" stop-color="var(--data-down)" stop-opacity="0.09" />
             <stop offset="100%" stop-color="var(--data-down)" stop-opacity="0.0" />
           </linearGradient>
           <linearGradient :id="`${uid}-up`" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-up)" stop-opacity="0.20" />
+            <stop offset="0%" stop-color="var(--data-up)" stop-opacity="0.22" />
+            <stop offset="58%" stop-color="var(--data-up)" stop-opacity="0.06" />
             <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
           </linearGradient>
         </defs>
-        <!-- One quiet mid guide instead of a dashed grid; the curves carry the information. -->
+        <!-- Quiet mid and baseline guides; the smooth gradient curves carry the signal. -->
         <line x1="0" :x2="W" :y1="H / 2" :y2="H / 2" class="chart-grid" vector-effect="non-scaling-stroke" />
+        <line x1="0" :x2="W" :y1="H - 1" :y2="H - 1" class="chart-base" vector-effect="non-scaling-stroke" />
         <path :d="downArea" :fill="`url(#${uid}-down)`" class="chart-area down" />
         <path :d="upArea" :fill="`url(#${uid}-up)`" class="chart-area up" />
         <path :d="downLine" class="chart-line down" vector-effect="non-scaling-stroke" stroke-linecap="round" />

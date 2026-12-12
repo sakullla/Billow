@@ -561,15 +561,18 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(store.connected.value).toBe(false)
   })
 
-  it('orders cards by template: connect card, proxy groups, then info rows; no reordering hooks', async () => {
+  it('orders cards by template: connect stack, proxy groups, then info rows; fixes desktop blank-hole rows with no reordering hooks', async () => {
     const { wrapper } = await mountHome({}, true)
     const grid = wrapper.find('.home-grid')
     const order = grid.findAll(':scope > *').map((el) => el.attributes('data-testid') ?? (el.classes().includes('home-info') ? 'home-info' : el.classes()[0]))
     expect(order).toEqual(['home-status', 'groups-card', 'home-info'])
     const { readFileSync } = await import('node:fs')
-    const css = readFileSync(`${process.cwd()}/src/styles/home.css`, 'utf8')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(css).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
+    // Desktop grid prevents giant vertical blank hole under connect when proxy groups expand.
+    expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-rows:\s*auto\s+1fr/s)
+    expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*align-items:\s*start/s)
   })
 
   it('lists at most five groups on Home and expands the rest in place', async () => {
@@ -651,5 +654,78 @@ describe('HomeView exit IP details and today usage (R3, R7, R9)', () => {
     await store.setHomeTodayUsage(false)
     await settle(100)
     expect(wrapper.find('[data-testid="today-usage-card"]').exists()).toBe(false)
+  })
+})
+
+describe('HomeView Surge/Stash modular Bento dashboard (R3, R4)', () => {
+  it('splits the connect column into modular Bento cards with a 3-tile Quick Tools strip and zero background exit-IP calls', async () => {
+    const { wrapper, store, backend } = await mountHome({}, true)
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+
+    // Modular stack, not one giant .card monolith.
+    const statusStack = wrapper.find('[data-testid="home-status"]')
+    expect(statusStack.classes()).not.toContain('card')
+    expect(statusStack.find('[data-testid="home-hero"]').classes()).toContain('bento-card')
+    expect(statusStack.find('[data-testid="hero-node-pill"]').classes()).toContain('bento-card')
+    expect(statusStack.find('[data-testid="mode-card"]').classes()).toContain('bento-card')
+
+    // Exit-first ChainPath fold container is enabled on Home hero node card.
+    expect(statusStack.find('[data-testid="hero-node-pill"] .chain-box').exists()).toBe(true)
+
+    // 3-tile Quick Tools Bento strip is present and sends zero background requests while auto_exit_ip is off.
+    const strip = statusStack.find('[data-testid="home-quick-tools"]')
+    expect(strip.exists()).toBe(true)
+    const tiles = strip.findAll('.home-tool-tile')
+    expect(tiles).toHaveLength(3)
+
+    const connTile = strip.find('[data-testid="home-tool-connections"]')
+    const exitTile = strip.find('[data-testid="home-tool-exit-ip"]')
+    const checkTile = strip.find('[data-testid="home-tool-network-check"]')
+    expect(connTile.text()).toContain('活动连接')
+    expect(connTile.text()).toContain('未连接')
+    expect(exitTile.text()).toContain('出口 IP')
+    expect(exitTile.text()).toContain('未连接')
+    expect(checkTile.text()).toContain('网络检测')
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    // Connect: live connection count & on-demand Exit IP prompt appear with still zero background exitIp calls.
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(store.connected.value).toBe(true)
+    expect(connTile.text()).toContain(String(store.snapshot.value.connection_total))
+    expect(exitTile.text()).toContain('按需查询')
+    expect(exitSpy).not.toHaveBeenCalled()
+
+    // Tile 1 opens Connections view.
+    await connTile.trigger('click')
+    await flushPromises()
+    expect(store.page.value).toBe('connections')
+    store.go('home')
+    await flushPromises()
+
+    // Tile 2 opens Exit IP sheet on demand and performs a single manual lookup.
+    await exitTile.trigger('click')
+    await settle(600)
+    expect(store.exitIpSheetOpen.value).toBe(true)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(exitTile.text()).toContain('Hong Kong')
+    store.closeExitIpSheet()
+    await flushPromises()
+
+    // Tile 3 opens Network Check diagnostics center on the services tab.
+    await checkTile.trigger('click')
+    await flushPromises()
+    expect(store.networkCheck.value?.tab).toBe('services')
+  })
+
+  it('localizes the 3-tile Quick Tools Bento strip cleanly in English', async () => {
+    const { wrapper } = await mountHome({ systemLocale: 'en' }, true)
+    const strip = wrapper.find('[data-testid="home-quick-tools"]')
+    expect(strip.find('[data-testid="home-tool-connections"]').text()).toContain('Active connections')
+    expect(strip.find('[data-testid="home-tool-connections"]').text()).toContain('Disconnected')
+    expect(strip.find('[data-testid="home-tool-exit-ip"]').text()).toContain('Exit IP')
+    expect(strip.find('[data-testid="home-tool-network-check"]').text()).toContain('Network check')
+    expect(strip.find('[data-testid="home-tool-network-check"]').text()).toContain('Service availability')
+    expect(strip.text()).not.toMatch(/[\u4e00-\u9fff]/)
   })
 })
