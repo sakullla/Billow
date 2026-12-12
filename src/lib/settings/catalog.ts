@@ -1,5 +1,5 @@
 import { tr } from '../i18n'
-import type { SettingsTab } from '../store'
+import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
@@ -124,6 +124,8 @@ export interface SettingsEntry {
   when?: (ctx: PlatformContext) => boolean
   /** Prerequisite toggle or mode when this row is conditionally hidden inside its pane (R7). */
   requires?: SettingsEntryDependency
+  /** Opens the network check dialog on this tab instead of jumping to a row (no settings row exists). */
+  opensNetworkCheck?: NetworkCheckTab
 }
 
 const windowsTakeover = (ctx: PlatformContext) => desktopTakeover(ctx) && ctx.windows
@@ -349,13 +351,14 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'today usage home card 今日 用量 首页',
     requires: { setting: 'traffic-history', hint: () => tr('请先开启「流量历史」') },
   },
-  // 网络诊断 (R1, R2): rows open the network check dialog.
+  // 网络诊断 (R1, R2): search results open the network check dialog directly; no settings row is rendered.
   {
     id: 'service-check',
     tab: 'general',
     title: () => tr('服务可用性检测'),
     description: () => tr('检测 ChatGPT、Netflix 等服务在当前出口能否使用'),
     keywords: 'service unlock streaming netflix chatgpt claude gemini disney spotify tiktok steam youtube 解锁 流媒体 可用性 检测',
+    opensNetworkCheck: 'services',
   },
   {
     id: 'leak-test',
@@ -363,6 +366,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('泄漏检测'),
     description: () => tr('检查 DNS、IPv6 与 WebRTC 是否绕过代理'),
     keywords: 'leak dns ipv6 webrtc privacy 泄漏 隐私 检测',
+    opensNetworkCheck: 'leak',
   },
   // 备份与同步
   { id: 'backup-file', tab: 'backup', title: () => tr('备份文件'), keywords: 'backup export import restore encrypt passphrase password 备份 导出 导入 恢复 加密 口令' },

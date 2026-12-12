@@ -93,6 +93,10 @@ function statusTone(status: string): string {
 const leak = ref<LeakReport | null>(null)
 const leakError = ref<string | null>(null)
 const leakRunning = ref(false)
+/** Set by cancel; the WebRTC gathering happens before any backend call, so cancelling must stop it locally. */
+let leakStop = false
+/** Ends an in-flight WebRTC gathering early. */
+let stopGathering: (() => void) | null = null
 
 /**
  * STUN candidates the WebView exposes. `null` means this WebView has no
@@ -107,6 +111,10 @@ async function gatherWebrtcCandidates(timeoutMs = 2500): Promise<string[] | null
     const found = new Set<string>()
     const done = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, timeoutMs)
+      stopGathering = () => {
+        clearTimeout(timer)
+        resolve()
+      }
       peer!.onicecandidate = (event) => {
         if (!event.candidate) {
           clearTimeout(timer)
@@ -124,6 +132,7 @@ async function gatherWebrtcCandidates(timeoutMs = 2500): Promise<string[] | null
   } catch {
     return null
   } finally {
+    stopGathering = null
     peer?.close()
   }
 }
@@ -131,11 +140,17 @@ async function gatherWebrtcCandidates(timeoutMs = 2500): Promise<string[] | null
 async function runLeak() {
   if (leakRunning.value || !connected.value) return
   leakRunning.value = true
+  leakStop = false
   leakError.value = null
   leak.value = null
   try {
     const candidates = await gatherWebrtcCandidates()
     if (disposed) return
+    // Cancelled while gathering: the leak test was never sent, so do not start it now.
+    if (leakStop) {
+      leakError.value = tr('已取消')
+      return
+    }
     leak.value = await store.leakTest(candidates)
   } catch (error) {
     leakError.value = tr(error instanceof Error ? error.message : String(error))
@@ -145,6 +160,8 @@ async function runLeak() {
 }
 
 function cancelLeak() {
+  leakStop = true
+  stopGathering?.()
   void store.cancelServiceProbe()
 }
 
@@ -210,6 +227,8 @@ watch(
     if (id == null || previous == null || id === previous) return
     if (running.value) {
       serviceStop = true
+      leakStop = true
+      stopGathering?.()
       void store.cancelServiceProbe()
     }
     await current
@@ -229,6 +248,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  stopGathering?.()
   if (running.value) void store.cancelServiceProbe()
 })
 </script>

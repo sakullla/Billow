@@ -205,6 +205,35 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     }
   })
 
+  it('stops a leak test cancelled during WebRTC gathering without sending it afterwards', async () => {
+    // A peer that never finishes gathering on its own, so only the timeout or cancel ends it.
+    class SilentPeer {
+      onicecandidate: ((event: { candidate: unknown }) => void) | null = null
+      createDataChannel() {}
+      async createOffer() {
+        return {}
+      }
+      async setLocalDescription() {}
+      close() {}
+    }
+    vi.stubGlobal('RTCPeerConnection', SilentPeer)
+    try {
+      const { backend, store } = await setup()
+      const leak = vi.spyOn(backend, 'leakTest')
+      store.openNetworkCheck('leak')
+      open(store)
+      await settle(100)
+      body().querySelector<HTMLButtonElement>('[data-testid="network-check-cancel"]')!.click()
+      await settle(3000)
+      expect(leak).not.toHaveBeenCalled()
+      expect(body().querySelector('[data-check]')).toBeNull()
+      expect(body().querySelector('[data-testid="network-check-leak"]')!.textContent).toContain('已取消')
+      expect(body().querySelector('[data-testid="network-check-cancel"]')).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('judges Android from the configuration and only offers settings that exist there', async () => {
     const { store } = await setup({ platform: 'android' })
     store.openNetworkCheck('leak')

@@ -187,6 +187,10 @@ const resultGroups = computed(() => {
 function pick(entry: SettingsEntry) {
   query.value = ''
   subSearchOpen.value = false
+  if (entry.opensNetworkCheck) {
+    store.openNetworkCheck(entry.opensNetworkCheck)
+    return
+  }
   store.settingsTab.value = entry.tab
   store.settingsFocus.value = entry.id
 }

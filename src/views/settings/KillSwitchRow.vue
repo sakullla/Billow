@@ -22,6 +22,14 @@ const supported = computed(() => status.value?.supported ?? false)
 const busy = computed(() => Boolean(store.busy.killSwitch))
 const confirming = ref(false)
 
+/**
+ * Desktop TUN takeover (not the macOS system VPN) only blocks while TUN is on, so
+ * the switch waits for TUN; one already on can still be turned off.
+ */
+const desktopTakeover = computed(() => !store.isAndroid.value && !store.isIos.value && !store.snapshot.value.packet_tunnel)
+const tunRequired = computed(() => desktopTakeover.value && !store.snapshot.value.tun)
+const blocked = computed(() => !supported.value || tunRequired.value)
+
 /** Applies on the next tunnel start where the system VPN owns the setting. */
 const appliesOnNextConnect = computed(() => store.isIos.value || (store.isMac.value && store.snapshot.value.packet_tunnel))
 
@@ -29,12 +37,14 @@ const description = computed(() => {
   if (status.value && !status.value.supported) {
     return tr('不可用：{0}', { 0: killSwitchReasonLabel(status.value.reason) })
   }
+  if (tunRequired.value) return tr('需要先开启 TUN 模式：Kill Switch 只在 TUN 接管时阻断流量')
   if (status.value?.needs_tun) return tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏；仅在 TUN 模式接管时生效')
   return tr('内核意外退出时阻断全部流量，防止真实 IP 泄漏')
 })
 
 function onToggle(on: boolean) {
   if (on) {
+    if (blocked.value) return
     confirming.value = true
     return
   }
@@ -58,12 +68,13 @@ onMounted(() => {
     :setting="props.setting"
     data-testid="kill-switch-setting"
     :data-supported="status ? String(status.supported) : undefined"
+    :data-needs-tun-on="tunRequired ? 'true' : undefined"
   >
-    <!-- A switch left on where support went away (e.g. the service stopped) can still be turned off. -->
+    <!-- A switch left on where support or TUN went away (e.g. the service stopped) can still be turned off. -->
     <Toggle
       :model-value="enabled"
       :busy="busy"
-      :disabled="!supported && !enabled"
+      :disabled="blocked && !enabled"
       label="Kill Switch"
       data-testid="kill-switch-toggle"
       @update:model-value="onToggle"

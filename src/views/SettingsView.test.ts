@@ -899,7 +899,76 @@ describe('SettingsView & panes (T7)', () => {
       androidStore.stop()
     }
   })
-  it('adds default-off toggles to the settings groups and keeps the diagnostics rows on demand (R1, R3, R4, R7, R9)', async () => {
+  it('folds the default-off General toggles and adds no visible rows to the default General page (R3, R7, R9)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('general')
+      await flushPromises()
+      // No diagnostics section or entry rows on the General page.
+      expect(wrapper.find('[data-testid="settings-diagnostics"]').exists()).toBe(false)
+      expect(wrapper.find('[data-setting="service-check"]').exists()).toBe(false)
+      expect(wrapper.find('[data-setting="leak-test"]').exists()).toBe(false)
+      // The new toggles live in a closed fold, so the default view shows none of them.
+      const fold = wrapper.get('[data-testid="general-advanced"] details')
+      expect((fold.element as HTMLDetailsElement).open).toBe(false)
+      for (const id of ['exit-ip-details', 'traffic-insights', 'home-today-usage']) {
+        const row = wrapper.find(`[data-setting="${id}"]`)
+        if (row.exists()) expect(row.element.closest('details')).toBe(fold.element)
+      }
+      const visibleSections = wrapper.findAll('section.sgroup').filter((section) => section.attributes('data-testid') !== 'general-advanced')
+      for (const section of visibleSections) {
+        for (const id of ['exit-ip-details', 'traffic-insights', 'home-today-usage', 'service-check', 'leak-test']) {
+          expect(section.find(`[data-setting="${id}"]`).exists()).toBe(false)
+        }
+      }
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('opens the General fold when search jumps to a folded toggle and opens the dialog for diagnostics results (R1, R2, R3)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('general')
+      await flushPromises()
+      const search = wrapper.get('[data-testid="settings-search"]')
+      await search.setValue('ipapi')
+      await flushPromises()
+      await wrapper.get('[data-result="exit-ip-details"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect((wrapper.get('[data-testid="general-advanced"] details').element as HTMLDetailsElement).open).toBe(true)
+
+      // Diagnostics results open the network check dialog instead of a settings row; nothing runs by itself.
+      const probe = vi.spyOn(backend, 'serviceProbe')
+      await wrapper.get('[data-testid="settings-search"]').setValue('泄漏')
+      await flushPromises()
+      await wrapper.get('[data-result="leak-test"]').trigger('click')
+      await flushPromises()
+      expect(store.networkCheck.value?.tab).toBe('leak')
+      expect(store.settingsFocus.value).not.toBe('leak-test')
+      await wrapper.get('[data-testid="settings-search"]').setValue('netflix')
+      await flushPromises()
+      await wrapper.get('[data-result="service-check"]').trigger('click')
+      await flushPromises()
+      expect(store.networkCheck.value?.tab).toBe('services')
+      expect(probe).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('adds default-off toggles to the settings groups (R3, R4, R7, R9)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
@@ -915,6 +984,7 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="exit-ip-details-toggle"]').trigger('click')
       await flushPromises()
       expect(store.app.value?.exit_ip_details).toBe(true)
+      expect(wrapper.get('[data-testid="general-advanced"]').text()).toContain('已自定义 1 项')
 
       await store.setTrafficRecording(true)
       await flushPromises()
@@ -923,14 +993,6 @@ describe('SettingsView & panes (T7)', () => {
       await wrapper.get('[data-testid="traffic-insights-toggle"]').trigger('click')
       await flushPromises()
       expect(store.app.value?.traffic_insights).toBe(true)
-
-      // The diagnostics rows open the dialog request, nothing runs by itself.
-      const probe = vi.spyOn(backend, 'serviceProbe')
-      await wrapper.get('[data-testid="open-leak-test"]').trigger('click')
-      expect(store.networkCheck.value?.tab).toBe('leak')
-      await wrapper.get('[data-testid="open-service-check"]').trigger('click')
-      expect(store.networkCheck.value?.tab).toBe('services')
-      expect(probe).not.toHaveBeenCalled()
 
       store.openSettings('behavior', 'insecure-node-marks')
       await new Promise((resolve) => requestAnimationFrame(resolve))
@@ -955,6 +1017,9 @@ describe('SettingsView & panes (T7)', () => {
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
     try {
       store.start()
+      await flushPromises()
+      // Desktop takeover only blocks while TUN is on, so turn it on first.
+      await store.setTun(true)
       await flushPromises()
       store.openSettings('tun', 'kill-switch')
       await new Promise((resolve) => requestAnimationFrame(resolve))
@@ -982,6 +1047,55 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(set).toHaveBeenLastCalledWith(false, null)
       expect(wrapper.get('[data-testid="kill-switch-toggle"]').attributes('aria-checked')).toBe('false')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('keeps the desktop Kill Switch disabled until TUN is on, but lets an enabled one be turned off (R5)', async () => {
+    const backend = createDemoBackend({ os: 'linux' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      expect(store.snapshot.value.tun).toBe(false)
+      store.openSettings('tun', 'kill-switch')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      const row = () => wrapper.get('[data-testid="kill-switch-setting"]')
+      const toggle = () => wrapper.get('[data-testid="kill-switch-toggle"]')
+      expect(row().attributes('data-supported')).toBe('true')
+      expect(row().attributes('data-needs-tun-on')).toBe('true')
+      expect(row().text()).toContain('需要先开启 TUN 模式')
+      expect(toggle().attributes('disabled')).toBeDefined()
+      const set = vi.spyOn(backend, 'setKillSwitch')
+      await toggle().trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="kill-switch-confirm"]')).toBeNull()
+      expect(set).not.toHaveBeenCalled()
+
+      await store.setTun(true)
+      await flushPromises()
+      expect(row().attributes('data-needs-tun-on')).toBeUndefined()
+      expect(row().text()).not.toContain('需要先开启 TUN 模式')
+      expect(toggle().attributes('disabled')).toBeUndefined()
+      await store.setKillSwitch(true, false)
+      await flushPromises()
+      expect(toggle().attributes('aria-checked')).toBe('true')
+
+      // TUN turned off afterwards: the switch explains why but still allows turning it off.
+      await store.setTun(false)
+      await flushPromises()
+      expect(row().text()).toContain('需要先开启 TUN 模式')
+      expect(toggle().attributes('disabled')).toBeUndefined()
+      await toggle().trigger('click')
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      await flushPromises()
+      expect(set).toHaveBeenLastCalledWith(false, null)
+      expect(toggle().attributes('aria-checked')).toBe('false')
+      expect(toggle().attributes('disabled')).toBeDefined()
     } finally {
       wrapper.unmount()
       store.stop()

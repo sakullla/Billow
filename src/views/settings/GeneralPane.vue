@@ -68,6 +68,22 @@ function confirmDisableCustomNodesAction() {
   void store.setCustomNodesFeatureEnabled(false)
 }
 
+/** Counts the default-off extras folded under the General advanced section. */
+const generalAdvancedCount = computed(() => {
+  const prefs = app.value
+  if (!prefs) return 0
+  let count = prefs.exit_ip_details ? 1 : 0
+  if (prefs.traffic_history && prefs.traffic_insights) count += 1
+  if (prefs.traffic_history && prefs.home_today_usage) count += 1
+  return count
+})
+const generalAdvancedTitle = computed(() =>
+  generalAdvancedCount.value
+    ? `${tr('首页与统计高级设置')} · ${tr('已自定义 {0} 项', { 0: generalAdvancedCount.value })}`
+    : tr('首页与统计高级设置'),
+)
+const generalAdvancedSummary = computed(() => tr('出口 IP 详情、流量洞察与首页今日用量'))
+
 function queryExitIpNow() {
   if (!store.connected.value) {
     store.toast(t('exitIp.offline'), 'info')
@@ -248,20 +264,6 @@ function queryExitIpNow() {
       </div>
     </SettingsRow>
     <SettingsRow
-      :title="tr('出口 IP 详情')"
-      :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次 ipapi.is 请求）')"
-      setting="exit-ip-details"
-      data-testid="exit-ip-details-setting"
-    >
-      <Toggle
-        :model-value="Boolean(app.exit_ip_details)"
-        :busy="Boolean(store.busy['pref:exitIpDetails'])"
-        :label="tr('出口 IP 详情')"
-        data-testid="exit-ip-details-toggle"
-        @update:model-value="store.setExitIpDetails"
-      />
-    </SettingsRow>
-    <SettingsRow
       :title="t('settings.traffic.title')"
       :description="t('settings.traffic.detail', { days: store.trafficStats.value?.retention_days ?? 90 })"
       setting="traffic-history"
@@ -285,10 +287,33 @@ function queryExitIpNow() {
         />
       </div>
     </SettingsRow>
+  </SettingsSection>
+
+  <!-- Default-off extras stay folded so the General page looks as before; search opens the fold (R3, R7, R9). -->
+  <SettingsSection
+    v-if="app"
+    collapsible
+    :title="generalAdvancedTitle"
+    :summary="generalAdvancedSummary"
+    data-testid="general-advanced"
+  >
+    <SettingsRow
+      :title="tr('出口 IP 详情')"
+      :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次 ipapi.is 请求）')"
+      setting="exit-ip-details"
+      data-testid="exit-ip-details-setting"
+    >
+      <Toggle
+        :model-value="Boolean(app.exit_ip_details)"
+        :busy="Boolean(store.busy['pref:exitIpDetails'])"
+        :label="tr('出口 IP 详情')"
+        data-testid="exit-ip-details-toggle"
+        @update:model-value="store.setExitIpDetails"
+      />
+    </SettingsRow>
     <!-- Both read the traffic history, so they only appear while it records (R7). -->
     <template v-if="app.traffic_history">
       <SettingsRow
-        nested
         :title="tr('流量洞察')"
         :description="tr('额外按应用和域名统计用量与代理占比，只保存在本机')"
         setting="traffic-insights"
@@ -303,7 +328,6 @@ function queryExitIpNow() {
         />
       </SettingsRow>
       <SettingsRow
-        nested
         :title="tr('首页今日用量')"
         :description="tr('在首页显示今天的上传与下载用量')"
         setting="home-today-usage"
@@ -318,25 +342,6 @@ function queryExitIpNow() {
         />
       </SettingsRow>
     </template>
-  </SettingsSection>
-
-  <SettingsSection :title="tr('网络诊断')" data-testid="settings-diagnostics">
-    <SettingsRow
-      nav
-      :title="tr('服务可用性检测')"
-      :description="tr('检测 ChatGPT、Netflix 等服务在当前出口能否使用')"
-      setting="service-check"
-      data-testid="open-service-check"
-      @open="store.openNetworkCheck('services')"
-    />
-    <SettingsRow
-      nav
-      :title="tr('泄漏检测')"
-      :description="tr('检查 DNS、IPv6 与 WebRTC 是否绕过代理')"
-      setting="leak-test"
-      data-testid="open-leak-test"
-      @open="store.openNetworkCheck('leak')"
-    />
   </SettingsSection>
 
   <SettingsSection :title="tr('功能')" data-testid="settings-features">
