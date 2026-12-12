@@ -299,7 +299,7 @@ function queryExitIpNow() {
   >
     <SettingsRow
       :title="tr('出口 IP 详情')"
-      :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次 ipapi.is 请求）')"
+      :description="tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）')"
       setting="exit-ip-details"
       data-testid="exit-ip-details-setting"
     >

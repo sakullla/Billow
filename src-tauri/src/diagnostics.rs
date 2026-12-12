@@ -1972,7 +1972,11 @@ pub struct ExitIp {
     pub country_code: Option<String>,
 }
 
-/// ipapi.is purity lookup used for the optional exit-IP details (R3).
+/// proxycheck.io lookup used first for the optional exit-IP details (R3). It is
+/// queried for the exact exit address so an IPv6 exit never gets the details of
+/// the IPv4 egress (or the reverse).
+pub const PROXYCHECK_URL: &str = "https://proxycheck.io/v2/";
+/// ipapi.is fallback, also queried for the exact exit address.
 pub const IPAPI_IS_URL: &str = "https://api.ipapi.is/";
 
 /// Optional exit-IP details parsed from ipapi.is. Every field may be missing;
@@ -2032,8 +2036,17 @@ pub fn exit_ip_details_from_body(body: &str) -> ExitIpDetails {
     let asn = value.get("asn").cloned().unwrap_or_default();
     let location = value.get("location").cloned().unwrap_or_default();
 
+    // The anonymous tier answers with flat strings: `"asn": "AS38136 Akari …"`,
+    // `"company": "Akari Networks"`.
+    let flat_org = asn
+        .as_str()
+        .or_else(|| company.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string);
     let asn_org = json_text(&asn, "org")
         .or_else(|| json_text(&company, "name"))
+        .or(flat_org)
         .map(|org| match asn.get("asn").and_then(serde_json::Value::as_u64) {
             Some(number) if !org.to_ascii_uppercase().starts_with("AS") => format!("AS{number} {org}"),
             _ => org,
@@ -2079,7 +2092,7 @@ pub fn exit_ip_details_from_body(body: &str) -> ExitIpDetails {
 /// (for example a load-balanced egress) are discarded so the card never mixes
 /// two addresses.
 pub fn apply_exit_ip_details(exit: &mut ExitIp, details: ExitIpDetails) {
-    if details.ip.as_deref().is_some_and(|ip| ip != exit.ip) {
+    if details.ip.as_deref().is_some_and(|ip| !same_ip(ip, &exit.ip)) {
         return;
     }
     exit.asn_org = details.asn_org;
@@ -2088,24 +2101,104 @@ pub fn apply_exit_ip_details(exit: &mut ExitIp, details: ExitIpDetails) {
     exit.country_code = details.country_code;
 }
 
-/// Fetch ipapi.is through the same proxy. Any failure (timeout, rate limit,
-/// bad body) returns empty details and never turns the lookup into an error.
-pub fn query_exit_ip_details(proxy: &str, timeout: Duration) -> ExitIpDetails {
-    query_exit_ip_details_from(proxy, timeout, IPAPI_IS_URL)
+/// Compares two textual addresses as IPs, so `2001:DB8::1` equals `2001:db8:0::1`.
+fn same_ip(a: &str, b: &str) -> bool {
+    match (a.trim().parse::<std::net::IpAddr>(), b.trim().parse::<std::net::IpAddr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.trim().eq_ignore_ascii_case(b.trim()),
+    }
 }
 
-pub fn query_exit_ip_details_from(proxy: &str, timeout: Duration, url: &str) -> ExitIpDetails {
+/// Parse a proxycheck.io v2 answer for `ip`: `type` (Hosting / Residential /
+/// Wireless / Business / VPN), `proxy`, `risk` (0–100), `isocode`, `asn`, `provider`.
+pub fn exit_ip_details_from_proxycheck(body: &str, ip: &str) -> ExitIpDetails {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return ExitIpDetails::default();
+    };
+    if value.get("status").and_then(serde_json::Value::as_str).is_some_and(|status| status != "ok" && status != "warning") {
+        return ExitIpDetails::default();
+    }
+    let Some((key, entry)) = value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .find(|(key, entry)| entry.is_object() && same_ip(key, ip))
+    else {
+        return ExitIpDetails::default();
+    };
+    let kind = json_text(entry, "type").map(|kind| kind.to_ascii_lowercase());
+    let proxy = json_text(entry, "proxy").is_some_and(|flag| flag.eq_ignore_ascii_case("yes"));
+    let ip_type = if proxy || kind.as_deref() == Some("vpn") {
+        Some("vpn")
+    } else {
+        match kind.as_deref() {
+            Some("hosting") => Some("datacenter"),
+            Some("residential") | Some("business") => Some("residential"),
+            Some("wireless") | Some("mobile") => Some("mobile"),
+            _ => None,
+        }
+    };
+    let risk = entry
+        .get("risk")
+        .and_then(|risk| risk.as_f64().or_else(|| risk.as_str()?.trim().parse().ok()))
+        .filter(|risk| risk.is_finite() && *risk >= 0.0)
+        .map(|risk| if risk < 34.0 { "low" } else if risk < 67.0 { "medium" } else { "high" });
+    let organisation = json_text(entry, "provider").or_else(|| json_text(entry, "organisation"));
+    let asn_org = match (json_text(entry, "asn"), organisation) {
+        (Some(asn), Some(org)) => Some(format!("{asn} {org}")),
+        (asn, org) => org.or(asn),
+    };
+    let country_code = json_text(entry, "isocode")
+        .map(|code| code.to_ascii_uppercase())
+        .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_uppercase()));
+    ExitIpDetails {
+        ip: Some(key.clone()),
+        asn_org,
+        ip_type: ip_type.map(str::to_string),
+        risk: risk.map(str::to_string),
+        country_code,
+    }
+}
+
+fn has_details(details: &ExitIpDetails) -> bool {
+    details.asn_org.is_some() || details.ip_type.is_some() || details.risk.is_some() || details.country_code.is_some()
+}
+
+/// Look up details for the exact exit address through the same proxy:
+/// proxycheck.io first, ipapi.is as the fallback. Any failure (timeout, rate
+/// limit, bad body) returns empty details and never turns the lookup into an error.
+pub fn query_exit_ip_details(proxy: &str, timeout: Duration, ip: &str) -> ExitIpDetails {
+    query_exit_ip_details_from(proxy, timeout, ip, PROXYCHECK_URL, IPAPI_IS_URL)
+}
+
+pub fn query_exit_ip_details_from(
+    proxy: &str,
+    timeout: Duration,
+    ip: &str,
+    proxycheck: &str,
+    ipapi: &str,
+) -> ExitIpDetails {
+    let Ok(address) = ip.trim().parse::<std::net::IpAddr>() else {
+        return ExitIpDetails::default();
+    };
     let Ok(agent) = exit_ip_agent(proxy, timeout) else {
         return ExitIpDetails::default();
     };
-    let Ok(response) = agent.get(url).set("User-Agent", "Billow").call() else {
-        return ExitIpDetails::default();
+    let fetch = |url: String| -> Option<String> {
+        let response = agent.get(&url).set("User-Agent", "Billow").call().ok()?;
+        let mut body = String::new();
+        response.into_reader().take(64 * 1024).read_to_string(&mut body).ok()?;
+        Some(body)
     };
-    let mut body = String::new();
-    if response.into_reader().take(64 * 1024).read_to_string(&mut body).is_err() {
-        return ExitIpDetails::default();
+    let primary = fetch(format!("{proxycheck}{address}?vpn=1&asn=1&risk=1"))
+        .map(|body| exit_ip_details_from_proxycheck(&body, &address.to_string()))
+        .unwrap_or_default();
+    if has_details(&primary) {
+        return primary;
     }
-    exit_ip_details_from_body(&body)
+    fetch(format!("{ipapi}?q={address}"))
+        .map(|body| exit_ip_details_from_body(&body))
+        .unwrap_or_default()
 }
 
 fn json_text(value: &serde_json::Value, key: &str) -> Option<String> {
@@ -3631,22 +3724,89 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            let (mut first, _) = listener.accept().unwrap();
-            let line = read_proxy_request(&mut first);
-            reply(&mut first, "200 OK", r#"{"ip":"203.0.113.42","is_datacenter":true,"location":{"country_code":"JP"}}"#);
-            let (mut second, _) = listener.accept().unwrap();
-            let _ = read_proxy_request(&mut second);
-            reply(&mut second, "429 Too Many Requests", "");
-            line
+            let mut lines = Vec::new();
+            // First lookup: proxycheck denies, ipapi.is answers.
+            let (mut stream, _) = listener.accept().unwrap();
+            lines.push(read_proxy_request(&mut stream));
+            reply(&mut stream, "200 OK", r#"{"status":"denied","message":"limit"}"#);
+            let (mut stream, _) = listener.accept().unwrap();
+            lines.push(read_proxy_request(&mut stream));
+            reply(&mut stream, "200 OK", r#"{"ip":"203.0.113.42","is_datacenter":true,"location":{"country_code":"JP"}}"#);
+            // Second lookup: both are rate limited.
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_proxy_request(&mut stream);
+                reply(&mut stream, "429 Too Many Requests", "");
+            }
+            lines
         });
         let proxy = format!("http://127.0.0.1:{port}");
-        let details = query_exit_ip_details_from(&proxy, Duration::from_secs(2), "http://api.ipapi.is.invalid/");
+        // Both lookups go through the proxy stub. The proxycheck request gets a
+        // denied answer, so the details come from the ipapi.is fallback.
+        let details = query_exit_ip_details_from(
+            &proxy,
+            Duration::from_secs(2),
+            "203.0.113.42",
+            "http://proxycheck.invalid/v2/",
+            "http://api.ipapi.is.invalid/",
+        );
         assert_eq!(details.ip_type.as_deref(), Some("datacenter"));
         assert_eq!(details.country_code.as_deref(), Some("JP"));
-        let limited = query_exit_ip_details_from(&proxy, Duration::from_secs(2), "http://api.ipapi.is.invalid/");
+        let limited = query_exit_ip_details_from(
+            &proxy,
+            Duration::from_secs(2),
+            "203.0.113.42",
+            "http://proxycheck.invalid/v2/",
+            "http://api.ipapi.is.invalid/",
+        );
         assert_eq!(limited, ExitIpDetails::default());
-        let line = handle.join().unwrap();
-        assert!(line.starts_with("GET http://api.ipapi.is.invalid/ "), "{line}");
+        let lines = handle.join().unwrap();
+        assert!(lines[0].starts_with("GET http://proxycheck.invalid/v2/203.0.113.42?vpn=1&asn=1&risk=1 "), "{lines:?}");
+        assert!(lines[1].starts_with("GET http://api.ipapi.is.invalid/?q=203.0.113.42 "), "{lines:?}");
+    }
+
+    #[test]
+    fn proxycheck_details_are_read_for_the_exact_exit_address() {
+        // Real answer shape for an IPv6 exit whose IPv4 egress differs.
+        let body = r#"{"status":"ok","2407:cdc0:b027::270":{"asn":"AS38136","provider":"Akari Networks Limited",
+            "organisation":"Akari HK Hkg8","isocode":"HK","type":"Hosting","proxy":"no","risk":33}}"#;
+        let details = exit_ip_details_from_proxycheck(body, "2407:CDC0:B027:0::270");
+        assert_eq!(details.asn_org.as_deref(), Some("AS38136 Akari Networks Limited"));
+        assert_eq!(details.ip_type.as_deref(), Some("datacenter"));
+        assert_eq!(details.risk.as_deref(), Some("low"));
+        assert_eq!(details.country_code.as_deref(), Some("HK"));
+
+        // The exit IP shown by ip.sb is written differently but is the same address.
+        let mut exit = ExitIp { ip: "2407:cdc0:b027::270".into(), ..Default::default() };
+        apply_exit_ip_details(&mut exit, details);
+        assert_eq!(exit.country_code.as_deref(), Some("HK"));
+
+        let vpn = exit_ip_details_from_proxycheck(
+            r#"{"status":"ok","198.51.100.7":{"type":"Residential","proxy":"yes","risk":"80"}}"#,
+            "198.51.100.7",
+        );
+        assert_eq!(vpn.ip_type.as_deref(), Some("vpn"));
+        assert_eq!(vpn.risk.as_deref(), Some("high"));
+        let wireless = exit_ip_details_from_proxycheck(
+            r#"{"status":"ok","198.51.100.7":{"type":"Wireless","risk":50}}"#,
+            "198.51.100.7",
+        );
+        assert_eq!(wireless.ip_type.as_deref(), Some("mobile"));
+        assert_eq!(wireless.risk.as_deref(), Some("medium"));
+
+        // Another address, a denied answer or garbage leave the fields empty.
+        assert_eq!(exit_ip_details_from_proxycheck(body, "203.0.113.1"), ExitIpDetails::default());
+        assert_eq!(
+            exit_ip_details_from_proxycheck(r#"{"status":"denied","message":"limit"}"#, "198.51.100.7"),
+            ExitIpDetails::default()
+        );
+        assert_eq!(exit_ip_details_from_proxycheck("nope", "198.51.100.7"), ExitIpDetails::default());
+
+        // The anonymous ipapi.is tier answers with flat strings.
+        let flat = exit_ip_details_from_body(
+            r#"{"ip":"2407:cdc0:b027::270","company":"Akari Networks (Hong Kong)","asn":"AS38136 Akari Networks Limited","country":"Hong Kong"}"#,
+        );
+        assert_eq!(flat.asn_org.as_deref(), Some("AS38136 Akari Networks Limited"));
     }
 
     #[test]

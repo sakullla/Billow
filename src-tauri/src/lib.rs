@@ -2761,13 +2761,13 @@ fn exit_ip(app: AppHandle) -> Result<diagnostics::ExitIp, String> {
     query_exit_ip_with_details(&proxy, details)
 }
 
-/// The basic lookup, plus the ipapi.is purity details through the same proxy
+/// The basic lookup, plus the purity details for that exact address through the same proxy
 /// only while the details preference is on (R3). A failed details request
 /// leaves the extra fields empty and never turns the lookup into an error.
 fn query_exit_ip_with_details(proxy: &str, details: bool) -> Result<diagnostics::ExitIp, String> {
     let mut exit = diagnostics::query_exit_ip(proxy, std::time::Duration::from_secs(8))?;
     if details {
-        let extra = diagnostics::query_exit_ip_details(proxy, std::time::Duration::from_millis(2500));
+        let extra = diagnostics::query_exit_ip_details(proxy, std::time::Duration::from_millis(2500), &exit.ip);
         diagnostics::apply_exit_ip_details(&mut exit, extra);
     }
     Ok(exit)

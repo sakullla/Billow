@@ -331,8 +331,8 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     id: 'exit-ip-details',
     tab: 'general',
     title: () => tr('出口 IP 详情'),
-    description: () => tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次 ipapi.is 请求）'),
-    keywords: 'exit ip asn risk type flag ipapi purity datacenter residential 纯净度 风险 机房 住宅 国旗',
+    description: () => tr('查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）'),
+    keywords: 'exit ip asn risk type flag ipapi proxycheck purity datacenter residential 纯净度 风险 机房 住宅 国旗',
   },
   { id: 'traffic-history', tab: 'general', title: () => tr('流量历史'), keywords: 'traffic history stats usage export csv json 流量 统计 导出' },
   {
