@@ -103,6 +103,7 @@ import {
   toPlainFavoriteNodes,
 } from './proxyFilters'
 import { createDemoBackend } from './demo'
+import { platformFromUrl } from './ui/platform'
 
 /** Rule rows plus the runtime-disabled keys; the keys are never persisted. */
 export interface RulesSnapshot extends RulesResult {
@@ -1011,14 +1012,24 @@ function createTauriBackend(): Backend {
   }
 }
 
-/** Browser previews can pick the demo shape: `?demo=android|ios|empty|many|long`, comma-separated. */
-function demoOptionsFromUrl() {
-  if (typeof window === 'undefined') return {}
-  const flags = new URLSearchParams(window.location.search).getAll('demo').join(',').split(',')
+/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. */
+export function demoOptionsFromUrl(search?: string) {
+  const rawSearch = search ?? (typeof window !== 'undefined' ? window.location.search : '')
+  if (search === undefined && typeof window === 'undefined') return {}
+  const params = new URLSearchParams(rawSearch)
+  const flags = params.getAll('demo').join(',').split(',')
+  const forcedPlatform = platformFromUrl(rawSearch)
+  const isAndroid = forcedPlatform === 'android' || (!forcedPlatform && flags.includes('android'))
+  const os =
+    forcedPlatform && forcedPlatform !== 'android'
+      ? forcedPlatform
+      : flags.includes('ios')
+        ? 'ios'
+        : undefined
   return {
-    platform: flags.includes('android') ? ('android' as const) : ('desktop' as const),
-    // `ios` reports AppInfo.platform 'ios' so the shell renders the iOS UI (ui-shots).
-    os: flags.includes('ios') ? 'ios' : undefined,
+    platform: isAndroid ? ('android' as const) : ('desktop' as const),
+    // `os` reports AppInfo.platform ('ios'|'macos'|'windows'|'linux') so the shell renders platform-native UI.
+    os,
     profiles: !flags.includes('empty'),
     manyProviders: flags.includes('many'),
     longNames: flags.includes('long'),

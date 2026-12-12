@@ -1,7 +1,8 @@
 import { PALETTES, normalizePalette, type PalettePreference } from './types'
+import { normalizePlatform, type UiPlatform } from './ui/platform'
 
 export interface PaletteToneMeta {
-  /** Page canvas background (`--bg`), also used for `<meta name="theme-color">`. */
+  /** Page canvas background (`--bg`), fallback for `<meta name="theme-color">`. */
   bg: string
   /** Outer shell / sidebar frame (`--chrome`). */
   chrome: string
@@ -25,69 +26,115 @@ export interface PaletteMeta {
   dark: PaletteToneMeta
 }
 
+export interface PlatformSurfaceTone {
+  bg: string
+  chrome: string
+  surface: string
+  text: string
+}
+
 /**
- * Neutral system surfaces shared by every palette. Values mirror `--bg`,
+ * Neutral base system surfaces shared by every palette. Values mirror `--bg`,
  * `--chrome`, `--surface` and `--text` in `src/styles/tokens.css` (the single
- * token source); palettes only change the accent. Chromatic accents are
- * desaturated ~10% (HSL) from the original palette for a calmer, system-native
- * tint; graphite stays neutral.
+ * token source); palettes only change the accent.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f4f5f8',
-  chrome: '#eceef3',
+  bg: '#f4f5f7',
+  chrome: '#eceef2',
   surface: '#ffffff',
   text: '#111318',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#0c0e13',
-  chrome: '#11141b',
-  surface: '#161a23',
-  text: '#f3f5f8',
+  bg: '#13151a',
+  chrome: '#181a20',
+  surface: '#20232b',
+  text: '#f4f5f8',
 } as const
 
 /**
+ * Per-OS native surface palettes mirroring `:root[data-platform='...']` in
+ * `src/styles/tokens.css`. Consumed by `App.vue` to keep `<meta name="theme-color">`
+ * and native system bars (`syncSystemBars`) seamlessly matched to each OS.
+ */
+export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone; dark: PlatformSurfaceTone }> = {
+  ios: {
+    light: { bg: '#f2f2f7', chrome: '#e5e5ea', surface: '#ffffff', text: '#000000' },
+    dark: { bg: '#000000', chrome: '#111113', surface: '#1c1c1e', text: '#ffffff' },
+  },
+  macos: {
+    light: { bg: '#f5f5f7', chrome: '#ececef', surface: '#ffffff', text: '#1d1d1f' },
+    dark: { bg: '#161618', chrome: '#1e1e20', surface: '#232326', text: '#f5f5f7' },
+  },
+  android: {
+    light: { bg: '#f6f7fa', chrome: '#eceff5', surface: '#ffffff', text: '#191c20' },
+    dark: { bg: '#111318', chrome: '#171a21', surface: '#1c1f26', text: '#e2e5ec' },
+  },
+  windows: {
+    light: { bg: '#f9f9f9', chrome: '#f3f3f3', surface: '#ffffff', text: '#1a1a1a' },
+    dark: { bg: '#1c1c1c', chrome: '#202020', surface: '#272727', text: '#ffffff' },
+  },
+  linux: {
+    light: { bg: '#f4f5f7', chrome: '#eceef2', surface: '#ffffff', text: '#111318' },
+    dark: { bg: '#18191d', chrome: '#1c1e24', surface: '#22242a', text: '#f4f5f8' },
+  },
+}
+
+/**
+ * Resolve the platform-native page canvas background color (`--bg`) for
+ * `<meta name="theme-color">` and native OS status/navigation bar sync.
+ */
+export function getPlatformSurfaceBg(platform: unknown, dark: boolean): string {
+  const normalized = normalizePlatform(platform)
+  if (normalized) {
+    const entry = PLATFORM_SURFACES[normalized]
+    return dark ? entry.dark.bg : entry.light.bg
+  }
+  return dark ? NEUTRAL_DARK.bg : NEUTRAL_LIGHT.bg
+}
+
+/**
  * Single source of truth for all 6 Billow palettes across light and dark modes.
- * Accent and `brandTile` values mirror `--accent` / `--on-accent` / `--brand-tile`
- * in `src/styles/tokens.css` (teal, the default) and `src/styles/palettes.css`
- * (the alternates).
+ * High-clarity WCAG-compliant accents and 3-stop `brandTile` gradients mirror
+ * `src/styles/tokens.css` (teal, default), `src/styles/palettes.css` (alternates),
+ * and `src-tauri/src/lib.rs` `palette_tile_stops()`.
  */
 export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
   teal: {
     id: 'teal',
     name: '碧潮',
-    light: { ...NEUTRAL_LIGHT, accent: '#24756f', onAccent: '#ffffff', brandTile: ['#318c84', '#24756f', '#1a5953'] },
-    dark: { ...NEUTRAL_DARK, accent: '#54aea5', onAccent: '#0c2220', brandTile: ['#54aea5', '#2f827a', '#1f5e58'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#0f766e', onAccent: '#ffffff', brandTile: ['#14948a', '#0f766e', '#0a5550'] },
+    dark: { ...NEUTRAL_DARK, accent: '#2dd4bf', onAccent: '#042622', brandTile: ['#2dd4bf', '#149e91', '#0d6e66'] },
   },
   sapphire: {
     id: 'sapphire',
     name: '晴空蓝',
-    light: { ...NEUTRAL_LIGHT, accent: '#3564c0', onAccent: '#ffffff', brandTile: ['#4a78d1', '#3564c0', '#29509d'] },
-    dark: { ...NEUTRAL_DARK, accent: '#739cda', onAccent: '#0d1a2e', brandTile: ['#739cda', '#4a77be', '#325796'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#0066d6', onAccent: '#ffffff', brandTile: ['#2585f0', '#0066d6', '#004aa0'] },
+    dark: { ...NEUTRAL_DARK, accent: '#4da3ff', onAccent: '#051c36', brandTile: ['#4da3ff', '#1b78e0', '#0d54ab'] },
   },
   indigo: {
     id: 'indigo',
     name: '星夜靛',
-    light: { ...NEUTRAL_LIGHT, accent: '#575cb3', onAccent: '#ffffff', brandTile: ['#7075c7', '#575cb3', '#434892'] },
-    dark: { ...NEUTRAL_DARK, accent: '#9096d2', onAccent: '#13152b', brandTile: ['#9096d2', '#696fbb', '#4c529a'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#4f46e5', onAccent: '#ffffff', brandTile: ['#6c63f2', '#4f46e5', '#3730b8'] },
+    dark: { ...NEUTRAL_DARK, accent: '#818cf8', onAccent: '#0f1238', brandTile: ['#818cf8', '#5b5ce6', '#3d3db5'] },
   },
   terracotta: {
     id: 'terracotta',
     name: '暖砂陶',
-    light: { ...NEUTRAL_LIGHT, accent: '#a2593a', onAccent: '#ffffff', brandTile: ['#b96e4d', '#a2593a', '#82452a'] },
-    dark: { ...NEUTRAL_DARK, accent: '#cf8e6f', onAccent: '#24130b', brandTile: ['#cf8e6f', '#aa6748', '#82492f'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#c2410c', onAccent: '#ffffff', brandTile: ['#de5c26', '#c2410c', '#942e06'] },
+    dark: { ...NEUTRAL_DARK, accent: '#fb923c', onAccent: '#2b1002', brandTile: ['#fb923c', '#d8641f', '#a6440c'] },
   },
   berry: {
     id: 'berry',
     name: '绯莓',
-    light: { ...NEUTRAL_LIGHT, accent: '#9e4065', onAccent: '#ffffff', brandTile: ['#b8557b', '#9e4065', '#7e2f4e'] },
-    dark: { ...NEUTRAL_DARK, accent: '#cd86a2', onAccent: '#260f19', brandTile: ['#cd86a2', '#a75a79', '#7e3c57'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#be185d', onAccent: '#ffffff', brandTile: ['#db3278', '#be185d', '#8e0e44'] },
+    dark: { ...NEUTRAL_DARK, accent: '#f472b6', onAccent: '#2e0619', brandTile: ['#f472b6', '#cc3b82', '#991e5b'] },
   },
   graphite: {
     id: 'graphite',
     name: '墨韵',
-    light: { ...NEUTRAL_LIGHT, accent: '#2f3137', onAccent: '#ffffff', brandTile: ['#474952', '#2f3137', '#1f2024'] },
-    dark: { ...NEUTRAL_DARK, accent: '#c8cbd2', onAccent: '#141518', brandTile: ['#52545c', '#32343a', '#202126'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#1f2328', onAccent: '#ffffff', brandTile: ['#3b4048', '#1f2328', '#111417'] },
+    dark: { ...NEUTRAL_DARK, accent: '#e4e6eb', onAccent: '#111317', brandTile: ['#555b66', '#333740', '#1d2026'] },
   },
 }
 

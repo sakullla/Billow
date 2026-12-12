@@ -231,7 +231,7 @@
   border-color: var(--segment-active-border);
   color: var(--text);
   font-weight: 640;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+  box-shadow: var(--shadow-sm);
 }
 .profiles-tab-count {
   font-size: 11px;
@@ -277,7 +277,7 @@
 }
 .profile.current,
 .card.profile.active {
-  background-image: var(--hero-glow);
+  background: var(--surface);
   border-color: var(--accent-border);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent), var(--card-shadow);
   cursor: default;
@@ -501,7 +501,6 @@
   box-shadow: var(--card-shadow);
 }
 .custom-nodes-workspace.standalone-active .custom-workspace-bar {
-  background-image: var(--hero-glow);
   border-color: var(--accent-border);
 }
 .custom-workspace-status,
@@ -553,7 +552,6 @@
   box-shadow: var(--card-shadow);
 }
 .custom-nodes-panel.standalone-active {
-  background-image: var(--hero-glow);
   border-color: var(--accent-border);
 }
 .custom-panel-title-row {

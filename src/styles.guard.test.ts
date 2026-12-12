@@ -94,4 +94,36 @@ describe('design system & stylesheet guards', () => {
     // Reduced-motion opt-out.
     expect(base).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
+
+  it('defines authentic per-OS native controls, abolishes --hero-glow washes, and avoids blur on scrolling tool lists', () => {
+    const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const proxiesProfiles = readFileSync(join(__dirname, 'styles', 'views', 'proxies-profiles.css'), 'utf8')
+    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    const diagnostics = readFileSync(join(__dirname, 'styles', 'views', 'diagnostics.css'), 'utf8')
+
+    // Every target platform has dedicated token & control adaptation rules.
+    for (const platform of ['ios', 'macos', 'android', 'windows', 'linux']) {
+      expect(tokens, `tokens.css ${platform}`).toContain(`[data-platform='${platform}']`)
+      expect(base, `base.css ${platform}`).toContain(`[data-platform='${platform}']`)
+    }
+
+    // Authentic per-OS primitive signatures:
+    // iOS 51x31 green switch + translucent TabBar
+    expect(base).toMatch(/:root\[data-platform='ios'\] \.toggle\s*\{[^}]*width:\s*51px;[^}]*height:\s*31px;/)
+    expect(base).toMatch(/:root\[data-platform='ios'\] \.compact \.tabbar\s*\{[^}]*backdrop-filter:\s*var\(--glass-blur\)/)
+    // Android M3 solid NavigationBar w/ 64x32 tonal pill + 52x32 switch
+    expect(base).toMatch(/:root\[data-platform='android'\] \.compact \.tab \.tab-icon-wrap\s*\{[^}]*width:\s*64px;[^}]*height:\s*32px;/)
+    expect(base).toMatch(/:root\[data-platform='android'\] \.toggle\s*\{[^}]*width:\s*52px;[^}]*height:\s*32px;/)
+    // Windows Fluent left accent sidebar bar + 40x20 slim switch
+    expect(base).toMatch(/:root\[data-platform='windows'\] \.sidebar:not\(\.collapsed\) \.nav-item\.active::before\s*\{[^}]*width:\s*3px;[^}]*height:\s*16px;/)
+    expect(base).toMatch(/:root\[data-platform='windows'\] \.toggle\s*\{[^}]*width:\s*40px;[^}]*height:\s*20px;/)
+
+    // Wispy --hero-glow washes are removed from base and harmonized secondary sheets.
+    expect(base).not.toContain('var(--hero-glow)')
+    expect(proxiesProfiles).not.toContain('var(--hero-glow)')
+    expect(diagnostics).not.toContain('var(--hero-glow)')
+    // Scrolling Android toolbars avoid compositor backdrop-filter overhead.
+    expect(tools).not.toContain('backdrop-filter')
+  })
 })

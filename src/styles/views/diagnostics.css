@@ -51,10 +51,9 @@
   gap: 10px;
   padding: 14px 16px;
   border-radius: var(--radius-card);
-  background: var(--surface-2);
-  background-image: var(--hero-glow);
+  background: var(--surface);
   border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+  box-shadow: var(--card-shadow);
   min-width: 0;
 }
 .diag-hero-top {

@@ -1342,9 +1342,8 @@ html[data-col-resizing] * {
   z-index: 4;
   margin: 0 calc(var(--page-pad-x) * -1);
   padding: var(--space-2) var(--page-pad-x);
-  background: var(--glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg);
+  border-bottom: 1px solid var(--separator);
 }
 .compact .back-bar + .page .apps-toolbar {
   top: calc(var(--safe-top) + 46px);

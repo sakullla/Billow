@@ -11,12 +11,13 @@ import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
 import { createBackend, type Backend } from './lib/backend'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
-import { getPaletteMeta, paletteFaviconDataUrl } from './lib/palettes'
+import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
 import { closeTopLayer as dismissTopLayer, layerDepth, onLayerChange } from './lib/ui/focus'
 import { haptic } from './lib/ui/haptics'
 import { useHotkeys } from './lib/ui/hotkeys'
 import { installInsets, onNativeSystemDark, readNativeSystemDark, syncSystemBars } from './lib/ui/insets'
+import { detectPlatform } from './lib/ui/platform'
 import { detectChrome, isWindowDecorated, type WindowChrome } from './lib/ui/windowChrome'
 import { getShortcut, pageShortcutCombo, SHORTCUTS, shortcutBindings, shortcutKeyLabel } from './lib/ui/shortcuts'
 import AppsView from './views/AppsView.vue'
@@ -193,16 +194,26 @@ function goBack() {
 provide('connectionBack', goBack)
 provide('ruleBack', goBack)
 
-// ── System bars & theme-color meta follow the effective theme & palette ──
+// ── Runtime UI platform (synchronous frame-1 + reactive backend sync) ──
+const uiPlatform = computed(() =>
+  detectPlatform({
+    isIos: store.isIos.value,
+    isAndroid: store.isAndroid.value,
+    isMac: store.isMac.value,
+    isWindows: store.isWindows.value,
+    isLinux: store.isLinux.value,
+  }),
+)
+
+// ── System bars & theme-color meta follow the effective theme, palette & platform ──
 // Android reports the OS night mode natively: its WebView keeps a stale prefers-color-scheme.
 const nativeDark = typeof window !== 'undefined' ? readNativeSystemDark() : null
 const prefersDark = ref(nativeDark ?? (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches === true))
 const darkTheme = computed(() => store.theme.value === 'dark' || (store.theme.value === 'system' && prefersDark.value))
 watch(
-  [darkTheme, store.palette, store.theme],
-  ([dark, palette, theme]) => {
-    const meta = getPaletteMeta(palette)
-    const content = dark ? meta.dark.bg : meta.light.bg
+  [darkTheme, store.palette, store.theme, uiPlatform],
+  ([dark, palette, theme, platform]) => {
+    const content = getPlatformSurfaceBg(platform, dark)
     syncSystemBars(dark, content, theme === 'system')
     document.querySelectorAll('meta[name="theme-color"]').forEach((metaEl) => {
       metaEl.setAttribute('content', content)
@@ -283,9 +294,10 @@ function preventMobileZoom(event: Event) {
 // ── Command palette ──
 const isAndroid = computed(() => store.isAndroid.value)
 watch(
-  [compact, store.isIos, store.isAndroid],
-  ([small, ios, android]) => {
+  [compact, store.isIos, store.isAndroid, uiPlatform],
+  ([small, ios, android, platform]) => {
     document.documentElement.classList.toggle('compact', small)
+    document.documentElement.setAttribute('data-platform', platform)
     document.documentElement.toggleAttribute('data-ios', ios)
     document.documentElement.toggleAttribute('data-ios-compact', small && ios)
     document.documentElement.toggleAttribute('data-mobile-gestures', small || ios || android)
@@ -809,6 +821,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('billow-ios-back-progress', onIosBackProgress)
   window.removeEventListener('billow-ios-back-cancel', onIosBackCancel)
   document.documentElement.classList.remove('compact')
+  document.documentElement.removeAttribute('data-platform')
   document.documentElement.removeAttribute('data-mobile-gestures')
   document.documentElement.removeAttribute('data-ios')
   document.documentElement.removeAttribute('data-ios-compact')

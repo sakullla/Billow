@@ -489,7 +489,7 @@ pre,
   transition: border-color var(--dur-base) var(--ease), background var(--dur-base) var(--ease);
 }
 .side-status.on {
-  background-image: var(--hero-glow);
+  background: var(--surface);
   border-color: var(--accent-border);
 }
 .side-status-body {
@@ -4664,6 +4664,367 @@ html[data-keyboard] .shell.compact .page {
 }
 html[data-keyboard] .toasts {
   bottom: calc(var(--ime-lift, 0px) + var(--space-3));
+}
+
+/* ───────────── 14b. Platform-Adaptive Native Controls & Shell Chrome ───────────── */
+
+/* ── iOS (Apple HIG: translucent TabBar, 51×31 green UISwitch, floating Segmented, borderless grouped cards) ── */
+:root[data-platform='ios'] .compact .tabbar {
+  background: var(--tabbar-bg);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border-top: 0.5px solid var(--separator);
+  box-shadow: none;
+  padding: 4px calc(6px + var(--safe-right)) calc(2px + var(--safe-bottom)) calc(6px + var(--safe-left));
+}
+:root[data-platform='ios'] .compact .tab {
+  gap: 2px;
+  font-size: 10px;
+  font-weight: 550;
+}
+:root[data-platform='ios'] .compact .tab.active {
+  color: var(--accent);
+  font-weight: 640;
+}
+:root[data-platform='ios'] .compact .tab .tab-icon-wrap {
+  width: auto;
+  height: 24px;
+  background: transparent;
+}
+:root[data-platform='ios'] .compact .tab.active .tab-icon-wrap {
+  background: transparent;
+}
+:root[data-platform='ios'] .toggle {
+  width: 51px;
+  height: 31px;
+  background: var(--toggle-off);
+}
+:root[data-platform='ios'] .toggle.on {
+  background: var(--toggle-on);
+}
+:root[data-platform='ios'] .toggle-knob {
+  top: 2px;
+  left: 2px;
+  width: 27px;
+  height: 27px;
+  background: #ffffff;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.15), 0 1px 1px rgba(0, 0, 0, 0.12);
+}
+:root[data-platform='ios'] .toggle.on .toggle-knob {
+  transform: translateX(20px);
+  background: #ffffff;
+}
+:root[data-platform='ios'] .toggle.busy.on .toggle-knob::after {
+  border-color: var(--toggle-on);
+  border-right-color: transparent;
+}
+:root[data-platform='ios'] .segmented {
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--sunken);
+}
+:root[data-platform='ios'] .segment {
+  border-radius: 7px;
+}
+:root[data-platform='ios'] .segment.active {
+  background: var(--segment-active-bg);
+  border-color: transparent;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0.5px 1px rgba(0, 0, 0, 0.06);
+}
+:root[data-platform='ios'] .sgroup-card {
+  border: 0;
+  box-shadow: none;
+}
+:root[data-platform='ios'] .card,
+:root[data-platform='ios'] .bento-card {
+  border: 0.5px solid var(--card-border);
+  box-shadow: none;
+}
+:root[data-platform='ios'] .sgroup-head h3 {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+:root[data-platform='ios'] .modal-grabber-bar {
+  width: 36px;
+  height: 5px;
+}
+:root[data-platform='ios'] .compact .back-bar,
+:root[data-platform='ios'] .mobile-nav-bar {
+  background: var(--glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: 0 0.5px 0 var(--separator);
+}
+
+/* ── Android (Material 3: solid NavigationBar w/ 64×32 tonal pill, 52×32 outlined-to-filled Switch, pill Buttons) ── */
+:root[data-platform='android'] .compact .tabbar {
+  background: var(--tabbar-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-top: 1px solid var(--separator);
+  box-shadow: none;
+  padding: 6px calc(8px + var(--safe-right)) calc(6px + var(--safe-bottom)) calc(8px + var(--safe-left));
+}
+:root[data-platform='android'] .compact .tab {
+  gap: 4px;
+  min-height: 52px;
+  padding: 2px 4px;
+  font-size: 11.5px;
+  font-weight: 540;
+  color: var(--text-2);
+}
+:root[data-platform='android'] .compact .tab .tab-icon-wrap {
+  width: 64px;
+  height: 32px;
+  border-radius: 16px;
+}
+:root[data-platform='android'] .compact .tab.active {
+  color: var(--text);
+  font-weight: 680;
+}
+:root[data-platform='android'] .compact .tab.active .tab-icon-wrap {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  color: var(--accent-ink);
+}
+:root[data-platform='android'] .toggle {
+  width: 52px;
+  height: 32px;
+  background: var(--surface-2);
+  border: 2px solid var(--border-strong);
+  transition: background var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease);
+}
+:root[data-platform='android'] .toggle.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+:root[data-platform='android'] .toggle-knob {
+  top: 6px;
+  left: 6px;
+  width: 16px;
+  height: 16px;
+  background: var(--border-strong);
+  box-shadow: none;
+  transition:
+    transform var(--dur-base) var(--ease),
+    width var(--dur-base) var(--ease),
+    height var(--dur-base) var(--ease),
+    top var(--dur-base) var(--ease),
+    left var(--dur-base) var(--ease),
+    background var(--dur-base) var(--ease);
+}
+:root[data-platform='android'] .toggle.on .toggle-knob {
+  top: 2px;
+  left: 2px;
+  width: 24px;
+  height: 24px;
+  transform: translateX(20px);
+  background: var(--on-accent);
+}
+:root[data-platform='android'] .toggle.busy .toggle-knob::after {
+  inset: 2px;
+}
+:root[data-platform='android'] .segmented {
+  padding: 0;
+  gap: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  border: 1px solid var(--border-strong);
+}
+:root[data-platform='android'] .segmented:not(.scrollable) {
+  overflow: hidden;
+}
+:root[data-platform='android'] .segment {
+  height: 36px;
+  border: 0;
+  border-radius: 0;
+  color: var(--text-2);
+}
+:root[data-platform='android'] .segment + .segment {
+  border-left: 1px solid var(--border);
+}
+:root[data-platform='android'] .segment.active {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-ink);
+  box-shadow: none;
+}
+:root[data-platform='android'] .btn:not(.icon-only):not(.tool-btn) {
+  border-radius: var(--radius-pill);
+}
+:root[data-platform='android'] .sgroup-card,
+:root[data-platform='android'] .card,
+:root[data-platform='android'] .bento-card {
+  box-shadow: var(--card-shadow);
+}
+:root[data-platform='android'] .srow,
+:root[data-platform='android'] .list-row {
+  min-height: 52px;
+}
+:root[data-platform='android'] .compact .back-bar,
+:root[data-platform='android'] .mobile-nav-bar,
+:root[data-platform='android'] .shell.compact.is-scrolled .mobile-status-veil,
+:root[data-platform='android'] .shell.compact.title-collapsed .mobile-status-veil {
+  background: var(--glass);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+:root[data-platform='android'] .modal-grabber-bar {
+  width: 32px;
+  height: 4px;
+}
+
+/* ── Windows (Fluent 11: left accent NavigationView bar, 40×20 slim Toggle, crisp 8px/5px radii) ── */
+:root[data-platform='windows'] .sidebar {
+  padding: 12px 8px 10px;
+}
+:root[data-platform='windows'] .nav-item {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+}
+:root[data-platform='windows'] .nav-item.active {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+  font-weight: 620;
+}
+:root[data-platform='windows'] .nav-item.active .icon {
+  color: var(--accent);
+}
+:root[data-platform='windows'] .sidebar:not(.collapsed) .nav-item.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 16px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+:root[data-platform='windows'] .toggle {
+  width: 40px;
+  height: 20px;
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  transition: background var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease);
+}
+:root[data-platform='windows'] .toggle.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+:root[data-platform='windows'] .toggle-knob {
+  top: 3px;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  background: var(--text-2);
+  box-shadow: none;
+}
+:root[data-platform='windows'] .toggle.on .toggle-knob {
+  transform: translateX(20px);
+  background: var(--on-accent);
+}
+:root[data-platform='windows'] .toggle.busy .toggle-knob::after {
+  inset: 1px;
+  border-width: 1.5px;
+}
+:root[data-platform='windows'] .segmented {
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+:root[data-platform='windows'] .segment {
+  border-radius: 4px;
+}
+:root[data-platform='windows'] .segment.active {
+  background: var(--surface);
+  border-color: var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+:root[data-platform='windows'] .btn.primary {
+  box-shadow: none;
+}
+:root[data-platform='windows'] .field input:focus,
+:root[data-platform='windows'] .field select:focus,
+:root[data-platform='windows'] .input:focus,
+:root[data-platform='windows'] .age-input:focus {
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -1px 0 var(--accent);
+}
+:root[data-platform='windows'] .compact .tabbar,
+:root[data-platform='windows'] .compact .back-bar,
+:root[data-platform='windows'] .mobile-nav-bar {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* ── macOS (Finder / System Settings Source List, 38×22 compact Switch, NSSegmentedControl) ── */
+:root[data-platform='macos'] .sidebar {
+  padding: 14px 10px 12px;
+}
+:root[data-platform='macos'] .nav-group-label {
+  font-size: 11px;
+  font-weight: 620;
+  letter-spacing: 0.02em;
+}
+:root[data-platform='macos'] .nav-item {
+  height: 32px;
+  border-radius: 7px;
+  font-size: 13px;
+}
+:root[data-platform='macos'] .nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+:root[data-platform='macos'] .toggle {
+  width: 38px;
+  height: 22px;
+}
+:root[data-platform='macos'] .toggle-knob {
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+}
+:root[data-platform='macos'] .toggle.on .toggle-knob {
+  transform: translateX(16px);
+  background: var(--on-accent);
+}
+:root[data-platform='macos'] .segmented {
+  padding: 2px;
+  border-radius: 7px;
+}
+:root[data-platform='macos'] .segment {
+  height: 26px;
+  border-radius: 5px;
+}
+:root[data-platform='macos'] .segment.active {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
+}
+
+/* ── Linux (Clean Modern Opaque Desktop) ── */
+:root[data-platform='linux'] .toggle {
+  width: 44px;
+  height: 24px;
+}
+:root[data-platform='linux'] .toggle-knob {
+  top: 2px;
+  left: 2px;
+  width: 20px;
+  height: 20px;
+}
+:root[data-platform='linux'] .toggle.on .toggle-knob {
+  transform: translateX(20px);
+  background: var(--on-accent);
+}
+:root[data-platform='linux'] .compact .tabbar,
+:root[data-platform='linux'] .compact .back-bar,
+:root[data-platform='linux'] .mobile-nav-bar {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 /* ───────────── 15. Keyframes & Reduced Motion ───────────── */

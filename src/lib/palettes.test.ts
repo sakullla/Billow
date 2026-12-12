@@ -3,14 +3,17 @@ import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   getPaletteMeta,
+  getPlatformSurfaceBg,
   NEUTRAL_DARK,
   NEUTRAL_LIGHT,
   PALETTE_LIST,
   PALETTE_META,
+  PLATFORM_SURFACES,
   paletteFaviconDataUrl,
   type PaletteToneMeta,
 } from './palettes'
 import { PALETTES, type PalettePreference } from './types'
+import { UI_PLATFORMS } from './ui/platform'
 
 const HEX_COLOR = /^#[0-9a-f]{6}$/i
 
@@ -248,5 +251,84 @@ describe('palette metadata single source of truth', () => {
     // Light and dark favicons differ for the same palette; unknown falls back to teal.
     expect(paletteFaviconDataUrl('teal', false)).not.toBe(paletteFaviconDataUrl('teal', true))
     expect(paletteFaviconDataUrl('unknown', false)).toBe(paletteFaviconDataUrl('teal', false))
+  })
+
+  it('defines synchronized per-OS native surfaces in tokens.css and abolishes --hero-glow washes', () => {
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
+
+    // Wispy ambient glows are abolished across base light/dark blocks.
+    for (const selector of [':root', ":root:not([data-theme='light'])", ":root[data-theme='dark']"]) {
+      const tokens = extractBlockTokens(tokensCss, selector)
+      expect(tokens['--hero-glow'], `${selector} --hero-glow`).toBe('none')
+      expect(tokens['--hero-wash'], `${selector} --hero-wash`).toBe('none')
+    }
+
+    // Platform surface helper resolves exact OS light/dark backgrounds and falls back safely.
+    expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2f7')
+    expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
+    expect(getPlatformSurfaceBg('android', false)).toBe('#f6f7fa')
+    expect(getPlatformSurfaceBg('android', true)).toBe('#111318')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f9f9f9')
+    expect(getPlatformSurfaceBg('windows', true)).toBe('#1c1c1c')
+    expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
+    expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
+
+    // Every platform's light & dark blocks in tokens.css match PLATFORM_SURFACES and satisfy contrast/luminance rules.
+    for (const platform of UI_PLATFORMS) {
+      const meta = PLATFORM_SURFACES[platform]
+      const lightTokens = extractBlockTokens(tokensCss, `:root[data-platform='${platform}']`)
+      const darkMediaTokens = extractBlockTokens(tokensCss, `:root:not([data-theme='light'])[data-platform='${platform}']`)
+      const darkExplicitTokens = extractBlockTokens(tokensCss, `:root[data-theme='dark'][data-platform='${platform}']`)
+
+      for (const [label, tokens, expected] of [
+        [`${platform}.light`, lightTokens, meta.light],
+        [`${platform}.dark(media)`, darkMediaTokens, meta.dark],
+        [`${platform}.dark(explicit)`, darkExplicitTokens, meta.dark],
+      ] as const) {
+        expect(tokens['--bg'], `${label} --bg`).toBe(expected.bg)
+        expect(tokens['--chrome'], `${label} --chrome`).toBe(expected.chrome)
+        expect(tokens['--surface'], `${label} --surface`).toBe(expected.surface)
+        expect(tokens['--text'], `${label} --text`).toBe(expected.text)
+        expect(contrastRatio(expected.text, expected.bg), `${label} text/bg`).toBeGreaterThanOrEqual(10.0)
+        expect(contrastRatio(expected.text, expected.surface), `${label} text/surface`).toBeGreaterThanOrEqual(10.0)
+        const text3 = tokens['--text-3']!
+        expect(text3, `${label} --text-3`).toMatch(HEX_COLOR)
+        expect(contrastRatio(text3, expected.bg), `${label} text-3/bg`).toBeGreaterThanOrEqual(4.5)
+        expect(contrastRatio(text3, expected.surface), `${label} text-3/surface`).toBeGreaterThanOrEqual(4.5)
+        expect(contrastRatio(text3, tokens['--surface-2']!), `${label} text-3/surface-2`).toBeGreaterThanOrEqual(4.5)
+      }
+
+      // Light luminance hierarchy: chrome < bg < surface
+      expect(relativeLuminance(meta.light.chrome), `${platform}.light chrome < bg`).toBeLessThan(relativeLuminance(meta.light.bg))
+      expect(relativeLuminance(meta.light.bg), `${platform}.light bg < surface`).toBeLessThan(relativeLuminance(meta.light.surface))
+      // Dark luminance hierarchy: bg <= chrome < surface
+      expect(relativeLuminance(meta.dark.bg), `${platform}.dark bg <= chrome`).toBeLessThanOrEqual(relativeLuminance(meta.dark.chrome))
+      expect(relativeLuminance(meta.dark.chrome), `${platform}.dark chrome < surface`).toBeLessThan(relativeLuminance(meta.dark.surface))
+    }
+  })
+
+  it('keeps Rust palette_tile_stops in src-tauri/src/lib.rs strictly synchronized with PALETTE_META brandTile stops', () => {
+    const rustSource = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8')
+    const fnMatch = rustSource.match(/fn palette_tile_stops\([^)]*\)[^{]*\{([\s\S]*?)\n\}/)
+    expect(fnMatch, 'palette_tile_stops function in src-tauri/src/lib.rs').toBeTruthy()
+    const body = fnMatch![1]!
+
+    const hexToRgbTuple = (hex: string) => {
+      const [r, g, b] = hex
+        .slice(1)
+        .match(/.{2}/g)!
+        .map((pair) => parseInt(pair, 16))
+      return `[${r}.0, ${g}.0, ${b}.0]`
+    }
+
+    for (const id of PALETTES) {
+      const rustKey = id === 'teal' ? '_' : `"${id}"`
+      for (const dark of [false, true]) {
+        const stops = PALETTE_META[id][dark ? 'dark' : 'light'].brandTile
+        const expectedArray = `[${stops.map(hexToRgbTuple).join(', ')}]`
+        const expectedArm = `(${rustKey}, ${dark}) => ${expectedArray},`
+        expect(body, `${id}.${dark ? 'dark' : 'light'} Rust tile stops`).toContain(expectedArm)
+      }
+    }
   })
 })
