@@ -90,7 +90,8 @@
             </intent-filter>
         </service>
 
-        <!-- Home screen widget: state, profile, speed and a connect switch (R41). -->
+        <!-- Home screen widget: state, profile, speed, node and delay, a connect
+             switch (R41) and a rule / global / direct mode switch (R8). -->
         <receiver
             android:name=".BillowWidgetProvider"
             android:exported="false"
@@ -98,6 +99,7 @@
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="app.billow.client.action.TOGGLE" />
+                <action android:name="app.billow.client.action.MODE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

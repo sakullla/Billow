@@ -37,6 +37,15 @@ class BillowVpnService : VpnService() {
     private var networkCallback: DefaultNetworkCallback? = null
     private var idleReceiver: BroadcastReceiver? = null
 
+    /**
+     * Kill Switch (R5): the kernel crashed or is reloading, and the tunnel stays
+     * open with nothing forwarding it, so traffic is blocked instead of leaking
+     * onto the physical network. Cleared when a kernel adopts the tunnel again
+     * or the tunnel closes.
+     */
+    @Volatile
+    private var blocking = false
+
     private fun enterForeground(status: BillowStatus.Status) {
         val notif = notification(status)
         if (Build.VERSION.SDK_INT >= 34) {
@@ -135,10 +144,35 @@ class BillowVpnService : VpnService() {
         stopSelf()
     }
 
+    /**
+     * Keep the tunnel open while the kernel is down (Kill Switch, R5). Returns
+     * false when there is no tunnel to hold; the caller then stops as usual.
+     */
+    @Synchronized
+    internal fun holdTunnel(): Boolean {
+        if (tunnel == null) return false
+        if (!blocking) {
+            blocking = true
+            mainHandler.post { render(BillowStatus.current(this)) }
+        }
+        return true
+    }
+
+    /** A restarted kernel adopted the held tunnel: it forwards traffic again. */
+    @Synchronized
+    internal fun resumeTunnel() {
+        if (!blocking) return
+        blocking = false
+        mainHandler.post { render(BillowStatus.current(this)) }
+    }
+
+    internal fun isBlocking(): Boolean = blocking
+
     /** Re-render the foreground notification after Rust published a new status. */
     fun render(status: BillowStatus.Status) {
-        // 未连接 means this service is being torn down; the notification goes with it.
-        if (status.state == BillowStatus.DISCONNECTED) return
+        // 未连接 means this service is being torn down; the notification goes with
+        // it, unless the Kill Switch still holds the tunnel to block traffic.
+        if (status.state == BillowStatus.DISCONNECTED && !blocking) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
         manager.notify(BillowStatus.VPN_NOTIFICATION, notification(status))
     }
@@ -151,7 +185,7 @@ class BillowVpnService : VpnService() {
             view.getString(R.string.notify_channel_vpn),
             NotificationManager.IMPORTANCE_LOW,
         )
-        val text = when (status.state) {
+        val text = if (blocking) view.getString(R.string.notify_kill_switch_blocking) else when (status.state) {
             BillowStatus.CONNECTED -> if (status.profile.isEmpty()) {
                 view.getString(R.string.notify_connected)
             } else {
@@ -174,6 +208,7 @@ class BillowVpnService : VpnService() {
         ownerLookup?.close()
         ownerLookup = null
         unregisterNetworkMonitors()
+        blocking = false
         val opened = tunnel ?: return null
         tunnel = null
         BillowVpnBridge.reportClosed(opened.request)
@@ -220,6 +255,8 @@ class BillowVpnService : VpnService() {
         }
         runCatching { tunnel?.descriptor?.close() }
         tunnel = Tunnel(request, opened)
+        // A new kernel launch owns this tunnel; it is no longer a Kill Switch hold.
+        blocking = false
         val accepted = try {
             registerNetworkMonitors()
             BillowVpnBridge.reportFd(request, opened.fd)
@@ -446,8 +483,57 @@ class BillowVpnBridge {
         @JvmStatic
         fun stop(context: Context) {
             // Android keeps an established VPN bound after stopService until its fd closes.
+            // A user disconnect, turning the Kill Switch off or 恢复网络 always ends here,
+            // so a held tunnel is released too (R5).
             BillowStatus.service?.closeTunnel()
             context.stopService(Intent(context, BillowVpnService::class.java))
+        }
+
+        @Volatile
+        private var killSwitch = false
+
+        /**
+         * Device-local Kill Switch (R5), set by Rust. Turning it off while a tunnel
+         * is held for a crashed kernel releases the tunnel like a disconnect.
+         */
+        @JvmStatic
+        fun setKillSwitch(context: Context, enabled: Boolean) {
+            killSwitch = enabled
+            if (!enabled && BillowStatus.service?.isBlocking() == true) stop(context)
+        }
+
+        /**
+         * The kernel crashed or is reloading (R5). With the Kill Switch on, the
+         * service keeps the tunnel fd open and does not stop, so nothing leaks
+         * until a kernel adopts the same fd ([resume]) or the user disconnects
+         * ([stop]). Returns false when it did not hold; Rust then calls [stop]
+         * as before.
+         */
+        @JvmStatic
+        fun hold(context: Context): Boolean {
+            if (!killSwitch) return false
+            return BillowStatus.service?.holdTunnel() ?: false
+        }
+
+        /** The restarted kernel adopted the held tunnel fd (R5). */
+        @JvmStatic
+        fun resume() {
+            BillowStatus.service?.resumeTunnel()
+        }
+
+        /**
+         * Switch the outbound mode from the widget (R8): `rule`, `global` or
+         * `direct`. Rust answers 0 = switched, 2 = not ready (runtime not loaded
+         * or not connected); it never starts the kernel for this.
+         */
+        @JvmStatic
+        fun setMode(mode: String): Int {
+            if (mode !in BillowStatus.MODES) return 2
+            return try {
+                nativeSetMode(mode)
+            } catch (_: Throwable) {
+                2
+            }
         }
 
         @JvmStatic
@@ -538,6 +624,9 @@ class BillowVpnBridge {
 
         @JvmStatic
         private external fun nativeTap(inApp: Int): Int
+
+        @JvmStatic
+        private external fun nativeSetMode(mode: String): Int
 
         @JvmStatic
         private external fun nativeRevoked(request: Long)

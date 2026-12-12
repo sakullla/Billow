@@ -15,9 +15,15 @@
     <string name="notify_connected">"Proxy connection running"</string>
     <string name="notify_connected_profile">"Connected · %1$s"</string>
     <string name="notify_failed">"Connection failed"</string>
-    <string name="widget_description">"Connection state, profile and speed, with a connect switch"</string>
+    <string name="widget_description">"Connection state, profile, speed and node, with connect and mode switches"</string>
     <string name="widget_connect">"Connect"</string>
     <string name="widget_disconnect">"Disconnect"</string>
     <string name="widget_no_profile">"No profile selected"</string>
     <string name="widget_speed">"↓ %1$s   ↑ %2$s"</string>
+    <string name="notify_kill_switch_blocking">"Kill Switch is blocking network traffic"</string>
+    <string name="widget_node">"%1$s · %2$s"</string>
+    <string name="widget_mode_rule">"Rule"</string>
+    <string name="widget_mode_global">"Global"</string>
+    <string name="widget_mode_direct">"Direct"</string>
+    <string name="widget_mode_unavailable">"Connect Billow first to switch the mode"</string>
 </resources>

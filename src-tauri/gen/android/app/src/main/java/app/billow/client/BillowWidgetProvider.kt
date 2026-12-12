@@ -7,10 +7,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.widget.RemoteViews
+import android.widget.Toast
 
 /**
- * Home screen widget: the connection state, the running profile's name and the
- * two rates, with a switch that toggles the connection (R41).
+ * Home screen widget: the connection state, the running profile's name, the
+ * two rates, the current node with its delay, with a switch that toggles the
+ * connection (R41) and a rule / global / direct mode switch (R8).
  *
  * The switch goes through Rust, which owns the connection and publishes
  * the shared connection state.
@@ -47,11 +49,39 @@ class BillowWidgetProvider : AppWidgetProvider() {
             }
             return
         }
+        if (intent.action == ACTION_MODE) {
+            val mode = intent.getStringExtra(EXTRA_MODE) ?: return
+            val pending = goAsync()
+            BillowShortcuts.setMode(mode) { result ->
+                try {
+                    if (result != BillowShortcuts.HANDLED) {
+                        // Not connected or the runtime is not up: say so, never start the kernel.
+                        val view = BillowStatus.localized(context)
+                        Toast.makeText(
+                            context,
+                            view.getString(R.string.widget_mode_unavailable),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                } finally {
+                    pending.finish()
+                }
+            }
+            return
+        }
         super.onReceive(context, intent)
     }
 
     companion object {
         const val ACTION_TOGGLE = "app.billow.client.action.TOGGLE"
+        const val ACTION_MODE = "app.billow.client.action.MODE"
+        const val EXTRA_MODE = "mode"
+
+        private val MODE_BUTTONS = listOf(
+            Triple(BillowStatus.MODE_RULE, R.id.widget_mode_rule, R.string.widget_mode_rule),
+            Triple(BillowStatus.MODE_GLOBAL, R.id.widget_mode_global, R.string.widget_mode_global),
+            Triple(BillowStatus.MODE_DIRECT, R.id.widget_mode_direct, R.string.widget_mode_direct),
+        )
 
         /** Recover placements whose lifecycle callback predated the native runtime. */
         fun reportPresence(context: Context) {
@@ -97,6 +127,24 @@ class BillowWidgetProvider : AppWidgetProvider() {
                     ""
                 },
             )
+            // Current node and its cached delay, only while connected (R8).
+            val delay = BillowStatus.formatDelay(status.delayMs)
+            views.setTextViewText(
+                R.id.widget_node,
+                when {
+                    !connected || status.node.isEmpty() -> ""
+                    delay.isEmpty() -> status.node
+                    else -> view.getString(R.string.widget_node, status.node, delay)
+                },
+            )
+            for ((index, button) in MODE_BUTTONS.withIndex()) {
+                val (mode, id, label) = button
+                val active = connected && status.mode == mode
+                views.setTextViewText(id, view.getString(label))
+                views.setInt(id, "setBackgroundResource", if (active) R.drawable.widget_button else 0)
+                views.setTextColor(id, if (active) 0xFFFFFFFF.toInt() else 0xB3FFFFFF.toInt())
+                views.setOnClickPendingIntent(id, modeIntent(context, mode, 6 + index))
+            }
             views.setTextViewText(
                 R.id.widget_toggle,
                 view.getString(if (connected) R.string.widget_disconnect else R.string.widget_connect),
@@ -112,5 +160,16 @@ class BillowWidgetProvider : AppWidgetProvider() {
             Intent(context, BillowWidgetProvider::class.java).setAction(ACTION_TOGGLE),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+
+        /** One request code per mode, so the three broadcasts keep their own extra. */
+        private fun modeIntent(context: Context, mode: String, requestCode: Int): PendingIntent =
+            PendingIntent.getBroadcast(
+                context,
+                requestCode,
+                Intent(context, BillowWidgetProvider::class.java)
+                    .setAction(ACTION_MODE)
+                    .putExtra(EXTRA_MODE, mode),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
     }
 }

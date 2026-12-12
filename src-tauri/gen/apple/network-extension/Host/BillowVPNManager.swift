@@ -42,10 +42,26 @@ final class BillowVPNManager {
         var trustedSsids: [String]
     }
 
+    private enum KillSwitchKey {
+        static let enabled = "killSwitchEnabled"
+        static let allowLan = "killSwitchAllowLan"
+    }
+
+    /// Device-local Kill Switch (R5). While enabled, every Billow Packet
+    /// Tunnel configuration routes all networks through the tunnel, so the
+    /// system blocks traffic when the tunnel fails until the user disconnects.
+    struct KillSwitchConfiguration: Equatable {
+        var enabled: Bool
+        /// Keep LAN reachable outside the tunnel while blocking.
+        var allowLan: Bool
+    }
+
     private let groupId: String
     private let log = BillowLog("host")
     private let onDemandLock = NSLock()
     private var cachedOnDemand: OnDemandConfiguration?
+    private let killSwitchLock = NSLock()
+    private var cachedKillSwitch: KillSwitchConfiguration?
 
     init(groupId: String = BillowEngineIdentity.defaultAppGroup) {
         self.groupId = groupId
@@ -103,6 +119,7 @@ final class BillowVPNManager {
         let proto = NETunnelProviderProtocol()
         proto.providerBundleIdentifier = engine.bundleId
         proto.serverAddress = "Billow"
+        _ = Self.updateKillSwitch(savedKillSwitchPreference(), on: proto)
         manager.protocolConfiguration = proto
         manager.localizedDescription = "Billow \(engine.displayName)"
         manager.isEnabled = true
@@ -132,6 +149,9 @@ final class BillowVPNManager {
         config[AppGroupLayout.versionKey] = requestedVersion
         config[AppGroupLayout.extensionKey] = engine.bundleId
         proto.providerConfiguration = config
+        // A manager saved before the Kill Switch changed must follow it on the
+        // next start; the flags only take effect when a tunnel starts.
+        _ = Self.updateKillSwitch(savedKillSwitchPreference(), on: proto)
         manager.protocolConfiguration = proto
         manager.isEnabled = true
         try await manager.saveToPreferences()
@@ -337,6 +357,67 @@ final class BillowVPNManager {
         return OnDemandConfiguration(enabled: enabled && !ssids.isEmpty, trustedSsids: enabled ? ssids : [])
     }
     #endif
+
+    // MARK: - Kill Switch (R5)
+
+    /// Applies the Kill Switch flags to one tunnel protocol. Returns whether
+    /// anything changed so callers save preferences only when needed. Turning
+    /// it off restores the system defaults (both flags false).
+    static func updateKillSwitch(_ config: KillSwitchConfiguration, on proto: NEVPNProtocol) -> Bool {
+        let includeAll = config.enabled
+        let excludeLocal = config.enabled && config.allowLan
+        guard proto.includeAllNetworks != includeAll || proto.excludeLocalNetworks != excludeLocal else {
+            return false
+        }
+        proto.includeAllNetworks = includeAll
+        proto.excludeLocalNetworks = excludeLocal
+        return true
+    }
+
+    /// Sets or restores `includeAllNetworks` / `excludeLocalNetworks` on every
+    /// Billow manager and stores the device-local preference, so a manager
+    /// created later starts with the same protection. A running tunnel picks
+    /// the change up on its next start.
+    @discardableResult
+    func setKillSwitch(enabled: Bool, allowLan: Bool) async throws -> KillSwitchConfiguration {
+        let config = KillSwitchConfiguration(enabled: enabled, allowLan: enabled && allowLan)
+        let managers = try await loadManagers()
+        for manager in managers where Engine.matching(manager.protocolConfiguration) != nil {
+            guard let proto = manager.protocolConfiguration else { continue }
+            if Self.updateKillSwitch(config, on: proto) {
+                manager.protocolConfiguration = proto
+                try await manager.saveToPreferences()
+            }
+        }
+        // Persist only after NetworkExtension accepted every manager.
+        saveKillSwitchPreference(config)
+        return config
+    }
+
+    func killSwitch() -> KillSwitchConfiguration { savedKillSwitchPreference() }
+
+    private func saveKillSwitchPreference(_ config: KillSwitchConfiguration) {
+        killSwitchLock.lock()
+        cachedKillSwitch = config
+        killSwitchLock.unlock()
+        if let defaults = UserDefaults(suiteName: groupId) {
+            defaults.set(config.enabled, forKey: KillSwitchKey.enabled)
+            defaults.set(config.allowLan, forKey: KillSwitchKey.allowLan)
+        }
+    }
+
+    private func savedKillSwitchPreference() -> KillSwitchConfiguration {
+        killSwitchLock.lock()
+        let cached = cachedKillSwitch
+        killSwitchLock.unlock()
+        if let cached { return cached }
+        guard let defaults = UserDefaults(suiteName: groupId) else {
+            return KillSwitchConfiguration(enabled: false, allowLan: false)
+        }
+        let enabled = defaults.bool(forKey: KillSwitchKey.enabled)
+        return KillSwitchConfiguration(enabled: enabled,
+                                       allowLan: enabled && defaults.bool(forKey: KillSwitchKey.allowLan))
+    }
 
     #if os(macOS)
     func setRecovery(_ enabled: Bool) async throws {

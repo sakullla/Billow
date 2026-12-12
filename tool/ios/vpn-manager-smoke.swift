@@ -32,6 +32,19 @@ enum VPNManagerSmoke {
         }
         print("ok: manager selects only the host's exact packet tunnel identifiers")
 
+        typealias KillSwitch = BillowVPNManager.KillSwitchConfiguration
+        let guarded = NETunnelProviderProtocol()
+        precondition(!BillowVPNManager.updateKillSwitch(KillSwitch(enabled: false, allowLan: true), on: guarded))
+        precondition(!guarded.includeAllNetworks && !guarded.excludeLocalNetworks)
+        precondition(BillowVPNManager.updateKillSwitch(KillSwitch(enabled: true, allowLan: false), on: guarded))
+        precondition(guarded.includeAllNetworks && !guarded.excludeLocalNetworks)
+        precondition(!BillowVPNManager.updateKillSwitch(KillSwitch(enabled: true, allowLan: false), on: guarded))
+        precondition(BillowVPNManager.updateKillSwitch(KillSwitch(enabled: true, allowLan: true), on: guarded))
+        precondition(guarded.includeAllNetworks && guarded.excludeLocalNetworks)
+        precondition(BillowVPNManager.updateKillSwitch(KillSwitch(enabled: false, allowLan: true), on: guarded))
+        precondition(!guarded.includeAllNetworks && !guarded.excludeLocalNetworks)
+        print("ok: kill switch sets and restores includeAllNetworks/excludeLocalNetworks")
+
         #if os(macOS)
         let recovery = NETunnelProviderManager()
         precondition(!BillowVPNManager.updateRecovery(false, on: recovery))
@@ -44,7 +57,7 @@ enum VPNManagerSmoke {
         #endif
 
         for command in ["connect", "disconnect", "reload", "prepare", "prune", "select", "setRecovery",
-                        "setOnDemand", "secretSet", "secretDelete", "updateShortcutsIndex"] {
+                        "setOnDemand", "setKillSwitch", "secretSet", "secretDelete", "updateShortcutsIndex"] {
             let signal = DispatchSemaphore(value: 0)
             DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) { signal.signal() }
             let result = BillowMobileHost.waitForReply(command: command, semaphore: signal, timeout: 0)

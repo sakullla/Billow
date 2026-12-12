@@ -40,6 +40,22 @@ object BillowShortcuts {
         }.start()
     }
 
+    /**
+     * One widget mode segment (R8), off the main thread for the same reason as
+     * [tap]. The answer is [HANDLED] or [NOT_READY]; a not-ready answer never
+     * starts the kernel, the caller only tells the user to connect first.
+     */
+    fun setMode(mode: String, callback: (Int) -> Unit) {
+        Thread {
+            val result = try {
+                BillowVpnBridge.setMode(mode)
+            } catch (_: Throwable) {
+                NOT_READY
+            }
+            main.post { callback(result) }
+        }.start()
+    }
+
     fun launchIntent(context: Context, toggle: Boolean): Intent =
         Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP

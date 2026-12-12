@@ -37,7 +37,20 @@ object BillowStatus {
     private const val KEY_LANGUAGE = "language"
     private const val KEY_REASON = "reason"
     private const val KEY_ANNOUNCED = "reason-announced"
+    private const val KEY_NODE = "node"
+    private const val KEY_MODE = "mode"
 
+    /** Outbound modes the widget can switch between (R8); Rust uses the same keys. */
+    const val MODE_RULE = "rule"
+    const val MODE_GLOBAL = "global"
+    const val MODE_DIRECT = "direct"
+    val MODES = listOf(MODE_RULE, MODE_GLOBAL, MODE_DIRECT)
+
+    /**
+     * [node] is the current exit node (the same one the home page shows),
+     * [delayMs] its cached latency (negative = unknown) and [mode] the outbound
+     * mode (R8). They default to empty so statuses stored before R8 still load.
+     */
     data class Status(
         val state: String,
         val profile: String,
@@ -45,6 +58,9 @@ object BillowStatus {
         val down: Long,
         val language: String,
         val reason: String,
+        val node: String = "",
+        val delayMs: Long = -1L,
+        val mode: String = "",
     )
 
     @Volatile
@@ -65,6 +81,10 @@ object BillowStatus {
             -1L,
             prefs.getString(KEY_LANGUAGE, defaultLanguage()) ?: defaultLanguage(),
             prefs.getString(KEY_REASON, "") ?: "",
+            // Absent in preferences written before R8.
+            prefs.getString(KEY_NODE, "") ?: "",
+            -1L,
+            prefs.getString(KEY_MODE, "") ?: "",
         )
         cached = status
         return status
@@ -99,10 +119,31 @@ object BillowStatus {
         }
     }
 
+    fun formatDelay(delayMs: Long): String = if (delayMs < 0) "" else "$delayMs ms"
+
+    /**
+     * The status signature published before R8. Kept so a runtime that does not
+     * send the node, delay and mode yet still renders; those fields stay empty.
+     */
+    @JvmStatic
+    fun publish(
+        context: Context,
+        state: String,
+        profile: String,
+        up: Long,
+        down: Long,
+        language: String,
+        reason: String,
+    ) = publish(context, state, profile, up, down, language, reason, "", -1L, "")
+
     /**
      * Called by Rust through `BillowStatus.publish` whenever the connection, the
-     * profile, the two rates or the language changed. It runs on a Rust thread,
-     * so nothing here touches a view.
+     * profile, the two rates, the language, the current node, its delay or the
+     * mode changed. It runs on a Rust thread, so nothing here touches a view.
+     *
+     * JNI signature: `(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;JJ
+     * Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V`
+     * with `node`, `delay_ms` (negative = unknown) and `mode` appended.
      */
     @JvmStatic
     @Synchronized
@@ -114,9 +155,12 @@ object BillowStatus {
         down: Long,
         language: String,
         reason: String,
+        node: String,
+        delayMs: Long,
+        mode: String,
     ) {
         val previous = current(context)
-        val status = Status(state, profile, up, down, language, reason)
+        val status = Status(state, profile, up, down, language, reason, node, delayMs, mode)
         cached = status
         // Only the widget displays volatile rates. Persist fields that are still
         // meaningful after a process restart and update the other surfaces when
@@ -125,12 +169,16 @@ object BillowStatus {
         val languageChanged = previous.language != language
         val profileChanged = previous.profile != profile
         val reasonChanged = previous.reason != reason
-        if (stateChanged || languageChanged || profileChanged || reasonChanged) {
+        val nodeChanged = previous.node != node
+        val modeChanged = previous.mode != mode
+        if (stateChanged || languageChanged || profileChanged || reasonChanged || nodeChanged || modeChanged) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putString(KEY_STATE, status.state)
                 .putString(KEY_PROFILE, status.profile)
                 .putString(KEY_LANGUAGE, status.language)
                 .putString(KEY_REASON, status.reason)
+                .putString(KEY_NODE, status.node)
+                .putString(KEY_MODE, status.mode)
                 .apply()
         }
         if (stateChanged || languageChanged) refreshTile(context)

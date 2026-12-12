@@ -900,6 +900,8 @@ public func billowReadScopedFile(_ urlString: UnsafePointer<CChar>?) -> UnsafeMu
 ///   { "command": "prune", "keeping": ["v1", "v2"] }
 ///   { "command": "selected" }
 ///   { "command": "setOnDemand", "enabled": true, "trustedSsids": ["HomeWiFi"], "engine"?: "rust" }
+///   { "command": "setKillSwitch", "enabled": true, "allowLan"?: false }
+///     → { "enabled": true, "allowLan": false }
 ///   { "command": "secretGet", "service"?: "app.billow.client", "account": "webdav-sync-passphrase" }
 ///   { "command": "secretSet", "service"?: "app.billow.client", "account": "webdav-sync-passphrase", "value": "…" }
 ///   { "command": "secretDelete", "service"?: "app.billow.client", "account": "webdav-sync-passphrase" }
@@ -1179,6 +1181,22 @@ enum BillowMobileHost {
                     "trustedSsids": applied.trustedSsids,
                 ])
             #endif
+
+            case "setKillSwitch":
+                guard let enabled = object["enabled"] as? Bool else {
+                    throw BillowVPNError.make(.configurationMissing, "enabled must be a Boolean")
+                }
+                let allowLan: Bool
+                if let raw = object["allowLan"], !(raw is NSNull) {
+                    guard let value = raw as? Bool else {
+                        throw BillowVPNError.make(.configurationMissing, "allowLan must be a Boolean")
+                    }
+                    allowLan = value
+                } else {
+                    allowLan = false
+                }
+                let applied = try await BillowVPNManager.shared.setKillSwitch(enabled: enabled, allowLan: allowLan)
+                return success(["enabled": applied.enabled, "allowLan": applied.allowLan])
 
             case "secretGet":
                 let service = secretService(object)

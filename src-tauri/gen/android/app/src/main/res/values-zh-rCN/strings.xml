@@ -12,9 +12,15 @@
     <string name="notify_connected">"代理连接运行中"</string>
     <string name="notify_connected_profile">"已连接 · %1$s"</string>
     <string name="notify_failed">"连接失败"</string>
-    <string name="widget_description">"显示连接状态、配置名和网速，并提供连接开关"</string>
+    <string name="widget_description">"显示连接状态、配置名、网速和节点，并提供连接与模式开关"</string>
     <string name="widget_connect">"连接"</string>
     <string name="widget_disconnect">"断开"</string>
     <string name="widget_no_profile">"未选择配置"</string>
     <string name="widget_speed">"↓ %1$s   ↑ %2$s"</string>
+    <string name="notify_kill_switch_blocking">"Kill Switch 正在阻断网络"</string>
+    <string name="widget_node">"%1$s · %2$s"</string>
+    <string name="widget_mode_rule">"规则"</string>
+    <string name="widget_mode_global">"全局"</string>
+    <string name="widget_mode_direct">"直连"</string>
+    <string name="widget_mode_unavailable">"请先连接 Billow 再切换模式"</string>
 </resources>
