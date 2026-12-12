@@ -290,7 +290,7 @@ function onDragLeave(event: DragEvent) {
 </script>
 
 <template>
-  <Modal :open="store.adding.value" :title="tr('添加配置')" :subtitle="subtitle" @close="close">
+  <Modal :open="store.adding.value" :title="tr('添加配置')" :subtitle="subtitle" detent="auto" @close="close">
     <div
       class="add-profile"
       :class="{ 'drop-over': dragging }"
@@ -478,24 +478,25 @@ function onDragLeave(event: DragEvent) {
   gap: 8px;
 }
 
-/* Inset grouped card: the same surface every form field in the app sits on. */
+/* Inset grouped card: uniform Surge / Stash form surface matching ProfilesView edit modal. */
 .add-card {
   overflow: hidden;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card, 14px);
   background: var(--surface-2, var(--sunken));
-  box-shadow: inset 0 0 0 0.5px var(--separator, var(--border));
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 
 .add-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px 10px 16px;
+  padding: 11px 12px 11px 16px;
 }
 
 .add-label {
   font-size: var(--type-footnote, 13px);
-  font-weight: 500;
+  font-weight: 560;
   color: var(--text-3);
 }
 
@@ -524,7 +525,13 @@ function onDragLeave(event: DragEvent) {
 }
 
 .add-card:focus-within {
-  box-shadow: inset 0 0 0 0.5px var(--separator, var(--border)), 0 0 0 2px var(--accent-ring, var(--accent-soft));
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.add-card:has(input[aria-invalid='true']) {
+  border-color: color-mix(in srgb, var(--poor) 55%, var(--card-border));
+  box-shadow: 0 0 0 3px var(--poor-soft);
 }
 
 .add-help {
@@ -597,11 +604,12 @@ function onDragLeave(event: DragEvent) {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: var(--accent);
-  color: #ffffff;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 
 .add-qr-text {
@@ -616,7 +624,8 @@ function onDragLeave(event: DragEvent) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .add-profile {
+  .add-profile,
+  .add-card {
     transition: none;
   }
 }

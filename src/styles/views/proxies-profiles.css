@@ -330,7 +330,8 @@
   flex: none;
 }
 .profile:not(.current) .sub-icon {
-  background: var(--sunken);
+  background: var(--surface-2);
+  border-color: var(--card-border-subtle);
   color: var(--text-2);
 }
 .profile-active-tag {
@@ -349,7 +350,7 @@
 .profile-foot {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   margin-top: auto;
   padding-top: 10px;

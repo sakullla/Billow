@@ -54,6 +54,7 @@ async function typeLink(value: string) {
 describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', () => {
   it('offers link, file and scan sections in one segmented control, starting on the link form', async () => {
     await mountDialog()
+    expect(q('[role="dialog"]')?.dataset.detent).toBe('auto')
     const segments = [...document.body.querySelectorAll<HTMLElement>('[data-testid="add-profile-kind"] [role="radio"]')]
     expect(segments.map((item) => item.dataset.value)).toEqual(['url', 'file', 'qr'])
     expect(segments[0]!.getAttribute('aria-checked')).toBe('true')
@@ -108,6 +109,7 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     const error = q('[data-testid="add-url"] .field-error')!
     expect(error.getAttribute('role')).toBe('alert')
     expect(error.textContent).toContain('该订阅已存在')
+    expect(q<HTMLInputElement>('[data-testid="add-url-input"]')!.getAttribute('aria-invalid')).toBe('true')
     expect(store.adding.value).toBe(true)
   })
 

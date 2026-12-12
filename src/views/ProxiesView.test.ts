@@ -169,6 +169,7 @@ describe('ProxiesView native layout', () => {
       await options.trigger('click')
       await flushPromises()
       const dialog = body().get('[role="dialog"][aria-modal="true"]')
+      expect(dialog.attributes('data-detent')).toBe('medium')
       const sheet = dialog.get('[data-testid="proxy-filter-drawer"]')
       expect(sheet.classes()).toContain('sheet')
       // Rendered through the shared Modal, outside the sticky toolbar.
@@ -240,10 +241,70 @@ describe('ProxiesView native layout', () => {
     expect(wrapper.find('[data-testid="proxy-filter-drawer"]').exists()).toBe(false)
   })
 
-  it('keeps proxies styling in the view, not in the legacy shared sheets', () => {
-    const legacy = ['src/styles.css', 'src/styles/redesign.css', 'src/styles/v5.css']
+  it('renders exit-first ChainPath headers with fold enabled and expandable relay details', async () => {
+    const store = createStore(createDemoBackend())
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      active_id: 'demo',
+      node_catalog: [
+        {
+          name: '节点选择',
+          kind: 'manual',
+          group_type: 'select',
+          now: '落地 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            {
+              name: '落地 01',
+              node_type: 'vless',
+              tags: ['UDP', 'chained'],
+              dialer_proxy: '中转 01',
+              selected: true,
+              delay_ms: 95,
+              failed: false,
+            },
+          ],
+        },
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    const head = wrapper.get('[data-group-card="节点选择"] .group-head')
+    // Exit-first fold container is active on both desktop and compact so @container rules govern legibility.
+    expect(head.find('.group-now .chain-box').exists()).toBe(true)
+    expect(head.get('.group-now .chain-exit').text()).toContain('落地 01')
+    const relayBadge = head.get('[data-testid="chain-relay-badge"]')
+    expect(relayBadge.text()).toBe('链式')
+
+    await relayBadge.trigger('click')
+    await flushPromises()
+    const detail = document.body.querySelector<HTMLElement>('[data-testid="chain-detail"]')
+    expect(detail).not.toBeNull()
+    expect(detail!.textContent).toContain('中转 01')
+    expect(detail!.textContent).toContain('落地 01')
+    // Expanding chain details must not toggle the group card closed.
+    expect(wrapper.get('[data-group-card="节点选择"]').classes()).toContain('open')
+  })
+
+  it('keeps proxies styling isolated from shared tokens, palettes, and base sheets', () => {
+    const shared = ['src/styles/tokens.css', 'src/styles/palettes.css', 'src/styles/base.css']
       .map((file) => readFileSync(resolve(process.cwd(), file), 'utf8'))
       .join('\n')
-    expect(legacy).not.toMatch(/\.page\.proxies|\.proxies-toolbar|\.group-toggle|\.nodes[\s.:{]/)
+    expect(shared).not.toMatch(/\.page\.proxies|\.proxies-toolbar|\.group-toggle|\.nodes[\s.:{]/)
   })
 })

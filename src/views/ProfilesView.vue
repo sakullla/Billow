@@ -2072,6 +2072,7 @@ const showRefreshBanner = computed(() => {
     <Modal
       :open="Boolean(editing)"
       :title="tr('编辑配置信息')"
+      detent="medium"
       :before-close="beforeEditClose"
       :initial-focus="ageFocus ? () => ageInput : undefined"
       @close="closeEdit"
@@ -2349,6 +2350,7 @@ const showRefreshBanner = computed(() => {
     <Modal
       :open="Boolean(yaml)"
       wide
+      detent="tall"
       :title="yaml ? (yaml.mode === 'content' ? tr('编辑 · {0}', { 0: yaml.profile.name }) : tr('覆写 · {0}', { 0: yaml.profile.name })) : ''"
       :subtitle="yaml ? (yaml.mode === 'content'
         ? (yaml.profile.kind === 'subscription' ? tr('订阅更新时会覆盖这里的修改；长期修改请使用覆写') : tr('保存后立即替换这份配置'))
@@ -2666,7 +2668,7 @@ const showRefreshBanner = computed(() => {
   margin: 0;
   padding: 0 4px;
   font-size: var(--type-footnote, 13px);
-  font-weight: 500;
+  font-weight: 600;
   color: var(--text-3);
 }
 
@@ -2674,9 +2676,9 @@ const showRefreshBanner = computed(() => {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card, 14px);
   background: var(--surface-2, var(--sunken));
-  box-shadow: inset 0 0 0 0.5px var(--separator, var(--border));
 }
 
 /* Hairlines inset to the text column, like the app's grouped lists. */
@@ -2691,8 +2693,9 @@ const showRefreshBanner = computed(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 14px 10px 16px;
+  padding: 11px 14px 11px 16px;
   min-width: 0;
+  transition: background var(--dur-fast) var(--ease);
 }
 
 .pf-label-row {
@@ -2704,7 +2707,7 @@ const showRefreshBanner = computed(() => {
 
 .pf-label {
   font-size: var(--type-footnote, 13px);
-  font-weight: 500;
+  font-weight: 560;
   color: var(--text-3);
 }
 
@@ -2746,6 +2749,7 @@ textarea.pf-input {
 
 .pf-field:focus-within,
 .pf-row:focus-within {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
   box-shadow: inset 2px 0 0 var(--accent);
 }
 
@@ -2853,57 +2857,62 @@ textarea.pf-input {
   margin: 2px 0;
 }
 
-/* ── Subscription cards ── */
+/* ── Subscription cards (Surge / Stash balanced Bento cards) ── */
 .profile-grid {
-  gap: 12px;
+  gap: 14px;
 }
 
 .card.profile {
-  gap: 10px;
-  padding: 14px 16px;
-  border: 0;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card, 14px);
   background: var(--surface);
-  background-image: none;
-  box-shadow: var(--card-shadow);
+  box-shadow: var(--card-shadow), var(--card-highlight);
   transform: none;
 }
 
 .card.profile:hover:not(.current) {
   transform: none;
-  box-shadow: var(--card-shadow), 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
+  border-color: var(--border-input);
+  box-shadow: var(--shadow-md);
 }
 
 .card.profile.current {
-  background-image: none;
-  box-shadow: var(--card-shadow), 0 0 0 1.5px var(--accent);
+  background-image: var(--hero-glow);
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent), var(--card-shadow);
 }
 
 .card.profile.failed:not(.current) {
-  box-shadow: var(--card-shadow), 0 0 0 1px color-mix(in srgb, var(--poor) 40%, transparent);
+  border-color: color-mix(in srgb, var(--poor) 38%, var(--card-border));
+  box-shadow: var(--card-shadow);
 }
 
 .profile .sub-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: var(--on-accent, #ffffff);
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 
 .profile:not(.current) .sub-icon {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+  border-color: var(--card-border-subtle);
+  background: var(--surface-2);
   color: var(--text-2);
 }
 
 .profile .profile-name strong {
-  font-size: var(--type-title-3, 17px);
-  font-weight: 600;
+  font-size: var(--type-title-3, 16.5px);
+  font-weight: 640;
+  letter-spacing: -0.015em;
 }
 
 .profile-source {
-  margin: 1px 0 0;
-  font-size: var(--type-footnote, 13px);
+  margin: 2px 0 0;
+  font-size: var(--type-footnote, 12.5px);
   color: var(--text-3);
 }
 
@@ -2911,17 +2920,23 @@ textarea.pf-input {
   flex: none;
 }
 
+.profile .usage {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .profile .usage-bar {
   height: 6px;
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+  background: var(--sunken);
 }
 
 .profile .usage-bar span {
-  background: var(--accent);
+  background: var(--flow-gradient);
 }
 
 .profile .usage-bar span.warn {
-  background: var(--fair);
+  background: var(--flow-gradient-warn);
 }
 
 .profile .usage-bar span.danger {
@@ -2929,14 +2944,20 @@ textarea.pf-input {
 }
 
 .profile .usage-text {
-  margin-top: 6px;
-  font-size: var(--type-footnote, 13px);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-top: 0;
+  font-size: var(--type-footnote, 12.5px);
+  font-variant-numeric: tabular-nums;
 }
 
 .profile-foot {
-  gap: 10px;
+  gap: 8px 12px;
   color: var(--text-3);
-  font-size: var(--type-caption, 12px);
+  font-size: var(--type-caption, 11.5px);
+  font-variant-numeric: tabular-nums;
 }
 
 .profile-inline-error {
@@ -2952,12 +2973,12 @@ textarea.pf-input {
   margin-left: 0;
 }
 
-/* ── Secondary tools: one quiet line under the cards ── */
+/* ── Secondary tools: quiet Surge / Stash utility strip under the cards ── */
 .profiles-tools {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .profiles-tool {
@@ -2965,20 +2986,23 @@ textarea.pf-input {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
-  padding: 0 12px;
-  border: 0;
+  min-height: 34px;
+  padding: 0 13px;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-pill, 999px);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
   color: var(--text-2);
   font: inherit;
-  font-size: var(--type-footnote, 13px);
-  font-weight: 500;
+  font-size: var(--type-footnote, 12.5px);
+  font-weight: 540;
   cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .profiles-tool:hover {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
+  border-color: var(--border-input);
+  background: var(--surface-2);
   color: var(--text);
 }
 
@@ -2996,7 +3020,7 @@ textarea.pf-input {
   border-radius: var(--radius-pill, 999px);
   background: var(--accent-soft);
   color: var(--accent-ink, var(--accent));
-  font-size: var(--type-caption, 12px);
+  font-size: var(--type-caption, 11.5px);
   line-height: 18px;
   text-align: center;
 }
@@ -3009,8 +3033,10 @@ textarea.pf-input {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .pf-field,
   .pf-row,
-  .pf-fold-chevron {
+  .pf-fold-chevron,
+  .profiles-tool {
     transition: none;
   }
 }
@@ -3019,10 +3045,11 @@ textarea.pf-input {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 13px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
+  padding: 11px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--card-border);
   background: var(--surface);
+  box-shadow: var(--card-shadow);
   color: var(--text);
 }
 

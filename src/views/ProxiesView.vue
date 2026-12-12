@@ -1736,6 +1736,7 @@ onBeforeUnmount(() => {
         :is="compact ? Modal : InlineFrame"
         v-if="drawerExpanded"
         :title="tr('筛选')"
+        :detent="compact ? 'medium' : undefined"
         @close="optionsOpen = false"
       >
       <div
@@ -2054,7 +2055,7 @@ onBeforeUnmount(() => {
             <span class="group-now small">
               <Icon v-if="group.kind === 'auto'" name="cpu" :size="13" />
               <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
-              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" :fold="compact" />
+              <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
               <span v-else class="group-now-name">{{ isSmartGroup(group) && snap.kernel_running ? tr('尚无使用记录') : group.kind === 'auto' ? tr('连接后显示') : '—' }}</span>
               <span v-if="groupNowDelay(group)" class="group-delay mono" :class="groupNowTone(group)">{{ groupNowDelay(group) }}</span>
               <span v-if="store.activeTest.value?.group === group.name" class="small mono" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
@@ -2329,10 +2330,11 @@ onBeforeUnmount(() => {
 
 <style>
 /* ═══════════════════════════════════════════════════════════════════════════
-   Proxies — system-native layout on the shared tokens (tokens.css / native.css).
-   Groups are inset grouped cards with a one-row header; phones list one node per
-   48px row, desktops use an adaptive card grid or a list. Row heights come from
-   ProxyNodeGrid (NODE_ROW) so windowing and paint always agree.
+   Proxies — Surge / Stash Modern Proxy Dashboard layout on shared tokens
+   (tokens.css / base.css). Groups are elevated cards with a single-row
+   exit-first ChainPath header; phones list one node per 48px row, desktops use
+   an adaptive card grid or list. Row heights come strictly from ProxyNodeGrid
+   (NODE_ROW) so windowing and paint always agree.
    ═══════════════════════════════════════════════════════════════════════════ */
 
 /* ───────────── Page head ───────────── */
@@ -2374,18 +2376,22 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* Offline / direct notices: one inset grouped row with a trailing action. */
+/* Offline / direct notices: elevated Bento notice strip with trailing action. */
 .page.proxies .proxies-connect-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   min-height: 48px;
-  padding: 8px 10px 8px 16px;
-  border: 0;
+  padding: 8px 12px 8px 16px;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-shadow);
+  box-shadow: var(--card-shadow), var(--card-highlight);
+}
+.page.proxies .proxies-connect-bar.direct-bar {
+  border-color: color-mix(in srgb, var(--fair) 30%, var(--card-border));
+  background: color-mix(in srgb, var(--fair-soft) 48%, var(--surface));
 }
 .page.proxies .proxies-connect-text {
   display: flex;
@@ -2417,9 +2423,9 @@ onBeforeUnmount(() => {
   margin: 0 calc(var(--page-pad-x) * -1);
   padding: 8px var(--page-pad-x);
   border: 0;
+  border-bottom: 1px solid var(--separator);
   /* Opaque rather than blurred: a backdrop filter would trap the phone filter sheet. */
   background: color-mix(in srgb, var(--bg) 96%, transparent);
-  box-shadow: 0 0.5px 0 var(--separator);
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 14px;
@@ -2442,7 +2448,7 @@ onBeforeUnmount(() => {
   flex: none;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 7%, transparent);
+  background: var(--sunken);
   color: var(--text-2);
   font-size: 11px;
 }
@@ -2456,7 +2462,7 @@ onBeforeUnmount(() => {
   order: 3;
 }
 
-/* Filter and locate share the search field's tinted fill, 36px square or labelled. */
+/* Filter and locate align visually with the search field on desktop and compact. */
 .page.proxies .proxies-toolbar .filter-drawer-toggle,
 .page.proxies .proxies-toolbar .options-btn,
 .page.proxies .proxies-toolbar .locate-btn {
@@ -2469,28 +2475,44 @@ onBeforeUnmount(() => {
   height: 36px;
   min-height: 36px;
   min-width: 36px;
-  padding: 0 10px;
-  border: 0;
+  padding: 0 11px;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--text) 6.5%, transparent);
-  box-shadow: none;
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
   color: var(--text-2);
   font-size: var(--type-footnote);
-  font-weight: 500;
+  font-weight: 540;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.compact .page.proxies .proxies-toolbar .options-btn,
+.compact .page.proxies .proxies-toolbar .locate-btn {
+  height: 38px;
+  min-height: 38px;
+  min-width: 38px;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  box-shadow: none;
 }
 .page.proxies .proxies-toolbar .options-btn,
 .page.proxies .proxies-toolbar .locate-btn {
   width: 36px;
   padding: 0;
 }
+.compact .page.proxies .proxies-toolbar .options-btn,
+.compact .page.proxies .proxies-toolbar .locate-btn {
+  width: 38px;
+}
 .page.proxies .proxies-toolbar .filter-drawer-toggle:hover:not(:disabled),
 .page.proxies .proxies-toolbar .options-btn:hover:not(:disabled),
 .page.proxies .proxies-toolbar .locate-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--text) 10%, transparent);
+  border-color: var(--border-input);
+  background: var(--surface-2);
   color: var(--text);
 }
 .page.proxies .proxies-toolbar .filter-drawer-toggle.active,
 .page.proxies .proxies-toolbar .options-btn.active {
+  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -2529,7 +2551,7 @@ onBeforeUnmount(() => {
   height: 28px;
 }
 
-/* ───────────── Filter drawer (desktop inline, phone bottom sheet) ───────────── */
+/* ───────────── Filter drawer (desktop inline card, phone bottom sheet) ───────────── */
 .page.proxies .proxy-filter-drawer {
   flex: 1 1 100%;
   order: 4;
@@ -2541,21 +2563,24 @@ onBeforeUnmount(() => {
   max-width: 100%;
   overflow: hidden;
   margin-top: 2px;
-  padding-top: 8px;
-  box-shadow: inset 0 0.5px 0 var(--separator);
+  padding: 10px 12px;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 /* Phone: the same options inside the shared Modal sheet (teleported out of .page.proxies). */
 .proxy-filter-drawer.sheet {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 .proxy-filter-drawer.sheet .proxy-sheet-label,
 .proxy-filter-drawer.sheet .drawer-row-label {
   color: var(--text-3);
   font-size: var(--type-caption);
-  font-weight: 500;
+  font-weight: 600;
 }
 :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-row,
 .page.proxies .proxy-group-nav-row {
@@ -2611,7 +2636,7 @@ onBeforeUnmount(() => {
   padding-right: 2px;
   color: var(--text-3);
   font-size: var(--type-caption);
-  font-weight: 500;
+  font-weight: 560;
   user-select: none;
 }
 .page.proxies .drawer-close-btn {
@@ -2678,7 +2703,7 @@ onBeforeUnmount(() => {
   flex: 1 1 0;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   width: 0;
   min-width: 0;
   max-width: 100%;
@@ -2701,15 +2726,15 @@ onBeforeUnmount(() => {
   gap: 5px;
   height: 28px;
   padding: 0 11px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-2);
   font-size: var(--type-footnote);
-  font-weight: 500;
+  font-weight: 520;
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies .group-pill:hover {
   background: var(--hover);
@@ -2717,8 +2742,9 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group-pill.open {
   background: var(--accent-soft);
+  border-color: var(--accent-border);
   color: var(--accent-ink);
-  font-weight: 600;
+  font-weight: 620;
 }
 .page.proxies .group-pill.focused {
   box-shadow: inset 0 0 0 1.5px var(--accent);
@@ -2733,7 +2759,7 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group-pill-count {
   font-size: 11px;
-  opacity: 0.6;
+  opacity: 0.65;
 }
 
 /* Test progress: a hairline along the bottom of the toolbar or group header. */
@@ -2755,15 +2781,15 @@ onBeforeUnmount(() => {
   transition: width var(--dur-base) var(--ease);
 }
 
-/* ───────────── Group card (inset grouped) ───────────── */
+/* ───────────── Group card (Surge / Stash elevated card) ───────────── */
 .page.proxies .group {
   padding: 0;
   overflow: hidden;
   overflow: clip;
-  border: 0;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--surface);
-  box-shadow: var(--card-shadow);
+  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 .page.proxies .group.located {
   animation: proxy-locate 1.6s var(--ease) both;
@@ -2773,15 +2799,15 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 4px 8px 4px 4px;
+  gap: 3px;
+  padding: 5px 9px 5px 5px;
   background: var(--surface);
 }
 .page.proxies .group.open .group-head {
   position: sticky;
   top: var(--toolbar-h, 0px);
   z-index: 3;
-  box-shadow: 0 0.5px 0 var(--separator);
+  border-bottom: 1px solid var(--separator);
 }
 .compact .page.proxies .group.open .group-head {
   top: calc(var(--safe-top) + var(--toolbar-h, 0px));
@@ -2814,12 +2840,19 @@ onBeforeUnmount(() => {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   overflow: hidden;
-  border-radius: 8px;
+  border-radius: 9px;
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
+  color: var(--text-2);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.page.proxies .group.open .group-head-icon {
+  border-color: var(--accent-border);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 .page.proxies .group-head-icon .group-icon {
   background: transparent;
@@ -2829,7 +2862,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
 }
 .page.proxies .group-name {
@@ -2844,8 +2877,8 @@ onBeforeUnmount(() => {
   overflow: hidden;
   color: var(--text);
   font-size: var(--type-body);
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: 630;
+  letter-spacing: -0.015em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2856,7 +2889,7 @@ onBeforeUnmount(() => {
   font-size: 10.5px;
 }
 .page.proxies .tag.group-kind {
-  background: color-mix(in srgb, var(--text) 7%, transparent);
+  background: var(--sunken);
   color: var(--text-2);
 }
 .page.proxies .group-count,
@@ -2890,38 +2923,23 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* .chain-box is a size container: it needs a real flex basis or it collapses to zero. */
+/* .chain-box is a size container: it needs a real flex basis so @container (max-width: 299px) folds exit-first. */
 .page.proxies .group-now .chain-box {
   flex: 1 1 0;
   min-width: 0;
 }
+.shell:not(.compact) .page.proxies .group-now .chain-box {
+  text-align: right;
+}
 .page.proxies .group-now .chain-exit {
   color: var(--text);
-  font-weight: 500;
+  font-weight: 560;
 }
 /* Phones keep the server name readable: the airport's leading 【TAG】 is dropped. */
 .compact .page.proxies .group-now .chain-exit-prefix {
   display: none;
 }
-@container (max-width: 184px) {
-  .compact .page.proxies .group-now .chain-via,
-  .compact .page.proxies .group-now .chain-more,
-  .compact .page.proxies .group-now .chain-via-sep {
-    display: none;
-  }
-  .compact .page.proxies .group-now .chain-count {
-    display: inline-block;
-    flex: none;
-    padding: 0 4px;
-    border-radius: 4px;
-    background: color-mix(in srgb, var(--text) 7%, transparent);
-    color: var(--text-3);
-    font-size: 10.5px;
-    font-weight: 600;
-    line-height: 16px;
-  }
-}
-/* Desktop: icon · name · current node · latency all on one line. */
+/* Desktop: icon · name · exit-first current node · latency all on one line. */
 .shell:not(.compact) .page.proxies .group-title {
   flex-direction: row;
   align-items: center;
@@ -2929,7 +2947,7 @@ onBeforeUnmount(() => {
 }
 .shell:not(.compact) .page.proxies .group-name {
   flex: 0 1 auto;
-  max-width: 50%;
+  max-width: 46%;
 }
 .shell:not(.compact) .page.proxies .group-now {
   flex: 1 1 auto;
@@ -2942,57 +2960,63 @@ onBeforeUnmount(() => {
   display: none;
 }
 
-/* Latency capsule: one semantic tone for the group summary and every node row. */
+/* Latency capsule: refined tabular-nums semantic pills for group headers and node rows. */
 .page.proxies .group-delay,
 .page.proxies .node .delay {
   display: inline-flex;
   flex: none;
   align-items: center;
   justify-content: center;
-  min-width: 48px;
-  height: 22px;
+  min-width: 50px;
+  height: 23px;
   padding: 0 8px;
-  border: 0;
+  border: 1px solid transparent;
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
+  background: var(--sunken);
   color: var(--text-3);
   font-family: var(--mono);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 640;
   font-variant-numeric: tabular-nums;
   box-shadow: none;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies .group-delay {
   min-width: 0;
-  height: 20px;
-  padding: 0 7px;
+  height: 21px;
+  padding: 0 8px;
   font-size: 11px;
 }
 .page.proxies :is(.group-delay, .node .delay).good {
   background: var(--good-soft);
+  border-color: color-mix(in srgb, var(--good) 20%, transparent);
   color: var(--good-ink);
 }
 .page.proxies :is(.group-delay, .node .delay).fair {
   background: var(--fair-soft);
+  border-color: color-mix(in srgb, var(--fair) 22%, transparent);
   color: var(--fair-ink);
 }
 .page.proxies :is(.group-delay, .node .delay):is(.poor, .fail) {
   background: var(--poor-soft);
+  border-color: color-mix(in srgb, var(--poor) 22%, transparent);
   color: var(--poor-ink);
 }
 .page.proxies .node .delay.untested {
   min-width: 30px;
   width: 30px;
   padding: 0;
+  border-color: transparent;
   background: transparent;
   color: var(--text-3);
 }
 .page.proxies .node button.delay:hover:not(:disabled) {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 40%, transparent);
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
 }
 .page.proxies .node .delay.untested:hover:not(:disabled),
 .page.proxies .node .delay.untested:focus-visible {
   background: var(--hover);
+  border-color: var(--border);
   color: var(--accent-ink);
 }
 .page.proxies .node .delay:disabled {
@@ -3013,10 +3037,10 @@ onBeforeUnmount(() => {
   color: var(--text-3);
 }
 .page.proxies .group-test:not(:disabled) {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 .page.proxies .group-chevron {
-  width: 24px;
+  width: 26px;
   cursor: pointer;
 }
 .page.proxies .group-head .chevron {
@@ -3030,19 +3054,22 @@ onBeforeUnmount(() => {
 .page.proxies .group-unfix {
   flex: none;
   gap: 4px;
-  min-height: 30px;
+  min-height: 28px;
   padding: 0 10px;
+  border: 1px solid var(--border);
   border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--text) 6%, transparent);
+  background: var(--surface-2);
   color: var(--text-2);
   font-size: var(--type-caption);
+  font-weight: 600;
 }
 .page.proxies .group-fastest {
   background: var(--good-soft);
+  border-color: color-mix(in srgb, var(--good) 24%, transparent);
   color: var(--good-ink);
 }
 .compact .page.proxies .group-head {
-  padding: 2px 6px 2px 2px;
+  padding: 3px 6px 3px 3px;
 }
 .compact .page.proxies .group-toggle {
   gap: 10px;
@@ -3052,8 +3079,8 @@ onBeforeUnmount(() => {
 /* ───────────── Nodes ───────────── */
 .page.proxies .nodes {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
-  padding: 10px 12px 12px;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  padding: 12px;
   border: 0;
   background: transparent;
 }
@@ -3080,13 +3107,12 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding: 0 8px 0 12px;
-  border: 0;
-  border-radius: 10px;
+  padding: 0 9px 0 12px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
   background: var(--surface-2);
-  box-shadow: inset 0 0 0 0.5px var(--separator);
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 .page.proxies .node.locked {
   cursor: default;
@@ -3094,11 +3120,13 @@ onBeforeUnmount(() => {
 @media (hover: hover) {
   .page.proxies .node:hover:not(.selected):not(.locked) {
     background: var(--hover);
+    border-color: var(--border);
   }
 }
 .page.proxies .node.selected {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  background: var(--accent-tint);
+  border-color: var(--accent-border);
+  box-shadow: inset 0 0 0 0.5px var(--accent-border);
 }
 .page.proxies .node.located {
   animation: proxy-locate 1.6s var(--ease) both;
@@ -3108,16 +3136,18 @@ onBeforeUnmount(() => {
 }
 .page.proxies .node.switching {
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
+  border-color: var(--accent-border);
 }
 .page.proxies .node.auto-hidden-node {
   opacity: 0.6;
-  box-shadow: inset 0 0 0 1px var(--separator);
+  border-color: var(--separator);
 }
 
-/* List rows (phones, desktop 列表): flush rows with an inset hairline, like UITableView. */
+/* List rows (phones, desktop 列表): flush rows with an inset hairline. */
 .page.proxies .nodes.list .node,
 .compact .page.proxies .nodes:not(.dense) .node {
   padding: 0 12px 0 16px;
+  border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
@@ -3134,7 +3164,7 @@ onBeforeUnmount(() => {
 }
 .page.proxies .nodes.list .node.selected,
 .compact .page.proxies .nodes:not(.dense) .node.selected {
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  background: var(--accent-tint);
   box-shadow: none;
 }
 .compact .page.proxies .nodes:not(.dense) .node:active:not(.locked) {
@@ -3375,7 +3405,8 @@ onBeforeUnmount(() => {
   gap: 8px;
   margin: 0;
   padding: 10px 12px;
-  border-radius: 10px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-control);
   background: var(--surface-2);
   color: var(--text-3);
   font-size: var(--type-caption);
