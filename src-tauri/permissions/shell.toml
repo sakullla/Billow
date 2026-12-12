@@ -52,3 +52,13 @@ commands.allow = ["set_wifi_scene_settings"]
 identifier = "allow-request-wifi-scene-permission"
 description = "Enables the request_wifi_scene_permission command without any pre-configured scope."
 commands.allow = ["request_wifi_scene_permission"]
+
+[[permission]]
+identifier = "allow-set-exit-ip-details"
+description = "Enables the set_exit_ip_details command without any pre-configured scope."
+commands.allow = ["set_exit_ip_details"]
+
+[[permission]]
+identifier = "allow-set-insecure-node-marks"
+description = "Enables the set_insecure_node_marks command without any pre-configured scope."
+commands.allow = ["set_insecure_node_marks"]

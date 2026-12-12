@@ -252,3 +252,43 @@ commands.allow = ["delete_snapshot"]
 identifier = "allow-clear-snapshots"
 description = "Enables the clear_snapshots command without any pre-configured scope."
 commands.allow = ["clear_snapshots"]
+
+[[permission]]
+identifier = "allow-service-probe"
+description = "Enables the service_probe command without any pre-configured scope."
+commands.allow = ["service_probe"]
+
+[[permission]]
+identifier = "allow-cancel-service-probe"
+description = "Enables the cancel_service_probe command without any pre-configured scope."
+commands.allow = ["cancel_service_probe"]
+
+[[permission]]
+identifier = "allow-leak-test"
+description = "Enables the leak_test command without any pre-configured scope."
+commands.allow = ["leak_test"]
+
+[[permission]]
+identifier = "allow-kill-switch-status"
+description = "Enables the kill_switch_status command without any pre-configured scope."
+commands.allow = ["kill_switch_status"]
+
+[[permission]]
+identifier = "allow-set-kill-switch"
+description = "Enables the set_kill_switch command without any pre-configured scope."
+commands.allow = ["set_kill_switch"]
+
+[[permission]]
+identifier = "allow-restore-network"
+description = "Enables the restore_network command without any pre-configured scope."
+commands.allow = ["restore_network"]
+
+[[permission]]
+identifier = "allow-set-profile-auto-options"
+description = "Enables the set_profile_auto_options command without any pre-configured scope."
+commands.allow = ["set_profile_auto_options"]
+
+[[permission]]
+identifier = "allow-restore-auto-hidden"
+description = "Enables the restore_auto_hidden command without any pre-configured scope."
+commands.allow = ["restore_auto_hidden"]

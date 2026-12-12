@@ -194,6 +194,15 @@ pub trait TunGrant: Send {
     /// Authorize this binary. macOS grants setuid root, so the path must be the
     /// binary the selected engine actually launches.
     fn set_kernel_path(&mut self, _path: Option<std::path::PathBuf>) {}
+    /// Kill Switch (R5): the kernel died while TUN was on. `true` means the
+    /// platform keeps blocking traffic (Windows WFP armed, Linux policy rules
+    /// left in place); `false` falls back to releasing the takeover.
+    fn hold_kill_switch(&mut self) -> bool {
+        false
+    }
+    /// Lift a block left behind by a crashed kernel (恢复网络 / disconnect /
+    /// switch off). Must not fail loudly: the caller is already releasing.
+    fn release_kill_switch(&mut self) {}
 }
 
 /// Android VPN. `authorize` asks the system. `establish` starts the service and returns the TUN fd.
@@ -201,6 +210,13 @@ pub trait VpnGrant: Send {
     fn authorize(&mut self) -> Result<bool, String>;
     fn establish(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String>;
     fn close(&mut self) -> Result<(), String>;
+    /// Kill Switch (R5): keep the VPN fd open while the kernel is down.
+    /// `false` means nothing is held and the caller closes as before.
+    fn hold_kill_switch(&mut self) -> bool {
+        false
+    }
+    /// A restarted kernel adopted the held tunnel.
+    fn resume_kill_switch(&mut self) {}
 }
 
 /// Which apps the Android VPN carries. `only` lists the apps that use the VPN
@@ -803,15 +819,17 @@ pub struct HostTun {
     evidence: fn() -> TunEvidence,
     enabled: bool,
     kernel_path: Option<PathBuf>,
+    /// Device Kill Switch policy (R5): `Some(allow_lan)` while it is on.
+    kill_switch: Option<bool>,
+    /// Wintun adapter name handed to the Windows service.
+    tun_device: Option<String>,
+    /// The platform currently blocks outside the tunnel.
+    kill_switch_armed: bool,
 }
 
 impl HostTun {
     pub fn host() -> Self {
-        Self {
-            evidence: live_tun_evidence,
-            enabled: false,
-            kernel_path: None,
-        }
+        Self::with_evidence(live_tun_evidence)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -820,11 +838,105 @@ impl HostTun {
             evidence,
             enabled: false,
             kernel_path: None,
+            kill_switch: None,
+            tun_device: None,
+            kill_switch_armed: false,
         }
     }
 
     pub fn set_kernel_path(&mut self, path: Option<PathBuf>) {
         self.kernel_path = path;
+    }
+
+    /// Mirror the device Kill Switch setting (R5). Turning it off while the
+    /// Windows block is armed lifts it at once; on Linux the kernel removes its
+    /// own rules when the settings reload restarts it without `kill-switch`.
+    pub fn set_kill_switch(&mut self, enabled: bool, allow_lan: bool, device: Option<String>) {
+        let changed = self.kill_switch != enabled.then_some(allow_lan);
+        self.kill_switch = enabled.then_some(allow_lan);
+        self.tun_device = device.filter(|name| !name.trim().is_empty());
+        if !enabled && self.kill_switch_armed {
+            self.disarm();
+        } else if changed && enabled && self.enabled {
+            self.arm();
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn kill_switch_armed(&self) -> bool {
+        self.kill_switch_armed
+    }
+
+    fn arm(&mut self) {
+        let Some(allow_lan) = self.kill_switch else { return };
+        self.kill_switch_armed = arm_platform_kill_switch(self.kernel_path.as_deref(), allow_lan, self.tun_device.as_deref());
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.kill_switch_armed {
+            let _ = crate::win_service::kill_switch_disarm();
+        }
+        self.kill_switch_armed = false;
+    }
+}
+
+/// Whether TUN with the Kill Switch on keeps blocking after a kernel crash.
+/// Windows asks the background service for its WFP block; Linux relies on the
+/// Billow Rust kernel's policy rules (`tun.kill-switch`), which a hard crash
+/// leaves behind. Everything else does not block.
+fn arm_platform_kill_switch(kernel: Option<&Path>, allow_lan: bool, device: Option<&str>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = kernel;
+        return crate::win_service::kill_switch_arm(allow_lan, device).is_ok();
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        let _ = (allow_lan, device);
+        return kernel.is_some_and(is_rust_kernel_binary);
+    }
+    #[cfg(not(any(target_os = "windows", all(target_os = "linux", not(target_os = "android")))))]
+    {
+        let _ = (kernel, allow_lan, device);
+        false
+    }
+}
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn is_rust_kernel_binary(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("billow-kernel"))
+}
+
+/// `billow-kernel cleanup-kill-switch` (R5): removes Kill Switch rules a
+/// crashed Linux kernel left behind. Idempotent; run only while no kernel runs.
+#[cfg_attr(not(all(target_os = "linux", not(target_os = "android"))), allow(dead_code))]
+pub fn cleanup_linux_kill_switch(kernel: &Path) -> Result<(), String> {
+    if !cfg!(all(target_os = "linux", not(target_os = "android"))) || !is_rust_kernel_binary(kernel) || !kernel.is_file() {
+        return Ok(());
+    }
+    let mut child = std::process::Command::new(kernel)
+        .arg("cleanup-kill-switch")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => return Err(format!("cleanup-kill-switch: {status}")),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("cleanup-kill-switch timed out".to_string());
+            }
+            Err(error) => return Err(error.to_string()),
+        }
     }
 }
 
@@ -926,11 +1038,28 @@ impl TunGrant for HostTun {
 
     fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
         self.enabled = enabled;
+        if enabled {
+            self.arm();
+        } else {
+            self.disarm();
+        }
         Ok(())
     }
 
     fn set_kernel_path(&mut self, path: Option<std::path::PathBuf>) {
         self.kernel_path = path;
+    }
+
+    fn hold_kill_switch(&mut self) -> bool {
+        self.kill_switch.is_some() && self.kill_switch_armed
+    }
+
+    fn release_kill_switch(&mut self) {
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        if let Some(kernel) = self.kernel_path.as_deref() {
+            let _ = cleanup_linux_kill_switch(kernel);
+        }
+        self.disarm();
     }
 }
 
@@ -1464,6 +1593,15 @@ pub trait VpnBridge: Send {
     fn prepare(&mut self) -> Result<bool, String>;
     fn start(&mut self, filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String>;
     fn stop(&mut self) -> Result<(), String>;
+    /// `BillowVpnBridge.setKillSwitch` (R5). Kotlin keeps the flag in memory,
+    /// so Rust pushes it after every process start and on every change.
+    fn set_kill_switch(&mut self, _enabled: bool) {}
+    /// `BillowVpnBridge.hold`: keep the tunnel fd while the kernel is down.
+    fn hold(&mut self) -> bool {
+        false
+    }
+    /// `BillowVpnBridge.resume`: a restarted kernel adopted the held fd.
+    fn resume(&mut self) {}
 }
 
 impl HostVpn {
@@ -1487,6 +1625,12 @@ impl HostVpn {
     pub fn last_excluded(&self) -> &[String] {
         &self.last_excluded
     }
+
+    /// Mirror the device Kill Switch setting into the VPN service (R5).
+    pub fn set_kill_switch(&mut self, enabled: bool) {
+        self.calls.push(format!("kill_switch:{enabled}"));
+        self.bridge.set_kill_switch(enabled);
+    }
 }
 
 impl VpnGrant for HostVpn {
@@ -1509,6 +1653,16 @@ impl VpnGrant for HostVpn {
     fn close(&mut self) -> Result<(), String> {
         self.fd = None;
         self.bridge.stop()
+    }
+
+    fn hold_kill_switch(&mut self) -> bool {
+        self.calls.push("hold".to_string());
+        self.bridge.hold()
+    }
+
+    fn resume_kill_switch(&mut self) {
+        self.calls.push("resume".to_string());
+        self.bridge.resume();
     }
 }
 
@@ -1586,6 +1740,67 @@ impl VpnBridge for OsVpnBridge {
         }
         Ok(())
     }
+
+    fn set_kill_switch(&mut self, enabled: bool) {
+        #[cfg(target_os = "android")]
+        android_bridge_call("setKillSwitch", "(Landroid/content/Context;Z)V", Some(enabled));
+        #[cfg(not(target_os = "android"))]
+        let _ = enabled;
+    }
+
+    fn hold(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            return android_bridge_call("hold", "(Landroid/content/Context;)Z", None).unwrap_or(false);
+        }
+        #[cfg(not(target_os = "android"))]
+        false
+    }
+
+    fn resume(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            let _ = android_bridge_resume();
+        }
+    }
+}
+
+/// `BillowVpnBridge.setKillSwitch(Context, Z)V` / `hold(Context)Z` (R5). Never
+/// called while `VPN_FD_TRANSFER` is locked: Kotlin may stop the service, which
+/// reports `nativeTunClosed` back into that lock.
+#[cfg(target_os = "android")]
+fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Option<bool> {
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
+    let bridge = vpn_bridge_class(&mut env, &context).ok()?;
+    let mut args = vec![jni::objects::JValue::Object(&context)];
+    if let Some(flag) = flag {
+        args.push(jni::objects::JValue::Bool(u8::from(flag)));
+    }
+    let result = env.call_static_method(bridge, method, signature, &args);
+    match result {
+        Ok(value) => Some(value.z().unwrap_or(false)),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn android_bridge_resume() -> Option<()> {
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
+    let bridge = vpn_bridge_class(&mut env, &context).ok()?;
+    if env.call_static_method(bridge, "resume", "()V", &[]).is_err() {
+        let _ = env.exception_clear();
+        return None;
+    }
+    Some(())
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -2054,6 +2269,12 @@ pub struct AndroidStatus {
     pub language: &'static str,
     /// Why a connection attempt failed; the notification explains it (R41).
     pub reason: Option<String>,
+    /// Current exit node, same source as the home hero card (R8).
+    pub node: Option<String>,
+    /// Cached delay of that node; never measured for the widget (R8).
+    pub delay_ms: Option<u64>,
+    /// `rule` / `global` / `direct` (R8).
+    pub mode: Option<String>,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -2080,6 +2301,9 @@ impl AndroidStatus {
             } else {
                 None
             },
+            node: if moving { link.node.clone() } else { None },
+            delay_ms: if moving { link.delay_ms } else { None },
+            mode: link.mode.clone(),
         }
     }
 }
@@ -2187,7 +2411,8 @@ pub fn android_has_consent() -> bool {
     false
 }
 
-/// `BillowStatus.publish(context, state, profile, up, down, language, reason)`.
+/// `BillowStatus.publish(context, state, profile, up, down, language, reason,
+/// node, delay_ms, mode)`; a negative delay means unknown (R8).
 #[cfg(target_os = "android")]
 fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
     let ctx = ndk_context::android_context();
@@ -2208,12 +2433,14 @@ fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
         let profile = env.new_string(status.profile.as_deref().unwrap_or_default())?;
         let language = env.new_string(status.language)?;
         let reason = env.new_string(status.reason.as_deref().unwrap_or_default())?;
+        let node = env.new_string(status.node.as_deref().unwrap_or_default())?;
+        let mode = env.new_string(status.mode.as_deref().unwrap_or_default())?;
         // Kotlin renders the negative sentinel as a missing reading.
         let rate = |value: Option<u64>| value.map_or(-1, |bytes| i64::try_from(bytes).unwrap_or(i64::MAX));
         env.call_static_method(
             status_class,
             "publish",
-            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;)V",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V",
             &[
                 jni::objects::JValue::Object(&context),
                 jni::objects::JValue::Object(&state),
@@ -2222,6 +2449,9 @@ fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
                 jni::objects::JValue::Long(rate(status.download)),
                 jni::objects::JValue::Object(&language),
                 jni::objects::JValue::Object(&reason),
+                jni::objects::JValue::Object(&node),
+                jni::objects::JValue::Long(rate(status.delay_ms)),
+                jni::objects::JValue::Object(&mode),
             ],
         )?;
         Ok(Ok(()))
@@ -2230,6 +2460,44 @@ fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
         let _ = env.exception_clear();
         error.to_string()
     })?
+}
+
+// ---------------------------------------------------------------------------
+// Kill Switch capability (R5, R10)
+// ---------------------------------------------------------------------------
+
+/// Where Billow runs, as far as the Kill Switch is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillSwitchHost {
+    Android,
+    Ios,
+    /// macOS through the Packet Tunnel extension (`includeAllNetworks`).
+    MacPacketTunnel,
+    /// macOS through the setuid kernel: no system-level block exists.
+    MacSetuid,
+    Windows { service_ready: bool },
+    Linux { rust_engine: bool },
+    Other,
+}
+
+/// `Ok(())` when the Kill Switch can be offered; otherwise a stable reason
+/// code the settings page explains (R10: degrade, never fake it).
+pub fn kill_switch_support(host: KillSwitchHost) -> Result<(), &'static str> {
+    match host {
+        KillSwitchHost::Android | KillSwitchHost::Ios | KillSwitchHost::MacPacketTunnel => Ok(()),
+        KillSwitchHost::Windows { service_ready: true } => Ok(()),
+        KillSwitchHost::Windows { service_ready: false } => Err("service_required"),
+        KillSwitchHost::Linux { rust_engine: true } => Ok(()),
+        KillSwitchHost::Linux { rust_engine: false } => Err("mihomo_linux"),
+        KillSwitchHost::MacSetuid => Err("macos_setuid"),
+        KillSwitchHost::Other => Err("platform"),
+    }
+}
+
+/// Desktop hosts only block while TUN carries the traffic; system-proxy mode
+/// cannot stop apps that ignore the proxy.
+pub fn kill_switch_needs_tun(host: KillSwitchHost) -> bool {
+    matches!(host, KillSwitchHost::Windows { .. } | KillSwitchHost::Linux { .. } | KillSwitchHost::MacSetuid)
 }
 
 /// Real HTTP/HTTPS/PAC system proxy. Unit tests use [`MemoryProxy`] instead.
@@ -5249,6 +5517,7 @@ mod tests {
             download: Some(3400),
             failure: Some("旧的失败原因".to_string()),
             failure_hint: None,
+            ..LinkStatus::default()
         };
         let connecting = publisher
             .changed(AndroidStatus::of(&running, true, crate::i18n::Locale::ZhCn))
@@ -5287,6 +5556,7 @@ mod tests {
             download: Some(6800),
             failure: Some(VPN_DENIED.to_string()),
             failure_hint: None,
+            ..LinkStatus::default()
         };
         let failure = publisher
             .changed(AndroidStatus::of(&failed, false, crate::i18n::Locale::En))
@@ -5625,5 +5895,121 @@ mod tests {
         if status.supported {
             assert!(status.sudo_command.as_deref().is_some_and(|c| c.contains("setcap")));
         }
+    }
+
+
+    #[test]
+    fn kill_switch_support_degrades_with_a_reason_instead_of_faking_it() {
+        assert_eq!(kill_switch_support(KillSwitchHost::Android), Ok(()));
+        assert_eq!(kill_switch_support(KillSwitchHost::Ios), Ok(()));
+        assert_eq!(kill_switch_support(KillSwitchHost::MacPacketTunnel), Ok(()));
+        assert_eq!(kill_switch_support(KillSwitchHost::Windows { service_ready: true }), Ok(()));
+        assert_eq!(kill_switch_support(KillSwitchHost::Windows { service_ready: false }), Err("service_required"));
+        assert_eq!(kill_switch_support(KillSwitchHost::Linux { rust_engine: true }), Ok(()));
+        assert_eq!(kill_switch_support(KillSwitchHost::Linux { rust_engine: false }), Err("mihomo_linux"));
+        assert_eq!(kill_switch_support(KillSwitchHost::MacSetuid), Err("macos_setuid"));
+        assert_eq!(kill_switch_support(KillSwitchHost::Other), Err("platform"));
+        assert!(kill_switch_needs_tun(KillSwitchHost::Windows { service_ready: true }));
+        assert!(kill_switch_needs_tun(KillSwitchHost::Linux { rust_engine: true }));
+        assert!(!kill_switch_needs_tun(KillSwitchHost::Android));
+        assert!(!kill_switch_needs_tun(KillSwitchHost::MacPacketTunnel));
+    }
+
+    #[test]
+    fn linux_cleanup_only_targets_the_billow_rust_kernel() {
+        assert!(is_rust_kernel_binary(Path::new("/opt/billow/runtime/billow-kernel")));
+        assert!(is_rust_kernel_binary(Path::new("billow-kernel.exe")));
+        assert!(!is_rust_kernel_binary(Path::new("/opt/billow/mihomo")));
+        // A Mihomo binary or a missing file is a no-op success.
+        assert_eq!(cleanup_linux_kill_switch(Path::new("/nonexistent/billow-kernel")), Ok(()));
+        assert_eq!(cleanup_linux_kill_switch(Path::new("/nonexistent/mihomo")), Ok(()));
+    }
+
+    #[test]
+    fn host_tun_holds_only_when_the_switch_is_on_and_the_platform_armed() {
+        let mut tun = HostTun::with_evidence(|| TunEvidence { linux_node: true, utun: true, windows: true });
+        assert!(!tun.hold_kill_switch());
+        tun.set_kill_switch(true, false, Some("Meta".into()));
+        tun.set_enabled(true).unwrap();
+        // Only Windows (service) and Linux (Rust kernel) arm; elsewhere nothing holds.
+        let armed = tun.kill_switch_armed();
+        assert_eq!(tun.hold_kill_switch(), armed);
+        if !cfg!(any(target_os = "windows", target_os = "linux")) {
+            assert!(!armed);
+        }
+        tun.set_enabled(false).unwrap();
+        assert!(!tun.kill_switch_armed() && !tun.hold_kill_switch());
+        tun.set_kill_switch(false, false, None);
+        tun.release_kill_switch();
+        assert!(!tun.hold_kill_switch());
+    }
+
+    #[test]
+    fn host_vpn_forwards_kill_switch_hold_resume_and_flag_to_the_bridge() {
+        #[derive(Default)]
+        struct Shared {
+            flag: Option<bool>,
+            holds: usize,
+            resumes: usize,
+        }
+        struct HoldBridge(std::sync::Arc<Mutex<Shared>>);
+        impl VpnBridge for HoldBridge {
+            fn prepare(&mut self) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn start(&mut self, _filter: &AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
+                Ok(3)
+            }
+            fn stop(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn set_kill_switch(&mut self, enabled: bool) {
+                self.0.lock().unwrap().flag = Some(enabled);
+            }
+            fn hold(&mut self) -> bool {
+                let mut shared = self.0.lock().unwrap();
+                shared.holds += 1;
+                shared.flag == Some(true)
+            }
+            fn resume(&mut self) {
+                self.0.lock().unwrap().resumes += 1;
+            }
+        }
+        let shared = std::sync::Arc::new(Mutex::new(Shared::default()));
+        let mut vpn = HostVpn::new(Box::new(HoldBridge(std::sync::Arc::clone(&shared))));
+        assert!(!vpn.hold_kill_switch(), "Kotlin defaults to off");
+        vpn.set_kill_switch(true);
+        assert!(vpn.hold_kill_switch());
+        vpn.resume_kill_switch();
+        let shared = shared.lock().unwrap();
+        assert_eq!((shared.flag, shared.holds, shared.resumes), (Some(true), 2, 1));
+        assert!(vpn.calls().iter().any(|call| call == "kill_switch:true"));
+        // The default bridge holds nothing, so Rust closes as before.
+        let mut plain = HostVpn::new(Box::new(RecordingVpn::granted()));
+        assert!(!plain.hold_kill_switch());
+    }
+
+    #[test]
+    fn android_status_publishes_node_delay_and_mode_only_while_connected() {
+        let mut publisher = StatusPublisher::default();
+        let link = LinkStatus {
+            connected: true,
+            profile: Some("p".into()),
+            node: Some("HK 01".into()),
+            delay_ms: Some(120),
+            mode: Some("rule".into()),
+            ..LinkStatus::default()
+        };
+        let connected = publisher.changed(AndroidStatus::of(&link, false, crate::i18n::Locale::En)).unwrap();
+        assert_eq!(connected.node.as_deref(), Some("HK 01"));
+        assert_eq!(connected.delay_ms, Some(120));
+        assert_eq!(connected.mode.as_deref(), Some("rule"));
+        // The mode button state alone is a change the widget renders.
+        let global = LinkStatus { mode: Some("global".into()), ..link.clone() };
+        assert!(publisher.changed(AndroidStatus::of(&global, false, crate::i18n::Locale::En)).is_some());
+        let idle = LinkStatus { connected: false, ..link };
+        let idle = AndroidStatus::of(&idle, false, crate::i18n::Locale::En);
+        assert!(idle.node.is_none() && idle.delay_ms.is_none());
+        assert_eq!(idle.mode.as_deref(), Some("rule"), "the mode buttons still show the mode");
     }
 }

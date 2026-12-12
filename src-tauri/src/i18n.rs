@@ -191,6 +191,12 @@ pub enum Key {
     AndroidVpnServiceDestroyed,
     AndroidControllerUnresponsive,
     KernelRecovered,
+    KillSwitchBlocking,
+    KillSwitchRestored,
+    KillSwitchUnsupported,
+    DiagnosticsNotConnected,
+    NodeProbeUnavailable,
+    NodeProbeBusy,
     KernelCrashedSuffix,
     KernelCrashDetail,
     NodeSwitchPartial,
@@ -441,6 +447,30 @@ impl Key {
             Self::KernelRecovered => (
                 "内核异常退出（{status}），已自动恢复运行",
                 Some("The kernel exited unexpectedly ({status}) and was restarted automatically"),
+            ),
+            Self::KillSwitchBlocking => (
+                "Kill Switch 正在阻断网络：{base}",
+                Some("Kill Switch is blocking the network: {base}"),
+            ),
+            Self::KillSwitchRestored => (
+                "已撤销 Kill Switch 阻断，网络已恢复",
+                Some("The Kill Switch block was lifted and the network is restored"),
+            ),
+            Self::KillSwitchUnsupported => (
+                "当前平台不支持 Kill Switch：{reason}",
+                Some("Kill Switch is not available here: {reason}"),
+            ),
+            Self::DiagnosticsNotConnected => (
+                "还没有连接，连接后才能检测",
+                Some("Not connected yet; connect before running the check"),
+            ),
+            Self::NodeProbeUnavailable => (
+                "按节点检测不可用：请先在设置中开启「允许按节点检测」并重新连接",
+                Some("Per-node checks are unavailable: turn on per-node checks in Settings and reconnect"),
+            ),
+            Self::NodeProbeBusy => (
+                "已有检测正在进行",
+                Some("Another check is already running"),
             ),
             Self::NodeSwitchPartial => (
                 "节点已切换，但{reason}",
@@ -703,6 +733,12 @@ mod tests {
             Key::AndroidVpnServiceDestroyed,
             Key::AndroidControllerUnresponsive,
             Key::KernelRecovered,
+            Key::KillSwitchBlocking,
+            Key::KillSwitchRestored,
+            Key::KillSwitchUnsupported,
+            Key::DiagnosticsNotConnected,
+            Key::NodeProbeUnavailable,
+            Key::NodeProbeBusy,
             Key::KernelCrashedSuffix,
             Key::KernelCrashDetail,
             Key::NodeSwitchPartial,

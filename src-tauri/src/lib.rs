@@ -18,7 +18,7 @@ mod nodes;
 mod override_engine;
 mod override_library;
 mod packed;
-#[allow(dead_code)] mod probe;
+mod probe;
 mod profile;
 mod secret_store;
 mod shell;
@@ -28,7 +28,7 @@ mod sync;
 mod takeover;
 mod tray;
 mod traffic_history;
-#[allow(dead_code)] mod traffic_insights;
+mod traffic_insights;
 mod resources;
 mod visual_rules;
 mod wifi_scene;
@@ -601,16 +601,28 @@ fn prepare_profiles(app: &tauri::App) {
     runtime.set_engine(book.engine());
     let mut proxy = takeover::host_proxy();
     book.release_lingering_proxy(&mut proxy);
+    if let Some(store) = app.try_state::<Store>() {
+        book.set_insecure_marks(lock(&store.state).insecure_node_marks);
+    }
+    // No kernel runs yet: lift Kill Switch rules a crashed Linux kernel left
+    // behind (R5). Windows blocks vanish with the dynamic WFP session and
+    // Apple's with the tunnel.
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    if let Some(kernel) = rust_kernel_path(app.handle()) {
+        let _ = takeover::cleanup_linux_kill_switch(&kernel);
+    }
     let mut installed = takeover::HostInstalledApps;
     book.refresh_installed(&mut installed);
     let vpn = takeover::host_vpn();
-    app.manage(ProfileStore::new(ProfileSession {
+    let mut session = ProfileSession {
         book,
         runtime,
         proxy,
         tun: takeover::host_tun(),
         vpn,
-    }));
+    };
+    sync_platform_kill_switch(&mut session);
+    app.manage(ProfileStore::new(session));
     bind_install_links(app.handle());
 }
 
@@ -642,8 +654,13 @@ fn prepare_traffic_history(app: &tauri::App) {
                 .join("traffic-history.json")
         }
     };
+    let insights = {
+        let store = app.state::<Store>();
+        lock(&store.state).traffic_insights
+    };
     let mut history = traffic_history::TrafficHistory::new(path);
     history.set_enabled(enabled);
+    history.set_insights_enabled(insights);
     if enabled {
         history.prune(&traffic_history::today());
         history.save_if_dirty();
@@ -1996,14 +2013,42 @@ fn set_connection_query(app: AppHandle, query: String) -> ProfileSnapshot {
 
 #[tauri::command(async)]
 fn set_outbound_mode(app: AppHandle, mode: String) -> ProfileSnapshot {
-    note_wifi_scene_manual_override(&app);
-    let snapshot = with_session(&app, |session| {
+    apply_outbound_mode(&app, &mode)
+}
+
+/// The mode switch shared by the command and the Android widget (R8).
+fn apply_outbound_mode(app: &AppHandle, mode: &str) -> ProfileSnapshot {
+    note_wifi_scene_manual_override(app);
+    let snapshot = with_session(app, |session| {
         let ProfileSession { book, runtime, .. } = session;
-        book.set_outbound_mode(&mode, runtime)
+        book.set_outbound_mode(mode, runtime)
     });
     sync_ios_shortcuts_index(&snapshot);
-    notify_sync_local_change(&app);
+    notify_sync_local_change(app);
     snapshot
+}
+
+/// Widget mode buttons (R8): 0 = switched, 2 = not ready. A disconnected
+/// Billow answers 2 and never starts the kernel for this.
+fn android_mode_ready(mode: &str, connected: bool) -> i32 {
+    if !matches!(mode, "rule" | "global" | "direct") || !connected {
+        2
+    } else {
+        0
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn android_set_mode(app: &AppHandle, mode: &str) -> i32 {
+    let ready = with_profile(app, |session| session.book.is_connected() && session.runtime.running());
+    if android_mode_ready(mode, ready) != 0 {
+        return 2;
+    }
+    let snapshot = apply_outbound_mode(app, mode);
+    publish_android(app);
+    refresh_tray(app, &snapshot);
+    let _ = app.emit("profile-changed", snapshot);
+    0
 }
 
 #[tauri::command(async)]
@@ -2458,6 +2503,7 @@ fn refresh_one(app: &AppHandle, client: &HttpSubscriptionClient, id: &str) {
             book.reconcile_system_proxy(proxy);
         }
     });
+    auto_test_after_refresh(app, id);
 }
 
 #[tauri::command]
@@ -2565,7 +2611,380 @@ fn exit_ip(app: AppHandle) -> Result<diagnostics::ExitIp, String> {
         return Err(i18n::tr(i18n::Key::ExitIpNotConnected).to_string());
     };
     let proxy = format!("http://127.0.0.1:{port}");
-    diagnostics::query_exit_ip(&proxy, std::time::Duration::from_secs(8))
+    let details = {
+        let store = app.state::<Store>();
+        let enabled = lock(&store.state).exit_ip_details;
+        enabled
+    };
+    query_exit_ip_with_details(&proxy, details)
+}
+
+/// The basic lookup, plus the ipapi.is purity details through the same proxy
+/// only while the details preference is on (R3). A failed details request
+/// leaves the extra fields empty and never turns the lookup into an error.
+fn query_exit_ip_with_details(proxy: &str, details: bool) -> Result<diagnostics::ExitIp, String> {
+    let mut exit = diagnostics::query_exit_ip(proxy, std::time::Duration::from_secs(8))?;
+    if details {
+        let extra = diagnostics::query_exit_ip_details(proxy, std::time::Duration::from_millis(2500));
+        diagnostics::apply_exit_ip_details(&mut exit, extra);
+    }
+    Ok(exit)
+}
+
+// ---------------------------------------------------------------------------
+// Network checks (R1, R2): service availability and leak tests. Every check
+// runs on a worker thread without the profile lock, never starts the kernel
+// and never changes a setting or a group selection.
+// ---------------------------------------------------------------------------
+
+/// Cancel flag of the running service / leak check.
+static PROBE_CANCEL: Mutex<Option<std::sync::Arc<AtomicBool>>> = Mutex::new(None);
+/// One per-node check at a time: it drives the shared `BILLOW-PROBE` group.
+static NODE_PROBE_LOCK: Mutex<()> = Mutex::new(());
+
+fn begin_probe() -> std::sync::Arc<AtomicBool> {
+    let flag = std::sync::Arc::new(AtomicBool::new(false));
+    let mut slot = PROBE_CANCEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = slot.replace(std::sync::Arc::clone(&flag)) {
+        previous.store(true, Ordering::SeqCst);
+    }
+    flag
+}
+
+fn end_probe(flag: &std::sync::Arc<AtomicBool>) {
+    let mut slot = PROBE_CANCEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|current| std::sync::Arc::ptr_eq(current, flag)) {
+        *slot = None;
+    }
+}
+
+/// Check one node through the hidden probe listener: point `BILLOW-PROBE` at
+/// `node`, then run the catalogue through the probe port. Only the hidden
+/// group is ever written, so the user's selections stay untouched (R1).
+fn node_service_probe(
+    endpoint: &nodes::ControllerEndpoint,
+    probe_port: u16,
+    node: &str,
+    services: &[probe::ServiceProbe],
+    cancel: &AtomicBool,
+) -> Result<Vec<probe::ServiceProbeResult>, String> {
+    node_service_probe_with(&NODE_PROBE_LOCK, endpoint, probe_port, node, services, cancel)
+}
+
+fn node_service_probe_with(
+    lock: &Mutex<()>,
+    endpoint: &nodes::ControllerEndpoint,
+    probe_port: u16,
+    node: &str,
+    services: &[probe::ServiceProbe],
+    cancel: &AtomicBool,
+) -> Result<Vec<probe::ServiceProbeResult>, String> {
+    let _guard = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(i18n::tr(i18n::Key::NodeProbeBusy).to_string()),
+    };
+    nodes::put_selection(endpoint, nodes::PROBE_GROUP, node)?;
+    probe::run_service_probe(&format!("http://127.0.0.1:{probe_port}"), services, cancel)
+}
+
+fn service_probe_inner(
+    app: &AppHandle,
+    node: Option<String>,
+    services: Option<Vec<String>>,
+) -> Result<Vec<probe::ServiceProbeResult>, String> {
+    let services = probe::services_by_ids(&services.unwrap_or_default());
+    let target = with_profile(app, |session| {
+        if !session.book.is_connected() {
+            return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
+        }
+        match &node {
+            None => session
+                .book
+                .connected_mixed_port()
+                .map(|port| (None, port))
+                .ok_or_else(|| i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string()),
+            Some(_) => {
+                let endpoint = ProfileBook::controller_of(&mut session.runtime);
+                match (endpoint, session.book.node_probe_port()) {
+                    (Some(endpoint), Some(port)) => Ok((Some(endpoint), port)),
+                    _ => Err(i18n::tr(i18n::Key::NodeProbeUnavailable).to_string()),
+                }
+            }
+        }
+    })?;
+    let cancel = begin_probe();
+    let result = match (target, node.as_deref()) {
+        ((Some(endpoint), port), Some(node)) => node_service_probe(&endpoint, port, node, &services, &cancel),
+        ((_, port), _) => probe::run_service_probe(&format!("http://127.0.0.1:{port}"), &services, &cancel),
+    };
+    end_probe(&cancel);
+    result
+}
+
+/// Service availability (R1): through the current exit, or through one node
+/// when `node` is given and per-node checks are on. A group check is the
+/// frontend calling this node by node, so it can be cancelled in between.
+#[tauri::command]
+async fn service_probe(
+    app: AppHandle,
+    node: Option<String>,
+    services: Option<Vec<String>>,
+) -> Result<Vec<probe::ServiceProbeResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || service_probe_inner(&app, node, services))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_service_probe() -> bool {
+    let slot = PROBE_CANCEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match slot.as_ref() {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+/// DNS / IPv6 / WebRTC leak test (R2). `webrtc_candidates` are the STUN
+/// addresses the WebView gathered (`None` without `RTCPeerConnection`).
+#[tauri::command]
+async fn leak_test(app: AppHandle, webrtc_candidates: Option<Vec<String>>) -> Result<probe::LeakReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (port, platform, dns_hijacked) = with_profile(&app, |session| {
+            let book = &session.book;
+            (book.connected_mixed_port(), book.leak_platform(), book.dns_hijacked())
+        });
+        let Some(port) = port else {
+            return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
+        };
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let cancel = begin_probe();
+        let exit = match platform {
+            probe::LeakPlatform::Measurable => query_exit_ip_with_details(&proxy_url, true)
+                .map(|exit| probe::ExitSide::from_exit_ip(&exit))
+                .unwrap_or_default(),
+            probe::LeakPlatform::ConfigOnly { .. } => probe::ExitSide::default(),
+        };
+        let input = probe::LeakTestInput { proxy_url, exit, platform, dns_hijacked, webrtc_candidates };
+        let report = probe::leak_test(&input, &cancel);
+        end_probe(&cancel);
+        Ok(report)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Kill Switch (R5)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct KillSwitchStatus {
+    enabled: bool,
+    allow_lan: bool,
+    supported: bool,
+    /// Why it is unavailable: `service_required`, `mihomo_linux`, `macos_setuid`, `platform`.
+    reason: Option<&'static str>,
+    /// Desktop: only blocks while TUN carries the traffic.
+    needs_tun: bool,
+    blocking: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct KillSwitchEvent {
+    blocking: bool,
+    reason: Option<String>,
+}
+
+static KILL_SWITCH_BLOCKING: AtomicBool = AtomicBool::new(false);
+
+/// `kill-switch-blocking` fires when the block starts or ends; the home banner
+/// with 恢复网络 only exists while it is on.
+fn emit_kill_switch_state(app: &AppHandle, snapshot: &ProfileSnapshot) {
+    let blocking = snapshot.kill_switch_blocking;
+    if KILL_SWITCH_BLOCKING.swap(blocking, Ordering::SeqCst) != blocking {
+        let reason = if blocking { snapshot.failure.clone() } else { None };
+        let _ = app.emit("kill-switch-blocking", KillSwitchEvent { blocking, reason });
+    }
+}
+
+fn kill_switch_host(engine: Engine) -> takeover::KillSwitchHost {
+    if cfg!(target_os = "android") {
+        return takeover::KillSwitchHost::Android;
+    }
+    if cfg!(target_os = "ios") {
+        return takeover::KillSwitchHost::Ios;
+    }
+    if cfg!(target_os = "macos") {
+        return if ios_vpn::mac_packet_tunnel() {
+            takeover::KillSwitchHost::MacPacketTunnel
+        } else {
+            takeover::KillSwitchHost::MacSetuid
+        };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = engine;
+        takeover::KillSwitchHost::Windows {
+            service_ready: win_service::status().state == win_service::ServiceState::Running,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "linux") {
+            takeover::KillSwitchHost::Linux { rust_engine: engine == Engine::Rust }
+        } else {
+            takeover::KillSwitchHost::Other
+        }
+    }
+}
+
+fn kill_switch_status_of(book: &ProfileBook, host: takeover::KillSwitchHost) -> KillSwitchStatus {
+    let support = takeover::kill_switch_support(host);
+    KillSwitchStatus {
+        enabled: book.kill_switch_settings().0,
+        allow_lan: book.kill_switch_settings().1,
+        supported: support.is_ok(),
+        reason: support.err(),
+        needs_tun: takeover::kill_switch_needs_tun(host),
+        blocking: book.kill_switch_blocking(),
+    }
+}
+
+#[tauri::command(async)]
+fn kill_switch_status(app: AppHandle) -> KillSwitchStatus {
+    let engine = with_profile(&app, |session| session.book.engine());
+    let host = kill_switch_host(engine);
+    with_profile(&app, |session| kill_switch_status_of(&session.book, host))
+}
+
+/// Mirror the device Kill Switch into the platform layers (R5). Android keeps
+/// the flag in memory, so this also runs once after every process start.
+fn sync_platform_kill_switch(session: &mut ProfileSession) {
+    let (enabled, allow_lan) = session.book.kill_switch_settings();
+    let device = session.book.tun_device();
+    session.tun.set_kill_switch(enabled, allow_lan, device);
+    if cfg!(target_os = "android") {
+        session.vpn.set_kill_switch(enabled);
+    }
+}
+
+#[tauri::command(async)]
+fn set_kill_switch(app: AppHandle, enabled: bool, allow_lan: Option<bool>) -> Result<ProfileSnapshot, String> {
+    let engine = with_profile(&app, |session| session.book.engine());
+    let host = kill_switch_host(engine);
+    if enabled {
+        if let Err(reason) = takeover::kill_switch_support(host) {
+            return Err(i18n::tr_args(i18n::Key::KillSwitchUnsupported, &[("reason", reason)]));
+        }
+    }
+    let allow_lan = allow_lan.unwrap_or_else(|| with_profile(&app, |session| session.book.kill_switch_settings().1));
+    let snapshot = with_session(&app, |session| {
+        let snapshot = {
+            let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+            book.set_kill_switch(enabled, allow_lan, runtime, proxy, tun, vpn)
+        };
+        sync_platform_kill_switch(session);
+        snapshot
+    });
+    if matches!(host, takeover::KillSwitchHost::Ios | takeover::KillSwitchHost::MacPacketTunnel) {
+        // Applies on the next tunnel start. Turning it off while the tunnel is
+        // down (the system may be blocking) also stops that tunnel (R5).
+        let _ = ios_vpn::set_kill_switch(enabled, allow_lan);
+        if !enabled && !snapshot.connected {
+            let _ = ios_vpn::stop_tunnel();
+        }
+    }
+    emit_kill_switch_state(&app, &snapshot);
+    publish_android(&app);
+    Ok(snapshot)
+}
+
+/// 恢复网络 (R5): lift the block and disconnect.
+#[tauri::command(async)]
+fn restore_network(app: AppHandle) -> ProfileSnapshot {
+    cancel_active_node_test(&app);
+    let snapshot = with_session(&app, |session| {
+        checkpoint_traffic_history(&app, session);
+        let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+        book.restore_network(runtime, proxy, tun, vpn)
+    });
+    if cfg!(any(target_os = "ios", target_os = "macos"))
+        && matches!(kill_switch_host(Engine::Rust), takeover::KillSwitchHost::Ios | takeover::KillSwitchHost::MacPacketTunnel)
+    {
+        let _ = ios_vpn::stop_tunnel();
+    }
+    emit_kill_switch_state(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
+    publish_android(&app);
+    snapshot
+}
+
+// ---------------------------------------------------------------------------
+// Subscription auto test and hidden nodes (R6)
+// ---------------------------------------------------------------------------
+
+/// After a successful refresh of the running profile with auto test on, run
+/// the regular delay test in the background and fold timeouts into the
+/// streaks. A refresh of anything else, or a disconnected kernel, skips it.
+fn auto_test_after_refresh(app: &AppHandle, id: &str) {
+    if !with_profile(app, |session| session.book.take_auto_test(id)) {
+        return;
+    }
+    let app = app.clone();
+    let id = id.to_string();
+    std::thread::spawn(move || {
+        let mut results: Vec<nodes::NodeDelay> = Vec::new();
+        let store = app.state::<ProfileStore>();
+        let (mihomo, rust) = engine_paths(&app);
+        let events = app.clone();
+        let snapshot = run_node_test_inner(
+            &store,
+            profile::NodeTestScope::All,
+            |session| prepare_runtime_paths(session, mihomo, rust),
+            |event| {
+                results.push(nodes::NodeDelay {
+                    name: event.node.clone(),
+                    delay_ms: if event.failed { None } else { event.delay },
+                });
+                let _ = events.emit("node-test", event);
+            },
+        );
+        if results.is_empty() {
+            return;
+        }
+        drop(snapshot);
+        let snapshot = with_profile(&app, |session| {
+            session.book.record_auto_test(&id, &results);
+            session.book.snapshot()
+        });
+        let _ = app.emit("profile-changed", snapshot);
+    });
+}
+
+#[tauri::command(async)]
+fn set_profile_auto_options(
+    app: AppHandle,
+    id: String,
+    auto_test: bool,
+    auto_hide_timeouts: bool,
+    hide_threshold: u8,
+) -> ProfileSnapshot {
+    let snapshot = with_profile(&app, |session| {
+        session.book.set_profile_auto_options(&id, auto_test, auto_hide_timeouts, hide_threshold)
+    });
+    notify_sync_local_change(&app);
+    snapshot
+}
+
+#[tauri::command(async)]
+fn restore_auto_hidden(app: AppHandle, id: String) -> ProfileSnapshot {
+    let snapshot = with_profile(&app, |session| session.book.restore_auto_hidden(&id));
+    notify_sync_local_change(&app);
+    snapshot
 }
 
 #[tauri::command(async)]
@@ -3008,6 +3427,7 @@ fn restore_backup_text(
             SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
         }
     }
+    apply_feature_flags(&app);
     #[cfg(desktop)]
     sync_desktop_controller_metrics(&app);
     // Restored bindings have to work at once instead of waiting for the next
@@ -3466,6 +3886,14 @@ struct AppInfo {
     traffic_history: bool,
     /// macOS menu bar live speed display; off by default (R3).
     show_tray_speed: bool,
+    /// ipapi.is purity details on the exit IP card; off by default (R3).
+    exit_ip_details: bool,
+    /// Static insecure node marks; off by default (R4).
+    insecure_node_marks: bool,
+    /// Per-app / per-domain traffic insights; off by default (R7).
+    traffic_insights: bool,
+    /// Home "today" usage card; off by default (R7).
+    home_today_usage: bool,
     data_dir: Option<String>,
 }
 
@@ -3478,6 +3906,7 @@ fn app_info(app: AppHandle) -> AppInfo {
         auto_exit_ip,
         traffic_history,
         show_tray_speed,
+        (exit_ip_details, insecure_node_marks, traffic_insights, home_today_usage),
     ) = {
         let store = app.state::<Store>();
         let state = lock(&store.state);
@@ -3488,6 +3917,7 @@ fn app_info(app: AppHandle) -> AppInfo {
             state.auto_exit_ip,
             state.traffic_history,
             state.show_tray_speed,
+            (state.exit_ip_details, state.insecure_node_marks, state.traffic_insights, state.home_today_usage),
         )
     };
     AppInfo {
@@ -3501,6 +3931,10 @@ fn app_info(app: AppHandle) -> AppInfo {
         auto_exit_ip,
         traffic_history,
         show_tray_speed,
+        exit_ip_details,
+        insecure_node_marks,
+        traffic_insights,
+        home_today_usage,
         data_dir: app
             .path()
             .app_config_dir()
@@ -3621,6 +4055,92 @@ fn set_exit_ip_auto(app: AppHandle, enabled: bool) -> AppInfo {
     app_info(app)
 }
 
+/// Store one optional-feature switch (R3, R4, R7); returns whether it changed.
+fn set_shell_flag(app: &AppHandle, pick: fn(&mut ShellState) -> &mut bool, enabled: bool) -> bool {
+    let store = app.state::<Store>();
+    let mut state = lock(&store.state);
+    let flag = pick(&mut state);
+    if *flag == enabled {
+        return false;
+    }
+    *flag = enabled;
+    persist(app, &state);
+    true
+}
+
+/// Push the stored optional-feature switches into the stores that act on them
+/// (insecure marks in the node view, insights in the recorder). Called at
+/// launch and after a restore or sync replaced the shell state.
+fn apply_feature_flags(app: &AppHandle) {
+    let (insecure, insights) = {
+        let store = app.state::<Store>();
+        let state = lock(&store.state);
+        (state.insecure_node_marks, state.traffic_insights)
+    };
+    if let Some(store) = app.try_state::<ProfileStore>() {
+        lock_profiles(&store.session).book.set_insecure_marks(insecure);
+    }
+    if let Some(traffic) = app.try_state::<TrafficStore>() {
+        traffic.lock().history.set_insights_enabled(insights);
+    }
+}
+
+#[tauri::command(async)]
+fn set_exit_ip_details(app: AppHandle, enabled: bool) -> AppInfo {
+    if set_shell_flag(&app, |state| &mut state.exit_ip_details, enabled) {
+        notify_sync_local_change(&app);
+    }
+    app_info(app)
+}
+
+#[tauri::command(async)]
+fn set_insecure_node_marks(app: AppHandle, enabled: bool) -> AppInfo {
+    if set_shell_flag(&app, |state| &mut state.insecure_node_marks, enabled) {
+        apply_feature_flags(&app);
+        notify_sync_local_change(&app);
+    }
+    app_info(app)
+}
+
+#[tauri::command(async)]
+fn set_traffic_insights(app: AppHandle, enabled: bool) -> AppInfo {
+    if set_shell_flag(&app, |state| &mut state.traffic_insights, enabled) {
+        apply_feature_flags(&app);
+        notify_sync_local_change(&app);
+    }
+    app_info(app)
+}
+
+#[tauri::command(async)]
+fn set_home_today_usage(app: AppHandle, enabled: bool) -> AppInfo {
+    if set_shell_flag(&app, |state| &mut state.home_today_usage, enabled) {
+        notify_sync_local_change(&app);
+    }
+    app_info(app)
+}
+
+/// Per-app / per-domain rows for the selected range (R7).
+#[tauri::command(async)]
+fn traffic_insights(
+    app: AppHandle,
+    range: String,
+    from: Option<String>,
+    to: Option<String>,
+) -> traffic_insights::InsightsView {
+    let today = traffic_history::today();
+    let (start, end) = traffic_history::range_bounds(&range, from.as_deref(), to.as_deref(), &today);
+    let store = app.state::<TrafficStore>();
+    let mut state = store.lock();
+    state.history.insights(&start, &end)
+}
+
+/// "清除洞察数据": the history rows stay (R7).
+#[tauri::command(async)]
+fn clear_traffic_insights(app: AppHandle) {
+    let store = app.state::<TrafficStore>();
+    store.lock().history.clear_insights();
+}
+
 /// One stats read: the switch, the retained window and the aggregated rows.
 #[derive(serde::Serialize)]
 struct TrafficHistoryView {
@@ -3696,10 +4216,13 @@ fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
     app_info(app)
 }
 
+/// Clearing the history also clears the insights folded from it (R7).
 #[tauri::command(async)]
 fn clear_traffic_history(app: AppHandle) {
     let store = app.state::<TrafficStore>();
-    store.lock().history.clear();
+    let mut state = store.lock();
+    state.history.clear();
+    state.history.clear_insights();
 }
 
 const MAX_TRAFFIC_EXPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -4089,6 +4612,24 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 Option<String>,
             )> = None;
 
+            // Kill Switch fail-closed restarts ride on this loop (R5): no extra
+            // timer exists while nothing blocks.
+            let (blocking, retried) = with_profile(&handle, |session| {
+                let ProfileSession { book, runtime, vpn, .. } = session;
+                if !book.kill_switch_blocking() {
+                    return (false, None);
+                }
+                let retried = if runtime.running() { None } else { book.retry_kill_switch_restart(runtime, vpn) };
+                (book.kill_switch_blocking(), retried)
+            });
+            if let Some(snapshot) = retried {
+                if !shutdown::suppress_background_work() {
+                    emit_kill_switch_state(&handle, &snapshot);
+                    publish_android(&handle);
+                    refresh_tray(&handle, &snapshot);
+                    let _ = handle.emit("profile-changed", snapshot);
+                }
+            }
             let (exited, connected, guard_pending) = with_profile(&handle, |session| {
                 let ProfileSession {
                     book,
@@ -4122,7 +4663,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
                 let _ = proxy;
                 (false, connected, guard_pending)
             });
-            next_sleep = kernel_guardian_interval(connected, guard_pending);
+            next_sleep = kernel_guardian_interval(connected || blocking, guard_pending);
             #[cfg(all(desktop, not(target_os = "android"), not(target_os = "ios")))]
             if wifi_scene_is_enabled(&handle) {
                 poll_desktop_wifi_scene(&handle);
@@ -4209,6 +4750,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             });
             if let Some(snapshot) = recovered {
                 if !shutdown::suppress_background_work() {
+                    emit_kill_switch_state(&handle, &snapshot);
                     publish_android(&handle);
                     refresh_tray(&handle, &snapshot);
                     let _ = handle.emit("profile-changed", snapshot);
@@ -5167,10 +5709,14 @@ fn release_proxy_on_exit(app: &AppHandle) {
     if !shutdown::is_system_shutting_down() {
         checkpoint_traffic_history(app, &mut session);
     }
-    let ProfileSession { book, runtime, proxy, .. } = &mut *session;
+    let ProfileSession { book, runtime, proxy, tun, .. } = &mut *session;
     book.prepare_exit();
     runtime.shutdown();
     book.release_lingering_proxy(proxy);
+    // Quitting lifts any Kill Switch block before the process goes (R5).
+    if book.kill_switch_settings().0 {
+        takeover::TunGrant::release_kill_switch(tun);
+    }
 }
 
 pub(crate) fn cleanup_for_exit(app: &AppHandle) {
@@ -5291,6 +5837,7 @@ fn publish_android(app: &AppHandle) {
         }
         (link, launch)
     });
+    ANDROID_LINK_CONNECTED.store(link.connected, Ordering::SeqCst);
     let (was_connected, previous_launch) =
         std::mem::replace(&mut *observed, (link.connected, launch));
     if link.connected != was_connected {
@@ -5666,6 +6213,35 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeRevoked(
             let _ = app.emit("profile-changed", snapshot);
         }
     });
+}
+
+/// Connection state of the last Android publish, read by the widget's mode
+/// buttons without waiting for the profile lock (R8).
+#[cfg(target_os = "android")]
+static ANDROID_LINK_CONNECTED: AtomicBool = AtomicBool::new(false);
+
+/// `BillowVpnBridge.nativeSetMode(mode: String): Int` (R8): 0 = accepted,
+/// 2 = not ready. The switch itself runs off the caller's thread.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeSetMode(
+    mut env: jni::JNIEnv,
+    _class: jni::objects::JClass,
+    mode: jni::objects::JString,
+) -> jni::sys::jint {
+    let mode: String = if mode.is_null() {
+        String::new()
+    } else {
+        env.get_string(&mode).ok().map(Into::into).unwrap_or_default()
+    };
+    let Some(app) = android_app() else { return 2 };
+    if android_mode_ready(&mode, ANDROID_LINK_CONNECTED.load(Ordering::SeqCst)) != 0 {
+        return 2;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        android_set_mode(&app, &mode);
+    });
+    0
 }
 
 /// The system destroyed BillowVpnService while its tunnel was still active.
@@ -6676,6 +7252,7 @@ fn apply_remote_sync_backup(
             SHOW_TRAY_SPEED.store(state.show_tray_speed, Ordering::Relaxed);
         }
     }
+    apply_feature_flags(app);
     #[cfg(target_os = "android")]
     if shell_after.wifi_scene.enabled != shell_before.wifi_scene.enabled {
         if shell_after.wifi_scene.enabled {
@@ -7354,6 +7931,20 @@ pub fn run() {
             traffic_history,
             set_traffic_history,
             clear_traffic_history,
+            traffic_insights,
+            clear_traffic_insights,
+            set_exit_ip_details,
+            set_insecure_node_marks,
+            set_traffic_insights,
+            set_home_today_usage,
+            service_probe,
+            cancel_service_probe,
+            leak_test,
+            kill_switch_status,
+            set_kill_switch,
+            restore_network,
+            set_profile_auto_options,
+            restore_auto_hidden,
             export_traffic_stats,
             sync_tray,
             hotkey_settings,
@@ -8636,5 +9227,98 @@ rules:
                 "capabilities/default.json must not grant high-risk permission `{forbidden}`"
             );
         }
+    }
+
+
+    /// A loopback stand-in for both the controller and the probe listener:
+    /// answers every request and records its request line.
+    fn recording_server() -> (u16, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                log.lock().unwrap().push(line.trim().to_string());
+                let reply = if line.starts_with("PUT ") {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn a_node_check_only_ever_selects_the_hidden_probe_group() {
+        let (port, seen) = recording_server();
+        let endpoint = nodes::ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let services = probe::services_by_ids(&["chatgpt".to_string()]);
+        let cancel = AtomicBool::new(false);
+        let results = node_service_probe(&endpoint, port, "HK 01", &services, &cancel).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "chatgpt");
+        let seen = seen.lock().unwrap().clone();
+        let puts: Vec<&String> = seen.iter().filter(|line| line.starts_with("PUT ")).collect();
+        assert_eq!(puts.len(), 1, "{seen:?}");
+        assert!(puts[0].starts_with(&format!("PUT /proxies/{} ", nodes::PROBE_GROUP)), "{seen:?}");
+        // The check itself went through the probe listener, not the controller API.
+        assert!(seen.iter().filter(|line| !line.starts_with("PUT ")).all(|line| !line.contains("/proxies/")), "{seen:?}");
+    }
+
+    #[test]
+    fn a_second_node_check_waits_for_none_and_reports_busy() {
+        let lock = Mutex::new(());
+        let guard = lock.lock().unwrap();
+        let endpoint = nodes::ControllerEndpoint { host: "127.0.0.1".into(), port: 1, secret: String::new() };
+        let cancel = AtomicBool::new(false);
+        let busy = node_service_probe_with(&lock, &endpoint, 1, "HK", &[], &cancel).unwrap_err();
+        assert_eq!(busy, i18n::tr(i18n::Key::NodeProbeBusy));
+        drop(guard);
+    }
+
+    #[test]
+    fn cancelling_flags_the_running_check_only() {
+        let first = begin_probe();
+        let second = begin_probe();
+        assert!(first.load(Ordering::SeqCst), "a new check cancels the previous one");
+        assert!(!second.load(Ordering::SeqCst));
+        assert!(cancel_service_probe());
+        assert!(second.load(Ordering::SeqCst));
+        end_probe(&second);
+        assert!(!cancel_service_probe(), "nothing left to cancel");
+        end_probe(&first);
+    }
+
+    #[test]
+    fn widget_mode_buttons_need_a_connection_and_a_known_mode() {
+        assert_eq!(android_mode_ready("rule", true), 0);
+        assert_eq!(android_mode_ready("global", true), 0);
+        assert_eq!(android_mode_ready("direct", true), 0);
+        assert_eq!(android_mode_ready("rule", false), 2, "never starts the kernel");
+        assert_eq!(android_mode_ready("script", true), 2);
+        assert_eq!(android_mode_ready("", true), 2);
     }
 }

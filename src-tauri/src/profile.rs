@@ -380,6 +380,9 @@ pub struct KernelSettings {
     /// kernel (R5). Never in backups or sync.
     #[serde(default, skip_serializing_if = "is_false")]
     pub kill_switch: bool,
+    /// Device-local: private ranges stay reachable while the Kill Switch blocks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub kill_switch_allow_lan: bool,
 }
 
 fn is_false(flag: &bool) -> bool {
@@ -1000,6 +1003,10 @@ pub struct ProfileSnapshot {
     pub override_library: Vec<OverrideItemView>,
     pub visual_rules: VisualRulesState,
     pub visual_rule_warnings: Vec<VisualRuleWarning>,
+    /// The Kill Switch holds the network closed after the kernel died (R5);
+    /// omitted while false so the payload is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kill_switch_blocking: bool,
 }
 
 impl ProfileSnapshot {
@@ -1072,6 +1079,43 @@ pub struct LinkStatus {
     pub failure: Option<String>,
     /// Structured kind of `failure`, for clients that offer a shortcut to fix it.
     pub failure_hint: Option<FailureHint>,
+    /// Exit node the home hero card shows, its cached delay and the mode (R8).
+    pub node: Option<String>,
+    pub delay_ms: Option<u64>,
+    pub mode: Option<String>,
+}
+
+/// The exit node the home hero card shows (R8): GLOBAL in global mode,
+/// otherwise the first visible group with a selection, followed through nested
+/// groups to the real server. The delay is the cached test result only.
+#[cfg(any(target_os = "android", test))]
+fn hero_exit_node(catalog: &[NodeGroupView], mode: Option<&str>) -> (Option<String>, Option<u64>) {
+    if mode == Some("direct") {
+        return (None, None);
+    }
+    let visible: Vec<&NodeGroupView> = catalog.iter().filter(|group| !group.hidden && !group.nodes.is_empty()).collect();
+    let primary = if mode == Some("global") {
+        visible.iter().find(|group| group.name == "GLOBAL").or_else(|| visible.first())
+    } else {
+        visible.iter().find(|group| !group.now.is_empty()).or_else(|| visible.first())
+    };
+    let Some(primary) = primary else { return (None, None) };
+    if primary.now.is_empty() {
+        return (None, None);
+    }
+    let mut name = primary.now.clone();
+    for _ in 0..16 {
+        match catalog.iter().find(|group| group.name == name && !group.now.is_empty()) {
+            Some(group) => name = group.now.clone(),
+            None => break,
+        }
+    }
+    let delay = catalog
+        .iter()
+        .flat_map(|group| group.nodes.iter())
+        .find(|node| node.name == name && !node.failed && node.delay_ms.is_some())
+        .and_then(|node| node.delay_ms);
+    (Some(name), delay)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3601,6 +3645,11 @@ pub struct ProfileBook {
     /// Mirrors the `insecure_node_marks` app preference (R4); node items carry
     /// their insecure reasons only while it is on.
     insecure_marks: bool,
+    /// Fail-closed state after a crash with the Kill Switch on (R5).
+    kill_switch_block: Option<KillSwitchBlock>,
+    /// The kernel failed to start with the probe listener: launch without it
+    /// until per-node checks are toggled again (R1).
+    node_probe_suppressed: bool,
     /// Profiles whose successful update asked for a background test run (R6).
     auto_test_pending: BTreeSet<String>,
     /// Test-only write-failure injection for the restore rollback path (R38).
@@ -3721,6 +3770,8 @@ impl ProfileBook {
             visual_rules: VisualRulesState::default(),
             snapshots: SnapshotStore::new(snapshots_dir),
             insecure_marks: false,
+            kill_switch_block: None,
+            node_probe_suppressed: false,
             auto_test_pending: BTreeSet::new(),
             #[cfg(test)]
             persist_failures: AtomicUsize::new(0),
@@ -3851,6 +3902,7 @@ impl ProfileBook {
             override_library: self.override_library.views(),
             visual_rules: self.visual_rules.clone(),
             visual_rule_warnings: self.visual_rule_warnings(),
+            kill_switch_blocking: self.kill_switch_block.is_some(),
         }
     }
 
@@ -4070,6 +4122,11 @@ impl ProfileBook {
         vpn: &mut dyn VpnGrant,
     ) -> ProfileSnapshot {
         if self.platform == ClientPlatform::Ios { return self.snapshot(); }
+        // A new connection attempt replaces a Kill Switch block (R5).
+        if self.kill_switch_block.take().is_some() {
+            tun.release_kill_switch();
+            vpn.resume_kill_switch();
+        }
         // A new connection attempt retires the previous home failure and crash counter. Switches do not.
         self.home_failure = None;
         self.crash_recoveries = 0;
@@ -4098,6 +4155,10 @@ impl ProfileBook {
         self.clear_startup_guard();
         self.crash_recoveries = 0;
         self.last_crash_ms = None;
+        // A disconnect always lifts a Kill Switch block first (R5).
+        if self.kill_switch_block.take().is_some() {
+            tun.release_kill_switch();
+        }
         if self.platform == ClientPlatform::MacPacketTunnel {
             match kernel.disconnect_packet_tunnel() {
                 Ok(()) => { self.home_failure = None; self.persist(); }
@@ -4150,6 +4211,13 @@ impl ProfileBook {
     /// The status publisher supplies the widget's rates from the traffic stream.
     #[cfg(any(target_os = "android", test))]
     pub fn link_status(&self) -> LinkStatus {
+        let mode = self.mode.as_deref().and_then(normalize_outbound).map(str::to_string);
+        let (node, delay_ms) = if self.connected {
+            let (catalog, _, _) = self.node_views();
+            hero_exit_node(&catalog, mode.as_deref())
+        } else {
+            (None, None)
+        };
         LinkStatus {
             connected: self.connected,
             profile: self.active_profile().map(|(_, name)| name),
@@ -4157,6 +4225,9 @@ impl ProfileBook {
             download: self.download,
             failure: self.home_failure.clone(),
             failure_hint: self.home_failure_hint,
+            node,
+            delay_ms,
+            mode,
         }
     }
 
@@ -4365,12 +4436,163 @@ impl ProfileBook {
             }
             _ => crate::i18n::tr_args(crate::i18n::Key::KernelCrashedSuffix, &[("base", &base)]),
         };
+        // Kill Switch (R5): fail closed. The platform keeps blocking (held VPN
+        // fd, WFP block, Linux policy rules) while restarts back off; only an
+        // explicit 恢复网络 / disconnect / switch-off releases it.
+        if self.kill_switch_engaged() {
+            let held = if self.takeover.vpn { vpn.hold_kill_switch() } else { tun.hold_kill_switch() };
+            if held {
+                return Some(self.enter_kill_switch_block(&message, kernel));
+            }
+        }
         self.append_logs(vec![diagnostics::failure_log(&message)]);
         let mut model = self.link_model();
         takeover::fail_kernel(&mut model, proxy, tun, vpn, message);
         self.apply_model(model);
         self.remember_current_failure();
         Some(self.publish(kernel))
+    }
+
+    /// The Kill Switch applies: it is on and a TUN / VPN takeover carries the
+    /// traffic on a platform where Billow itself keeps the block (R5).
+    fn kill_switch_engaged(&self) -> bool {
+        self.settings.kill_switch
+            && match self.platform {
+                ClientPlatform::Desktop => self.takeover.tun,
+                ClientPlatform::Android => self.takeover.vpn,
+                _ => false,
+            }
+    }
+
+    /// Settings the next launch uses: without the probe listener once it cost
+    /// a start (R1).
+    fn launch_settings(&self) -> Cow<'_, KernelSettings> {
+        if self.node_probe_suppressed && self.settings.node_probe {
+            Cow::Owned(KernelSettings { node_probe: false, ..self.settings.clone() })
+        } else {
+            Cow::Borrowed(&self.settings)
+        }
+    }
+
+    pub fn kill_switch_blocking(&self) -> bool {
+        self.kill_switch_block.is_some()
+    }
+
+    /// `(enabled, allow_lan)` of the device Kill Switch (R5).
+    pub fn kill_switch_settings(&self) -> (bool, bool) {
+        (self.settings.kill_switch, self.settings.kill_switch_allow_lan)
+    }
+
+    /// Wintun adapter name the Windows Kill Switch permits, when configured.
+    pub fn tun_device(&self) -> Option<String> {
+        Some(self.settings.tun.device.clone()).filter(|name| !name.trim().is_empty())
+    }
+
+    /// How the leak test can measure on this platform (R2). Android excludes
+    /// Billow from its own VPN and iOS runs the kernel in the extension, so
+    /// live results would describe the bypass: judge from the configuration.
+    pub fn leak_platform(&self) -> crate::probe::LeakPlatform {
+        match self.platform {
+            ClientPlatform::Android => crate::probe::LeakPlatform::ConfigOnly {
+                reason: "app_excluded_from_vpn",
+                routes_ipv6: Some(self.link_model().capture_ipv6),
+                dns_hijack: Some(true),
+            },
+            ClientPlatform::Ios => crate::probe::LeakPlatform::ConfigOnly {
+                reason: "platform_config_only",
+                routes_ipv6: None,
+                dns_hijack: Some(true),
+            },
+            _ => crate::probe::LeakPlatform::Measurable,
+        }
+    }
+
+    /// DNS never leaves the kernel: TUN with DNS hijack, or FakeIP answers (R2).
+    pub fn dns_hijacked(&self) -> bool {
+        let config = self.runtime_base.as_deref().and_then(|yaml| serde_yaml::from_str::<Value>(yaml).ok());
+        let fake_ip = config
+            .as_ref()
+            .and_then(|value| mapping_get(value, "dns"))
+            .and_then(|dns| read_string(dns, "enhanced-mode"))
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("fake-ip"));
+        let tun_hijack = self.takeover.tun
+            && config
+                .as_ref()
+                .and_then(|value| mapping_get(value, "tun"))
+                .and_then(|tun| mapping_get(tun, "dns-hijack"))
+                .and_then(Value::as_sequence)
+                .is_some_and(|items| !items.is_empty());
+        fake_ip || tun_hijack
+    }
+
+    fn enter_kill_switch_block(&mut self, message: &str, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+        self.kill_switch_block = Some(KillSwitchBlock { attempts: 0, next_retry_ms: now_ms() + kill_switch_backoff(0) });
+        self.kernel_running = false;
+        self.connected = false;
+        self.home_failure = Some(crate::i18n::tr_args(crate::i18n::Key::KillSwitchBlocking, &[("base", message)]));
+        self.remember_current_failure();
+        self.publish(kernel)
+    }
+
+    /// One backed-off restart attempt while the Kill Switch blocks (R5). The
+    /// block stays in place on failure; success resumes the held tunnel.
+    pub fn retry_kill_switch_restart(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+        vpn: &mut dyn VpnGrant,
+    ) -> Option<ProfileSnapshot> {
+        let block = self.kill_switch_block.clone()?;
+        let now = now_ms();
+        if self.shutting_down || now < block.next_retry_ms || crate::shutdown::suppress_background_work() {
+            return None;
+        }
+        let restarted = match self.platform {
+            ClientPlatform::Desktop => self.reload(kernel, true, None).is_ok() && kernel.running(),
+            ClientPlatform::Android => {
+                let model = self.link_model();
+                match vpn.establish(&model.app_filter(), model.capture_ipv6) {
+                    Ok(fd) => self.reload(kernel, true, Some(fd)).is_ok() && kernel.running(),
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        self.append_logs(kernel.pull_logs());
+        if restarted {
+            self.kill_switch_block = None;
+            self.kernel_running = true;
+            self.connected = true;
+            self.home_failure = None;
+            self.home_failure_hint = None;
+            if self.platform == ClientPlatform::Android {
+                self.takeover.vpn = true;
+                vpn.resume_kill_switch();
+            }
+            self.record_info_log(crate::i18n::tr(crate::i18n::Key::KillSwitchRestored));
+        } else {
+            let attempts = block.attempts.saturating_add(1);
+            self.kill_switch_block = Some(KillSwitchBlock { attempts, next_retry_ms: now + kill_switch_backoff(attempts) });
+        }
+        Some(self.publish(kernel))
+    }
+
+    /// 恢复网络 (R5): lift the block and disconnect.
+    pub fn restore_network(
+        &mut self,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> ProfileSnapshot {
+        let was_blocking = self.kill_switch_block.is_some();
+        let snapshot = self.disconnect(kernel, proxy, tun, vpn);
+        if was_blocking {
+            self.home_failure = None;
+            self.home_failure_hint = None;
+            self.record_info_log(crate::i18n::tr(crate::i18n::Key::KillSwitchRestored));
+            return self.snapshot();
+        }
+        snapshot
     }
 
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -4751,6 +4973,10 @@ impl ProfileBook {
             return self.snapshot();
         }
         if !enabled {
+            // Leaving TUN ends what the Kill Switch was guarding (R5).
+            if self.kill_switch_block.take().is_some() {
+                tun.release_kill_switch();
+            }
             let _ = self.reload(kernel, false, None);
             let mut model = self.link_model();
             takeover::set_tun(&mut model, false, tun);
@@ -5089,7 +5315,7 @@ impl ProfileBook {
         };
         let selected = self.profiles[index].selected.clone();
         let desktop = self.platform == ClientPlatform::Desktop;
-        let (settled, settled_port) = match apply_settings(&overlaid.yaml, &self.settings, desktop)
+        let (settled, settled_port) = match apply_settings(&overlaid.yaml, &self.launch_settings(), desktop)
             .and_then(|(yaml, port)| {
                 // Subscription TUN settings must not replace the authorized session.
                 // In particular, an omitted enable flag disables Mihomo's TUN on reload.
@@ -5111,11 +5337,30 @@ impl ProfileBook {
                 return self.publish(kernel);
             }
         };
-        let yaml = self.finish_yaml(&settled, &selected);
+        let mut yaml = self.finish_yaml(&settled, &selected);
         self.runtime_catalog = Arc::default();
         self.auto_now.clear();
         kernel.set_engine(self.engine);
-        let launch = self.apply_selected_profile(kernel, &yaml);
+        let mut launch = self.apply_selected_profile(kernel, &yaml);
+        // The probe listener must never cost the activation (R1): retry once
+        // without it; per-node checks then report "unavailable".
+        if launch.is_err() && self.settings.node_probe && !self.node_probe_suppressed && yaml.contains(nodes::PROBE_LISTENER) {
+            self.node_probe_suppressed = true;
+            let retry = apply_settings(&overlaid.yaml, &self.launch_settings(), desktop)
+                .and_then(|(retry, _)| {
+                    if self.engine == Engine::Rust || desktop {
+                        self.stage_tun(self.engine, &retry, self.takeover.tun, None, id)
+                    } else {
+                        Ok(retry)
+                    }
+                })
+                .and_then(|retry| ensure_tun_dns(&retry, &self.settings));
+            if let Ok(retry) = retry {
+                let retry = self.finish_yaml(&retry, &selected);
+                launch = self.apply_selected_profile(kernel, &retry);
+                yaml = retry;
+            }
+        }
         if let Err(message) = launch {
             let message = if message.is_empty() {
                 kernel_error()
@@ -5209,7 +5454,7 @@ impl ProfileBook {
         let (tun_enable, fd) =
             self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
         let (settled, settled_port) =
-            match apply_settings(&standalone_yaml, &self.settings, desktop)
+            match apply_settings(&standalone_yaml, &self.launch_settings(), desktop)
                 .and_then(|(yaml, port)| {
                     self.stage_tun(self.engine, &yaml, tun_enable, fd, CUSTOM_PROFILE_ID).map(|yaml| (yaml, port))
                 })
@@ -5409,6 +5654,16 @@ impl ProfileBook {
             force = true;
         }
         if let Err(message) = kernel.start_or_reload_with(yaml, force) {
+            // The probe listener must never cost the connection (R1): retry once
+            // without it and leave per-node checks unavailable.
+            if self.settings.node_probe
+                && !self.node_probe_suppressed
+                && probe_listener_port(&serde_yaml::from_str::<Value>(&base).unwrap_or(Value::Null)).is_some()
+            {
+                self.node_probe_suppressed = true;
+                self.force_launch = force;
+                return self.reload(kernel, tun_enable, fd);
+            }
             // The launch path knows whether the port or TUN caused the failure;
             // keep it structured instead of matching the translated message (T8).
             self.pending_failure_hint = kernel.take_failure_hint();
@@ -5514,7 +5769,7 @@ impl ProfileBook {
                 .map_err(StartError::Failed)?;
             let (settled, settled_port) = apply_settings(
                 &standalone_yaml,
-                &self.settings,
+                &self.launch_settings(),
                 self.platform == ClientPlatform::Desktop,
             )
             .map_err(StartError::Failed)?;
@@ -5555,7 +5810,7 @@ impl ProfileBook {
         let overlaid = custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes)
             .map_err(StartError::Failed)?;
         let (settled, settled_port) =
-            apply_settings(&overlaid.yaml, &self.settings, self.platform == ClientPlatform::Desktop)
+            apply_settings(&overlaid.yaml, &self.launch_settings(), self.platform == ClientPlatform::Desktop)
                 .map_err(StartError::Failed)?;
         let prepared = Prepared {
             mixed_port: settled_port.or(prepared.mixed_port),
@@ -5599,6 +5854,11 @@ impl ProfileBook {
         if engine != Engine::Rust {
             return Ok(staged);
         }
+        let staged = if KILL_SWITCH_IN_KERNEL_CONFIG && self.platform == ClientPlatform::Desktop && enabled {
+            apply_kernel_kill_switch(&staged, self.settings.kill_switch, self.settings.kill_switch_allow_lan)?
+        } else {
+            staged
+        };
         let mut config: Value = serde_yaml::from_str(&staged).map_err(|_| content_error())?;
         let map = config.as_mapping_mut().ok_or_else(content_error)?;
         // Stamp after subscription/override processing, including a prospective profile
@@ -5831,7 +6091,7 @@ impl ProfileBook {
             if let Ok(standalone) = custom_nodes::generate_standalone_yaml(&self.custom_nodes) {
                 let configured = apply_settings(
                     &standalone.yaml,
-                    &self.settings,
+                    &self.launch_settings(),
                     self.platform == ClientPlatform::Desktop,
                 )
                 .ok()
@@ -5859,7 +6119,7 @@ impl ProfileBook {
             &profile.applied_override,
             ChainApplyOptions::default(),
         ) {
-            let configured = apply_settings(&prepared.yaml, &self.settings, self.platform == ClientPlatform::Desktop)
+            let configured = apply_settings(&prepared.yaml, &self.launch_settings(), self.platform == ClientPlatform::Desktop)
                 .ok().and_then(|(_, port)| port);
             // Proxy-only edits must not replace the live port with the subscription's
             // original value. A successful reload publishes its new port separately.
@@ -5994,6 +6254,7 @@ impl ProfileBook {
             settings: KernelSettings {
                 node_probe: false,
                 kill_switch: false,
+                kill_switch_allow_lan: false,
                 ..self.settings.clone()
             },
             tun_wanted: self.tun_wanted,
@@ -6176,8 +6437,9 @@ impl ProfileBook {
             })
             .collect();
         // A backup never switches this device's probe listener or kill switch.
-        let (node_probe, kill_switch) = (self.settings.node_probe, self.settings.kill_switch);
-        self.settings = KernelSettings { node_probe, kill_switch, ..state.settings.normalized() };
+        let (node_probe, kill_switch, kill_switch_allow_lan) =
+            (self.settings.node_probe, self.settings.kill_switch, self.settings.kill_switch_allow_lan);
+        self.settings = KernelSettings { node_probe, kill_switch, kill_switch_allow_lan, ..state.settings.normalized() };
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
         self.custom_nodes = state.custom_nodes;
         normalize_custom_nodes_state(&mut self.custom_nodes);
@@ -7180,8 +7442,12 @@ impl KernelSettings {
         copy.test_url.clear();
         copy.test_timeout_ms = 0;
         copy.system_proxy = Default::default();
-        // The kill switch is armed by the takeover layer, not the kernel YAML.
-        copy.kill_switch = false;
+        // Elsewhere the kill switch is armed by the takeover layer, not the
+        // kernel YAML; Linux Rust enforces it with `tun.kill-switch` (R5).
+        if !KILL_SWITCH_IN_KERNEL_CONFIG {
+            copy.kill_switch = false;
+            copy.kill_switch_allow_lan = false;
+        }
         copy
     }
 
@@ -7522,12 +7788,51 @@ fn apply_settings(
         }
         map.insert(key("tun"), Value::Mapping(tun));
     }
+    // A probe port that cannot be reserved never blocks connecting: the listener
+    // is skipped and per-node checks report "unavailable" (R1, R9).
     if settings.node_probe {
-        inject_node_probe(map, probe_port()?);
+        if let Ok(port) = probe_port() {
+            inject_node_probe(map, port);
+        }
     }
     let port = map.get(key("mixed-port")).and_then(Value::as_i64);
     let text = serde_yaml::to_string(&value).map_err(|_| content_error())?;
     Ok((text, port))
+}
+
+/// Linux Rust builds enforce the Kill Switch inside the kernel (`tun.kill-switch`).
+const KILL_SWITCH_IN_KERNEL_CONFIG: bool = cfg!(all(target_os = "linux", not(target_os = "android")));
+
+/// Backoff between restart attempts while the Kill Switch blocks (R5).
+const KILL_SWITCH_BACKOFF_MS: [u64; 5] = [2_000, 5_000, 10_000, 30_000, 60_000];
+
+fn kill_switch_backoff(attempts: u32) -> u64 {
+    KILL_SWITCH_BACKOFF_MS[(attempts as usize).min(KILL_SWITCH_BACKOFF_MS.len() - 1)]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KillSwitchBlock {
+    attempts: u32,
+    next_retry_ms: u64,
+}
+
+/// `tun.kill-switch` / `tun.kill-switch-allow-lan` for the Billow Rust desktop
+/// kernel (R5); with the switch off the YAML stays exactly as before.
+fn apply_kernel_kill_switch(yaml: &str, kill_switch: bool, allow_lan: bool) -> Result<String, String> {
+    if !kill_switch {
+        return Ok(yaml.to_string());
+    }
+    let mut value: Value = serde_yaml::from_str(yaml).map_err(|_| content_error())?;
+    let map = value.as_mapping_mut().ok_or_else(content_error)?;
+    let key = |name: &str| Value::String(name.to_string());
+    let mut tun = map.get(key("tun")).and_then(Value::as_mapping).cloned().unwrap_or_default();
+    if tun.get(key("enable")).and_then(Value::as_bool) != Some(true) {
+        return Ok(yaml.to_string());
+    }
+    tun.insert(key("kill-switch"), Value::Bool(true));
+    tun.insert(key("kill-switch-allow-lan"), Value::Bool(allow_lan));
+    map.insert(key("tun"), Value::Mapping(tun));
+    serde_yaml::to_string(&value).map_err(|_| content_error())
 }
 
 /// Loopback port for the probe listener, chosen once per process so every
@@ -8169,7 +8474,9 @@ impl ProfileBook {
     /// stays bounded by the current node list (R6). Provider nodes are only
     /// known from a running controller; without one their streaks restart.
     fn prune_timeout_streaks(&mut self, index: usize, live: bool) {
-        if self.profiles[index].timeout_streaks.is_empty() {
+        // Provider nodes are only known from a live catalog: without one the
+        // streaks stay as they are instead of being dropped as unknown.
+        if !live || self.profiles[index].timeout_streaks.is_empty() {
             return;
         }
         let mut known: BTreeSet<String> = BTreeSet::new();
@@ -8576,6 +8883,44 @@ impl ProfileBook {
     }
 
     pub fn save_settings(
+        &mut self,
+        mut settings: KernelSettings,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> ProfileSnapshot {
+        // The Kill Switch has its own guarded setter (R5).
+        settings.kill_switch = self.settings.kill_switch;
+        settings.kill_switch_allow_lan = self.settings.kill_switch_allow_lan;
+        if settings.node_probe != self.settings.node_probe {
+            self.node_probe_suppressed = false;
+        }
+        self.save_device_settings(settings, kernel, proxy, tun, vpn)
+    }
+
+    /// Device Kill Switch (R5). Turning it off while blocking lifts the block
+    /// and releases the takeover first; the settings save then reloads the
+    /// kernel where the switch lives in its config (Linux Rust).
+    pub fn set_kill_switch(
+        &mut self,
+        enabled: bool,
+        allow_lan: bool,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> ProfileSnapshot {
+        if !enabled && self.kill_switch_block.is_some() {
+            self.restore_network(kernel, proxy, tun, vpn);
+        }
+        let mut settings = self.settings.clone();
+        settings.kill_switch = enabled;
+        settings.kill_switch_allow_lan = enabled && allow_lan;
+        self.save_device_settings(settings, kernel, proxy, tun, vpn)
+    }
+
+    fn save_device_settings(
         &mut self,
         settings: KernelSettings,
         kernel: &mut dyn KernelLaunch,
@@ -20624,6 +20969,8 @@ rules:
             "https://example.com/sub".to_string(),
             Ok(FetchedSubscription { content: r6_yaml("").replace("  - {name: b,", "  - {name: b2,").replace("[a, b, c]", "[a, b2, c]"), userinfo: None }),
         );
+        // Pruning needs the live catalog (provider nodes): refresh the running profile.
+        book.enable("p1", &source, &mut kernel);
         book.refresh_profile("p1", &source, &mut kernel);
         let names: Vec<&str> = book.profiles[0].timeout_streaks.keys().map(String::as_str).collect();
         assert_eq!(names, ["a"]);
@@ -20732,10 +21079,12 @@ rules:
         assert!(probe_listener_port(&base_value).is_none());
 
         // The kill switch never forces a kernel reload by itself.
-        assert_eq!(
-            KernelSettings { kill_switch: true, ..Default::default() }.kernel_part(),
-            KernelSettings::default().kernel_part()
-        );
+        if !KILL_SWITCH_IN_KERNEL_CONFIG {
+            assert_eq!(
+                KernelSettings { kill_switch: true, ..Default::default() }.kernel_part(),
+                KernelSettings::default().kernel_part()
+            );
+        }
     }
 
     #[test]
@@ -20805,5 +21154,399 @@ rules:
         .unwrap();
         assert_eq!(entry.hide_threshold, DEFAULT_HIDE_THRESHOLD);
         assert!(!entry.auto_test && entry.timeout_streaks.is_empty());
+    }
+
+
+    // ----- T5: Kill Switch, probe fallback, Android status (R1, R5, R6, R8) -----
+
+    struct KsKernel {
+        alive: bool,
+        fail: bool,
+        exit: Option<String>,
+        starts: usize,
+        last_yaml: String,
+    }
+
+    impl KernelLaunch for KsKernel {
+        fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+            self.starts += 1;
+            self.last_yaml = yaml.to_string();
+            if self.fail {
+                self.alive = false;
+                return Err("启动失败".to_string());
+            }
+            self.alive = true;
+            Ok(())
+        }
+        fn running(&mut self) -> bool {
+            self.alive
+        }
+        fn take_exit_detail(&mut self) -> Option<String> {
+            self.exit.take()
+        }
+    }
+
+    impl KsKernel {
+        fn new() -> Self {
+            Self { alive: false, fail: false, exit: None, starts: 0, last_yaml: String::new() }
+        }
+        fn crash(&mut self) {
+            self.alive = false;
+            self.exit = Some("退出码 9".to_string());
+        }
+    }
+
+    #[derive(Default)]
+    struct HoldTun {
+        hold: bool,
+        enabled: bool,
+        releases: usize,
+    }
+
+    impl TunGrant for HoldTun {
+        fn authorize(&mut self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_enabled(&mut self, enabled: bool) -> Result<(), String> {
+            self.enabled = enabled;
+            Ok(())
+        }
+        fn hold_kill_switch(&mut self) -> bool {
+            self.hold && self.enabled
+        }
+        fn release_kill_switch(&mut self) {
+            self.releases += 1;
+        }
+    }
+
+    #[derive(Default)]
+    struct HoldVpn {
+        hold: bool,
+        open: bool,
+        fail_establish: bool,
+        holds: usize,
+        resumes: usize,
+        closes: usize,
+    }
+
+    impl VpnGrant for HoldVpn {
+        fn authorize(&mut self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn establish(&mut self, _filter: &takeover::AppFilter, _capture_ipv6: bool) -> Result<i32, String> {
+            if self.fail_establish {
+                return Err("VPN 没有建立".to_string());
+            }
+            self.open = true;
+            Ok(7)
+        }
+        fn close(&mut self) -> Result<(), String> {
+            self.open = false;
+            self.closes += 1;
+            Ok(())
+        }
+        fn hold_kill_switch(&mut self) -> bool {
+            self.holds += 1;
+            self.hold && self.open
+        }
+        fn resume_kill_switch(&mut self) {
+            self.resumes += 1;
+        }
+    }
+
+    fn desktop_tun_book(name: &str, kill_switch: bool) -> (TempDir, ProfileBook, KsKernel, MemoryProxy, HoldTun, MemoryVpn) {
+        let dir = temp_dir(name);
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.add_local("a.yaml", &config(7890));
+        let mut kernel = KsKernel::new();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = HoldTun { hold: true, ..HoldTun::default() };
+        let mut vpn = MemoryVpn::default();
+        book.enable("p1", &RejectSource, &mut kernel);
+        book.set_kill_switch(kill_switch, false, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        let on = book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(on.tun && on.connected && tun.enabled);
+        (dir, book, kernel, proxy, tun, vpn)
+    }
+
+    #[test]
+    fn kill_switch_keeps_a_crashed_desktop_tun_blocked_until_restore_network() {
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-desktop", true);
+        kernel.fail = true;
+        kernel.crash();
+        let blocked = book
+            .recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn)
+            .expect("a crash is handled");
+        assert!(blocked.kill_switch_blocking, "fail-closed");
+        assert!(blocked.tun, "the TUN takeover is kept");
+        assert!(tun.enabled, "the block is not released");
+        assert_eq!(tun.releases, 0);
+        assert!(!blocked.connected);
+        assert!(blocked.failure.as_deref().unwrap_or_default().contains("Kill Switch"));
+        let json = serde_json::to_string(&blocked).unwrap();
+        assert!(json.contains("\"kill_switch_blocking\":true"));
+
+        // Restarts back off and the block stays while they fail.
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none(), "not due yet");
+        book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
+        let starts = kernel.starts;
+        let still = book.retry_kill_switch_restart(&mut kernel, &mut vpn).expect("a due retry runs");
+        assert_eq!(kernel.starts, starts + 1);
+        assert!(still.kill_switch_blocking);
+        let block = book.kill_switch_block.clone().unwrap();
+        assert_eq!(block.attempts, 1);
+        assert!(block.next_retry_ms >= now_ms() + KILL_SWITCH_BACKOFF_MS[1] - 1_000);
+
+        // 恢复网络 lifts the block first, then disconnects.
+        let restored = book.restore_network(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!restored.kill_switch_blocking && !restored.connected && !restored.tun);
+        assert_eq!(tun.releases, 1);
+        assert!(!tun.enabled);
+        assert!(restored.failure.is_none());
+        assert!(!serde_json::to_string(&restored).unwrap().contains("kill_switch_blocking"));
+    }
+
+    #[test]
+    fn a_successful_kill_switch_retry_reconnects_and_switching_off_releases() {
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-retry", true);
+        kernel.fail = true;
+        kernel.crash();
+        book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(book.kill_switch_blocking());
+        kernel.fail = false;
+        book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
+        let healed = book.retry_kill_switch_restart(&mut kernel, &mut vpn).unwrap();
+        assert!(healed.connected && healed.kernel_running && healed.tun && !healed.kill_switch_blocking);
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none(), "nothing to retry");
+
+        // Blocking again, then the switch goes off: the block is lifted.
+        kernel.fail = true;
+        kernel.crash();
+        book.crash_recoveries = 0;
+        book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(book.kill_switch_blocking());
+        let off = book.set_kill_switch(false, false, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!off.kill_switch_blocking && !off.connected);
+        assert!(tun.releases >= 1);
+        assert!(!book.settings.kill_switch);
+    }
+
+    #[test]
+    fn without_the_kill_switch_a_tun_crash_still_fails_open() {
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-off", false);
+        kernel.fail = true;
+        kernel.crash();
+        let released = book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(!released.kill_switch_blocking);
+        assert!(!released.tun && !tun.enabled, "TUN released as before");
+        assert!(released.failure.as_deref().unwrap_or_default().contains("异常退出"));
+
+        // A platform that cannot hold the block also fails open.
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("ks-nohold", true);
+        tun.hold = false;
+        kernel.fail = true;
+        kernel.crash();
+        let released = book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(!released.kill_switch_blocking && !released.tun);
+    }
+
+    #[test]
+    fn android_kill_switch_holds_the_vpn_fd_and_resumes_after_restart() {
+        let dir = temp_dir("ks-android");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local("a.yaml", &config(7890));
+        let mut kernel = KsKernel::new();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = HoldVpn { hold: true, ..HoldVpn::default() };
+        book.enable("p1", &RejectSource, &mut kernel);
+        book.set_kill_switch(true, true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(book.kill_switch_settings(), (true, true));
+        let connected = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(connected.connected && connected.vpn && vpn.open);
+
+        vpn.fail_establish = true;
+        kernel.crash();
+        let blocked = book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(blocked.kill_switch_blocking && blocked.vpn);
+        assert_eq!(vpn.holds, 1);
+        assert_eq!(vpn.closes, 0, "the tunnel fd stays open");
+        assert!(vpn.open);
+
+        vpn.fail_establish = false;
+        book.kill_switch_block.as_mut().unwrap().next_retry_ms = 0;
+        let healed = book.retry_kill_switch_restart(&mut kernel, &mut vpn).unwrap();
+        assert!(healed.connected && healed.vpn && !healed.kill_switch_blocking);
+        assert_eq!(vpn.resumes, 1);
+
+        // A user disconnect while blocking closes the held tunnel.
+        vpn.fail_establish = true;
+        kernel.crash();
+        book.crash_recoveries = 1;
+        book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(book.kill_switch_blocking());
+        let off = book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!off.kill_switch_blocking && !off.vpn && !vpn.open);
+    }
+
+    #[test]
+    fn the_kill_switch_is_device_local_and_guarded_from_settings_saves() {
+        let dir = temp_dir("ks-device");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("a.yaml", &config(7890));
+        let mut kernel = KsKernel::new();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        // A generic settings save cannot switch it on.
+        let mut settings = book.settings.clone();
+        settings.kill_switch = true;
+        settings.kill_switch_allow_lan = true;
+        book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(book.kill_switch_settings(), (false, false));
+        book.set_kill_switch(true, true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(book.kill_switch_settings(), (true, true));
+        // …nor off.
+        let mut settings = book.settings.clone();
+        settings.kill_switch = false;
+        book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert_eq!(book.kill_switch_settings(), (true, true));
+        let backup = serde_json::to_string(&book.backup_state()).unwrap();
+        assert!(!backup.contains("kill_switch"), "{backup}");
+        assert_eq!(ProfileBook::open(&dir.0).kill_switch_settings(), (true, true));
+    }
+
+    #[test]
+    fn linux_kernel_config_carries_the_kill_switch_only_with_tun_on() {
+        let tun_on = "mixed-port: 7890\ntun:\n  enable: true\n  auto-route: true\n";
+        assert_eq!(apply_kernel_kill_switch(tun_on, false, true).unwrap(), tun_on, "off: unchanged");
+        let on: Value = serde_yaml::from_str(&apply_kernel_kill_switch(tun_on, true, true).unwrap()).unwrap();
+        assert_eq!(on["tun"]["kill-switch"].as_bool(), Some(true));
+        assert_eq!(on["tun"]["kill-switch-allow-lan"].as_bool(), Some(true));
+        assert_eq!(on["tun"]["auto-route"].as_bool(), Some(true));
+        let tun_off = "mixed-port: 7890\ntun:\n  enable: false\n";
+        assert_eq!(apply_kernel_kill_switch(tun_off, true, false).unwrap(), tun_off);
+        let kernel_changes = KernelSettings { kill_switch: true, ..Default::default() }.kernel_part()
+            != KernelSettings::default().kernel_part();
+        assert_eq!(kernel_changes, KILL_SWITCH_IN_KERNEL_CONFIG, "only Linux reloads for the switch");
+    }
+
+    #[test]
+    fn kill_switch_backoff_grows_and_caps() {
+        assert_eq!(kill_switch_backoff(0), 2_000);
+        assert_eq!(kill_switch_backoff(1), 5_000);
+        assert_eq!(kill_switch_backoff(4), 60_000);
+        assert_eq!(kill_switch_backoff(400), 60_000);
+    }
+
+    #[test]
+    fn a_probe_listener_that_breaks_the_launch_is_dropped_and_connecting_still_works() {
+        struct ProbeHostileKernel {
+            alive: bool,
+            starts: usize,
+            last_yaml: String,
+        }
+        impl KernelLaunch for ProbeHostileKernel {
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                self.starts += 1;
+                self.last_yaml = yaml.to_string();
+                if yaml.contains(nodes::PROBE_LISTENER) {
+                    self.alive = false;
+                    return Err("listen 127.0.0.1: address in use".to_string());
+                }
+                self.alive = true;
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                self.alive
+            }
+        }
+        let dir = temp_dir("probe-fallback");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.add_local("a.yaml", &grouped_config());
+        book.settings.node_probe = true;
+        let mut kernel = ProbeHostileKernel { alive: false, starts: 0, last_yaml: String::new() };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        book.enable("p1", &RejectSource, &mut kernel);
+        let snapshot = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(snapshot.connected, "{:?}", snapshot.failure);
+        assert!(!kernel.last_yaml.contains(nodes::PROBE_LISTENER));
+        assert!(book.node_probe_port().is_none(), "per-node checks report unavailable");
+        // Toggling the switch gives the listener another chance.
+        let mut settings = book.settings.clone();
+        settings.node_probe = false;
+        book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!book.node_probe_suppressed);
+    }
+
+    #[test]
+    fn a_refresh_without_a_live_catalog_keeps_provider_streaks() {
+        let dir = temp_dir("streak-keep");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_subscription("https://example.com/sub");
+        let source = MapSource { items: HashMap::from([(
+            "https://example.com/sub".to_string(),
+            Ok(FetchedSubscription { content: r6_yaml(""), userinfo: None }),
+        )]) };
+        let mut kernel = node_kernel();
+        book.refresh_profile("p1", &source, &mut kernel);
+        book.record_auto_test("p1", &timeouts(&["a", "provider-node"]));
+        book.refresh_profile("p1", &source, &mut kernel);
+        assert!(book.profiles[0].timeout_streaks.contains_key("provider-node"), "not live: nothing pruned");
+    }
+
+    #[test]
+    fn idle_with_every_new_switch_off_adds_no_work() {
+        let dir = temp_dir("idle-off");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("a.yaml", &grouped_config());
+        let settings = KernelSettings::default();
+        assert!(!settings.node_probe && !settings.kill_switch && !settings.kill_switch_allow_lan);
+        let (yaml, _) = apply_settings(&grouped_config(), &settings, true).unwrap();
+        assert!(!yaml.contains(nodes::PROBE_GROUP) && !yaml.contains("kill-switch"));
+        let mut kernel = KsKernel::new();
+        let mut vpn = MemoryVpn::default();
+        assert!(!book.kill_switch_blocking());
+        assert!(book.retry_kill_switch_restart(&mut kernel, &mut vpn).is_none());
+        assert_eq!(kernel.starts, 0, "no restart attempt without a block");
+        assert!(!book.take_auto_test("p1"));
+        assert!(book.node_probe_port().is_none());
+        assert!(!serde_json::to_string(&book.snapshot()).unwrap().contains("kill_switch_blocking"));
+    }
+
+    #[test]
+    fn android_status_carries_the_hero_exit_node_its_cached_delay_and_the_mode() {
+        let item = |name: &str, delay: Option<u64>| nodes::NodeItemView {
+            name: name.into(),
+            delay_ms: delay,
+            ..Default::default()
+        };
+        let group = |name: &str, now: &str, members: Vec<nodes::NodeItemView>| NodeGroupView {
+            name: name.into(),
+            now: now.into(),
+            nodes: members,
+            ..Default::default()
+        };
+        let catalog = vec![
+            group("Proxy", "Auto", vec![item("Auto", None), item("HK", Some(80))]),
+            group("Auto", "HK", vec![item("HK", Some(80)), item("JP", None)]),
+            group("GLOBAL", "JP", vec![item("Proxy", None), item("JP", None)]),
+        ];
+        assert_eq!(hero_exit_node(&catalog, Some("rule")), (Some("HK".into()), Some(80)));
+        assert_eq!(hero_exit_node(&catalog, Some("global")), (Some("JP".into()), None));
+        assert_eq!(hero_exit_node(&catalog, Some("direct")), (None, None));
+        assert_eq!(hero_exit_node(&[], Some("rule")), (None, None));
+
+        let dir = temp_dir("android-link");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("a.yaml", &grouped_config());
+        let idle = book.link_status();
+        assert!(idle.node.is_none() && idle.delay_ms.is_none());
     }
 }

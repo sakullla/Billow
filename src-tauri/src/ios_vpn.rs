@@ -325,6 +325,8 @@ pub struct HostRequest {
     pub value: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index: Option<ShortcutsIndex>,
+    #[serde(rename = "allowLan", skip_serializing_if = "Option::is_none")]
+    pub allow_lan: Option<bool>,
 }
 
 impl HostRequest {
@@ -345,6 +347,7 @@ impl HostRequest {
             account: None,
             value: None,
             index: None,
+            allow_lan: None,
         }
     }
 
@@ -656,6 +659,38 @@ pub(crate) fn set_mac_recovery(enabled: bool) -> Result<(), IosVpnError> {
     request.enabled = Some(enabled);
     dispatch(&PlatformTransport, &request)?;
     Ok(())
+}
+
+/// Kill Switch flags the host reports back after saving them (R5).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct IosKillSwitch {
+    pub enabled: bool,
+    #[serde(rename = "allowLan")]
+    pub allow_lan: bool,
+}
+
+/// `{"command":"setKillSwitch","enabled":…,"allowLan":…}` (R5). The host
+/// sets `includeAllNetworks` / `excludeLocalNetworks`; they apply on the next
+/// tunnel start.
+pub(crate) fn set_kill_switch_with(
+    transport: &impl HostTransport,
+    enabled: bool,
+    allow_lan: bool,
+) -> Result<IosKillSwitch, IosVpnError> {
+    let mut request = HostRequest::new("setKillSwitch");
+    request.enabled = Some(enabled);
+    request.allow_lan = Some(allow_lan);
+    decode(dispatch(transport, &request)?)
+}
+
+pub(crate) fn set_kill_switch(enabled: bool, allow_lan: bool) -> Result<IosKillSwitch, IosVpnError> {
+    set_kill_switch_with(&PlatformTransport, enabled, allow_lan)
+}
+
+/// Stop the tunnel: with `includeAllNetworks` the system blocks while a
+/// failed tunnel stays configured, so 恢复网络 / switching off stops it (R5).
+pub(crate) fn stop_tunnel() -> Result<(), IosVpnError> {
+    disconnect_tunnel(&PlatformTransport)
 }
 
 #[tauri::command]
@@ -1458,5 +1493,18 @@ mod tests {
         assert_eq!(parsed["data"]["needsReload"], true);
         assert_eq!(parsed["data"]["needsReconnect"], false);
         assert_eq!(parsed["data"]["version"], "v2");
+    }
+
+
+    #[test]
+    fn kill_switch_request_carries_the_two_flags_and_decodes_the_reply() {
+        let mock = Mock::new(r#"{"ok":true,"data":{"enabled":true,"allowLan":false}}"#);
+        let applied = set_kill_switch_with(&mock, true, false).unwrap();
+        assert_eq!(applied, IosKillSwitch { enabled: true, allow_lan: false });
+        let sent: serde_json::Value = serde_json::from_str(&mock.seen.borrow()[0]).unwrap();
+        assert_eq!(sent, serde_json::json!({"command": "setKillSwitch", "enabled": true, "allowLan": false}));
+        // Other requests never carry allowLan.
+        let other = serde_json::to_string(&HostRequest::new("disconnect")).unwrap();
+        assert!(!other.contains("allowLan"), "{other}");
     }
 }

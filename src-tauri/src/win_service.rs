@@ -179,6 +179,16 @@ pub enum ServiceRequest {
         tun: bool,
     },
     Stop,
+    /// Kill Switch (R5): install the WFP block in a dynamic session owned by
+    /// the calling client process. `tun_interface` names the Wintun adapter.
+    KillSwitchArm {
+        #[serde(default)]
+        allow_lan: bool,
+        #[serde(default)]
+        tun_interface: Option<String>,
+    },
+    KillSwitchDisarm,
+    KillSwitchStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +222,9 @@ pub enum ServiceResponse {
     },
     Error {
         message: String,
+    },
+    KillSwitch {
+        armed: bool,
     },
 }
 
@@ -659,6 +672,139 @@ pub fn encode_response_line(response: &ServiceResponse) -> Result<String, String
     Ok(text)
 }
 
+// ─────────────────────────── Kill Switch WFP plan (R5) ───────────────────────────
+
+/// WFP layers the Kill Switch filters live in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfpLayer {
+    ConnectV4,
+    ConnectV6,
+    RecvAcceptV4,
+    RecvAcceptV6,
+}
+
+impl WfpLayer {
+    pub const ALL: [WfpLayer; 4] = [Self::ConnectV4, Self::ConnectV6, Self::RecvAcceptV4, Self::RecvAcceptV6];
+
+    pub fn is_v6(self) -> bool {
+        matches!(self, Self::ConnectV6 | Self::RecvAcceptV6)
+    }
+}
+
+/// One filter condition; all conditions of a filter must match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WfpCondition {
+    /// The policy-validated kernel image (`FWPM_CONDITION_ALE_APP_ID`).
+    AppPath(PathBuf),
+    /// `FWP_CONDITION_FLAG_IS_LOOPBACK`.
+    Loopback,
+    /// The Wintun adapter by LUID (`FWPM_CONDITION_IP_LOCAL_INTERFACE`).
+    InterfaceLuid(u64),
+    /// Fallback when the adapter alias is unknown: `IF_TYPE_PROP_VIRTUAL`.
+    InterfaceTypeVirtual,
+    /// UDP to a remote port (DHCP / DHCPv6 servers).
+    UdpRemotePort(u16),
+    RemoteV4 { addr: u32, mask: u32 },
+    RemoteV6 { addr: [u8; 16], prefix: u8 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WfpFilterPlan {
+    pub name: &'static str,
+    pub layer: WfpLayer,
+    pub permit: bool,
+    /// `FWP_UINT8` weight (0–15): permits outrank the catch-all block.
+    pub weight: u8,
+    pub conditions: Vec<WfpCondition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KillSwitchPlanInput {
+    pub kernel: PathBuf,
+    pub tun_luid: Option<u64>,
+    pub allow_lan: bool,
+}
+
+const fn v4(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    u32::from_be_bytes([a, b, c, d])
+}
+
+fn v4_prefix(bits: u8) -> u32 {
+    if bits == 0 { 0 } else { u32::MAX << (32 - u32::from(bits)) }
+}
+
+/// Private and link-local ranges reachable while `allow_lan` is on.
+pub const LAN_V4: [(u32, u8); 5] = [
+    (v4(10, 0, 0, 0), 8),
+    (v4(172, 16, 0, 0), 12),
+    (v4(192, 168, 0, 0), 16),
+    (v4(169, 254, 0, 0), 16),
+    (v4(224, 0, 0, 0), 4),
+];
+pub const LAN_V6: [([u8; 16], u8); 3] = [
+    ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
+    ([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7),
+    ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
+];
+
+/// The filters the service installs for an armed Kill Switch: on every
+/// ALE connect / accept layer (v4 and v6) loopback, the kernel image, the
+/// Wintun adapter, DHCP and (optionally) private ranges are permitted, and a
+/// condition-less block catches everything else. Pure, so it is unit tested;
+/// the service turns it into `FwpmFilterAdd0` calls.
+pub fn plan_kill_switch_filters(input: &KillSwitchPlanInput) -> Vec<WfpFilterPlan> {
+    let mut plan = Vec::new();
+    for layer in WfpLayer::ALL {
+        let mut permit = |name: &'static str, conditions: Vec<WfpCondition>| {
+            plan.push(WfpFilterPlan { name, layer, permit: true, weight: 15, conditions });
+        };
+        permit("billow-ks-loopback", vec![WfpCondition::Loopback]);
+        permit("billow-ks-kernel", vec![WfpCondition::AppPath(input.kernel.clone())]);
+        permit(
+            "billow-ks-tun",
+            vec![match input.tun_luid {
+                Some(luid) => WfpCondition::InterfaceLuid(luid),
+                None => WfpCondition::InterfaceTypeVirtual,
+            }],
+        );
+        if matches!(layer, WfpLayer::ConnectV4 | WfpLayer::ConnectV6) {
+            let dhcp = if layer.is_v6() { 547 } else { 67 };
+            permit("billow-ks-dhcp", vec![WfpCondition::UdpRemotePort(dhcp)]);
+        }
+        if input.allow_lan {
+            if layer.is_v6() {
+                for (addr, prefix) in LAN_V6 {
+                    permit("billow-ks-lan", vec![WfpCondition::RemoteV6 { addr, prefix }]);
+                }
+            } else {
+                for (addr, bits) in LAN_V4 {
+                    permit("billow-ks-lan", vec![WfpCondition::RemoteV4 { addr, mask: v4_prefix(bits) }]);
+                }
+            }
+        }
+        plan.push(WfpFilterPlan { name: "billow-ks-block", layer, permit: false, weight: 0, conditions: Vec::new() });
+    }
+    plan
+}
+
+/// Kill Switch client calls (one short pipe connection each). The block is
+/// owned by this client process: the service lifts it when the process exits,
+/// and the dynamic WFP session disappears with the service.
+#[cfg(not(target_os = "windows"))]
+pub fn kill_switch_arm(_allow_lan: bool, _tun_interface: Option<&str>) -> Result<(), String> {
+    Err(i18n::tr(Key::WinServiceUnsupported).to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn kill_switch_disarm() -> Result<(), String> {
+    Err(i18n::tr(Key::WinServiceUnsupported).to_string())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn kill_switch_status() -> Result<bool, String> {
+    Err(i18n::tr(Key::WinServiceUnsupported).to_string())
+}
+
 // ─────────────────────────── Non-Windows Stubs ───────────────────────────
 
 #[cfg(not(target_os = "windows"))]
@@ -725,6 +871,7 @@ mod platform {
         EditionConfig, FLAG_INSTALL, FLAG_POLICY_SOURCE, FLAG_REPAIR, FLAG_RESTART, FLAG_RUN,
         FLAG_UNINSTALL, MAX_IPC_LINE_BYTES, ServiceInstallContext, ServiceRequest, ServiceResponse,
         ServiceState, TrustedServicePolicy, ValidatedLaunch, WinServiceStatus,
+        KillSwitchPlanInput, WfpCondition, WfpLayer, plan_kill_switch_filters,
         classify_service_state, decode_request_line, encode_response_line, expected_version,
         has_reparse_or_symlink, paths_equal, stage_rust_runtime,
         validate_launch_paths_with_policy, validate_pinned_rust_runtime, verify_client_image_path,
@@ -1489,6 +1636,13 @@ mod platform {
         active_pid: AtomicU32,
         status_handle: Mutex<usize>,
         active_kernel: Mutex<Option<ManagedKernel>>,
+        /// Image of the last policy-validated kernel launch; the Kill Switch
+        /// permits exactly this AppID.
+        last_kernel: Mutex<Option<PathBuf>>,
+        /// Armed Kill Switch (R5): closing the dynamic WFP session removes
+        /// every filter, so dropping it is the disarm.
+        kill_switch: Mutex<Option<(u64, wfp::DynamicSession)>>,
+        kill_switch_owner: AtomicU64,
     }
 
     impl ServiceRuntimeState {
@@ -1501,7 +1655,36 @@ mod platform {
                 active_pid: AtomicU32::new(0),
                 status_handle: Mutex::new(0),
                 active_kernel: Mutex::new(None),
+                last_kernel: Mutex::new(None),
+                kill_switch: Mutex::new(None),
+                kill_switch_owner: AtomicU64::new(0),
             }
+        }
+
+        fn kill_switch_armed(&self) -> bool {
+            self.kill_switch.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        }
+
+        fn disarm_kill_switch(&self) {
+            let taken = self.kill_switch.lock().unwrap_or_else(|p| p.into_inner()).take();
+            drop(taken);
+        }
+
+        /// Arm for `owner`; a new arm replaces the previous session.
+        fn arm_kill_switch(&self, owner: u64, allow_lan: bool, tun_interface: Option<&str>) -> Result<(), String> {
+            let kernel = self
+                .last_kernel
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .ok_or_else(|| "内核没有经后台服务启动，无法启用 Kill Switch".to_string())?;
+            let tun_luid = tun_interface.and_then(wfp::interface_luid);
+            let plan = plan_kill_switch_filters(&KillSwitchPlanInput { kernel, tun_luid, allow_lan });
+            let session = wfp::DynamicSession::install(&plan)?;
+            let mut guard = self.kill_switch.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some((owner, session));
+            self.kill_switch_owner.store(owner, Ordering::Release);
+            Ok(())
         }
 
         fn stop_active_kernel(&self) {
@@ -1847,6 +2030,7 @@ mod platform {
         };
         let cancel_event = Arc::new(cancel_event);
         let session_done = Arc::new(AtomicBool::new(false));
+        let owner_proc = client_proc.try_clone().ok().map(Arc::new);
 
         // Watch client process exit and service stop so a crashed UI never leaves an elevated kernel.
         let watch_done = Arc::clone(&session_done);
@@ -1910,6 +2094,42 @@ mod platform {
                     state.stop_if_owned(session_id);
                     let _ = write_response(&pipe, &ServiceResponse::Stopped);
                 }
+                ServiceRequest::KillSwitchArm { allow_lan, tun_interface } => {
+                    let Some(owner_proc) = owner_proc.clone() else {
+                        let _ = write_response(&pipe, &ServiceResponse::Error { message: "客户端进程不可用".to_string() });
+                        continue;
+                    };
+                    match state.arm_kill_switch(session_id, allow_lan, tun_interface.as_deref()) {
+                        Ok(()) => {
+                            // The block belongs to the client process: lift it
+                            // when that process exits (crash, quit) so a dead UI
+                            // never leaves the machine offline.
+                            std::thread::spawn(move || {
+                                let handles = [owner_proc.as_raw_handle(), state.stop_event.as_raw_handle()];
+                                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
+                                if state.kill_switch_owner.load(Ordering::Acquire) == session_id {
+                                    let guard = state.kill_switch.lock().unwrap_or_else(|p| p.into_inner());
+                                    let owned = guard.as_ref().is_some_and(|(owner, _)| *owner == session_id);
+                                    drop(guard);
+                                    if owned {
+                                        state.disarm_kill_switch();
+                                    }
+                                }
+                            });
+                            let _ = write_response(&pipe, &ServiceResponse::KillSwitch { armed: true });
+                        }
+                        Err(message) => {
+                            let _ = write_response(&pipe, &ServiceResponse::Error { message });
+                        }
+                    }
+                }
+                ServiceRequest::KillSwitchDisarm => {
+                    state.disarm_kill_switch();
+                    let _ = write_response(&pipe, &ServiceResponse::KillSwitch { armed: false });
+                }
+                ServiceRequest::KillSwitchStatus => {
+                    let _ = write_response(&pipe, &ServiceResponse::KillSwitch { armed: state.kill_switch_armed() });
+                }
                 ServiceRequest::Launch {
                     kernel,
                     home,
@@ -1930,6 +2150,8 @@ mod platform {
                     state.stop_active_kernel();
                     match spawn_validated_kernel(&validated, Arc::clone(&pipe), state, session_id) {
                         Ok((managed, pid)) => {
+                            *state.last_kernel.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(validated.kernel.clone());
                             {
                                 let mut guard = state
                                     .active_kernel
@@ -2544,6 +2766,398 @@ mod platform {
         }
     }
 
+    fn kill_switch_request(request: &ServiceRequest) -> Result<bool, String> {
+        let cfg = EditionConfig::current();
+        let pipe = connect_pipe_overlapped(cfg.pipe_name, 800).map_err(|err| err.to_string())?;
+        let line = serde_json::to_string(request).map_err(|e| e.to_string())? + "\n";
+        pipe.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        let mut reader = OverlappedLineReader::new(Arc::clone(&pipe));
+        loop {
+            let Some(line) = reader.read_line(None).map_err(|e| e.to_string())? else {
+                return Err("后台服务连接意外关闭".to_string());
+            };
+            match serde_json::from_str::<ServiceResponse>(line.trim()).map_err(|e| format!("服务响应无效: {e}"))? {
+                ServiceResponse::KillSwitch { armed } => return Ok(armed),
+                ServiceResponse::Error { message } => return Err(message),
+                _ => continue,
+            }
+        }
+    }
+
+    pub fn kill_switch_arm(allow_lan: bool, tun_interface: Option<&str>) -> Result<(), String> {
+        kill_switch_request(&ServiceRequest::KillSwitchArm {
+            allow_lan,
+            tun_interface: tun_interface.map(str::to_string),
+        })
+        .map(|_| ())
+    }
+
+    pub fn kill_switch_disarm() -> Result<(), String> {
+        kill_switch_request(&ServiceRequest::KillSwitchDisarm).map(|_| ())
+    }
+
+    pub fn kill_switch_status() -> Result<bool, String> {
+        kill_switch_request(&ServiceRequest::KillSwitchStatus)
+    }
+
+    /// Windows Filtering Platform calls for the Kill Switch (R5). Filters are
+    /// added to a `FWPM_SESSION_FLAG_DYNAMIC` session: closing the engine
+    /// handle (disarm, service exit or crash) removes all of them.
+    mod wfp {
+        use std::ffi::c_void;
+        use super::{WfpCondition, WfpLayer, wide};
+        use crate::win_service::WfpFilterPlan;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        pub struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+
+        const fn guid(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Guid {
+            Guid { data1, data2, data3, data4 }
+        }
+
+        const LAYER_ALE_AUTH_CONNECT_V4: Guid = guid(0xc38d57d1, 0x05a7, 0x4c33, [0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82]);
+        const LAYER_ALE_AUTH_CONNECT_V6: Guid = guid(0x4a72393b, 0x319f, 0x44bc, [0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4]);
+        const LAYER_ALE_AUTH_RECV_ACCEPT_V4: Guid = guid(0xe1cd9fe7, 0xf4b5, 0x4273, [0x96, 0xc0, 0x59, 0x2e, 0x48, 0x7b, 0x86, 0x50]);
+        const LAYER_ALE_AUTH_RECV_ACCEPT_V6: Guid = guid(0xa3b42c97, 0x9f04, 0x4672, [0xb8, 0x7e, 0xce, 0xe9, 0xc4, 0x83, 0x25, 0x7f]);
+        const CONDITION_ALE_APP_ID: Guid = guid(0xd78e1e87, 0x8644, 0x4ea5, [0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71]);
+        const CONDITION_FLAGS: Guid = guid(0x632ce23b, 0x5167, 0x435c, [0x86, 0xd7, 0xe9, 0x03, 0x68, 0x4a, 0xa8, 0x0c]);
+        const CONDITION_IP_LOCAL_INTERFACE: Guid = guid(0x4cd62a49, 0x59c3, 0x4969, [0xb7, 0xf3, 0xbd, 0xa5, 0xd3, 0x28, 0x90, 0xa4]);
+        const CONDITION_INTERFACE_TYPE: Guid = guid(0xdaf8cd14, 0xe09e, 0x4c93, [0xa5, 0xae, 0xc5, 0xc1, 0x3b, 0x73, 0xff, 0xca]);
+        const CONDITION_IP_REMOTE_ADDRESS: Guid = guid(0xb235ae9a, 0x1d64, 0x49b8, [0xa4, 0x4c, 0x5f, 0xf3, 0xd9, 0x09, 0x50, 0x45]);
+        const CONDITION_IP_REMOTE_PORT: Guid = guid(0xc35a604d, 0xd22b, 0x4e1a, [0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b]);
+        const CONDITION_IP_PROTOCOL: Guid = guid(0x3971ef2b, 0x623e, 0x4f9a, [0x8c, 0xb1, 0x6e, 0x79, 0xb8, 0x06, 0xb9, 0xa7]);
+
+        const FWP_EMPTY: u32 = 0;
+        const FWP_UINT8: u32 = 1;
+        const FWP_UINT16: u32 = 2;
+        const FWP_UINT32: u32 = 3;
+        const FWP_UINT64: u32 = 4;
+        const FWP_BYTE_BLOB_TYPE: u32 = 12;
+        const FWP_V4_ADDR_MASK: u32 = 0x100;
+        const FWP_V6_ADDR_MASK: u32 = 0x101;
+        const FWP_MATCH_EQUAL: u32 = 0;
+        const FWP_MATCH_FLAGS_ALL_SET: u32 = 6;
+        const FWP_ACTION_BLOCK: u32 = 0x0000_1001;
+        const FWP_ACTION_PERMIT: u32 = 0x0000_1002;
+        const FWP_CONDITION_FLAG_IS_LOOPBACK: u32 = 0x0000_0001;
+        const FWPM_SESSION_FLAG_DYNAMIC: u32 = 0x0000_0001;
+        const RPC_C_AUTHN_WINNT: u32 = 10;
+        const IPPROTO_UDP: u8 = 17;
+        const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+
+        #[repr(C)]
+        struct DisplayData {
+            name: *mut u16,
+            description: *mut u16,
+        }
+
+        #[repr(C)]
+        struct ByteBlob {
+            size: u32,
+            data: *mut u8,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        union ValueData {
+            uint8: u8,
+            uint16: u16,
+            uint32: u32,
+            pointer: *const c_void,
+        }
+
+        #[repr(C)]
+        struct Value {
+            kind: u32,
+            data: ValueData,
+        }
+
+        #[repr(C)]
+        struct Condition {
+            field_key: Guid,
+            match_type: u32,
+            value: Value,
+        }
+
+        #[repr(C)]
+        struct Action {
+            kind: u32,
+            filter_type: Guid,
+        }
+
+        #[repr(C)]
+        union ProviderContext {
+            raw_context: u64,
+            provider_context_key: Guid,
+        }
+
+        #[repr(C)]
+        struct Filter {
+            filter_key: Guid,
+            display_data: DisplayData,
+            flags: u32,
+            provider_key: *mut Guid,
+            provider_data: ByteBlob,
+            layer_key: Guid,
+            sub_layer_key: Guid,
+            weight: Value,
+            num_filter_conditions: u32,
+            filter_condition: *mut Condition,
+            action: Action,
+            provider_context: ProviderContext,
+            reserved: *mut Guid,
+            filter_id: u64,
+            effective_weight: Value,
+        }
+
+        #[repr(C)]
+        struct Session {
+            session_key: Guid,
+            display_data: DisplayData,
+            flags: u32,
+            txn_wait_timeout_in_msec: u32,
+            process_id: u32,
+            sid: *mut c_void,
+            username: *mut u16,
+            kernel_mode: i32,
+        }
+
+        #[repr(C)]
+        struct V4AddrMask {
+            addr: u32,
+            mask: u32,
+        }
+
+        #[repr(C)]
+        struct V6AddrMask {
+            addr: [u8; 16],
+            prefix_length: u8,
+        }
+
+        #[link(name = "fwpuclnt")]
+        unsafe extern "system" {
+            fn FwpmEngineOpen0(
+                server_name: *const u16,
+                authn_service: u32,
+                auth_identity: *mut c_void,
+                session: *const Session,
+                engine_handle: *mut *mut c_void,
+            ) -> u32;
+            fn FwpmEngineClose0(engine_handle: *mut c_void) -> u32;
+            fn FwpmTransactionBegin0(engine_handle: *mut c_void, flags: u32) -> u32;
+            fn FwpmTransactionCommit0(engine_handle: *mut c_void) -> u32;
+            fn FwpmTransactionAbort0(engine_handle: *mut c_void) -> u32;
+            fn FwpmFilterAdd0(
+                engine_handle: *mut c_void,
+                filter: *const Filter,
+                sd: *mut c_void,
+                id: *mut u64,
+            ) -> u32;
+            fn FwpmGetAppIdFromFileName0(file_name: *const u16, app_id: *mut *mut ByteBlob) -> u32;
+            fn FwpmFreeMemory0(p: *mut *mut c_void);
+        }
+
+        #[link(name = "iphlpapi")]
+        unsafe extern "system" {
+            fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32;
+        }
+
+        /// LUID of the Wintun adapter named `alias`, if it exists.
+        pub fn interface_luid(alias: &str) -> Option<u64> {
+            let alias = alias.trim();
+            if alias.is_empty() {
+                return None;
+            }
+            let name = wide(alias);
+            let mut luid = 0u64;
+            (unsafe { ConvertInterfaceAliasToLuid(name.as_ptr(), &mut luid) } == 0 && luid != 0).then_some(luid)
+        }
+
+        /// Owner of the dynamic WFP engine handle.
+        pub struct DynamicSession {
+            engine: *mut c_void,
+        }
+
+        // The handle is only closed once, from whichever thread drops it.
+        unsafe impl Send for DynamicSession {}
+
+        impl Drop for DynamicSession {
+            fn drop(&mut self) {
+                if !self.engine.is_null() {
+                    unsafe { FwpmEngineClose0(self.engine) };
+                }
+            }
+        }
+
+        fn layer_key(layer: WfpLayer) -> Guid {
+            match layer {
+                WfpLayer::ConnectV4 => LAYER_ALE_AUTH_CONNECT_V4,
+                WfpLayer::ConnectV6 => LAYER_ALE_AUTH_CONNECT_V6,
+                WfpLayer::RecvAcceptV4 => LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                WfpLayer::RecvAcceptV6 => LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            }
+        }
+
+        /// Storage that keeps every pointer handed to `FwpmFilterAdd0` alive
+        /// for the duration of the call.
+        struct AppIds(Vec<*mut ByteBlob>);
+
+        impl Drop for AppIds {
+            fn drop(&mut self) {
+                for blob in self.0.drain(..) {
+                    let mut pointer = blob.cast::<c_void>();
+                    unsafe { FwpmFreeMemory0(&mut pointer) };
+                }
+            }
+        }
+
+        fn status(code: u32, what: &str) -> Result<(), String> {
+            if code == 0 { Ok(()) } else { Err(format!("{what} 失败（0x{code:08x}）")) }
+        }
+
+        impl DynamicSession {
+            pub fn install(plan: &[WfpFilterPlan]) -> Result<Self, String> {
+                let mut name = wide("Billow Kill Switch");
+                let session = Session {
+                    session_key: guid(0, 0, 0, [0; 8]),
+                    display_data: DisplayData { name: name.as_mut_ptr(), description: std::ptr::null_mut() },
+                    flags: FWPM_SESSION_FLAG_DYNAMIC,
+                    txn_wait_timeout_in_msec: 0,
+                    process_id: 0,
+                    sid: std::ptr::null_mut(),
+                    username: std::ptr::null_mut(),
+                    kernel_mode: 0,
+                };
+                let mut engine: *mut c_void = std::ptr::null_mut();
+                status(
+                    unsafe { FwpmEngineOpen0(std::ptr::null(), RPC_C_AUTHN_WINNT, std::ptr::null_mut(), &session, &mut engine) },
+                    "FwpmEngineOpen0",
+                )?;
+                let owned = Self { engine };
+                status(unsafe { FwpmTransactionBegin0(engine, 0) }, "FwpmTransactionBegin0")?;
+                match owned.add_all(plan) {
+                    Ok(()) => {
+                        status(unsafe { FwpmTransactionCommit0(engine) }, "FwpmTransactionCommit0")?;
+                        Ok(owned)
+                    }
+                    Err(error) => {
+                        unsafe { FwpmTransactionAbort0(engine) };
+                        Err(error)
+                    }
+                }
+            }
+
+            fn add_all(&self, plan: &[WfpFilterPlan]) -> Result<(), String> {
+                let mut app_ids = AppIds(Vec::new());
+                for item in plan {
+                    // Values referenced by pointer must outlive FwpmFilterAdd0.
+                    let mut u64_values: Vec<Box<u64>> = Vec::new();
+                    let mut v4_values: Vec<Box<V4AddrMask>> = Vec::new();
+                    let mut v6_values: Vec<Box<V6AddrMask>> = Vec::new();
+                    let mut conditions: Vec<Condition> = Vec::new();
+                    for condition in &item.conditions {
+                        match condition {
+                            WfpCondition::AppPath(path) => {
+                                let file = wide(&path.to_string_lossy());
+                                let mut blob: *mut ByteBlob = std::ptr::null_mut();
+                                status(unsafe { FwpmGetAppIdFromFileName0(file.as_ptr(), &mut blob) }, "FwpmGetAppIdFromFileName0")?;
+                                app_ids.0.push(blob);
+                                conditions.push(Condition {
+                                    field_key: CONDITION_ALE_APP_ID,
+                                    match_type: FWP_MATCH_EQUAL,
+                                    value: Value { kind: FWP_BYTE_BLOB_TYPE, data: ValueData { pointer: blob.cast() } },
+                                });
+                            }
+                            WfpCondition::Loopback => conditions.push(Condition {
+                                field_key: CONDITION_FLAGS,
+                                match_type: FWP_MATCH_FLAGS_ALL_SET,
+                                value: Value { kind: FWP_UINT32, data: ValueData { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK } },
+                            }),
+                            WfpCondition::InterfaceLuid(luid) => {
+                                let boxed = Box::new(*luid);
+                                let pointer: *const u64 = &*boxed;
+                                u64_values.push(boxed);
+                                conditions.push(Condition {
+                                    field_key: CONDITION_IP_LOCAL_INTERFACE,
+                                    match_type: FWP_MATCH_EQUAL,
+                                    value: Value { kind: FWP_UINT64, data: ValueData { pointer: pointer.cast() } },
+                                });
+                            }
+                            WfpCondition::InterfaceTypeVirtual => conditions.push(Condition {
+                                field_key: CONDITION_INTERFACE_TYPE,
+                                match_type: FWP_MATCH_EQUAL,
+                                value: Value { kind: FWP_UINT32, data: ValueData { uint32: IF_TYPE_PROP_VIRTUAL } },
+                            }),
+                            WfpCondition::UdpRemotePort(port) => {
+                                conditions.push(Condition {
+                                    field_key: CONDITION_IP_PROTOCOL,
+                                    match_type: FWP_MATCH_EQUAL,
+                                    value: Value { kind: FWP_UINT8, data: ValueData { uint8: IPPROTO_UDP } },
+                                });
+                                conditions.push(Condition {
+                                    field_key: CONDITION_IP_REMOTE_PORT,
+                                    match_type: FWP_MATCH_EQUAL,
+                                    value: Value { kind: FWP_UINT16, data: ValueData { uint16: *port } },
+                                });
+                            }
+                            WfpCondition::RemoteV4 { addr, mask } => {
+                                let boxed = Box::new(V4AddrMask { addr: *addr, mask: *mask });
+                                let pointer: *const V4AddrMask = &*boxed;
+                                v4_values.push(boxed);
+                                conditions.push(Condition {
+                                    field_key: CONDITION_IP_REMOTE_ADDRESS,
+                                    match_type: FWP_MATCH_EQUAL,
+                                    value: Value { kind: FWP_V4_ADDR_MASK, data: ValueData { pointer: pointer.cast() } },
+                                });
+                            }
+                            WfpCondition::RemoteV6 { addr, prefix } => {
+                                let boxed = Box::new(V6AddrMask { addr: *addr, prefix_length: *prefix });
+                                let pointer: *const V6AddrMask = &*boxed;
+                                v6_values.push(boxed);
+                                conditions.push(Condition {
+                                    field_key: CONDITION_IP_REMOTE_ADDRESS,
+                                    match_type: FWP_MATCH_EQUAL,
+                                    value: Value { kind: FWP_V6_ADDR_MASK, data: ValueData { pointer: pointer.cast() } },
+                                });
+                            }
+                        }
+                    }
+                    let mut name = wide(item.name);
+                    let filter = Filter {
+                        filter_key: guid(0, 0, 0, [0; 8]),
+                        display_data: DisplayData { name: name.as_mut_ptr(), description: std::ptr::null_mut() },
+                        flags: 0,
+                        provider_key: std::ptr::null_mut(),
+                        provider_data: ByteBlob { size: 0, data: std::ptr::null_mut() },
+                        layer_key: layer_key(item.layer),
+                        sub_layer_key: guid(0, 0, 0, [0; 8]),
+                        weight: Value { kind: FWP_UINT8, data: ValueData { uint8: item.weight.min(15) } },
+                        num_filter_conditions: conditions.len() as u32,
+                        filter_condition: if conditions.is_empty() { std::ptr::null_mut() } else { conditions.as_mut_ptr() },
+                        action: Action {
+                            kind: if item.permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK },
+                            filter_type: guid(0, 0, 0, [0; 8]),
+                        },
+                        provider_context: ProviderContext { raw_context: 0 },
+                        reserved: std::ptr::null_mut(),
+                        filter_id: 0,
+                        effective_weight: Value { kind: FWP_EMPTY, data: ValueData { uint32: 0 } },
+                    };
+                    let mut id = 0u64;
+                    status(unsafe { FwpmFilterAdd0(self.engine, &filter, std::ptr::null_mut(), &mut id) }, "FwpmFilterAdd0")?;
+                    drop((u64_values, v4_values, v6_values));
+                }
+                Ok(())
+            }
+        }
+    }
+
     // ─────────────── Client Session for ProcessRuntime::launch ───────────────
 
     pub struct WinServiceSession {
@@ -2721,8 +3335,8 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 pub use platform::{
-    WinServiceSession, install, install_with_context, repair, repair_with_context, restart,
-    run_service_if_requested, status, uninstall,
+    WinServiceSession, install, install_with_context, kill_switch_arm, kill_switch_disarm, repair,
+    repair_with_context, restart, run_service_if_requested, status, uninstall,
 };
 
 #[cfg(test)]
@@ -3092,6 +3706,71 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+
+    #[test]
+    fn kill_switch_plan_permits_kernel_loopback_tun_and_dhcp_then_blocks_the_rest() {
+        let kernel = PathBuf::from(r"C:\ProgramData\Billow-Rust\service\runtime\billow-kernel.exe");
+        let plan = plan_kill_switch_filters(&KillSwitchPlanInput { kernel: kernel.clone(), tun_luid: Some(42), allow_lan: false });
+        for layer in WfpLayer::ALL {
+            let filters: Vec<&WfpFilterPlan> = plan.iter().filter(|item| item.layer == layer).collect();
+            let blocks: Vec<&&WfpFilterPlan> = filters.iter().filter(|item| !item.permit).collect();
+            assert_eq!(blocks.len(), 1, "{layer:?}: one catch-all block");
+            assert!(blocks[0].conditions.is_empty() && blocks[0].weight == 0);
+            assert!(filters.iter().filter(|item| item.permit).all(|item| item.weight > blocks[0].weight));
+            let has = |condition: &WfpCondition| filters.iter().any(|item| item.permit && item.conditions.contains(condition));
+            assert!(has(&WfpCondition::Loopback));
+            assert!(has(&WfpCondition::AppPath(kernel.clone())));
+            assert!(has(&WfpCondition::InterfaceLuid(42)));
+            assert!(!filters.iter().any(|item| item.name == "billow-ks-lan"), "LAN blocked by default");
+        }
+        let dhcp: Vec<(WfpLayer, &WfpCondition)> = plan
+            .iter()
+            .filter(|item| item.name == "billow-ks-dhcp")
+            .map(|item| (item.layer, &item.conditions[0]))
+            .collect();
+        assert_eq!(dhcp, [(WfpLayer::ConnectV4, &WfpCondition::UdpRemotePort(67)), (WfpLayer::ConnectV6, &WfpCondition::UdpRemotePort(547))]);
+    }
+
+    #[test]
+    fn kill_switch_plan_opens_private_ranges_only_with_allow_lan_and_falls_back_to_virtual_adapters() {
+        let plan = plan_kill_switch_filters(&KillSwitchPlanInput { kernel: PathBuf::from("k.exe"), tun_luid: None, allow_lan: true });
+        assert!(plan.iter().any(|item| item.conditions == [WfpCondition::InterfaceTypeVirtual]));
+        let lan_v4: Vec<&WfpCondition> = plan
+            .iter()
+            .filter(|item| item.layer == WfpLayer::ConnectV4 && item.name == "billow-ks-lan")
+            .map(|item| &item.conditions[0])
+            .collect();
+        assert!(lan_v4.contains(&&WfpCondition::RemoteV4 { addr: 0x0a00_0000, mask: 0xff00_0000 }));
+        assert!(lan_v4.contains(&&WfpCondition::RemoteV4 { addr: 0xac10_0000, mask: 0xfff0_0000 }));
+        assert!(lan_v4.contains(&&WfpCondition::RemoteV4 { addr: 0xc0a8_0000, mask: 0xffff_0000 }));
+        let lan_v6 = plan.iter().filter(|item| item.layer == WfpLayer::ConnectV6 && item.name == "billow-ks-lan").count();
+        assert_eq!(lan_v6, LAN_V6.len());
+        assert!(plan
+            .iter()
+            .filter(|item| item.layer.is_v6())
+            .all(|item| !item.conditions.iter().any(|c| matches!(c, WfpCondition::RemoteV4 { .. }))));
+    }
+
+    #[test]
+    fn kill_switch_requests_are_on_the_ipc_allow_list() {
+        for (line, expected) in [
+            (r#"{"cmd":"kill_switch_arm","allow_lan":true,"tun_interface":"Meta"}"#, ServiceRequest::KillSwitchArm { allow_lan: true, tun_interface: Some("Meta".into()) }),
+            (r#"{"cmd":"kill_switch_arm"}"#, ServiceRequest::KillSwitchArm { allow_lan: false, tun_interface: None }),
+            (r#"{"cmd":"kill_switch_disarm"}"#, ServiceRequest::KillSwitchDisarm),
+            (r#"{"cmd":"kill_switch_status"}"#, ServiceRequest::KillSwitchStatus),
+        ] {
+            assert_eq!(decode_request_line(line).unwrap(), expected);
+        }
+        assert!(decode_request_line(r#"{"cmd":"kill_switch_everything"}"#).is_err());
+        let armed = encode_response_line(&ServiceResponse::KillSwitch { armed: true }).unwrap();
+        assert_eq!(armed.trim(), r#"{"type":"kill_switch","armed":true}"#);
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(kill_switch_arm(false, None).is_err());
+            assert!(kill_switch_status().is_err());
         }
     }
 }
