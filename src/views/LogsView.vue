@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
@@ -20,6 +20,21 @@ import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynam
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
+const backBarTargetExists = ref(
+  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
+)
+watch(
+  () => [props.compact, mobileBackBar?.value] as const,
+  () => {
+    backBarTargetExists.value =
+      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
+  },
+  { flush: 'post' },
+)
+const useMobileBackActions = computed(() =>
+  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
+)
 
 type Filter = 'all' | 'issues' | LogLevel
 interface LogEntry {
@@ -671,13 +686,28 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 
 <template>
   <div class="page logs">
+    <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
+      <button
+        type="button"
+        class="btn ghost sm mobile-back-pause"
+        :class="{ active: paused }"
+        :disabled="!canPause"
+        :title="!canPause ? tr('未连接且暂无日志') : undefined"
+        :aria-pressed="paused"
+        data-testid="pause-logs"
+        @click="togglePause"
+      >
+        <Icon :name="paused ? 'play' : 'pause'" :size="14" />{{ paused ? tr('继续') : tr('暂停') }}
+      </button>
+    </Teleport>
+
     <LargeTitleHeader :title="tr('日志')">
       <template #subtitle>
         <span data-testid="log-count">{{ source.length }} {{ tr('条') }}</span>
         <template v-if="isFiltered"> {{ tr('· 显示') }} {{ lines.length }} {{ tr('条') }}</template>
         · {{ counts.warning }} {{ tr('警告 ·') }} {{ counts.error }} {{ tr('错误') }} <template v-if="paused"> {{ tr('· 暂停于') }} {{ formatClock(pausedAt ?? 0) }}</template>
       </template>
-      <template #actions>
+      <template v-if="!useMobileBackActions" #actions>
         <button
           type="button"
           class="btn ghost sm"
@@ -704,7 +734,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       @select="onMore"
     >
       <template #filters>
-        <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :label="tr('日志级别')" />
+        <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :scrollable="compact" :label="tr('日志级别')" />
         <div class="log-runtime-level" :class="{ 'is-compact': compact }" :title="tr('内核日志级别')">
           <span class="small muted log-runtime-label" data-testid="runtime-log-level-label">{{ compact ? tr('内核级别') : tr('内核日志级别') }}</span>
           <SelectField
@@ -915,6 +945,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       :open="detailLine !== null"
       :title="tr('日志详情')"
       :subtitle="detailLine ? formatClock(detailLine.time_ms) : undefined"
+      detent="medium"
       @close="detailLine = null"
     >
       <div v-if="detailLine" class="log-detail-body" data-testid="log-detail-body">

@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import LargeTitleHeader from '../components/LargeTitleHeader.vue'
@@ -11,9 +11,24 @@ import Segmented from '../components/Segmented.vue'
 import { useStore } from '../lib/store'
 import type { AppMode, InstalledApp } from '../lib/types'
 
-defineProps<{ compact?: boolean }>()
+const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
+const backBarTargetExists = ref(
+  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
+)
+watch(
+  () => [props.compact, mobileBackBar?.value] as const,
+  () => {
+    backBarTargetExists.value =
+      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
+  },
+  { flush: 'post' },
+)
+const useMobileBackActions = computed(() =>
+  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
+)
 
 const MODES: { id: AppMode; label: string }[] = [
   { id: 'exclude', get label() { return tr('绕过选中应用') } },
@@ -318,11 +333,19 @@ watch(
 
 <template>
   <div class="page apps">
+    <Teleport v-if="useMobileBackActions && saving !== 'idle'" to="#mobile-back-actions">
+      <span class="muted small apps-saving" aria-live="polite" data-testid="apps-saving">
+        <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
+        <Icon v-else name="check" :size="13" />
+        {{ saving === 'pending' ? (snap.vpn ? tr('正在应用') : tr('正在保存')) : tr('已保存') }}
+      </span>
+    </Teleport>
+
     <LargeTitleHeader :title="tr('应用访问控制')">
       <template #subtitle>
         <span aria-live="polite" data-testid="apps-summary">{{ summary }}</span>
       </template>
-      <template v-if="saving !== 'idle'" #actions>
+      <template v-if="!useMobileBackActions && saving !== 'idle'" #actions>
         <span class="muted small apps-saving" aria-live="polite" data-testid="apps-saving">
           <span v-if="saving === 'pending'" class="spinner xs" aria-hidden="true" />
           <Icon v-else name="check" :size="13" />

@@ -137,4 +137,22 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(clearLogs).not.toHaveBeenCalled()
     expect(document.body.querySelector('[data-testid="confirm-clear-logs"]')).not.toBeNull()
   })
+
+  it('keeps mobile ConnectionsView toolbar to one segmented bar + filter sheet and desktop table full-width fluid', async () => {
+    const mobile = await mountPage(ConnectionsView, { connected: true, compact: true })
+    const toolbar = mobile.wrapper.get('.page-toolbar')
+    expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
+    expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="connection-sort"]').exists()).toBe(true)
+    expect(toolbar.find('[data-testid="toggle-conn-filters"]').exists()).toBe(true)
+    await toolbar.get('[data-testid="toggle-conn-filters"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-view-mode"]')).not.toBeNull()
+    expect(document.body.querySelector('[data-testid="conn-filter-drawer"] [data-testid="connection-route-filter"]')).not.toBeNull()
+
+    const desktop = await mountPage(ConnectionsView, { connected: true, compact: false })
+    expect(desktop.wrapper.find('.conn-table th.col-host').exists()).toBe(true)
+    expect(desktop.wrapper.find('.conn-table colgroup col').attributes('style') ?? '').not.toContain('px')
+    expect(desktop.wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(true)
+  })
 })

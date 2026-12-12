@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
@@ -26,11 +26,26 @@ import {
   type ProviderRow,
 } from '../lib/types'
 
-defineProps<{ compact?: boolean }>()
+const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const connectionBack = inject<(() => void) | null>('connectionBack', null)
 const ruleBack = inject<(() => void) | null>('ruleBack', null)
+const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
+const backBarTargetExists = ref(
+  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
+)
+watch(
+  () => [props.compact, mobileBackBar?.value] as const,
+  () => {
+    backBarTargetExists.value =
+      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
+  },
+  { flush: 'post' },
+)
+const useMobileBackActions = computed(() =>
+  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
+)
 
 function closeProviderDetail() {
   const closedName = detail.value?.row.name ?? null
@@ -709,8 +724,23 @@ onMounted(() => {
 
 <template>
   <div class="page resources">
+    <Teleport v-if="useMobileBackActions && snap.kernel_running" to="#mobile-back-actions">
+      <button
+        type="button"
+        class="btn ghost sm"
+        :disabled="loading"
+        :aria-busy="loading || undefined"
+        data-testid="refresh-providers"
+        @click="load()"
+      >
+        <span v-if="loading" class="spinner sm" aria-hidden="true" />
+        <Icon v-else name="refresh" :size="15" />
+        {{ loading ? tr('刷新中') : tr('刷新') }}
+      </button>
+    </Teleport>
+
     <LargeTitleHeader :title="tr('资源')" :subtitle="tr('配置引用的代理集与规则集')">
-      <template v-if="snap.kernel_running" #actions>
+      <template v-if="!useMobileBackActions && snap.kernel_running" #actions>
         <button
           type="button"
           class="btn ghost sm"
@@ -740,6 +770,7 @@ onMounted(() => {
           v-model="providerFilter"
           :options="PROVIDER_FILTER_OPTIONS"
           size="sm"
+          :scrollable="compact"
           :label="tr('资源筛选')"
           data-testid="provider-filter"
         />
@@ -1008,7 +1039,7 @@ onMounted(() => {
       </div>
     </section>
 
-    <Modal :open="geoOpen" :title="tr('GEO 数据库')" :subtitle="tr('GEOIP、GEOSITE 规则使用的地域与域名数据')" @close="geoOpen = false">
+    <Modal :open="geoOpen" :title="tr('GEO 数据库')" :subtitle="tr('GEOIP、GEOSITE 规则使用的地域与域名数据')" detent="medium" @close="geoOpen = false">
       <div class="geo-sheet" data-testid="geo-settings">
         <div v-if="geoError" class="geo-alert geo-modal-alert" role="alert" data-testid="geo-modal-error">
           <Icon name="alert" :size="15" />
@@ -1180,6 +1211,7 @@ onMounted(() => {
     <Modal
       :open="Boolean(detail)"
       wide
+      detent="tall"
       :title="detail?.row.name ?? ''"
       :subtitle="detail ? (detail.row.kind === 'proxy'
         ? tr('代理集 · {0} 个节点', { 0: detail.data ? detail.data.total : detail.row.count })

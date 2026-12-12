@@ -1,6 +1,6 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
@@ -23,6 +23,21 @@ const VisualRulesModal = defineAsyncComponent(() => import('../components/Visual
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const mobileBackBar = inject<Ref<boolean> | null>('mobileBackBar', null)
+const backBarTargetExists = ref(
+  typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions')),
+)
+watch(
+  () => [props.compact, mobileBackBar?.value] as const,
+  () => {
+    backBarTargetExists.value =
+      typeof document !== 'undefined' && Boolean(document.getElementById('mobile-back-actions'))
+  },
+  { flush: 'post' },
+)
+const useMobileBackActions = computed(() =>
+  Boolean(props.compact && mobileBackBar?.value && backBarTargetExists.value),
+)
 const visualRulesOpen = ref(false)
 const enabledVisualRulesCount = computed(
   () => store.visualRules.value.rules.filter((rule) => rule.enabled).length,
@@ -779,6 +794,29 @@ function onMore(item: MenuItem) {
 
 <template>
   <div class="page rules">
+    <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
+      <button
+        type="button"
+        class="btn ghost sm menu-trigger"
+        :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
+        data-testid="open-visual-rules"
+        @click="visualRulesOpen = true"
+      >
+        <Icon name="sliders" :size="14" />
+        {{ tr('分流规则') }}
+        <span
+          v-if="enabledVisualRulesCount > 0"
+          class="rules-mini-badge mono"
+          :class="{ warn: store.visualRuleWarnings.value.length > 0 }"
+        >{{ enabledVisualRulesCount }}</span>
+        <span
+          v-if="store.visualRuleWarnings.value.length > 0"
+          class="menu-trigger-dot warn"
+          aria-hidden="true"
+        />
+      </button>
+    </Teleport>
+
     <LargeTitleHeader :title="tr('规则')">
       <template #subtitle>
         {{
@@ -790,7 +828,7 @@ function onMore(item: MenuItem) {
         }}
         <template v-if="rules.length && hasHits"> {{ tr('· 命中信息来自内核') }}</template>
       </template>
-      <template #actions>
+      <template v-if="!useMobileBackActions" #actions>
         <button
           type="button"
           class="btn ghost sm menu-trigger"

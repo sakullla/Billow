@@ -216,6 +216,116 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(wrapper.find('[data-testid="rule-match-result"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="rule-match-summary"]').text()).toContain('api.github.com')
     })
+
+    it('de-stacks mobile ConnectionsView (single title, top-bar pause & more, 1 primary segmented bar, filter sheet & 3-line cards)', async () => {
+      const { wrapper, backend } = await mountApp({}, 390)
+      const origState = backend.state.bind(backend)
+      const conns: ConnectionRow[] = [
+        makeConnection({
+          id: 'm-proxy',
+          host: 'api.github.com',
+          network: 'tcp',
+          process: '/usr/bin/curl',
+          rule: 'DOMAIN-SUFFIX',
+          rule_payload: 'github.com',
+          chains: ['nnc-repl-01', '节点选择'],
+          outbound: '节点选择',
+        }),
+        makeConnection({
+          id: 'm-reject',
+          host: 'ads.tracker.example',
+          network: 'udp',
+          process: '/usr/bin/chrome',
+          rule: 'DOMAIN-KEYWORD',
+          rule_payload: 'tracker',
+          chains: ['REJECT'],
+          outbound: 'REJECT',
+        }),
+      ]
+      backend.state = async () => ({
+        ...(await origState()),
+        connections: conns,
+        connection_total: conns.length,
+      })
+
+      await connect(wrapper)
+      await openPage(wrapper, 'connections')
+      await storeOf(wrapper).refresh()
+      await settle(100)
+
+      // Single visible title in back-bar; LargeTitleHeader h1 collapses to sr-only.
+      expect(wrapper.get('.back-bar-title').text()).toBe('连接')
+      expect(wrapper.get('.large-title-header').classes()).toContain('is-compact-bar')
+      expect(wrapper.get('.large-title-header h1').classes()).toContain('sr-only')
+
+      // Pause & overflow more live inline in #mobile-back-actions with zero toolbar duplicate.
+      const backActions = wrapper.get('#mobile-back-actions')
+      expect(backActions.find('[data-testid="pause-connections"]').exists()).toBe(true)
+      expect(backActions.find('[data-testid="page-toolbar-more"]').exists()).toBe(true)
+      expect(wrapper.findAll('[data-testid="pause-connections"]')).toHaveLength(1)
+      expect(wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(false)
+
+      // Toolbar has ONLY 1 segmented bar (active/closed) + sort; view-mode & route-filter are NOT stacked in toolbar.
+      const toolbar = wrapper.get('[data-testid="connection-toolbar"]')
+      expect(toolbar.findAll('[role="radiogroup"]')).toHaveLength(1)
+      expect(toolbar.find('[data-testid="connection-tab"]').exists()).toBe(true)
+      expect(toolbar.find('[data-testid="connection-sort"]').exists()).toBe(true)
+      expect(toolbar.find('[data-testid="connection-view-mode"]').exists()).toBe(false)
+      expect(toolbar.find('[data-testid="connection-route-filter"]').exists()).toBe(false)
+
+      // Clean 3-line mobile cards without legacy rule tag pill soup.
+      const firstCard = wrapper.get('[data-testid="connection-row"]')
+      expect(firstCard.findAll(':scope > div')).toHaveLength(3)
+      expect(firstCard.find('.conn-rule-kind').exists()).toBe(false)
+      expect(firstCard.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
+      expect(firstCard.find('[data-testid="connection-traffic"]').text()).toContain('curl')
+
+      // Opening filter sheet reveals view-mode, route-filter, and quick filter chips.
+      await wrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
+      await settle(40)
+      const sheet = body().get('[data-testid="conn-filter-drawer"]')
+      expect(sheet.find('[data-testid="connection-view-mode"]').exists()).toBe(true)
+      expect(sheet.find('[data-testid="connection-route-filter"]').exists()).toBe(true)
+
+      await sheet.get('[data-testid="connection-route-filter"] [data-value="reject"]').trigger('click')
+      await settle(40)
+      await body().get('[data-testid="close-conn-filter-sheet"]').trigger('click')
+      await settle(40)
+
+      expect(wrapper.get('[data-testid="conn-quick-filter-badge"]').text()).toBe('1')
+      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(1)
+      expect(wrapper.get('[data-testid="conn-active-chips"]').text()).toContain('拦截')
+
+      // Clicking the active chip clears the route filter cleanly.
+      await wrapper.get('[data-testid="conn-active-chip-route"]').trigger('click')
+      await settle(40)
+      expect(wrapper.find('[data-testid="conn-active-chips"]').exists()).toBe(false)
+      expect(wrapper.findAll('[data-testid="connection-row"]')).toHaveLength(2)
+    })
+
+    it('unifies single-title mobile headers and back-bar actions across Logs, Rules, Resources, and Apps', async () => {
+      const { wrapper } = await mountApp({ os: 'android' }, 390)
+      await connect(wrapper)
+
+      const checks: { page: PageId; title: string; backActionTestId?: string }[] = [
+        { page: 'logs', title: '日志', backActionTestId: 'pause-logs' },
+        { page: 'rules', title: '规则', backActionTestId: 'open-visual-rules' },
+        { page: 'resources', title: '资源', backActionTestId: 'refresh-providers' },
+        { page: 'apps', title: '应用访问控制' },
+      ]
+
+      for (const item of checks) {
+        await openPage(wrapper, item.page)
+        await settle(150)
+        expect(wrapper.get('.back-bar-title').text()).toBe(item.title)
+        expect(wrapper.get('.large-title-header').classes()).toContain('is-compact-bar')
+        expect(wrapper.get('.large-title-header h1').classes()).toContain('sr-only')
+        if (item.backActionTestId) {
+          expect(wrapper.get('#mobile-back-actions').find(`[data-testid="${item.backActionTestId}"]`).exists()).toBe(true)
+          expect(wrapper.findAll(`[data-testid="${item.backActionTestId}"]`)).toHaveLength(1)
+        }
+      }
+    })
   })
 
   describe('R2: Rules match tester, RULE-SET penetration, skipped disabled, uncertain & locate highlight', () => {
@@ -546,27 +656,35 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       expect(storeOf(wrapper).ruleReturn.value).toBeNull()
     })
 
-    it('guards CSS invariants for virtualized logs, reduced-motion highlight, and focus rings', () => {
-      const stylesCss = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8')
-      const redesignCss = readFileSync(resolve(process.cwd(), 'src/styles/redesign.css'), 'utf8')
+    it('guards CSS invariants for virtualized logs, desktop full-width connections table, reduced-motion highlight, and focus rings', () => {
+      const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
 
       // .log-line must not have content-visibility: auto (conflicts with dynamicVirtual).
-      const logLineStart = stylesCss.indexOf('.log-line {')
-      const logLineBlock = stylesCss.slice(logLineStart, stylesCss.indexOf('}', logLineStart))
+      const logLineStart = toolsCss.indexOf('.log-line {')
+      expect(logLineStart).toBeGreaterThan(-1)
+      const logLineBlock = toolsCss.slice(logLineStart, toolsCss.indexOf('}', logLineStart))
       expect(logLineBlock).not.toContain('content-visibility')
 
+      // Desktop connections table fills 100% card width with a generous fluid Host column.
+      expect(toolsCss).toContain('.table:not(.custom-cols) th.col-host')
+      expect(toolsCss).toContain('min-width: 240px')
+      expect(toolsCss).toContain('.resizable-table.custom-cols')
+      expect(toolsCss).toContain('width: max(100%, var(--conn-table-w, 100%))')
+
       // Rule highlight animation respects prefers-reduced-motion.
-      expect(stylesCss).toContain('rule-highlight-pulse')
-      expect(redesignCss).toContain('.rule-row.highlighted')
+      expect(toolsCss).toContain('rule-highlight-pulse')
+      expect(toolsCss).toContain('prefers-reduced-motion: reduce')
+      expect(toolsCss).toContain('.rule-row.highlighted')
 
       // Diagnostic interactive controls carry unified :focus-visible rings.
       for (const selector of [
         '.rule-matcher-toggle:focus-visible',
         '.conn-quick-chip:focus-visible',
+        '.conn-filter-toggle:focus-visible',
         '.log-more-btn:focus-visible',
         '.detail-copy-btn:focus-visible',
       ]) {
-        expect(redesignCss).toContain(selector)
+        expect(toolsCss).toContain(selector)
       }
     })
   })
