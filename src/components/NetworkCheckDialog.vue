@@ -3,28 +3,49 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
-import { tr } from '../lib/i18n'
+import { locale, tr } from '../lib/i18n'
 import {
   leakCheckLabel,
   leakEvidenceLabel,
   leakEvidenceValue,
   leakReasonLabel,
   leakStatusLabel,
+  probeCategoryLabel,
+  probeElapsedLabel,
   probeReasonLabel,
   probeStatusLabel,
 } from '../lib/i18n/diagnostics'
 import { entryById, type PlatformContext } from '../lib/settings/catalog'
 import { useStore, type NetworkCheckTab } from '../lib/store'
-import type { LeakCheck, LeakReport, LeakStatus, ServiceProbeResult } from '../lib/types'
+import {
+  PROBE_SERVICES,
+  type ExitIpInfo,
+  type LeakCheck,
+  type LeakCheckId,
+  type LeakEvidence,
+  type LeakStatus,
+  type ProbeCategory,
+  type ServiceProbeResult,
+} from '../lib/types'
 
 /**
- * Network check (R1, R2): service availability through the current exit or
- * node by node, and a DNS / IPv6 / WebRTC leak test measured on every
- * platform (R7.5). It is loaded on demand, runs only when the user asks, and
- * every check can be cancelled.
+ * Network Diagnostics Center (R8): spacious tall sheet / 760px desktop panel
+ * with a unified health & exit-IP header, progressive categorized AI /
+ * Streaming / Gaming service availability matrix, and progressive DNS / IPv6 /
+ * WebRTC leak dashboard with structured evidence and 1-tap settings remediation.
  */
 const emit = defineEmits<{ close: [] }>()
 const store = useStore()
+
+const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
+
+const SERVICE_CATEGORIES: readonly ProbeCategory[] = ['ai', 'streaming', 'gaming']
+const LEAK_ORDER: readonly LeakCheckId[] = ['dns', 'ipv6', 'webrtc']
+const LEAK_ICONS: Record<LeakCheckId, string> = {
+  dns: 'globe',
+  ipv6: 'network',
+  webrtc: 'wifi',
+}
 
 const request = computed(() => store.networkCheck.value)
 const tab = ref<NetworkCheckTab>(request.value?.tab ?? 'services')
@@ -33,33 +54,132 @@ const nodes = computed(() => request.value?.nodes ?? [])
 const title = computed(() =>
   request.value?.label ? tr('网络检测 · {0}', { 0: request.value.label }) : tr('网络检测'),
 )
-const tabs = computed(() => [
-  { id: 'services' as NetworkCheckTab, label: tr('服务可用性') },
-  { id: 'leak' as NetworkCheckTab, label: tr('泄漏检测') },
-])
 
-// ── Service availability ──
+/** Regional indicator flag for an ISO-3166 alpha-2 country code. */
+function countryFlag(code: string | null | undefined): string {
+  if (!code || !/^[A-Z]{2}$/.test(code)) return ''
+  return String.fromCodePoint(...[...code].map((letter) => 0x1f1e6 + letter.charCodeAt(0) - 65))
+}
+
+/** Active exit summary shown in the health header when probing the current exit. */
+const activeExitLabel = computed(() => {
+  const snap = store.snapshot.value
+  if (snap.mode === 'direct') return bi('直连模式', 'Direct mode')
+  const primary = snap.node_catalog.find((group) => !group.hidden && group.now)
+  if (primary?.now) return `${primary.name} · ${primary.now}`
+  return bi('当前代理出口', 'Active proxy exit')
+})
+
+// ── Service availability (progressive) ──
 
 interface ServiceRun {
   /** `null` checks the current exit. */
   node: string | null
   pending: boolean
+  /** Streamed & finalized results keyed by service id. */
+  items: Record<string, ServiceProbeResult>
+  /** Final ordered array once the backend promise resolves. */
   results: ServiceProbeResult[] | null
   error: string | null
+  collapsed: boolean
 }
 
 const serviceRuns = ref<ServiceRun[]>([])
 const serviceRunning = ref(false)
 let serviceStop = false
 let disposed = false
+let fullCheckStop = false
+const fullCheckRunning = ref(false)
+let activeOffService: (() => void) | null = null
+let activeOffLeak: (() => void) | null = null
+
+interface ServiceCategoryItem {
+  id: string
+  name: string
+  result: ServiceProbeResult | null
+}
+
+interface ServiceCategoryGroup {
+  category: ProbeCategory | 'other'
+  label: string
+  services: ServiceCategoryItem[]
+  done: number
+  available: number
+}
+
+function serviceCategoriesFor(run: ServiceRun): ServiceCategoryGroup[] {
+  const builtInIds = new Set<string>(PROBE_SERVICES.map((svc) => svc.id))
+  const groups: ServiceCategoryGroup[] = SERVICE_CATEGORIES.map((category) => {
+    const services: ServiceCategoryItem[] = PROBE_SERVICES.filter((svc) => svc.category === category).map((svc) => ({
+      id: svc.id,
+      name: svc.name,
+      result: run.items[svc.id] ?? null,
+    }))
+    const done = services.filter((item) => item.result !== null).length
+    const available = services.filter((item) => item.result?.status === 'available').length
+    return { category, label: probeCategoryLabel(category), services, done, available }
+  })
+  const extras: ServiceCategoryItem[] = Object.values(run.items)
+    .filter((item) => !builtInIds.has(item.id))
+    .map((item) => ({ id: item.id, name: item.name, result: item }))
+  if (extras.length) {
+    groups.push({
+      category: 'other',
+      label: bi('其他服务', 'Other Services'),
+      services: extras,
+      done: extras.length,
+      available: extras.filter((item) => item.result?.status === 'available').length,
+    })
+  }
+  return groups
+}
+
+function runStats(run: ServiceRun) {
+  const values = Object.values(run.items)
+  const completed = values.length
+  const total = Math.max(PROBE_SERVICES.length, completed)
+  const available = values.filter((item) => item.status === 'available').length
+  return { completed, total, available }
+}
+
+const serviceSummary = computed(() => {
+  if (!serviceRuns.value.length) return { completed: 0, total: 0, available: 0 }
+  let completed = 0
+  let total = 0
+  let available = 0
+  for (const run of serviceRuns.value) {
+    if (run.error) {
+      total += PROBE_SERVICES.length
+      completed += PROBE_SERVICES.length
+    } else {
+      const stats = runStats(run)
+      total += stats.total
+      completed += stats.completed
+      available += stats.available
+    }
+  }
+  return { completed, total, available }
+})
 
 async function runServices() {
   if (serviceRunning.value || !connected.value) return
+  if (leakRunning.value) {
+    cancelLeak()
+    await current
+    if (disposed) return
+  }
   serviceRunning.value = true
   serviceStop = false
   const targets: (string | null)[] = nodes.value.length ? [...nodes.value] : [null]
-  serviceRuns.value = targets.map((node) => ({ node, pending: true, results: null, error: null }))
-  // A group check is one node after another, so cancelling stops between nodes too.
+  serviceRuns.value = targets.map((node) => ({
+    node,
+    pending: true,
+    items: {},
+    results: null,
+    error: null,
+    collapsed: false,
+  }))
+  // A group check probes one node after another so cancelling stops between nodes too.
   for (const [index, node] of targets.entries()) {
     const run = serviceRuns.value[index]!
     if (serviceStop || disposed) {
@@ -67,11 +187,25 @@ async function runServices() {
       run.error = tr('已取消')
       continue
     }
+    const runId = store.nextProbeRunId()
+    const off = store.onServiceProbeItem((event) => {
+      if (disposed || event.node !== node) return
+      run.items = { ...run.items, [event.result.id]: event.result }
+    }, runId)
+    activeOffService = off
     try {
-      run.results = await store.serviceProbe(node)
+      const results = await store.serviceProbe(node, null, runId)
+      if (disposed) return
+      const merged: Record<string, ServiceProbeResult> = { ...run.items }
+      for (const item of results) merged[item.id] = item
+      run.items = merged
+      run.results = results
     } catch (error) {
+      if (disposed) return
       run.error = tr(error instanceof Error ? error.message : String(error))
     } finally {
+      off()
+      if (activeOffService === off) activeOffService = null
       run.pending = false
     }
   }
@@ -80,6 +214,7 @@ async function runServices() {
 
 function cancelServices() {
   serviceStop = true
+  fullCheckStop = true
   void store.cancelServiceProbe()
 }
 
@@ -90,12 +225,23 @@ function statusTone(status: string): string {
   return 'muted'
 }
 
-// ── Leak test ──
+function latencyTone(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return ''
+  if (ms < 200) return 'fast'
+  if (ms >= 450) return 'slow'
+  return ''
+}
 
-const leak = ref<LeakReport | null>(null)
+// ── Leak test (progressive) ──
+
+const leakChecksMap = ref<Partial<Record<LeakCheckId, LeakCheck>>>({})
+const leakExitIp = ref<ExitIpInfo | null>(null)
+const leakExitPending = ref(false)
+const leakGatheringWebrtc = ref(false)
+const leakStarted = ref(false)
 const leakError = ref<string | null>(null)
 const leakRunning = ref(false)
-/** Set by cancel; the WebRTC gathering happens before any backend call, so cancelling must stop it locally. */
+/** Set by cancel; WebRTC gathering happens before any backend call, so cancelling must stop it locally. */
 let leakStop = false
 /** Ends an in-flight WebRTC gathering early. */
 let stopGathering: (() => void) | null = null
@@ -151,57 +297,147 @@ async function gatherWebrtcCandidates(timeoutMs = 2500): Promise<string[] | null
 
 async function runLeak() {
   if (leakRunning.value || !connected.value) return
+  if (serviceRunning.value) {
+    cancelServices()
+    await current
+    if (disposed) return
+  }
   leakRunning.value = true
   leakStop = false
   leakError.value = null
-  leak.value = null
+  leakChecksMap.value = {}
+  leakExitIp.value = null
+  leakExitPending.value = true
+  leakStarted.value = true
+
+  let off: (() => void) | null = null
   try {
-    const candidates = gathersWebrtc.value ? await gatherWebrtcCandidates() : null
+    let candidates: string[] | null = null
+    if (gathersWebrtc.value) {
+      leakGatheringWebrtc.value = true
+      candidates = await gatherWebrtcCandidates()
+      leakGatheringWebrtc.value = false
+    }
     if (disposed) return
     // Cancelled while gathering: the leak test was never sent, so do not start it now.
     if (leakStop) {
+      leakStarted.value = false
       leakError.value = tr('已取消')
       return
     }
-    leak.value = await store.leakTest(candidates)
+    const runId = store.nextProbeRunId()
+    off = store.onLeakTestItem((event) => {
+      if (disposed) return
+      if (event.phase === 'exit_ip') {
+        leakExitPending.value = false
+        if (event.exit_ip) leakExitIp.value = event.exit_ip
+      } else if (event.check) {
+        leakExitPending.value = false
+        leakChecksMap.value = { ...leakChecksMap.value, [event.phase]: event.check }
+      }
+    }, runId)
+    activeOffLeak = off
+    const report = await store.leakTest(candidates, runId)
+    if (disposed) return
+    leakChecksMap.value = {
+      dns: report.dns,
+      ipv6: report.ipv6,
+      webrtc: report.webrtc,
+    }
   } catch (error) {
+    if (disposed) return
+    if (!Object.keys(leakChecksMap.value).length) {
+      leakStarted.value = false
+    }
     leakError.value = tr(error instanceof Error ? error.message : String(error))
   } finally {
+    off?.()
+    if (activeOffLeak === off) activeOffLeak = null
+    leakExitPending.value = false
+    leakGatheringWebrtc.value = false
     leakRunning.value = false
   }
 }
 
 function cancelLeak() {
   leakStop = true
+  fullCheckStop = true
   stopGathering?.()
   void store.cancelServiceProbe()
 }
 
-const leakChecks = computed<LeakCheck[]>(() => (leak.value ? [leak.value.dns, leak.value.ipv6, leak.value.webrtc] : []))
+const leakCompletedCount = computed(
+  () => LEAK_ORDER.filter((id) => Boolean(leakChecksMap.value[id])).length,
+)
 
-function statusToneOf(status: LeakStatus): string {
+const leakHasActivity = computed(
+  () => leakStarted.value || leakCompletedCount.value > 0 || Boolean(leakError.value),
+)
+
+const currentPendingLeakPhase = computed<LeakCheckId | null>(() => {
+  if (!leakRunning.value || leakGatheringWebrtc.value || leakExitPending.value) return null
+  return LEAK_ORDER.find((id) => !leakChecksMap.value[id]) ?? null
+})
+
+function statusToneOf(status: LeakStatus | 'running'): string {
   if (status === 'safe') return 'good'
   if (status === 'risk') return 'poor'
+  if (status === 'running') return 'running'
   return 'fair'
 }
 
-/** Any risk wins; otherwise an unfinished item leaves the verdict open. */
-const leakVerdict = computed<{ status: LeakStatus; text: string; hint: string } | null>(() => {
-  const checks = leakChecks.value
+/** Live or final leak verdict. Any risk wins; unfinished items leave verdict open. */
+const leakVerdict = computed<{ status: LeakStatus | 'running'; text: string; hint: string } | null>(() => {
+  if (!leakStarted.value) return null
+  if (leakRunning.value) {
+    const hint = leakGatheringWebrtc.value
+      ? bi('正在收集本地 WebRTC 候选地址…', 'Gathering local WebRTC candidates…')
+      : leakExitPending.value
+        ? bi('正在获取代理出口位置…', 'Resolving proxy exit IP…')
+        : currentPendingLeakPhase.value
+          ? bi(`正在检测 ${leakCheckLabel(currentPendingLeakPhase.value)}…`, `Checking ${leakCheckLabel(currentPendingLeakPhase.value)}…`)
+          : bi('正在整理检测结果…', 'Finalizing leak report…')
+    return {
+      status: 'running',
+      text: bi('正在进行隐私与泄漏检测', 'Running privacy & leak checks'),
+      hint,
+    }
+  }
+  const checks = LEAK_ORDER.map((id) => leakChecksMap.value[id]).filter((item): item is LeakCheck => Boolean(item))
   if (!checks.length) return null
   const risks = checks.filter((check) => check.status === 'risk').length
   if (risks) {
+    const cancelled = checks.some((check) => check.reason === 'cancelled')
     return {
       status: 'risk',
       text: tr('{0} 项有风险', { 0: risks }),
-      hint: tr('部分流量可能绕过代理，按下方建议调整设置'),
+      hint: cancelled
+        ? bi('已保留已完成项的风险结论，按下方建议调整设置', 'Completed risk findings preserved; adjust settings below')
+        : tr('部分流量可能绕过代理，按下方建议调整设置'),
     }
   }
   if (checks.some((check) => check.status === 'incomplete')) {
-    return { status: 'incomplete', text: tr('检测未完成'), hint: tr('网络异常导致部分项目没有结论，请稍后重新检测') }
+    const cancelled = checks.some((check) => check.reason === 'cancelled')
+    return {
+      status: 'incomplete',
+      text: tr('检测未完成'),
+      hint: cancelled
+        ? bi('已取消剩余项目，下方保留已完成项的结果', 'Remaining checks cancelled; completed results are kept below')
+        : tr('网络异常导致部分项目没有结论，请稍后重新检测'),
+    }
   }
   return { status: 'safe', text: tr('未发现泄漏'), hint: tr('DNS、IPv6 与 WebRTC 均经过代理出口') }
 })
+
+function isMismatchEvidence(check: LeakCheck, item: LeakEvidence): boolean {
+  if (check.status !== 'risk') return false
+  return (
+    item.kind === 'resolver' ||
+    item.kind === 'ipv6_device' ||
+    item.kind === 'stun_mapped' ||
+    item.kind === 'webrtc_candidate'
+  )
+}
 
 const platform = computed<PlatformContext>(() => ({
   android: store.isAndroid.value,
@@ -226,17 +462,107 @@ function openSuggestion(item: { id: string; tab: string }) {
   store.openSettings(item.tab as Parameters<typeof store.openSettings>[0], item.id)
 }
 
-// ── Lifecycle ──
+// ── Unified Header, Exit IP & Tabs ──
 
-const running = computed(() => serviceRunning.value || leakRunning.value)
+const displayExitIp = computed<ExitIpInfo | null>(() => leakExitIp.value ?? store.exitIp.value)
+const displayExitFlag = computed(() => countryFlag(displayExitIp.value?.country_code))
+const displayExitMeta = computed(() => {
+  const info = displayExitIp.value
+  if (!info) return ''
+  return [info.region, info.isp].filter(Boolean).join(' · ')
+})
+
+function refreshExitIp() {
+  if (!connected.value || store.exitIpBusy.value) return
+  void store.queryExitIp({ manual: true })
+}
+
+function connectNow() {
+  void store.connect()
+}
+
+const tabs = computed(() => {
+  const s = serviceSummary.value
+  const servicesLabel = s.completed > 0
+    ? `${tr('服务可用性')} ${s.available}/${s.total}`
+    : tr('服务可用性')
+  let leakLabel = tr('泄漏检测')
+  const v = leakVerdict.value
+  if (v && v.status !== 'running') {
+    if (v.status === 'safe') leakLabel = `${tr('泄漏检测')} · ${leakStatusLabel('safe')}`
+    else if (v.status === 'risk') leakLabel = `${tr('泄漏检测')} · ${v.text}`
+    else leakLabel = `${tr('泄漏检测')} · ${leakStatusLabel('incomplete')}`
+  }
+  return [
+    { id: 'services' as NetworkCheckTab, label: servicesLabel },
+    { id: 'leak' as NetworkCheckTab, label: leakLabel },
+  ]
+})
+
+const activeRunning = computed(() =>
+  tab.value === 'services' ? serviceRunning.value : leakRunning.value,
+)
+
+const activeProgress = computed(() => {
+  if (tab.value === 'services') {
+    const { completed, total, available } = serviceSummary.value
+    const pct = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0
+    const tone = serviceRunning.value
+      ? ''
+      : total > 0 && available === total
+        ? 'good'
+        : available === 0 && completed > 0
+          ? 'poor'
+          : ''
+    const label = serviceRunning.value
+      ? bi(`正在检测服务可用性…`, 'Probing service availability…')
+      : bi(`服务可用性：${available}/${total} 可用`, `Availability: ${available}/${total} available`)
+    return { completed, total, pct, tone, label }
+  }
+  const completed = leakCompletedCount.value
+  const total = LEAK_ORDER.length
+  const pct = Math.min(100, Math.round((completed / total) * 100))
+  const v = leakVerdict.value
+  const tone = !v || v.status === 'running' ? '' : statusToneOf(v.status)
+  const label = leakRunning.value
+    ? v?.hint ?? bi('正在检测隐私与泄漏…', 'Running leak checks…')
+    : v?.text ?? bi('隐私与泄漏检测', 'Privacy & leak test')
+  return { completed, total: leakStarted.value ? total : 0, pct, tone, label }
+})
+
+// ── Lifecycle & Full Check ──
+
+const running = computed(() => serviceRunning.value || leakRunning.value || fullCheckRunning.value)
 let current: Promise<void> | null = null
 
-function start(which: NetworkCheckTab) {
-  const task = which === 'services' ? runServices() : runLeak()
+function track(task: Promise<void>) {
   const tracked: Promise<void> = task.finally(() => {
     if (current === tracked) current = null
   })
   current = tracked
+  return tracked
+}
+
+function start(which: NetworkCheckTab) {
+  track(which === 'services' ? runServices() : runLeak())
+}
+
+function cancelActive() {
+  if (tab.value === 'services') cancelServices()
+  else cancelLeak()
+}
+
+async function runAll() {
+  if (running.value || !connected.value || nodes.value.length) return
+  fullCheckRunning.value = true
+  fullCheckStop = false
+  try {
+    await track(runServices())
+    if (disposed || fullCheckStop || serviceStop) return
+    await track(runLeak())
+  } finally {
+    fullCheckRunning.value = false
+  }
 }
 
 function close() {
@@ -244,9 +570,17 @@ function close() {
 }
 
 watch(tab, (next) => {
-  // The other tab starts on first view; results stay until the user reruns.
+  // The other tab starts on first view when idle; results stay until the user reruns.
+  if (!connected.value || running.value) return
   if (next === 'services' && !serviceRuns.value.length) start('services')
-  if (next === 'leak' && !leak.value && !leakError.value) start('leak')
+  if (next === 'leak' && !leakStarted.value && !leakError.value) start('leak')
+})
+
+watch(connected, (isNow, was) => {
+  if (isNow && !was && !running.value) {
+    if (tab.value === 'services' && !serviceRuns.value.length) start('services')
+    else if (tab.value === 'leak' && !leakStarted.value && !leakError.value) start('leak')
+  }
 })
 
 // A new request (another node or group) replaces the previous run once the
@@ -258,17 +592,23 @@ watch(
     if (running.value) {
       serviceStop = true
       leakStop = true
+      fullCheckStop = true
       stopGathering?.()
       void store.cancelServiceProbe()
     }
     await current
     if (disposed || request.value?.id !== id) return
     serviceRuns.value = []
-    leak.value = null
+    leakChecksMap.value = {}
+    leakExitIp.value = null
+    leakStarted.value = false
     leakError.value = null
     const next = request.value?.tab ?? 'services'
-    if (tab.value === next) start(next)
-    else tab.value = next
+    if (tab.value === next) {
+      if (connected.value) start(next)
+    } else {
+      tab.value = next
+    }
   },
 )
 
@@ -278,14 +618,146 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  fullCheckStop = true
+  activeOffService?.()
+  activeOffService = null
+  activeOffLeak?.()
+  activeOffLeak = null
   stopGathering?.()
   if (running.value) void store.cancelServiceProbe()
 })
 </script>
 
 <template>
-  <Modal :title="title" wide @close="close">
+  <Modal :title="title" wide detent="tall" @close="close">
     <div class="netcheck" data-testid="network-check">
+      <!-- Unified Health & Exit-IP Header -->
+      <header class="diag-hero" data-testid="network-check-header">
+        <div class="diag-hero-top">
+          <div class="diag-target">
+            <span class="diag-target-icon" aria-hidden="true">
+              <Icon :name="nodes.length ? 'server' : 'shield'" :size="17" />
+            </span>
+            <div class="diag-target-copy">
+              <div class="diag-target-title">
+                <span class="ellipsis">
+                  {{ nodes.length ? (request?.label || nodes[0]) : bi('当前出口', 'Current exit') }}
+                </span>
+                <span v-if="nodes.length > 1" class="diag-target-pill">
+                  {{ bi(`${nodes.length} 个节点`, `${nodes.length} nodes`) }}
+                </span>
+              </div>
+              <span class="diag-target-sub">
+                {{
+                  !connected
+                    ? bi('未连接代理', 'Proxy disconnected')
+                    : nodes.length
+                      ? tr('经隐藏探测组逐个检测节点，不改变当前选择')
+                      : activeExitLabel
+                }}
+              </span>
+            </div>
+          </div>
+
+          <div class="diag-hero-actions">
+            <button
+              v-if="!nodes.length && connected && !running"
+              type="button"
+              class="btn ghost sm"
+              data-testid="network-check-run-all"
+              @click="runAll"
+            >
+              <Icon name="sparkles" :size="14" />{{ bi('全面体检', 'Full check') }}
+            </button>
+            <button
+              v-if="activeRunning || fullCheckRunning"
+              type="button"
+              class="btn ghost sm"
+              data-testid="network-check-cancel"
+              @click="cancelActive"
+            >
+              <Icon name="stop" :size="14" />{{ tr('取消') }}
+            </button>
+            <button
+              v-else-if="tab === 'services'"
+              type="button"
+              class="btn primary sm"
+              :disabled="!connected"
+              data-testid="network-check-run-services"
+              @click="start('services')"
+            >
+              <Icon name="refresh" :size="14" />{{ serviceRuns.length ? tr('重新检测') : tr('开始检测') }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="btn primary sm"
+              :disabled="!connected"
+              data-testid="network-check-run-leak"
+              @click="start('leak')"
+            >
+              <Icon name="refresh" :size="14" />{{ leakHasActivity ? tr('重新检测') : tr('开始检测') }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Integrated Exit IP Strip (cached or streamed from leak test; never auto-queries) -->
+        <div v-if="connected && !nodes.length" class="diag-exit-bar" data-testid="network-check-exit-ip">
+          <div class="diag-exit-main">
+            <template v-if="displayExitIp">
+              <span v-if="displayExitFlag" class="diag-exit-flag" aria-hidden="true">{{ displayExitFlag }}</span>
+              <span class="diag-exit-ip">{{ displayExitIp.ip }}</span>
+              <span v-if="displayExitMeta" class="diag-exit-meta">{{ displayExitMeta }}</span>
+            </template>
+            <template v-else-if="leakExitPending && leakRunning">
+              <span class="spinner xs" aria-hidden="true" />
+              <span class="muted small">{{ bi('正在获取代理出口 IP…', 'Resolving proxy exit IP…') }}</span>
+            </template>
+            <template v-else>
+              <Icon name="locate" :size="14" class="muted" />
+              <span class="muted small">{{ bi('出口 IP · 按需查询', 'Exit IP · On-demand') }}</span>
+            </template>
+          </div>
+          <button
+            type="button"
+            class="btn ghost sm diag-exit-action"
+            :disabled="store.exitIpBusy.value"
+            :aria-label="bi('查询出口 IP', 'Check exit IP')"
+            data-testid="network-check-refresh-exit-ip"
+            @click="refreshExitIp"
+          >
+            <span v-if="store.exitIpBusy.value" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="refresh" :size="13" />
+            {{ displayExitIp ? bi('刷新', 'Refresh') : bi('查询', 'Check') }}
+          </button>
+        </div>
+
+        <!-- Live Progress Indicator -->
+        <div
+          v-if="connected && activeProgress.total > 0"
+          class="diag-progress"
+          data-testid="network-check-progress"
+        >
+          <div class="diag-progress-meta">
+            <span class="ellipsis">{{ activeProgress.label }}</span>
+            <span class="diag-progress-count">{{ activeProgress.completed }} / {{ activeProgress.total }}</span>
+          </div>
+          <div
+            class="diag-progress-track"
+            role="progressbar"
+            :aria-valuenow="activeProgress.completed"
+            aria-valuemin="0"
+            :aria-valuemax="activeProgress.total"
+          >
+            <div
+              class="diag-progress-fill"
+              :class="activeProgress.tone"
+              :style="{ width: `${activeProgress.pct}%` }"
+            />
+          </div>
+        </div>
+      </header>
+
       <Segmented
         v-model="tab"
         :options="tabs"
@@ -295,158 +767,243 @@ onBeforeUnmount(() => {
         data-testid="network-check-tabs"
       />
 
-      <div v-if="!connected" class="banner info netcheck-offline" role="status" data-testid="network-check-offline">
-        <Icon name="info" :size="15" />
-        <span class="grow min0 small">{{ tr('还没有连接，连接后才能检测') }}</span>
-      </div>
-
-      <!-- Service availability (R1) -->
-      <section v-if="tab === 'services'" class="netcheck-pane" data-testid="network-check-services">
-        <div class="netcheck-head">
-          <p class="muted small grow min0">
-            {{
-              nodes.length
-                ? tr('经隐藏探测组逐个检测节点，不改变当前选择')
-                : tr('经当前代理出口访问常用服务，判断能否使用')
-            }}
-          </p>
+      <!-- Disconnected Empty State -->
+      <div v-if="!connected" class="diag-offline" role="status" data-testid="network-check-offline">
+        <span class="diag-offline-icon" aria-hidden="true">
+          <Icon name="shield-alert" :size="22" />
+        </span>
+        <div class="diag-offline-title">{{ tr('还没有连接，连接后才能检测') }}</div>
+        <p class="diag-offline-desc">
+          {{
+            bi(
+              '连接代理后即可实时检测 AI / 流媒体解锁状态，并实测 DNS、IPv6 与 WebRTC 泄漏风险。',
+              'Connect to probe AI & streaming availability and run live DNS, IPv6, and WebRTC leak checks.',
+            )
+          }}
+        </p>
+        <div v-if="store.hasProfiles.value" class="diag-offline-actions">
           <button
-            v-if="serviceRunning"
             type="button"
-            class="btn ghost sm"
-            data-testid="network-check-cancel"
-            @click="cancelServices"
+            class="btn primary sm"
+            :disabled="store.connecting.value"
+            data-testid="network-check-connect"
+            @click="connectNow"
           >
-            <Icon name="stop" :size="14" />{{ tr('取消') }}
-          </button>
-          <button
-            v-else
-            type="button"
-            class="btn sm"
-            :disabled="!connected"
-            data-testid="network-check-run-services"
-            @click="runServices"
-          >
-            <Icon name="refresh" :size="14" />{{ serviceRuns.length ? tr('重新检测') : tr('开始检测') }}
+            <span v-if="store.connecting.value" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="power" :size="14" />
+            {{ tr('立即连接') }}
           </button>
         </div>
+      </div>
 
-        <div
-          v-for="run in serviceRuns"
-          :key="run.node ?? '__exit__'"
-          class="netcheck-group"
-          :data-node="run.node ?? undefined"
-          data-testid="network-check-node"
-        >
-          <header v-if="nodes.length" class="netcheck-group-head">
-            <span class="ellipsis">{{ run.node }}</span>
-            <span v-if="run.pending" class="spinner sm" />
-          </header>
-          <p v-if="run.error" class="field-error small" role="alert" data-testid="network-check-error">
-            <Icon name="alert" :size="13" />{{ run.error }}
-          </p>
-          <div v-else-if="run.pending && !run.results" class="netcheck-loading muted small">
-            <span class="spinner sm" />{{ tr('检测中…') }}
-          </div>
-          <ul v-else-if="run.results" class="netcheck-list">
-            <li
-              v-for="item in run.results"
-              :key="item.id"
-              class="netcheck-row"
-              :data-service="item.id"
-              :data-status="item.status"
+      <!-- Service Availability Matrix (Progressive AI / Streaming / Gaming) -->
+      <section v-else-if="tab === 'services'" class="netcheck-pane" data-testid="network-check-services">
+        <div class="diag-node-list">
+          <div
+            v-for="run in serviceRuns"
+            :key="run.node ?? '__exit__'"
+            :class="nodes.length ? 'diag-node-card' : 'diag-section'"
+            :data-node="run.node ?? undefined"
+            data-testid="network-check-node"
+          >
+            <button
+              v-if="nodes.length"
+              type="button"
+              class="diag-node-head"
+              :aria-expanded="!run.collapsed"
+              @click="run.collapsed = !run.collapsed"
             >
-              <span class="netcheck-name">{{ item.name }}</span>
-              <span class="netcheck-meta muted small grow min0 ellipsis">
-                <span v-if="item.region" class="mono">{{ item.region }}</span>
-                <span v-if="item.reason">{{ probeReasonLabel(item.reason) }}</span>
+              <Icon
+                :name="run.collapsed ? 'chevron-right' : 'chevron-down'"
+                :size="15"
+                class="diag-node-chevron"
+              />
+              <span class="ellipsis">{{ run.node }}</span>
+              <span class="diag-node-summary">
+                <span v-if="run.pending" class="spinner xs" aria-hidden="true" />
+                <span v-if="run.error" class="netcheck-badge poor">{{ tr('检测失败') }}</span>
+                <span
+                  v-else
+                  class="netcheck-badge"
+                  :class="runStats(run).completed ? (runStats(run).available ? 'good' : 'muted') : 'pending'"
+                >
+                  {{ runStats(run).available }}/{{ runStats(run).total }} {{ tr('可用') }}
+                </span>
               </span>
-              <span class="netcheck-badge" :class="statusTone(item.status)">{{ probeStatusLabel(item.status) }}</span>
-            </li>
-          </ul>
+            </button>
+
+            <div v-show="!run.collapsed" :class="nodes.length ? 'diag-node-body' : ''">
+              <p v-if="run.error" class="field-error small" role="alert" data-testid="network-check-error">
+                <Icon name="alert" :size="13" />{{ run.error }}
+              </p>
+
+              <div v-else class="diag-categories">
+                <div
+                  v-for="group in serviceCategoriesFor(run)"
+                  :key="group.category"
+                  class="diag-category"
+                  :data-category="group.category"
+                >
+                  <div class="diag-category-head">
+                    <span class="diag-section-label">{{ group.label }}</span>
+                    <span class="diag-category-count">
+                      {{ group.available }}/{{ group.services.length }}
+                    </span>
+                  </div>
+                  <ul class="diag-service-grid">
+                    <li
+                      v-for="svc in group.services"
+                      :key="svc.id"
+                      class="diag-service-card"
+                      :class="svc.result ? `is-${svc.result.status}` : 'is-pending'"
+                      :data-service="svc.id"
+                      :data-status="svc.result ? svc.result.status : 'pending'"
+                    >
+                      <div class="diag-service-top">
+                        <span class="diag-service-name">{{ svc.name }}</span>
+                        <div class="diag-service-right">
+                          <template v-if="svc.result">
+                            <span v-if="svc.result.region" class="diag-region-pill" data-testid="service-region">
+                              {{ svc.result.region }}
+                            </span>
+                            <span
+                              v-if="svc.result.elapsed_ms > 0"
+                              class="diag-latency"
+                              :class="latencyTone(svc.result.elapsed_ms)"
+                              data-testid="service-latency"
+                            >
+                              {{ probeElapsedLabel(svc.result.elapsed_ms) }}
+                            </span>
+                            <span class="netcheck-badge" :class="statusTone(svc.result.status)">
+                              {{ probeStatusLabel(svc.result.status) }}
+                            </span>
+                          </template>
+                          <template v-else>
+                            <span class="diag-probing-label">
+                              <span class="spinner xs" aria-hidden="true" />
+                              {{ bi('检测中', 'Probing') }}
+                            </span>
+                          </template>
+                        </div>
+                      </div>
+                      <span v-if="svc.result?.reason" class="diag-service-reason">
+                        {{ probeReasonLabel(svc.result.reason) }}
+                      </span>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
-      <!-- Leak test (R2) -->
+      <!-- Progressive Leak Test Dashboard (DNS / IPv6 / WebRTC) -->
       <section v-else class="netcheck-pane" data-testid="network-check-leak">
-        <div class="netcheck-head">
-          <p class="muted small grow min0">{{ tr('检查 DNS、IPv6 与 WebRTC 是否绕过代理暴露真实位置') }}</p>
-          <button
-            v-if="leakRunning"
-            type="button"
-            class="btn ghost sm"
-            data-testid="network-check-cancel"
-            @click="cancelLeak"
-          >
-            <Icon name="stop" :size="14" />{{ tr('取消') }}
-          </button>
-          <button
-            v-else
-            type="button"
-            class="btn sm"
-            :disabled="!connected"
-            data-testid="network-check-run-leak"
-            @click="runLeak"
-          >
-            <Icon name="refresh" :size="14" />{{ leak || leakError ? tr('重新检测') : tr('开始检测') }}
-          </button>
-        </div>
         <p v-if="leakError" class="field-error small" role="alert" data-testid="network-check-error">
           <Icon name="alert" :size="13" />{{ leakError }}
         </p>
-        <div v-else-if="leakRunning" class="netcheck-loading muted small">
-          <span class="spinner sm" />{{ tr('检测中…') }}
-        </div>
-        <template v-else-if="leak && leakVerdict">
-          <div class="leak-verdict" :class="statusToneOf(leakVerdict.status)" :data-status="leakVerdict.status" data-testid="leak-verdict">
-            <span class="leak-verdict-dot" aria-hidden="true" />
+
+        <template v-if="leakStarted">
+          <div
+            v-if="leakVerdict"
+            class="leak-verdict"
+            :class="statusToneOf(leakVerdict.status)"
+            :data-status="leakVerdict.status"
+            data-testid="leak-verdict"
+          >
+            <span class="leak-verdict-icon" aria-hidden="true">
+              <span v-if="leakVerdict.status === 'running'" class="spinner sm" />
+              <Icon
+                v-else
+                :name="leakVerdict.status === 'safe' ? 'shield-check' : leakVerdict.status === 'risk' ? 'shield-alert' : 'alert'"
+                :size="20"
+              />
+            </span>
             <div class="grow min0">
               <div class="leak-verdict-title">{{ leakVerdict.text }}</div>
               <div class="leak-verdict-hint small">{{ leakVerdict.hint }}</div>
             </div>
           </div>
-          <ul class="netcheck-list">
+
+          <ul class="diag-leak-grid">
             <li
-              v-for="check in leakChecks"
-              :key="check.id"
-              class="netcheck-row netcheck-leak"
-              :data-check="check.id"
-              :data-status="check.status"
+              v-for="id in LEAK_ORDER"
+              :key="id"
+              class="diag-leak-card"
+              :class="leakChecksMap[id] ? `tone-${statusToneOf(leakChecksMap[id]!.status)}` : 'is-pending'"
+              :data-check="id"
+              :data-status="leakChecksMap[id] ? leakChecksMap[id]!.status : 'pending'"
             >
-              <div class="netcheck-leak-main grow min0">
-                <div class="netcheck-leak-title">
-                  <span class="netcheck-name">{{ leakCheckLabel(check.id) }}</span>
-                  <span class="netcheck-badge" :class="statusToneOf(check.status)" data-testid="leak-status">
-                    {{ leakStatusLabel(check.status) }}
+              <div class="diag-leak-head">
+                <div class="diag-leak-id">
+                  <span class="diag-leak-icon" aria-hidden="true">
+                    <Icon :name="LEAK_ICONS[id]" :size="15" />
+                  </span>
+                  <span class="diag-leak-name">{{ leakCheckLabel(id) }}</span>
+                </div>
+                <div class="diag-leak-right">
+                  <span
+                    v-if="leakChecksMap[id]?.elapsed_ms != null && leakChecksMap[id]!.elapsed_ms! > 0"
+                    class="diag-latency"
+                    :class="latencyTone(leakChecksMap[id]!.elapsed_ms)"
+                    data-testid="leak-latency"
+                  >
+                    {{ probeElapsedLabel(leakChecksMap[id]!.elapsed_ms) }}
+                  </span>
+                  <span
+                    v-if="leakChecksMap[id]"
+                    class="netcheck-badge"
+                    :class="statusToneOf(leakChecksMap[id]!.status)"
+                    data-testid="leak-status"
+                  >
+                    {{ leakStatusLabel(leakChecksMap[id]!.status) }}
+                  </span>
+                  <span v-else class="netcheck-badge pending" data-testid="leak-status">
+                    <span v-if="currentPendingLeakPhase === id" class="spinner xs" aria-hidden="true" />
+                    {{ currentPendingLeakPhase === id ? bi('检测中', 'Checking') : bi('等待中', 'Pending') }}
                   </span>
                 </div>
-                <p class="netcheck-reason small">{{ leakReasonLabel(check.reason) }}</p>
-                <dl v-if="check.evidence.length" class="leak-evidence" data-testid="leak-evidence">
+              </div>
+
+              <template v-if="leakChecksMap[id]">
+                <p class="netcheck-reason small">{{ leakReasonLabel(leakChecksMap[id]!.reason) }}</p>
+
+                <dl v-if="leakChecksMap[id]!.evidence.length" class="leak-evidence" data-testid="leak-evidence">
                   <div
-                    v-for="(item, index) in check.evidence"
+                    v-for="(item, index) in leakChecksMap[id]!.evidence"
                     :key="`${item.kind}-${index}`"
                     class="leak-evidence-row"
+                    :class="{ 'is-mismatch': isMismatchEvidence(leakChecksMap[id]!, item) }"
                     :data-kind="item.kind"
                   >
-                    <dt class="muted">{{ leakEvidenceLabel(item.kind) }}</dt>
+                    <dt>{{ leakEvidenceLabel(item.kind) }}</dt>
                     <dd class="min0">
-                      <span :class="{ mono: item.kind !== 'fact' }">{{ leakEvidenceValue(item.kind, item.value) }}</span>
-                      <span v-if="item.label" class="muted leak-evidence-extra">{{ item.label }}</span>
+                      <span :class="{ mono: item.kind !== 'fact' }">
+                        {{ leakEvidenceValue(item.kind, item.value) }}
+                      </span>
+                      <span v-if="item.label" class="leak-evidence-extra">{{ item.label }}</span>
                     </dd>
                   </div>
                 </dl>
-                <div v-if="suggestions(check).length" class="netcheck-suggest">
+
+                <div v-if="suggestions(leakChecksMap[id]!).length" class="netcheck-suggest">
                   <button
-                    v-for="item in suggestions(check)"
+                    v-for="item in suggestions(leakChecksMap[id]!)"
                     :key="item.id"
                     type="button"
-                    class="btn ghost sm"
+                    class="btn ghost sm diag-remedy-btn"
                     :data-suggestion="item.id"
                     @click="openSuggestion(item)"
                   >
                     {{ tr('前往「{0}」', { 0: item.title }) }}<Icon name="chevron-right" :size="13" />
                   </button>
                 </div>
+              </template>
+
+              <div v-else class="diag-sk-stack" aria-hidden="true">
+                <span class="diag-sk-bar w-70" />
+                <span class="diag-sk-bar w-45" />
               </div>
             </li>
           </ul>
@@ -455,187 +1012,3 @@ onBeforeUnmount(() => {
     </div>
   </Modal>
 </template>
-
-<style scoped>
-.netcheck {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.netcheck-pane {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.netcheck-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.netcheck-head .btn {
-  flex-shrink: 0;
-}
-.netcheck-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.netcheck-group-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 600;
-  font-size: 13px;
-}
-.netcheck-loading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 2px;
-}
-.netcheck-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  background: var(--surface);
-}
-.netcheck-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  min-height: 40px;
-}
-.netcheck-row + .netcheck-row {
-  border-top: 1px solid var(--border);
-}
-.netcheck-name {
-  font-weight: 550;
-  white-space: nowrap;
-}
-.netcheck-meta {
-  display: inline-flex;
-  gap: 8px;
-}
-.netcheck-badge {
-  flex-shrink: 0;
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--sunken);
-  color: var(--muted);
-}
-.netcheck-badge.good {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
-.netcheck-badge.fair {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-.netcheck-badge.poor {
-  background: var(--poor-soft);
-  color: var(--poor-ink);
-}
-.netcheck-leak {
-  align-items: flex-start;
-  padding-block: 12px;
-}
-.netcheck-leak-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.netcheck-reason {
-  margin: 4px 0 0;
-  color: var(--text-2, var(--muted));
-}
-.leak-verdict {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border-radius: var(--radius-card);
-  background: var(--sunken);
-  color: var(--text);
-}
-.leak-verdict.good {
-  background: var(--good-soft);
-}
-.leak-verdict.fair {
-  background: var(--fair-soft);
-}
-.leak-verdict.poor {
-  background: var(--poor-soft);
-}
-.leak-verdict-dot {
-  flex-shrink: 0;
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: var(--muted);
-}
-.leak-verdict.good .leak-verdict-dot {
-  background: var(--good);
-}
-.leak-verdict.fair .leak-verdict-dot {
-  background: var(--fair);
-}
-.leak-verdict.poor .leak-verdict-dot {
-  background: var(--poor);
-}
-.leak-verdict-title {
-  font-weight: 600;
-}
-.leak-verdict.good .leak-verdict-title {
-  color: var(--good-ink);
-}
-.leak-verdict.fair .leak-verdict-title {
-  color: var(--fair-ink);
-}
-.leak-verdict.poor .leak-verdict-title {
-  color: var(--poor-ink);
-}
-.leak-verdict-hint {
-  margin-top: 2px;
-  color: var(--muted);
-}
-.leak-evidence {
-  display: grid;
-  gap: 4px;
-  margin: 8px 0 0;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--sunken);
-  font-size: 12px;
-}
-.leak-evidence-row {
-  display: grid;
-  grid-template-columns: minmax(88px, auto) 1fr;
-  gap: 10px;
-  align-items: baseline;
-}
-.leak-evidence-row dt {
-  white-space: nowrap;
-}
-.leak-evidence-row dd {
-  margin: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 8px;
-  word-break: break-all;
-}
-.leak-evidence-extra {
-  word-break: normal;
-}
-.netcheck-suggest {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-</style>

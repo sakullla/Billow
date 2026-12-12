@@ -453,7 +453,7 @@ onBeforeUnmount(() => {
 
 
 <template>
-  <Modal :title="t('traffic.title')" wide @close="emit('close')">
+  <Modal :title="t('traffic.title')" wide detent="medium" @close="emit('close')">
     <div class="traffic-stats" data-testid="traffic-stats">
       <p v-if="store.trafficStatsError.value" class="field-error small" role="alert" data-testid="traffic-error">
         <Icon name="alert" :size="13" />
@@ -663,7 +663,7 @@ onBeforeUnmount(() => {
 
   </Modal>
 
-  <Modal :open="confirmingClear === 'all'" :title="t('traffic.clear')" @close="confirmingClear = false">
+  <Modal :open="confirmingClear === 'all'" :title="t('traffic.clear')" detent="auto" @close="confirmingClear = false">
     <p class="small" data-testid="traffic-clear-confirm-box">{{ t('traffic.clearConfirm') }}</p>
     <template #footer>
       <button type="button" class="btn ghost" data-testid="traffic-clear-cancel" @click="confirmingClear = false">
@@ -675,7 +675,7 @@ onBeforeUnmount(() => {
     </template>
   </Modal>
 
-  <Modal :open="confirmingClear === 'insights'" :title="tr('清除洞察数据')" @close="confirmingClear = false">
+  <Modal :open="confirmingClear === 'insights'" :title="tr('清除洞察数据')" detent="auto" @close="confirmingClear = false">
     <p class="small" data-testid="traffic-clear-insights-box">{{ tr('只清除应用与域名数据，流量历史保留。确定清除？') }}</p>
     <template #footer>
       <button type="button" class="btn ghost" data-testid="traffic-clear-insights-cancel" @click="confirmingClear = false">
@@ -692,7 +692,8 @@ onBeforeUnmount(() => {
 .traffic-stats {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  min-width: 0;
 }
 
 .traffic-off-banner {
@@ -710,6 +711,11 @@ onBeforeUnmount(() => {
 
 .traffic-range {
   width: 100%;
+  min-width: 0;
+}
+
+.traffic-range :deep(.segment) {
+  padding-inline: 6px;
 }
 
 /* Dimensions scroll sideways in one row, so every choice stays reachable at 390px; ··· stays pinned at the end. */
@@ -717,7 +723,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: -6px;
+  margin-top: -4px;
+  min-width: 0;
 }
 
 .traffic-grouping {
@@ -757,8 +764,8 @@ onBeforeUnmount(() => {
 
 .traffic-dates .input {
   width: auto;
-  min-width: 120px;
-  flex: 1 1 140px;
+  min-width: 0;
+  flex: 1 1 130px;
 }
 
 .traffic-summary {
@@ -767,6 +774,11 @@ onBeforeUnmount(() => {
   align-items: flex-end;
   justify-content: space-between;
   gap: 8px 20px;
+  padding: 13px 15px;
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
+  min-width: 0;
 }
 
 .traffic-summary-main {
@@ -998,6 +1010,7 @@ onBeforeUnmount(() => {
     flex-direction: column;
     align-items: flex-start;
     gap: 2px;
+    min-width: 0;
     text-align: left;
     font-size: var(--text-xs);
     white-space: nowrap;
@@ -1061,6 +1074,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
+  min-width: 0;
   text-align: left;
   font-size: var(--text-xs);
   white-space: nowrap;

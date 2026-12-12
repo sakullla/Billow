@@ -71,16 +71,19 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     await settle(600)
 
     expect(probe).toHaveBeenCalledTimes(1)
-    expect(probe).toHaveBeenCalledWith(null, null)
+    expect(probe).toHaveBeenCalledWith(null, null, expect.any(Number))
     const rows = body().querySelectorAll('[data-service]')
     expect([...rows].map((row) => row.getAttribute('data-service'))).toEqual([
       'chatgpt', 'claude', 'gemini', 'netflix', 'youtube_premium', 'disney_plus', 'spotify', 'tiktok', 'steam',
     ])
+    const categories = [...body().querySelectorAll('[data-category]')].map((el) => el.getAttribute('data-category'))
+    expect(categories).toEqual(['ai', 'streaming', 'gaming'])
     const chatgpt = body().querySelector('[data-service="chatgpt"]')!
     expect(chatgpt.getAttribute('data-status')).toBe('unavailable')
     expect(chatgpt.textContent).toContain('不可用')
     expect(chatgpt.textContent).toContain('HK')
     expect(chatgpt.textContent).toContain('该地区不提供服务')
+    expect(chatgpt.querySelector('[data-testid="service-latency"]')!.textContent).toMatch(/\d+ ms/)
     expect(body().querySelector('[data-service="netflix"]')!.textContent).toContain('受限')
     expect(body().querySelector('[data-service="tiktok"]')!.textContent).toContain('检测失败')
     expect(body().querySelector('[data-service="tiktok"]')!.textContent).toContain('请求超时')
@@ -154,13 +157,14 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     open(store)
     await settle(800)
 
-    expect(leak).toHaveBeenCalledWith(null)
+    expect(leak).toHaveBeenCalledWith(null, expect.any(Number))
     const verdict = body().querySelector('[data-testid="leak-verdict"]')!
     expect(verdict.getAttribute('data-status')).toBe('risk')
     expect(verdict.textContent).toContain('2 项有风险')
     const dns = body().querySelector('[data-check="dns"]')!
     expect(dns.getAttribute('data-status')).toBe('risk')
     expect(dns.querySelector('[data-testid="leak-status"]')!.textContent).toContain('有风险')
+    expect(dns.querySelector('[data-testid="leak-latency"]')!.textContent).toContain('164 ms')
     expect(dns.textContent).toContain('有解析器位于出口之外')
     const resolver = dns.querySelector('[data-kind="resolver"]')!
     expect(resolver.textContent).toContain('DNS 解析器')
@@ -207,7 +211,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
       store.openNetworkCheck('leak')
       open(store)
       await settle(800)
-      expect(leak).toHaveBeenCalledWith(['198.51.100.7'])
+      expect(leak).toHaveBeenCalledWith(['198.51.100.7'], expect.any(Number))
       const webrtc = body().querySelector('[data-check="webrtc"]')!
       expect(webrtc.getAttribute('data-status')).toBe('risk')
       expect(webrtc.querySelector('[data-kind="webrtc_candidate"]')!.textContent).toContain('198.51.100.7')
@@ -253,7 +257,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     open(store)
     await settle(800)
     // The kernel runs STUN over SOCKS5 here, so the WebView is not asked.
-    expect(leak).toHaveBeenCalledWith(null)
+    expect(leak).toHaveBeenCalledWith(null, expect.any(Number))
     expect(body().textContent).not.toContain('按配置判断')
     const dns = body().querySelector('[data-check="dns"]')!
     expect(dns.getAttribute('data-status')).toBe('safe')
@@ -298,12 +302,174 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     store.openNetworkCheck('leak')
     open(store)
     await settle(800)
-    expect(leak).toHaveBeenCalledWith(null)
+    expect(leak).toHaveBeenCalledWith(null, expect.any(Number))
     const verdict = body().querySelector('[data-testid="leak-verdict"]')!
     expect(verdict.getAttribute('data-status')).toBe('safe')
     expect(verdict.textContent).toContain('未发现泄漏')
     expect([...body().querySelectorAll('[data-check]')].map((row) => row.getAttribute('data-status'))).toEqual(['safe', 'safe', 'safe'])
     expect(body().querySelector('[data-suggestion]')).toBeNull()
+  })
+
+  it('opens in a tall wide sheet, renders all 9 services immediately, and streams region & latency live (R8)', async () => {
+    const { backend, store } = await setup()
+    const exitSpy = vi.spyOn(backend, 'exitIp')
+    store.openNetworkCheck('services')
+    open(store)
+
+    // Immediately after open (before the first 80ms probe item finishes), all 9 services render in 3 groups.
+    await settle(10)
+    const dialog = body().querySelector('.modal')!
+    expect(dialog.getAttribute('data-detent')).toBe('tall')
+    expect(dialog.classList.contains('wide')).toBe(true)
+    expect(exitSpy).not.toHaveBeenCalled()
+    expect([...body().querySelectorAll('[data-category]')].map((el) => el.getAttribute('data-category'))).toEqual([
+      'ai', 'streaming', 'gaming',
+    ])
+    const initialRows = [...body().querySelectorAll('[data-service]')]
+    expect(initialRows).toHaveLength(9)
+    expect(initialRows.every((row) => row.getAttribute('data-status') === 'pending')).toBe(true)
+
+    // After 85ms the first service (ChatGPT) updates live while Steam is still pending.
+    await settle(80)
+    const chatgpt = body().querySelector('[data-service="chatgpt"]')!
+    expect(chatgpt.getAttribute('data-status')).toBe('unavailable')
+    expect(chatgpt.querySelector('[data-testid="service-region"]')!.textContent?.trim()).toBe('HK')
+    expect(chatgpt.querySelector('[data-testid="service-latency"]')!.textContent?.trim()).toBe('120 ms')
+    expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('pending')
+    expect(body().querySelector('[data-testid="network-check-progress"]')!.textContent).toContain('1 / 9')
+
+    // After full completion, all 9 services have resolved and manual Exit IP query works on demand.
+    await settle(500)
+    expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('available')
+    expect(body().querySelector('[data-service="steam"]')!.querySelector('[data-testid="service-latency"]')!.textContent).toMatch(/\d+ ms/)
+    expect(body().querySelector('[data-testid="network-check-progress"]')!.textContent).toContain('9 / 9')
+
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-refresh-exit-ip"]')!.click()
+    await settle(400)
+    expect(exitSpy).toHaveBeenCalledTimes(1)
+    expect(body().querySelector('[data-testid="network-check-exit-ip"]')!.textContent).toContain('203.0.113.42')
+  })
+
+  it('preserves completed service items when cancelled mid-run (R8)', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+
+    // Let ChatGPT (80ms) and Claude (115ms) finish, then cancel mid-run.
+    await settle(130)
+    expect(body().querySelector('[data-service="chatgpt"]')!.getAttribute('data-status')).toBe('unavailable')
+    expect(body().querySelector('[data-service="claude"]')!.getAttribute('data-status')).toBe('unavailable')
+    expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('pending')
+
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-cancel"]')!.click()
+    await settle(300)
+
+    // Completed items remain intact; remaining items are marked cancelled.
+    expect(body().querySelector('[data-service="chatgpt"]')!.getAttribute('data-status')).toBe('unavailable')
+    expect(body().querySelector('[data-service="chatgpt"]')!.querySelector('[data-testid="service-latency"]')!.textContent?.trim()).toBe('120 ms')
+    expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('failed')
+    expect(body().querySelector('[data-service="steam"]')!.textContent).toContain('已取消')
+  })
+
+  it('streams leak phases progressively, updates Exit IP header live, and preserves completed phases on cancel (R8)', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('leak')
+    open(store)
+
+    // Immediately shows running verdict + 3 pending metric cards.
+    await settle(10)
+    expect(body().querySelector('[data-testid="leak-verdict"]')!.getAttribute('data-status')).toBe('running')
+    expect([...body().querySelectorAll('[data-check]')].map((el) => el.getAttribute('data-status'))).toEqual([
+      'pending', 'pending', 'pending',
+    ])
+
+    // At 90ms the exit_ip phase updates the integrated Exit IP bar before DNS completes.
+    await settle(80)
+    expect(body().querySelector('[data-testid="network-check-exit-ip"]')!.textContent).toContain('203.0.113.42')
+    expect(body().querySelector('[data-check="dns"]')!.getAttribute('data-status')).toBe('pending')
+
+    // At 215ms DNS has completed with latency & evidence while IPv6 & WebRTC are still pending.
+    await settle(125)
+    const dns = body().querySelector('[data-check="dns"]')!
+    expect(dns.getAttribute('data-status')).toBe('risk')
+    expect(dns.querySelector('[data-testid="leak-latency"]')!.textContent?.trim()).toBe('164 ms')
+    expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-status')).toBe('pending')
+    expect(body().querySelector('[data-check="webrtc"]')!.getAttribute('data-status')).toBe('pending')
+
+    // Cancel mid-IPv6: DNS result remains preserved; IPv6 & WebRTC become incomplete/cancelled.
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-cancel"]')!.click()
+    await settle(200)
+    expect(body().querySelector('[data-check="dns"]')!.getAttribute('data-status')).toBe('risk')
+    expect(body().querySelector('[data-check="dns"]')!.textContent).toContain('223.5.5.5')
+    expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-status')).toBe('incomplete')
+    expect(body().querySelector('[data-check="ipv6"]')!.textContent).toContain('已取消')
+    expect(body().querySelector('[data-check="webrtc"]')!.getAttribute('data-status')).toBe('incomplete')
+    expect(body().querySelector('[data-testid="leak-verdict"]')!.getAttribute('data-status')).toBe('risk')
+  })
+
+  it('offers 1-tap connect while offline and starts probing once connected (R8)', async () => {
+    const { backend, store } = await setup({}, false)
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(200)
+    expect(probe).not.toHaveBeenCalled()
+
+    const connectBtn = body().querySelector<HTMLButtonElement>('[data-testid="network-check-connect"]')!
+    expect(connectBtn).not.toBeNull()
+    connectBtn.click()
+    await settle(1200)
+
+    expect(store.snapshot.value.connected).toBe(true)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(body().querySelector('[data-service="spotify"]')!.getAttribute('data-status')).toBe('available')
+  })
+
+  it('marks WebRTC incomplete instead of safe when proxy rejects UDP or STUN gives no response (R8)', async () => {
+    const { backend, store } = await setup({ os: 'ios' })
+    vi.spyOn(backend, 'leakTest').mockResolvedValue({
+      dns: { id: 'dns', status: 'safe', reason: 'dns_exit_side', evidence: [], suggestions: [], elapsed_ms: 90 },
+      ipv6: { id: 'ipv6', status: 'safe', reason: 'ipv6_no_egress', evidence: [], suggestions: [], elapsed_ms: 60 },
+      webrtc: {
+        id: 'webrtc',
+        status: 'incomplete',
+        reason: 'webrtc_udp_rejected',
+        evidence: [{ kind: 'fact', value: 'udp_rejected' }],
+        suggestions: [],
+        elapsed_ms: 110,
+      },
+    })
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(300)
+
+    const verdict = body().querySelector('[data-testid="leak-verdict"]')!
+    expect(verdict.getAttribute('data-status')).toBe('incomplete')
+    const webrtc = body().querySelector('[data-check="webrtc"]')!
+    expect(webrtc.getAttribute('data-status')).toBe('incomplete')
+    expect(webrtc.textContent).toContain('代理拒绝了 UDP 转发')
+    expect(webrtc.querySelector('[data-testid="leak-latency"]')!.textContent?.trim()).toBe('110 ms')
+  })
+
+  it('runs a full check across both Services and Leak tabs and renders cleanly in English', async () => {
+    const { backend, store } = await setup({ latin: true, systemLocale: 'en' })
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    const leak = vi.spyOn(backend, 'leakTest')
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(/[\u3400-\u9fff]/.test(body().querySelector('[data-testid="network-check"]')!.textContent ?? '')).toBe(false)
+
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-run-all"]')!.click()
+    await settle(1500)
+    expect(probe).toHaveBeenCalledTimes(2)
+    expect(leak).toHaveBeenCalledTimes(1)
+
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-tabs"] [data-value="leak"]')!.click()
+    await settle(50)
+    expect(body().querySelector('[data-check="dns"]')!.getAttribute('data-status')).toBe('risk')
+    expect(/[\u3400-\u9fff]/.test(body().querySelector('[data-testid="network-check"]')!.textContent ?? '')).toBe(false)
   })
 
   it('cancels a running check when the dialog closes', async () => {

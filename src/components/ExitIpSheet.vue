@@ -75,7 +75,7 @@ function connectNow() {
 </script>
 
 <template>
-  <Modal :open="true" :title="t('exitIp.title')" @close="emit('close')">
+  <Modal :open="true" :title="t('exitIp.title')" detent="auto" @close="emit('close')">
     <div class="exit-sheet" data-testid="exit-ip-sheet">
       <template v-if="!connected">
         <div class="exit-sheet-offline" data-testid="exit-ip-sheet-offline">
@@ -184,13 +184,19 @@ function connectNow() {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: var(--space-3) 0 var(--space-2);
+  gap: 8px;
+  padding: 18px 14px 14px;
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+  background-image: var(--hero-glow);
+  border: 1px solid var(--card-border);
   text-align: center;
+  min-width: 0;
 }
 .exit-sheet-ip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
   max-width: 100%;
   padding: 6px 12px;
@@ -198,9 +204,10 @@ function connectNow() {
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--text);
-  font-size: 26px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-size: clamp(20px, 6vw, 26px);
+  font-weight: 660;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.015em;
   cursor: pointer;
   overflow-wrap: anywhere;
   transition: background var(--dur-fast) var(--ease);
@@ -226,12 +233,16 @@ function connectNow() {
 }
 .exit-sheet-region {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 6px;
+  max-width: 100%;
   margin: 0;
   font-size: var(--type-body);
   font-weight: 560;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 .exit-sheet-flag {
   font-size: 18px;
@@ -239,8 +250,10 @@ function connectNow() {
 }
 .exit-sheet-carrier {
   margin: 0;
+  max-width: 100%;
   color: var(--text-3);
   font-size: var(--type-footnote);
+  overflow-wrap: anywhere;
 }
 .exit-sheet-chips {
   display: flex;
@@ -279,8 +292,11 @@ function connectNow() {
 }
 .exit-sheet-meta {
   margin: 2px 0 0;
+  max-width: 100%;
   color: var(--text-3);
   font-size: var(--type-caption);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .exit-sheet-loading {
   display: flex;
