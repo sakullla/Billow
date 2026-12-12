@@ -33,7 +33,7 @@ const PALETTE_OPTIONS = computed(() =>
 </script>
 
 <template>
-  <SettingsSection :title="tr('外观')" data-testid="appearance-settings">
+  <SettingsSection data-testid="appearance-settings">
     <SettingsRow :title="tr('主题')" setting="theme" :stacked="compact">
       <Segmented :model-value="store.theme.value" :options="THEMES" size="sm" :label="tr('主题')" @update:model-value="store.setTheme" />
     </SettingsRow>

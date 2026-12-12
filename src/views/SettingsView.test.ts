@@ -108,7 +108,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('places tools behind a Settings Tools sub-page and keeps search accessible on mobile settings sub-pages', async () => {
+  it('places tools behind a top Settings | Tools segmented switch and keeps search accessible on mobile settings sub-pages', async () => {
     const backend = createDemoBackend()
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -120,10 +120,22 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Settings root stays clean without 7 inline tool tiles; tapping Tools drills into the sub-page.
+      // Settings root stays clean without 2x3 overview or 3x3 rainbow tool tiles; top switch toggles Settings | Tools.
+      expect(wrapper.find('[data-testid="settings-overview"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="settings-tool-grid"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="settings-hub-switch"]').exists()).toBe(true)
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="open-settings"]').attributes('aria-selected')).toBe('true')
+
       await wrapper.get('[data-testid="open-tools"]').trigger('click')
       await flushPromises()
+      expect(wrapper.get('[data-testid="open-tools"]').attributes('aria-selected')).toBe('true')
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
+      // All ToolsView category icons use unified monochrome styling (zero rainbow tone classes).
+      const rainbowTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange']
+      for (const icon of wrapper.findAll('[data-testid="tool-grid"] .cat-icon')) {
+        for (const tone of rainbowTones) expect(icon.classes()).not.toContain(tone)
+      }
 
       await wrapper.get('[data-testid="tool-dns-query"]').trigger('click')
       expect(store.dnsQueryOpen.value).toBe(true)
@@ -133,8 +145,10 @@ describe('SettingsView & panes (T7)', () => {
       expect(store.trafficStatsOpen.value).toBe(true)
       store.trafficStatsOpen.value = false
 
-      await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      // Switch back to Settings via top segmented switch.
+      await wrapper.get('[data-testid="open-settings"]').trigger('click')
       await flushPromises()
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
 
       // Drill into a sub-page and search from the sub-page header.
       await wrapper.get('[data-testid="open-network"]').trigger('click')
@@ -157,8 +171,14 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('gives About & Update its own page apart from Backup, deduplicates AppUpdateCard branding, and renders download progress', async () => {
-    const backend = createDemoBackend()
+  it('gives About & Update its own page apart from Backup, attaches auto-update copy to toggle row with dynamic product, and renders download progress', async () => {
+    const baseBackend = createDemoBackend()
+    const baseApp = await baseBackend.appInfo()
+    const backend = {
+      ...baseBackend,
+      live: true,
+      appInfo: async () => ({ ...baseApp, edition: 'rust' as const, version: '0.1.33' }),
+    }
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
       attachTo: document.body,
@@ -175,9 +195,29 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.findAll('.settings-pane').map((el) => el.attributes('data-pane'))).toEqual(['about'])
       expect(wrapper.find('[data-setting="backup-file"]').exists()).toBe(false)
 
+      // Hero uses responsive .about-hero-main + .about-hero-actions so text never squishes vertically.
+      expect(wrapper.find('[data-testid="settings-about"] .about-hero-main').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="settings-about"] .about-hero-actions [data-testid="open-repo"]').exists()).toBe(true)
+
       const updateCard = wrapper.get('[data-testid="app-update"]')
       expect(updateCard.classes()).toContain('no-brand')
       expect(updateCard.find('.nav-row-brand').exists()).toBe(false)
+
+      // Row 1 shows current version status in idle state; Row 2 carries the auto-update toggle description with dynamic product name.
+      store.appUpdate.status.value = 'idle'
+      await flushPromises()
+      const checkRow = updateCard.get('[data-testid="app-update-check-row"]')
+      const autoRow = updateCard.get('[data-testid="app-update-auto-row"]')
+      expect(checkRow.text()).toContain('Billow Rust')
+      expect(checkRow.text()).toContain('v0.1.33')
+      expect(checkRow.text()).not.toContain('启动时自动检查')
+      expect(autoRow.text()).toContain('启动时自动检查 Billow Rust 新版本')
+
+      // Disabling automatic updates updates Row 2 description without polluting Row 1.
+      store.appUpdate.automatic.value = false
+      await flushPromises()
+      expect(autoRow.text()).toContain('自动检查更新已关闭')
+      expect(checkRow.text()).not.toContain('自动检查更新已关闭')
 
       store.appUpdate.status.value = 'downloading'
       store.appUpdate.downloaded.value = 5 * 1024 * 1024
@@ -741,7 +781,10 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
 
       expect(deskWrapper.get('[data-testid="data-dir-row"]').attributes('data-setting')).toBe('data-dir')
-      expect(deskWrapper.find('[data-testid="data-dir-path"]').text()).toBeTruthy()
+      const pathEl = deskWrapper.get('[data-testid="data-dir-path"]')
+      expect(pathEl.text()).toBeTruthy()
+      expect(pathEl.classes()).toContain('data-dir-path')
+      expect(pathEl.classes()).toContain('mono')
       await deskWrapper.get('[data-testid="open-data-dir"]').trigger('click')
       await flushPromises()
       expect(openDirSpy).toHaveBeenCalledTimes(1)
@@ -788,7 +831,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(mobileStore.settingsTab.value).toBe('tools')
 
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
-      await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
+      await mobileWrapper.get('[data-testid="open-settings"]').trigger('click')
       await flushPromises()
       await mobileWrapper.get('[data-testid="open-about"]').trigger('click')
       await flushPromises()
@@ -822,23 +865,28 @@ describe('SettingsView & panes (T7)', () => {
         '系统代理与 TUN', '端口与局域网', 'DNS 与嗅探', '节点与测速', '通用', '外观', '首页与统计', '内核', '备份与同步', '关于',
       ])
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
-      // Desktop opens on General by default.
+      // Desktop opens on General by default without the static 2x3 overview box or rainbow icon boxes.
       expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
-      // The source list starts with the key current values at a glance (R7.1).
-      const overview = nav.get('[data-testid="settings-overview"]')
-      const cell = (id: string) => overview.get(`[data-overview="${id}"] dd`).text()
-      expect(overview.findAll('[data-overview]').map((item) => item.get('dt').text())).toEqual(['模式', '接管', '端口', 'DNS', '主题', '版本'])
-      expect(cell('mode')).toBe('规则')
-      expect(cell('takeover')).toBe('已关闭')
-      expect(cell('port')).toBe(':7890')
-      expect(cell('dns')).toBe('跟随配置')
-      expect(cell('theme')).toBe('自动')
-      expect(cell('version')).toMatch(/^v\d/)
-      await store.setMode('direct')
-      await store.setSystemProxy(true)
+      expect(nav.find('[data-testid="settings-overview"]').exists()).toBe(false)
+      const rainbowTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
+      for (const icon of nav.findAll('.cat-icon')) {
+        for (const tone of rainbowTones) expect(icon.classes()).not.toContain(tone)
+      }
+
+      // Single-section panes omit duplicate section headings matching the category h2 (Appearance, Stats, Nodes).
+      for (const [tabId, expectedHeading] of [
+        ['appearance', '外观'],
+        ['stats', '首页与统计'],
+        ['nodes', '节点与测速'],
+      ] as const) {
+        await wrapper.get(`[data-testid="open-${tabId}"]`).trigger('click')
+        await flushPromises()
+        expect(wrapper.get('.settings-category-head h2').text()).toBe(expectedHeading)
+        const sectionHeadings = wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())
+        expect(sectionHeadings).not.toContain(expectedHeading)
+      }
+      await wrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()
-      expect(cell('mode')).toBe('直连')
-      expect(cell('takeover')).toBe('系统代理')
 
       // Arrow keys move along the source list.
       const general = wrapper.get('[data-testid="open-general"]').element as HTMLButtonElement
@@ -1142,34 +1190,24 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('shows the phone tools grid and current values on the settings home, and search reaches any row (R7, R8)', async () => {
+  it('shows clean mobile Settings | Tools top switch with monochrome icons, single Android Apps entry, live summaries, and search (R7)', async () => {
     const backend = createDemoBackend({ platform: 'android' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, { attachTo: document.body, props: { compact: true }, global: { provide: { [STORE]: store } } })
     try {
       store.start()
       await flushPromises()
-      const grid = wrapper.get('[data-testid="settings-tool-grid"]')
-      expect(grid.findAll('[data-tool]').map((tile) => tile.attributes('data-tool'))).toEqual([
-        'connections', 'logs', 'rules', 'resources', 'exit-ip', 'network-check', 'dns-query', 'traffic-stats', 'apps',
-      ])
-      // Each tile carries a live one-line state.
-      for (const tile of grid.findAll('[data-tool]')) expect(tile.get('.settings-tool-value').text()).not.toBe('')
 
-      await grid.get('[data-tool="dns-query"]').trigger('click')
-      expect(store.dnsQueryOpen.value).toBe(true)
-      store.dnsQueryOpen.value = false
-      await grid.get('[data-tool="traffic-stats"]').trigger('click')
-      expect(store.trafficStatsOpen.value).toBe(true)
-      store.trafficStatsOpen.value = false
-      await grid.get('[data-tool="network-check"]').trigger('click')
-      expect(store.networkCheck.value?.tab).toBe('services')
-      store.networkCheck.value = null
-      const pageBefore = store.page.value
-      await grid.get('[data-tool="exit-ip"]').trigger('click')
-      expect(store.exitIpSheetOpen.value).toBe(true)
-      expect(store.page.value).toBe(pageBefore)
-      store.closeExitIpSheet()
+      // Static 2x3 overview and 3x3 rainbow tool grid are completely removed.
+      expect(wrapper.find('[data-testid="settings-overview"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="settings-tool-grid"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="tile-apps"]').exists()).toBe(false)
+      // Android App Access Control appears strictly once in the connection settings group.
+      expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
+      const rainbowTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
+      for (const icon of wrapper.findAll('.cat-icon')) {
+        for (const tone of rainbowTones) expect(icon.classes()).not.toContain(tone)
+      }
 
       // Grouped rows show current values.
       const value = (id: string) => wrapper.get(`[data-testid="open-${id}"] .srow-value`).text()
@@ -1182,30 +1220,38 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(value('appearance')).toBe('深色')
 
-      // The overview shows mode, takeover, port, DNS, theme and version at a glance (R7.1).
-      const overview = wrapper.get('[data-testid="settings-overview"]')
-      const cell = (id: string) => overview.get(`[data-overview="${id}"] .settings-overview-value`).text()
-      expect(overview.findAll('[data-overview]').map((item) => item.attributes('data-overview'))).toEqual([
-        'mode', 'takeover', 'port', 'dns', 'theme', 'version',
+      // Switch to Tools via top segmented bar; ToolsView lists grouped tools with live status values and no duplicate Apps row.
+      await wrapper.get('[data-testid="open-tools"]').trigger('click')
+      await flushPromises()
+      const grid = wrapper.get('[data-testid="tool-grid"]')
+      expect(grid.findAll('[data-tool]').map((row) => row.attributes('data-tool'))).toEqual([
+        'connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test',
       ])
-      expect(cell('mode')).toBe('规则')
-      expect(cell('takeover')).toBe('VPN 未开启')
-      expect(cell('port')).toBe(':7890')
-      expect(cell('dns')).toBe('跟随配置')
-      expect(cell('theme')).toBe('深色')
-      expect(cell('version')).toMatch(/^v\d/)
-      expect(grid.get('[data-tool="rules"] .settings-tool-value').text()).toBe('按规则分流')
+      expect(grid.find('[data-tool="apps"]').exists()).toBe(false)
+      expect(grid.get('[data-tool="rules"] .srow-value').text()).toBe('按规则分流')
       await store.setMode('global')
       await flushPromises()
-      expect(cell('mode')).toBe('全局')
-      expect(wrapper.get('[data-tool="rules"] .settings-tool-value').text()).toBe('全局模式不分流')
-      await store.connect()
+      expect(grid.get('[data-tool="rules"] .srow-value').text()).toBe('全局模式不分流')
+
+      await grid.get('[data-tool="dns-query"]').trigger('click')
+      expect(store.dnsQueryOpen.value).toBe(true)
+      store.dnsQueryOpen.value = false
+      await grid.get('[data-tool="traffic-stats"]').trigger('click')
+      expect(store.trafficStatsOpen.value).toBe(true)
+      store.trafficStatsOpen.value = false
+      await grid.get('[data-tool="service-check"]').trigger('click')
+      expect(store.networkCheck.value?.tab).toBe('services')
+      store.networkCheck.value = null
+      const pageBefore = store.page.value
+      await grid.get('[data-tool="exit-ip"]').trigger('click')
+      expect(store.exitIpSheetOpen.value).toBe(true)
+      expect(store.page.value).toBe(pageBefore)
+      store.closeExitIpSheet()
+
+      // Switch back to Settings tab via keyboard or tap.
+      await wrapper.get('[data-testid="open-settings"]').trigger('click')
       await flushPromises()
-      expect(cell('takeover')).toBe('VPN')
-      await overview.get('[data-overview="dns"]').trigger('click')
-      expect(store.settingsTab.value).toBe('dns')
-      store.settingsTab.value = 'home'
-      await flushPromises()
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
 
       // Search from the root reaches a row on a sub page and highlights it.
       await wrapper.get('[data-testid="settings-search"]').setValue('配色')
@@ -1214,6 +1260,7 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(store.settingsTab.value).toBe('appearance')
       expect(wrapper.get('.settings-subhead h1').text()).toBe('外观')
+      expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('外观')
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
 
       // The VPN Kill Switch keeps its place in the Ports & LAN advanced fold (R10.1), with a plain name.

@@ -34,6 +34,12 @@ const rowTitle = computed(() => {
   if (status.value === 'current') return tr('已是最新版本')
   return tr('检查更新')
 })
+const idleDescription = computed(() => `${tr('当前')} ${product.value} v${store.app.value?.version ?? '—'}`)
+const autoUpdateDescription = computed(() =>
+  update.automatic.value
+    ? tr('启动时自动检查 Billow 新版本').replace('Billow', product.value)
+    : tr('自动检查更新已关闭'),
+)
 const description = computed(() => {
   if (!store.backend.live) return tr('应用更新在安装版中可用')
   if (status.value === 'checking') return tr('正在检查新版本…')
@@ -42,13 +48,13 @@ const description = computed(() => {
   if (status.value === 'installing') return tr('正在安装更新…')
   if (status.value === 'ready') return tr('更新已安装，重启后生效')
   if (offer.value) return tr('发现新版本 v{0}', { 0: offer.value.version })
-  return update.automatic.value ? tr('启动时自动检查 Billow 新版本') : tr('自动检查更新已关闭')
+  return idleDescription.value
 })
 </script>
 
 <template>
   <div v-if="variant === 'row'" class="update-row" :class="{ 'no-brand': hideBrand }" data-testid="app-update">
-    <div class="nav-row static">
+    <div class="nav-row static" data-testid="app-update-check-row">
       <BrandMark v-if="!hideBrand" class="nav-row-brand" />
       <div class="grow min0" aria-live="polite">
         <span v-if="!hideBrand" class="nav-row-title">{{ product }} <span class="muted mono update-version">v{{ store.app.value?.version ?? '—' }}</span></span>
@@ -89,8 +95,11 @@ const description = computed(() => {
       >
         <Icon name="refresh" :size="15" :class="{ spin: status === 'checking' }" />{{ tr('检查') }} </button>
     </div>
-    <div v-if="store.backend.live" class="nav-row static auto-update-row">
-      <span class="grow">{{ tr('启动时检查更新') }}</span>
+    <div v-if="store.backend.live" class="nav-row static auto-update-row" data-testid="app-update-auto-row">
+      <div class="grow min0">
+        <span class="nav-row-title">{{ tr('启动时检查更新') }}</span>
+        <p class="small muted">{{ autoUpdateDescription }}</p>
+      </div>
       <Toggle :model-value="update.automatic.value" :label="tr('启动时检查更新')" data-testid="automatic-app-updates" @update:model-value="update.setAutomatic" />
     </div>
     <div v-if="offer || update.error.value" class="update-row-notes small">
@@ -139,8 +148,11 @@ const description = computed(() => {
       <button v-else type="button" class="btn ghost sm" :disabled="!store.backend.live || update.busy.value" @click="update.check()">
         <Icon name="refresh" :size="15" :class="{ spin: status === 'checking' }" />{{ tr('检查更新') }} </button>
     </div>
-    <div v-if="store.backend.live" class="setting-row">
-      <span class="grow">{{ tr('启动时检查更新') }}</span>
+    <div v-if="store.backend.live" class="setting-row" data-testid="app-update-auto-row">
+      <div class="grow min0">
+        <span class="nav-row-title">{{ tr('启动时检查更新') }}</span>
+        <p class="small muted">{{ autoUpdateDescription }}</p>
+      </div>
       <Toggle :model-value="update.automatic.value" :label="tr('启动时检查更新')" data-testid="automatic-app-updates" @update:model-value="update.setAutomatic" />
     </div>
     <div v-if="offer?.body" class="update-notes small"><details><summary>{{ tr('版本说明') }}</summary><p>{{ offer.body }}</p></details></div>

@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Icon from '../Icon.vue'
+
 /**
  * One group of settings rows: a quiet caption above a rounded card, in the
  * shape of the system settings apps. `collapsible` folds rarely used options
@@ -30,9 +32,7 @@ defineProps<{
           <span class="srow-title">{{ title }}</span>
           <span v-if="summary" class="srow-desc">{{ summary }}</span>
         </div>
-        <svg class="sgroup-fold-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
+        <Icon name="chevron-right" :size="16" class="sgroup-fold-chevron" />
       </summary>
       <slot />
     </details>

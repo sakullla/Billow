@@ -39,7 +39,7 @@ function queryExitIpNow() {
 </script>
 
 <template>
-  <SettingsSection v-if="app" :title="tr('首页与统计')" data-testid="settings-network">
+  <SettingsSection v-if="app" data-testid="settings-network">
     <SettingsRow
       :title="t('settings.exitIp.auto')"
       :description="t('settings.exitIp.detail')"

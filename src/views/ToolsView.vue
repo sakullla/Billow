@@ -29,6 +29,14 @@ function openTrafficStatsTool() {
   store.openTrafficStats()
 }
 
+const rulesSummary = computed(() => {
+  const mode = snap.value.mode
+  if (mode === 'global') return tr('全局模式不分流')
+  if (mode === 'direct') return tr('直连模式不分流')
+  const custom = store.visualRules.value.rules.filter((rule) => rule.enabled).length
+  return custom ? tr('{0} 条自定义规则', { 0: custom }) : tr('按规则分流')
+})
+
 const exitIpSummary = computed(() => {
   if (!snap.value.connected) return tr('连接后可用')
   if (store.exitIpBusy.value) return tr('查询中…')
@@ -63,7 +71,7 @@ function openExitIpTool() {
         <header class="sgroup-head"><h3>{{ tr('运行监控') }}</h3></header>
         <div class="sgroup-card">
           <button type="button" class="srow srow-nav srow-cat" data-tool="connections" @click="openTool('connections')">
-            <span class="cat-icon blue"><Icon name="activity" :size="16" /></span>
+            <span class="cat-icon"><Icon name="activity" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('连接') }}</span>
               <span class="srow-desc">{{ tr('实时活动连接与流量明细') }}</span>
@@ -73,7 +81,7 @@ function openExitIpTool() {
           </button>
 
           <button type="button" class="srow srow-nav srow-cat" data-tool="logs" @click="openTool('logs')">
-            <span class="cat-icon amber"><Icon name="terminal" :size="16" /></span>
+            <span class="cat-icon"><Icon name="terminal" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('日志') }}</span>
               <span class="srow-desc">{{ tr('内核运行输出与级别筛选') }}</span>
@@ -88,20 +96,22 @@ function openExitIpTool() {
         <header class="sgroup-head"><h3>{{ tr('分流与资源') }}</h3></header>
         <div class="sgroup-card">
           <button type="button" class="srow srow-nav srow-cat" data-tool="rules" @click="openTool('rules')">
-            <span class="cat-icon violet"><Icon name="route" :size="16" /></span>
+            <span class="cat-icon"><Icon name="route" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('规则') }}</span>
               <span class="srow-desc">{{ tr('分流规则与命中') }}</span>
             </div>
+            <span class="srow-value">{{ rulesSummary }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />
           </button>
 
           <button type="button" class="srow srow-nav srow-cat" data-tool="resources" @click="openTool('resources')">
-            <span class="cat-icon green"><Icon name="database" :size="16" /></span>
+            <span class="cat-icon"><Icon name="database" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('外部资源') }}</span>
               <span class="srow-desc">{{ tr('规则集与代理集') }}</span>
             </div>
+            <span v-if="!snap.kernel_running" class="srow-value">{{ tr('连接后可用') }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />
           </button>
         </div>
@@ -117,7 +127,7 @@ function openExitIpTool() {
             data-testid="tool-dns-query"
             @click="openDnsQueryTool"
           >
-            <span class="cat-icon blue"><Icon name="search" :size="16" /></span>
+            <span class="cat-icon"><Icon name="search" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('DNS 查询') }}</span>
               <span class="srow-desc">{{ tr('解析域名与记录') }}</span>
@@ -133,11 +143,12 @@ function openExitIpTool() {
             data-testid="tool-traffic-stats"
             @click="openTrafficStatsTool"
           >
-            <span class="cat-icon green"><Icon name="bar-chart" :size="16" /></span>
+            <span class="cat-icon"><Icon name="bar-chart" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('流量统计') }}</span>
               <span class="srow-desc">{{ tr('历史用量与趋势') }}</span>
             </div>
+            <span class="srow-value">{{ store.app.value?.traffic_history ? tr('记录中') : tr('未记录') }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />
           </button>
 
@@ -148,7 +159,7 @@ function openExitIpTool() {
             data-testid="tool-exit-ip"
             @click="openExitIpTool"
           >
-            <span class="cat-icon teal"><Icon name="locate" :size="16" /></span>
+            <span class="cat-icon"><Icon name="locate" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('出口 IP') }}</span>
               <span class="srow-desc">{{ tr('检测当前代理出口与归属地') }}</span>
@@ -164,7 +175,7 @@ function openExitIpTool() {
             data-testid="tool-service-check"
             @click="openNetworkCheckTool('services')"
           >
-            <span class="cat-icon violet"><Icon name="globe" :size="16" /></span>
+            <span class="cat-icon"><Icon name="globe" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('服务可用性检测') }}</span>
               <span class="srow-desc">{{ tr('ChatGPT、Netflix 等服务能否使用') }}</span>
@@ -180,7 +191,7 @@ function openExitIpTool() {
             data-testid="tool-leak-test"
             @click="openNetworkCheckTool('leak')"
           >
-            <span class="cat-icon amber"><Icon name="shield" :size="16" /></span>
+            <span class="cat-icon"><Icon name="shield" :size="16" /></span>
             <div class="srow-main">
               <span class="srow-title">{{ tr('泄漏检测') }}</span>
               <span class="srow-desc">{{ tr('DNS、IPv6 与 WebRTC 是否绕过代理') }}</span>

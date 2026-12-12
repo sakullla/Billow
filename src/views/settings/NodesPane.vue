@@ -122,7 +122,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
 </script>
 
 <template>
-  <SettingsSection :title="tr('节点与测速')">
+  <SettingsSection>
     <SettingsRow
       :title="tr('切换节点后重连')"
       :description="tr('让旧连接立即改走新节点，下载或通话可能中断')"
