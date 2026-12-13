@@ -3,7 +3,7 @@
    Default palette ("teal" / 碧潮) and all neutral surfaces live in
    tokens.css. Palettes only override accent/tint tokens (accent, its hover/
    ink/soft variants, on-accent, brand tile, telemetry series) in light and
-   dark modes, plus the mobile soft-layer gradient pair (--grad-a/--grad-b).
+   dark modes, plus the unified ambient gradient pair (--grad-a/--grad-b).
    Accent and gradient values are mirrored in src/lib/palettes.ts.
    ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -270,12 +270,13 @@
   gap: 7px;
   padding: 6px 6px 8px;
   border-radius: 14px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
+  border: 1px solid var(--card-border);
+  background: var(--card-bg);
   color: var(--text-2);
   font: inherit;
   text-align: center;
   cursor: pointer;
+  box-shadow: var(--card-highlight);
   transition:
     transform var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
@@ -288,7 +289,7 @@
   border-color: var(--border-input);
   background: var(--surface);
   color: var(--text);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), var(--card-highlight);
 }
 .palette-chip.active {
   border-color: var(--accent);
@@ -305,21 +306,30 @@
   display: grid;
   grid-template-columns: 24% 1fr;
   gap: 4px;
-  height: 46px;
+  height: 48px;
   padding: 5px;
-  border-radius: 9px;
-  background: var(--pv-chrome);
-  border: 1px solid rgba(15, 23, 42, 0.07);
+  border-radius: 10px;
+  background:
+    radial-gradient(95% 70% at 0% 0%, color-mix(in srgb, var(--pv-grad-a) 24%, transparent), transparent 68%),
+    radial-gradient(90% 70% at 100% 100%, color-mix(in srgb, var(--pv-grad-b) 20%, transparent), transparent 70%),
+    var(--pv-chrome);
+  border: 1px solid rgba(16, 20, 29, 0.08);
   overflow: hidden;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .palette-preview {
-    background: var(--pv-dark-chrome);
+    background:
+      radial-gradient(95% 70% at 0% 0%, color-mix(in srgb, var(--pv-dark-grad-a) 26%, transparent), transparent 68%),
+      radial-gradient(90% 70% at 100% 100%, color-mix(in srgb, var(--pv-dark-grad-b) 22%, transparent), transparent 70%),
+      var(--pv-dark-chrome);
     border-color: rgba(255, 255, 255, 0.09);
   }
 }
 :root[data-theme='dark'] .palette-preview {
-  background: var(--pv-dark-chrome);
+  background:
+    radial-gradient(95% 70% at 0% 0%, color-mix(in srgb, var(--pv-dark-grad-a) 26%, transparent), transparent 68%),
+    radial-gradient(90% 70% at 100% 100%, color-mix(in srgb, var(--pv-dark-grad-b) 22%, transparent), transparent 70%),
+    var(--pv-dark-chrome);
   border-color: rgba(255, 255, 255, 0.09);
 }
 .palette-pv-side {
@@ -332,12 +342,12 @@
   width: 8px;
   height: 8px;
   border-radius: 3px;
-  background: var(--pv-accent);
+  background: linear-gradient(135deg, var(--pv-grad-a), var(--pv-grad-b));
 }
 .palette-pv-bar {
   height: 3.5px;
   border-radius: 99px;
-  background: color-mix(in srgb, var(--pv-accent) 28%, transparent);
+  background: color-mix(in srgb, var(--pv-accent) 32%, transparent);
 }
 .palette-pv-bar.short {
   width: 72%;
@@ -348,25 +358,28 @@
   flex-direction: column;
   justify-content: space-between;
   padding: 5px 6px;
-  border-radius: 6px;
-  background: var(--pv-surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--pv-surface) 90%, transparent);
+  border: 1px solid rgba(16, 20, 29, 0.06);
+  box-shadow: 0 2px 6px -3px rgba(16, 24, 48, 0.16);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .palette-pv-main {
-    background: var(--pv-dark-surface);
-    box-shadow: none;
+    background: color-mix(in srgb, var(--pv-dark-surface) 88%, transparent);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: 0 2px 8px -3px rgba(0, 0, 0, 0.45);
   }
 }
 :root[data-theme='dark'] .palette-pv-main {
-  background: var(--pv-dark-surface);
-  box-shadow: none;
+  background: color-mix(in srgb, var(--pv-dark-surface) 88%, transparent);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 2px 8px -3px rgba(0, 0, 0, 0.45);
 }
 .palette-pv-pill {
   width: 58%;
   height: 7px;
   border-radius: 99px;
-  background: var(--pv-accent);
+  background: linear-gradient(90deg, var(--pv-accent), var(--pv-grad-b));
 }
 .palette-pv-lines {
   display: flex;
@@ -377,7 +390,7 @@
   display: block;
   height: 3px;
   border-radius: 99px;
-  background: rgba(15, 23, 42, 0.14);
+  background: rgba(16, 20, 29, 0.14);
 }
 .palette-pv-lines i:last-child {
   width: 66%;
@@ -392,20 +405,24 @@
   background: rgba(255, 255, 255, 0.18);
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .palette-pv-dot,
+  :root:not([data-theme='light']) .palette-pv-dot {
+    background: linear-gradient(135deg, var(--pv-dark-grad-a), var(--pv-dark-grad-b));
+  }
   :root:not([data-theme='light']) .palette-pv-pill {
-    background: var(--pv-dark-accent);
+    background: linear-gradient(90deg, var(--pv-dark-accent), var(--pv-dark-grad-b));
   }
   :root:not([data-theme='light']) .palette-pv-bar {
-    background: color-mix(in srgb, var(--pv-dark-accent) 32%, transparent);
+    background: color-mix(in srgb, var(--pv-dark-accent) 34%, transparent);
   }
 }
-:root[data-theme='dark'] .palette-pv-dot,
+:root[data-theme='dark'] .palette-pv-dot {
+  background: linear-gradient(135deg, var(--pv-dark-grad-a), var(--pv-dark-grad-b));
+}
 :root[data-theme='dark'] .palette-pv-pill {
-  background: var(--pv-dark-accent);
+  background: linear-gradient(90deg, var(--pv-dark-accent), var(--pv-dark-grad-b));
 }
 :root[data-theme='dark'] .palette-pv-bar {
-  background: color-mix(in srgb, var(--pv-dark-accent) 32%, transparent);
+  background: color-mix(in srgb, var(--pv-dark-accent) 34%, transparent);
 }
 .palette-check {
   position: absolute;

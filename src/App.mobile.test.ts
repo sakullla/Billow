@@ -147,7 +147,7 @@ describe('phone layout', () => {
     expect(vpnConnect).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps list ends reachable above the high-opacity dock and inside the picker sheet (R8)', () => {
+  it('keeps list ends reachable above the floating frosted dock and inside the picker sheet (R8)', () => {
     // Layout is absent in happy-dom, so guard the rules that create the clearance and prevent bleed-through.
     const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
@@ -157,9 +157,12 @@ describe('phone layout', () => {
       expect(at, selector).toBeGreaterThan(-1)
       return css.slice(at + 1, css.indexOf('}', at))
     }
-    expect(rule(baseCss, '.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\)/)
+    expect(rule(baseCss, '.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--dock-clearance\)/)
+    expect(tokensCss).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--dock-gap\)/)
     expect(rule(baseCss, '.compact .tabbar')).toMatch(/background:\s*var\(--tabbar-bg\)/)
-    expect(tokensCss).toMatch(/--tabbar-bg:\s*rgba\([^)]*0\.95\)/)
+    expect(rule(baseCss, '.compact .tabbar')).toMatch(/backdrop-filter:\s*var\(--glass-blur\)/)
+    expect(tokensCss).toMatch(/--tabbar-solid:\s*rgba\([^)]*0\.97\)/)
+    expect(tokensCss).toMatch(/@supports not \(\(backdrop-filter[\s\S]*--tabbar-bg:\s*var\(--tabbar-solid\)/)
     // The picker list scrolls with the sheet body, never in a nested box that could clip its last row.
     expect(rule(baseCss, '.node-picker-list')).not.toMatch(/max-height|overflow/)
     expect(baseCss).not.toMatch(/\.compact \.node-picker-list\s*\{[^}]*max-height/)
@@ -429,9 +432,9 @@ describe('phone layout', () => {
     // Mobile fastest pill shows text ("最快") and hides the duplicate zap icon next to group-test
     expect(proxiesProfilesCss).toMatch(/\.compact\s+\.group-fastest\s+\.icon\s*\{\s*display:\s*none;/)
     expect(proxiesProfilesCss).toMatch(/\.compact\s+\.group-fastest\s+\.group-fastest-label\s*\{\s*display:\s*inline;/)
-    // Group title line never wraps into uneven 3-line cards, and the tabbar sits flush at the bottom absorbing the home-indicator safe area
+    // Group title line never wraps into uneven 3-line cards, and the floating dock clears the home-indicator safe area
     expect(proxiesStyle).toMatch(/\.page\.proxies\s+\.group-name\s*\{[^}]*flex-wrap:\s*nowrap;/)
-    expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*0;[^}]*var\(--safe-bottom\)/)
+    expect(baseCss).toMatch(/\.compact\s+\.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--dock-gap\) \+ var\(--safe-bottom\)\)/)
     // Mobile group-now strips leading airport 【PREFIX】 tags so server names stay readable
     expect(proxiesStyle).toMatch(/\.compact\s+\.page\.proxies\s+\.group-now\s+\.chain-exit-prefix\s*\{\s*display:\s*none;/)
     // Mobile shell & main container clamp horizontal width so wide filter/group strips never scroll the whole page sideways

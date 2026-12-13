@@ -70,7 +70,7 @@ describe('design system & stylesheet guards', () => {
     expect(offenders).toEqual([])
   })
 
-  it('imports the 4 unified design system stylesheets plus the mobile soft layer last in src/main.ts and removes all 6 legacy sheets', () => {
+  it('imports the 4 unified design system stylesheets in src/main.ts and removes mobile-soft.css plus all 6 legacy sheets', () => {
     const main = readFileSync(join(__dirname, 'main.ts'), 'utf8')
     const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
     expect(imports).toEqual([
@@ -78,7 +78,6 @@ describe('design system & stylesheet guards', () => {
       'styles/palettes.css',
       'styles/base.css',
       'styles/views.css',
-      'styles/mobile-soft.css',
     ])
 
     for (const legacy of [
@@ -88,6 +87,7 @@ describe('design system & stylesheet guards', () => {
       'styles/native.css',
       'styles/home.css',
       'styles/settings.css',
+      'styles/mobile-soft.css',
     ]) {
       expect(existsSync(join(__dirname, legacy)), `${legacy} should be removed`).toBe(false)
     }
@@ -143,109 +143,64 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
 
-  it('defines authentic per-OS native controls, abolishes --hero-glow washes, and avoids blur on scrolling tool lists', () => {
+  it('enforces the unified modern flagship visual system across all 5 platforms, floating frosted dock, and scroll-list perf guards', () => {
     const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
     const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
     const proxiesProfiles = readFileSync(join(__dirname, 'styles', 'views', 'proxies-profiles.css'), 'utf8')
     const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
     const diagnostics = readFileSync(join(__dirname, 'styles', 'views', 'diagnostics.css'), 'utf8')
 
-    // Every target platform has dedicated token & control adaptation rules.
+    // Every target platform has dedicated typography/ergonomic adaptation rules while sharing one visual language.
     for (const platform of ['ios', 'macos', 'android', 'windows', 'linux']) {
       expect(tokens, `tokens.css ${platform}`).toContain(`[data-platform='${platform}']`)
       expect(base, `base.css ${platform}`).toContain(`[data-platform='${platform}']`)
     }
 
-    // Authentic per-OS primitive signatures:
-    // iOS 51x31 green switch + translucent TabBar
-    expect(base).toMatch(/:root\[data-platform='ios'\] \.toggle\s*\{[^}]*width:\s*51px;[^}]*height:\s*31px;/)
-    expect(base).toMatch(/:root\[data-platform='ios'\] \.compact \.tabbar\s*\{[^}]*backdrop-filter:\s*var\(--glass-blur\)/)
-    // Android iOS-aligned modern native TabBar (transparent icon wrap, opaque bar) + 51x31 borderless switch
-    expect(base).toMatch(/:root\[data-platform='android'\] \.compact \.tab \.tab-icon-wrap\s*\{[^}]*background:\s*transparent;/)
-    expect(base).toMatch(/:root\[data-platform='android'\] \.toggle\s*\{[^}]*width:\s*51px;[^}]*height:\s*31px;/)
-    // Windows Fluent left accent sidebar bar + 40x20 slim switch
-    expect(base).toMatch(/:root\[data-platform='windows'\] \.sidebar:not\(\.collapsed\) \.nav-item\.active::before\s*\{[^}]*width:\s*3px;[^}]*height:\s*16px;/)
-    expect(base).toMatch(/:root\[data-platform='windows'\] \.toggle\s*\{[^}]*width:\s*40px;[^}]*height:\s*20px;/)
+    // Unified ambient canvas, translucent hairline-bordered cards, frosted overlay surfaces, and solid fallback.
+    expect(tokens).toContain('--ambient-canvas:')
+    expect(tokens).toContain('--surface-glass:')
+    expect(tokens).toContain('--overlay-surface:')
+    expect(tokens).toContain('--tabbar-solid:')
+    expect(tokens).toMatch(/@supports not \(\(backdrop-filter/)
+    expect(base).toMatch(/\.shell\s*\{[^}]*background:\s*var\(--ambient-canvas\),\s*var\(--bg\)/)
+    expect(base).toMatch(/\.shell\.compact\s*\{[^}]*background:\s*var\(--ambient-canvas\),\s*var\(--bg\)/)
+    expect(base).toMatch(/:not\(\.table-card\):not\(\.log-card\):not\(\.list-card\):not\(\.conn\):not\(\.group\)/)
+
+    // Unified desktop & mobile radii ergonomics in tokens.css.
+    expect(tokens).toContain('--radius-control: 10px;')
+    expect(tokens).toContain('--radius-card: 16px;')
+    expect(tokens).toContain('--radius-panel: 18px;')
+    expect(tokens).toContain('--radius-control: 12px;')
+    expect(tokens).toContain('--radius-card: 20px;')
+    expect(tokens).toContain('--radius-panel: 22px;')
+    expect(tokens).toContain('--radius-sheet: 26px;')
+
+    // Unified floating frosted 4-tab mobile dock with exact clearance and keyboard hide rule.
+    expect(tokens).toMatch(/--dock-gap:\s*10px/)
+    expect(tokens).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--dock-gap\)/)
+    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*left:\s*calc\(12px \+ var\(--safe-left\)\);[^}]*right:\s*calc\(12px \+ var\(--safe-right\)\)/)
+    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--dock-gap\) \+ var\(--safe-bottom\)\)/)
+    expect(base).toMatch(/\.compact \.tabbar\s*\{[^}]*border-radius:\s*24px;[^}]*background:\s*var\(--tabbar-bg\)/)
+    expect(base).toMatch(/\.compact \.page\s*\{[^}]*padding-bottom:\s*calc\(var\(--dock-clearance\)/)
+    expect(base).toMatch(/html\[data-keyboard\] \.compact \.tabbar\s*\{[^}]*display:\s*none/)
+
+    // Unified flagship controls: active sidebar indicator, unified switch geometry, and semantic icon pills.
+    expect(base).toMatch(/\.sidebar:not\(\.collapsed\) \.nav-item\.active::before\s*\{[^}]*width:\s*3px;[^}]*height:\s*16px;/)
+    expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*44px;[^}]*height:\s*24px;/)
+    expect(base).toMatch(/\.icon-pill,\s*\.srow-icon,\s*\.list-row-icon\s*\{/)
+    expect(base).toMatch(/\.modal\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
+    expect(base).toMatch(/\.palette\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
 
     // Wispy --hero-glow washes are removed from base and harmonized secondary sheets.
     expect(base).not.toContain('var(--hero-glow)')
     expect(proxiesProfiles).not.toContain('var(--hero-glow)')
     expect(diagnostics).not.toContain('var(--hero-glow)')
-    // Scrolling Android toolbars avoid compositor backdrop-filter overhead.
+    // Scrolling tool lists avoid compositor backdrop-filter overhead.
     expect(tools).not.toContain('backdrop-filter')
-  })
 
-  it('scopes every mobile-soft.css rule to iOS/Android so desktop platforms render unchanged', () => {
-    const css = readFileSync(join(__dirname, 'styles', 'mobile-soft.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
-    const selectors = styleRuleSelectors(css)
-    expect(selectors.length, 'mobile-soft.css style rules').toBeGreaterThan(20)
-    const unscoped = selectors.filter(
-      (selector) => !/^:root(?::is\(\[data-platform='ios'\], \[data-platform='android'\]\)|\[data-platform='(ios|android)'\])/.test(selector),
-    )
-    expect(unscoped).toEqual([])
-    expect(css).not.toMatch(/data-platform='(macos|windows|linux)'/)
-
-    // Floating glass tab bar, soft tokens and fallbacks.
-    expect(css).toMatch(/\.compact \.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--soft-dock-gap\) \+ var\(--safe-bottom\)\)/)
-    expect(css).toMatch(/--soft-dock-gap:\s*8px/)
-    expect(css).toMatch(/\.compact \.tabbar\s*\{[^}]*left:\s*calc\(12px \+ var\(--safe-left\)\);[^}]*right:\s*calc\(12px \+ var\(--safe-right\)\)/)
-    expect(css).toMatch(/\.compact \.tabbar\s*\{[^}]*border-radius:\s*26px;[^}]*background:\s*var\(--tabbar-bg\)/)
-    expect(css).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--soft-dock-gap\)/)
-    expect(css).toMatch(/\.compact \.page\s*\{[^}]*padding-bottom:\s*calc\(var\(--dock-clearance\)/)
-    for (const [token, value] of [
-      ['--radius-control', '14px'],
-      ['--radius-card', '22px'],
-      ['--radius-panel', '24px'],
-      ['--radius-sheet', '26px'],
-    ]) {
-      expect(css, token).toContain(`${token}: ${value};`)
-    }
-    expect(css).toContain('--soft-canvas:')
-    expect(css).toMatch(/@supports not \(\(backdrop-filter/)
-    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
-    // The keyboard-hide rule for the tab bar is untouched.
-    expect(css).not.toMatch(/data-keyboard/)
-    expect(css).not.toMatch(/\.tabbar\s*\{[^}]*display:/)
-  })
-
-  it('softens the Proxies toolbar, group header, group icon and row dividers on iOS/Android', () => {
-    const css = readFileSync(join(__dirname, 'styles', 'mobile-soft.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
-    const rule = (selectorTail: string) => {
-      const escaped = selectorTail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const match = css.match(new RegExp(`\\) ${escaped}\\s*\\{([^}]*)\\}`))
-      expect(match, selectorTail).not.toBeNull()
-      return match![1]
-    }
-
-    // Toolbar: no opaque band or hard separator; glass sits on ::before so the
-    // toolbar itself never gets a backdrop-filter (that would trap the filter sheet).
-    const toolbar = rule('.compact .page.proxies .proxies-toolbar')
-    expect(toolbar).toMatch(/border-bottom-color:\s*transparent/)
-    expect(toolbar).toMatch(/background:\s*transparent/)
-    expect(toolbar).not.toMatch(/backdrop-filter/)
-    const toolbarGlass = rule('.compact .page.proxies .proxies-toolbar::before')
-    expect(toolbarGlass).toMatch(/background:\s*var\(--soft-toolbar\)/)
-    expect(toolbarGlass).toMatch(/backdrop-filter:\s*var\(--soft-blur\)/)
-    expect(toolbarGlass).toMatch(/pointer-events:\s*none/)
-
-    // Group card + sticky header: glass, no separator; the long node list itself is not blurred.
-    expect(rule('.compact .page.proxies .group')).toMatch(/background:\s*var\(--soft-card\)/)
-    expect(css).toMatch(/:not\(\.conn\):not\(\.group\)/)
-    const head = rule('.compact .page.proxies .group-head')
-    expect(head).toMatch(/border-bottom-color:\s*transparent/)
-    expect(head).toMatch(/background:\s*var\(--soft-card-solid\)/)
-    expect(rule('.compact .page.proxies .group.open .group-head')).toMatch(/border-bottom-color:\s*transparent/)
-
-    // Colored round group icon.
-    const icon = rule('.compact .page.proxies .group-head-icon')
-    expect(icon).toMatch(/border-radius:\s*50%/)
-    expect(icon).toMatch(/var\(--grad-a\)[\s\S]*var\(--grad-b\)/)
-    expect(rule('.compact .page.proxies .group.open .group-head-icon')).toMatch(/linear-gradient\(145deg, var\(--grad-a\), var\(--grad-b\)\)/)
-
-    // Row hairlines are inset on both sides instead of running to the card edge.
-    const divider = rule('.compact .page.proxies .nodes:not(.dense) .node + .node::after')
-    expect(divider).toMatch(/left:\s*10px/)
-    expect(divider).toMatch(/right:\s*10px/)
+    // Ensure every stylesheet selector parses with balanced braces.
+    expect(styleRuleSelectors(tokens.replace(/\/\*[\s\S]*?\*\//g, '')).length).toBeGreaterThan(10)
+    expect(styleRuleSelectors(base.replace(/\/\*[\s\S]*?\*\//g, '')).length).toBeGreaterThan(50)
   })
 
   it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {

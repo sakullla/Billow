@@ -17,8 +17,9 @@ export interface PaletteToneMeta {
   /** 145-degree linear-gradient `[top, mid, bottom]` hex stops mirroring `--brand-tile`. */
   brandTile: readonly [string, string, string]
   /**
-   * Mobile soft-layer gradient pair `[--grad-a, --grad-b]` (iOS/Android power orb,
-   * primary buttons, active icon tiles, canvas wash and the appearance preview).
+   * Unified flagship gradient pair `[--grad-a, --grad-b]` driving the subtle
+   * ambient canvas wash, primary button sheen, active dock pill, and appearance
+   * palette previews across desktop and mobile.
    */
   grad: readonly [string, string]
 }
@@ -39,49 +40,51 @@ export interface PlatformSurfaceTone {
 }
 
 /**
- * Neutral base system surfaces shared by every palette. Values mirror `--bg`,
- * `--chrome`, `--surface` and `--text` in `src/styles/tokens.css` (the single
- * token source); palettes only change the accent.
+ * Unified modern flagship neutral surfaces shared across desktop and mobile.
+ * Values mirror `--bg`, `--chrome`, `--surface` and `--text` in
+ * `src/styles/tokens.css` (the sole token source); palettes only change accent
+ * and ambient gradient hues.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f4f5f7',
-  chrome: '#eceef2',
+  bg: '#f3f5fa',
+  chrome: '#eaeef5',
   surface: '#ffffff',
-  text: '#111318',
+  text: '#10141d',
 } as const
 
 export const NEUTRAL_DARK = {
-  bg: '#13151a',
-  chrome: '#181a20',
-  surface: '#20232b',
-  text: '#f4f5f8',
+  bg: '#0b0e14',
+  chrome: '#10141d',
+  surface: '#161b24',
+  text: '#f2f5fa',
 } as const
 
 /**
- * Per-OS native surface palettes mirroring `:root[data-platform='...']` in
+ * Per-OS surface tones mirroring `:root[data-platform='...']` in
  * `src/styles/tokens.css`. Consumed by `App.vue` to keep `<meta name="theme-color">`
- * and native system bars (`syncSystemBars`) seamlessly matched to each OS.
+ * and native system bars (`syncSystemBars`) seamlessly matched to each OS while
+ * all 5 platforms share the unified modern flagship visual language.
  */
 export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone; dark: PlatformSurfaceTone }> = {
   ios: {
-    light: { bg: '#f2f2f7', chrome: '#e5e5ea', surface: '#ffffff', text: '#000000' },
-    dark: { bg: '#000000', chrome: '#111113', surface: '#1c1c1e', text: '#ffffff' },
+    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7' },
+    dark: { ...NEUTRAL_DARK, bg: '#000000' },
   },
   macos: {
-    light: { bg: '#f5f5f7', chrome: '#ececef', surface: '#ffffff', text: '#1d1d1f' },
-    dark: { bg: '#161618', chrome: '#1e1e20', surface: '#232326', text: '#f5f5f7' },
+    light: { ...NEUTRAL_LIGHT },
+    dark: { ...NEUTRAL_DARK },
   },
   android: {
-    light: { bg: '#f2f2f7', chrome: '#e5e5ea', surface: '#ffffff', text: '#000000' },
-    dark: { bg: '#000000', chrome: '#111113', surface: '#1c1c1e', text: '#ffffff' },
+    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7' },
+    dark: { ...NEUTRAL_DARK, bg: '#000000' },
   },
   windows: {
-    light: { bg: '#f9f9f9', chrome: '#f3f3f3', surface: '#ffffff', text: '#1a1a1a' },
-    dark: { bg: '#1c1c1c', chrome: '#202020', surface: '#272727', text: '#ffffff' },
+    light: { ...NEUTRAL_LIGHT },
+    dark: { ...NEUTRAL_DARK },
   },
   linux: {
-    light: { bg: '#f4f5f7', chrome: '#eceef2', surface: '#ffffff', text: '#111318' },
-    dark: { bg: '#18191d', chrome: '#1c1e24', surface: '#22242a', text: '#f4f5f8' },
+    light: { ...NEUTRAL_LIGHT },
+    dark: { ...NEUTRAL_DARK },
   },
 }
 

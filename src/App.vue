@@ -932,7 +932,7 @@ defineExpose({ store })
             :data-page="item.id"
             @click="store.go(item.id)"
           >
-            <Icon :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 1.9 : 1.75" />
+            <Icon :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
             <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connection_total }}</span>
           </button>
@@ -949,7 +949,7 @@ defineExpose({ store })
           :data-page="settingsPage.id"
           @click="store.go(settingsPage.id)"
         >
-          <Icon :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 1.9 : 1.75" />
+          <Icon :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
           <span class="nav-item-label">{{ settingsPage.label }}</span>
           <span v-if="store.appUpdate.offer.value" class="tag nav-update-tag">{{ tr('更新') }}</span>
         </button>
@@ -1114,7 +1114,7 @@ defineExpose({ store })
         @click="selectMobileTab(item.id)"
       >
         <span class="tab-icon-wrap">
-          <Icon :name="item.icon" :size="21" :stroke="isTabCurrent(item.id) ? 1.9 : 1.75" />
+          <Icon :name="item.icon" :size="21" :stroke="isTabCurrent(item.id) ? 2.05 : 1.75" />
         </span>
         <span class="tab-label">{{ item.label }}</span>
       </button>

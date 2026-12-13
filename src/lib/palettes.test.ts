@@ -244,30 +244,32 @@ describe('palette metadata single source of truth', () => {
     expect(homeCss).toMatch(/grid-template-rows:\s*auto 1fr/)
   })
 
-  it('keeps mobile soft-layer secondary text AA-readable on translucent glass cards and canvas', () => {
-    const softCss = readFileSync(resolve(process.cwd(), 'src/styles/mobile-soft.css'), 'utf8')
-    const scope = ":root:is([data-platform='ios'], [data-platform='android'])"
-    const light = extractBlockTokens(softCss, scope)
-    const dark = extractBlockTokens(softCss, `${scope}[data-theme='dark']`)
-    const darkMedia = extractBlockTokens(softCss, `${scope}:not([data-theme='light'])`)
+  it('keeps unified translucent glass secondary text AA-readable and feeds palette gradients to appearance previews', () => {
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
+    const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
+    const light = extractBlockTokens(tokensCss, ':root')
+    const dark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
+    const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
-    // Worst-case composited card / canvas colors (72% white glass over the tinted canvas; 62% navy glass in dark).
-    for (const bg of ['#ffffff', '#e6f3f8', '#eceaf8']) {
+    // Worst-case composited ambient canvas & frosted card colors (light and dark).
+    for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
       expect(contrastRatio(light['--text-3']!, bg), `light text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(light['--text-2']!, bg), `light text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
-    for (const bg of ['#1e243c', '#2a2f4a', '#1b1533']) {
+    for (const bg of ['#161b24', '#1e2430', '#202738']) {
       expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
 
-    // The appearance preview feeds each palette's light/dark gradient pair to the mobile preview pill.
+    // The appearance preview feeds each palette's light/dark gradient pair to unified desktop + mobile previews.
     const appearancePane = readFileSync(resolve(process.cwd(), 'src/views/settings/AppearancePane.vue'), 'utf8')
     for (const binding of ["'--pv-grad-a': item.grad[0]", "'--pv-grad-b': item.grad[1]", "'--pv-dark-grad-a': item.darkGrad[0]", "'--pv-dark-grad-b': item.darkGrad[1]"]) {
       expect(appearancePane, binding).toContain(binding)
     }
-    expect(softCss).toContain('linear-gradient(90deg, var(--pv-grad-a), var(--pv-grad-b))')
-    expect(softCss).toContain('linear-gradient(90deg, var(--pv-dark-grad-a), var(--pv-dark-grad-b))')
+    expect(palettesCss).toContain('var(--pv-grad-a)')
+    expect(palettesCss).toContain('var(--pv-grad-b)')
+    expect(palettesCss).toContain('var(--pv-dark-grad-a)')
+    expect(palettesCss).toContain('var(--pv-dark-grad-b)')
   })
 
   it('generates distinct theme-aware SVG favicon data URLs matching each palette brandTile stops', () => {
@@ -308,8 +310,12 @@ describe('palette metadata single source of truth', () => {
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
     expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f9f9f9')
-    expect(getPlatformSurfaceBg('windows', true)).toBe('#1c1c1c')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f3f5fa')
+    expect(getPlatformSurfaceBg('macos', true)).toBe('#0b0e14')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f3f5fa')
+    expect(getPlatformSurfaceBg('windows', true)).toBe('#0b0e14')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f3f5fa')
+    expect(getPlatformSurfaceBg('linux', true)).toBe('#0b0e14')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
 
