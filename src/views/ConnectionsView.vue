@@ -3387,8 +3387,23 @@ function onMore(item: MenuItem) {
   display: inline-flex;
   flex-direction: column;
   align-items: flex-end;
-  line-height: 1.2;
+  line-height: 1.15;
   font-size: 11px;
+}
+/* The desktop tables are virtualized at a fixed TABLE_ROW pitch. Pin every data
+   row to it so live content (stacked ↓/↑ speeds, wrapping pills) can never grow
+   a row; otherwise scrollHeight changes each poll and the list jumps while
+   scrolling. Cells center their content inside the fixed height. */
+.conn-table tbody tr:not(.v-spacer) {
+  height: 40px;
+}
+.conn-table tbody tr:not(.v-spacer) > td {
+  height: 40px;
+  max-height: 40px;
+  padding-top: 0;
+  padding-bottom: 0;
+  box-sizing: border-box;
+  vertical-align: middle;
 }
 .conn-speed-inline {
   flex: none;
