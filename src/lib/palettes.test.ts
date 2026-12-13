@@ -256,6 +256,25 @@ describe('palette metadata single source of truth', () => {
       expect(contrastRatio(light['--text-3']!, bg), `light text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(light['--text-2']!, bg), `light text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
+    // Light-mode semantic --good-ink stays AA-readable on composited --good-soft over --surface and --bg.
+    const compositeRgba = (rgba: string, bgHex: string) => {
+      const match = rgba.match(/rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)/i)
+      expect(match, `valid rgba ${rgba}`).not.toBeNull()
+      const fg = [Number(match![1]), Number(match![2]), Number(match![3])]
+      const alpha = Number(match![4])
+      const bg = bgHex.slice(1).match(/.{2}/g)!.map((p) => parseInt(p, 16))
+      return `#${[0, 1, 2].map((i) => Math.round(fg[i]! * alpha + bg[i]! * (1 - alpha)).toString(16).padStart(2, '0')).join('')}`
+    }
+    for (const [inkKey, softKey] of [
+      ['--good-ink', '--good-soft'],
+      ['--fair-ink', '--fair-soft'],
+      ['--poor-ink', '--poor-soft'],
+    ] as const) {
+      for (const baseHex of [light['--surface']!, light['--bg']!]) {
+        const surface = compositeRgba(light[softKey]!, baseHex)
+        expect(contrastRatio(light[inkKey]!, surface), `light ${inkKey} on ${softKey} over ${baseHex}`).toBeGreaterThanOrEqual(4.5)
+      }
+    }
     for (const bg of ['#161b24', '#1e2430', '#202738']) {
       expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)

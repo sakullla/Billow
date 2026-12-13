@@ -203,6 +203,32 @@ describe('design system & stylesheet guards', () => {
     expect(styleRuleSelectors(base.replace(/\/\*[\s\S]*?\*\//g, '')).length).toBeGreaterThan(50)
   })
 
+  it('prevents dark-mode blocks in tokens.css from shadowing the @supports not backdrop-filter solid fallback', () => {
+    const tokens = readFileSync(join(__dirname, 'styles', 'tokens.css'), 'utf8')
+    const fallbackAliases = ['--card-bg', '--overlay-surface', '--tabbar-bg', '--glass', '--sidebar-bg']
+
+    const supportsBlock = tokens.match(
+      /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\)\s*\{\s*:root\s*\{([^}]+)\}\s*\}/,
+    )
+    expect(supportsBlock, '@supports not fallback block').not.toBeNull()
+    for (const token of fallbackAliases) {
+      expect(supportsBlock![1], `@supports not overrides ${token}`).toMatch(new RegExp(`^\\s*${token}\\s*:`, 'm'))
+    }
+
+    // Higher-specificity dark-mode selectors must only override underlying --*-glass/--*-solid tokens,
+    // never redeclaring the 5 public alias tokens that @supports not flips on :root.
+    for (const selector of [":root:not([data-theme='light'])", ":root[data-theme='dark']"]) {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const block = tokens.match(new RegExp(`${escaped}\\s*\\{([^}]+)\\}`))
+      expect(block, `dark block ${selector}`).not.toBeNull()
+      for (const token of fallbackAliases) {
+        expect(block![1], `${selector} must not shadow @supports not fallback for ${token}`).not.toMatch(
+          new RegExp(`^\\s*${token}\\s*:`, 'm'),
+        )
+      }
+    }
+  })
+
   it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {
     const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
     const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
