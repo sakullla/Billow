@@ -287,4 +287,52 @@ describe('parseSubscriptionInfo', () => {
       target: '',
     })
   })
+
+  it('uses a measured nested group entry before the chained exit delay', () => {
+    const node = (name: string, delay_ms: number | null, extra: Record<string, unknown> = {}) => ({
+      name,
+      node_type: 'ss',
+      tags: [],
+      delay_ms,
+      failed: delay_ms == null && extra.failed === true,
+      selected: false,
+      ...extra,
+    })
+    const landing = {
+      name: '自建落地',
+      group_type: 'select',
+      kind: 'manual' as const,
+      now: '香港|nnr',
+      sort: 'default',
+      icon: null,
+      nodes: [
+        node('香港|nnr', 305, { dialer_proxy: '【KLM】 HK Hong Kong 01', selected: true }),
+      ],
+    }
+    const available = {
+      name: 'Available',
+      group_type: 'select',
+      kind: 'manual' as const,
+      now: '自建落地',
+      sort: 'default',
+      icon: null,
+      nodes: [node('自建落地', 48, { selected: true })],
+    }
+
+    expect(effectiveGroupDelay(available, [available, landing])).toEqual({
+      delay: 48,
+      failed: false,
+      target: '香港|nnr',
+    })
+
+    const untestedAvailable = {
+      ...available,
+      nodes: [node('自建落地', null, { selected: true })],
+    }
+    expect(effectiveGroupDelay(untestedAvailable, [untestedAvailable, landing])).toEqual({
+      delay: 305,
+      failed: false,
+      target: '香港|nnr',
+    })
+  })
 })

@@ -309,8 +309,9 @@ export function resolveChain(
 }
 
 /**
- * Resolves the delay of a group's active exit node, following nested groups so
- * policy groups like `Telegram → Available → 香港 01` inherit `香港 01`'s latency.
+ * Resolves the delay of a group's active chain. A measured nested group entry is
+ * authoritative for everything downstream of it (`Available → 自建落地 → 香港 01`);
+ * otherwise nested groups keep falling back to the real exit server's latency.
  */
 export function effectiveGroupDelay(
   group: NodeGroup,
@@ -322,6 +323,34 @@ export function effectiveGroupDelay(
   if (!target || ['direct', 'reject', 'reject-drop'].includes(target.toLowerCase()) || isInfoNode(target)) {
     return { delay: null, failed: false, target: '' }
   }
+
+  const groupNames = new Set(catalog.map((item) => item.name))
+  const measuredState = (name: string): { delay: number | null; failed: boolean } | null => {
+    const live = liveResults[name]
+    if (live) return { delay: live.delay, failed: live.failed }
+    const inCurrent = group.nodes.find((node) => node.name === name && (node.delay_ms != null || node.failed))
+    if (inCurrent) return { delay: inCurrent.delay_ms, failed: inCurrent.failed }
+    for (const item of catalog) {
+      const found = item.nodes.find((node) => node.name === name && (node.delay_ms != null || node.failed))
+      if (found) return { delay: found.delay_ms, failed: found.failed }
+    }
+    return null
+  }
+
+  // A direct delay probe of the terminal server does not necessarily describe a
+  // dialer-proxy chain. Once the chain contains a real transit hop, a measured
+  // policy-group entry is the better end-to-end value because policy groups add
+  // no network hop themselves. Plain nested policy groups keep the historical
+  // exit-delay inheritance behavior above.
+  const hasTransitHop = chain.slice(0, -1).some((hop) => !groupNames.has(hop))
+  if (hasTransitHop) {
+    for (const hop of [group.name, ...chain.slice(0, -1)]) {
+      if (!groupNames.has(hop)) continue
+      const state = measuredState(hop)
+      if (state) return { ...state, target }
+    }
+  }
+
   const live = liveResults[target]
   if (live) return { delay: live.delay, failed: live.failed, target }
   const direct: NodeItem | undefined = group.nodes.find((node) => node.name === target)

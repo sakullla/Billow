@@ -84,6 +84,41 @@ describe('ProxiesView native layout', () => {
     expect(wrapper.get('[data-group-card="节点选择"]').classes()).not.toContain('open')
   })
 
+  it('refreshes a chained group header when the nested group entry measurement arrives', async () => {
+    const { wrapper, store } = await mountProxies()
+    const available = group('Available', '自建落地', [['自建落地', null]])
+    const landing = group('自建落地', '香港|nnr', [['香港|nnr', 305]])
+    landing.nodes[0]!.dialer_proxy = '【KLM】 HK Hong Kong 01'
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [available, landing],
+    }
+    await flushPromises()
+
+    const delay = () => wrapper.get('[data-group-card="Available"] .group-head .group-delay')
+    expect(delay().text()).toBe('305 ms')
+
+    store.activeTest.value = { kind: 'node' }
+    store.pendingTests.value = new Set(['自建落地'])
+    store.testResults.value['自建落地'] = { delay: 48, failed: false }
+    store.pendingTests.value.delete('自建落地')
+    await flushPromises()
+    expect(delay().text()).toBe('48 ms')
+
+    store.activeTest.value = null
+    store.testResults.value = {}
+    const testedAvailable = {
+      ...available,
+      nodes: available.nodes.map((node) => ({ ...node, delay_ms: 48 })),
+    }
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [testedAvailable, landing],
+    }
+    await flushPromises()
+    expect(delay().text()).toBe('48 ms')
+  })
+
   it('tints node latency capsules by tone and keeps untested nodes as a one-tap test', async () => {
     const { wrapper, store } = await mountProxies()
     const card = wrapper.get('[data-group-card="节点选择"]')
