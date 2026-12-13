@@ -2900,8 +2900,8 @@ textarea.pf-input {
   content: '';
   position: absolute;
   left: 0;
-  top: 14px;
-  bottom: 14px;
+  top: var(--radius-card, 16px);
+  bottom: var(--radius-card, 16px);
   width: 3px;
   border-radius: 0 3px 3px 0;
   background: var(--accent);
@@ -2959,17 +2959,21 @@ textarea.pf-input {
   color: var(--text);
 }
 
+:global(.compact .profile-head) {
+  gap: 8px;
+}
+
 :global(.compact .profile-head .icon-btn) {
-  width: 38px;
-  height: 38px;
-  min-width: 38px;
-  min-height: 38px;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
 }
 
 :global(.compact .profile-head .icon-btn::after) {
   content: '';
   position: absolute;
-  inset: -3px;
+  inset: -5px;
 }
 
 .profile .usage {

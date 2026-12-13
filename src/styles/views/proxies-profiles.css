@@ -365,7 +365,10 @@
   color: var(--text-2);
   box-shadow: inset 0 0 0 1px var(--border-input);
 }
-:root[lang^='en'] .compact .profile-head:has(.profile-status) .profile-touch-cue {
+.compact .profile-head {
+  gap: 8px;
+}
+.compact .profile-head:has(.profile-status) .profile-touch-cue {
   display: none;
 }
 .profile-foot {
@@ -696,8 +699,8 @@
   content: '';
   position: absolute;
   left: 0;
-  top: 12px;
-  bottom: 12px;
+  top: var(--radius-card, 16px);
+  bottom: var(--radius-card, 16px);
   width: 3px;
   border-radius: 0 3px 3px 0;
   background: transparent;

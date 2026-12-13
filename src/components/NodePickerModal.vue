@@ -1273,7 +1273,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             <button
               v-if="switchingNode !== row.node.name"
               type="button"
-              class="icon-btn xs node-picker-fav"
+              class="icon-btn node-picker-fav"
               :class="{ active: row.favorited }"
               :disabled="isSwitching"
               :aria-pressed="row.favorited"
@@ -1495,7 +1495,7 @@ function onSearchKeydown(event: KeyboardEvent) {
   box-shadow: var(--card-highlight);
 }
 
-.node-picker-fav {
+.icon-btn.node-picker-fav {
   position: relative;
   flex: none;
   width: 28px;
@@ -1608,7 +1608,7 @@ function onSearchKeydown(event: KeyboardEvent) {
   margin: 0;
 }
 
-:global(.compact .node-picker-fav) {
+:global(.compact .icon-btn.node-picker-fav) {
   width: 34px;
   height: 34px;
   min-width: 34px;
@@ -1618,7 +1618,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 :global(.compact .node-picker-fav::after) {
   content: '';
   position: absolute;
-  inset: -5px -4px;
+  inset: -5px;
 }
 
 :global(.compact .node-picker-node-test) {
