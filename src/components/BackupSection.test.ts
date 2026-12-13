@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
@@ -908,5 +910,24 @@ describe('BackupSection', () => {
       expect(resolveSpy).toHaveBeenLastCalledWith('use_remote', 'rotated-remote-pass')
       expect(store.syncStatus.value.phase).toBe('synced')
     })
+  })
+
+  it('uses valid semantic danger tokens (--poor-soft/--poor-ink) instead of undefined --bad-* tokens for sync error tags (T5)', async () => {
+    const source = readFileSync(join(__dirname, 'BackupSection.vue'), 'utf8')
+    expect(source).not.toContain('--bad-soft')
+    expect(source).not.toContain('--bad-ink')
+    expect(source).toMatch(/\.tag\.bad\s*\{[^}]*background:\s*var\(--poor-soft\);[^}]*color:\s*var\(--poor-ink\);/s)
+
+    const { store } = await setup({ secretStoreAvailable: true })
+    store.syncStatus.value = {
+      ...store.syncStatus.value,
+      enabled: true,
+      phase: 'error',
+      last_error: '同步失败',
+    }
+    await flushPromises()
+    const phaseTag = find('[data-testid="webdav-sync-phase"]')
+    expect(phaseTag.classList.contains('bad')).toBe(true)
+    expect(document.querySelector('[data-testid="webdav-sync-options"] .sgroup-fold-icon')).not.toBeNull()
   })
 })

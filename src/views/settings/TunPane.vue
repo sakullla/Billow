@@ -572,7 +572,7 @@ watch(
       </SettingsRow>
     </SettingsSection>
 
-    <SettingsSection collapsible :title="tunAdvancedTitle" :summary="tunAdvancedSummary" data-testid="tun-advanced">
+    <SettingsSection collapsible :customized="tunAdvancedCount > 0" :title="tunAdvancedTitle" :summary="tunAdvancedSummary" data-testid="tun-advanced">
       <KillSwitchRow setting="kill-switch" />
       <SettingsRow v-if="rustKernel" :title="tr('协议栈')" :description="tr('Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包')" setting="tun-stack" />
       <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
@@ -650,7 +650,7 @@ watch(
           >{{ tr('保存') }}</button>
         </div>
       </SettingsRow>
-      <SettingsRow :title="tr('网卡名称')" :description="tr('留空由内核决定（macOS 需为 utun 开头）')" setting="tun-device">
+      <SettingsRow :title="tr('网卡名称')" :description="tr('留空由内核决定（macOS 需为 utun 开头）')" setting="tun-device" :stacked="compact">
         <template #below>
           <span v-if="deviceError" id="tun-device-error" class="field-error small" role="alert" data-testid="tun-device-error"><Icon name="alert" :size="13" />{{ deviceError }}</span>
         </template>

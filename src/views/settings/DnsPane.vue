@@ -458,6 +458,7 @@ async function resetDns() {
 
     <SettingsSection
       collapsible
+      :customized="dnsAdvancedCount > 0"
       :title="dnsAdvancedTitle"
       :summary="dnsAdvancedSummary"
       data-testid="dns-advanced"
@@ -516,7 +517,7 @@ async function resetDns() {
         @open="openKv('hosts')"
       />
       <template v-if="dns.enhanced_mode === 'fake-ip'">
-        <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('虚拟地址池，不要与本地网络冲突')" setting="dns-fake-ip-range">
+        <SettingsRow :title="tr('Fake-IP 地址段')" :description="tr('虚拟地址池，不要与本地网络冲突')" setting="dns-fake-ip-range" :stacked="compact">
           <template #below>
             <span v-if="rangeError" id="dns-range-error" class="field-error small" role="alert" data-testid="dns-range-error">
               <Icon name="alert" :size="13" /><span>{{ rangeError }}</span>
@@ -568,7 +569,7 @@ async function resetDns() {
           @open="openList(FAKE_IP_FILTER)"
         />
       </template>
-      <SettingsRow :title="tr('DNS 监听地址')" :description="tr('留空则只在内核内部处理，例如 127.0.0.1:1053')" setting="dns-listen">
+      <SettingsRow :title="tr('DNS 监听地址')" :description="tr('留空则只在内核内部处理，例如 127.0.0.1:1053')" setting="dns-listen" :stacked="compact">
         <template #below>
           <span v-if="listenError" id="dns-listen-error" class="field-error small" role="alert" data-testid="dns-listen-error">
             <Icon name="alert" :size="13" /><span>{{ listenError }}</span>

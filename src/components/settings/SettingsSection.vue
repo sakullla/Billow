@@ -14,6 +14,8 @@ defineProps<{
   /** Summary shown on the folded row, e.g. the options it hides. */
   summary?: string
   open?: boolean
+  /** Highlights the collapsible disclosure cue when advanced options have custom overrides. */
+  customized?: boolean
 }>()
 </script>
 
@@ -26,13 +28,23 @@ defineProps<{
       </div>
       <slot name="action" />
     </header>
-    <details v-if="collapsible" class="sgroup-card sgroup-fold" :open="open || undefined">
+    <details
+      v-if="collapsible"
+      class="sgroup-card sgroup-fold"
+      :class="{ customized }"
+      :open="open || undefined"
+    >
       <summary class="srow srow-nav sgroup-fold-summary">
+        <span class="sgroup-fold-icon" aria-hidden="true">
+          <Icon name="sliders" :size="15" />
+        </span>
         <div class="srow-main">
           <span class="srow-title">{{ title }}</span>
           <span v-if="summary" class="srow-desc">{{ summary }}</span>
         </div>
-        <Icon name="chevron-right" :size="16" class="sgroup-fold-chevron" />
+        <span class="sgroup-fold-indicator" aria-hidden="true">
+          <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />
+        </span>
       </summary>
       <slot />
     </details>

@@ -96,6 +96,7 @@ function queryExitIpNow() {
   <SettingsSection
     v-if="app"
     collapsible
+    :customized="advancedCount > 0"
     :title="advancedTitle"
     :summary="advancedSummary"
     data-testid="stats-advanced"

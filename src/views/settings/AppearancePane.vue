@@ -22,6 +22,8 @@ const PALETTE_OPTIONS = computed(() =>
   PALETTE_LIST.map((meta) => ({
     id: meta.id,
     label: tr(meta.name),
+    bg: meta.light.bg,
+    darkBg: meta.dark.bg,
     accent: meta.light.accent,
     darkAccent: meta.dark.accent,
     chrome: meta.light.chrome,
@@ -30,6 +32,8 @@ const PALETTE_OPTIONS = computed(() =>
     darkSurface: meta.dark.surface,
     grad: meta.light.grad,
     darkGrad: meta.dark.grad,
+    brandTile: meta.light.brandTile,
+    darkBrandTile: meta.dark.brandTile,
   })),
 )
 </script>
@@ -57,6 +61,8 @@ const PALETTE_OPTIONS = computed(() =>
           :aria-checked="store.palette.value === item.id"
           :data-value="item.id"
           :style="{
+            '--pv-bg': item.bg,
+            '--pv-dark-bg': item.darkBg,
             '--pv-accent': item.accent,
             '--pv-dark-accent': item.darkAccent,
             '--pv-chrome': item.chrome,
@@ -67,6 +73,12 @@ const PALETTE_OPTIONS = computed(() =>
             '--pv-grad-b': item.grad[1],
             '--pv-dark-grad-a': item.darkGrad[0],
             '--pv-dark-grad-b': item.darkGrad[1],
+            '--pv-brand-a': item.brandTile[0],
+            '--pv-brand-b': item.brandTile[1],
+            '--pv-brand-c': item.brandTile[2],
+            '--pv-dark-brand-a': item.darkBrandTile[0],
+            '--pv-dark-brand-b': item.darkBrandTile[1],
+            '--pv-dark-brand-c': item.darkBrandTile[2],
           }"
           @click="store.setPalette(item.id)"
         >
@@ -84,7 +96,10 @@ const PALETTE_OPTIONS = computed(() =>
               <Icon name="check" :size="10" :stroke="2.8" />
             </span>
           </span>
-          <span class="palette-label">{{ item.label }}</span>
+          <span class="palette-label">
+            <span class="palette-swatch-dot" aria-hidden="true" />
+            <span class="palette-label-text">{{ item.label }}</span>
+          </span>
         </button>
       </div>
     </SettingsRow>

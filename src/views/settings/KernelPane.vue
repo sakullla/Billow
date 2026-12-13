@@ -329,6 +329,7 @@ function resetOverrides() {
 
   <SettingsSection
     collapsible
+    :customized="overrideCount > 0"
     :title="kernelAdvancedTitle"
     :summary="kernelAdvancedSummary"
     :footnote="tr('Billow 的设置会覆盖每份配置里的同名项；标有“已覆盖”的选项可以在这里一次恢复为跟随配置。')"

@@ -1632,6 +1632,7 @@ function backupTitle(item: RemoteBackup): string {
 
       <details
         class="sync-options-fold"
+        :class="{ customized: sync.encrypted || !sync.secret_store_available }"
         data-testid="webdav-sync-options"
         :open="syncOptionsOpen"
         @toggle="onSyncOptionsToggle"
@@ -1641,13 +1642,16 @@ function backupTitle(item: RemoteBackup): string {
           data-testid="webdav-sync-options-summary"
           @click="onSyncOptionsSummaryClick"
         >
+          <span class="sgroup-fold-icon" aria-hidden="true">
+            <Icon name="sliders" :size="15" />
+          </span>
           <div class="srow-main">
             <span class="srow-title">{{ tr('同步选项') }}</span>
             <span class="srow-desc">{{ syncOptionsSummary }}</span>
           </div>
-          <svg class="sgroup-fold-chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-            <path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+          <span class="sgroup-fold-indicator" aria-hidden="true">
+            <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />
+          </span>
         </summary>
 
         <SettingsRow
@@ -2301,6 +2305,7 @@ function backupTitle(item: RemoteBackup): string {
 }
 .backup-banner.ok {
   background: var(--good-soft);
+  border: 1px solid color-mix(in srgb, var(--good) 24%, transparent);
   color: var(--good-ink);
 }
 .backup-note {
@@ -2325,6 +2330,7 @@ function backupTitle(item: RemoteBackup): string {
   padding: 9px 11px;
   border-radius: var(--radius-control);
   background: var(--fair-soft);
+  border: 1px solid color-mix(in srgb, var(--fair) 26%, transparent);
   color: var(--fair-ink);
 }
 .backup-toolbar {
@@ -2338,7 +2344,7 @@ function backupTitle(item: RemoteBackup): string {
   min-height: 46px;
   padding-top: 8px;
   padding-bottom: 8px;
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
 }
 .backup-count {
   display: inline-flex;
@@ -2348,7 +2354,7 @@ function backupTitle(item: RemoteBackup): string {
   height: 18px;
   padding: 0 6px;
   border-radius: var(--radius-pill);
-  background: var(--sunken);
+  background: var(--control-track);
   color: var(--text-2);
   font-size: var(--text-xs);
   font-weight: 620;
@@ -2407,13 +2413,15 @@ function backupTitle(item: RemoteBackup): string {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: var(--sunken);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
   color: var(--text-2);
   flex: none;
 }
 .backup-row-icon.accent,
 .backup-row-icon.latest {
   background: var(--accent-soft);
+  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .backup-item-title {
@@ -2496,8 +2504,8 @@ function backupTitle(item: RemoteBackup): string {
   gap: 6px;
   padding: 10px 12px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  border: 1px solid var(--card-border);
+  background: var(--surface-2);
 }
 .backup-confirm-head {
   display: flex;
@@ -2547,8 +2555,8 @@ function backupTitle(item: RemoteBackup): string {
   color: var(--fair-ink);
 }
 .tag.bad {
-  background: var(--bad-soft);
-  color: var(--bad-ink);
+  background: var(--poor-soft);
+  color: var(--poor-ink);
 }
 @media (max-width: 560px) {
   .backup-grid {

@@ -572,6 +572,7 @@ void props
   <SettingsSection
     collapsible
     :open="clashCount > 0"
+    :customized="networkAdvancedCount > 0 || clashCount > 0"
     :title="networkAdvancedTitle"
     :summary="networkAdvancedSummary"
     data-testid="network-advanced"
@@ -870,9 +871,10 @@ void props
   width: 212px;
   height: 212px;
   padding: 10px;
-  border-radius: 12px;
+  border-radius: 14px;
   background: #ffffff;
-  border: 1px solid var(--border);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--shadow-sm);
 }
 .lan-qr-code {
   width: 100%;
@@ -886,8 +888,8 @@ void props
   width: 100%;
   padding: 8px 10px;
   border-radius: var(--radius-control);
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border);
 }
 .lan-qr-uri {
   flex: 1;
@@ -901,9 +903,10 @@ void props
   gap: 8px;
   width: 100%;
   margin: 0;
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: var(--radius-control);
-  background: var(--sunken);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
 }
 .lan-qr-params dt {
   color: var(--text-3);

@@ -284,8 +284,8 @@ const uwpOpen = ref(false)
       />
     </SettingsSection>
 
-    <SettingsSection collapsible :title="proxyAdvancedTitle" :summary="tr('代理主机')" data-testid="proxy-advanced">
-      <SettingsRow :title="tr('代理主机')" :description="tr('一般无需修改；留空使用 127.0.0.1')" setting="proxy-host">
+    <SettingsSection collapsible :customized="proxyAdvancedCount > 0" :title="proxyAdvancedTitle" :summary="tr('代理主机')" data-testid="proxy-advanced">
+      <SettingsRow :title="tr('代理主机')" :description="tr('一般无需修改；留空使用 127.0.0.1')" setting="proxy-host" :stacked="compact">
         <template #below>
           <span v-if="hostError" id="proxy-host-error" class="field-error small" role="alert" data-testid="proxy-host-error">
             <Icon name="alert" :size="13" /><span>{{ hostError }}</span>

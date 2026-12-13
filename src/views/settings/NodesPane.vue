@@ -136,16 +136,19 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
         @update:model-value="(on) => save({ close_connections_on_switch: on })"
       />
     </SettingsRow>
-    <SettingsRow :title="tr('测速地址')" :description="tr('测试节点延迟时请求的网址')" setting="test-url" :stacked="compact">
+    <SettingsRow :title="tr('测速地址')" :description="tr('测试节点延迟时请求的网址')" setting="test-url" stacked>
       <template #below>
         <span v-if="testUrlError" id="test-url-error" class="field-error small" role="alert" data-testid="test-url-error"><Icon name="alert" :size="13" />{{ testUrlError }}</span>
       </template>
-      <div class="inline-field">
+      <div class="inline-field full-width">
         <input
           v-model="testUrl"
-          class="input sm mono srow-input wide"
+          class="input sm mono srow-input full"
           type="url"
+          inputmode="url"
           spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
           placeholder="http://www.gstatic.com/generate_204"
           :aria-label="tr('测速地址')"
           :aria-invalid="testUrlError ? 'true' : undefined"
@@ -243,6 +246,7 @@ const nodesAdvancedSummary = computed(() => tr('统一延迟、不安全节点�
 
   <SettingsSection
     collapsible
+    :customized="nodesAdvancedCount > 0"
     :title="nodesAdvancedTitle"
     :summary="nodesAdvancedSummary"
     data-testid="behavior-advanced"

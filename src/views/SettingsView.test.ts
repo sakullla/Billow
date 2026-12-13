@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
@@ -1413,6 +1415,87 @@ describe('SettingsView & panes (T7)', () => {
     } finally {
       androidWrapper.unmount()
       androidStore.stop()
+    }
+  })
+
+  it('unifies flagship settings workspace, 6-palette previews, progressive-disclosure folds, and full-width/normalized settings inputs (T5)', async () => {
+    const settingsCss = readFileSync(join(__dirname, '..', 'styles', 'views', 'settings.css'), 'utf8')
+
+    // Unified flagship horizontal category bar & tinted semantic category icons (no solid iOS/Android square override or legacy Fluent pivot).
+    expect(settingsCss).toMatch(/\.settings-nav-bar\s*\{[^}]*background:\s*var\(--card-bg\);[^}]*backdrop-filter:\s*var\(--glass-blur\)/s)
+    expect(settingsCss).not.toContain(":root[data-platform='windows'] .settings-nav-bar")
+    expect(settingsCss).not.toContain('--cat-solid:')
+
+    // All text/url/number/password inputs inside settings share normalized appearance, hairline border, surface, and focus ring.
+    expect(settingsCss).toMatch(/-webkit-appearance:\s*none;\s*appearance:\s*none;/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.srow:not\(\.stacked\) > \.srow-control\s*\{[^}]*max-width:\s*56%/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.srow\.stacked > \.srow-control\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*none;/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.srow\.stacked \.srow-input[^{]*\{[^}]*width:\s*100%;[^}]*min-height:\s*44px;/s)
+    expect(settingsCss).toMatch(/:root\[data-ios-compact\] \.settings-phone \.srow:not\(\.stacked\) \.srow-input\.short[^{]*\{[^}]*width:\s*88px;[^}]*height:\s*36px;[^}]*min-height:\s*36px;[^}]*text-align:\s*right;/s)
+
+    // AppearancePane renders all 6 palettes with flagship ambient gradient & brand-tile tokens and switches cleanly.
+    const iosBackend = createDemoBackend({ os: 'ios' })
+    const iosStore = createStore(iosBackend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: iosStore } },
+    })
+    try {
+      iosStore.start()
+      await flushPromises()
+
+      await wrapper.get('[data-testid="open-appearance"]').trigger('click')
+      await flushPromises()
+      const chips = wrapper.findAll('[data-testid="palette-picker"] .palette-chip')
+      expect(chips).toHaveLength(6)
+      for (const chip of chips) {
+        const styleAttr = chip.attributes('style') ?? ''
+        expect(styleAttr).toContain('--pv-grad-a:')
+        expect(styleAttr).toContain('--pv-dark-grad-a:')
+        expect(styleAttr).toContain('--pv-brand-a:')
+        expect(chip.find('.palette-swatch-dot').exists()).toBe(true)
+      }
+      await wrapper.get('[data-testid="palette-picker"] [data-value="indigo"]').trigger('click')
+      await flushPromises()
+      expect(iosStore.palette.value).toBe('indigo')
+      expect(wrapper.get('[data-testid="palette-picker"] [data-value="indigo"]').attributes('aria-checked')).toBe('true')
+
+      // NodesPane: both test-url and subscription-ua stack full-width cleanly; test-timeout stays compact short numeric; advanced fold exposes disclosure icon & customized cue.
+      await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="open-nodes"]').trigger('click')
+      await flushPromises()
+
+      const testUrlRow = wrapper.get('[data-setting="test-url"]')
+      expect(testUrlRow.classes()).toContain('stacked')
+      expect(testUrlRow.find('.inline-field.full-width').exists()).toBe(true)
+      expect(testUrlRow.get('[data-testid="test-url"]').classes()).toContain('full')
+
+      const uaRow = wrapper.get('[data-setting="subscription-ua"]')
+      expect(uaRow.classes()).toContain('stacked')
+      expect(uaRow.get('[data-testid="global-subscription-user-agent"]').classes()).toContain('full')
+
+      const timeoutRow = wrapper.get('[data-setting="test-timeout"]')
+      expect(timeoutRow.classes()).not.toContain('stacked')
+      expect(timeoutRow.get('[data-testid="test-timeout"]').classes()).toContain('short')
+
+      const advFold = wrapper.get('[data-testid="behavior-advanced"] details.sgroup-fold')
+      expect(advFold.find('.sgroup-fold-icon').exists()).toBe(true)
+      expect(advFold.classes()).not.toContain('customized')
+      await wrapper.get('[data-setting="unified-delay"] [role="switch"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="behavior-advanced"] details.sgroup-fold').classes()).toContain('customized')
+      })
+
+      // DnsPane mobile: CIDR & listen address inputs stack cleanly to full width on compact screens.
+      iosStore.openSettings('dns')
+      await flushPromises()
+      expect(wrapper.get('[data-setting="dns-fake-ip-range"]').classes()).toContain('stacked')
+      expect(wrapper.get('[data-setting="dns-listen"]').classes()).toContain('stacked')
+    } finally {
+      wrapper.unmount()
+      iosStore.stop()
     }
   })
 })

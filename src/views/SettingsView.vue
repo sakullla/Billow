@@ -24,13 +24,12 @@ import ToolsView from './ToolsView.vue'
 
 /**
  * Settings shell:
- * - Desktop: flat single-column centered workspace (max 780px) with aligned
- *   header + search, horizontal native category bar (6–7 categories), and
- *   full-width form pane without nested double sidebars or duplicate titles.
- * - Phone: authentic iOS/Android system settings root with OS-native semantic
- *   category icons, clean single-line root rows with live values, single
- *   Android Apps entry, and a dedicated Tools & Diagnostics section drilling
- *   into single-title ToolsView.
+ * - Desktop: centered single-column workspace (max 780px) with aligned header
+ *   + search, unified flagship frosted horizontal category bar (6–7 categories,
+ *   preserving vDragScroll), and full-width grouped cards without duplicate titles.
+ * - Phone: unified flagship grouped settings root with tinted semantic category
+ *   icons, clean single-line root rows with live values, single Android Apps
+ *   entry, single-title frosted subpages, and Tools & Diagnostics drill-down.
  */
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -657,6 +656,8 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 <style scoped>
 .settings-subhead-search {
   justify-self: end;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
 }
 .settings-subhead-search.active {
   color: var(--accent-ink);
