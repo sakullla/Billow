@@ -328,6 +328,17 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pin::after,\s*\.compact\s+\.page\.proxies\s+\.group-test::after\s*\{/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
+    // Compact group headers give row 2 full card width (no clipped chain badge/exit) and toolbar avoids harsh pure-black --bg stripe.
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*width:\s*100%;/)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-fastest,\s*\.compact\s+\.page\.proxies\s+\.group-unfix\s*\{[^}]*position:\s*absolute;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*color-mix\(in srgb,\s*var\(--chrome\)/)
+  })
+
+  it('omits redundant total count badge on compact mobile once health stats are shown', async () => {
+    const { wrapper } = await mountProxies(true)
+    const card = wrapper.get('[data-group-card="节点选择"]')
+    expect(card.find('.group-health').exists()).toBe(true)
+    expect(card.find('.group-count').exists()).toBe(false)
   })
 })
 

@@ -839,6 +839,7 @@ function groupHealthText(group: NodeGroup): string {
 
 function showGroupCount(group: NodeGroup): boolean {
   const stats = groupHealthStats(group)
+  if (props.compact && stats) return false
   return !stats || stats.tested < group.nodes.length
 }
 
@@ -2469,9 +2470,9 @@ onBeforeUnmount(() => {
   margin: 0 calc(var(--page-pad-x) * -1);
   padding: 6px var(--page-pad-x) 7px;
   border: 0;
-  border-bottom: 1px solid var(--separator);
+  border-bottom: 1px solid color-mix(in srgb, var(--separator) 72%, transparent);
   /* Opaque rather than blurred: a backdrop filter would trap the phone filter sheet. */
-  background: color-mix(in srgb, var(--bg) 95%, var(--surface));
+  background: color-mix(in srgb, var(--chrome) 78%, var(--surface));
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 12px;
@@ -3163,36 +3164,97 @@ onBeforeUnmount(() => {
   color: var(--good-ink);
 }
 .compact .page.proxies .group-head {
-  gap: 2px;
+  display: block;
   padding: 4px 6px 4px 4px;
 }
 .compact .page.proxies .group-toggle {
+  width: 100%;
   gap: 10px;
-  min-height: 54px;
-  padding: 6px 6px 6px 8px;
+  min-height: 68px;
+  padding: 8px;
 }
 .compact .page.proxies .group-head-icon {
   width: 34px;
   height: 34px;
 }
+.compact .page.proxies .group-title {
+  gap: 6px;
+}
+.compact .page.proxies .group-name {
+  min-height: 24px;
+  padding-right: 92px;
+}
+.compact .page.proxies .group-head:not(:has(.group-pin)) .group-name {
+  padding-right: 58px;
+}
+.compact .page.proxies .group-now {
+  min-height: 24px;
+  gap: 6px;
+}
+.compact .page.proxies .group-head:has(.group-fastest) .group-now {
+  padding-right: 54px;
+}
+.compact .page.proxies .group-head:has(.group-unfix) .group-now {
+  padding-right: 116px;
+}
+.compact .page.proxies .group-head:has(.group-fastest):has(.group-unfix) .group-now {
+  padding-right: 176px;
+}
+.compact .page.proxies .group-pin,
+.compact .page.proxies .group-test,
+.compact .page.proxies .group-chevron {
+  position: absolute;
+  top: 8px;
+  z-index: 1;
+  height: 32px;
+  min-height: 32px;
+}
+.compact .page.proxies .group-chevron {
+  right: 6px;
+  width: 24px;
+}
 .compact .page.proxies .group-pin,
 .compact .page.proxies .group-test {
-  width: 38px;
-  height: 38px;
-  min-width: 38px;
-  min-height: 38px;
+  width: 32px;
+  min-width: 32px;
+}
+.compact .page.proxies .group-test {
+  right: 32px;
+}
+.compact .page.proxies .group-pin {
+  right: 66px;
 }
 .compact .page.proxies .group-pin::after,
 .compact .page.proxies .group-test::after {
   content: '';
   position: absolute;
-  inset: -3px;
+  inset: -6px -2px -1px -2px;
+}
+.compact .page.proxies .group-fastest,
+.compact .page.proxies .group-unfix {
+  position: absolute;
+  bottom: 11px;
+  right: 10px;
+  z-index: 1;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.compact .page.proxies .group-unfix {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.compact .page.proxies .group-head:has(.group-unfix) .group-fastest {
+  right: 126px;
 }
 .compact .page.proxies .group-fastest::after,
 .compact .page.proxies .group-unfix::after {
   content: '';
   position: absolute;
-  inset: -7px 0;
+  inset: -1px -2px -8px -2px;
 }
 
 /* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
