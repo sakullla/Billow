@@ -3303,7 +3303,9 @@ function onMore(item: MenuItem) {
 /* Phones: rows of one inset grouped list instead of separate cards. */
 .conn-list-scroll {
   border-radius: var(--radius-card);
-  background: var(--surface);
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 .conn-list {
   gap: 0;
@@ -3372,10 +3374,19 @@ function onMore(item: MenuItem) {
 }
 .conn-list .conn.conn-agg-card {
   cursor: pointer;
-  /* Fixed-height virtual rows: AGG_CARD_ROW with no gap between grouped rows. */
+  /* Fixed-height virtual rows: strictly matches AGG_CARD_ROW (84px) with no gap. */
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 84px;
   min-height: 84px;
-  height: auto;
-  overflow: visible;
+  max-height: 84px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.conn-list .conn.conn-agg-card .conn-card-foot {
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 .conn-agg-total {
   color: var(--text);
@@ -3429,7 +3440,9 @@ function onMore(item: MenuItem) {
 .smart-events-card {
   padding: 0;
   overflow: hidden;
-  border-color: color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-color: var(--accent-border);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 .smart-events-summary {
   display: flex;
@@ -3511,14 +3524,18 @@ function onMore(item: MenuItem) {
   height: 100%;
   max-height: 100%;
   margin: 0;
-  border-radius: var(--radius-card) 0 0 var(--radius-card);
-  border-right: 0;
-  border-top: 0;
-  border-bottom: 0;
-  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.16);
+  background: var(--overlay-surface);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 0;
+  border-left: 1px solid var(--border-input);
+  border-radius: var(--radius-panel) 0 0 var(--radius-panel);
+  box-shadow: -16px 0 44px -12px rgba(16, 24, 48, 0.22), var(--card-highlight);
 }
 :global(.conn-inspector-head) {
   gap: var(--space-2);
+  border-bottom: 1px solid var(--separator);
+  padding-bottom: 12px;
 }
 :global(.conn-inspector-title) {
   min-width: 0;
@@ -3549,5 +3566,13 @@ function onMore(item: MenuItem) {
 :global(.conn-inspector-slide-enter-from .conn-inspector-panel),
 :global(.conn-inspector-slide-leave-to .conn-inspector-panel) {
   transform: translateX(28px);
+}
+@media (prefers-reduced-motion: reduce) {
+  :global(.conn-inspector-slide-enter-active),
+  :global(.conn-inspector-slide-leave-active),
+  :global(.conn-inspector-slide-enter-active .conn-inspector-panel),
+  :global(.conn-inspector-slide-leave-active .conn-inspector-panel) {
+    transition: none;
+  }
 }
 </style>

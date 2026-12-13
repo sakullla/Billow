@@ -26,4 +26,34 @@ describe('ConnectionsView desktop row pitch', () => {
     const lineHeight = Number(/line-height: ([\d.]+);/.exec(dual)?.[1])
     expect(fontSize * lineHeight * 2).toBeLessThan(pitch - 8)
   })
+
+  it('pins aggregate cards to the virtual AGG_CARD_ROW height', () => {
+    const aggPitch = Number(/const AGG_CARD_ROW = (\d+)/.exec(source)?.[1])
+    expect(aggPitch).toBe(84)
+    const card = /\.conn-list \.conn\.conn-agg-card \{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(card).toContain(`height: ${aggPitch}px`)
+    expect(card).toContain(`min-height: ${aggPitch}px`)
+    expect(card).toContain('overflow: hidden')
+  })
+})
+
+describe('tool view virtualization pitch & layout alignment', () => {
+  const toolsCss = readFileSync(join(__dirname, '../styles/views/tools.css'), 'utf8')
+  const rulesSource = readFileSync(join(__dirname, 'RulesView.vue'), 'utf8')
+  const appsSource = readFileSync(join(__dirname, 'AppsView.vue'), 'utf8')
+  const resourcesSource = readFileSync(join(__dirname, 'ResourcesView.vue'), 'utf8')
+  const overrideSource = readFileSync(join(__dirname, '../components/OverrideLibraryModal.vue'), 'utf8')
+
+  it('aligns RulesView desktop ROW_HEIGHT (50px) and AppsView APP_ROW (72px) with tools.css', () => {
+    expect(rulesSource).toMatch(/const ROW_HEIGHT = computed\(\(\) => \(props\.compact \? 92 : 50\)\)/)
+    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*50px;/)
+    expect(appsSource).toMatch(/const APP_ROW = 72\b/)
+    expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
+  })
+
+  it('removes the artificial 52vh nested scroll box from ResourcesView & tools.css and unifies .diff-line grid layout', () => {
+    expect(toolsCss).not.toContain('52vh')
+    expect(resourcesSource).not.toContain('52vh')
+    expect(overrideSource).toMatch(/\.diff-line\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*18px minmax\(0, 1fr\);/)
+  })
 })

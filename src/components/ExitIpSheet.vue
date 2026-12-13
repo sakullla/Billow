@@ -185,11 +185,13 @@ function connectNow() {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: 18px 14px 14px;
+  padding: 20px 16px 16px;
   border-radius: var(--radius-card);
-  background: var(--surface-2);
-  background-image: var(--hero-glow);
+  background:
+    radial-gradient(88% 72% at 50% 0%, color-mix(in srgb, var(--accent) 10%, transparent) 0%, transparent 72%),
+    var(--surface-2);
   border: 1px solid var(--card-border);
+  box-shadow: var(--card-highlight);
   text-align: center;
   min-width: 0;
 }
@@ -287,8 +289,13 @@ function connectNow() {
   align-items: center;
   gap: 5px;
   margin: 4px 0 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--fair-soft);
+  border: 1px solid color-mix(in srgb, var(--fair) 26%, transparent);
   color: var(--fair-ink);
-  font-size: var(--type-footnote);
+  font-size: var(--type-caption);
+  font-weight: 580;
 }
 .exit-sheet-meta {
   margin: 2px 0 0;
@@ -325,9 +332,10 @@ function connectNow() {
   place-items: center;
   width: 48px;
   height: 48px;
-  border-radius: 50%;
-  background: var(--sunken);
-  color: var(--text-3);
+  border-radius: 14px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-ink);
 }
 .exit-sheet-offline-text {
   margin: 0;

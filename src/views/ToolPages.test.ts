@@ -155,4 +155,22 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(desktop.wrapper.find('.conn-table colgroup col').attributes('style') ?? '').not.toContain('px')
     expect(desktop.wrapper.find('.conn-toolbar [data-testid="page-toolbar-more"]').exists()).toBe(true)
   })
+
+  it('renders clean compact mobile log rows without inline menus while preserving desktop row actions', async () => {
+    const mobile = await mountPage(LogsView, { connected: true, compact: true })
+    await settle(80)
+    expect(mobile.wrapper.findAll('.log-line').length).toBeGreaterThan(0)
+    expect(mobile.wrapper.find('[data-testid="log-line-more"]').exists()).toBe(false)
+    expect(mobile.wrapper.find('[data-testid="copy-log-line"]').exists()).toBe(false)
+    expect(mobile.wrapper.find('.log-compact-chevron').exists()).toBe(true)
+
+    await mobile.wrapper.get('.log-line').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="log-detail-body"]')).not.toBeNull()
+
+    const desktop = await mountPage(LogsView, { connected: true, compact: false })
+    await settle(80)
+    expect(desktop.wrapper.findAll('[data-testid="copy-log-line"]').length).toBeGreaterThan(0)
+    expect(desktop.wrapper.findAll('[data-testid="log-line-more"]').length).toBeGreaterThan(0)
+  })
 })

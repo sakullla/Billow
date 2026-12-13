@@ -1259,10 +1259,11 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .ov-bound-card {
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
-  background: color-mix(in srgb, var(--accent-soft) 38%, var(--surface));
+  padding: 11px 13px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 36%, var(--surface-2));
+  box-shadow: var(--card-highlight);
 }
 
 .ov-bound-head {
@@ -1286,10 +1287,11 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 7px 10px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border: 1px solid var(--card-border);
+  background: var(--card-bg);
+  box-shadow: var(--card-highlight);
   cursor: grab;
 }
 
@@ -1317,8 +1319,8 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   gap: 6px;
   padding: 28px 16px;
   border-radius: var(--radius-card);
-  border: 1px dashed var(--border);
-  background: var(--sunken);
+  border: 1px dashed var(--border-input);
+  background: var(--surface-2);
 }
 
 .ov-list {
@@ -1335,11 +1337,13 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 12px 14px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border: 1px solid var(--card-border);
+  background: var(--card-bg);
+  box-shadow: var(--card-highlight);
   cursor: grab;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .ov-card:has(.menu) {
@@ -1404,10 +1408,10 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .ov-remote-advanced {
-  border: 1px solid var(--border);
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
-  background: var(--sunken);
-  padding: 8px 12px;
+  background: var(--surface-2);
+  padding: 9px 13px;
 }
 
 .ov-advanced-summary {
@@ -1456,8 +1460,8 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   gap: 10px;
   padding: 10px 12px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  border: 1px solid var(--card-border);
+  background: var(--surface-2);
 }
 
 .ov-switch-item p {
@@ -1505,10 +1509,10 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .ov-step-item {
-  padding: 6px 8px;
+  padding: 7px 10px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  border: 1px solid var(--card-border);
+  background: var(--surface-2);
 }
 
 .ov-step-head {
@@ -1519,17 +1523,19 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 }
 
 .override-diff {
-  border: 1px solid var(--border);
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
-  background: var(--sunken);
+  background: var(--surface-2);
   overflow: hidden;
 }
 
 .override-diff-stats {
   display: flex;
   gap: 10px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--border);
+  padding: 7px 10px;
+  background: var(--surface-tint);
+  border-bottom: 1px solid var(--separator);
+  font-variant-numeric: tabular-nums;
 }
 
 .diff-stat-add {
@@ -1550,35 +1556,44 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   line-height: 1.55;
 }
 
+/* Aligned with shared base.css .diff-line grid layout and semantic tokens */
 .diff-line {
-  display: flex;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: baseline;
   gap: 6px;
-  padding: 0 10px;
-  white-space: pre-wrap;
-  word-break: break-all;
+  padding: 1px 10px;
+  color: var(--text-2);
 }
 
 .diff-line.add {
-  background: color-mix(in srgb, var(--good) 14%, transparent);
+  background: var(--good-soft);
   color: var(--good-ink);
 }
 
-.diff-line.remove {
-  background: color-mix(in srgb, var(--poor) 14%, transparent);
+.diff-line.remove,
+.diff-line.del {
+  background: var(--poor-soft);
   color: var(--poor-ink);
 }
 
 .diff-line.hunk {
+  grid-template-columns: minmax(0, 1fr);
   color: var(--text-3);
-  justify-content: center;
-  padding: 2px 10px;
+  text-align: center;
+  padding: 3px 10px;
 }
 
 .diff-sign {
-  flex: none;
-  width: 12px;
+  text-align: center;
   user-select: none;
   opacity: 0.78;
+}
+
+.diff-text {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .override-diff-empty,

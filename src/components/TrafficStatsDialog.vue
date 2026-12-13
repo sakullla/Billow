@@ -700,9 +700,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 6px 6px 12px;
+  padding: 8px 8px 8px 13px;
   border-radius: var(--radius-control);
-  background: var(--sunken);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-highlight);
 }
 
 .accent-text {
@@ -774,10 +776,11 @@ onBeforeUnmount(() => {
   align-items: flex-end;
   justify-content: space-between;
   gap: 8px 20px;
-  padding: 13px 15px;
+  padding: 14px 16px;
   border-radius: var(--radius-card);
   background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-highlight);
   min-width: 0;
 }
 
@@ -857,9 +860,10 @@ onBeforeUnmount(() => {
 }
 
 .traffic-table th {
-  font-weight: 560;
-  color: var(--muted);
+  font-weight: 600;
+  color: var(--text-3);
   font-size: var(--text-xs);
+  letter-spacing: 0.02em;
 }
 
 .traffic-table th:first-child {
@@ -869,6 +873,7 @@ onBeforeUnmount(() => {
 .traffic-table .num {
   text-align: right;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   color: var(--text-2);
 }
 
@@ -891,19 +896,19 @@ onBeforeUnmount(() => {
 
 .traffic-share {
   display: block;
-  height: 3px;
+  height: 4px;
   margin-top: 5px;
-  border-radius: 2px;
-  background: var(--sunken);
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
   overflow: hidden;
 }
 
 .traffic-share > span {
   display: block;
   height: 100%;
-  border-radius: 2px;
+  border-radius: var(--radius-pill);
   background: var(--data-down);
-  opacity: 0.7;
+  opacity: 0.78;
 }
 
 .traffic-proxy-share {
@@ -914,9 +919,9 @@ onBeforeUnmount(() => {
 
 .traffic-proxy-bar {
   display: block;
-  height: 6px;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--data-up) 45%, var(--sunken));
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--data-up) 45%, var(--control-track));
   overflow: hidden;
 }
 

@@ -225,6 +225,14 @@ function setType(value: string | number) {
   qtype.value = String(value) as DnsQueryType
 }
 
+/** Guard auto-focus on touch/coarse pointers so mobile soft keyboard does not auto-pop. */
+function initialFocusTarget(): HTMLElement | null {
+  if (typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches) {
+    return null
+  }
+  return input.value
+}
+
 onBeforeUnmount(() => {
   generation += 1
   if (copyTimer) {
@@ -235,7 +243,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Modal :open="open" :title="tr('DNS 查询')" :subtitle="tr('使用内核当前生效的 DNS 配置解析')" :initial-focus="() => input" @close="emit('close')">
+  <Modal :open="open" :title="tr('DNS 查询')" :subtitle="tr('使用内核当前生效的 DNS 配置解析')" :initial-focus="initialFocusTarget" @close="emit('close')">
     <form class="dns-query" data-testid="dns-query-form" @submit.prevent="submit">
       <div class="dns-query-row" :class="{ compact }">
         <input
@@ -526,33 +534,48 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 6px;
   margin: 4px 0 0;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: var(--radius-control);
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-highlight);
 }
 
 .dns-query-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
 }
 
 .dns-query-table th,
 .dns-query-table td {
-  padding: 6px 8px;
+  padding: 7px 10px;
   text-align: left;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--separator);
   vertical-align: top;
 }
 
+.dns-query-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
 .dns-query-table th {
-  font-weight: 500;
-  color: var(--muted);
+  font-weight: 600;
+  font-size: var(--text-xs);
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  background: var(--surface-tint);
 }
 
 .dns-query-table .num {
   text-align: right;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .dns-query-table .value {

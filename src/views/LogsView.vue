@@ -887,12 +887,15 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
               class="log-level mono"
               :title="filter === item.entry.line.level ? tr('点击恢复全部级别') : tr('仅看 {0} 级别日志', { 0: LABEL[item.entry.line.level] })"
               data-testid="log-level-badge"
-              @click="filter = filter === item.entry.line.level ? 'all' : item.entry.line.level"
+              @click.stop="filter = filter === item.entry.line.level ? 'all' : item.entry.line.level"
             >{{ LABEL[item.entry.line.level] }}</button>
             <span class="log-msg mono">
               <HighlightText :text="item.entry.line.message" :query="query" />
             </span>
-            <div class="log-line-actions">
+            <span v-if="compact" class="log-compact-chevron" aria-hidden="true">
+              <Icon name="chevron-right" :size="14" />
+            </span>
+            <div v-else class="log-line-actions">
               <button
                 type="button"
                 class="icon-btn sm log-copy"
@@ -1074,24 +1077,33 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
   flex-wrap: wrap;
   gap: var(--space-2);
 }
+.log-detail-meta .log-level.debug {
+  background: var(--tint-violet);
+  border-color: color-mix(in srgb, var(--tint-violet-ink) 22%, transparent);
+  color: var(--tint-violet-ink);
+}
 .log-detail-meta .log-level.info {
   background: var(--accent-soft);
+  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .log-detail-meta .log-level.warning {
   background: var(--fair-soft);
+  border-color: color-mix(in srgb, var(--fair) 28%, transparent);
   color: var(--fair-ink);
 }
 .log-detail-meta .log-level.error {
   background: var(--poor-soft);
+  border-color: color-mix(in srgb, var(--poor) 28%, transparent);
   color: var(--poor-ink);
 }
 .log-detail-message {
   margin: 0;
   padding: var(--space-3);
   border-radius: var(--radius-control);
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-highlight);
   font-size: var(--text-sm);
   line-height: var(--leading-relaxed);
   white-space: pre-wrap;

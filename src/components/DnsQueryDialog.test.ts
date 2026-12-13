@@ -474,4 +474,44 @@ describe('DnsQueryDialog', () => {
 
     wrapper.unmount()
   })
+
+  it('guards initial-focus on coarse pointers so touch devices do not auto-pop the soft keyboard', async () => {
+    const origMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn((query: string) => ({
+        matches: query === '(pointer: coarse)',
+        media: query,
+        onchange: null,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => false,
+      })),
+    })
+    try {
+      const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+        name,
+        qtype,
+        status: 0,
+        answers: [],
+        elapsed_ms: 4,
+        error: null,
+      }))
+      const wrapper = mount(DnsQueryDialog, {
+        attachTo: body(),
+        props: { open: true, running: true, query, compact: true },
+      })
+      await flushPromises()
+      const input = find('[data-testid="dns-query-name"]')
+      expect(document.activeElement).not.toBe(input)
+      wrapper.unmount()
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        value: origMatchMedia,
+      })
+    }
+  })
 })

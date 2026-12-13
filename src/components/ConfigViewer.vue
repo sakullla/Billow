@@ -158,7 +158,7 @@ const yamlFindHint = computed(() => {
 </script>
 
 <template>
-  <Modal wide :title="tr('生效配置')" :subtitle="subtitle" @close="close">
+  <Modal wide detent="tall" :title="tr('生效配置')" :subtitle="subtitle" @close="close">
     <div class="cfg-bar">
       <Segmented :model-value="tab" :options="TABS" size="sm" :label="tr('查看方式')" data-testid="config-tabs" @update:model-value="setTab" />
       <div v-if="tab === 'overview' && overview" class="search grow cfg-search">
@@ -276,6 +276,10 @@ const yamlFindHint = computed(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
 }
 </style>

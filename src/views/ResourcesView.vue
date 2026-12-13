@@ -1448,7 +1448,8 @@ onMounted(() => {
 }
 
 .detail-rules-virtual {
-  max-height: min(52vh, 420px);
+  flex: 1 1 0;
+  min-height: 220px;
   overflow-y: auto;
 }
 

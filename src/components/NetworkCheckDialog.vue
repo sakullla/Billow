@@ -666,7 +666,7 @@ onBeforeUnmount(() => {
       <header class="diag-hero" data-testid="network-check-header">
         <div class="diag-hero-top">
           <div class="diag-target">
-            <span class="diag-target-icon" aria-hidden="true">
+            <span class="icon-pill accent diag-target-icon" aria-hidden="true">
               <Icon :name="nodes.length ? 'server' : 'shield'" :size="17" />
             </span>
             <div class="diag-target-copy">
@@ -800,7 +800,7 @@ onBeforeUnmount(() => {
 
       <!-- Disconnected Empty State -->
       <div v-if="!connected" class="diag-offline" role="status" data-testid="network-check-offline">
-        <span class="diag-offline-icon" aria-hidden="true">
+        <span class="icon-pill lg accent diag-offline-icon" aria-hidden="true">
           <Icon name="shield-alert" :size="22" />
         </span>
         <div class="diag-offline-title">{{ tr('还没有连接，连接后才能检测') }}</div>

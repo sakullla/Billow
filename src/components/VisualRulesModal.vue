@@ -1252,10 +1252,11 @@ async function saveAll() {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  padding: 11px 13px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--card-border);
+  background: var(--surface-2);
+  box-shadow: var(--card-highlight);
 }
 
 .vr-presets-head {
@@ -1279,10 +1280,11 @@ async function saveAll() {
 }
 
 .vr-form-card {
-  padding: 12px;
+  padding: 14px;
   border-radius: var(--radius-card);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  border: 1px solid var(--card-border);
+  background: var(--surface-2);
+  box-shadow: var(--card-highlight);
 }
 
 .vr-form-head {
@@ -1341,8 +1343,8 @@ async function saveAll() {
   padding: 26px 16px;
   text-align: center;
   border-radius: var(--radius-card);
-  border: 1px dashed var(--border);
-  background: var(--sunken);
+  border: 1px dashed var(--border-input);
+  background: var(--surface-2);
 }
 
 .vr-empty-actions {
@@ -1369,10 +1371,12 @@ async function saveAll() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 10px 13px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  border: 1px solid var(--card-border);
+  background: var(--card-bg);
+  box-shadow: var(--card-highlight);
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .vr-row:has(.menu) {
@@ -1441,10 +1445,10 @@ async function saveAll() {
 
 .vr-preview-code {
   margin: 0;
-  padding: 10px;
+  padding: 11px 12px;
   border-radius: var(--radius-control);
-  background: var(--sunken);
-  border: 1px solid var(--border);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border);
   max-height: 200px;
   overflow: auto;
   white-space: pre-wrap;

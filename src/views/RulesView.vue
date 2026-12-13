@@ -51,7 +51,7 @@ function onVisualRulesSaved() {
 
 type SortKey = 'order' | 'hits'
 
-const ROW_HEIGHT = computed(() => (props.compact ? 92 : 52))
+const ROW_HEIGHT = computed(() => (props.compact ? 92 : 50))
 
 const ruleCols = useColumnResize('rules', [
   { id: 'kind', defaultWidth: 124, minWidth: 80, maxWidth: 260 },
@@ -797,7 +797,7 @@ function onMore(item: MenuItem) {
     <Teleport v-if="useMobileBackActions" to="#mobile-back-actions">
       <button
         type="button"
-        class="btn ghost sm menu-trigger"
+        class="btn ghost sm menu-trigger rules-visual-btn"
         :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
         data-testid="open-visual-rules"
         @click="visualRulesOpen = true"
@@ -831,7 +831,7 @@ function onMore(item: MenuItem) {
       <template v-if="!useMobileBackActions" #actions>
         <button
           type="button"
-          class="btn ghost sm menu-trigger"
+          class="btn ghost sm menu-trigger rules-visual-btn"
           :class="{ 'has-warn': store.visualRuleWarnings.value.length > 0 }"
           data-testid="open-visual-rules"
           @click="visualRulesOpen = true"
@@ -1539,10 +1539,11 @@ function onMore(item: MenuItem) {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 11px 13px;
   border-radius: var(--radius-control);
-  background: var(--surface-2, rgba(127, 127, 127, 0.08));
-  border: 1px solid var(--card-border-subtle, var(--border));
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--card-highlight);
 }
 
 .rule-matcher-hit-main {
@@ -1598,9 +1599,10 @@ function onMore(item: MenuItem) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--card-border-subtle, var(--border));
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
 }
 
 .rule-matcher-item-body {
@@ -1655,6 +1657,16 @@ function onMore(item: MenuItem) {
   text-overflow: clip;
 }
 
+.rules-visual-btn {
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-ink);
+}
+
+.rules-visual-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+
 .rules-mini-badge {
   display: inline-flex;
   align-items: center;
@@ -1662,8 +1674,9 @@ function onMore(item: MenuItem) {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -1673,7 +1686,8 @@ function onMore(item: MenuItem) {
   color: var(--fair-ink);
 }
 
-.head-actions .btn.has-warn {
+.head-actions .btn.has-warn,
+.rules-visual-btn.has-warn {
   border-color: color-mix(in srgb, var(--fair) 55%, var(--border));
 }
 </style>
