@@ -1481,6 +1481,9 @@ describe('App', () => {
     }
     try {
       const { wrapper } = await mountApp({}, 390)
+      // Compact Home shows at most 3 focused groups (pinned first, no expand row); pin OpenAI so it sits in the 3-group list.
+      storeOf(wrapper).setHomePinnedGroups(['OpenAI'])
+      await flushPromises()
       await wrapper.find('[data-testid="groups-card"] [data-group="OpenAI"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
