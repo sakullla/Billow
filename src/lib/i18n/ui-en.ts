@@ -288,6 +288,7 @@ export const UI_EN: Record<string, string> = {
   '局域网访问密码': 'LAN access password',
   '局域网访问用户名': 'LAN access username',
   '峰值': 'Peak',
+  '空闲': 'Idle',
   '工具': 'Tools',
   '连接、日志、规则、资源与诊断': 'Connections, logs, rules, resources & diagnostics',
   '已连接 · {0} 个活动': 'Connected · {0} active',

@@ -877,6 +877,66 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     expect(wrapper.find('[data-testid="traffic-card"] .chart-peak-float').exists()).toBe(true)
   })
 
+  it('draws the live rate right after connecting instead of a flat bottom line', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    store.snapshot.value = { ...store.snapshot.value, download: 432_000, upload: 41_000 }
+    store.traffic.value = { up: Array(60).fill(0), down: Array(60).fill(0) }
+    store.trafficSamples.value = 0
+    await flushPromises()
+    const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
+    expect(chart.classes()).not.toContain('idle')
+    expect(chart.find('[data-testid="chart-peak"]').exists()).toBe(true)
+    expect(chart.find('[data-testid="chart-idle"]').exists()).toBe(false)
+
+    // Real idle: 0 B/s now and nothing collected; a lifted baseline with an idle note.
+    store.snapshot.value = { ...store.snapshot.value, download: 0, upload: 0 }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="traffic-card"] [data-testid="chart-idle"]').exists()).toBe(true)
+  })
+
+  it('keeps 18 groups to three capsules, truncates long names and keeps config icons', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+    const longNode = '🇭🇰 香港|kxy9929->nnc 专线节点名称特别长的一个节点 01'
+    const longGroup = 'klm 一个特别特别长的代理组名称用于测试截断'
+    const icon = 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: Array.from({ length: 18 }, (_, index) => ({
+        ...base,
+        name: index === 0 ? longGroup : `组 ${index + 1}`,
+        now: index === 0 ? longNode : base.now,
+        nodes: index === 0 ? [...base.nodes, { ...base.nodes[0]!, name: longNode }] : base.nodes,
+        icon: index < 2 ? icon : null,
+      })),
+    }
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-testid="groups-card"] .group-row')
+    expect(rows).toHaveLength(3)
+    // Config icons render their own image on a plain plate; built-in glyphs stay on the colored tile.
+    expect(rows[0]!.find('.group-row-icon').classes()).toContain('has-icon')
+    expect(rows[0]!.find('.group-row-icon img.group-icon-img').attributes('src')).toBe(icon)
+    expect(rows[2]!.find('.group-row-icon').classes()).not.toContain('has-icon')
+    expect(rows[2]!.find('.group-row-icon img').exists()).toBe(false)
+    // Long names stay whole in the DOM (title for the full text) and are cut by CSS ellipsis.
+    expect(rows[0]!.find('.group-row-name').attributes('title')).toBe(longGroup)
+    expect(rows[0]!.find('[data-testid="home-group-now"] .chain-exit').text()).toContain('kxy9929->nnc')
+    const pill = wrapper.find('[data-testid="hero-node-pill"]')
+    expect(pill.find('.home-node-name .chain-exit').text()).toContain('kxy9929->nnc')
+    expect(pill.find('.home-node-badge').text()).toBe('🇭🇰')
+
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`, 'utf8')
+    expect(css).toMatch(/\.home-group-rail \.group-row-name \{[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/s)
+    expect(css).toMatch(/\.home-group-rail \.group-row-now \.chain-exit \{[^}]*text-overflow: ellipsis;/s)
+    expect(css).toMatch(/\.home-node-name \.chain-exit \{[^}]*text-overflow: ellipsis;/s)
+    expect(css).toMatch(/\.home-node-text \{[^}]*min-width: 0;/s)
+    expect(css).toMatch(/\.group-row-icon\.has-icon \{[^}]*background: var\(--soft-card-solid\)/s)
+  })
+
   it('shows at most three group capsules without pins, type tags, empty delays or the expand row', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     store.setHomePinnedGroups(['组 6'])

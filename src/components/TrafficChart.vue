@@ -26,8 +26,14 @@ const props = withDefaults(
      * session never shows as a flat line along the bottom.
      */
     samples?: number
+    /**
+     * Current rates from the live snapshot. While fewer than two samples have been
+     * collected, the window is seeded with these so a fresh session draws a line at
+     * the rate shown beside the chart instead of two zero pre-fill points.
+     */
+    live?: { up?: number | null; down?: number | null }
   }>(),
-  { height: undefined, hideLegend: false, scale: 'linear', samples: undefined },
+  { height: undefined, hideLegend: false, scale: 'linear', samples: undefined, live: undefined },
 )
 
 const W = 600
@@ -41,19 +47,32 @@ const soft = computed(() => props.scale === 'sqrt')
 const padTop = computed(() => (soft.value ? 6 : 5))
 const padBottom = computed(() => (soft.value ? 6 : 3))
 
-function windowOf(values: number[]): number[] {
+/**
+ * Soft chart only: share of the plot kept under the zero line, so idle never hugs
+ * the bottom edge, and the smallest axis scale, so a lone few-KB/s blip stays a
+ * gentle bump instead of a full-height spike over a flat line.
+ */
+const SOFT_BASELINE = 0.16
+const SOFT_MIN_SCALE = 16 * 1024
+
+function windowOf(values: number[], live: number | null | undefined): number[] {
   if (props.samples == null) return values
-  const keep = Math.min(values.length, Math.max(Math.floor(props.samples), 2))
-  return values.slice(values.length - keep)
+  const collected = Math.min(values.length, Math.max(0, Math.floor(props.samples)))
+  const kept = collected > 0 ? values.slice(values.length - collected) : []
+  if (kept.length >= 2) return kept
+  // Fewer than two real samples: seed from the live rate (or the one sample) so the
+  // line sits at the current level, not on the zero pre-fill.
+  const seed = live ?? kept[0] ?? values[values.length - 1] ?? 0
+  return kept.length ? [seed, kept[0]!] : [seed, seed]
 }
-const upVals = computed(() => windowOf(props.up))
-const downVals = computed(() => windowOf(props.down))
+const upVals = computed(() => windowOf(props.up, props.live?.up))
+const downVals = computed(() => windowOf(props.down, props.live?.down))
 
 /** Highest rate in the window, shown as 峰值; `peak` below is only the rounded axis scale. */
 const highest = computed(() => Math.max(0, ...upVals.value, ...downVals.value))
 
 const peak = computed(() => {
-  const max = Math.max(1, highest.value)
+  const max = Math.max(soft.value ? SOFT_MIN_SCALE : 1, highest.value)
   // Round the scale up to a tidy step so the grid label does not jitter every second.
   const steps = [1, 2, 5]
   let unit = 1024
@@ -65,17 +84,37 @@ const peak = computed(() => {
   }
 })
 
-/** Plot y for a rate: linear or square-root share of the axis scale, inside the padding. */
-function yOf(value: number): number {
+/** Share of the plot height for a rate: linear, or square root above a lifted baseline in the soft chart. */
+function shareOf(value: number): number {
   const ratio = Math.min(1, Math.max(0, value / peak.value))
-  const share = soft.value ? Math.sqrt(ratio) : ratio
+  return soft.value ? SOFT_BASELINE + (1 - SOFT_BASELINE) * Math.sqrt(ratio) : ratio
+}
+
+function yOfShare(share: number): number {
   return H.value - padBottom.value - share * (H.value - padTop.value - padBottom.value)
+}
+
+/** Plot y for a rate inside the padding. */
+function yOf(value: number): number {
+  return yOfShare(shareOf(value))
+}
+
+/**
+ * Drawn shares. The soft chart eases interior points with a 1-2-1 kernel so a single
+ * blip in an idle minute reads as a soft hill; the newest and oldest points stay exact.
+ */
+function sharesOf(values: number[]): number[] {
+  const raw = values.map(shareOf)
+  if (!soft.value || raw.length < 3) return raw
+  return raw.map((share, index) =>
+    index === 0 || index === raw.length - 1 ? share : (raw[index - 1]! + 2 * share + raw[index + 1]!) / 4,
+  )
 }
 
 function pointsOf(values: number[]): { x: number; y: number }[] {
   if (values.length < 2) return []
   const dx = W / (values.length - 1)
-  return values.map((value, index) => ({ x: index * dx, y: yOf(value) }))
+  return sharesOf(values).map((share, index) => ({ x: index * dx, y: yOfShare(share) }))
 }
 
 /** Monotone cubic Hermite curve: smooth without overshooting zero or peaks. */
@@ -148,8 +187,14 @@ const upArea = computed(() => area(upVals.value))
 
 const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
 
-/** Soft chart: the peak label floats on the same line as the highest point (px from the top). */
-const peakY = computed(() => (highest.value > 0 ? yOf(highest.value) : null))
+/** Soft chart: the peak label floats level with the highest drawn point (px from the top). */
+const peakY = computed(() => {
+  if (highest.value <= 0) return null
+  const top = Math.max(...sharesOf(downVals.value), ...sharesOf(upVals.value))
+  return yOfShare(top)
+})
+/** Soft chart: y of the lifted zero line, where the idle note sits. */
+const baselineY = computed(() => yOf(0))
 
 const inspected = computed(() => {
   const idx = hoverIndex.value
@@ -159,8 +204,8 @@ const inspected = computed(() => {
   const downVal = downVals.value[clamped] ?? 0
   const upVal = upVals.value[clamped] ?? 0
   const ratioX = clamped / (count - 1)
-  const downY = yOf(downVal)
-  const upY = yOf(upVal)
+  const downY = yOfShare(sharesOf(downVals.value)[clamped] ?? 0)
+  const upY = yOfShare(sharesOf(upVals.value)[clamped] ?? 0)
   const secsAgo = count - 1 - clamped
   return {
     xPct: ratioX * 100,
@@ -304,6 +349,13 @@ const label = computed(() =>
         :title="tr('最近一分钟内的最高速率（下载或上传）')"
         data-testid="chart-peak"
       >{{ tr('峰值') }} {{ formatSpeed(highest) }}</span>
+      <span
+        v-else-if="soft && highest === 0 && !inspected"
+        class="chart-idle-note"
+        :style="{ top: `${baselineY}px` }"
+        aria-hidden="true"
+        data-testid="chart-idle"
+      >{{ tr('空闲') }}</span>
     </div>
   </div>
 </template>
@@ -349,7 +401,8 @@ const label = computed(() =>
   touch-action: pan-y;
 }
 
-.chart-peak-float {
+.chart-peak-float,
+.chart-idle-note {
   position: absolute;
   right: 0;
   transform: translateY(-50%);
@@ -360,6 +413,14 @@ const label = computed(() =>
   line-height: 1.4;
   white-space: nowrap;
   pointer-events: none;
+}
+
+.chart-idle-note {
+  right: auto;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  color: var(--text-3);
+  letter-spacing: 0.04em;
 }
 
 :global(.compact .chart-readout) {

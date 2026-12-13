@@ -1052,6 +1052,7 @@ onBeforeUnmount(() => {
                   :height="mobileSoft ? 64 : compact ? 46 : 76"
                   :scale="mobileSoft ? 'sqrt' : 'linear'"
                   :samples="mobileSoft ? store.trafficSamples.value : undefined"
+                  :live="mobileSoft ? { up: snap.upload, down: snap.download } : undefined"
                   hide-legend
                 >
                   <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
@@ -1155,7 +1156,7 @@ onBeforeUnmount(() => {
               @click="openNodePicker(group.name)"
               @keydown="onGroupCardKeydown($event, group.name)"
             >
-              <span class="group-row-icon"><GroupIcon :icon="group.icon" :type="group.group_type" :size="20" /></span>
+              <span class="group-row-icon" :class="{ 'has-icon': Boolean(group.icon) }"><GroupIcon :icon="group.icon" :type="group.group_type" :size="mobileSoft && group.icon ? 26 : 20" /></span>
               <span class="group-row-text">
                 <span class="group-row-head">
                   <span class="group-row-name" :title="group.name">{{ group.name }}</span>
