@@ -2,12 +2,16 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-function vueFiles(dir: string): string[] {
+function sourceFiles(dir: string, exts: readonly string[]): string[] {
   return readdirSync(dir).flatMap((name) => {
     const path = join(dir, name)
-    if (statSync(path).isDirectory()) return vueFiles(path)
-    return path.endsWith('.vue') ? [path] : []
+    if (statSync(path).isDirectory()) return sourceFiles(path, exts)
+    return exts.some((ext) => path.endsWith(ext)) && !path.endsWith('.test.ts') ? [path] : []
   })
+}
+
+function vueFiles(dir: string): string[] {
+  return sourceFiles(dir, ['.vue'])
 }
 
 /** Selector of every style rule (descending into @media / @supports, skipping @keyframes), split on top-level commas. */
@@ -70,7 +74,7 @@ describe('design system & stylesheet guards', () => {
     expect(offenders).toEqual([])
   })
 
-  it('imports the 4 unified design system stylesheets in src/main.ts and removes mobile-soft.css plus all 6 legacy sheets', () => {
+  it('imports the 4 unified design system stylesheets in src/main.ts and removes mobile-soft.css, home-mobile-soft.css, plus all 6 legacy sheets', () => {
     const main = readFileSync(join(__dirname, 'main.ts'), 'utf8')
     const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
     expect(imports).toEqual([
@@ -78,6 +82,16 @@ describe('design system & stylesheet guards', () => {
       'styles/palettes.css',
       'styles/base.css',
       'styles/views.css',
+    ])
+
+    const viewsCss = readFileSync(join(__dirname, 'styles', 'views.css'), 'utf8')
+    const viewImports = [...viewsCss.matchAll(/@import\s+['"]([^'"]+)['"]\s*;/g)].map((match) => match[1])
+    expect(viewImports).toEqual([
+      './views/home.css',
+      './views/proxies-profiles.css',
+      './views/tools.css',
+      './views/settings.css',
+      './views/diagnostics.css',
     ])
 
     for (const legacy of [
@@ -88,6 +102,7 @@ describe('design system & stylesheet guards', () => {
       'styles/home.css',
       'styles/settings.css',
       'styles/mobile-soft.css',
+      'styles/views/home-mobile-soft.css',
     ]) {
       expect(existsSync(join(__dirname, legacy)), `${legacy} should be removed`).toBe(false)
     }
@@ -242,5 +257,114 @@ describe('design system & stylesheet guards', () => {
     expect(tools).toMatch(/\.app-text\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/)
     expect(tools).toMatch(/\.app-text\s*>\s*\.ellipsis\s*\{[^}]*display:\s*block;/)
     expect(tools).toMatch(/\.check-box\s*\{[^}]*flex:\s*none;[^}]*margin-left:\s*auto;/)
+  })
+
+  it('enforces end-to-end cross-view convergence, balanced stylesheets, and zero undefined CSS token drift', () => {
+    const allStylesheets = [
+      'styles/tokens.css',
+      'styles/palettes.css',
+      'styles/base.css',
+      'styles/views.css',
+      'styles/views/home.css',
+      'styles/views/proxies-profiles.css',
+      'styles/views/tools.css',
+      'styles/views/settings.css',
+      'styles/views/diagnostics.css',
+    ]
+    for (const rel of allStylesheets) {
+      const css = readFileSync(join(__dirname, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+      const selectors = styleRuleSelectors(css)
+      if (rel !== 'styles/views.css') {
+        expect(selectors.length, `${rel} parses cleanly`).toBeGreaterThan(0)
+      }
+    }
+
+    // Cross-view convergence invariants: unified Home focal control center, aligned virtualization rows, valid BackupSection danger tokens.
+    const homeVue = readFileSync(join(__dirname, 'views', 'HomeView.vue'), 'utf8')
+    expect(homeVue).toContain('home-control-center')
+    expect(homeVue).toContain('home-telemetry')
+    expect(homeVue).toContain('home-tools-strip')
+    expect(homeVue).not.toContain('home-mobile-soft.css')
+
+    const toolsCss = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*50px;/)
+    expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
+
+    const backupVue = readFileSync(join(__dirname, 'components', 'BackupSection.vue'), 'utf8')
+    expect(backupVue).toContain('var(--poor-soft)')
+    expect(backupVue).toContain('var(--poor-ink)')
+
+    // Ban all deleted mobile-soft patches, legacy hero glows, and undefined danger tokens across all non-test source files.
+    const bannedPatterns: Array<{ label: string; pattern: RegExp }> = [
+      { label: 'mobile-soft reference', pattern: /mobile-soft/i },
+      { label: 'home-mobile-soft reference', pattern: /home-mobile-soft/i },
+      { label: 'mobileSoft branch', pattern: /\bmobileSoft\b/ },
+      { label: '.home-soft selector', pattern: /\.home-soft\b/ },
+      { label: '--soft-card token', pattern: /--soft-card\b/ },
+      { label: '--soft-blur token', pattern: /--soft-blur\b/ },
+      { label: '--bad-soft token', pattern: /--bad-soft\b/ },
+      { label: '--bad-ink token', pattern: /--bad-ink\b/ },
+      { label: 'var(--hero-glow)', pattern: /var\(--hero-glow\)/ },
+      { label: 'var(--hero-wash)', pattern: /var\(--hero-wash\)/ },
+    ]
+    const allSources = sourceFiles(__dirname, ['.css', '.vue', '.ts'])
+    const bannedHits: string[] = []
+    const definedTokens = new Set<string>()
+    for (const file of allSources) {
+      const text = readFileSync(file, 'utf8')
+      for (const { label, pattern } of bannedPatterns) {
+        if (pattern.test(text)) bannedHits.push(`${file}: ${label}`)
+      }
+      for (const match of text.matchAll(/(--[a-z0-9-]+)\s*:/gi)) definedTokens.add(match[1]!)
+      for (const match of text.matchAll(/['"](--[a-z0-9-]+)['"]\s*:/gi)) definedTokens.add(match[1]!)
+      for (const match of text.matchAll(/setProperty\(\s*['"](--[a-z0-9-]+)['"]/gi)) definedTokens.add(match[1]!)
+    }
+    expect(bannedHits, 'zero legacy patch or undefined token references').toEqual([])
+
+    // Every var(--token) without a fallback in CSS and Vue files must resolve to a defined custom property.
+    const undefinedRefs: string[] = []
+    for (const file of sourceFiles(__dirname, ['.css', '.vue'])) {
+      const text = readFileSync(file, 'utf8')
+      for (const match of text.matchAll(/var\(\s*(--[a-z0-9-]+)(\s*,[^)]+)?\)/gi)) {
+        const token = match[1]!
+        const hasFallback = Boolean(match[2])
+        if (!hasFallback && !definedTokens.has(token)) {
+          undefinedRefs.push(`${file}: var(${token})`)
+        }
+      }
+    }
+    expect(undefinedRefs, 'all non-fallback CSS custom properties are defined').toEqual([])
+  })
+
+  it('keeps tool/ui-shots.mjs covering all desktop/mobile light & dark variants and core screens', () => {
+    const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
+    for (const variant of [
+      'macos-light',
+      'macos-dark',
+      'windows-light',
+      'windows-dark',
+      'ios-light',
+      'ios-dark',
+      'android-light',
+      'android-dark',
+    ]) {
+      expect(uiShots, `variant ${variant}`).toContain(`'${variant}'`)
+    }
+    for (const screen of [
+      'home',
+      'proxies',
+      'profiles',
+      'connections',
+      'logs',
+      'rules',
+      'settings',
+      'settings-sub',
+      'tools',
+      'network-check',
+      'traffic-stats',
+      'exit-ip',
+    ]) {
+      expect(uiShots, `screen ${screen}`).toContain(`'${screen}'`)
+    }
   })
 })

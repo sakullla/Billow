@@ -224,11 +224,33 @@ describe('palette metadata single source of truth', () => {
       expect(contrastRatio(tokens['--danger-bg']!, '#ffffff'), `${label} danger contrast`).toBeGreaterThanOrEqual(4.5)
     }
 
-    // Dead 2.0 tokens are removed from stylesheets.
-    for (const token of ['--brand-gradient', '--orb-fill-off', '--orb-shadow-off', '--hero-stage-off', '--radius-dock', '--bg-glow']) {
-      expect(baseCss, `base.css ${token}`).not.toContain(token)
-      expect(palettesCss, `palettes.css ${token}`).not.toContain(token)
-      expect(tokensCss, `tokens.css ${token}`).not.toContain(token)
+    // Dead 2.0 and removed mobile-soft tokens are absent from every stylesheet.
+    const allViewSheets = [
+      ['tokens.css', tokensCss],
+      ['palettes.css', palettesCss],
+      ['base.css', baseCss],
+      ['views.css', viewsCss],
+      ['views/home.css', homeCss],
+      ['views/proxies-profiles.css', proxiesProfilesCss],
+      ['views/tools.css', toolsCss],
+      ['views/settings.css', settingsCss],
+      ['views/diagnostics.css', diagnosticsCss],
+    ] as const
+    for (const token of [
+      '--brand-gradient',
+      '--orb-fill-off',
+      '--orb-shadow-off',
+      '--hero-stage-off',
+      '--radius-dock',
+      '--bg-glow',
+      '--soft-card',
+      '--soft-blur',
+      '--bad-soft',
+      '--bad-ink',
+    ]) {
+      for (const [label, css] of allViewSheets) {
+        expect(css, `${label} ${token}`).not.toContain(token)
+      }
     }
 
     // Contrast, focus, reduced-motion, and layout invariants.
@@ -256,7 +278,7 @@ describe('palette metadata single source of truth', () => {
       expect(contrastRatio(light['--text-3']!, bg), `light text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(light['--text-2']!, bg), `light text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
-    // Light-mode semantic --good-ink stays AA-readable on composited --good-soft over --surface and --bg.
+    // Light & dark semantic status pills and tinted icon pills stay AA-readable over composited soft fills on --surface and --bg.
     const compositeRgba = (rgba: string, bgHex: string) => {
       const match = rgba.match(/rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)/i)
       expect(match, `valid rgba ${rgba}`).not.toBeNull()
@@ -265,30 +287,95 @@ describe('palette metadata single source of truth', () => {
       const bg = bgHex.slice(1).match(/.{2}/g)!.map((p) => parseInt(p, 16))
       return `#${[0, 1, 2].map((i) => Math.round(fg[i]! * alpha + bg[i]! * (1 - alpha)).toString(16).padStart(2, '0')).join('')}`
     }
-    for (const [inkKey, softKey] of [
+    const semanticPairs = [
       ['--good-ink', '--good-soft'],
       ['--fair-ink', '--fair-soft'],
       ['--poor-ink', '--poor-soft'],
+      ['--tint-violet-ink', '--tint-violet'],
+      ['--tint-amber-ink', '--tint-amber'],
+      ['--tint-cyan-ink', '--tint-cyan'],
+      ['--tint-blue-ink', '--tint-blue'],
+      ['--tint-pink-ink', '--tint-pink'],
+    ] as const
+    for (const [modeLabel, toneTokens] of [
+      ['light', light],
+      ['dark', dark],
     ] as const) {
-      for (const baseHex of [light['--surface']!, light['--bg']!]) {
-        const surface = compositeRgba(light[softKey]!, baseHex)
-        expect(contrastRatio(light[inkKey]!, surface), `light ${inkKey} on ${softKey} over ${baseHex}`).toBeGreaterThanOrEqual(4.5)
+      for (const [inkKey, softKey] of semanticPairs) {
+        for (const baseHex of [toneTokens['--surface']!, toneTokens['--bg']!]) {
+          const surface = compositeRgba(toneTokens[softKey]!, baseHex)
+          expect(
+            contrastRatio(toneTokens[inkKey]!, surface),
+            `${modeLabel} ${inkKey} on ${softKey} over ${baseHex}`,
+          ).toBeGreaterThanOrEqual(4.5)
+        }
       }
     }
+
+    // All 6 palettes' --accent-ink meets WCAG AA on composited --accent-soft and directly over --surface/--bg in light & dark.
+    for (const id of PALETTES) {
+      const lightPalette = id === 'teal' ? light : { ...light, ...extractBlockTokens(palettesCss, `:root[data-palette='${id}']`) }
+      const darkPalette =
+        id === 'teal' ? dark : { ...dark, ...extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`) }
+      for (const [modeLabel, toneTokens] of [
+        ['light', lightPalette],
+        ['dark', darkPalette],
+      ] as const) {
+        for (const baseHex of [toneTokens['--surface']!, toneTokens['--bg']!]) {
+          const softSurface = compositeRgba(toneTokens['--accent-soft']!, baseHex)
+          expect(
+            contrastRatio(toneTokens['--accent-ink']!, softSurface),
+            `${id}.${modeLabel} --accent-ink on --accent-soft over ${baseHex}`,
+          ).toBeGreaterThanOrEqual(4.5)
+          expect(
+            contrastRatio(toneTokens['--accent-ink']!, baseHex),
+            `${id}.${modeLabel} --accent-ink on ${baseHex}`,
+          ).toBeGreaterThanOrEqual(4.5)
+        }
+      }
+    }
+
     for (const bg of ['#161b24', '#1e2430', '#202738']) {
       expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
     }
 
-    // The appearance preview feeds each palette's light/dark gradient pair to unified desktop + mobile previews.
+    // System dark (@media prefers-color-scheme: dark) and explicit dark ([data-theme='dark']) stay in exact token parity.
+    expect(darkMedia, 'tokens.css root dark media vs explicit').toEqual(dark)
+    for (const platform of UI_PLATFORMS) {
+      expect(
+        extractBlockTokens(tokensCss, `:root:not([data-theme='light'])[data-platform='${platform}']`),
+        `tokens.css ${platform} dark media vs explicit`,
+      ).toEqual(extractBlockTokens(tokensCss, `:root[data-theme='dark'][data-platform='${platform}']`))
+    }
+    for (const id of ['sapphire', 'indigo', 'terracotta', 'berry', 'graphite'] as const) {
+      expect(
+        extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`),
+        `palettes.css ${id} dark media vs explicit`,
+      ).toEqual(extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`))
+    }
+
+    // The appearance preview feeds each palette's light/dark gradient & brand stops to unified desktop + mobile previews.
     const appearancePane = readFileSync(resolve(process.cwd(), 'src/views/settings/AppearancePane.vue'), 'utf8')
-    for (const binding of ["'--pv-grad-a': item.grad[0]", "'--pv-grad-b': item.grad[1]", "'--pv-dark-grad-a': item.darkGrad[0]", "'--pv-dark-grad-b': item.darkGrad[1]"]) {
+    const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
+    for (const binding of [
+      "'--pv-grad-a': item.grad[0]",
+      "'--pv-grad-b': item.grad[1]",
+      "'--pv-dark-grad-a': item.darkGrad[0]",
+      "'--pv-dark-grad-b': item.darkGrad[1]",
+      "'--pv-brand-a': item.brandTile[0]",
+      "'--pv-brand-c': item.brandTile[2]",
+      "'--pv-dark-brand-a': item.darkBrandTile[0]",
+      "'--pv-dark-brand-c': item.darkBrandTile[2]",
+    ]) {
       expect(appearancePane, binding).toContain(binding)
     }
     expect(palettesCss).toContain('var(--pv-grad-a)')
     expect(palettesCss).toContain('var(--pv-grad-b)')
     expect(palettesCss).toContain('var(--pv-dark-grad-a)')
     expect(palettesCss).toContain('var(--pv-dark-grad-b)')
+    expect(settingsCss).toContain('var(--pv-brand-a')
+    expect(settingsCss).toContain('var(--pv-dark-brand-a')
   })
 
   it('generates distinct theme-aware SVG favicon data URLs matching each palette brandTile stops', () => {

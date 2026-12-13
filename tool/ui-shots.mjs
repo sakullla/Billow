@@ -3,7 +3,7 @@
 //
 //   npm run ui:shots                      # all variants and screens
 //   npm run ui:shots -- --run before-x    # name the output folder
-//   npm run ui:shots -- --only ios-light,macos-dark --screens home,exit-ip
+//   npm run ui:shots -- --only ios-light,macos-dark,windows-light --screens home,connections,exit-ip
 //   npm run ui:shots -- --url http://localhost:1420   # reuse a running `npm run dev`
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
@@ -19,25 +19,34 @@ import { fileURLToPath } from 'node:url'
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 const VARIANTS = {
+  'macos-light': { form: 'macos', theme: 'light' },
+  'macos-dark': { form: 'macos', theme: 'dark' },
+  'windows-light': { form: 'windows', theme: 'light' },
+  'windows-dark': { form: 'windows', theme: 'dark' },
   'ios-light': { form: 'ios', theme: 'light' },
   'ios-dark': { form: 'ios', theme: 'dark' },
   'android-light': { form: 'android', theme: 'light' },
   'android-dark': { form: 'android', theme: 'dark' },
-  'macos-light': { form: 'macos', theme: 'light' },
-  'macos-dark': { form: 'macos', theme: 'dark' },
 }
 
 const SCREENS = [
   'home',
   'proxies',
   'profiles',
+  'connections',
+  'logs',
+  'rules',
   'settings',
   'settings-sub',
   'tools',
-  'exit-ip',
-  'traffic-stats',
   'network-check',
+  'traffic-stats',
+  'exit-ip',
 ]
+
+function isDesktopForm(form) {
+  return form === 'macos' || form === 'windows'
+}
 
 function parseArgs(argv) {
   const args = { run: null, url: null, only: null, screens: null, port: 0 }
@@ -131,16 +140,28 @@ async function startVite(port) {
 
 function pageUrl(base, form) {
   const url = new URL(base)
+  url.searchParams.set('platform', form)
   if (form === 'android') url.searchParams.set('demo', 'android')
   if (form === 'ios') url.searchParams.set('demo', 'ios')
   if (form === 'macos') url.searchParams.set('chrome', 'macos')
+  if (form === 'windows') url.searchParams.set('chrome', 'windows')
   return url.toString()
 }
 
 function contextOptions(variant) {
   const dark = variant.theme === 'dark'
   const base = { colorScheme: dark ? 'dark' : 'light', reducedMotion: 'reduce', locale: 'zh-CN' }
-  if (variant.form === 'macos') return { ...base, viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 }
+  if (isDesktopForm(variant.form)) {
+    const mac = variant.form === 'macos'
+    return {
+      ...base,
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor: 2,
+      userAgent: mac
+        ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36'
+        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+    }
+  }
   const ios = variant.form === 'ios'
   return {
     ...base,
@@ -174,6 +195,7 @@ async function applyForm(page, variant) {
   await page.evaluate(({ theme, form }) => {
     const root = document.documentElement
     root.dataset.theme = theme
+    root.dataset.platform = form
     if (form === 'ios') {
       root.setAttribute('data-ios', '')
       if (root.classList.contains('compact')) root.setAttribute('data-ios-compact', '')
@@ -192,6 +214,7 @@ async function resetOverlays(page) {
   await withStore(page, (store) => {
     store.exitIpSheetOpen.value = false
     store.trafficStatsOpen.value = false
+    store.dnsQueryOpen.value = false
     store.closeNetworkCheck()
     store.settingsTab.value = 'home'
     for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
@@ -207,24 +230,47 @@ async function scrollTop(page) {
   })
 }
 
+async function goToolPage(page, variant, target) {
+  await withStore(
+    page,
+    (store, { desktop, next }) => {
+      if (!desktop) store.settingsTab.value = 'tools'
+      store.go(next)
+    },
+    { desktop: isDesktopForm(variant.form), next: target },
+  )
+  await settle(page, 600)
+}
+
 const SCREEN_ACTIONS = {
   home: (page) => withStore(page, (store) => store.go('home')),
   proxies: (page) => withStore(page, (store) => store.go('proxies')),
   profiles: (page) => withStore(page, (store) => store.go('profiles')),
+  connections: (page, variant) => goToolPage(page, variant, 'connections'),
+  logs: (page, variant) => goToolPage(page, variant, 'logs'),
+  rules: (page, variant) => goToolPage(page, variant, 'rules'),
   settings: (page) => withStore(page, (store) => store.openSettings('home')),
   'settings-sub': (page) => withStore(page, (store) => store.openSettings('network')),
-  tools: (page, variant) =>
-    variant.form === 'macos'
-      ? withStore(page, (store) => store.go('connections'))
-      : withStore(page, (store) => store.openSettings('tools')),
+  tools: async (page, variant) => {
+    if (isDesktopForm(variant.form)) {
+      await goToolPage(page, variant, 'resources')
+    } else {
+      await withStore(page, (store) => store.openSettings('tools'))
+    }
+  },
+  'network-check': async (page) => {
+    await withStore(page, (store) => store.go('home'))
+    await withStore(page, (store) => store.openNetworkCheck('leak'))
+    await settle(page, 900)
+  },
+  'traffic-stats': async (page) => {
+    await withStore(page, (store) => store.go('home'))
+    await withStore(page, (store) => store.openTrafficStats())
+    await settle(page, 600)
+  },
   'exit-ip': async (page) => {
     await withStore(page, (store) => store.go('home'))
     await withStore(page, (store) => store.openExitIpSheet())
-    await settle(page, 900)
-  },
-  'traffic-stats': (page) => withStore(page, (store) => store.openTrafficStats()),
-  'network-check': async (page) => {
-    await withStore(page, (store) => store.openNetworkCheck('leak'))
     await settle(page, 900)
   },
 }
@@ -232,9 +278,15 @@ const SCREEN_ACTIONS = {
 async function shootVariant(browser, baseUrl, name, variant, screens, outDir) {
   const context = await browser.newContext(contextOptions(variant))
   const page = await context.newPage()
+  const localOrigin = new URL(baseUrl).origin
+  await page.route(/^https?:\/\//i, (route) => {
+    const url = route.request().url()
+    if (url.startsWith(localOrigin)) return route.continue()
+    return route.abort()
+  })
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
-  await page.goto(pageUrl(baseUrl, variant.form), { waitUntil: 'networkidle' })
+  await page.goto(pageUrl(baseUrl, variant.form), { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.shell .main', { timeout: 20000 })
   await settle(page, 600)
   await withStore(page, async (store, theme) => {
