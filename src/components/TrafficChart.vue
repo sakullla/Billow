@@ -434,15 +434,39 @@ const label = computed(() =>
   touch-action: pan-y;
 }
 
+.chart-wrap.soft .chart-line {
+  stroke-width: 2.2;
+}
+
+.chart-wrap.soft .chart-grid {
+  display: none;
+}
+
+.chart-wrap.soft.idle .chart-line {
+  opacity: 0.44;
+  stroke-dasharray: 4 4;
+}
+
+.chart-wrap.soft.idle .chart-base {
+  stroke: var(--text-4);
+  stroke-dasharray: 3 5;
+  opacity: 0.45;
+}
+
 .chart-peak-float,
 .chart-idle-note {
   position: absolute;
   transform: translateY(-50%);
-  padding: 1px 6px;
+  padding: 2px 7px;
+  border: 1px solid var(--card-border-subtle);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  box-shadow: 0 1px 4px -1px rgba(16, 24, 48, 0.08);
+  color: var(--text-3);
   font-size: 10.5px;
-  line-height: 1.4;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
   white-space: nowrap;
   pointer-events: none;
 }
@@ -451,12 +475,17 @@ const label = computed(() =>
   right: auto;
   left: 50%;
   transform: translate(-50%, -50%);
-  color: var(--text-3);
   letter-spacing: 0.04em;
 }
 
 :global(.compact .chart-readout) {
   gap: 8px;
   font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chart-line {
+    transition: none;
+  }
 }
 </style>

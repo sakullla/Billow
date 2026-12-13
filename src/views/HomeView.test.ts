@@ -816,7 +816,7 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
   })
 })
 
-describe('HomeView phone soft layout (R2, R3, R4)', () => {
+describe('HomeView unified modern flagship layout across desktop and mobile (R3, R9)', () => {
   function sevenGroups(store: Awaited<ReturnType<typeof mountHome>>['store']) {
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
     store.snapshot.value = {
@@ -825,81 +825,106 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     }
   }
 
-  it('centers the power orb with the node and mode card under it on Android', async () => {
-    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
-    expect(wrapper.find('.page.home').classes()).toContain('home-soft')
-    const hero = wrapper.find('[data-testid="home-hero"]')
-    const power = hero.find('[data-testid="power"]')
-    expect(power.exists()).toBe(true)
-    expect(power.classes()).toContain('off')
-    expect(hero.find('[data-testid="status"]').text()).toBe('未连接')
+  it('renders the unified focal control center and adjacent telemetry card on Android and iOS without home-soft split', async () => {
+    for (const platform of ['android', 'ios'] as const) {
+      const { wrapper, store } = await mountHome(platform === 'android' ? { platform: 'android' } : {}, true)
+      if (platform === 'ios') {
+        store.snapshot.value = {
+          ...store.snapshot.value,
+          platform: 'ios',
+          packet_tunnel: true,
+        }
+        await flushPromises()
+      }
+      expect(wrapper.find('.page.home').classes()).not.toContain('home-soft')
+      expect(wrapper.find('[data-testid="home-soft-node"]').exists()).toBe(false)
 
-    // Node pill and mode switch share the soft card in the control center; the telemetry card waits for traffic.
-    const dock = hero.find('[data-testid="control-card"]')
-    expect(dock.find('[data-testid="home-soft-node"] [data-testid="hero-node-pill"]').exists()).toBe(true)
-    expect(dock.find('[data-testid="mode-segmented"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="hero-node-pill"]')).toHaveLength(1)
-    expect(wrapper.find('[data-testid="home-telemetry"]').exists()).toBe(false)
+      const hero = wrapper.find('[data-testid="home-hero"]')
+      const power = hero.find('[data-testid="power"]')
+      expect(hero.classes()).toContain('home-control-center')
+      expect(power.exists()).toBe(true)
+      expect(power.classes()).toContain('off')
+      expect(hero.find('[data-testid="status"]').text()).toBe('未连接')
+      expect(hero.find('[data-testid="mode-segmented"]').exists()).toBe(true)
 
-    // onPrimary is unchanged: one tap connects, and the orb takes the connected tone.
-    await power.trigger('click')
-    await settle(1500)
-    expect(store.connected.value).toBe(true)
-    expect(wrapper.find('[data-testid="power"]').classes()).toContain('on')
-    expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(true)
-    const telemetry = wrapper.find('[data-testid="home-telemetry"]')
-    expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
-    expect(telemetry.find('[data-testid="hero-node-pill"]').exists()).toBe(false)
+      // Unified telemetry card sits adjacent to control center and owns the single hero-node-pill before & after connect.
+      const telemetry = wrapper.find('[data-testid="home-telemetry"]')
+      expect(telemetry.exists()).toBe(true)
+      expect(telemetry.find('[data-testid="hero-node-pill"]').exists()).toBe(true)
+      expect(wrapper.findAll('[data-testid="hero-node-pill"]')).toHaveLength(1)
+      expect(telemetry.find('[data-testid="rates"]').exists()).toBe(false)
 
-    // Quick tools keep their hooks and navigation with colored icon bases.
-    const connTile = wrapper.find('[data-testid="home-tool-connections"]')
-    expect(connTile.find('.home-tool-icon').attributes('data-tone')).toBe('cyan')
-    expect(wrapper.find('[data-testid="home-tool-network-check"] .home-tool-icon').attributes('data-tone')).toBe('violet')
-    await connTile.trigger('click')
-    expect(store.page.value).toBe('connections')
-  })
+      // One tap connects and reveals live rates + smooth sqrt chart inside the same telemetry card.
+      await power.trigger('click')
+      await settle(1500)
+      expect(store.connected.value).toBe(true)
+      expect(wrapper.find('[data-testid="power"]').classes()).toContain('on')
+      expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(true)
+      expect(telemetry.find('[data-testid="hero-node-pill"]').exists()).toBe(true)
+      expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
+      expect(telemetry.find('[data-testid="traffic-card"] .chart-wrap').attributes('data-scale')).toBe('sqrt')
 
-  it('plots only post-connect samples on a sqrt scale on phones', async () => {
-    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
-    await wrapper.find('[data-testid="power"]').trigger('click')
-    await settle(1500)
-    store.traffic.value = {
-      up: [...Array(56).fill(0), 10, 20, 30, 40],
-      down: [...Array(56).fill(0), 100, 200, 300, 400],
+      // Quick tools keep semantic tinted icon tones and navigation.
+      const connTile = wrapper.find('[data-testid="home-tool-connections"]')
+      expect(connTile.find('.home-tool-icon').attributes('data-tone')).toBe('cyan')
+      expect(wrapper.find('[data-testid="home-tool-network-check"] .home-tool-icon').attributes('data-tone')).toBe('violet')
+      await connTile.trigger('click')
+      expect(store.page.value).toBe('connections')
     }
-    store.trafficSamples.value = 4
-    await flushPromises()
-    const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
-    expect(chart.attributes('data-scale')).toBe('sqrt')
-    const d = wrapper.find('[data-testid="traffic-card"] .chart-line.down').attributes('d')!
-    // Fixed 60-slot axis; the 4 samples sit at the right edge, the rest on the lifted baseline.
-    const ys = (d.match(/[MC][^MC]*/g) ?? []).map((segment) => Number(segment.trim().split(/[\s,]+/).pop()))
-    expect(ys).toHaveLength(60)
-    expect(new Set(ys.slice(0, 54).map((y) => y.toFixed(1))).size).toBe(1)
-    expect(ys[59]!).toBeLessThan(ys[0]!)
-    expect(wrapper.find('[data-testid="traffic-card"] .chart-peak-float').exists()).toBe(true)
   })
 
-  it('draws the live rate right after connecting instead of a flat bottom line', async () => {
-    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
-    await wrapper.find('[data-testid="power"]').trigger('click')
-    await settle(1500)
-    store.snapshot.value = { ...store.snapshot.value, download: 432_000, upload: 41_000 }
-    store.traffic.value = { up: Array(60).fill(0), down: Array(60).fill(0) }
-    store.trafficSamples.value = 0
-    await flushPromises()
-    const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
-    expect(chart.classes()).not.toContain('idle')
-    expect(chart.find('[data-testid="chart-peak"]').exists()).toBe(true)
-    expect(chart.find('[data-testid="chart-idle"]').exists()).toBe(false)
-
-    // Real idle: 0 B/s now and nothing collected; a lifted baseline with an idle note.
-    store.snapshot.value = { ...store.snapshot.value, download: 0, upload: 0 }
-    await flushPromises()
-    expect(wrapper.find('[data-testid="traffic-card"] [data-testid="chart-idle"]').exists()).toBe(true)
+  it('plots post-connect samples on the unified smooth sqrt scale across both desktop and mobile', async () => {
+    for (const [opts, compact] of [
+      [{}, false],
+      [{ platform: 'android' as const }, true],
+    ] as const) {
+      const { wrapper, store } = await mountHome(opts, compact)
+      await wrapper.find('[data-testid="power"]').trigger('click')
+      await settle(1500)
+      store.traffic.value = {
+        up: [...Array(56).fill(0), 10, 20, 30, 40],
+        down: [...Array(56).fill(0), 100, 200, 300, 400],
+      }
+      store.trafficSamples.value = 4
+      await flushPromises()
+      const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
+      expect(chart.attributes('data-scale')).toBe('sqrt')
+      expect(chart.classes()).toContain('soft')
+      const d = wrapper.find('[data-testid="traffic-card"] .chart-line.down').attributes('d')!
+      // Fixed 60-slot axis; the 4 samples sit at the right edge, the rest on the lifted baseline.
+      const ys = (d.match(/[MC][^MC]*/g) ?? []).map((segment) => Number(segment.trim().split(/[\s,]+/).pop()))
+      expect(ys).toHaveLength(60)
+      expect(new Set(ys.slice(0, 54).map((y) => y.toFixed(1))).size).toBe(1)
+      expect(ys[59]!).toBeLessThan(ys[0]!)
+      expect(wrapper.find('[data-testid="traffic-card"] .chart-peak-float').exists()).toBe(true)
+    }
   })
 
-  it('keeps 18 groups to three capsules, truncates long names and keeps config icons', async () => {
+  it('draws the live rate right after connecting and shows the lifted idle note when truly idle on both desktop and mobile', async () => {
+    for (const [opts, compact] of [
+      [{}, false],
+      [{ platform: 'android' as const }, true],
+    ] as const) {
+      const { wrapper, store } = await mountHome(opts, compact)
+      await wrapper.find('[data-testid="power"]').trigger('click')
+      await settle(1500)
+      store.snapshot.value = { ...store.snapshot.value, download: 432_000, upload: 41_000 }
+      store.traffic.value = { up: Array(60).fill(0), down: Array(60).fill(0) }
+      store.trafficSamples.value = 0
+      await flushPromises()
+      const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
+      expect(chart.classes()).not.toContain('idle')
+      expect(chart.find('[data-testid="chart-peak"]').exists()).toBe(true)
+      expect(chart.find('[data-testid="chart-idle"]').exists()).toBe(false)
+
+      // Real idle: 0 B/s now and nothing collected; a lifted baseline with an idle note.
+      store.snapshot.value = { ...store.snapshot.value, download: 0, upload: 0 }
+      await flushPromises()
+      expect(wrapper.find('[data-testid="traffic-card"] [data-testid="chart-idle"]').exists()).toBe(true)
+    }
+  })
+
+  it('keeps 18 groups focused to three clean unified rows on compact mobile, truncates long names and preserves config icons', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
     const longNode = '🇭🇰 香港|kxy9929->nnc 专线节点名称特别长的一个节点 01'
@@ -917,9 +942,10 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     }
     await flushPromises()
 
+    expect(wrapper.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
     const rows = wrapper.findAll('[data-testid="groups-card"] .group-row')
     expect(rows).toHaveLength(3)
-    // Config icons render their own image on a plain plate; built-in glyphs stay on the colored tile.
+    // Config icons render their own image on a clean plate; built-in glyphs stay styled cleanly.
     expect(rows[0]!.find('.group-row-icon').classes()).toContain('has-icon')
     expect(rows[0]!.find('.group-row-icon img.group-icon-img').attributes('src')).toBe(icon)
     expect(rows[2]!.find('.group-row-icon').classes()).not.toContain('has-icon')
@@ -932,31 +958,30 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     expect(pill.find('.home-node-badge').text()).toBe('🇭🇰')
 
     const { readFileSync } = await import('node:fs')
-    const css = readFileSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`, 'utf8')
-    expect(css).toMatch(/\.home-group-rail \.group-row-name \{[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;/s)
-    expect(css).toMatch(/\.home-group-rail \.group-row-now \.chain-exit \{[^}]*text-overflow: ellipsis;/s)
-    expect(css).toMatch(/\.home-node-name \.chain-exit \{[^}]*text-overflow: ellipsis;/s)
-    expect(css).toMatch(/\.home-node-text \{[^}]*min-width: 0;/s)
-    expect(css).toMatch(/\.group-row-icon\.has-icon \{[^}]*background: var\(--soft-card-solid\)/s)
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    expect(css).toMatch(/\.group-row-name\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s)
+    expect(css).toMatch(/\.home-groups \.group-row-now \.chain-exit\s*\{[^}]*text-overflow:\s*ellipsis;/s)
+    expect(css).toMatch(/\.home-node-name \.chain-exit\s*\{[^}]*text-overflow:\s*ellipsis;/s)
+    expect(css).toMatch(/\.home-node-text\s*\{[^}]*min-width:\s*0;/s)
+    expect(css).toMatch(/\.home-groups \.group-row-icon\.has-icon\s*\{[^}]*background:\s*var\(--surface-solid\)/s)
   })
 
-  it('shows at most three group capsules without pins, type tags, empty delays or the expand row', async () => {
+  it('keeps compact mobile proxy groups clean (pinned first, max 3, no pin/type/empty-delay clutter) and opens NodePickerModal', async () => {
     const { wrapper, store } = await mountHome({ platform: 'android' }, true)
     store.setHomePinnedGroups(['组 6'])
     sevenGroups(store)
     await flushPromises()
 
     const card = wrapper.find('[data-testid="groups-card"]')
-    expect(card.find('[data-testid="home-group-list"]').classes()).toContain('home-group-rail')
+    expect(card.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
     const rows = card.findAll('.group-row')
     expect(rows).toHaveLength(3)
-    // Pinned groups lead the rail.
+    // Pinned groups lead the list.
     expect(rows.map((row) => row.attributes('data-group'))).toEqual(['组 6', '组 1', '组 2'])
     for (const row of rows) {
       expect(row.find('[data-testid="home-group-now"]').exists()).toBe(true)
       expect(row.find('.group-pin-btn').exists()).toBe(false)
       expect(row.find('[data-testid="home-group-type"]').exists()).toBe(false)
-      expect(row.find('.home-chevron').exists()).toBe(false)
     }
     // Disconnected: no "—" placeholder delay.
     expect(card.findAll('[data-testid="home-group-delay"]')).toHaveLength(0)
@@ -964,7 +989,7 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     expect(wrapper.find('[data-testid="home-groups-expand"]').exists()).toBe(false)
     expect(card.text()).toContain('查看全部')
 
-    // Fixed groups keep their hook; tapping a capsule opens the node picker.
+    // Fixed groups keep their hook; tapping a row opens the node picker.
     store.snapshot.value = {
       ...store.snapshot.value,
       node_catalog: store.snapshot.value.node_catalog.map((group) =>
@@ -978,7 +1003,7 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     await flushPromises()
     expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
 
-    // Connected: 测速 stays in the section header; the rail still holds at most three capsules.
+    // Connected: 测速 stays in the section header; compact keeps at most three focused groups.
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
     expect(card.find('[data-testid="home-test-all"]').text()).toContain('测速')
@@ -986,7 +1011,7 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     expect(card.findAll('[data-testid="home-group-delay"]').every((delay) => delay.text() !== '—')).toBe(true)
   })
 
-  it('keeps the desktop Home list, pins and linear chart', async () => {
+  it('keeps desktop 5-group list, pins, and expand row alongside the unified smooth sqrt TrafficChart', async () => {
     const { wrapper, store } = await mountHome()
     expect(wrapper.find('.page.home').classes()).not.toContain('home-soft')
     sevenGroups(store)
@@ -997,30 +1022,25 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     expect(wrapper.find('[data-testid="home-groups-expand"]').exists()).toBe(true)
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
-    expect(wrapper.find('[data-testid="traffic-card"] .chart-wrap').attributes('data-scale')).toBe('linear')
+    expect(wrapper.find('[data-testid="traffic-card"] .chart-wrap').attributes('data-scale')).toBe('sqrt')
     expect(wrapper.find('[data-testid="home-soft-node"]').exists()).toBe(false)
   })
 
-  it('keeps every mobile-only Home rule in home-mobile-soft.css, scoped to iOS/Android', async () => {
-    const { readFileSync } = await import('node:fs')
-    const css = readFileSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
-    const selectors = [...css.matchAll(/([^{}@;]+)\{/g)]
-      .map((match) => match[1]!.trim())
-      .filter((selector) => selector && !/^(\d+%|to|from)(,|$)/.test(selector) && !selector.startsWith('@'))
-      .flatMap((selector) => selector.split(/,(?![^(]*\))/).map((part) => part.trim()))
-      .filter((part) => part && !/^(\d+%|to|from)$/.test(part) && !/^(media|keyframes|supports)\b/.test(part))
-    expect(selectors.length).toBeGreaterThan(20)
-    const unscoped = selectors.filter(
-      (selector) => !/^:root:is\(\[data-platform='ios'\], \[data-platform='android'\]\)\S* \.home-soft\b/.test(selector),
-    )
-    expect(unscoped).toEqual([])
-    expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\)\s*\{[^}]*home-action::before\s*\{[^}]*animation:\s*home-orb-breathe/s)
-    expect(css).toMatch(/\.home-power\s*\{[^}]*width:\s*148px;[^}]*height:\s*148px;/s)
+  it('removes home-mobile-soft.css and mobileSoft branches while enforcing unified flagship home.css invariants', async () => {
+    const { existsSync, readFileSync } = await import('node:fs')
+    expect(existsSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`)).toBe(false)
 
     const vue = readFileSync(`${process.cwd()}/src/views/HomeView.vue`, 'utf8')
-    expect(vue).toContain("import '../styles/views/home-mobile-soft.css'")
+    expect(vue).not.toContain('home-mobile-soft.css')
+    expect(vue).not.toContain('mobileSoft')
+    expect(vue).not.toContain('home-soft')
+
     const homeCss = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
     expect(homeCss).not.toContain('var(--hero-glow)')
     expect(homeCss).not.toContain('backdrop-filter')
+    expect(homeCss).not.toContain('148px')
+    expect(homeCss).toMatch(/\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(homeCss).toMatch(/\.home-control-center\.on:not\(\.bare\)\s+\.home-hero-band::before/s)
+    expect(homeCss).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
 })

@@ -168,4 +168,25 @@ describe('TrafficChart', () => {
     expect(peak.text()).toContain('300 B/s')
     expect(peak.text()).not.toContain('KB/s')
   })
+
+  it('hides floating peak badge during pointer inspection and restores it on leave', async () => {
+    const down = [...zeros(57), 2048, 4096, 8192]
+    const wrapper = mount(TrafficChart, {
+      props: { up: zeros(60), down, height: 82, scale: 'sqrt', samples: 3 },
+    })
+    expect(wrapper.find('.chart-peak-float').exists()).toBe(true)
+
+    const chart = wrapper.find('.chart')
+    ;(chart.element as HTMLElement).getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 300, height: 82, right: 300, bottom: 82, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect
+
+    await chart.trigger('pointermove', { clientX: 300, pointerType: 'mouse' })
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(true)
+    expect(wrapper.find('.chart-peak-float').exists()).toBe(false)
+    expect(wrapper.find('.chart-cursor').exists()).toBe(true)
+
+    await chart.trigger('pointerleave', { pointerType: 'mouse' })
+    expect(wrapper.find('[data-testid="chart-tooltip"]').exists()).toBe(false)
+    expect(wrapper.find('.chart-peak-float').exists()).toBe(true)
+  })
 })
