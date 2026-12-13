@@ -1026,7 +1026,50 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(wrapper.find('[data-testid="home-soft-node"]').exists()).toBe(false)
   })
 
-  it('removes home-mobile-soft.css and mobileSoft branches while enforcing unified flagship home.css invariants', async () => {
+  it('does not repeat group.name underneath .group-row-name on compact Home when an auto group has empty now', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: false,
+      node_catalog: [
+        { ...base, name: '节点选择', now: '香港 01' },
+        {
+          ...base,
+          name: '自动选择',
+          kind: 'auto',
+          group_type: 'url-test',
+          pinnable: true,
+          now: '',
+        },
+        {
+          ...base,
+          name: '故障转移',
+          kind: 'auto',
+          group_type: 'fallback',
+          pinnable: true,
+          now: '',
+        },
+      ],
+    }
+    await flushPromises()
+
+    const card = wrapper.find('[data-testid="groups-card"]')
+    const manualRow = card.find('[data-group="节点选择"]')
+    expect(manualRow.find('.group-row-name').text()).toBe('节点选择')
+    expect(manualRow.find('[data-testid="home-group-now"]').text()).toContain('香港 01')
+
+    for (const emptyName of ['自动选择', '故障转移']) {
+      const row = card.find(`[data-group="${emptyName}"]`)
+      expect(row.find('.group-row-name').text()).toBe(emptyName)
+      expect(row.find('.group-row-now').exists()).toBe(false)
+      expect(row.find('[data-testid="home-group-now"]').exists()).toBe(false)
+      expect(row.text().split(emptyName).length - 1).toBe(1)
+      expect(row.text()).not.toContain('—')
+    }
+  })
+
+  it('removes home-mobile-soft.css and mobileSoft branches while enforcing unified flagship home.css and >=44px compact touch-target invariants', async () => {
     const { existsSync, readFileSync } = await import('node:fs')
     expect(existsSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`)).toBe(false)
 
@@ -1042,5 +1085,13 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(homeCss).toMatch(/\.home-power\s*\{[^}]*min-height:\s*var\(--touch-min\)/s)
     expect(homeCss).toMatch(/\.home-control-center\.on:not\(\.bare\)\s+\.home-hero-band::before/s)
     expect(homeCss).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
+
+    // Compact mobile interactive controls meet >=44pt (var(--touch-min)) hit targets.
+    expect(homeCss).toMatch(/\.compact \.home-pill\s*\{[^}]*min-width:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(homeCss).toMatch(/\.compact \.home-scene-badge\s*\{[^}]*min-width:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(homeCss).toMatch(/\.compact \.home-section-actions \.link-btn\s*\{[^}]*min-width:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(homeCss).toMatch(/\.compact \.home-update[^{]*\{[^}]*min-width:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\)/s)
+    expect(homeCss).toMatch(/\.compact \.home-profile \.home-row-trailing \.icon-btn\s*\{[^}]*width:\s*var\(--touch-min\);[^}]*height:\s*var\(--touch-min\)/s)
+    expect(homeCss).toMatch(/\.compact \.home-node-note \.link-btn\s*\{[^}]*min-width:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\)/s)
   })
 })

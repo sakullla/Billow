@@ -54,11 +54,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.compact .home-title.large-title-header {
+  align-items: center;
+}
 .compact .home-pill {
   max-width: 54vw;
-  min-height: 36px;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
   height: auto;
-  padding: 6px 12px;
+  padding: 0 14px;
 }
 
 /* ───────────── Top-Level Adaptive Grid (Zero Blank-Hole Desktop Fix) ───────────── */
@@ -345,6 +349,12 @@
   font-weight: 560;
   cursor: pointer;
 }
+.compact .home-scene-badge {
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  height: auto;
+  padding: 8px 14px;
+}
 .home-scene-ssid {
   min-width: 0;
   overflow: hidden;
@@ -591,6 +601,14 @@
   color: var(--text-2);
   font-size: var(--type-footnote);
 }
+.compact .home-node-note .link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 0 10px;
+}
 .home-chevron {
   display: inline-flex;
   align-items: center;
@@ -812,6 +830,9 @@
   gap: 8px;
   min-width: 0;
 }
+.compact .home-section {
+  gap: 4px;
+}
 .home-section-head {
   display: flex;
   align-items: center;
@@ -819,6 +840,9 @@
   gap: var(--space-3);
   min-height: 24px;
   padding: 0 4px 0 8px;
+}
+.compact .home-section-head {
+  min-height: var(--touch-min);
 }
 .home-section-head h2 {
   display: inline-flex;
@@ -839,6 +863,9 @@
   align-items: center;
   gap: 14px;
 }
+.compact .home-section-actions {
+  gap: 4px;
+}
 .home-section-actions .link-btn,
 .home-update,
 .home-row .link-btn,
@@ -851,6 +878,12 @@
   gap: 4px;
   min-height: 28px;
   font-size: var(--type-footnote);
+}
+.compact .home-section-actions .link-btn {
+  justify-content: center;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 0 10px;
 }
 .home-section-foot {
   margin: 0;
@@ -1123,6 +1156,10 @@
   align-items: center;
   gap: 6px;
 }
+.compact .home-row-trailing {
+  gap: 2px;
+  margin-right: -6px;
+}
 .home-update {
   display: inline-flex;
   align-items: center;
@@ -1130,6 +1167,21 @@
   min-height: 32px;
   padding: 0 6px;
   font-size: var(--type-footnote);
+}
+.compact .home-update,
+.compact .home-row .link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
+  padding: 0 10px;
+}
+.compact .home-profile .home-row-trailing .icon-btn {
+  width: var(--touch-min);
+  height: var(--touch-min);
+  min-width: var(--touch-min);
+  min-height: var(--touch-min);
 }
 .home-row.stale .home-row-value,
 .home-row.stale .home-row-sub {

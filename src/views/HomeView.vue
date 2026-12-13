@@ -594,6 +594,14 @@ function heroHopsOf(group: NodeGroup): string[] {
   return serverTail.length ? serverTail : hops.slice(-1)
 }
 
+/** Compact group rows strip policy-group prefixes when a selection exists and never fall back to group.name. */
+function compactGroupHopsOf(group: NodeGroup): string[] {
+  if (!group.now) return []
+  const hops = hopsOf(group)
+  const serverTail = hops.filter((hop, idx) => idx === hops.length - 1 || (!groupNames.value.has(hop) && hop !== 'GLOBAL'))
+  return serverTail.length ? serverTail : hops.slice(-1)
+}
+
 /** A country flag in the exit server's name, shown as the node card's badge. */
 const heroFlag = computed(() => {
   const group = primaryGroup.value
@@ -1119,8 +1127,8 @@ onBeforeUnmount(() => {
                     data-testid="home-group-fixed"
                   >{{ tr('已固定') }}</span>
                 </span>
-                <span class="group-row-now">
-                  <ChainPath :hops="compact ? heroHopsOf(group) : hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
+                <span v-if="!compact || compactGroupHopsOf(group).length" class="group-row-now">
+                  <ChainPath :hops="compact ? compactGroupHopsOf(group) : hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
                 </span>
               </span>
               <span class="group-row-side">
