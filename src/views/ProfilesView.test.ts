@@ -232,7 +232,13 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 
   it('wraps compact mobile header so the title block and action row align without horizontal overflow', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*wrap;/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
+    // Residual --hero-glow wash is removed; active cards use unified flagship border/accent bar & compliant mobile tools.
+    expect(source).not.toContain('var(--hero-glow)')
+    expect(sharedCss).not.toContain('var(--hero-glow)')
+    expect(source).toMatch(/\.card\.profile\.current::before\s*\{[^}]*background:\s*var\(--accent\);/)
+    expect(source).toMatch(/:global\(\.compact \.profiles-tool\)\s*\{[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
   })
 })

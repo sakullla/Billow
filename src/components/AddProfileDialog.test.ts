@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
@@ -139,5 +141,12 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     // Leaving the section clears the stale error.
     await chooseKind('url')
     expect(q('[data-testid="add-qr-error"]')).toBeNull()
+  })
+
+  it('adopts the unified flagship overlay card surfaces and reduced-motion opt-out', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/AddProfileDialog.vue'), 'utf8')
+    expect(source).toMatch(/\.add-card\s*\{[^}]*var\(--card-highlight\)/)
+    expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-border\)/)
+    expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
 })

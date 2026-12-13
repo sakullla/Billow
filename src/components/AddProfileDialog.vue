@@ -464,7 +464,7 @@ function onDragLeave(event: DragEvent) {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  border-radius: var(--radius-card, 14px);
+  border-radius: var(--radius-card, 16px);
   transition: box-shadow var(--dur-fast) var(--ease);
 }
 
@@ -475,28 +475,29 @@ function onDragLeave(event: DragEvent) {
 .add-section {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
-/* Inset grouped card: uniform Surge / Stash form surface matching ProfilesView edit modal. */
+/* Inset grouped card: unified flagship overlay surface matching ProfilesView edit modal. */
 .add-card {
   overflow: hidden;
   border: 1px solid var(--card-border);
-  border-radius: var(--radius-card, 14px);
-  background: var(--surface-2, var(--sunken));
-  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+  border-radius: var(--radius-card, 16px);
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  box-shadow: var(--card-highlight);
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
 .add-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 11px 12px 11px 16px;
+  padding: 12px 12px 12px 16px;
 }
 
 .add-label {
-  font-size: var(--type-footnote, 13px);
-  font-weight: 560;
+  font-size: var(--type-footnote, 12.5px);
+  font-weight: 580;
   color: var(--text-3);
 }
 
@@ -510,23 +511,25 @@ function onDragLeave(event: DragEvent) {
 .add-input-row input {
   flex: 1;
   min-width: 0;
-  height: 32px;
+  height: 34px;
   padding: 0;
   border: 0;
   outline: 0;
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: var(--type-body, 15px);
+  font-size: var(--type-body, 14.5px);
 }
 
 .add-input-row .btn {
   flex: none;
+  border-radius: var(--radius-pill);
 }
 
 .add-card:focus-within {
+  background: var(--surface);
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--card-highlight);
 }
 
 .add-card:has(input[aria-invalid='true']) {
@@ -540,24 +543,42 @@ function onDragLeave(event: DragEvent) {
   gap: 6px;
   margin: 0;
   padding: 0 4px;
-  font-size: var(--type-caption, 12px);
+  font-size: var(--type-caption, 11.5px);
   line-height: 1.45;
   color: var(--text-3);
 }
 
 .add-help.detected {
   color: var(--accent-ink, var(--accent));
+  font-weight: 560;
 }
 
 .add-error {
   margin: 0;
   padding: 0 4px;
-  font-size: var(--type-footnote, 13px);
+  font-size: var(--type-footnote, 12.5px);
+}
+
+.add-node-notice {
+  border-radius: var(--radius-card, 16px);
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  box-shadow: var(--card-highlight);
 }
 
 .add-dropzone {
-  padding: 32px 16px;
-  border-radius: var(--radius-card, 14px);
+  padding: 34px 18px;
+  border-radius: var(--radius-card, 16px);
+  border: 1.5px dashed var(--border-input);
+  background: color-mix(in srgb, var(--surface-2) 68%, transparent);
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+
+.add-dropzone:hover,
+.add-dropzone.over {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .add-qr-row {
@@ -566,14 +587,15 @@ function onDragLeave(event: DragEvent) {
   align-items: center;
   gap: 12px;
   width: 100%;
-  min-height: var(--row-min-h, 48px);
-  padding: 9px 14px 9px 16px;
+  min-height: 52px;
+  padding: 10px 14px 10px 16px;
   border: 0;
   background-color: transparent;
   color: var(--text);
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease);
 }
 
 /* Hairline inset to the text column, like the grouped lists. */
@@ -581,7 +603,7 @@ function onDragLeave(event: DragEvent) {
   background-image: linear-gradient(var(--separator, var(--border)), var(--separator, var(--border)));
   background-position: right top;
   background-repeat: no-repeat;
-  background-size: calc(100% - 56px) 0.5px;
+  background-size: calc(100% - 62px) 0.5px;
 }
 
 .add-qr-row:hover:not(:disabled):not(.disabled) {
@@ -596,7 +618,7 @@ function onDragLeave(event: DragEvent) {
 
 .add-qr-row:focus-within,
 .add-qr-row:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ring);
   outline-offset: -2px;
 }
 
@@ -604,28 +626,32 @@ function onDragLeave(event: DragEvent) {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
+  box-shadow: var(--card-highlight);
 }
 
 .add-qr-text {
   flex: 1;
   min-width: 0;
-  font-size: var(--type-body, 15px);
+  font-size: var(--type-body, 14.5px);
+  font-weight: 540;
 }
 
 .add-qr-chevron {
   flex: none;
-  color: var(--text-4, var(--text-3));
+  color: var(--text-3);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .add-profile,
-  .add-card {
+  .add-card,
+  .add-dropzone,
+  .add-qr-row {
     transition: none;
   }
 }

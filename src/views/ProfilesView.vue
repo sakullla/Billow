@@ -2677,8 +2677,9 @@ const showRefreshBanner = computed(() => {
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--card-border);
-  border-radius: var(--radius-card, 14px);
-  background: var(--surface-2, var(--sunken));
+  border-radius: var(--radius-card, 16px);
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  box-shadow: var(--card-highlight);
 }
 
 /* Hairlines inset to the text column, like the app's grouped lists. */
@@ -2857,56 +2858,80 @@ textarea.pf-input {
   margin: 2px 0;
 }
 
-/* ── Subscription cards (Surge / Stash balanced Bento cards) ── */
+/* ── Subscription cards (Unified Modern Flagship elevated cards) ── */
 .profile-grid {
   gap: 14px;
 }
 
 .card.profile {
-  gap: 12px;
-  padding: 15px 16px;
+  position: relative;
+  gap: 13px;
+  padding: 16px 17px;
   border: 1px solid var(--card-border);
-  border-radius: var(--radius-card, 14px);
-  background: var(--surface);
+  border-radius: var(--radius-card, 16px);
+  background: var(--card-bg);
   box-shadow: var(--card-shadow), var(--card-highlight);
-  transform: none;
+  overflow: visible;
+  transition: border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
 
-.card.profile:hover:not(.current) {
-  transform: none;
-  border-color: var(--border-input);
-  box-shadow: var(--shadow-md);
+@media (hover: hover) {
+  .card.profile:hover:not(.current) {
+    transform: translateY(-1px);
+    border-color: var(--border-input);
+    box-shadow: var(--shadow-md), var(--card-highlight);
+  }
 }
 
 .card.profile.current {
-  background-image: var(--hero-glow);
+  background: linear-gradient(
+    158deg,
+    color-mix(in srgb, var(--accent-soft) 56%, var(--surface)) 0%,
+    var(--card-bg) 62%
+  );
   border-color: var(--accent-border);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent), var(--card-shadow);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
+    var(--card-shadow),
+    var(--card-highlight);
+}
+
+.card.profile.current::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
 }
 
 .card.profile.failed:not(.current) {
   border-color: color-mix(in srgb, var(--poor) 38%, var(--card-border));
-  box-shadow: var(--card-shadow);
+  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 
 .profile .sub-icon {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
+  box-shadow: var(--card-highlight);
 }
 
 .profile:not(.current) .sub-icon {
   border-color: var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--text-2);
+  box-shadow: none;
 }
 
 .profile .profile-name strong {
   font-size: var(--type-title-3, 16.5px);
-  font-weight: 640;
+  font-weight: 650;
   letter-spacing: -0.015em;
 }
 
@@ -2920,15 +2945,52 @@ textarea.pf-input {
   flex: none;
 }
 
+.profile-head .icon-btn {
+  position: relative;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-control);
+  color: var(--text-2);
+}
+
+.profile-head .icon-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+:global(.compact .profile-head .icon-btn) {
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
+  min-height: 38px;
+}
+
+:global(.compact .profile-head .icon-btn::after) {
+  content: '';
+  position: absolute;
+  inset: -3px;
+}
+
 .profile .usage {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--card-border-subtle);
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+}
+
+.card.profile.current .usage {
+  background: color-mix(in srgb, var(--surface) 64%, transparent);
+  border-color: color-mix(in srgb, var(--accent-border) 50%, var(--card-border-subtle));
 }
 
 .profile .usage-bar {
-  height: 6px;
-  background: var(--sunken);
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--control-track);
 }
 
 .profile .usage-bar span {
@@ -2953,8 +3015,18 @@ textarea.pf-input {
   font-variant-numeric: tabular-nums;
 }
 
+.profile .usage-text .text-warn {
+  color: var(--fair-ink);
+  font-weight: 620;
+}
+
+.profile .usage-text .text-error {
+  color: var(--poor-ink);
+  font-weight: 640;
+}
+
 .profile-foot {
-  gap: 8px 12px;
+  gap: 7px 12px;
   color: var(--text-3);
   font-size: var(--type-caption, 11.5px);
   font-variant-numeric: tabular-nums;
@@ -2965,6 +3037,10 @@ textarea.pf-input {
   align-items: center;
   gap: 6px;
   margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--poor-soft);
+  border: 1px solid color-mix(in srgb, var(--poor) 22%, transparent);
 }
 
 .profile-inline-error .btn,
@@ -2973,7 +3049,7 @@ textarea.pf-input {
   margin-left: 0;
 }
 
-/* ── Secondary tools: quiet Surge / Stash utility strip under the cards ── */
+/* ── Secondary tools: quiet unified flagship utility strip under the cards ── */
 .profiles-tools {
   display: flex;
   flex-wrap: wrap;
@@ -2990,24 +3066,29 @@ textarea.pf-input {
   padding: 0 13px;
   border: 1px solid var(--card-border);
   border-radius: var(--radius-pill, 999px);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
+  background: var(--card-bg);
+  box-shadow: var(--card-highlight);
   color: var(--text-2);
   font: inherit;
   font-size: var(--type-footnote, 12.5px);
-  font-weight: 540;
+  font-weight: 560;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
 
 .profiles-tool:hover {
   border-color: var(--border-input);
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--text);
+  box-shadow: var(--shadow-sm), var(--card-highlight);
 }
 
 .profiles-tool .icon {
   color: var(--text-3);
+}
+
+.profiles-tool.warn {
+  border-color: color-mix(in srgb, var(--fair) 34%, var(--card-border));
 }
 
 .profiles-tool.warn .icon {
@@ -3021,11 +3102,12 @@ textarea.pf-input {
   background: var(--accent-soft);
   color: var(--accent-ink, var(--accent));
   font-size: var(--type-caption, 11.5px);
+  font-variant-numeric: tabular-nums;
   line-height: 18px;
   text-align: center;
 }
 
-.compact .profiles-tool {
+:global(.compact .profiles-tool) {
   min-height: var(--touch-min, 44px);
   flex: 1 1 0;
   justify-content: center;
@@ -3033,11 +3115,15 @@ textarea.pf-input {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .card.profile,
   .pf-field,
   .pf-row,
   .pf-fold-chevron,
   .profiles-tool {
     transition: none;
+  }
+  .card.profile:hover:not(.current) {
+    transform: none;
   }
 }
 
@@ -3045,11 +3131,11 @@ textarea.pf-input {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 14px;
+  padding: 12px 15px;
   border-radius: var(--radius-card);
   border: 1px solid var(--card-border);
-  background: var(--surface);
-  box-shadow: var(--card-shadow);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow), var(--card-highlight);
   color: var(--text);
 }
 

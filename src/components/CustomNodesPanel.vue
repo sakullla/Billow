@@ -857,6 +857,18 @@ async function confirmDelete() {
                 {{ node.protocol.toUpperCase() }}
               </span>
               <strong class="custom-node-name ellipsis" :title="node.name">{{ node.name }}</strong>
+            </div>
+            <div
+              v-if="extractEndpoint(node.raw_yaml) || isTestingNode(node.id) || nodeDelay(node.id) || !node.enabled || node.note"
+              class="custom-node-meta-row min0"
+            >
+              <span
+                v-if="extractEndpoint(node.raw_yaml)"
+                class="custom-node-endpoint mono muted ellipsis"
+                :title="extractEndpoint(node.raw_yaml) ?? undefined"
+              >
+                {{ extractEndpoint(node.raw_yaml) }}
+              </span>
               <span
                 v-if="isTestingNode(node.id)"
                 class="custom-node-delay mono muted"
@@ -874,13 +886,6 @@ async function confirmDelete() {
               <span v-if="!node.enabled" class="custom-node-note-tag">{{ tr('已停用') }}</span>
               <span v-else-if="node.note" class="custom-node-note-tag ellipsis" :title="node.note">{{ node.note }}</span>
             </div>
-            <span
-              v-if="extractEndpoint(node.raw_yaml)"
-              class="custom-node-endpoint mono muted ellipsis"
-              :title="extractEndpoint(node.raw_yaml) ?? undefined"
-            >
-              {{ extractEndpoint(node.raw_yaml) }}
-            </span>
           </div>
           <div class="custom-node-actions">
             <Toggle
@@ -1147,8 +1152,10 @@ async function confirmDelete() {
   flex: none;
   padding: 2px 7px;
   border-radius: 999px;
+  border: 1px solid transparent;
   font-size: 11px;
-  font-weight: 560;
+  font-weight: 620;
+  font-variant-numeric: tabular-nums;
   line-height: 1.3;
   background: var(--sunken);
   color: var(--text-2);
@@ -1156,17 +1163,20 @@ async function confirmDelete() {
 
 .custom-node-delay.good {
   background: var(--good-soft);
+  border-color: color-mix(in srgb, var(--good) 22%, transparent);
   color: var(--good-ink);
 }
 
 .custom-node-delay.fair {
   background: var(--fair-soft);
+  border-color: color-mix(in srgb, var(--fair) 24%, transparent);
   color: var(--fair-ink);
 }
 
 .custom-node-delay.poor,
 .custom-node-delay.fail {
   background: var(--poor-soft);
+  border-color: color-mix(in srgb, var(--poor) 24%, transparent);
   color: var(--poor-ink);
 }
 
@@ -1176,12 +1186,13 @@ async function confirmDelete() {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 :global(.compact .custom-nodes-workspace .custom-hero-actions > .btn.sm),
 .custom-nodes-workspace.is-compact .custom-hero-actions > .btn.sm {
   flex: 1 1 auto;
+  min-height: 38px;
 }
 
 :global(.compact .custom-nodes-workspace .custom-hero-actions > .menu-anchor),
@@ -1193,8 +1204,36 @@ async function confirmDelete() {
 :global(.compact .custom-nodes-workspace .custom-node-card-top),
 .custom-nodes-workspace.is-compact .custom-node-card-top {
   flex-wrap: nowrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 10px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-node-tool),
+.custom-nodes-workspace.is-compact .custom-node-tool {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-node-tool::after),
+.custom-nodes-workspace.is-compact .custom-node-tool::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-quick-chain-btn),
+.custom-nodes-workspace.is-compact .custom-quick-chain-btn {
+  min-height: 32px;
+}
+
+:global(.compact .custom-nodes-workspace .custom-quick-chain-btn::after),
+.custom-nodes-workspace.is-compact .custom-quick-chain-btn::after {
+  content: '';
+  position: absolute;
+  inset: -6px 0;
 }
 
 :global(.compact .custom-nodes-workspace .custom-filter-chips),
@@ -1211,8 +1250,7 @@ async function confirmDelete() {
 }
 
 .custom-node-title-wrap {
-  flex-wrap: wrap;
-  row-gap: 4px;
+  flex-wrap: nowrap;
 }
 
 .custom-batch-bar {
@@ -1220,10 +1258,11 @@ async function confirmDelete() {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 9px 12px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--card-border);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow), var(--card-highlight);
 }
 
 .custom-batch-check {

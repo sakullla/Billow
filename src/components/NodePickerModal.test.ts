@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
@@ -360,5 +362,13 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     store.activeTest.value = null
     await flushPromises()
     expect(pickerNodeOrder()[0]).toBe('🇺🇸 洛杉矶 01')
+  })
+
+  it('uses unified flagship overlay surfaces, semantic latency pills, and compact touch targets', () => {
+    const source = readFileSync(resolve(process.cwd(), 'src/components/NodePickerModal.vue'), 'utf8')
+    expect(source).toMatch(/\.node-picker-head\s*\{[^}]*var\(--overlay-surface\)/)
+    expect(source).toMatch(/\.node-picker-node-test\.good\s*\{[^}]*var\(--good-soft\)/)
+    expect(source).toMatch(/:global\(\.compact \.node-picker-fav::after\)\s*\{[^}]*position:\s*absolute;/)
+    expect(source).toMatch(/:global\(\.compact \.node-picker-node-test::after\)\s*\{[^}]*position:\s*absolute;/)
   })
 })

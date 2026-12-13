@@ -317,6 +317,18 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
     expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
   })
+
+  it('de-crowds group headers, upgrades selected node cues, and provides compliant mobile touch targets', () => {
+    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    expect(proxiesVue).not.toContain('var(--hero-glow)')
+    expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-name\s*\{[^}]*max-width:\s*52%;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.node\.selected::before\s*\{[^}]*width:\s*3px;/)
+    // Compact interactive controls expand effective touch hit areas without breaking ProxyNodeGrid NODE_ROW height.
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-fav::after\s*\{[^}]*position:\s*absolute;/)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pin::after,\s*\.compact\s+\.page\.proxies\s+\.group-test::after\s*\{/)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
+  })
 })
 
 describe('ProxiesView pin to Home (R4)', () => {

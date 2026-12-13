@@ -2023,4 +2023,25 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(card.classList.contains('menu-open')).toBe(true)
     expect(card.querySelector('[role="menu"]')).not.toBeNull()
   })
+
+  it('T3: resolves compact .custom-hero-actions layout conflict and separates custom node title from secondary meta row', async () => {
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    const panelSource = readFileSync(resolve(process.cwd(), 'src/components/CustomNodesPanel.vue'), 'utf8')
+
+    // Stale 4-column grid conflict is removed in favor of unified flex-wrap layout across stylesheet and SFC.
+    expect(sharedCss).not.toMatch(/grid-template-columns:\s*1fr 1fr 1fr auto/)
+    expect(sharedCss).toMatch(/\.compact\s+\.custom-hero-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/)
+    expect(panelSource).toMatch(/\.custom-node-title-wrap\s*\{[^}]*flex-wrap:\s*nowrap;/)
+
+    const { store } = await setupProfiles()
+    await finishDemo(store.importCustomNodes('vless://11111111-1111-1111-1111-111111111111@node.example.com:443?security=tls#Very-Long-Custom-Landing-Node', { kind: 'direct' }))
+    const node = store.customNodes.value.nodes[0]!
+    const card = find(`[data-custom-node="${node.id}"]`)
+    const titleWrap = card.querySelector('.custom-node-title-wrap')!
+    const metaRow = card.querySelector('.custom-node-meta-row')!
+    expect(titleWrap.textContent).toContain('VLESS')
+    expect(titleWrap.textContent).toContain('Very-Long-Custom-Landing-Node')
+    expect(titleWrap.querySelector('.custom-node-endpoint')).toBeNull()
+    expect(metaRow.querySelector('.custom-node-endpoint')?.textContent).toContain('node.example.com:443')
+  })
 })

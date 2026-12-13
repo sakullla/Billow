@@ -1359,15 +1359,24 @@ function onSearchKeydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+.node-picker-summary {
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface-2) 78%, var(--surface));
+  border: 1px solid var(--card-border);
+  box-shadow: var(--card-highlight);
+}
+
 .node-picker-head {
   margin-top: 0;
+  background: color-mix(in srgb, var(--overlay-surface) 96%, var(--surface));
 }
 
 .node-picker-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
 }
 
 .node-picker-hide-failed {
@@ -1377,22 +1386,24 @@ function onSearchKeydown(event: KeyboardEvent) {
   min-height: 28px;
   padding: 0 10px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border);
-  background: var(--sunken);
+  border: 1px solid var(--card-border);
+  background: var(--surface-2);
   color: var(--text-2);
   font-size: var(--text-xs);
   font-weight: 560;
+  font-variant-numeric: tabular-nums;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 .node-picker-hide-failed:hover:not(:disabled) {
   border-color: var(--border-input);
+  background: var(--surface);
   color: var(--text);
 }
 
 .node-picker-hide-failed.active {
   background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  border-color: var(--accent-border);
   color: var(--accent-ink);
   font-weight: 640;
 }
@@ -1401,7 +1412,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 .node-picker-chip:focus-visible,
 .node-picker-fav:focus-visible,
 .node-picker-node-test:focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--accent-ring);
   outline-offset: 2px;
 }
 
@@ -1433,20 +1444,29 @@ function onSearchKeydown(event: KeyboardEvent) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 9px;
+  height: 27px;
+  padding: 0 10px;
   font-size: var(--text-xs);
+  border-color: var(--card-border);
+  background: var(--surface-2);
+}
+
+.node-picker-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
 }
 
 .node-picker-chip-count {
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   opacity: 0.72;
 }
 
 .node-picker-chip-reset {
   flex: none;
-  height: 26px;
-  padding: 0 8px;
+  height: 27px;
+  padding: 0 9px;
   font-size: var(--text-xs);
 }
 
@@ -1459,11 +1479,28 @@ function onSearchKeydown(event: KeyboardEvent) {
   color: var(--fair-ink);
 }
 
+.node-picker-item {
+  border: 1px solid transparent;
+  border-radius: 12px;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
+}
+
+.node-picker-item.active {
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent-soft) 88%, var(--surface)),
+    color-mix(in srgb, var(--accent-tint) 60%, var(--surface))
+  );
+  border-color: var(--accent-border);
+  box-shadow: var(--card-highlight);
+}
+
 .node-picker-fav {
+  position: relative;
   flex: none;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   color: var(--text-3);
   opacity: 0.45;
   transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
@@ -1498,30 +1535,61 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 .node-picker-node-test {
+  position: relative;
   flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 48px;
-  height: 30px;
-  margin-right: 6px;
-  padding: 0 8px;
-  border-radius: 8px;
-  font-size: var(--text-xs);
+  min-width: 50px;
+  height: 26px;
+  margin-right: 7px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 640;
   font-variant-numeric: tabular-nums;
-  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.node-picker-node-test.good {
+  background: var(--good-soft);
+  border-color: color-mix(in srgb, var(--good) 22%, transparent);
+  color: var(--good-ink);
+}
+
+.node-picker-node-test.fair {
+  background: var(--fair-soft);
+  border-color: color-mix(in srgb, var(--fair) 24%, transparent);
+  color: var(--fair-ink);
+}
+
+.node-picker-node-test.poor,
+.node-picker-node-test.fail {
+  background: var(--poor-soft);
+  border-color: color-mix(in srgb, var(--poor) 24%, transparent);
+  color: var(--poor-ink);
 }
 
 .node-picker-node-test:hover:not(:disabled) {
-  background: var(--hover);
+  border-color: color-mix(in srgb, currentColor 36%, transparent);
 }
 
 .node-picker-node-test.untested {
+  min-width: 32px;
+  padding: 0 6px;
+  background: transparent;
   color: var(--text-3);
 }
 
+.node-picker-node-test.untested:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--accent-ink);
+}
+
 .node-picker-node-test:disabled {
-  opacity: 0.52;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
@@ -1541,14 +1609,32 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 :global(.compact .node-picker-fav) {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  min-height: 32px;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+}
+
+:global(.compact .node-picker-fav::after) {
+  content: '';
+  position: absolute;
+  inset: -5px -4px;
+}
+
+:global(.compact .node-picker-node-test) {
+  min-height: 30px;
+}
+
+:global(.compact .node-picker-node-test::after) {
+  content: '';
+  position: absolute;
+  inset: -7px -2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .node-picker-item,
   .node-picker-hide-failed,
+  .node-picker-fav,
   .node-picker-node-test {
     transition: none;
   }
