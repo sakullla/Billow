@@ -1023,7 +1023,7 @@ export function demoOptionsFromUrl(search?: string) {
   const os =
     forcedPlatform && forcedPlatform !== 'android'
       ? forcedPlatform
-      : flags.includes('ios')
+      : !forcedPlatform && flags.includes('ios')
         ? 'ios'
         : undefined
   return {

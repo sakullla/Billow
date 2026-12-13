@@ -1202,7 +1202,12 @@ html[data-col-resizing] * {
   z-index: 0;
   border-radius: var(--radius-control);
 }
-.provider-open:hover {
+@media (hover: hover) {
+  .provider-open:hover {
+    background: var(--hover);
+  }
+}
+.provider-open:active {
   background: var(--hover);
 }
 .provider-main > :not(.provider-open) {
@@ -1229,14 +1234,27 @@ html[data-col-resizing] * {
 @container (min-width: 1380px) {
   .provider-list.multi { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+.provider-head {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.provider-head .card-head-actions {
+  flex-wrap: wrap;
+  margin-left: auto;
+}
 .provider-fold {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
   min-height: 32px;
   padding: 0 8px 0 4px;
   border-radius: var(--radius-control);
   color: var(--text);
+  white-space: nowrap;
+}
+.provider-fold h2 {
+  white-space: nowrap;
 }
 .fold-chevron {
   flex: none;

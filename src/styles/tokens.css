@@ -527,92 +527,98 @@
   --segment-active-border: rgba(255, 255, 255, 0.09);
 }
 
-/* ───────────── Android (Material 3 Surface Containers) ───────────── */
+/* ───────────── Android (iOS-Aligned Modern Native Crisp Surfaces + Android Font) ───────────── */
 :root[data-platform='android'] {
-  --bg: #f6f7fa;
-  --chrome: #eceff5;
+  --bg: #f2f2f7;
+  --chrome: #e5e5ea;
   --surface: #ffffff;
-  --surface-2: #eceff5;
-  --sunken: #e1e6f0;
-  --text: #191c20;
-  --text-2: #42474e;
-  --text-3: #555b65;
-  --text-4: rgba(66, 71, 78, 0.40);
-  --hover: rgba(25, 28, 32, 0.055);
-  --separator: rgba(25, 28, 32, 0.10);
-  --border: rgba(25, 28, 32, 0.14);
-  --border-input: rgba(25, 28, 32, 0.22);
-  --border-strong: #727882;
-  --card-border: rgba(25, 28, 32, 0.07);
-  --card-border-subtle: rgba(25, 28, 32, 0.05);
+  --surface-2: #f2f2f7;
+  --sunken: #e5e5ea;
+  --text: #000000;
+  --text-2: #3c3c43;
+  --text-3: #636366;
+  --text-4: rgba(60, 60, 67, 0.36);
+  --hover: rgba(0, 0, 0, 0.045);
+  --separator: rgba(60, 60, 67, 0.18);
+  --border: rgba(60, 60, 67, 0.14);
+  --border-input: rgba(60, 60, 67, 0.22);
+  --border-strong: #8e8e93;
+  --card-border: rgba(60, 60, 67, 0.10);
+  --card-border-subtle: rgba(60, 60, 67, 0.06);
   --card-highlight: none;
-  --card-shadow: 0 1px 2px rgba(25, 28, 32, 0.05);
-  --glass: #f6f7fa;
-  --tabbar-bg: #eff2f8;
-  --glass-border: rgba(25, 28, 32, 0.10);
+  --card-shadow: none;
+  --glass: rgba(242, 242, 247, 0.96);
+  --tabbar-bg: rgba(249, 249, 251, 0.98);
+  --glass-border: rgba(60, 60, 67, 0.18);
   --glass-blur: none;
-  --tabbar-h: 64px;
-  --radius-control: 12px;
-  --radius-card: 16px;
-  --radius-panel: 20px;
-  --radius-sheet: 24px;
+  --toggle-off: rgba(120, 120, 128, 0.24);
+  --toggle-on: #34c759;
+  --tabbar-h: 52px;
+  --radius-control: 10px;
+  --radius-card: 14px;
+  --radius-panel: 16px;
+  --radius-sheet: 18px;
   --font: 'Roboto', 'Noto Sans SC', 'Noto Sans', system-ui, sans-serif;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light'])[data-platform='android'] {
-    --bg: #111318;
-    --chrome: #171a21;
-    --surface: #1c1f26;
-    --surface-2: #272b34;
-    --sunken: #2e333e;
-    --text: #e2e5ec;
-    --text-2: #c2c7d1;
-    --text-3: #9ca3b0;
-    --text-4: rgba(194, 199, 209, 0.36);
-    --hover: rgba(226, 229, 236, 0.07);
-    --separator: rgba(226, 229, 236, 0.10);
-    --border: rgba(226, 229, 236, 0.14);
-    --border-input: rgba(226, 229, 236, 0.22);
-    --border-strong: #8a919e;
-    --card-border: rgba(226, 229, 236, 0.08);
-    --card-border-subtle: rgba(226, 229, 236, 0.05);
+    --bg: #000000;
+    --chrome: #111113;
+    --surface: #1c1c1e;
+    --surface-2: #2c2c2e;
+    --sunken: #2c2c2e;
+    --text: #ffffff;
+    --text-2: #d1d1d6;
+    --text-3: #a2a2aa;
+    --text-4: rgba(235, 235, 245, 0.34);
+    --hover: rgba(255, 255, 255, 0.08);
+    --separator: rgba(84, 84, 88, 0.65);
+    --border: rgba(255, 255, 255, 0.12);
+    --border-input: rgba(255, 255, 255, 0.18);
+    --border-strong: #8e8e93;
+    --card-border: rgba(255, 255, 255, 0.08);
+    --card-border-subtle: rgba(255, 255, 255, 0.06);
     --card-highlight: none;
     --card-shadow: none;
-    --glass: #171a21;
-    --tabbar-bg: #1c1f26;
-    --glass-border: rgba(226, 229, 236, 0.10);
+    --glass: rgba(22, 22, 24, 0.96);
+    --tabbar-bg: rgba(18, 18, 20, 0.98);
+    --glass-border: rgba(84, 84, 88, 0.55);
     --glass-blur: none;
-    --segment-active-bg: #2e333e;
-    --segment-active-border: rgba(226, 229, 236, 0.10);
+    --toggle-off: rgba(120, 120, 128, 0.36);
+    --toggle-on: #30d158;
+    --segment-active-bg: #3a3a3c;
+    --segment-active-border: rgba(255, 255, 255, 0.08);
   }
 }
 
 :root[data-theme='dark'][data-platform='android'] {
-  --bg: #111318;
-  --chrome: #171a21;
-  --surface: #1c1f26;
-  --surface-2: #272b34;
-  --sunken: #2e333e;
-  --text: #e2e5ec;
-  --text-2: #c2c7d1;
-  --text-3: #9ca3b0;
-  --text-4: rgba(194, 199, 209, 0.36);
-  --hover: rgba(226, 229, 236, 0.07);
-  --separator: rgba(226, 229, 236, 0.10);
-  --border: rgba(226, 229, 236, 0.14);
-  --border-input: rgba(226, 229, 236, 0.22);
-  --border-strong: #8a919e;
-  --card-border: rgba(226, 229, 236, 0.08);
-  --card-border-subtle: rgba(226, 229, 236, 0.05);
+  --bg: #000000;
+  --chrome: #111113;
+  --surface: #1c1c1e;
+  --surface-2: #2c2c2e;
+  --sunken: #2c2c2e;
+  --text: #ffffff;
+  --text-2: #d1d1d6;
+  --text-3: #a2a2aa;
+  --text-4: rgba(235, 235, 245, 0.34);
+  --hover: rgba(255, 255, 255, 0.08);
+  --separator: rgba(84, 84, 88, 0.65);
+  --border: rgba(255, 255, 255, 0.12);
+  --border-input: rgba(255, 255, 255, 0.18);
+  --border-strong: #8e8e93;
+  --card-border: rgba(255, 255, 255, 0.08);
+  --card-border-subtle: rgba(255, 255, 255, 0.06);
   --card-highlight: none;
   --card-shadow: none;
-  --glass: #171a21;
-  --tabbar-bg: #1c1f26;
-  --glass-border: rgba(226, 229, 236, 0.10);
+  --glass: rgba(22, 22, 24, 0.96);
+  --tabbar-bg: rgba(18, 18, 20, 0.98);
+  --glass-border: rgba(84, 84, 88, 0.55);
   --glass-blur: none;
-  --segment-active-bg: #2e333e;
-  --segment-active-border: rgba(226, 229, 236, 0.10);
+  --toggle-off: rgba(120, 120, 128, 0.36);
+  --toggle-on: #30d158;
+  --segment-active-bg: #3a3a3c;
+  --segment-active-border: rgba(255, 255, 255, 0.08);
 }
 
 /* ───────────── Windows (Fluent 11 Layered Surfaces) ───────────── */

@@ -266,8 +266,8 @@ describe('palette metadata single source of truth', () => {
     // Platform surface helper resolves exact OS light/dark backgrounds and falls back safely.
     expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('android', false)).toBe('#f6f7fa')
-    expect(getPlatformSurfaceBg('android', true)).toBe('#111318')
+    expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
+    expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
     expect(getPlatformSurfaceBg('windows', false)).toBe('#f9f9f9')
     expect(getPlatformSurfaceBg('windows', true)).toBe('#1c1c1c')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)

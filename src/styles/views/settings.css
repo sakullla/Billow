@@ -254,8 +254,9 @@
   background: var(--cat-tonal-dark-bg, var(--surface-2));
 }
 
-/* iOS: Apple Settings solid vibrant 29x29 squircles with white glyphs */
-:root[data-platform='ios'] .cat-icon {
+/* iOS & Android: crisp solid vibrant 29x29 rounded-square system icons with white glyphs */
+:root[data-platform='ios'] .cat-icon,
+:root[data-platform='android'] .cat-icon {
   width: 29px;
   height: 29px;
   border-radius: 7px;
@@ -264,23 +265,18 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light'])[data-platform='ios'] .cat-icon {
+  :root:not([data-theme='light'])[data-platform='ios'] .cat-icon,
+  :root:not([data-theme='light'])[data-platform='android'] .cat-icon {
     color: #ffffff;
     background: var(--cat-solid-dark, var(--cat-solid, #636366));
     box-shadow: none;
   }
 }
-:root[data-theme='dark'][data-platform='ios'] .cat-icon {
+:root[data-theme='dark'][data-platform='ios'] .cat-icon,
+:root[data-theme='dark'][data-platform='android'] .cat-icon {
   color: #ffffff;
   background: var(--cat-solid-dark, var(--cat-solid, #636366));
   box-shadow: none;
-}
-
-/* Android: Material 3 tonal 36x36 circular semantic icons */
-:root[data-platform='android'] .cat-icon {
-  width: 36px;
-  height: 36px;
-  border-radius: 18px;
 }
 
 .cat-icon.sm {
@@ -787,18 +783,6 @@ button.copy-chip:hover {
   justify-content: space-between;
   gap: 10px;
 }
-.settings-version-pill {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 0 9px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
-  color: var(--text-3);
-  font-size: 11.5px;
-  font-weight: 560;
-}
 .settings-phone .settings-search {
   height: 38px;
   border-color: transparent;
@@ -833,58 +817,35 @@ button.copy-chip:hover {
   text-align: center;
 }
 
-/* iOS Mobile Settings: translucent nav bar, compact HIG rows, soft search field */
+/* iOS & Android Mobile Settings: clean HIG-aligned rows, soft search field; iOS keeps glass blur, Android stays crisp opaque */
 :root[data-platform='ios'] .settings-subhead {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
 }
-:root[data-platform='ios'] .settings-phone .settings-search {
+:root[data-platform='ios'] .settings-phone .settings-search,
+:root[data-platform='android'] .settings-phone .settings-search {
   height: 36px;
   border-radius: 10px;
   background: rgba(118, 118, 128, 0.12);
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light'])[data-platform='ios'] .settings-phone .settings-search {
+  :root:not([data-theme='light'])[data-platform='ios'] .settings-phone .settings-search,
+  :root:not([data-theme='light'])[data-platform='android'] .settings-phone .settings-search {
     background: rgba(118, 118, 128, 0.24);
   }
 }
-:root[data-theme='dark'][data-platform='ios'] .settings-phone .settings-search {
+:root[data-theme='dark'][data-platform='ios'] .settings-phone .settings-search,
+:root[data-theme='dark'][data-platform='android'] .settings-phone .settings-search {
   background: rgba(118, 118, 128, 0.24);
 }
-:root[data-platform='ios'] .settings-phone.settings-root .srow-cat {
+:root[data-platform='ios'] .settings-phone.settings-root .srow-cat,
+:root[data-platform='android'] .settings-phone.settings-root .srow-cat {
   min-height: 46px;
   padding: 8px 14px;
 }
-
-/* Android Mobile Settings: M3 pill search, tonal circular icons, spacious rows, opaque top bar */
-:root[data-platform='android'] .settings-phone .settings-search {
-  height: 44px;
-  padding: 0 14px 0 16px;
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
-}
-:root[data-platform='android'] .settings-phone .sgroup-head h3 {
-  color: var(--accent-ink);
-  font-size: 13px;
-  font-weight: 600;
-}
-:root[data-platform='android'] .settings-phone.settings-root .srow-cat {
-  min-height: 56px;
-  padding: 10px 16px;
-  gap: 14px;
-}
-:root[data-platform='android'] .sgroup-card > .srow-cat + .srow-cat {
-  background-size: calc(100% - 66px) 1px;
-}
-@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 2dppx) {
-  :root[data-platform='android'] .sgroup-card > .srow-cat + .srow-cat {
-    background-size: calc(100% - 66px) 0.5px;
-  }
-}
 :root[data-platform='android'] .settings-subhead {
-  background: var(--bg);
-  box-shadow: none;
-  border-bottom: 1px solid var(--separator);
+  background: var(--glass);
+  box-shadow: 0 0.5px 0 var(--separator);
 }
 .settings-phone .srow-control {
   max-width: 56%;

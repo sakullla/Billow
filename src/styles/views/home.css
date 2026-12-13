@@ -93,12 +93,10 @@
   box-shadow: var(--card-shadow), var(--card-highlight);
   overflow: hidden;
 }
-:root[data-platform='ios'] .home-panel {
+:root[data-platform='ios'] .home-panel,
+:root[data-platform='android'] .home-panel {
   border: 0.5px solid var(--card-border);
   box-shadow: none;
-}
-:root[data-platform='android'] .home-panel {
-  box-shadow: var(--card-shadow);
 }
 
 /* ───────────── 1. Unified Native Control Center ───────────── */
@@ -263,8 +261,8 @@
 :root[data-platform='android'] .home-power {
   min-height: var(--touch-min);
   height: var(--touch-min);
-  padding: 0 18px;
   border-radius: var(--radius-pill);
+  box-shadow: none;
 }
 :root[data-platform='ios'] .home-power {
   min-height: var(--touch-min);

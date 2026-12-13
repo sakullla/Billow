@@ -4756,109 +4756,71 @@ html[data-keyboard] .toasts {
   box-shadow: 0 0.5px 0 var(--separator);
 }
 
-/* ── Android (Material 3: solid NavigationBar w/ 64×32 tonal pill, 52×32 outlined-to-filled Switch, pill Buttons) ── */
+/* ── Android (iOS-Aligned Modern Native: sleek 52px TabBar, 51×31 borderless pill Switch, crisp recessed Segmented, opaque bars) ── */
 :root[data-platform='android'] .compact .tabbar {
   background: var(--tabbar-bg);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  border-top: 1px solid var(--separator);
+  border-top: 0.5px solid var(--separator);
   box-shadow: none;
-  padding: 6px calc(8px + var(--safe-right)) calc(6px + var(--safe-bottom)) calc(8px + var(--safe-left));
-}
-:root[data-platform='android'] .compact .tab {
-  gap: 4px;
-  min-height: 52px;
-  padding: 2px 4px;
-  font-size: 11.5px;
-  font-weight: 540;
-  color: var(--text-2);
 }
 :root[data-platform='android'] .compact .tab .tab-icon-wrap {
-  width: 64px;
-  height: 32px;
-  border-radius: 16px;
-}
-:root[data-platform='android'] .compact .tab.active {
-  color: var(--text);
-  font-weight: 680;
+  width: auto;
+  height: 24px;
+  background: transparent;
 }
 :root[data-platform='android'] .compact .tab.active .tab-icon-wrap {
-  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
-  color: var(--accent-ink);
+  background: transparent;
 }
 :root[data-platform='android'] .toggle {
-  width: 52px;
-  height: 32px;
-  background: var(--surface-2);
-  border: 2px solid var(--border-strong);
-  transition: background var(--dur-base) var(--ease), border-color var(--dur-base) var(--ease);
+  width: 51px;
+  height: 31px;
+  background: var(--toggle-off);
 }
 :root[data-platform='android'] .toggle.on {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--toggle-on);
 }
 :root[data-platform='android'] .toggle-knob {
-  top: 6px;
-  left: 6px;
-  width: 16px;
-  height: 16px;
-  background: var(--border-strong);
-  box-shadow: none;
-  transition:
-    transform var(--dur-base) var(--ease),
-    width var(--dur-base) var(--ease),
-    height var(--dur-base) var(--ease),
-    top var(--dur-base) var(--ease),
-    left var(--dur-base) var(--ease),
-    background var(--dur-base) var(--ease);
-}
-:root[data-platform='android'] .toggle.on .toggle-knob {
   top: 2px;
   left: 2px;
-  width: 24px;
-  height: 24px;
-  transform: translateX(20px);
-  background: var(--on-accent);
+  width: 27px;
+  height: 27px;
+  background: #ffffff;
+  box-shadow: 0 3px 8px rgba(0, 0, 0, 0.15), 0 1px 1px rgba(0, 0, 0, 0.12);
 }
-:root[data-platform='android'] .toggle.busy .toggle-knob::after {
-  inset: 2px;
+:root[data-platform='android'] .toggle.on .toggle-knob {
+  transform: translateX(20px);
+  background: #ffffff;
+}
+:root[data-platform='android'] .toggle.busy.on .toggle-knob::after {
+  border-color: var(--toggle-on);
+  border-right-color: transparent;
 }
 :root[data-platform='android'] .segmented {
-  padding: 0;
-  gap: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  border: 1px solid var(--border-strong);
-}
-:root[data-platform='android'] .segmented:not(.scrollable) {
-  overflow: hidden;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--sunken);
 }
 :root[data-platform='android'] .segment {
-  height: 36px;
-  border: 0;
-  border-radius: 0;
-  color: var(--text-2);
-}
-:root[data-platform='android'] .segment + .segment {
-  border-left: 1px solid var(--border);
+  border-radius: 7px;
 }
 :root[data-platform='android'] .segment.active {
-  background: var(--accent-soft);
+  background: var(--segment-active-bg);
   border-color: transparent;
-  color: var(--accent-ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12), 0 0.5px 1px rgba(0, 0, 0, 0.06);
+}
+:root[data-platform='android'] .sgroup-card {
+  border: 0;
   box-shadow: none;
 }
-:root[data-platform='android'] .btn:not(.icon-only):not(.tool-btn) {
-  border-radius: var(--radius-pill);
-}
-:root[data-platform='android'] .sgroup-card,
 :root[data-platform='android'] .card,
 :root[data-platform='android'] .bento-card {
-  box-shadow: var(--card-shadow);
+  border: 0.5px solid var(--card-border);
+  box-shadow: none;
 }
-:root[data-platform='android'] .srow,
-:root[data-platform='android'] .list-row {
-  min-height: 52px;
+:root[data-platform='android'] .sgroup-head h3 {
+  font-size: 12.5px;
+  font-weight: 500;
 }
 :root[data-platform='android'] .compact .back-bar,
 :root[data-platform='android'] .mobile-nav-bar,
@@ -4868,16 +4830,20 @@ html[data-keyboard] .toasts {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
+:root[data-platform='android'] .compact .back-bar,
+:root[data-platform='android'] .mobile-nav-bar {
+  box-shadow: 0 0.5px 0 var(--separator);
+}
 :root[data-platform='android'] .modal-grabber-bar {
-  width: 32px;
-  height: 4px;
+  width: 36px;
+  height: 5px;
 }
 
 /* ── Windows (Fluent 11: left accent NavigationView bar, 40×20 slim Toggle, crisp 8px/5px radii) ── */
-:root[data-platform='windows'] .sidebar {
+:root[data-platform='windows'] .sidebar:not(.collapsed) {
   padding: 12px 8px 10px;
 }
-:root[data-platform='windows'] .nav-item {
+:root[data-platform='windows'] .sidebar:not(.collapsed) .nav-item {
   height: 36px;
   border-radius: var(--radius-sm);
   font-size: 13.5px;
@@ -4960,7 +4926,7 @@ html[data-keyboard] .toasts {
 }
 
 /* ── macOS (Finder / System Settings Source List, 38×22 compact Switch, NSSegmentedControl) ── */
-:root[data-platform='macos'] .sidebar {
+:root[data-platform='macos'] .sidebar:not(.collapsed) {
   padding: 14px 10px 12px;
 }
 :root[data-platform='macos'] .nav-group-label {
@@ -4968,7 +4934,7 @@ html[data-keyboard] .toasts {
   font-weight: 620;
   letter-spacing: 0.02em;
 }
-:root[data-platform='macos'] .nav-item {
+:root[data-platform='macos'] .sidebar:not(.collapsed) .nav-item {
   height: 32px;
   border-radius: 7px;
   font-size: 13px;

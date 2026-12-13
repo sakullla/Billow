@@ -96,6 +96,7 @@ describe('runtime platform detection', () => {
     expect(demoOptionsFromUrl('?platform=linux')).toMatchObject({ platform: 'desktop', os: 'linux' })
     expect(demoOptionsFromUrl('?platform=ios')).toMatchObject({ platform: 'desktop', os: 'ios' })
     expect(demoOptionsFromUrl('?platform=android')).toMatchObject({ platform: 'android', os: undefined })
+    expect(demoOptionsFromUrl('?demo=ios&platform=android')).toMatchObject({ platform: 'android', os: undefined })
     expect(demoOptionsFromUrl('?demo=ios')).toMatchObject({ platform: 'desktop', os: 'ios' })
     expect(demoOptionsFromUrl('?demo=android')).toMatchObject({ platform: 'android', os: undefined })
   })
@@ -156,17 +157,17 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     wrapper.unmount()
   })
 
-  it('reactively updates data-platform and theme-color for Android Material 3 light/dark', async () => {
+  it('reactively updates data-platform and theme-color for Android iOS-aligned modern light/dark', async () => {
     const wrapper = mount(App, { props: { backend: createDemoBackend({ platform: 'android' }), width: 390 } })
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('android')
-    expect(themeMeta.getAttribute('content')).toBe('#f6f7fa')
+    expect(themeMeta.getAttribute('content')).toBe('#f2f2f7')
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()
 
-    expect(themeMeta.getAttribute('content')).toBe('#111318')
+    expect(themeMeta.getAttribute('content')).toBe('#000000')
     wrapper.unmount()
   })
 })

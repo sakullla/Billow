@@ -770,7 +770,7 @@ onMounted(() => {
           v-model="providerFilter"
           :options="PROVIDER_FILTER_OPTIONS"
           size="sm"
-          :scrollable="compact"
+          :block="compact"
           :label="tr('资源筛选')"
           data-testid="provider-filter"
         />

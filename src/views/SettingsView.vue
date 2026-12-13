@@ -35,15 +35,6 @@ const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const kernel = store.displayedKernel
-const product = computed(() => store.app.value?.edition === 'rust' ? 'Billow Rust' : 'Billow')
-/** Only append the kernel version when it actually differs from the app version (avoids "0.1.5 · 0.1.5"). */
-const distinctKernelVersion = computed(() => {
-  const kVer = kernel.value.version?.trim()
-  if (!kVer) return null
-  const appVer = store.app.value?.version?.trim()
-  if (appVer && kVer.replace(/^v/i, '') === appVer.replace(/^v/i, '')) return null
-  return kVer
-})
 
 const platform = computed(() => ({
   android: store.isAndroid.value,
@@ -322,7 +313,6 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     <template v-if="atRoot">
       <header class="page-head settings-phone-head">
         <h1>{{ tr('设置') }}</h1>
-        <p class="settings-version-pill mono">{{ product }} {{ store.app.value?.version ?? '' }}<template v-if="distinctKernelVersion"> · {{ distinctKernelVersion }}</template></p>
       </header>
       <label class="settings-search">
         <Icon name="search" :size="16" />

@@ -28,7 +28,7 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.2 · 0.1.3')
+      expect(wrapper.find('.settings-phone-head p').exists()).toBe(false)
       const kernel = wrapper.get('[data-testid="open-kernel"]')
       expect(kernel.text()).toContain('0.1.3')
       expect(kernel.text()).not.toContain('Mihomo')
@@ -44,7 +44,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('does not repeat identical app and kernel versions in the mobile settings header or about hero', async () => {
+  it('omits the redundant header version pill and does not repeat identical app and kernel versions in the about hero', async () => {
     const backend = createDemoBackend({ os: 'ios' })
     const app = await backend.appInfo()
     backend.appInfo = async () => ({ ...app, platform: 'ios', edition: 'rust', version: '0.1.5' })
@@ -61,7 +61,7 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      expect(wrapper.get('.settings-phone-head p').text()).toBe('Billow Rust 0.1.5')
+      expect(wrapper.find('.settings-phone-head p').exists()).toBe(false)
 
       await wrapper.get('[data-testid="open-about"]').trigger('click')
       const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()

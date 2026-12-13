@@ -67,8 +67,8 @@ export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone;
     dark: { bg: '#161618', chrome: '#1e1e20', surface: '#232326', text: '#f5f5f7' },
   },
   android: {
-    light: { bg: '#f6f7fa', chrome: '#eceff5', surface: '#ffffff', text: '#191c20' },
-    dark: { bg: '#111318', chrome: '#171a21', surface: '#1c1f26', text: '#e2e5ec' },
+    light: { bg: '#f2f2f7', chrome: '#e5e5ea', surface: '#ffffff', text: '#000000' },
+    dark: { bg: '#000000', chrome: '#111113', surface: '#1c1c1e', text: '#ffffff' },
   },
   windows: {
     light: { bg: '#f9f9f9', chrome: '#f3f3f3', surface: '#ffffff', text: '#1a1a1a' },
