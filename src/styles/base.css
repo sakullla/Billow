@@ -1907,6 +1907,13 @@ textarea.input,
   width: 100%;
   min-width: 0;
 }
+/* Mouse drag-scrolling of hidden-scrollbar strips (lib/ui/dragScroll). */
+.is-drag-scrolling,
+.is-drag-scrolling * {
+  cursor: grabbing !important;
+  user-select: none;
+  -webkit-user-select: none;
+}
 .segmented.scrollable {
   position: relative;
   display: flex;

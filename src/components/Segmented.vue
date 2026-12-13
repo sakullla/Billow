@@ -1,5 +1,6 @@
 <script setup lang="ts" generic="T extends string">
 import { nextTick, onMounted, ref, watch } from 'vue'
+import { vDragScroll } from '../lib/ui/dragScroll'
 import { haptic } from '../lib/ui/haptics'
 import Icon from './Icon.vue'
 
@@ -71,7 +72,7 @@ function onKeydown(event: KeyboardEvent, index: number) {
 </script>
 
 <template>
-  <div ref="group" class="segmented" :class="[size ?? 'md', { block, scrollable }]" role="radiogroup" :aria-label="label">
+  <div ref="group" v-drag-scroll class="segmented" :class="[size ?? 'md', { block, scrollable }]" role="radiogroup" :aria-label="label">
     <button
       v-for="(option, index) in options"
       :key="option.id"

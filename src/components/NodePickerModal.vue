@@ -33,6 +33,7 @@ import {
 } from '../lib/proxyFilters'
 import { highlightTokens, matchesTokens, splitQueryTokens, type HighlightPart } from '../lib/search'
 import { useStore } from '../lib/store'
+import { vDragScroll } from '../lib/ui/dragScroll'
 import { useVirtualList } from '../lib/ui/virtual'
 import type { NodeGroup, NodeItem } from '../lib/types'
 
@@ -1082,6 +1083,7 @@ function onSearchKeydown(event: KeyboardEvent) {
         >
           <div
             v-if="regionFilters.length"
+            v-drag-scroll
             class="node-picker-chip-row"
             role="group"
             :aria-label="tr('按地区筛选')"
@@ -1117,6 +1119,7 @@ function onSearchKeydown(event: KeyboardEvent) {
           </div>
           <div
             v-if="protocolFilters.length"
+            v-drag-scroll
             class="node-picker-chip-row"
             role="group"
             :aria-label="tr('筛选')"

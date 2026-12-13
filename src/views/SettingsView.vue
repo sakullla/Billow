@@ -17,6 +17,7 @@ import {
 } from '../lib/settings/catalog'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
+import { vDragScroll } from '../lib/ui/dragScroll'
 import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
 import ToolsView from './ToolsView.vue'
@@ -563,6 +564,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 
     <nav
       ref="navEl"
+      v-drag-scroll
       class="settings-nav-bar"
       :aria-label="tr('设置分类')"
       data-testid="settings-tabs"
