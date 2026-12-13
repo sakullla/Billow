@@ -10,6 +10,53 @@ function vueFiles(dir: string): string[] {
   })
 }
 
+/** Selector of every style rule (descending into @media / @supports, skipping @keyframes), split on top-level commas. */
+function styleRuleSelectors(css: string): string[] {
+  const out: string[] = []
+  const stack: Array<'rule' | 'group' | 'keyframes'> = []
+  let prelude = ''
+  for (const ch of css) {
+    if (ch === '{') {
+      const head = prelude.trim()
+      const inKeyframes = stack.includes('keyframes')
+      if (head.startsWith('@')) {
+        stack.push(/^@(-webkit-)?keyframes/.test(head) ? 'keyframes' : 'group')
+      } else {
+        if (!inKeyframes && stack[stack.length - 1] !== 'rule') out.push(...splitTopLevel(head))
+        stack.push('rule')
+      }
+      prelude = ''
+    } else if (ch === '}') {
+      stack.pop()
+      prelude = ''
+    } else if (ch === ';') {
+      prelude = ''
+    } else {
+      prelude += ch
+    }
+  }
+  expect(stack, 'balanced braces').toEqual([])
+  return out
+}
+
+function splitTopLevel(selectorList: string): string[] {
+  const parts: string[] = []
+  let level = 0
+  let current = ''
+  for (const ch of selectorList) {
+    if (ch === '(') level += 1
+    if (ch === ')') level -= 1
+    if (ch === ',' && level === 0) {
+      parts.push(current.trim().replace(/\s+/g, ' '))
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  if (current.trim()) parts.push(current.trim().replace(/\s+/g, ' '))
+  return parts
+}
+
 describe('design system & stylesheet guards', () => {
   it('never follow a bare :global() with more selector text in Vue scoped styles', () => {
     const offenders = vueFiles(join(__dirname))
@@ -23,7 +70,7 @@ describe('design system & stylesheet guards', () => {
     expect(offenders).toEqual([])
   })
 
-  it('imports only the 4 unified design system stylesheets in src/main.ts and removes all 6 legacy sheets', () => {
+  it('imports the 4 unified design system stylesheets plus the mobile soft layer last in src/main.ts and removes all 6 legacy sheets', () => {
     const main = readFileSync(join(__dirname, 'main.ts'), 'utf8')
     const imports = [...main.matchAll(/import '\.\/(styles[^']*)'/g)].map((match) => match[1])
     expect(imports).toEqual([
@@ -31,6 +78,7 @@ describe('design system & stylesheet guards', () => {
       'styles/palettes.css',
       'styles/base.css',
       'styles/views.css',
+      'styles/mobile-soft.css',
     ])
 
     for (const legacy of [
@@ -125,6 +173,39 @@ describe('design system & stylesheet guards', () => {
     expect(diagnostics).not.toContain('var(--hero-glow)')
     // Scrolling Android toolbars avoid compositor backdrop-filter overhead.
     expect(tools).not.toContain('backdrop-filter')
+  })
+
+  it('scopes every mobile-soft.css rule to iOS/Android so desktop platforms render unchanged', () => {
+    const css = readFileSync(join(__dirname, 'styles', 'mobile-soft.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const selectors = styleRuleSelectors(css)
+    expect(selectors.length, 'mobile-soft.css style rules').toBeGreaterThan(20)
+    const unscoped = selectors.filter(
+      (selector) => !/^:root(?::is\(\[data-platform='ios'\], \[data-platform='android'\]\)|\[data-platform='(ios|android)'\])/.test(selector),
+    )
+    expect(unscoped).toEqual([])
+    expect(css).not.toMatch(/data-platform='(macos|windows|linux)'/)
+
+    // Floating glass tab bar, soft tokens and fallbacks.
+    expect(css).toMatch(/\.compact \.tabbar\s*\{[^}]*bottom:\s*calc\(var\(--soft-dock-gap\) \+ var\(--safe-bottom\)\)/)
+    expect(css).toMatch(/--soft-dock-gap:\s*8px/)
+    expect(css).toMatch(/\.compact \.tabbar\s*\{[^}]*left:\s*calc\(12px \+ var\(--safe-left\)\);[^}]*right:\s*calc\(12px \+ var\(--safe-right\)\)/)
+    expect(css).toMatch(/\.compact \.tabbar\s*\{[^}]*border-radius:\s*26px;[^}]*background:\s*var\(--tabbar-bg\)/)
+    expect(css).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--soft-dock-gap\)/)
+    expect(css).toMatch(/\.compact \.page\s*\{[^}]*padding-bottom:\s*calc\(var\(--dock-clearance\)/)
+    for (const [token, value] of [
+      ['--radius-control', '14px'],
+      ['--radius-card', '22px'],
+      ['--radius-panel', '24px'],
+      ['--radius-sheet', '26px'],
+    ]) {
+      expect(css, token).toContain(`${token}: ${value};`)
+    }
+    expect(css).toContain('--soft-canvas:')
+    expect(css).toMatch(/@supports not \(\(backdrop-filter/)
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
+    // The keyboard-hide rule for the tab bar is untouched.
+    expect(css).not.toMatch(/data-keyboard/)
+    expect(css).not.toMatch(/\.tabbar\s*\{[^}]*display:/)
   })
 
   it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {

@@ -28,6 +28,8 @@ const PALETTE_OPTIONS = computed(() =>
     surface: meta.light.surface,
     darkChrome: meta.dark.chrome,
     darkSurface: meta.dark.surface,
+    grad: meta.light.grad,
+    darkGrad: meta.dark.grad,
   })),
 )
 </script>
@@ -61,6 +63,10 @@ const PALETTE_OPTIONS = computed(() =>
             '--pv-surface': item.surface,
             '--pv-dark-chrome': item.darkChrome,
             '--pv-dark-surface': item.darkSurface,
+            '--pv-grad-a': item.grad[0],
+            '--pv-grad-b': item.grad[1],
+            '--pv-dark-grad-a': item.darkGrad[0],
+            '--pv-dark-grad-b': item.darkGrad[1],
           }"
           @click="store.setPalette(item.id)"
         >

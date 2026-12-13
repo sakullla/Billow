@@ -16,6 +16,11 @@ export interface PaletteToneMeta {
   text: string
   /** 145-degree linear-gradient `[top, mid, bottom]` hex stops mirroring `--brand-tile`. */
   brandTile: readonly [string, string, string]
+  /**
+   * Mobile soft-layer gradient pair `[--grad-a, --grad-b]` (iOS/Android power orb,
+   * primary buttons, active icon tiles, canvas wash and the appearance preview).
+   */
+  grad: readonly [string, string]
 }
 
 export interface PaletteMeta {
@@ -95,7 +100,8 @@ export function getPlatformSurfaceBg(platform: unknown, dark: boolean): string {
 
 /**
  * Single source of truth for all 6 Billow palettes across light and dark modes.
- * High-clarity WCAG-compliant accents and 3-stop `brandTile` gradients mirror
+ * High-clarity WCAG-compliant accents, 3-stop `brandTile` gradients and the
+ * mobile `grad` pair mirror
  * `src/styles/tokens.css` (teal, default), `src/styles/palettes.css` (alternates),
  * and `src-tauri/src/lib.rs` `palette_tile_stops()`.
  */
@@ -103,38 +109,38 @@ export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
   teal: {
     id: 'teal',
     name: '碧潮',
-    light: { ...NEUTRAL_LIGHT, accent: '#0f766e', onAccent: '#ffffff', brandTile: ['#14948a', '#0f766e', '#0a5550'] },
-    dark: { ...NEUTRAL_DARK, accent: '#2dd4bf', onAccent: '#042622', brandTile: ['#2dd4bf', '#149e91', '#0d6e66'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#0f766e', onAccent: '#ffffff', brandTile: ['#14948a', '#0f766e', '#0a5550'], grad: ['#22c1d6', '#8b7cf6'] },
+    dark: { ...NEUTRAL_DARK, accent: '#2dd4bf', onAccent: '#042622', brandTile: ['#2dd4bf', '#149e91', '#0d6e66'], grad: ['#3dd3e6', '#a194fa'] },
   },
   sapphire: {
     id: 'sapphire',
     name: '晴空蓝',
-    light: { ...NEUTRAL_LIGHT, accent: '#0066d6', onAccent: '#ffffff', brandTile: ['#2585f0', '#0066d6', '#004aa0'] },
-    dark: { ...NEUTRAL_DARK, accent: '#4da3ff', onAccent: '#051c36', brandTile: ['#4da3ff', '#1b78e0', '#0d54ab'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#0066d6', onAccent: '#ffffff', brandTile: ['#2585f0', '#0066d6', '#004aa0'], grad: ['#3b8cff', '#6a5cf5'] },
+    dark: { ...NEUTRAL_DARK, accent: '#4da3ff', onAccent: '#051c36', brandTile: ['#4da3ff', '#1b78e0', '#0d54ab'], grad: ['#5aa8ff', '#968bfa'] },
   },
   indigo: {
     id: 'indigo',
     name: '星夜靛',
-    light: { ...NEUTRAL_LIGHT, accent: '#4f46e5', onAccent: '#ffffff', brandTile: ['#6c63f2', '#4f46e5', '#3730b8'] },
-    dark: { ...NEUTRAL_DARK, accent: '#818cf8', onAccent: '#0f1238', brandTile: ['#818cf8', '#5b5ce6', '#3d3db5'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#4f46e5', onAccent: '#ffffff', brandTile: ['#6c63f2', '#4f46e5', '#3730b8'], grad: ['#6366f1', '#c056e0'] },
+    dark: { ...NEUTRAL_DARK, accent: '#818cf8', onAccent: '#0f1238', brandTile: ['#818cf8', '#5b5ce6', '#3d3db5'], grad: ['#8b93fa', '#d27ff0'] },
   },
   terracotta: {
     id: 'terracotta',
     name: '暖砂陶',
-    light: { ...NEUTRAL_LIGHT, accent: '#c2410c', onAccent: '#ffffff', brandTile: ['#de5c26', '#c2410c', '#942e06'] },
-    dark: { ...NEUTRAL_DARK, accent: '#fb923c', onAccent: '#2b1002', brandTile: ['#fb923c', '#d8641f', '#a6440c'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#c2410c', onAccent: '#ffffff', brandTile: ['#de5c26', '#c2410c', '#942e06'], grad: ['#f2994a', '#e0527a'] },
+    dark: { ...NEUTRAL_DARK, accent: '#fb923c', onAccent: '#2b1002', brandTile: ['#fb923c', '#d8641f', '#a6440c'], grad: ['#fbac62', '#f27a9c'] },
   },
   berry: {
     id: 'berry',
     name: '绯莓',
-    light: { ...NEUTRAL_LIGHT, accent: '#be185d', onAccent: '#ffffff', brandTile: ['#db3278', '#be185d', '#8e0e44'] },
-    dark: { ...NEUTRAL_DARK, accent: '#f472b6', onAccent: '#2e0619', brandTile: ['#f472b6', '#cc3b82', '#991e5b'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#be185d', onAccent: '#ffffff', brandTile: ['#db3278', '#be185d', '#8e0e44'], grad: ['#ec4899', '#8b5cf6'] },
+    dark: { ...NEUTRAL_DARK, accent: '#f472b6', onAccent: '#2e0619', brandTile: ['#f472b6', '#cc3b82', '#991e5b'], grad: ['#f47ab9', '#a78bfa'] },
   },
   graphite: {
     id: 'graphite',
     name: '墨韵',
-    light: { ...NEUTRAL_LIGHT, accent: '#1f2328', onAccent: '#ffffff', brandTile: ['#3b4048', '#1f2328', '#111417'] },
-    dark: { ...NEUTRAL_DARK, accent: '#e4e6eb', onAccent: '#111317', brandTile: ['#555b66', '#333740', '#1d2026'] },
+    light: { ...NEUTRAL_LIGHT, accent: '#1f2328', onAccent: '#ffffff', brandTile: ['#3b4048', '#1f2328', '#111417'], grad: ['#64748b', '#334155'] },
+    dark: { ...NEUTRAL_DARK, accent: '#e4e6eb', onAccent: '#111317', brandTile: ['#555b66', '#333740', '#1d2026'], grad: ['#94a3b8', '#64748b'] },
   },
 }
 

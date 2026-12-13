@@ -65,6 +65,12 @@ function assertTokensMatchMeta(tokens: Record<string, string>, meta: PaletteTone
   expect(extractBrandTileStops(tokens['--brand-tile'], label), `${label} brandTile stops`).toEqual(
     meta.brandTile.map((hex) => hex.toLowerCase()),
   )
+  assertGradMatchesMeta(tokens, meta, label)
+}
+
+function assertGradMatchesMeta(tokens: Record<string, string>, meta: PaletteToneMeta, label: string) {
+  expect(tokens['--grad-a'], `${label} --grad-a`).toBe(meta.grad[0].toLowerCase())
+  expect(tokens['--grad-b'], `${label} --grad-b`).toBe(meta.grad[1].toLowerCase())
 }
 
 describe('palette metadata single source of truth', () => {
@@ -85,9 +91,16 @@ describe('palette metadata single source of truth', () => {
         for (const stop of tone.brandTile) {
           expect(stop, `${id}.${mode}.brandTile stop`).toMatch(HEX_COLOR)
         }
+        expect(tone.grad, `${id}.${mode}.grad`).toHaveLength(2)
+        for (const stop of tone.grad) {
+          expect(stop, `${id}.${mode}.grad stop`).toMatch(HEX_COLOR)
+        }
+        expect(tone.grad[0], `${id}.${mode}.grad distinct stops`).not.toBe(tone.grad[1])
       }
     }
 
+    // Default teal gradient runs cyan → violet.
+    expect(PALETTE_META.teal.light.grad).toEqual(['#22c1d6', '#8b7cf6'])
     expect(getPaletteMeta('indigo')).toBe(PALETTE_META.indigo)
     expect(getPaletteMeta('unknown')).toBe(PALETTE_META.teal)
     expect(getPaletteMeta(null)).toBe(PALETTE_META.teal)
@@ -151,8 +164,9 @@ describe('palette metadata single source of truth', () => {
       expect(extractBrandTileStops(tokens['--brand-tile'], label), `${label} brandTile stops`).toEqual(
         meta.brandTile.map((hex) => hex.toLowerCase()),
       )
+      assertGradMatchesMeta(tokens, meta, label)
       for (const name of Object.keys(tokens)) {
-        expect(name, `${label} overrides only accent/tint tokens`).toMatch(/^--(accent|on-accent|brand-tile|data-up|data-down|tint-)/)
+        expect(name, `${label} overrides only accent/tint tokens`).toMatch(/^--(accent|on-accent|brand-tile|grad-[ab]$|data-up|data-down|tint-)/)
       }
     }
     for (const id of alternatePalettes) {
@@ -228,6 +242,32 @@ describe('palette metadata single source of truth', () => {
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
     expect(homeCss).toMatch(/grid-template-areas:\s*'connect groups'\s*'info groups'/)
     expect(homeCss).toMatch(/grid-template-rows:\s*auto 1fr/)
+  })
+
+  it('keeps mobile soft-layer secondary text AA-readable on translucent glass cards and canvas', () => {
+    const softCss = readFileSync(resolve(process.cwd(), 'src/styles/mobile-soft.css'), 'utf8')
+    const scope = ":root:is([data-platform='ios'], [data-platform='android'])"
+    const light = extractBlockTokens(softCss, scope)
+    const dark = extractBlockTokens(softCss, `${scope}[data-theme='dark']`)
+    const darkMedia = extractBlockTokens(softCss, `${scope}:not([data-theme='light'])`)
+    expect(darkMedia['--text-3']).toBe(dark['--text-3'])
+    // Worst-case composited card / canvas colors (72% white glass over the tinted canvas; 62% navy glass in dark).
+    for (const bg of ['#ffffff', '#e6f3f8', '#eceaf8']) {
+      expect(contrastRatio(light['--text-3']!, bg), `light text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(light['--text-2']!, bg), `light text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
+    }
+    for (const bg of ['#1e243c', '#2a2f4a', '#1b1533']) {
+      expect(contrastRatio(dark['--text-3']!, bg), `dark text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(dark['--text-2']!, bg), `dark text-2 on ${bg}`).toBeGreaterThanOrEqual(7)
+    }
+
+    // The appearance preview feeds each palette's light/dark gradient pair to the mobile preview pill.
+    const appearancePane = readFileSync(resolve(process.cwd(), 'src/views/settings/AppearancePane.vue'), 'utf8')
+    for (const binding of ["'--pv-grad-a': item.grad[0]", "'--pv-grad-b': item.grad[1]", "'--pv-dark-grad-a': item.darkGrad[0]", "'--pv-dark-grad-b': item.darkGrad[1]"]) {
+      expect(appearancePane, binding).toContain(binding)
+    }
+    expect(softCss).toContain('linear-gradient(90deg, var(--pv-grad-a), var(--pv-grad-b))')
+    expect(softCss).toContain('linear-gradient(90deg, var(--pv-dark-grad-a), var(--pv-dark-grad-b))')
   })
 
   it('generates distinct theme-aware SVG favicon data URLs matching each palette brandTile stops', () => {
