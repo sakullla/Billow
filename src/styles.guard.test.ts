@@ -208,6 +208,46 @@ describe('design system & stylesheet guards', () => {
     expect(css).not.toMatch(/\.tabbar\s*\{[^}]*display:/)
   })
 
+  it('softens the Proxies toolbar, group header, group icon and row dividers on iOS/Android', () => {
+    const css = readFileSync(join(__dirname, 'styles', 'mobile-soft.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const rule = (selectorTail: string) => {
+      const escaped = selectorTail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const match = css.match(new RegExp(`\\) ${escaped}\\s*\\{([^}]*)\\}`))
+      expect(match, selectorTail).not.toBeNull()
+      return match![1]
+    }
+
+    // Toolbar: no opaque band or hard separator; glass sits on ::before so the
+    // toolbar itself never gets a backdrop-filter (that would trap the filter sheet).
+    const toolbar = rule('.compact .page.proxies .proxies-toolbar')
+    expect(toolbar).toMatch(/border-bottom-color:\s*transparent/)
+    expect(toolbar).toMatch(/background:\s*transparent/)
+    expect(toolbar).not.toMatch(/backdrop-filter/)
+    const toolbarGlass = rule('.compact .page.proxies .proxies-toolbar::before')
+    expect(toolbarGlass).toMatch(/background:\s*var\(--soft-toolbar\)/)
+    expect(toolbarGlass).toMatch(/backdrop-filter:\s*var\(--soft-blur\)/)
+    expect(toolbarGlass).toMatch(/pointer-events:\s*none/)
+
+    // Group card + sticky header: glass, no separator; the long node list itself is not blurred.
+    expect(rule('.compact .page.proxies .group')).toMatch(/background:\s*var\(--soft-card\)/)
+    expect(css).toMatch(/:not\(\.conn\):not\(\.group\)/)
+    const head = rule('.compact .page.proxies .group-head')
+    expect(head).toMatch(/border-bottom-color:\s*transparent/)
+    expect(head).toMatch(/background:\s*var\(--soft-card-solid\)/)
+    expect(rule('.compact .page.proxies .group.open .group-head')).toMatch(/border-bottom-color:\s*transparent/)
+
+    // Colored round group icon.
+    const icon = rule('.compact .page.proxies .group-head-icon')
+    expect(icon).toMatch(/border-radius:\s*50%/)
+    expect(icon).toMatch(/var\(--grad-a\)[\s\S]*var\(--grad-b\)/)
+    expect(rule('.compact .page.proxies .group.open .group-head-icon')).toMatch(/linear-gradient\(145deg, var\(--grad-a\), var\(--grad-b\)\)/)
+
+    // Row hairlines are inset on both sides instead of running to the card edge.
+    const divider = rule('.compact .page.proxies .nodes:not(.dense) .node + .node::after')
+    expect(divider).toMatch(/left:\s*10px/)
+    expect(divider).toMatch(/right:\s*10px/)
+  })
+
   it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {
     const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
     const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
