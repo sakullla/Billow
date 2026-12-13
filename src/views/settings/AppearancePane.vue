@@ -22,8 +22,6 @@ const PALETTE_OPTIONS = computed(() =>
   PALETTE_LIST.map((meta) => ({
     id: meta.id,
     label: tr(meta.name),
-    bg: meta.light.bg,
-    darkBg: meta.dark.bg,
     accent: meta.light.accent,
     darkAccent: meta.dark.accent,
     chrome: meta.light.chrome,
@@ -61,8 +59,6 @@ const PALETTE_OPTIONS = computed(() =>
           :aria-checked="store.palette.value === item.id"
           :data-value="item.id"
           :style="{
-            '--pv-bg': item.bg,
-            '--pv-dark-bg': item.darkBg,
             '--pv-accent': item.accent,
             '--pv-dark-accent': item.darkAccent,
             '--pv-chrome': item.chrome,
@@ -74,10 +70,8 @@ const PALETTE_OPTIONS = computed(() =>
             '--pv-dark-grad-a': item.darkGrad[0],
             '--pv-dark-grad-b': item.darkGrad[1],
             '--pv-brand-a': item.brandTile[0],
-            '--pv-brand-b': item.brandTile[1],
             '--pv-brand-c': item.brandTile[2],
             '--pv-dark-brand-a': item.darkBrandTile[0],
-            '--pv-dark-brand-b': item.darkBrandTile[1],
             '--pv-dark-brand-c': item.darkBrandTile[2],
           }"
           @click="store.setPalette(item.id)"

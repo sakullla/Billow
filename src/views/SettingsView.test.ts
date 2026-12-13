@@ -1426,12 +1426,16 @@ describe('SettingsView & panes (T7)', () => {
     expect(settingsCss).not.toContain(":root[data-platform='windows'] .settings-nav-bar")
     expect(settingsCss).not.toContain('--cat-solid:')
 
-    // All text/url/number/password inputs inside settings share normalized appearance, hairline border, surface, and focus ring.
+    // All text/url/number/password inputs inside settings share normalized appearance, hairline border, surface, focus ring, and >=44px mobile touch height.
     expect(settingsCss).toMatch(/-webkit-appearance:\s*none;\s*appearance:\s*none;/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.settings-search\s*\{[^}]*height:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\);/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.settings-subtab\s*\{[^}]*min-height:\s*var\(--touch-min\);/s)
     expect(settingsCss).toMatch(/\.settings-phone \.srow:not\(\.stacked\) > \.srow-control\s*\{[^}]*max-width:\s*56%/s)
     expect(settingsCss).toMatch(/\.settings-phone \.srow\.stacked > \.srow-control\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*none;/s)
-    expect(settingsCss).toMatch(/\.settings-phone \.srow\.stacked \.srow-input[^{]*\{[^}]*width:\s*100%;[^}]*min-height:\s*44px;/s)
-    expect(settingsCss).toMatch(/:root\[data-ios-compact\] \.settings-phone \.srow:not\(\.stacked\) \.srow-input\.short[^{]*\{[^}]*width:\s*88px;[^}]*height:\s*36px;[^}]*min-height:\s*36px;[^}]*text-align:\s*right;/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.srow\.stacked \.srow-input[^{]*\{[^}]*width:\s*100%;[^}]*height:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\);/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.srow:not\(\.stacked\) \.srow-input\s*\{[^}]*width:\s*140px;[^}]*height:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\);/s)
+    expect(settingsCss).toMatch(/:root\[data-ios-compact\] \.settings-phone \.srow:not\(\.stacked\) \.srow-input\.short[^{]*\{[^}]*width:\s*88px;[^}]*height:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\);[^}]*text-align:\s*right;/s)
+    expect(settingsCss).toMatch(/\.settings-phone \.srow:not\(\.stacked\) \.inline-field > \.btn\.sm[^{]*\{[^}]*height:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\);/s)
 
     // AppearancePane renders all 6 palettes with flagship ambient gradient & brand-tile tokens and switches cleanly.
     const iosBackend = createDemoBackend({ os: 'ios' })

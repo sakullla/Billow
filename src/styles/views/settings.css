@@ -954,7 +954,8 @@ button.copy-chip:hover {
   gap: 10px;
 }
 .settings-phone .settings-search {
-  height: 40px;
+  height: var(--touch-min);
+  min-height: var(--touch-min);
   border-radius: var(--radius-control);
   border-color: var(--card-border);
   background: var(--card-bg);
@@ -996,10 +997,10 @@ button.copy-chip:hover {
   text-align: center;
 }
 .settings-phone .settings-subtab {
-  min-height: 40px;
+  min-height: var(--touch-min);
 }
 
-/* Mobile Settings Row Controls & Refined Input Proportions */
+/* Mobile Settings Row Controls & Refined Input Proportions (>=44px touch height, compact horizontal numeric width) */
 .settings-phone .srow:not(.stacked) > .srow-control {
   max-width: 56%;
 }
@@ -1020,31 +1021,33 @@ button.copy-chip:hover {
   width: 100%;
   min-width: 0;
   max-width: none;
-  height: 44px;
-  min-height: 44px;
+  height: var(--touch-min);
+  min-height: var(--touch-min);
   padding: 0 12px;
   text-align: left;
 }
 .settings-phone .srow:not(.stacked) .srow-input {
   width: 140px;
-  height: 38px;
-  min-height: 38px;
+  height: var(--touch-min);
+  min-height: var(--touch-min);
   padding: 0 10px;
 }
-/* Compact, cleanly proportioned inline numeric fields on mobile (beats generic 44px .input rule) */
+/* Compact horizontal numeric fields on mobile while honoring R9 >=44px touch height */
 .settings-phone .srow:not(.stacked) .srow-input.short,
 :root[data-ios-compact] .settings-phone .srow:not(.stacked) .srow-input.short,
 :root[data-platform='android'] .compact .settings-phone .srow:not(.stacked) .srow-input.short {
   width: 88px;
-  height: 36px;
-  min-height: 36px;
+  height: var(--touch-min);
+  min-height: var(--touch-min);
   padding: 0 10px;
   text-align: right;
+  line-height: 1.25;
   font-variant-numeric: tabular-nums;
 }
-.settings-phone .srow:not(.stacked) .inline-field > .btn.sm {
-  height: 36px;
-  min-height: 36px;
+.settings-phone .srow:not(.stacked) .inline-field > .btn.sm,
+.settings-phone .srow.stacked .inline-field > .btn.sm {
+  height: var(--touch-min);
+  min-height: var(--touch-min);
 }
 
 .settings-phone .srow:has(> .srow-control > .segmented) {
