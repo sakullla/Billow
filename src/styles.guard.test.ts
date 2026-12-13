@@ -126,4 +126,19 @@ describe('design system & stylesheet guards', () => {
     // Scrolling Android toolbars avoid compositor backdrop-filter overhead.
     expect(tools).not.toContain('backdrop-filter')
   })
+
+  it('keeps AppsView rows right-aligned with truncating .app-text and locks mobile horizontal scrolling', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const tools = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
+
+    // Mobile shell locks horizontal scrolling while preserving sticky positioning via overflow-x: clip.
+    expect(base).toMatch(/\.compact \.main\s*\{[^}]*overflow-x:\s*hidden;[^}]*overscroll-behavior-x:\s*none;[^}]*touch-action:\s*pan-y;/)
+    expect(base).toMatch(/\.compact \.page\s*\{[^}]*overflow-x:\s*clip;/)
+    expect(base).toMatch(/\.segmented\.scrollable\s*\{[^}]*touch-action:\s*pan-x pan-y;/)
+
+    // AppsView .app-text grows and truncates cleanly while .check-box stays pinned to the right.
+    expect(tools).toMatch(/\.app-text\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/)
+    expect(tools).toMatch(/\.app-text\s*>\s*\.ellipsis\s*\{[^}]*display:\s*block;/)
+    expect(tools).toMatch(/\.check-box\s*\{[^}]*flex:\s*none;[^}]*margin-left:\s*auto;/)
+  })
 })

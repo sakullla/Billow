@@ -32,6 +32,8 @@
   align-items: center;
   gap: 4px;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
   scrollbar-width: none;
   padding: 4px;
   border-radius: var(--radius-card);

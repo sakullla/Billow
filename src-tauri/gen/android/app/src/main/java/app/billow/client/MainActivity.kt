@@ -198,6 +198,7 @@ class MainActivity : TauriActivity() {
         this.webView = webView
         webView.settings.setSupportZoom(false)
         webView.settings.builtInZoomControls = false
+        webView.isHorizontalScrollBarEnabled = false
         webView.addJavascriptInterface(InsetsBridge(), "BillowInsets")
         webView.addJavascriptInterface(AppIconBridge(), "BillowApps")
         webView.addJavascriptInterface(QrBridge(), "BillowQr")

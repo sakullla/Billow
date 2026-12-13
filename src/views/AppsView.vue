@@ -462,9 +462,11 @@ watch(
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .app-name-row > strong {
+  flex: 0 1 auto;
   min-width: 0;
 }
 
@@ -477,7 +479,13 @@ watch(
   height: 36px;
 }
 
-:global(.app-row:hover) {
+@media (hover: hover) {
+  :global(.app-row:hover) {
+    background: var(--hover);
+  }
+}
+
+:global(.app-row:active) {
   background: var(--hover);
 }
 </style>
