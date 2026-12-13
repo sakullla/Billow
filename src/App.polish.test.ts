@@ -811,7 +811,9 @@ describe('UI/UX polish', () => {
       await settle(3000)
 
       // 漏网之鱼 → 节点选择 → 自动选择 → exit server: nested group inherits exit server delay instead of "—".
-      await wrapper.find('[data-testid="home-groups-expand"]').trigger('click')
+      // Phone Home shows at most three capsules (no expand row), so pin both groups to bring them onto Home.
+      storeOf(wrapper).setHomePinnedGroups(['节点选择', '漏网之鱼'])
+      await flushPromises()
       const primaryDelay = wrapper.find('[data-group="节点选择"] [data-testid="home-group-delay"]').text()
       const nestedCard = wrapper.find('[data-group="漏网之鱼"]')
       expect(primaryDelay).toMatch(/^\d+ ms$/)

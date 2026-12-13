@@ -32,6 +32,7 @@ import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
 import type { Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
+import '../styles/views/home-mobile-soft.css'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -39,6 +40,8 @@ const snap = computed(() => store.snapshot.value)
 const connected = store.connected
 const trafficHistoryEnabled = computed(() => Boolean(store.app.value?.traffic_history))
 const desktop = computed(() => !store.isAndroid.value && !store.isIos.value)
+/** Phone Home uses the soft layout: glowing power orb, node/mode card, group capsules (R2–R4). */
+const mobileSoft = computed(() => Boolean(props.compact) && (store.isIos.value || store.isAndroid.value))
 const profile = computed(() => store.current.value)
 const activeProfileLabel = computed(
   () => profile.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
@@ -54,6 +57,9 @@ const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
 ]
 /** Home lists at most this many groups before the expand row; the rest stay one tap away (R3). */
 const HOME_GROUP_LIMIT = 5
+/** Phone Home shows a short capsule rail with no expand row; 查看全部 opens the full list (R4). */
+const MOBILE_HOME_GROUP_LIMIT = 3
+const homeGroupLimit = computed(() => (mobileSoft.value ? MOBILE_HOME_GROUP_LIMIT : HOME_GROUP_LIMIT))
 /** Read the label getters on every render so a language switch relabels the mode control. */
 const modeOptions = computed(() => MODES.map(({ id, label, icon }) => ({ id, label, icon })))
 
@@ -224,9 +230,13 @@ const allPickableGroups = computed(() => {
   return [...pinned, ...rest]
 })
 const manualGroups = computed(() =>
-  showAllGroups.value ? allPickableGroups.value : allPickableGroups.value.slice(0, HOME_GROUP_LIMIT),
+  showAllGroups.value && !mobileSoft.value
+    ? allPickableGroups.value
+    : allPickableGroups.value.slice(0, homeGroupLimit.value),
 )
-const hiddenGroupCount = computed(() => Math.max(0, allPickableGroups.value.length - HOME_GROUP_LIMIT))
+const hiddenGroupCount = computed(() =>
+  mobileSoft.value ? 0 : Math.max(0, allPickableGroups.value.length - HOME_GROUP_LIMIT),
+)
 const primaryGroup = computed(() => {
   const groups = allPickableGroups.value
   if (!groups.length) return null
@@ -486,8 +496,12 @@ const failureSettingsAction = computed<{ label: string; tab: 'network' | 'tun'; 
 
 /** Active kernel version shown inside the unified Connections+Runtime quick tile while connected. */
 const kernelVersion = computed(() => store.displayedKernel.value.version || '')
-const showTelemetryCard = computed(
-  () => Boolean(primaryGroup.value) || snap.value.mode === 'direct' || (!profile.value && !snap.value.custom_profile_active) || snap.value.connected,
+const showNodeBlock = computed(
+  () => Boolean(primaryGroup.value) || snap.value.mode === 'direct' || (!profile.value && !snap.value.custom_profile_active),
+)
+/** On phones the node row lives in the card under the orb, so the telemetry card only carries live traffic. */
+const showTelemetryCard = computed(() =>
+  mobileSoft.value ? snap.value.connected : showNodeBlock.value || snap.value.connected,
 )
 /** Session length sits on the status line, next to how traffic is taken over. */
 const uptimeLabel = computed(() =>
@@ -634,7 +648,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page home">
+  <div class="page home" :class="{ 'home-soft': mobileSoft }">
     <div v-if="store.hasProfiles.value && failureText" class="banner error" role="alert" data-testid="home-failure">
       <Icon name="alert" />
       <span class="grow">{{ tr(failureText) }}</span>
@@ -779,7 +793,7 @@ onBeforeUnmount(() => {
                   >
                     <span class="connect-glyph">
                       <span v-if="store.connecting.value || checkingVpn" class="spinner sm" data-testid="connect-spinner" />
-                      <Icon v-else :name="connectIcon" :size="18" :stroke="2.3" />
+                      <Icon v-else :name="connectIcon" :size="mobileSoft ? 44 : 18" :stroke="mobileSoft ? 2 : 2.3" />
                     </span>
                     <span class="connect-label">{{ connectLabel }}</span>
                   </button>
@@ -847,6 +861,46 @@ onBeforeUnmount(() => {
 
             <!-- Docked Mode & (desktop) Takeover Bands inside the single Control Center -->
             <div class="home-controls-dock" data-testid="control-card">
+              <!-- Phones: the node row sits with the mode switch in the soft card under the orb (R3). -->
+              <div v-if="mobileSoft && showNodeBlock" class="home-dock-band home-node-band" data-testid="home-soft-node">
+                <button
+                  v-if="primaryGroup && snap.mode !== 'direct'"
+                  type="button"
+                  class="home-node"
+                  data-testid="hero-node-pill"
+                  :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
+                  @click="openNodePicker(primaryGroup.name)"
+                >
+                  <span class="home-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
+                    <template v-if="heroFlag">{{ heroFlag }}</template>
+                    <Icon v-else name="globe" :size="17" />
+                  </span>
+                  <span class="home-node-text">
+                    <!-- Exit-first legible ChainPath; folds multi-hop/relay clutter cleanly on narrow viewports. -->
+                    <ChainPath
+                      class="home-node-name"
+                      :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])"
+                      :groups="groupNames"
+                      fold
+                    />
+                    <span class="home-node-group">{{ primaryGroup.name }}</span>
+                  </span>
+                  <span v-if="primaryDelay.tone !== 'none'" class="delay home-node-delay mono" :class="primaryDelay.tone">{{ primaryDelay.text }}</span>
+                  <Icon name="chevron-right" :size="16" class="home-chevron" />
+                </button>
+                <div v-else-if="snap.mode === 'direct'" class="home-node-note">
+                  <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
+                  <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    :disabled="modeBusy"
+                    data-testid="home-switch-rule"
+                    @click="store.setMode('rule')"
+                  >{{ tr('切回规则模式') }}</button>
+                </div>
+                <p v-else-if="!profile && !snap.custom_profile_active" class="home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
+              </div>
               <div class="home-dock-band home-mode-band" data-testid="mode-card">
                 <div class="home-mode-seg" data-testid="mode-segmented">
                   <Segmented
@@ -938,43 +992,45 @@ onBeforeUnmount(() => {
 
           <!-- 2. Unified Node & Live Telemetry Card -->
           <section v-if="showTelemetryCard" class="home-panel home-telemetry" data-testid="home-telemetry">
-            <button
-              v-if="primaryGroup && snap.mode !== 'direct'"
-              type="button"
-              class="home-node"
-              data-testid="hero-node-pill"
-              :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
-              @click="openNodePicker(primaryGroup.name)"
-            >
-              <span class="home-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
-                <template v-if="heroFlag">{{ heroFlag }}</template>
-                <Icon v-else name="globe" :size="17" />
-              </span>
-              <span class="home-node-text">
-                <!-- Exit-first legible ChainPath; folds multi-hop/relay clutter cleanly on narrow viewports. -->
-                <ChainPath
-                  class="home-node-name"
-                  :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])"
-                  :groups="groupNames"
-                  fold
-                />
-                <span class="home-node-group">{{ primaryGroup.name }}</span>
-              </span>
-              <span v-if="primaryDelay.tone !== 'none'" class="delay home-node-delay mono" :class="primaryDelay.tone">{{ primaryDelay.text }}</span>
-              <Icon name="chevron-right" :size="16" class="home-chevron" />
-            </button>
-            <div v-else-if="snap.mode === 'direct'" class="home-node-note">
-              <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
-              <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
+            <template v-if="!mobileSoft">
               <button
+                v-if="primaryGroup && snap.mode !== 'direct'"
                 type="button"
-                class="link-btn"
-                :disabled="modeBusy"
-                data-testid="home-switch-rule"
-                @click="store.setMode('rule')"
-              >{{ tr('切回规则模式') }}</button>
-            </div>
-            <p v-else-if="!profile && !snap.custom_profile_active" class="home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
+                class="home-node"
+                data-testid="hero-node-pill"
+                :title="tr('点击切换「{0}」节点', { 0: primaryGroup.name })"
+                @click="openNodePicker(primaryGroup.name)"
+              >
+                <span class="home-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
+                  <template v-if="heroFlag">{{ heroFlag }}</template>
+                  <Icon v-else name="globe" :size="17" />
+                </span>
+                <span class="home-node-text">
+                  <!-- Exit-first legible ChainPath; folds multi-hop/relay clutter cleanly on narrow viewports. -->
+                  <ChainPath
+                    class="home-node-name"
+                    :hops="compact ? heroHopsOf(primaryGroup) : (primaryGroup.now ? hopsOf(primaryGroup) : [primaryGroup.name])"
+                    :groups="groupNames"
+                    fold
+                  />
+                  <span class="home-node-group">{{ primaryGroup.name }}</span>
+                </span>
+                <span v-if="primaryDelay.tone !== 'none'" class="delay home-node-delay mono" :class="primaryDelay.tone">{{ primaryDelay.text }}</span>
+                <Icon name="chevron-right" :size="16" class="home-chevron" />
+              </button>
+              <div v-else-if="snap.mode === 'direct'" class="home-node-note">
+                <span class="list-row-icon" aria-hidden="true"><Icon name="zap" :size="15" /></span>
+                <span class="grow">{{ tr('当前直连出站 · 不经过代理节点') }}</span>
+                <button
+                  type="button"
+                  class="link-btn"
+                  :disabled="modeBusy"
+                  data-testid="home-switch-rule"
+                  @click="store.setMode('rule')"
+                >{{ tr('切回规则模式') }}</button>
+              </div>
+              <p v-else-if="!profile && !snap.custom_profile_active" class="home-node-note">{{ tr('选择一份配置后即可开启代理') }}</p>
+            </template>
 
             <div v-if="snap.connected" class="home-telemetry-live">
               <div class="home-rates" data-testid="rates">
@@ -993,7 +1049,9 @@ onBeforeUnmount(() => {
                 <TrafficChart
                   :up="store.traffic.value.up"
                   :down="store.traffic.value.down"
-                  :height="compact ? 46 : 76"
+                  :height="mobileSoft ? 64 : compact ? 46 : 76"
+                  :scale="mobileSoft ? 'sqrt' : 'linear'"
+                  :samples="mobileSoft ? store.trafficSamples.value : undefined"
                   hide-legend
                 >
                   <!-- History entry sits in the chart header only while traffic history recording is enabled (R4). -->
@@ -1018,7 +1076,7 @@ onBeforeUnmount(() => {
             >
               <span class="home-tool-inner" :data-testid="snap.connected ? 'runtime' : undefined">
                 <span class="home-tool-top">
-                  <span class="home-tool-icon" :class="{ active: snap.connected && snap.connection_total > 0 }" aria-hidden="true">
+                  <span class="home-tool-icon" :class="{ active: snap.connected && snap.connection_total > 0 }" data-tone="cyan" aria-hidden="true">
                     <Icon name="activity" :size="15" />
                   </span>
                   <span v-if="snap.connected" class="home-tool-metric mono" data-testid="runtime-connections">{{ snap.connection_total }}</span>
@@ -1041,7 +1099,7 @@ onBeforeUnmount(() => {
             >
               <span class="home-tool-inner">
                 <span class="home-tool-top">
-                  <span class="home-tool-icon" aria-hidden="true">
+                  <span class="home-tool-icon" data-tone="violet" aria-hidden="true">
                     <Icon name="shield-check" :size="15" />
                   </span>
                   <Icon name="chevron-right" :size="14" class="home-chevron" />
@@ -1084,7 +1142,7 @@ onBeforeUnmount(() => {
             </div>
           </header>
           <p v-if="snap.mode === 'direct' && manualGroups.length" class="home-section-foot">{{ tr('当前为直连模式，新发起的连接不经过代理组') }}</p>
-          <div class="card home-list">
+          <div class="card home-list" :class="{ 'home-group-rail': mobileSoft && manualGroups.length }" data-testid="home-group-list">
             <p v-if="!manualGroups.length" class="home-empty">{{ snap.nodes_notice ? tr(snap.nodes_notice) : tr('这份配置没有可手动选择的代理组') }}</p>
             <div
               v-for="group in manualGroups"
@@ -1101,7 +1159,7 @@ onBeforeUnmount(() => {
               <span class="group-row-text">
                 <span class="group-row-head">
                   <span class="group-row-name" :title="group.name">{{ group.name }}</span>
-                  <span v-if="autoTypeLabel(group)" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
+                  <span v-if="autoTypeLabel(group) && !mobileSoft" class="tag sm" data-testid="home-group-type">{{ autoTypeLabel(group) }}</span>
                   <span
                     v-if="group.fixed"
                     class="tag sm accent"
@@ -1110,10 +1168,18 @@ onBeforeUnmount(() => {
                   >{{ tr('已固定') }}</span>
                 </span>
                 <span class="group-row-now">
-                  <ChainPath :hops="hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
+                  <ChainPath :hops="mobileSoft ? hopsOf(group).slice(-1) : hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
                 </span>
               </span>
-              <span class="group-row-side">
+              <span v-if="mobileSoft" class="group-row-side">
+                <span
+                  v-if="groupDelay(group).tone !== 'none'"
+                  class="delay home-group-delay mono"
+                  :class="groupDelay(group).tone"
+                  data-testid="home-group-delay"
+                >{{ groupDelay(group).text }}</span>
+              </span>
+              <span v-else class="group-row-side">
                 <button
                   type="button"
                   class="icon-btn xs group-pin-btn"

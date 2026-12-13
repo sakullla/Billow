@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createDemoBackend } from '../lib/demo'
+import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
 import { closeTopLayer } from '../lib/ui/focus'
 import type { NodeGroup } from '../lib/types'
@@ -315,5 +316,44 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.shell:not\(\.compact\)\s+\.page\.proxies\s+\.group-now\s+\.chain-box\s*\{[^}]*flex:\s*0 1 auto;[^}]*container-type:\s*normal;/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
     expect(sharedCss).toMatch(/\.node-tag\.chained\s*\{[^}]*background:\s*transparent;/)
+  })
+})
+
+describe('ProxiesView pin to Home (R4)', () => {
+  afterEach(() => applyLocale('zh-CN'))
+
+  for (const compact of [false, true]) {
+    it(`toggles the Home pin from each group header (${compact ? 'phone' : 'desktop'})`, async () => {
+      const { wrapper, store } = await mountProxies(compact)
+      const toggle = vi.spyOn(store, 'toggleHomePinnedGroup')
+      const pin = () => wrapper.get('[data-group-card="流媒体"] .group-head [data-testid="proxies-pin-group-流媒体"]')
+      expect(wrapper.find('[data-testid="proxies-pin-group-节点选择"]').exists()).toBe(true)
+      expect(pin().attributes('aria-pressed')).toBe('false')
+      expect(pin().attributes('aria-label')).toBe('在首页置顶 流媒体')
+
+      await pin().trigger('click')
+      await flushPromises()
+      expect(toggle).toHaveBeenCalledWith('流媒体')
+      expect(store.homePinnedGroups.value).toEqual(['流媒体'])
+      expect(pin().attributes('aria-pressed')).toBe('true')
+      expect(pin().classes()).toContain('active')
+      expect(pin().attributes('aria-label')).toBe('取消在首页置顶 流媒体')
+
+      // External changes (Home, sync) are reflected in the header.
+      store.setHomePinnedGroups([])
+      await flushPromises()
+      expect(pin().attributes('aria-pressed')).toBe('false')
+    })
+  }
+
+  it('labels the pin in English', async () => {
+    applyLocale('en')
+    const { wrapper } = await mountProxies()
+    const pin = wrapper.get('[data-testid="proxies-pin-group-OpenAI"]')
+    expect(pin.attributes('aria-label')).toBe('Pin OpenAI to Home')
+    expect(pin.attributes('title')).toBe('Pin to Home')
+    await pin.trigger('click')
+    await flushPromises()
+    expect(pin.attributes('aria-label')).toBe('Unpin OpenAI from Home')
   })
 })

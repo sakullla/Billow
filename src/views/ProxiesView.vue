@@ -2024,7 +2024,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys, store.isHomeGroupPinned(group.name)]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -2084,6 +2084,20 @@ onBeforeUnmount(() => {
           :data-testid="`unfix-group-${group.name}`"
           @click="store.unfixGroup(group.name)"
         > {{ tr('恢复自动') }} </button>
+        <!-- Pin the group to the top of Home's group list; on phones this is the only pin entry (R4). -->
+        <button
+          v-if="canPickNode(group) && !group.hidden"
+          type="button"
+          class="icon-btn group-pin"
+          :class="{ active: store.isHomeGroupPinned(group.name) }"
+          :aria-pressed="store.isHomeGroupPinned(group.name)"
+          :aria-label="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶 {0}', { 0: group.name }) : tr('在首页置顶 {0}', { 0: group.name })"
+          :title="store.isHomeGroupPinned(group.name) ? tr('取消在首页置顶') : tr('在首页置顶')"
+          :data-testid="`proxies-pin-group-${group.name}`"
+          @click="store.toggleHomePinnedGroup(group.name)"
+        >
+          <Icon name="pin" :size="15" />
+        </button>
         <button
           type="button"
           class="icon-btn group-test"
@@ -3049,6 +3063,7 @@ onBeforeUnmount(() => {
   opacity: 0.4;
 }
 
+.page.proxies .group-pin,
 .page.proxies .group-test,
 .page.proxies .group-chevron {
   display: inline-grid;
@@ -3060,6 +3075,13 @@ onBeforeUnmount(() => {
   color: var(--text-3);
 }
 .page.proxies .group-test:not(:disabled) {
+  color: var(--accent-ink);
+}
+.page.proxies .group-pin {
+  color: var(--text-4);
+}
+.page.proxies .group-pin.active {
+  background: var(--accent-soft);
   color: var(--accent-ink);
 }
 .page.proxies .group-chevron {

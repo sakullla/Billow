@@ -8,7 +8,27 @@ import Icon from './Icon.vue'
  * The window is pre-filled with zeros, so a fresh session draws the samples it
  * has over a flat baseline instead of a "collecting" placeholder (R3).
  * `hideLegend` is for hosts that already label both series (Home's rate column), so the key is not shown twice. */
-const props = defineProps<{ up: number[]; down: number[]; height?: number; hideLegend?: boolean }>()
+const props = withDefaults(
+  defineProps<{
+    up: number[]
+    down: number[]
+    height?: number
+    hideLegend?: boolean
+    /**
+     * `sqrt` lifts small rates so a quiet session still shows readable movement;
+     * it also pads the plot 6px top and bottom and floats the peak label beside
+     * the highest point. `linear` (default) is the original desktop chart.
+     */
+    scale?: 'linear' | 'sqrt'
+    /**
+     * Samples collected since connecting. When set, only the latest
+     * `max(samples, 2)` points are drawn, so the zero pre-fill from before the
+     * session never shows as a flat line along the bottom.
+     */
+    samples?: number
+  }>(),
+  { height: undefined, hideLegend: false, scale: 'linear', samples: undefined },
+)
 
 const W = 600
 const H = computed(() => props.height ?? 140)
@@ -16,8 +36,21 @@ const uid = useId()
 const chartEl = ref<HTMLElement | null>(null)
 const hoverIndex = ref<number | null>(null)
 
+const soft = computed(() => props.scale === 'sqrt')
+/** Vertical padding inside the plot: 6px in the soft (sqrt) chart, the original 5/3 split otherwise. */
+const padTop = computed(() => (soft.value ? 6 : 5))
+const padBottom = computed(() => (soft.value ? 6 : 3))
+
+function windowOf(values: number[]): number[] {
+  if (props.samples == null) return values
+  const keep = Math.min(values.length, Math.max(Math.floor(props.samples), 2))
+  return values.slice(values.length - keep)
+}
+const upVals = computed(() => windowOf(props.up))
+const downVals = computed(() => windowOf(props.down))
+
 /** Highest rate in the window, shown as 峰值; `peak` below is only the rounded axis scale. */
-const highest = computed(() => Math.max(0, ...props.up, ...props.down))
+const highest = computed(() => Math.max(0, ...upVals.value, ...downVals.value))
 
 const peak = computed(() => {
   const max = Math.max(1, highest.value)
@@ -32,14 +65,17 @@ const peak = computed(() => {
   }
 })
 
+/** Plot y for a rate: linear or square-root share of the axis scale, inside the padding. */
+function yOf(value: number): number {
+  const ratio = Math.min(1, Math.max(0, value / peak.value))
+  const share = soft.value ? Math.sqrt(ratio) : ratio
+  return H.value - padBottom.value - share * (H.value - padTop.value - padBottom.value)
+}
+
 function pointsOf(values: number[]): { x: number; y: number }[] {
   if (values.length < 2) return []
   const dx = W / (values.length - 1)
-  const h = H.value - 8
-  return values.map((value, index) => ({
-    x: index * dx,
-    y: H.value - 3 - Math.min(1, Math.max(0, value / peak.value)) * h,
-  }))
+  return values.map((value, index) => ({ x: index * dx, y: yOf(value) }))
 }
 
 /** Monotone cubic Hermite curve: smooth without overshooting zero or peaks. */
@@ -105,24 +141,26 @@ function last(values: number[]): number {
   return values[values.length - 1] ?? 0
 }
 
-const downLine = computed(() => smoothLine(props.down))
-const upLine = computed(() => smoothLine(props.up))
-const downArea = computed(() => area(props.down))
-const upArea = computed(() => area(props.up))
+const downLine = computed(() => smoothLine(downVals.value))
+const upLine = computed(() => smoothLine(upVals.value))
+const downArea = computed(() => area(downVals.value))
+const upArea = computed(() => area(upVals.value))
 
-const sampleCount = computed(() => Math.min(props.down.length, props.up.length))
+const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
+
+/** Soft chart: the peak label floats on the same line as the highest point (px from the top). */
+const peakY = computed(() => (highest.value > 0 ? yOf(highest.value) : null))
 
 const inspected = computed(() => {
   const idx = hoverIndex.value
   const count = sampleCount.value
   if (idx == null || count < 2) return null
   const clamped = Math.min(Math.max(0, idx), count - 1)
-  const downVal = props.down[clamped] ?? 0
-  const upVal = props.up[clamped] ?? 0
+  const downVal = downVals.value[clamped] ?? 0
+  const upVal = upVals.value[clamped] ?? 0
   const ratioX = clamped / (count - 1)
-  const h = H.value - 8
-  const downY = H.value - 3 - Math.min(1, Math.max(0, downVal / peak.value)) * h
-  const upY = H.value - 3 - Math.min(1, Math.max(0, upVal / peak.value)) * h
+  const downY = yOf(downVal)
+  const upY = yOf(upVal)
   const secsAgo = count - 1 - clamped
   return {
     xPct: ratioX * 100,
@@ -192,12 +230,12 @@ onBeforeUnmount(() => {
 
 // The chart is the summary of the last minute, so the accessible name carries the numbers.
 const label = computed(() =>
-  tr('最近一分钟流量，峰值 {0}，当前下载 {1}，上传 {2}', { 0: formatSpeed(highest.value), 1: formatSpeed(last(props.down)), 2: formatSpeed(last(props.up)) }),
+  tr('最近一分钟流量，峰值 {0}，当前下载 {1}，上传 {2}', { 0: formatSpeed(highest.value), 1: formatSpeed(last(downVals.value)), 2: formatSpeed(last(upVals.value)) }),
 )
 </script>
 
 <template>
-  <div class="chart-wrap" :class="{ idle: highest === 0 }">
+  <div class="chart-wrap" :class="{ idle: highest === 0, soft }" :data-scale="scale">
     <!-- One header row: the legend, swapped for the hovered sample's readout, so nothing ever stacks. -->
     <div class="chart-head" :class="{ inspecting: Boolean(inspected) }">
       <div v-if="inspected" class="chart-readout mono" aria-hidden="true" data-testid="chart-tooltip">
@@ -211,7 +249,7 @@ const label = computed(() =>
         <span class="legend-item up"><Icon name="up" :size="12" />{{ tr('上传') }}</span>
       </div>
       <span class="chart-head-end">
-        <span v-if="highest > 0" class="chart-peak" aria-hidden="true" :title="tr('最近一分钟内的最高速率（下载或上传）')" data-testid="chart-peak"> {{ tr('峰值') }} {{ formatSpeed(highest) }}
+        <span v-if="highest > 0 && !soft" class="chart-peak" aria-hidden="true" :title="tr('最近一分钟内的最高速率（下载或上传）')" data-testid="chart-peak"> {{ tr('峰值') }} {{ formatSpeed(highest) }}
         </span>
         <slot name="head-end" />
       </span>
@@ -227,12 +265,12 @@ const label = computed(() =>
       <svg :viewBox="`0 0 ${W} ${H}`" preserveAspectRatio="none" :height="H" role="img" :aria-label="label">
         <defs>
           <linearGradient :id="`${uid}-down`" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-down)" stop-opacity="0.30" />
+            <stop offset="0%" stop-color="var(--data-down)" :stop-opacity="soft ? 0.4 : 0.3" />
             <stop offset="58%" stop-color="var(--data-down)" stop-opacity="0.09" />
             <stop offset="100%" stop-color="var(--data-down)" stop-opacity="0.0" />
           </linearGradient>
           <linearGradient :id="`${uid}-up`" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="var(--data-up)" stop-opacity="0.22" />
+            <stop offset="0%" stop-color="var(--data-up)" :stop-opacity="soft ? 0.32 : 0.22" />
             <stop offset="58%" stop-color="var(--data-up)" stop-opacity="0.06" />
             <stop offset="100%" stop-color="var(--data-up)" stop-opacity="0.0" />
           </linearGradient>
@@ -258,6 +296,14 @@ const label = computed(() =>
         <span class="chart-dot down" :style="{ left: `${inspected.xPct}%`, top: `${inspected.downY}px` }" aria-hidden="true" />
         <span class="chart-dot up" :style="{ left: `${inspected.xPct}%`, top: `${inspected.upY}px` }" aria-hidden="true" />
       </template>
+      <span
+        v-if="soft && peakY != null && !inspected"
+        class="chart-peak chart-peak-float"
+        :style="{ top: `${peakY}px` }"
+        aria-hidden="true"
+        :title="tr('最近一分钟内的最高速率（下载或上传）')"
+        data-testid="chart-peak"
+      >{{ tr('峰值') }} {{ formatSpeed(highest) }}</span>
     </div>
   </div>
 </template>
@@ -301,6 +347,19 @@ const label = computed(() =>
 
 .chart {
   touch-action: pan-y;
+}
+
+.chart-peak-float {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 :global(.compact .chart-readout) {

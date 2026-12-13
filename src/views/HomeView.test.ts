@@ -815,3 +815,149 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(store.page.value).toBe('profiles')
   })
 })
+
+describe('HomeView phone soft layout (R2, R3, R4)', () => {
+  function sevenGroups(store: Awaited<ReturnType<typeof mountHome>>['store']) {
+    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: Array.from({ length: 7 }, (_, index) => ({ ...base, name: `组 ${index + 1}` })),
+    }
+  }
+
+  it('centers the power orb with the node and mode card under it on Android', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    expect(wrapper.find('.page.home').classes()).toContain('home-soft')
+    const hero = wrapper.find('[data-testid="home-hero"]')
+    const power = hero.find('[data-testid="power"]')
+    expect(power.exists()).toBe(true)
+    expect(power.classes()).toContain('off')
+    expect(hero.find('[data-testid="status"]').text()).toBe('未连接')
+
+    // Node pill and mode switch share the soft card in the control center; the telemetry card waits for traffic.
+    const dock = hero.find('[data-testid="control-card"]')
+    expect(dock.find('[data-testid="home-soft-node"] [data-testid="hero-node-pill"]').exists()).toBe(true)
+    expect(dock.find('[data-testid="mode-segmented"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="hero-node-pill"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="home-telemetry"]').exists()).toBe(false)
+
+    // onPrimary is unchanged: one tap connects, and the orb takes the connected tone.
+    await power.trigger('click')
+    await settle(1500)
+    expect(store.connected.value).toBe(true)
+    expect(wrapper.find('[data-testid="power"]').classes()).toContain('on')
+    expect(wrapper.find('[data-testid="runtime-uptime"]').exists()).toBe(true)
+    const telemetry = wrapper.find('[data-testid="home-telemetry"]')
+    expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
+    expect(telemetry.find('[data-testid="hero-node-pill"]').exists()).toBe(false)
+
+    // Quick tools keep their hooks and navigation with colored icon bases.
+    const connTile = wrapper.find('[data-testid="home-tool-connections"]')
+    expect(connTile.find('.home-tool-icon').attributes('data-tone')).toBe('cyan')
+    expect(wrapper.find('[data-testid="home-tool-network-check"] .home-tool-icon').attributes('data-tone')).toBe('violet')
+    await connTile.trigger('click')
+    expect(store.page.value).toBe('connections')
+  })
+
+  it('plots only post-connect samples on a sqrt scale on phones', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    store.traffic.value = {
+      up: [...Array(56).fill(0), 10, 20, 30, 40],
+      down: [...Array(56).fill(0), 100, 200, 300, 400],
+    }
+    store.trafficSamples.value = 4
+    await flushPromises()
+    const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
+    expect(chart.attributes('data-scale')).toBe('sqrt')
+    const d = wrapper.find('[data-testid="traffic-card"] .chart-line.down').attributes('d')!
+    // M start + one curve per gap: 4 samples, not the 60-point window.
+    expect(d.match(/[MC]/g)).toHaveLength(4)
+    expect(wrapper.find('[data-testid="traffic-card"] .chart-peak-float').exists()).toBe(true)
+  })
+
+  it('shows at most three group capsules without pins, type tags, empty delays or the expand row', async () => {
+    const { wrapper, store } = await mountHome({ platform: 'android' }, true)
+    store.setHomePinnedGroups(['组 6'])
+    sevenGroups(store)
+    await flushPromises()
+
+    const card = wrapper.find('[data-testid="groups-card"]')
+    expect(card.find('[data-testid="home-group-list"]').classes()).toContain('home-group-rail')
+    const rows = card.findAll('.group-row')
+    expect(rows).toHaveLength(3)
+    // Pinned groups lead the rail.
+    expect(rows.map((row) => row.attributes('data-group'))).toEqual(['组 6', '组 1', '组 2'])
+    for (const row of rows) {
+      expect(row.find('[data-testid="home-group-now"]').exists()).toBe(true)
+      expect(row.find('.group-pin-btn').exists()).toBe(false)
+      expect(row.find('[data-testid="home-group-type"]').exists()).toBe(false)
+      expect(row.find('.home-chevron').exists()).toBe(false)
+    }
+    // Disconnected: no "—" placeholder delay.
+    expect(card.findAll('[data-testid="home-group-delay"]')).toHaveLength(0)
+    expect(card.text()).not.toContain('—')
+    expect(wrapper.find('[data-testid="home-groups-expand"]').exists()).toBe(false)
+    expect(card.text()).toContain('查看全部')
+
+    // Fixed groups keep their hook; tapping a capsule opens the node picker.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: store.snapshot.value.node_catalog.map((group) =>
+        group.name === '组 1' ? { ...group, fixed: group.now } : group,
+      ),
+    }
+    await flushPromises()
+    expect(card.find('[data-group="组 1"] [data-testid="home-group-fixed"]').exists()).toBe(true)
+
+    await card.find('[data-group="组 2"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="home-node-picker"]')).not.toBeNull()
+
+    // Connected: 测速 stays in the section header; the rail still holds at most three capsules.
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(card.find('[data-testid="home-test-all"]').text()).toContain('测速')
+    expect(card.findAll('.group-row').length).toBeLessThanOrEqual(3)
+    expect(card.findAll('[data-testid="home-group-delay"]').every((delay) => delay.text() !== '—')).toBe(true)
+  })
+
+  it('keeps the desktop Home list, pins and linear chart', async () => {
+    const { wrapper, store } = await mountHome()
+    expect(wrapper.find('.page.home').classes()).not.toContain('home-soft')
+    sevenGroups(store)
+    await flushPromises()
+    expect(wrapper.findAll('[data-testid="groups-card"] .group-row')).toHaveLength(5)
+    expect(wrapper.find('[data-testid="home-group-list"]').classes()).not.toContain('home-group-rail')
+    expect(wrapper.find('[data-testid="pin-group-组 1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="home-groups-expand"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="power"]').trigger('click')
+    await settle(1500)
+    expect(wrapper.find('[data-testid="traffic-card"] .chart-wrap').attributes('data-scale')).toBe('linear')
+    expect(wrapper.find('[data-testid="home-soft-node"]').exists()).toBe(false)
+  })
+
+  it('keeps every mobile-only Home rule in home-mobile-soft.css, scoped to iOS/Android', async () => {
+    const { readFileSync } = await import('node:fs')
+    const css = readFileSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    const selectors = [...css.matchAll(/([^{}@;]+)\{/g)]
+      .map((match) => match[1]!.trim())
+      .filter((selector) => selector && !/^(\d+%|to|from)(,|$)/.test(selector) && !selector.startsWith('@'))
+      .flatMap((selector) => selector.split(/,(?![^(]*\))/).map((part) => part.trim()))
+      .filter((part) => part && !/^(\d+%|to|from)$/.test(part) && !/^(media|keyframes|supports)\b/.test(part))
+    expect(selectors.length).toBeGreaterThan(20)
+    const unscoped = selectors.filter(
+      (selector) => !/^:root:is\(\[data-platform='ios'\], \[data-platform='android'\]\)\S* \.home-soft\b/.test(selector),
+    )
+    expect(unscoped).toEqual([])
+    expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\)\s*\{[^}]*home-action::before\s*\{[^}]*animation:\s*home-orb-breathe/s)
+    expect(css).toMatch(/\.home-power\s*\{[^}]*width:\s*148px;[^}]*height:\s*148px;/s)
+
+    const vue = readFileSync(`${process.cwd()}/src/views/HomeView.vue`, 'utf8')
+    expect(vue).toContain("import '../styles/views/home-mobile-soft.css'")
+    const homeCss = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    expect(homeCss).not.toContain('var(--hero-glow)')
+    expect(homeCss).not.toContain('backdrop-filter')
+  })
+})

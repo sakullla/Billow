@@ -472,7 +472,9 @@ describe('phone layout', () => {
     await flushPromises()
     const head = wrapper.get('[data-group-card="节点选择"] .group-head')
     const buttons = head.findAll('button')
-    expect(buttons).toHaveLength(2)
+    // Toggle, pin to Home, and test.
+    expect(buttons).toHaveLength(3)
+    expect(head.find('[data-testid="proxies-pin-group-节点选择"]').exists()).toBe(true)
     for (const button of buttons) expect(button.findAll('button')).toHaveLength(0)
     expect(head.find('.group-toggle .group-icon').exists()).toBe(true)
     expect(head.find('.group-toggle .group-name strong').exists()).toBe(true)
