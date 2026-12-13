@@ -21,15 +21,15 @@ const props = withDefaults(
      */
     scale?: 'linear' | 'sqrt'
     /**
-     * Samples collected since connecting. When set, only the latest
-     * `max(samples, 2)` points are drawn, so the zero pre-fill from before the
-     * session never shows as a flat line along the bottom.
+     * Samples collected since connecting. When set, the chart keeps its fixed
+     * per-second x axis and only the rightmost `samples` slots carry data; the
+     * slots before the session stay on the (lifted) zero line.
      */
     samples?: number
     /**
-     * Current rates from the live snapshot. While fewer than two samples have been
-     * collected, the window is seeded with these so a fresh session draws a line at
-     * the rate shown beside the chart instead of two zero pre-fill points.
+     * Current rates from the live snapshot. While no sample has been collected,
+     * the newest slot takes these so a fresh session shows a short ramp at the
+     * right edge up to the rate shown beside the chart.
      */
     live?: { up?: number | null; down?: number | null }
   }>(),
@@ -55,15 +55,27 @@ const padBottom = computed(() => (soft.value ? 6 : 3))
 const SOFT_BASELINE = 0.16
 const SOFT_MIN_SCALE = 16 * 1024
 
+/** Samples collected since connecting, capped to the window; null when the host does not track a session. */
+function collectedOf(values: number[]): number | null {
+  if (props.samples == null) return null
+  return Math.min(values.length, Math.max(0, Math.floor(props.samples)))
+}
+
+/**
+ * With `samples` set, the x axis keeps its fixed slots (one per second of the
+ * window) and only the rightmost collected span carries data; earlier slots sit
+ * on the zero line, so two seconds never stretch across the whole minute. With
+ * nothing collected yet, the newest slot takes the live rate, which draws a short
+ * ramp at the right edge up to the rate shown beside the chart.
+ */
 function windowOf(values: number[], live: number | null | undefined): number[] {
-  if (props.samples == null) return values
-  const collected = Math.min(values.length, Math.max(0, Math.floor(props.samples)))
-  const kept = collected > 0 ? values.slice(values.length - collected) : []
-  if (kept.length >= 2) return kept
-  // Fewer than two real samples: seed from the live rate (or the one sample) so the
-  // line sits at the current level, not on the zero pre-fill.
-  const seed = live ?? kept[0] ?? values[values.length - 1] ?? 0
-  return kept.length ? [seed, kept[0]!] : [seed, seed]
+  const collected = collectedOf(values)
+  if (collected == null) return values
+  const slots = Math.max(2, values.length)
+  const padded = values.length >= slots ? values : [...Array<number>(slots - values.length).fill(0), ...values]
+  const out = padded.map((value, index) => (index >= slots - collected ? value : 0))
+  if (collected === 0) out[slots - 1] = Math.max(0, live ?? 0)
+  return out
 }
 const upVals = computed(() => windowOf(props.up, props.live?.up))
 const downVals = computed(() => windowOf(props.down, props.live?.down))
@@ -187,11 +199,32 @@ const upArea = computed(() => area(upVals.value))
 
 const sampleCount = computed(() => Math.min(downVals.value.length, upVals.value.length))
 
+/** First slot holding real (or live-seeded) data; hovering never reads the empty slots before it. */
+const firstDataIndex = computed(() => {
+  const collected = collectedOf(props.down)
+  if (collected == null) return 0
+  return Math.max(0, sampleCount.value - Math.max(1, collected))
+})
+
 /** Soft chart: the peak label floats level with the highest drawn point (px from the top). */
 const peakY = computed(() => {
   if (highest.value <= 0) return null
   const top = Math.max(...sharesOf(downVals.value), ...sharesOf(upVals.value))
   return yOfShare(top)
+})
+/**
+ * Soft chart: horizontal placement of the peak label beside the highest point.
+ * A peak in the right half puts the label to its left, so it never covers the
+ * newest part of the curve; otherwise it sits to the right of the point.
+ */
+const peakSide = computed(() => {
+  const count = sampleCount.value
+  if (highest.value <= 0 || count < 2) return null
+  const shares = [...sharesOf(downVals.value), ...sharesOf(upVals.value)]
+  const top = Math.max(...shares)
+  const index = shares.indexOf(top) % count
+  const pct = (index / (count - 1)) * 100
+  return pct > 50 ? { right: `calc(${(100 - pct).toFixed(2)}% + 8px)` } : { left: `calc(${pct.toFixed(2)}% + 8px)` }
 })
 /** Soft chart: y of the lifted zero line, where the idle note sits. */
 const baselineY = computed(() => yOf(0))
@@ -200,7 +233,7 @@ const inspected = computed(() => {
   const idx = hoverIndex.value
   const count = sampleCount.value
   if (idx == null || count < 2) return null
-  const clamped = Math.min(Math.max(0, idx), count - 1)
+  const clamped = Math.min(Math.max(firstDataIndex.value, idx), count - 1)
   const downVal = downVals.value[clamped] ?? 0
   const upVal = upVals.value[clamped] ?? 0
   const ratioX = clamped / (count - 1)
@@ -344,7 +377,7 @@ const label = computed(() =>
       <span
         v-if="soft && peakY != null && !inspected"
         class="chart-peak chart-peak-float"
-        :style="{ top: `${peakY}px` }"
+        :style="{ top: `${peakY}px`, ...peakSide }"
         aria-hidden="true"
         :title="tr('最近一分钟内的最高速率（下载或上传）')"
         data-testid="chart-peak"
@@ -404,7 +437,6 @@ const label = computed(() =>
 .chart-peak-float,
 .chart-idle-note {
   position: absolute;
-  right: 0;
   transform: translateY(-50%);
   padding: 1px 6px;
   border-radius: 999px;

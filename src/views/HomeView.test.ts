@@ -872,8 +872,11 @@ describe('HomeView phone soft layout (R2, R3, R4)', () => {
     const chart = wrapper.find('[data-testid="traffic-card"] .chart-wrap')
     expect(chart.attributes('data-scale')).toBe('sqrt')
     const d = wrapper.find('[data-testid="traffic-card"] .chart-line.down').attributes('d')!
-    // M start + one curve per gap: 4 samples, not the 60-point window.
-    expect(d.match(/[MC]/g)).toHaveLength(4)
+    // Fixed 60-slot axis; the 4 samples sit at the right edge, the rest on the lifted baseline.
+    const ys = (d.match(/[MC][^MC]*/g) ?? []).map((segment) => Number(segment.trim().split(/[\s,]+/).pop()))
+    expect(ys).toHaveLength(60)
+    expect(new Set(ys.slice(0, 54).map((y) => y.toFixed(1))).size).toBe(1)
+    expect(ys[59]!).toBeLessThan(ys[0]!)
     expect(wrapper.find('[data-testid="traffic-card"] .chart-peak-float').exists()).toBe(true)
   })
 
