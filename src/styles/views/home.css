@@ -446,7 +446,7 @@
 .home-takeover-band {
   gap: 0;
   padding: 0;
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--bg) 42%, var(--surface));
 }
 .home-takeover-hint {
   display: flex;
@@ -758,10 +758,10 @@
 }
 .home-chart {
   min-width: 0;
-  padding: 4px 10px 5px;
+  padding: 5px 10px 6px;
   border-radius: var(--radius-control);
   border: 1px solid var(--card-border-subtle);
-  background: var(--surface-2);
+  background: color-mix(in srgb, var(--bg) 52%, var(--surface));
 }
 .home-chart .chart-wrap {
   gap: 2px;
@@ -1462,6 +1462,20 @@
   color: var(--text-3);
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .home-chart .chart-peak-float,
+  :root:not([data-theme='light']) .home-chart .chart-idle-note {
+    background: color-mix(in srgb, var(--surface-2) 94%, transparent);
+    border-color: var(--border-input);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
+  }
+}
+:root[data-theme='dark'] .home-chart .chart-peak-float,
+:root[data-theme='dark'] .home-chart .chart-idle-note {
+  background: color-mix(in srgb, var(--surface-2) 94%, transparent);
+  border-color: var(--border-input);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.36);
 }
 .chart {
   position: relative;

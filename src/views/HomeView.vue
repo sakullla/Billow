@@ -532,7 +532,10 @@ const proxySubtitle = computed(() => {
 })
 
 const tunSubtitle = computed(() => {
-  if (snap.value.tun) return tr('{0} 栈 · 全局接管', { 0: snap.value.settings.tun.stack.toUpperCase() })
+  if (snap.value.tun) {
+    const stack = snap.value.settings.tun.stack?.trim()
+    return stack ? tr('{0} 栈 · 全局接管', { 0: stack.toUpperCase() }) : tr('虚拟网卡接管全部流量')
+  }
   return tr('虚拟网卡接管全部流量')
 })
 
@@ -1008,7 +1011,7 @@ onBeforeUnmount(() => {
                 <TrafficChart
                   :up="store.traffic.value.up"
                   :down="store.traffic.value.down"
-                  :height="compact ? 52 : 58"
+                  :height="compact ? 56 : 66"
                   scale="sqrt"
                   :samples="store.trafficSamples.value"
                   :live="{ up: snap.upload, down: snap.download }"

@@ -336,6 +336,17 @@ describe('design system & stylesheet guards', () => {
     expect(undefinedRefs, 'all non-fallback CSS custom properties are defined').toEqual([])
   })
 
+  it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {
+    const palettesCss = readFileSync(join(__dirname, 'styles', 'palettes.css'), 'utf8')
+    const settingsCss = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
+    const baseCss = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    expect(palettesCss).not.toMatch(/^\.palette-label\s*\{/m)
+    expect(settingsCss).not.toMatch(/^\.palette-label\s*\{/m)
+    expect(palettesCss).toMatch(/\.palette-chip\s+\.palette-label\s*\{/)
+    expect(settingsCss).toMatch(/\.palette-chip\s+\.palette-label\s*\{/)
+    expect(baseCss).toMatch(/\.palette-option\s+\.palette-label\s*\{[^}]*text-align:\s*left;/s)
+  })
+
   it('keeps tool/ui-shots.mjs covering all desktop/mobile light & dark variants and core screens', () => {
     const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
     for (const variant of [

@@ -3579,12 +3579,19 @@ html.compact[data-keyboard] .modal-foot {
   opacity: 0.55;
   cursor: not-allowed;
 }
-.palette-label {
+.palette-option .palette-label {
+  display: block;
   flex: 1 1 auto;
   min-width: 0;
+  text-align: left;
+  font-size: var(--type-secondary);
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.palette-option.active .palette-label {
+  font-weight: 600;
 }
 .palette-reason,
 .palette-hint {
