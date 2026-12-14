@@ -334,7 +334,7 @@ export function setNativeSystemDark(dark: boolean | null) {
 export function applyPalette(preference: PalettePreference) {
   const root = document.documentElement
   const next = normalizePalette(preference)
-  if (next === 'teal') root.removeAttribute('data-palette')
+  if (next === 'sapphire') root.removeAttribute('data-palette')
   else root.setAttribute('data-palette', next)
 }
 
@@ -440,7 +440,7 @@ export function createStore(backend: Backend) {
     set(state) { nativeSnapshot.value = state },
   })
   const theme = ref<ThemePreference>('system')
-  const palette = ref<PalettePreference>('teal')
+  const palette = ref<PalettePreference>('sapphire')
   /** Stored language preference; the dictionary locale comes from the backend (R42). */
   const language = ref<LanguagePreference>('system')
   const page = ref<PageId>('home')
@@ -2753,7 +2753,7 @@ export function createStore(backend: Backend) {
       return next
     },
     cyclePalette() {
-      const next = PALETTES[(PALETTES.indexOf(palette.value) + 1) % PALETTES.length] ?? 'teal'
+      const next = PALETTES[(PALETTES.indexOf(palette.value) + 1) % PALETTES.length] ?? 'sapphire'
       setPalette(next)
       return next
     },

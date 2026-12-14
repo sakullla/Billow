@@ -105,21 +105,21 @@ export function getPlatformSurfaceBg(platform: unknown, dark: boolean): string {
  * Single source of truth for all 6 Billow palettes across light and dark modes.
  * High-clarity WCAG-compliant accents, 3-stop `brandTile` gradients and the
  * mobile `grad` pair mirror
- * `src/styles/tokens.css` (teal, default), `src/styles/palettes.css` (alternates),
+ * `src/styles/tokens.css` (sapphire, default), `src/styles/palettes.css` (alternates),
  * and `src-tauri/src/lib.rs` `palette_tile_stops()`.
  */
 export const PALETTE_META: Record<PalettePreference, PaletteMeta> = {
-  teal: {
-    id: 'teal',
-    name: '碧潮',
-    light: { ...NEUTRAL_LIGHT, accent: '#0d7468', onAccent: '#ffffff', brandTile: ['#169688', '#0d7468', '#085249'], grad: ['#169688', '#0e6b74'] },
-    dark: { ...NEUTRAL_DARK, accent: '#2dd4bf', onAccent: '#042420', brandTile: ['#2dd4bf', '#139b8e', '#0b6961'], grad: ['#2dd4bf', '#22a7b8'] },
-  },
   sapphire: {
     id: 'sapphire',
     name: '晴空蓝',
     light: { ...NEUTRAL_LIGHT, accent: '#1d5fd6', onAccent: '#ffffff', brandTile: ['#3b7ef0', '#1d5fd6', '#1344a0'], grad: ['#3b7ef0', '#1d5fd6'] },
     dark: { ...NEUTRAL_DARK, accent: '#58a6ff', onAccent: '#061b36', brandTile: ['#58a6ff', '#2678e0', '#1350a8'], grad: ['#58a6ff', '#388bfd'] },
+  },
+  teal: {
+    id: 'teal',
+    name: '碧潮',
+    light: { ...NEUTRAL_LIGHT, accent: '#0d7468', onAccent: '#ffffff', brandTile: ['#169688', '#0d7468', '#085249'], grad: ['#169688', '#0e6b74'] },
+    dark: { ...NEUTRAL_DARK, accent: '#2dd4bf', onAccent: '#042420', brandTile: ['#2dd4bf', '#139b8e', '#0b6961'], grad: ['#2dd4bf', '#22a7b8'] },
   },
   indigo: {
     id: 'indigo',

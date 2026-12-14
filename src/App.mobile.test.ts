@@ -829,14 +829,14 @@ describe('phone layout', () => {
     const iconLink = () => document.head.querySelector<HTMLLinkElement>('link[rel="icon"]')
     expect(iconLink()).not.toBeNull()
     expect(iconLink()?.getAttribute('type')).toBe('image/svg+xml')
-    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('teal', false))
-
-    store.setPalette('sapphire')
-    await flushPromises()
     expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('sapphire', false))
+
+    store.setPalette('teal')
+    await flushPromises()
+    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('teal', false))
 
     store.setTheme('dark')
     await flushPromises()
-    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('sapphire', true))
+    expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('teal', true))
   })
 })

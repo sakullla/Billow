@@ -1,58 +1,58 @@
 /* ═══════════════════════════════════════════════════════════════════════════
    Billow Color Palettes
-   Default palette ("teal" / 碧潮) and all neutral surfaces live in
+   Default palette ("sapphire" / 晴空蓝) and all neutral surfaces live in
    tokens.css. Palettes only override accent/tint tokens (accent, its hover/
    ink/soft variants, on-accent, brand tile, telemetry series) in light and
    dark modes, plus the unified ambient gradient pair (--grad-a/--grad-b).
    Accent and gradient values are mirrored in src/lib/palettes.ts.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-/* ───────────── 1. Sapphire / 晴空蓝 ───────────── */
-:root[data-palette='sapphire'] {
-  --accent: #1d5fd6;
-  --accent-hover: #174eb3;
-  --accent-ink: #174eb3;
-  --accent-soft: rgba(29, 95, 214, 0.10);
+/* ───────────── 1. Teal / 碧潮 ───────────── */
+:root[data-palette='teal'] {
+  --accent: #0d7468;
+  --accent-hover: #0a5e54;
+  --accent-ink: #0a5e54;
+  --accent-soft: rgba(13, 116, 104, 0.10);
   --on-accent: #ffffff;
 
-  --brand-tile: linear-gradient(145deg, #3b7ef0 0%, #1d5fd6 54%, #1344a0 100%);
-  --grad-a: #3b7ef0;
-  --grad-b: #1d5fd6;
+  --brand-tile: linear-gradient(145deg, #169688 0%, #0d7468 54%, #085249 100%);
+  --grad-a: #169688;
+  --grad-b: #0e6b74;
 
-  --data-down: #1d5fd6;
-  --data-up: #0d7468;
+  --data-down: #0d7468;
+  --data-up: #c2781a;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light'])[data-palette='sapphire'] {
-    --accent: #58a6ff;
-    --accent-hover: #79bbff;
-    --accent-ink: #79bbff;
-    --accent-soft: rgba(88, 166, 255, 0.15);
-    --on-accent: #061b36;
+  :root:not([data-theme='light'])[data-palette='teal'] {
+    --accent: #2dd4bf;
+    --accent-hover: #5eead4;
+    --accent-ink: #5eead4;
+    --accent-soft: rgba(45, 212, 191, 0.15);
+    --on-accent: #042420;
 
-    --brand-tile: linear-gradient(145deg, #58a6ff 0%, #2678e0 54%, #1350a8 100%);
-    --grad-a: #58a6ff;
-    --grad-b: #388bfd;
+    --brand-tile: linear-gradient(145deg, #2dd4bf 0%, #139b8e 54%, #0b6961 100%);
+    --grad-a: #2dd4bf;
+    --grad-b: #22a7b8;
 
-    --data-down: #58a6ff;
-    --data-up: #2dd4bf;
+    --data-down: #2dd4bf;
+    --data-up: #f0a846;
   }
 }
 
-:root[data-theme='dark'][data-palette='sapphire'] {
-  --accent: #58a6ff;
-  --accent-hover: #79bbff;
-  --accent-ink: #79bbff;
-  --accent-soft: rgba(88, 166, 255, 0.15);
-  --on-accent: #061b36;
+:root[data-theme='dark'][data-palette='teal'] {
+  --accent: #2dd4bf;
+  --accent-hover: #5eead4;
+  --accent-ink: #5eead4;
+  --accent-soft: rgba(45, 212, 191, 0.15);
+  --on-accent: #042420;
 
-  --brand-tile: linear-gradient(145deg, #58a6ff 0%, #2678e0 54%, #1350a8 100%);
-  --grad-a: #58a6ff;
-  --grad-b: #388bfd;
+  --brand-tile: linear-gradient(145deg, #2dd4bf 0%, #139b8e 54%, #0b6961 100%);
+  --grad-a: #2dd4bf;
+  --grad-b: #22a7b8;
 
-  --data-down: #58a6ff;
-  --data-up: #2dd4bf;
+  --data-down: #2dd4bf;
+  --data-up: #f0a846;
 }
 
 /* ───────────── 2. Indigo / 星夜靛 ───────────── */

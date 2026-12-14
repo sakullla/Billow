@@ -65,11 +65,11 @@
   --text-4: rgba(59, 61, 66, 0.42);
   --muted: var(--text-3);
 
-  /* ── Accent (default palette: teal / 碧潮; overridden by palettes.css) ── */
-  --accent: #0d7468;
-  --accent-hover: #0a5e54;
-  --accent-ink: #0a5e54;
-  --accent-soft: rgba(13, 116, 104, 0.10);
+  /* ── Accent (default palette: sapphire / 晴空蓝; overridden by palettes.css) ── */
+  --accent: #1d5fd6;
+  --accent-hover: #174eb3;
+  --accent-ink: #174eb3;
+  --accent-soft: rgba(29, 95, 214, 0.10);
   --accent-tint: color-mix(in srgb, var(--accent) 7%, transparent);
   --accent-border: color-mix(in srgb, var(--accent) 24%, transparent);
   --accent-ring: color-mix(in srgb, var(--accent) 44%, transparent);
@@ -77,9 +77,9 @@
   --primary-fill: var(--accent);
   --primary-gradient: linear-gradient(180deg, color-mix(in srgb, #ffffff 8%, var(--accent)) 0%, var(--accent) 100%);
   --primary-shadow: 0 4px 12px -6px color-mix(in srgb, var(--accent) 48%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --brand-tile: linear-gradient(145deg, #169688 0%, #0d7468 54%, #085249 100%);
-  --grad-a: #169688;
-  --grad-b: #0e6b74;
+  --brand-tile: linear-gradient(145deg, #3b7ef0 0%, #1d5fd6 54%, #1344a0 100%);
+  --grad-a: #3b7ef0;
+  --grad-b: #1d5fd6;
   --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26), 0 3px 10px -4px rgba(22, 23, 26, 0.22);
   --hero-glow: none;
   --hero-wash: none;
@@ -126,8 +126,8 @@
   --toast-error-icon: #ffffff;
 
   /* ── Telemetry Series ── */
-  --data-down: #0d7468;
-  --data-up: #c2781a;
+  --data-down: #1d5fd6;
+  --data-up: #0d7468;
   --up: var(--data-up);
   --down: var(--data-down);
 
@@ -259,17 +259,17 @@
     --text-3: #9598a1;
     --text-4: rgba(200, 201, 206, 0.36);
 
-    --accent: #2dd4bf;
-    --accent-hover: #5eead4;
-    --accent-ink: #5eead4;
-    --accent-soft: rgba(45, 212, 191, 0.15);
+    --accent: #58a6ff;
+    --accent-hover: #79bbff;
+    --accent-ink: #79bbff;
+    --accent-soft: rgba(88, 166, 255, 0.15);
     --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
     --accent-border: color-mix(in srgb, var(--accent) 32%, transparent);
-    --on-accent: #042420;
+    --on-accent: #061b36;
     --primary-shadow: 0 6px 18px -8px color-mix(in srgb, var(--accent) 48%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-    --brand-tile: linear-gradient(145deg, #2dd4bf 0%, #139b8e 54%, #0b6961 100%);
-    --grad-a: #2dd4bf;
-    --grad-b: #22a7b8;
+    --brand-tile: linear-gradient(145deg, #58a6ff 0%, #2678e0 54%, #1350a8 100%);
+    --grad-a: #58a6ff;
+    --grad-b: #388bfd;
     --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.06);
     --hero-glow: none;
     --hero-wash: none;
@@ -306,8 +306,8 @@
     --toast-error-border: rgba(252, 165, 165, 0.28);
     --toast-error-icon: #ffd4d6;
 
-    --data-down: #2dd4bf;
-    --data-up: #f0a846;
+    --data-down: #58a6ff;
+    --data-up: #2dd4bf;
 
     --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.44);
     --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.64);
@@ -360,17 +360,17 @@
   --text-3: #9598a1;
   --text-4: rgba(200, 201, 206, 0.36);
 
-  --accent: #2dd4bf;
-  --accent-hover: #5eead4;
-  --accent-ink: #5eead4;
-  --accent-soft: rgba(45, 212, 191, 0.15);
+  --accent: #58a6ff;
+  --accent-hover: #79bbff;
+  --accent-ink: #79bbff;
+  --accent-soft: rgba(88, 166, 255, 0.15);
   --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
   --accent-border: color-mix(in srgb, var(--accent) 32%, transparent);
-  --on-accent: #042420;
+  --on-accent: #061b36;
   --primary-shadow: 0 6px 18px -8px color-mix(in srgb, var(--accent) 48%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.22);
-  --brand-tile: linear-gradient(145deg, #2dd4bf 0%, #139b8e 54%, #0b6961 100%);
-  --grad-a: #2dd4bf;
-  --grad-b: #22a7b8;
+  --brand-tile: linear-gradient(145deg, #58a6ff 0%, #2678e0 54%, #1350a8 100%);
+  --grad-a: #58a6ff;
+  --grad-b: #388bfd;
   --brand-tile-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --hero-glow: none;
   --hero-wash: none;
@@ -407,8 +407,8 @@
   --toast-error-border: rgba(252, 165, 165, 0.28);
   --toast-error-icon: #ffd4d6;
 
-  --data-down: #2dd4bf;
-  --data-up: #f0a846;
+  --data-down: #58a6ff;
+  --data-up: #2dd4bf;
 
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.44);
   --shadow-md: 0 12px 30px -8px rgba(0, 0, 0, 0.64);

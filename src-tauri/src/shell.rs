@@ -142,7 +142,7 @@ fn default_theme() -> String {
 }
 
 fn default_palette() -> String {
-    "teal".to_string()
+    "sapphire".to_string()
 }
 
 fn default_language() -> String {
@@ -355,13 +355,13 @@ pub fn resolve_theme(value: &str) -> &'static str {
 
 pub fn resolve_palette(value: &str) -> &'static str {
     match value {
-        "teal" => "teal",
         "sapphire" => "sapphire",
+        "teal" => "teal",
         "indigo" => "indigo",
         "terracotta" => "terracotta",
         "berry" => "berry",
         "graphite" => "graphite",
-        _ => "teal",
+        _ => "sapphire",
     }
 }
 
@@ -788,19 +788,19 @@ mod tests {
     }
 
     #[test]
-    fn resolve_palette_accepts_known_palettes_and_falls_back_to_teal() {
-        for known in ["teal", "sapphire", "indigo", "terracotta", "berry", "graphite"] {
+    fn resolve_palette_accepts_known_palettes_and_falls_back_to_sapphire() {
+        for known in ["sapphire", "teal", "indigo", "terracotta", "berry", "graphite"] {
             assert_eq!(resolve_palette(known), known);
         }
-        assert_eq!(resolve_palette(""), "teal");
-        assert_eq!(resolve_palette("neon"), "teal");
+        assert_eq!(resolve_palette(""), "sapphire");
+        assert_eq!(resolve_palette("neon"), "sapphire");
 
-        // Older backups without `palette` default cleanly to `teal`.
+        // Older backups without `palette` default cleanly to `sapphire`.
         let legacy: ShellBackup = serde_json::from_str(r#"{"theme":"dark"}"#).unwrap();
-        assert_eq!(legacy.palette, "teal");
-        assert_eq!(legacy.apply(&ShellState::default()).palette, "teal");
+        assert_eq!(legacy.palette, "sapphire");
+        assert_eq!(legacy.apply(&ShellState::default()).palette, "sapphire");
 
-        // Known palettes survive export/import; unknown values fall back to `teal`.
+        // Known palettes survive export/import; unknown values fall back to `sapphire`.
         let state = ShellState {
             palette: "indigo".to_string(),
             ..ShellState::default()
@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(restored.palette, "indigo");
 
         let invalid: ShellBackup = serde_json::from_str(r#"{"palette":"rainbow"}"#).unwrap();
-        assert_eq!(invalid.apply(&state).palette, "teal");
+        assert_eq!(invalid.apply(&state).palette, "sapphire");
     }
 
     #[test]

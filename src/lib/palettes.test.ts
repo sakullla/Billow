@@ -99,11 +99,11 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    // Default teal gradient stays within a harmonious seafoam → deep-teal family.
-    expect(PALETTE_META.teal.light.grad).toEqual(['#169688', '#0e6b74'])
+    // Default sapphire gradient stays within a harmonious cobalt-blue family.
+    expect(PALETTE_META.sapphire.light.grad).toEqual(['#3b7ef0', '#1d5fd6'])
     expect(getPaletteMeta('indigo')).toBe(PALETTE_META.indigo)
-    expect(getPaletteMeta('unknown')).toBe(PALETTE_META.teal)
-    expect(getPaletteMeta(null)).toBe(PALETTE_META.teal)
+    expect(getPaletteMeta('unknown')).toBe(PALETTE_META.sapphire)
+    expect(getPaletteMeta(null)).toBe(PALETTE_META.sapphire)
   })
 
   it('satisfies contrast and surface luminance hierarchy constraints across all 12 light/dark combinations', () => {
@@ -147,17 +147,17 @@ describe('palette metadata single source of truth', () => {
     }
   })
 
-  it('stays strictly synchronized with tokens.css (neutral + teal) and palettes.css (accents only)', () => {
+  it('stays strictly synchronized with tokens.css (neutral + sapphire) and palettes.css (accents only)', () => {
     const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8')
     const palettesCss = readFileSync(resolve(process.cwd(), 'src/styles/palettes.css'), 'utf8')
 
-    // Default palette (teal) and neutral surfaces live in tokens.css
-    assertTokensMatchMeta(extractBlockTokens(tokensCss, ':root'), PALETTE_META.teal.light, 'teal.light')
-    assertTokensMatchMeta(extractBlockTokens(tokensCss, ":root:not([data-theme='light'])"), PALETTE_META.teal.dark, 'teal.dark (media)')
-    assertTokensMatchMeta(extractBlockTokens(tokensCss, ":root[data-theme='dark']"), PALETTE_META.teal.dark, 'teal.dark (explicit)')
+    // Default palette (sapphire) and neutral surfaces live in tokens.css
+    assertTokensMatchMeta(extractBlockTokens(tokensCss, ':root'), PALETTE_META.sapphire.light, 'sapphire.light')
+    assertTokensMatchMeta(extractBlockTokens(tokensCss, ":root:not([data-theme='light'])"), PALETTE_META.sapphire.dark, 'sapphire.dark (media)')
+    assertTokensMatchMeta(extractBlockTokens(tokensCss, ":root[data-theme='dark']"), PALETTE_META.sapphire.dark, 'sapphire.dark (explicit)')
 
     // Alternate 5 palettes only override accent/tint tokens in palettes.css
-    const alternatePalettes: Exclude<PalettePreference, 'teal'>[] = ['sapphire', 'indigo', 'terracotta', 'berry', 'graphite']
+    const alternatePalettes: Exclude<PalettePreference, 'sapphire'>[] = ['teal', 'indigo', 'terracotta', 'berry', 'graphite']
     const assertAccentOnly = (tokens: Record<string, string>, meta: PaletteToneMeta, label: string) => {
       expect(tokens['--accent'], `${label} --accent`).toBe(meta.accent.toLowerCase())
       expect(tokens['--on-accent'], `${label} --on-accent`).toBe(meta.onAccent.toLowerCase())
@@ -314,9 +314,9 @@ describe('palette metadata single source of truth', () => {
 
     // All 6 palettes' --accent-ink meets WCAG AA on composited --accent-soft and directly over --surface/--bg in light & dark.
     for (const id of PALETTES) {
-      const lightPalette = id === 'teal' ? light : { ...light, ...extractBlockTokens(palettesCss, `:root[data-palette='${id}']`) }
+      const lightPalette = id === 'sapphire' ? light : { ...light, ...extractBlockTokens(palettesCss, `:root[data-palette='${id}']`) }
       const darkPalette =
-        id === 'teal' ? dark : { ...dark, ...extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`) }
+        id === 'sapphire' ? dark : { ...dark, ...extractBlockTokens(palettesCss, `:root[data-theme='dark'][data-palette='${id}']`) }
       for (const [modeLabel, toneTokens] of [
         ['light', lightPalette],
         ['dark', darkPalette],
@@ -348,7 +348,7 @@ describe('palette metadata single source of truth', () => {
         `tokens.css ${platform} dark media vs explicit`,
       ).toEqual(extractBlockTokens(tokensCss, `:root[data-theme='dark'][data-platform='${platform}']`))
     }
-    for (const id of ['sapphire', 'indigo', 'terracotta', 'berry', 'graphite'] as const) {
+    for (const id of ['teal', 'indigo', 'terracotta', 'berry', 'graphite'] as const) {
       expect(
         extractBlockTokens(palettesCss, `:root:not([data-theme='light'])[data-palette='${id}']`),
         `palettes.css ${id} dark media vs explicit`,
@@ -396,9 +396,9 @@ describe('palette metadata single source of truth', () => {
       }
       expect(seen.size, `${mode} distinct favicons across 6 palettes`).toBe(PALETTES.length)
     }
-    // Light and dark favicons differ for the same palette; unknown falls back to teal.
-    expect(paletteFaviconDataUrl('teal', false)).not.toBe(paletteFaviconDataUrl('teal', true))
-    expect(paletteFaviconDataUrl('unknown', false)).toBe(paletteFaviconDataUrl('teal', false))
+    // Light and dark favicons differ for the same palette; unknown falls back to sapphire.
+    expect(paletteFaviconDataUrl('sapphire', false)).not.toBe(paletteFaviconDataUrl('sapphire', true))
+    expect(paletteFaviconDataUrl('unknown', false)).toBe(paletteFaviconDataUrl('sapphire', false))
   })
 
   it('defines synchronized per-OS native surfaces in tokens.css and abolishes --hero-glow washes', () => {
@@ -474,7 +474,7 @@ describe('palette metadata single source of truth', () => {
     }
 
     for (const id of PALETTES) {
-      const rustKey = id === 'teal' ? '_' : `"${id}"`
+      const rustKey = id === 'sapphire' ? '_' : `"${id}"`
       for (const dark of [false, true]) {
         const stops = PALETTE_META[id][dark ? 'dark' : 'light'].brandTile
         const expectedArray = `[${stops.map(hexToRgbTuple).join(', ')}]`

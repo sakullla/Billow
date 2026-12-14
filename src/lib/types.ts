@@ -1,11 +1,11 @@
 export type Mode = 'rule' | 'global' | 'direct'
 export type ThemePreference = 'system' | 'light' | 'dark'
-export type PalettePreference = 'teal' | 'sapphire' | 'indigo' | 'terracotta' | 'berry' | 'graphite'
-export const PALETTES: readonly PalettePreference[] = ['teal', 'sapphire', 'indigo', 'terracotta', 'berry', 'graphite']
+export type PalettePreference = 'sapphire' | 'teal' | 'indigo' | 'terracotta' | 'berry' | 'graphite'
+export const PALETTES: readonly PalettePreference[] = ['sapphire', 'teal', 'indigo', 'terracotta', 'berry', 'graphite']
 export function normalizePalette(value: unknown): PalettePreference {
   return typeof value === 'string' && (PALETTES as readonly string[]).includes(value)
     ? (value as PalettePreference)
-    : 'teal'
+    : 'sapphire'
 }
 /** Interface language: Simplified Chinese and English only (R42, R46). */
 export type Locale = 'zh-CN' | 'en'

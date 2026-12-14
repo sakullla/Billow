@@ -205,7 +205,7 @@ describe('settings page', () => {
     expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
   })
 
-  it('switches color palettes immediately, persists them across restarts, and resets to default teal', async () => {
+  it('switches color palettes immediately, persists them across restarts, and resets to default sapphire', async () => {
     const { wrapper, backend } = await mountApp()
     storeOf(wrapper).openSettings('appearance')
     storeOf(wrapper).go('settings')
@@ -214,8 +214,8 @@ describe('settings page', () => {
     const picker = wrapper.find('[data-testid="palette-picker"]')
     expect(picker.exists()).toBe(true)
     expect(picker.findAll('.palette-chip').map((chip) => chip.attributes('data-value'))).toEqual([
-      'teal',
       'sapphire',
+      'teal',
       'indigo',
       'terracotta',
       'berry',
@@ -237,11 +237,11 @@ describe('settings page', () => {
     await settle(50)
     expect(document.documentElement.getAttribute('data-palette')).toBe('indigo')
 
-    // Cycling palettes via store helper advances through the list and back to default teal
+    // Cycling palettes via store helper advances through the list and back to default sapphire
     const store = storeOf(restarted)
     expect(store.cyclePalette()).toBe('terracotta')
     expect(document.documentElement.getAttribute('data-palette')).toBe('terracotta')
-    store.setPalette('teal')
+    store.setPalette('sapphire')
     expect(document.documentElement.getAttribute('data-palette')).toBeNull()
   })
 
