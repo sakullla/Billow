@@ -1008,7 +1008,7 @@ onBeforeUnmount(() => {
                 <TrafficChart
                   :up="store.traffic.value.up"
                   :down="store.traffic.value.down"
-                  :height="compact ? 64 : 82"
+                  :height="compact ? 52 : 58"
                   scale="sqrt"
                   :samples="store.trafficSamples.value"
                   :live="{ up: snap.upload, down: snap.download }"

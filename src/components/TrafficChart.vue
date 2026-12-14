@@ -404,7 +404,7 @@ const label = computed(() =>
 .chart-head {
   flex-wrap: nowrap;
   gap: 10px;
-  height: 20px;
+  height: 18px;
   min-width: 0;
   overflow: hidden;
 }
@@ -460,8 +460,8 @@ const label = computed(() =>
   padding: 2px 7px;
   border: 1px solid var(--card-border-subtle);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  box-shadow: 0 1px 4px -1px rgba(16, 24, 48, 0.08);
+  background: color-mix(in srgb, var(--surface) 95%, transparent);
+  box-shadow: 0 1px 3px rgba(22, 23, 26, 0.07);
   color: var(--text-3);
   font-size: 10.5px;
   font-weight: 560;

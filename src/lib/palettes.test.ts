@@ -99,8 +99,8 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    // Default teal gradient runs cyan → violet.
-    expect(PALETTE_META.teal.light.grad).toEqual(['#22c1d6', '#8b7cf6'])
+    // Default teal gradient stays within a harmonious seafoam → deep-teal family.
+    expect(PALETTE_META.teal.light.grad).toEqual(['#169688', '#0e6b74'])
     expect(getPaletteMeta('indigo')).toBe(PALETTE_META.indigo)
     expect(getPaletteMeta('unknown')).toBe(PALETTE_META.teal)
     expect(getPaletteMeta(null)).toBe(PALETTE_META.teal)
@@ -412,16 +412,16 @@ describe('palette metadata single source of truth', () => {
     }
 
     // Platform surface helper resolves exact OS light/dark backgrounds and falls back safely.
-    expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2f7')
+    expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2ef')
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
+    expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2ef')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f3f5fa')
-    expect(getPlatformSurfaceBg('macos', true)).toBe('#0b0e14')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f3f5fa')
-    expect(getPlatformSurfaceBg('windows', true)).toBe('#0b0e14')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f3f5fa')
-    expect(getPlatformSurfaceBg('linux', true)).toBe('#0b0e14')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f5f5f3')
+    expect(getPlatformSurfaceBg('macos', true)).toBe('#0f1012')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f5f5f3')
+    expect(getPlatformSurfaceBg('windows', true)).toBe('#0f1012')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f5f5f3')
+    expect(getPlatformSurfaceBg('linux', true)).toBe('#0f1012')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
 

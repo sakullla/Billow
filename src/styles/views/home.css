@@ -9,7 +9,7 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 
 .page.home {
-  gap: var(--space-4);
+  gap: var(--space-3);
 }
 .compact .page.home {
   gap: var(--space-3);
@@ -21,15 +21,15 @@
   align-items: center;
   gap: 6px;
   max-width: 224px;
-  height: 32px;
-  padding: 0 12px;
+  height: 31px;
+  padding: 0 11px;
   border: 1px solid var(--card-border);
   border-radius: var(--radius-pill);
-  background: var(--card-bg);
+  background: var(--surface);
   box-shadow: var(--card-shadow), var(--card-highlight);
   color: var(--text-2);
   font: inherit;
-  font-size: var(--type-secondary);
+  font-size: var(--type-footnote);
   font-weight: 540;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
@@ -113,6 +113,7 @@
 /* ───────────── 1. Unified Focal Control Center ───────────── */
 .home-control-center {
   position: relative;
+  background: var(--surface);
   transition:
     border-color var(--dur-base) var(--ease),
     box-shadow var(--dur-base) var(--ease);
@@ -121,55 +122,57 @@
   border-color: var(--accent-border);
   box-shadow:
     var(--card-shadow),
-    var(--card-highlight),
-    0 0 0 1px color-mix(in srgb, var(--accent) 12%, transparent);
+    var(--card-highlight);
 }
 .home-control-center.bare {
-  border-color: color-mix(in srgb, var(--fair) 44%, var(--card-border));
+  border-color: color-mix(in srgb, var(--fair) 42%, var(--card-border));
 }
 
 .home-hero-band {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 18px 18px 16px;
+  gap: 8px;
+  padding: 15px 18px 14px;
   isolation: isolate;
 }
 .compact .home-hero-band {
   gap: 8px;
-  padding: 15px 15px 13px;
+  padding: 14px 15px 13px;
 }
 
-/* State-driven ambient glow layer (restrained, high-contrast across all 6 palettes) */
+/* Crisp state-driven subtle top wash (curves cleanly around all radii, zero neon haze on warm screens) */
 .home-hero-band::before {
   content: '';
   position: absolute;
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background: radial-gradient(
-    86% 120% at 0% 0%,
-    color-mix(in srgb, var(--text-3) 6%, transparent) 0%,
-    transparent 68%
-  );
+  background: transparent;
   transition: opacity var(--dur-slow) var(--ease);
 }
 .home-control-center.on:not(.bare) .home-hero-band::before {
-  background:
-    radial-gradient(76% 130% at 0% 0%, color-mix(in srgb, var(--grad-a) 16%, transparent) 0%, transparent 66%),
-    radial-gradient(68% 120% at 100% 0%, color-mix(in srgb, var(--grad-b) 13%, transparent) 0%, transparent 68%);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 6.5%, transparent) 0%,
+    color-mix(in srgb, var(--accent) 1.5%, transparent) 48%,
+    transparent 100%
+  );
 }
 .home-control-center.pending .home-hero-band::before {
-  background:
-    radial-gradient(80% 130% at 8% 0%, color-mix(in srgb, var(--grad-a) 15%, transparent) 0%, transparent 68%),
-    radial-gradient(70% 110% at 96% 0%, color-mix(in srgb, var(--fair) 13%, transparent) 0%, transparent 68%);
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--fair) 7%, transparent) 0%,
+    color-mix(in srgb, var(--fair) 1.5%, transparent) 48%,
+    transparent 100%
+  );
 }
 .home-control-center.bare .home-hero-band::before {
-  background: radial-gradient(
-    86% 125% at 0% 0%,
-    color-mix(in srgb, var(--fair) 16%, transparent) 0%,
-    transparent 70%
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--fair) 8%, transparent) 0%,
+    color-mix(in srgb, var(--fair) 2%, transparent) 48%,
+    transparent 100%
   );
 }
 
@@ -186,25 +189,25 @@
 .home-status-head {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 .home-status-word {
   margin: 0;
-  font-size: 22px;
-  font-weight: 740;
-  letter-spacing: -0.026em;
-  line-height: 1.18;
+  font-size: 20px;
+  font-weight: 720;
+  letter-spacing: -0.024em;
+  line-height: 1.2;
   color: var(--text);
 }
 .compact .home-status-word {
-  font-size: 21px;
+  font-size: 20px;
 }
 .home-status-line {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   color: var(--text-3);
   font-size: var(--type-footnote);
   font-variant-numeric: tabular-nums;
@@ -215,19 +218,19 @@
 }
 .home-status-dot {
   flex: none;
-  width: 9px;
-  height: 9px;
+  width: 8.5px;
+  height: 8.5px;
   border-radius: 50%;
   background: var(--text-4);
   transition: background var(--dur-base) var(--ease), box-shadow var(--dur-base) var(--ease);
 }
 .home-control-center.on:not(.bare) .home-status-dot {
   background: var(--good);
-  box-shadow: 0 0 0 3.5px var(--good-soft);
+  box-shadow: 0 0 0 3px var(--good-soft);
 }
 .home-control-center.pending .home-status-dot {
   background: var(--fair);
-  box-shadow: 0 0 0 3.5px var(--fair-soft);
+  box-shadow: 0 0 0 3px var(--fair-soft);
 }
 .home-status-alert {
   flex: none;
@@ -241,18 +244,18 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  min-width: 108px;
+  gap: 7px;
+  min-width: 102px;
   min-height: var(--touch-min);
   height: var(--touch-min);
-  padding: 0 18px;
+  padding: 0 17px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--accent) 42%, transparent);
   background: var(--primary-gradient);
   color: var(--on-accent);
   font: inherit;
   font-size: var(--type-secondary);
-  font-weight: 660;
+  font-weight: 640;
   letter-spacing: -0.01em;
   white-space: nowrap;
   cursor: pointer;
@@ -267,7 +270,7 @@
     filter var(--dur-fast) var(--ease);
 }
 .compact .home-power {
-  min-width: 100px;
+  min-width: 98px;
   min-height: var(--touch-min);
   height: var(--touch-min);
   padding: 0 16px;
@@ -287,13 +290,13 @@
   line-height: 1.1;
 }
 .home-power.off:hover:not(:disabled) {
-  filter: brightness(1.05);
+  filter: brightness(1.04);
   box-shadow:
-    0 10px 24px -10px color-mix(in srgb, var(--accent) 66%, transparent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    0 8px 20px -8px color-mix(in srgb, var(--accent) 56%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26);
 }
 .home-power.on {
-  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
+  background: var(--surface);
   border-color: var(--border-input);
   color: var(--text);
   box-shadow: var(--shadow-sm), var(--card-highlight);
@@ -368,7 +371,7 @@
   gap: 8px;
 }
 
-/* Docked Controls inside Control Center (crisp inset hairlines) */
+/* Docked Controls inside Control Center (flush architectural bands, zero nested card clutter) */
 .home-controls-dock {
   display: flex;
   flex-direction: column;
@@ -385,62 +388,113 @@
 }
 
 .home-mode-band {
-  gap: 6px;
-  padding: 12px 16px 11px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 18px;
 }
-.compact .home-mode-band {
-  gap: 5px;
-  padding: 10px 15px 10px;
+.home-mode-seg {
+  flex: 0 1 312px;
+  min-width: 236px;
 }
 .home-mode-hint {
-  margin: 0 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  text-align: right;
   color: var(--text-3);
   font-size: var(--type-caption);
   line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 600px) {
+  .home-mode-band {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 10px 15px;
+  }
+  .home-mode-seg {
+    flex: none;
+    min-width: 0;
+  }
+  .home-mode-hint {
+    text-align: left;
+    margin: 0 2px;
+    white-space: normal;
+  }
+}
+.compact .home-mode-band {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 10px 15px;
+}
+.compact .home-mode-seg {
+  flex: none;
+  min-width: 0;
+}
+.compact .home-mode-hint {
+  text-align: left;
+  margin: 0 2px;
+  white-space: normal;
 }
 
 .home-takeover-band {
-  gap: 6px;
-  padding: 10px 12px 12px;
-  background: color-mix(in srgb, var(--surface-2) 48%, transparent);
+  gap: 0;
+  padding: 0;
+  background: var(--surface-2);
 }
 .home-takeover-hint {
   display: flex;
   align-items: center;
   gap: 5px;
-  margin: 0 4px 2px;
+  margin: 0;
+  padding: 8px 18px 0;
   font-size: var(--type-caption);
   font-weight: 580;
 }
 .home-takeover-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+}
+@media (max-width: 480px) {
+  .home-takeover-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .home-takeover-cell {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 2px;
   min-width: 0;
-  padding: 9px 11px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--card-border-subtle);
-  background: color-mix(in srgb, var(--surface) 78%, transparent);
-  box-shadow: var(--card-highlight);
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   cursor: pointer;
   transition:
-    background var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease),
-    box-shadow var(--dur-fast) var(--ease);
+    background var(--dur-fast) var(--ease);
+}
+.home-takeover-cell + .home-takeover-cell {
+  border-left: 1px solid var(--separator);
+}
+@media (max-width: 480px) {
+  .home-takeover-cell + .home-takeover-cell {
+    border-left: 0;
+    border-top: 1px solid var(--separator);
+  }
 }
 .home-takeover-cell:hover {
-  border-color: var(--border-input);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm), var(--card-highlight);
+  background: color-mix(in srgb, var(--surface) 64%, transparent);
 }
 .home-takeover-cell.active {
-  border-color: var(--accent-border);
-  background: color-mix(in srgb, var(--accent-soft) 50%, var(--surface));
+  background: var(--surface);
 }
 .home-takeover-cell.busy {
   cursor: progress;
@@ -448,7 +502,7 @@
 .home-takeover-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
 }
 .home-takeover-icon {
@@ -457,10 +511,10 @@
   flex: none;
   width: 26px;
   height: 26px;
-  border-radius: var(--radius-sm);
+  border-radius: 7px;
   border: 1px solid var(--card-border-subtle);
-  background: var(--surface-2);
-  color: var(--text-2);
+  background: var(--surface);
+  color: var(--text-3);
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
@@ -486,6 +540,7 @@
   display: block;
   width: 100%;
   min-width: 0;
+  padding-left: 35px;
   overflow: hidden;
   color: var(--text-3);
   font-size: var(--type-caption);
@@ -501,16 +556,19 @@
 }
 
 /* ───────────── 2. Unified Node & Live Telemetry Card ───────────── */
+.home-telemetry {
+  background: var(--surface);
+}
 .home-node {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 12px;
+  gap: 11px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  min-height: 60px;
-  padding: 11px 14px 11px 15px;
+  min-height: 54px;
+  padding: 10px 14px 10px 16px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -522,7 +580,7 @@
   transition: background var(--dur-fast) var(--ease);
 }
 .compact .home-node {
-  min-height: 56px;
+  min-height: 54px;
   padding: 10px 13px 10px 14px;
 }
 .home-node:hover {
@@ -536,28 +594,28 @@
   display: grid;
   flex: none;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
   color: var(--accent-ink);
 }
 .compact .home-node-badge {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
 }
 .home-node-badge.flag {
   border-color: var(--card-border-subtle);
-  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface-2));
-  font-size: 20px;
+  background: var(--surface-2);
+  font-size: 19px;
   line-height: 1;
 }
 .home-node-text {
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
   overflow: hidden;
 }
@@ -566,7 +624,7 @@
   min-width: 0;
   max-width: 100%;
   font-size: var(--type-body);
-  font-weight: 640;
+  font-weight: 620;
   line-height: 1.28;
 }
 .home-node-name .chain-exit {
@@ -583,11 +641,11 @@
 }
 .home-node-delay {
   flex: none;
-  height: 24px;
+  height: 23px;
   padding: 0 8px;
   border-radius: var(--radius-pill);
   font-size: var(--type-caption);
-  font-weight: 640;
+  font-weight: 620;
   font-variant-numeric: tabular-nums;
 }
 .home-node-note {
@@ -597,7 +655,7 @@
   align-items: center;
   gap: 8px 10px;
   margin: 0;
-  padding: 12px 15px;
+  padding: 11px 16px;
   color: var(--text-2);
   font-size: var(--type-footnote);
 }
@@ -617,19 +675,19 @@
   color: var(--text-4);
 }
 
-/* Integrated Live Throughput & Smooth TrafficChart Band inside Telemetry Card */
+/* Integrated Live Throughput & Recessed Precision TrafficChart Well */
 .home-telemetry-live {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  padding: 12px 16px 13px;
+  gap: 8px;
+  padding: 11px 16px 12px;
 }
 .home-telemetry > * + .home-telemetry-live {
   border-top: 1px solid var(--separator);
 }
 .compact .home-telemetry-live {
   gap: 7px;
-  padding: 10px 14px 12px;
+  padding: 10px 14px 11px;
 }
 .home-rates {
   display: grid;
@@ -642,10 +700,10 @@
   column-gap: 8px;
   row-gap: 1px;
   min-width: 0;
-  padding: 2px 10px 2px 0;
+  padding: 1px 10px 1px 0;
 }
 .home-rate + .home-rate {
-  padding: 2px 0 2px 14px;
+  padding: 1px 0 1px 14px;
   border-left: 1px solid var(--separator);
 }
 .home-rate .rate-label {
@@ -653,11 +711,11 @@
   place-items: center;
   width: 22px;
   height: 22px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--data-down) 12%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--data-down) 11%, transparent);
 }
 .home-rate.up .rate-label {
-  background: color-mix(in srgb, var(--data-up) 12%, transparent);
+  background: color-mix(in srgb, var(--data-up) 11%, transparent);
 }
 .home-rate-icon {
   flex: none;
@@ -672,15 +730,15 @@
 }
 .home-rate-value {
   overflow: hidden;
-  font-size: 22px;
-  font-weight: 720;
-  letter-spacing: -0.025em;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.024em;
   line-height: 1.16;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .compact .home-rate-value {
-  font-size: 20px;
+  font-size: 19px;
 }
 .home-rate-value small {
   margin-left: 3px;
@@ -700,6 +758,13 @@
 }
 .home-chart {
   min-width: 0;
+  padding: 4px 10px 5px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--card-border-subtle);
+  background: var(--surface-2);
+}
+.home-chart .chart-wrap {
+  gap: 2px;
 }
 
 /* ───────────── 3. Compact 2-Item Quick Action Strip ───────────── */
@@ -713,7 +778,8 @@
   gap: var(--space-2);
 }
 .home-tool-tile {
-  padding: 12px 14px;
+  padding: 11px 14px;
+  background: var(--surface);
   text-align: left;
   font: inherit;
   color: var(--text);
@@ -726,7 +792,7 @@
     transform var(--dur-fast) var(--ease);
 }
 .compact .home-tool-tile {
-  padding: 11px 12px;
+  padding: 10px 12px;
 }
 .home-tool-tile:hover {
   background: var(--surface);
@@ -743,7 +809,7 @@
 .home-tool-inner {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   width: 100%;
   min-width: 0;
 }
@@ -752,16 +818,16 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 3px;
   min-width: 0;
 }
 .home-tool-icon {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   border: 1px solid var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--text-2);
@@ -1282,9 +1348,7 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background:
-    radial-gradient(64% 64% at 50% 0%, color-mix(in srgb, var(--grad-a) 14%, transparent) 0%, transparent 72%),
-    radial-gradient(56% 52% at 80% 10%, color-mix(in srgb, var(--grad-b) 10%, transparent) 0%, transparent 72%);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, transparent) 0%, transparent 56%);
 }
 .home-welcome.over {
   border-color: var(--accent);
