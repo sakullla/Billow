@@ -137,6 +137,11 @@ describe('palette metadata single source of truth', () => {
             .map((pair) => parseInt(pair, 16))
           const spread = Math.max(...rgb) - Math.min(...rgb)
           expect(spread, `${id}.${mode}.${surfaceKey} RGB cast spread`).toBeLessThanOrEqual(14)
+          if (mode === 'light') {
+            expect(rgb[2]!, `${id}.light.${surfaceKey} avoids warm-yellow cast`).toBeGreaterThanOrEqual(
+              Math.max(rgb[0]!, rgb[1]!),
+            )
+          }
           expect(tone[surfaceKey], `${id}.${mode} shares neutral ${surfaceKey}`).toBe(neutral[surfaceKey])
         }
         expect(contrastRatio(tone.accent, tone.onAccent), `${id}.${mode} accent/onAccent`).toBeGreaterThanOrEqual(4.5)
@@ -412,15 +417,15 @@ describe('palette metadata single source of truth', () => {
     }
 
     // Platform surface helper resolves exact OS light/dark backgrounds and falls back safely.
-    expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2ef')
+    expect(getPlatformSurfaceBg('ios', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2ef')
+    expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f5f5f3')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f5f6f8')
     expect(getPlatformSurfaceBg('macos', true)).toBe('#0f1012')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f5f5f3')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f5f6f8')
     expect(getPlatformSurfaceBg('windows', true)).toBe('#0f1012')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f5f5f3')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f5f6f8')
     expect(getPlatformSurfaceBg('linux', true)).toBe('#0f1012')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)

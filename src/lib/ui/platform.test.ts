@@ -145,8 +145,8 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('ios')
-    expect(themeMeta.getAttribute('content')).toBe('#f2f2ef')
-    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: false, background: '#f2f2ef' }))
+    expect(themeMeta.getAttribute('content')).toBe('#f2f2f7')
+    expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'theme', dark: false, background: '#f2f2f7' }))
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()
@@ -162,7 +162,7 @@ describe('App.vue data-platform & platform-aware system bar sync', () => {
     await flushPromises()
 
     expect(document.documentElement.getAttribute('data-platform')).toBe('android')
-    expect(themeMeta.getAttribute('content')).toBe('#f2f2ef')
+    expect(themeMeta.getAttribute('content')).toBe('#f2f2f7')
 
     await (wrapper.vm as unknown as { store: { setTheme: (t: 'dark') => Promise<void> } }).store.setTheme('dark')
     await flushPromises()

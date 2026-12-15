@@ -46,8 +46,8 @@ export interface PlatformSurfaceTone {
  * and ambient gradient hues.
  */
 export const NEUTRAL_LIGHT = {
-  bg: '#f5f5f3',
-  chrome: '#ecece9',
+  bg: '#f5f6f8',
+  chrome: '#edeff3',
   surface: '#ffffff',
   text: '#16171a',
 } as const
@@ -67,7 +67,7 @@ export const NEUTRAL_DARK = {
  */
 export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone; dark: PlatformSurfaceTone }> = {
   ios: {
-    light: { ...NEUTRAL_LIGHT, bg: '#f2f2ef' },
+    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7' },
     dark: { ...NEUTRAL_DARK, bg: '#000000' },
   },
   macos: {
@@ -75,7 +75,7 @@ export const PLATFORM_SURFACES: Record<UiPlatform, { light: PlatformSurfaceTone;
     dark: { ...NEUTRAL_DARK },
   },
   android: {
-    light: { ...NEUTRAL_LIGHT, bg: '#f2f2ef' },
+    light: { ...NEUTRAL_LIGHT, bg: '#f2f2f7' },
     dark: { ...NEUTRAL_DARK, bg: '#000000' },
   },
   windows: {

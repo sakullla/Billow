@@ -10,21 +10,21 @@
   color-scheme: light;
 
   /* ── Unified Flagship Neutral Surfaces (mirrored in NEUTRAL_LIGHT) ── */
-  --bg: #f5f5f3;
-  --chrome: #ecece9;
+  --bg: #f5f6f8;
+  --chrome: #edeff3;
   --surface: #ffffff;
-  --surface-2: #f7f7f5;
-  --sunken: #e7e7e3;
+  --surface-2: #f6f7f9;
+  --sunken: #e6e8ed;
   --surface-solid: var(--surface);
   --surface-glass: rgba(255, 255, 255, 0.96);
   --overlay-glass: rgba(255, 255, 255, 0.97);
-  --sidebar-glass: rgba(236, 236, 233, 0.90);
+  --sidebar-glass: rgba(237, 239, 243, 0.90);
   --card-bg: var(--surface-glass);
   --overlay-surface: var(--overlay-glass);
   --sidebar-bg: var(--sidebar-glass);
   --surface-tint: color-mix(in srgb, var(--surface) 92%, var(--bg));
   --ambient-canvas:
-    linear-gradient(180deg, #f8f8f6 0%, #f5f5f3 38%, #f2f2ef 100%);
+    linear-gradient(180deg, #f7f8fa 0%, #f5f6f8 46%, #f2f4f7 100%);
   --hover: rgba(22, 23, 26, 0.045);
   --separator: rgba(22, 23, 26, 0.08);
   --border: rgba(22, 23, 26, 0.09);
@@ -36,8 +36,8 @@
   --card-shadow: 0 1px 3px rgba(22, 23, 26, 0.045), 0 4px 14px -6px rgba(22, 23, 26, 0.055);
 
   /* ── Frosted Bars & Floating Dock ── */
-  --glass-translucent: rgba(245, 245, 243, 0.88);
-  --glass-solid: rgba(245, 245, 243, 0.98);
+  --glass-translucent: rgba(245, 246, 248, 0.88);
+  --glass-solid: rgba(245, 246, 248, 0.98);
   --glass: var(--glass-translucent);
   --glass-border: rgba(22, 23, 26, 0.085);
   --glass-blur: saturate(150%) blur(18px);
@@ -435,10 +435,10 @@
 
 /* ───────────── iOS ───────────── */
 :root[data-platform='ios'] {
-  --bg: #f2f2ef;
-  --chrome: #ecece9;
+  --bg: #f2f2f7;
+  --chrome: #edeff3;
   --surface: #ffffff;
-  --surface-2: #f7f7f5;
+  --surface-2: #f6f7f9;
   --text: #16171a;
   --text-3: #5a5d66;
   --radius-control: 12px;
@@ -468,10 +468,10 @@
 
 /* ───────────── Android ───────────── */
 :root[data-platform='android'] {
-  --bg: #f2f2ef;
-  --chrome: #ecece9;
+  --bg: #f2f2f7;
+  --chrome: #edeff3;
   --surface: #ffffff;
-  --surface-2: #f7f7f5;
+  --surface-2: #f6f7f9;
   --text: #16171a;
   --text-3: #5a5d66;
   --radius-control: 12px;
@@ -501,10 +501,10 @@
 
 /* ───────────── macOS ───────────── */
 :root[data-platform='macos'] {
-  --bg: #f5f5f3;
-  --chrome: #ecece9;
+  --bg: #f5f6f8;
+  --chrome: #edeff3;
   --surface: #ffffff;
-  --surface-2: #f7f7f5;
+  --surface-2: #f6f7f9;
   --text: #16171a;
   --text-3: #5a5d66;
   --radius-control: 10px;
@@ -534,10 +534,10 @@
 
 /* ───────────── Windows ───────────── */
 :root[data-platform='windows'] {
-  --bg: #f5f5f3;
-  --chrome: #ecece9;
+  --bg: #f5f6f8;
+  --chrome: #edeff3;
   --surface: #ffffff;
-  --surface-2: #f7f7f5;
+  --surface-2: #f6f7f9;
   --text: #16171a;
   --text-3: #5a5d66;
   --radius-control: 10px;
@@ -567,10 +567,10 @@
 
 /* ───────────── Linux ───────────── */
 :root[data-platform='linux'] {
-  --bg: #f5f5f3;
-  --chrome: #ecece9;
+  --bg: #f5f6f8;
+  --chrome: #edeff3;
   --surface: #ffffff;
-  --surface-2: #f7f7f5;
+  --surface-2: #f6f7f9;
   --text: #16171a;
   --text-3: #5a5d66;
   --radius-control: 10px;
