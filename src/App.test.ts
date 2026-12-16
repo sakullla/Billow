@@ -343,6 +343,12 @@ describe('App', () => {
     expect(paletteOption('action:toggle-sidebar')).not.toBeNull()
     expect(paletteOption('setting:tun')).toBeNull()
     expect(paletteOption('action:toggle-system-proxy')).toBeNull()
+    expect(paletteOption('setting:process-mode')).toBeNull()
+    // The extension sandbox cannot attribute flows to apps.
+    storeOf(wrapper).openSettings('dns')
+    await flushPromises()
+    expect(wrapper.find('[data-setting="sniffer"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="process-mode-select"]').exists()).toBe(false)
   })
 
   it('says in the hero whether traffic is taken over, not only that the kernel runs', async () => {

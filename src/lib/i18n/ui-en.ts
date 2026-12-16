@@ -2987,7 +2987,7 @@ export const UI_EN: Record<string, string> = {
   '只清除应用与域名数据，流量历史保留。确定清除？': 'Only the app and domain data is cleared; the traffic history stays. Clear it?',
   '在首页显示今日用量': 'Show today\'s usage on Home',
   '开启流量洞察后产生的连接会按应用和域名汇总': 'Connections made after turning on traffic insights are summed up by app and domain',
-  '无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 无法获取进程信息': 'Connections without a known process count as “Unknown app”: Mihomo depends on the find-process-mode setting, and iOS cannot read process info',
+  '无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息': 'Connections without a known process count as “Unknown app”: Mihomo depends on the find-process-mode setting, and iOS and the macOS VPN extension cannot read process info',
   '清除洞察数据': 'Clear insight data',
   '今天还没有记录到流量': 'No traffic recorded today yet',
   '今日用量': 'Today\'s usage',

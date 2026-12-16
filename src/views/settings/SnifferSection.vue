@@ -23,7 +23,10 @@ const settings = computed(() => store.snapshot.value.settings)
 const config = computed(() => store.snapshot.value.config_values)
 const busy = computed(() => Boolean(store.busy.settings))
 const overridden = tr('已覆盖')
-const desktopOnly = computed(() => !store.isAndroid.value && !store.isIos.value)
+// The iOS and macOS Packet Tunnel sandboxes cannot see which app owns a flow.
+const processMatching = computed(
+  () => !store.isAndroid.value && !store.isIos.value && !store.snapshot.value.packet_tunnel,
+)
 
 // ── Process matching (desktop).
 const PROCESS_MODES = computed(() => [
@@ -105,7 +108,7 @@ async function saveSniff() {
 </script>
 
 <template>
-  <SettingsSection :title="desktopOnly ? tr('嗅探与进程') : tr('域名嗅探')" data-testid="sniffer-settings">
+  <SettingsSection :title="processMatching ? tr('嗅探与进程') : tr('域名嗅探')" data-testid="sniffer-settings">
     <SettingsRow
       :title="tr('域名嗅探')"
       :description="tr('从 HTTP / TLS / QUIC 流量中识别域名，让按域名分流在 IP 直连时也生效')"
@@ -127,7 +130,7 @@ async function saveSniff() {
       @open="openSniff"
     />
     <SettingsRow
-      v-if="desktopOnly"
+      v-if="processMatching"
       :title="tr('进程匹配')"
       :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
       :badge="settings.find_process_mode ? overridden : undefined"

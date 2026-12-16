@@ -27,7 +27,7 @@ pub const MAX_DOMAINS: usize = 300;
 /// Bucket for everything past the per-day Top-K; the UI translates it.
 pub const OTHER: &str = "*other*";
 /// Connections whose process the kernel could not name (Mihomo depends on
-/// `find-process-mode`; iOS never reports one). The UI translates it.
+/// `find-process-mode`; iOS and the macOS Packet Tunnel never report one). The UI translates it.
 pub const UNKNOWN_APP: &str = "*unknown*";
 
 const VERSION: u32 = 1;

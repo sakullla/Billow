@@ -335,7 +335,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'sniff ports force-domain skip-domain override-destination',
     requires: { setting: 'sniffer', hint: () => tr('请先开启「域名嗅探」') },
   },
-  { id: 'process-mode', tab: 'dns', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktop },
+  { id: 'process-mode', tab: 'dns', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktopTakeover },
   { id: 'subscription-ua', tab: 'nodes', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
   {
     id: 'insecure-node-marks',

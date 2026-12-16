@@ -5,7 +5,7 @@ use std::ffi::{c_void, CStr, OsStr};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -119,6 +119,18 @@ fn owner_pid(
     Some(pid)
 }
 
+/// The App Sandbox of the Packet Tunnel extension denies listing processes
+/// and reading their descriptors, so no flow could ever be attributed there.
+/// Probe once instead of scanning, and logging a denial, per connection.
+pub(super) fn available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let mut pids = [0 as libc::pid_t; 16];
+        let size = std::mem::size_of_val(&pids) as libc::c_int;
+        unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) > 0 }
+    })
+}
+
 pub(super) fn find(
     network: NetworkKind,
     source: SocketAddr,
@@ -199,6 +211,11 @@ fn is_local_address(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream, UdpSocket};
+
+    #[test]
+    fn lookup_is_available_outside_the_app_sandbox() {
+        assert!(available());
+    }
 
     #[test]
     fn wildcard_udp_socket_does_not_claim_a_lan_clients_connection() {

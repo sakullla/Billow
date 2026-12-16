@@ -6033,7 +6033,9 @@ impl ProfileBook {
         };
         let supports_process_lookup = match self.platform {
             ClientPlatform::Desktop => cfg!(any(windows, target_os = "macos")),
-            ClientPlatform::Android | ClientPlatform::MacPacketTunnel => true,
+            // The sandboxed macOS Packet Tunnel extension cannot list other
+            // processes, so defaulting to `always` would only add a futile scan.
+            ClientPlatform::Android => true,
             _ => false,
         };
         if engine != Engine::Rust {
@@ -18782,7 +18784,11 @@ proxy-groups:
                     let yaml = book.stage_tun(engine, &yaml, false, None, "profile-test").unwrap();
                     let value: Value = serde_yaml::from_str(&yaml).unwrap();
                     let default = engine == Engine::Rust
-                        && (platform != ClientPlatform::Desktop || cfg!(any(windows, target_os = "macos")));
+                        && match platform {
+                            ClientPlatform::Android => true,
+                            ClientPlatform::Desktop => cfg!(any(windows, target_os = "macos")),
+                            _ => false,
+                        };
                     assert_eq!(
                         value["find-process-mode"].as_str(),
                         mode.or(default.then_some("always"))

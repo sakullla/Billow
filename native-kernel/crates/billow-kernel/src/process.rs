@@ -82,8 +82,10 @@ impl OwnerObservation {
 pub(crate) fn available() -> bool {
     #[cfg(target_os = "android")]
     { return android::address().is_some(); }
-    #[cfg(not(target_os = "android"))]
-    { cfg!(any(windows, target_os = "linux", target_os = "macos")) }
+    #[cfg(target_os = "macos")]
+    { return macos::available(); }
+    #[cfg(not(any(target_os = "android", target_os = "macos")))]
+    { cfg!(any(windows, target_os = "linux")) }
 }
 
 pub(crate) async fn find(network: Option<NetworkKind>, ip: Option<IpAddr>, port: u16, peer: Option<SocketAddr>) -> Option<Owner> {

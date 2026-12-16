@@ -31,7 +31,7 @@ const DESKTOP_ONLY = ['shortcuts', 'autostart', 'silent-start', 'close-to-tray',
 const HIDDEN_BEFORE_REIA: Record<string, string[]> = {
   android: [...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY],
   ios: ['kernel-channel', 'kernel-update', ...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY],
-  macPacketTunnel: DESKTOP_TAKEOVER_ONLY,
+  macPacketTunnel: [...DESKTOP_TAKEOVER_ONLY, 'process-mode'],
   mac: ['kill-switch-vpn', 'kernel-gc', 'uwp', 'win-service', 'tun-linux-auth'],
   windows: ['kill-switch-vpn', 'autostart', 'silent-start', 'tray-speed', 'tun-linux-auth'],
   linuxRust: ['kill-switch-vpn', 'kernel-channel', 'kernel-update', 'tray-speed', 'uwp', 'win-service'],

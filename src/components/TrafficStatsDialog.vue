@@ -567,7 +567,7 @@ onBeforeUnmount(() => {
 
           <p v-if="hasUnknownApp" class="muted small traffic-insight-note" data-testid="traffic-unknown-app-note">
             <Icon name="info" :size="13" />
-            <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 无法获取进程信息') }}</span>
+            <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
           </p>
 
           <table class="traffic-table small" :aria-rowcount="rows.length + 1">
