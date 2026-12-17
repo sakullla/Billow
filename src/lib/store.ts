@@ -5,6 +5,15 @@ import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
 import {
+  serviceFailure,
+  serviceFailureText,
+  serviceProgress,
+  serviceReady,
+  type ServiceAction,
+  type ServiceFailure,
+  type ServiceStage,
+} from './serviceRepair'
+import {
   FAVORITE_NODES_MIGRATED_KEY,
   HOME_PINNED_GROUPS_MIGRATED_KEY,
   collectFailedNodeNames,
@@ -226,6 +235,7 @@ export interface NodeTestResult {
 export interface ProfileUpdateState {
   state: 'updating' | 'success' | 'failure'
   reason: string | null
+  attemptedMs?: number
 }
 
 /** Completed/total/failed counts for the sequential update-all run (R27, R29). */
@@ -471,6 +481,12 @@ export function createStore(backend: Backend) {
   const customNodeDelays = ref<Record<string, CustomNodeDelayResult>>({})
   /** Windows optional background service status (R4). */
   const winService = ref<WinServiceStatus | null>(null)
+  const winServiceStage = ref<ServiceStage | null>(null)
+  const winServiceFailure = ref<(ServiceFailure & { action: ServiceAction }) | null>(null)
+  const winServiceHistory = ref<string[]>([])
+  let serviceToast: number | undefined
+  let serviceRequest = 0
+  let servicePoll: ReturnType<typeof setTimeout> | undefined
   /** Cross-platform Wi-Fi / SSID scene automation status (R5). */
   const wifiScene = ref<WifiSceneStatus>(defaultWifiSceneStatus())
   /** WebDAV bidirectional automatic cloud sync & conflict status (R6). */
@@ -1422,6 +1438,13 @@ export function createStore(backend: Backend) {
     }
     next.config_values = reuseEqual(snapshot.value.config_values, next.config_values)
     const previousProfiles = snapshot.value.profiles
+    for (const profile of next.profiles) {
+      const attempt = profileUpdates[profile.id]
+      if (attempt?.state === 'failure' && attempt.attemptedMs != null
+        && !profile.failure && profile.last_success_ms != null && profile.last_success_ms > attempt.attemptedMs) {
+        delete profileUpdates[profile.id]
+      }
+    }
     if (previousProfiles.length !== next.profiles.length ||
       previousProfiles.some((profile, index) => profile.id !== next.profiles[index]?.id)) {
       const ids = new Set(next.profiles.map((profile) => profile.id))
@@ -1799,15 +1822,11 @@ export function createStore(backend: Backend) {
       thrownError = error instanceof Error ? error.message : String(error)
       lastRunError.value = thrownError
     }
-    let reason: string | null = null
-    if (!result) {
-      reason = thrownError ?? tr('订阅没有更新')
-    } else {
-      const profile = result.profiles.find((item) => item.id === id)
-      reason = profile ? profile.failure : tr('没有这份配置')
-    }
+    const profile = result?.profiles.find((item) => item.id === id)
+    const reason = !result ? thrownError ?? tr('订阅没有更新') : profile ? profile.failure : tr('没有这份配置')
+    const attemptedMs = profile?.updated_ms ?? Date.now()
     if (reason) {
-      profileUpdates[id] = { state: 'failure', reason }
+      profileUpdates[id] = { state: 'failure', reason, attemptedMs }
       if (!quiet) {
         toast(reason, 'error', {
           label: tr('重试'),
@@ -1819,7 +1838,7 @@ export function createStore(backend: Backend) {
       if (!quiet && backend.live) void backend.syncTray()
       return false
     }
-    profileUpdates[id] = { state: 'success', reason: null }
+    profileUpdates[id] = { state: 'success', reason: null, attemptedMs }
     if (!quiet) toast(tr('订阅已更新'), 'success')
     if (!quiet && backend.live) void backend.syncTray()
     return true
@@ -2075,11 +2094,7 @@ export function createStore(backend: Backend) {
     void backend.appInfo().then((value) => {
       if (isCurrent(session)) {
         app.value = value
-        if (value.platform === 'windows') {
-          void backend.winServiceStatus().then((status) => {
-            if (isCurrent(session)) winService.value = status
-          }).catch(console.error)
-        }
+        if (value.platform === 'windows') void refreshWinServiceStatus()
         if (value.platform === 'ios') {
           void backend.iosSelected().then((selected) => {
             if (isCurrent(session) && !connecting.value) iosSelected.value = selected
@@ -2249,6 +2264,7 @@ export function createStore(backend: Backend) {
     appUpdate.stop()
     releaseTrafficStats()
     stopped = true
+    clearTimeout(servicePoll)
     pollAgain = false
     generation += 1
     starting = null
@@ -2596,6 +2612,83 @@ export function createStore(backend: Backend) {
     return ok
   }
 
+  async function refreshWinServiceStatus() {
+    if (busy.winService) return
+    const session = generation
+    const request = ++serviceRequest
+    try {
+      const status = await backend.winServiceStatus()
+      if (isCurrent(session) && request === serviceRequest) winService.value = status
+      return status
+    } catch {
+      return undefined
+    }
+  }
+
+  async function changeWinService(action: ServiceAction) {
+    if (busy.winService || stopped) return
+    busy.winService = true
+    const session = generation
+    const request = ++serviceRequest
+    const previous = winService.value
+    if (serviceToast != null) dismissToast(serviceToast)
+    winServiceFailure.value = null
+    winServiceStage.value = 'Authorize'
+    lastRunError.value = null
+    const operations = {
+      install: () => backend.installWinService(),
+      repair: () => backend.repairWinService(),
+      restart: () => backend.restartWinService(),
+      uninstall: () => backend.uninstallWinService(),
+    }
+    const success = {
+      install: tr('后台服务已安装并启动'),
+      repair: tr('后台服务已修复'),
+      restart: tr('后台服务已重启'),
+      uninstall: tr('后台服务已卸载'),
+    }
+    const active = () => isCurrent(session) && request === serviceRequest && !!busy.winService
+    const poll = async () => {
+      const status = await backend.winServiceStatus().catch(() => null)
+      if (!active()) return
+      const stage = serviceProgress(status?.detail ?? null)
+      if (stage) winServiceStage.value = stage
+      servicePoll = setTimeout(poll, 150)
+    }
+    servicePoll = setTimeout(poll, 150)
+    try {
+      const status = await operations[action]()
+      if (!active()) return
+      if (action === 'uninstall' ? status.state !== 'not_installed' : !serviceReady(status, previous)) {
+        throw new Error(status.detail ?? '')
+      }
+      winService.value = status
+      toast(success[action], 'success', { dedupe: false })
+      serviceToast = toastId
+      return status
+    } catch (error) {
+      if (!active()) return
+      const failure = serviceFailure(error)
+      const actual = await backend.winServiceStatus().catch(() => null)
+      if (!active()) return
+      winService.value = actual
+      winServiceFailure.value = { ...failure, action }
+      const message = serviceFailureText(failure)
+      lastRunError.value = message
+      toast(message, failure.stage === 'Authorize' && failure.code === 1223 ? 'info' : 'error', { dedupe: false })
+      serviceToast = toastId
+      const edition = actual?.service_name === 'BillowRustKernelService' ? 'Rust'
+        : actual?.service_name === 'BillowKernelService' ? 'Mihomo' : 'Windows'
+      const record = [new Date().toISOString(), edition, action, actual?.state ?? 'unknown', message].join(' · ')
+      winServiceHistory.value = [record, ...winServiceHistory.value.slice(0, 4)]
+      return undefined
+    } finally {
+      clearTimeout(servicePoll)
+      winServiceStage.value = null
+      delete busy.winService
+    }
+  }
+
   function setMode(mode: Mode) {
     if (isIos.value) haptic('selection')
     return act('mode', () => backend.setMode(mode), undefined, {
@@ -2672,6 +2765,9 @@ export function createStore(backend: Backend) {
     visualRules,
     visualRuleWarnings,
     winService,
+    winServiceStage,
+    winServiceFailure,
+    winServiceHistory,
     wifiScene,
     syncStatus,
     openSettings,
@@ -2852,88 +2948,11 @@ export function createStore(backend: Backend) {
     clearSnapshots: (scope?: string | null) => backend.clearSnapshots(scope ?? null),
 
     /** Windows optional background service mode (R4). */
-    async refreshWinServiceStatus(): Promise<WinServiceStatus | undefined> {
-      try {
-        const status = await backend.winServiceStatus()
-        winService.value = status
-        return status
-      } catch (error) {
-        console.error(error)
-        return undefined
-      }
-    },
-    async installWinService(): Promise<WinServiceStatus | undefined> {
-      if (busy.winService) return undefined
-      busy.winService = true
-      lastRunError.value = null
-      try {
-        const status = await backend.installWinService()
-        winService.value = status
-        toast(tr('后台服务已安装并启动'), 'success')
-        return status
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        lastRunError.value = message
-        toast(message, 'error')
-        return undefined
-      } finally {
-        delete busy.winService
-      }
-    },
-    async repairWinService(): Promise<WinServiceStatus | undefined> {
-      if (busy.winService) return undefined
-      busy.winService = true
-      lastRunError.value = null
-      try {
-        const status = await backend.repairWinService()
-        winService.value = status
-        toast(tr('后台服务已修复'), 'success')
-        return status
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        lastRunError.value = message
-        toast(message, 'error')
-        return undefined
-      } finally {
-        delete busy.winService
-      }
-    },
-    async restartWinService(): Promise<WinServiceStatus | undefined> {
-      if (busy.winService) return undefined
-      busy.winService = true
-      lastRunError.value = null
-      try {
-        const status = await backend.restartWinService()
-        winService.value = status
-        toast(tr('后台服务已重启'), 'success')
-        return status
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        lastRunError.value = message
-        toast(message, 'error')
-        return undefined
-      } finally {
-        delete busy.winService
-      }
-    },
-    async uninstallWinService(): Promise<WinServiceStatus | undefined> {
-      if (busy.winService) return undefined
-      busy.winService = true
-      lastRunError.value = null
-      try {
-        const status = await backend.uninstallWinService()
-        winService.value = status
-        toast(tr('后台服务已卸载'), 'success')
-        return status
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        lastRunError.value = message
-        toast(message, 'error')
-        return undefined
-      } finally {
-        delete busy.winService
-      }
-    },
+    refreshWinServiceStatus,
+    installWinService: () => changeWinService('install'),
+    repairWinService: () => changeWinService('repair'),
+    restartWinService: () => changeWinService('restart'),
+    uninstallWinService: () => changeWinService('uninstall'),
 
     /** Cross-platform Wi-Fi / SSID scene automation (R5). */
     async refreshWifiSceneStatus(): Promise<WifiSceneStatus | undefined> {
@@ -3439,7 +3458,17 @@ export function createStore(backend: Backend) {
      * own state; `message` replaces it, e.g. for a reset.
      */
     saveSettings: (patch: Partial<KernelSettings>, options?: { quiet?: boolean; message?: string }) =>
-      act('settings', () => backend.saveSettings({ ...snapshot.value.settings, ...patch }),
+      act('settings', async () => {
+        const settings = { ...snapshot.value.settings, ...patch }
+        if (!('geo_urls' in patch)) return backend.saveSettings(settings)
+        const message = tr('GEO 下载地址保存失败，请检查后重试。')
+        try {
+          const result = await backend.saveSettings(settings)
+          return result.input_error ? { ...result, input_error: message } : result
+        } catch {
+          throw new Error(message)
+        }
+      },
         options?.message ?? (options?.quiet ? undefined : tr('内核设置已保存'))),
     async openUwpTool() {
       const ok = await run('uwp', async () => {

@@ -10,6 +10,7 @@ import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
 import { tr } from '../../lib/i18n'
+import { serviceFailure, serviceFailureText, serviceProgressText } from '../../lib/serviceRepair'
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import { defaultTun, isCidrEntry, type LinuxTunStatus, type TunSettings } from '../../lib/types'
@@ -198,7 +199,19 @@ const tunAdvancedSummary = computed(() =>
 
 // ── Windows optional background service mode (R4)
 const showWinService = computed(() => store.isWindows.value && !store.snapshot.value.packet_tunnel)
-const winServiceStatus = computed(() => store.winService.value)
+const winServiceStatus = computed(() => {
+  const status = store.winService.value
+  if (!status) return null
+  const version = (v: string | null) => v && /^\d+(?:\.\d+){1,3}(?:[-+][\w.-]+)?$/.test(v) ? v : null
+  return {
+    ...status,
+    installed_version: version(status.installed_version),
+    expected_version: version(status.expected_version),
+    service_name: status.service_name === 'BillowRustKernelService' ? 'BillowRustKernelService' : 'BillowKernelService',
+  }
+})
+const serviceError = computed(() => store.winServiceFailure.value)
+const retryRepair = computed(() => serviceError.value?.action === 'repair')
 const winServiceChecking = ref(false)
 const winServiceBusy = computed(() => Boolean(store.busy.winService))
 const winServiceMenuOpen = ref(false)
@@ -215,6 +228,7 @@ async function refreshWinService() {
 }
 
 const winServiceBadge = computed(() => {
+  if (winServiceBusy.value) return undefined
   const state = winServiceStatus.value?.state
   if (!state) return undefined
   switch (state) {
@@ -233,17 +247,21 @@ const winServiceBadge = computed(() => {
 
 const winServiceDescription = computed(() => {
   const status = winServiceStatus.value
+  if (winServiceBusy.value) return ''
+  if (!status && serviceError.value) return tr('未能读取服务状态，请刷新后重试。')
   if (!status) {
     return tr('安装 Windows 系统服务托管内核，开启 TUN 免反复 UAC 弹窗；未安装时自动回退 UAC 提权')
   }
-  if (status.detail) return tr(status.detail)
+  if (status.detail?.startsWith('service:') && !serviceError.value) {
+    return serviceFailureText(serviceFailure(status.detail))
+  }
   switch (status.state) {
     case 'running':
-      return tr('已由 {0} 后台托管内核，开启 TUN 免反复 UAC 弹窗', { 0: status.service_name })
+      return tr('后台服务已就绪，代理连接状态请查看首页。')
     case 'stopped':
       return tr('后台服务已安装但未运行，可点击重启恢复免 UAC 托管')
     case 'needs_repair':
-      return tr('后台服务版本与当前主程序不一致，建议点击修复服务')
+      return tr('后台服务未通过校验。')
     case 'not_installed':
       return tr('安装 Windows 系统服务托管内核，开启 TUN 免反复 UAC 弹窗；未安装时自动回退 UAC 提权')
     default:
@@ -277,7 +295,7 @@ const winServiceMenuItems = computed<MenuItem[]>(() => {
   const disabled = winServiceBusy.value || winServiceChecking.value
   const items: MenuItem[] = []
   if (winServiceInstalled.value) {
-    if (winServiceStatus.value?.state !== 'needs_repair') {
+    if (!retryRepair.value && winServiceStatus.value?.state !== 'needs_repair') {
       items.push({
         id: 'repair',
         label: tr('修复'),
@@ -422,7 +440,7 @@ watch(
     <SettingsSection>
       <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master" :class="{ on: snap.tun }">
         <template #description>{{ statusText }}</template>
-        <Toggle :model-value="snap.tun" :busy="store.busy.tun" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
+        <Toggle :model-value="snap.tun" :busy="store.busy.tun || winServiceBusy" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
       </SettingsRow>
       <SettingsRow
         v-if="showWinService"
@@ -434,8 +452,20 @@ watch(
         data-testid="win-service-row"
       >
         <template #below>
+          <p v-if="store.winServiceStage.value" class="small" role="status" data-testid="win-service-progress">
+            {{ serviceProgressText(store.winServiceStage.value) }}
+          </p>
+          <div v-else-if="serviceError" data-testid="win-service-failure">
+            <p role="alert" class="field-error small">{{ serviceFailureText(serviceError) }}</p>
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="win-service-copy"
+              @click="store.copyText(store.winServiceHistory.value[0]!, tr('已复制脱敏诊断'))"
+            >{{ tr('复制脱敏诊断') }}</button>
+          </div>
           <p
-            v-if="winServiceStatus?.state === 'needs_repair'"
+            v-else-if="winServiceStatus?.state === 'needs_repair'"
             class="field-error small linux-tun-note"
             role="alert"
             data-testid="win-service-repair-hint"
@@ -446,13 +476,17 @@ watch(
             </span>
             <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
           </p>
-          <p v-if="showWinServiceMeta" class="muted small mono win-service-meta" data-testid="win-service-meta">
+          <p v-if="showWinServiceMeta && !winServiceBusy" class="muted small mono win-service-meta" data-testid="win-service-meta">
             {{ winServiceMeta }}
           </p>
+          <details v-if="!winServiceBusy && store.winServiceHistory.value.length" class="small muted">
+            <summary>{{ tr('近期服务错误记录') }}</summary>
+            <p v-for="entry in store.winServiceHistory.value" :key="entry">{{ entry }}</p>
+          </details>
         </template>
         <div class="linux-tun-actions" data-testid="win-service-actions">
           <button
-            v-if="!winServiceInstalled"
+            v-if="!winServiceInstalled && !retryRepair"
             type="button"
             class="btn primary sm"
             :disabled="winServiceBusy || winServiceChecking"
@@ -463,7 +497,7 @@ watch(
             <Icon v-else name="shield" :size="14" />{{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
           </button>
           <button
-            v-else-if="winServiceStatus?.state === 'needs_repair'"
+            v-else-if="retryRepair || winServiceStatus?.state === 'needs_repair'"
             type="button"
             class="btn primary sm"
             :disabled="winServiceBusy || winServiceChecking"
@@ -471,7 +505,7 @@ watch(
             @click="store.repairWinService()"
           >
             <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="shield" :size="14" />{{ tr('修复服务') }}
+            <Icon v-else name="shield" :size="14" />{{ retryRepair ? tr('重试修复') : tr('修复服务') }}
           </button>
           <button
             v-else

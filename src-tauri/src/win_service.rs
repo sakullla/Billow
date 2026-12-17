@@ -380,14 +380,9 @@ pub fn has_reparse_or_symlink(path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Copies `billow-kernel.exe` and its companion `wintun.dll` into the admin-ACL
-/// `%ProgramData%\Billow-Rust\service\runtime\` directory so the kernel can load
-/// `wintun.dll` from its own directory after reboots and independent of the
-/// user's installation folder.
-pub fn stage_rust_runtime(
+fn rust_runtime_sources(
     source_kernel: &Path,
     client_exe: &Path,
-    pinned_kernel: &Path,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
     if has_reparse_or_symlink(source_kernel).map_err(std::io::Error::other)? {
         return Err(std::io::Error::other("Billow Rust 内核路径包含非法重解析点"));
@@ -412,7 +407,19 @@ pub fn stage_rust_runtime(
     if has_reparse_or_symlink(&wintun_src).map_err(std::io::Error::other)? {
         return Err(std::io::Error::other("wintun.dll 路径包含非法重解析点"));
     }
-    let canonical_wintun_src = wintun_src.canonicalize()?;
+    Ok((canonical_src, wintun_src.canonicalize()?))
+}
+
+/// Copies `billow-kernel.exe` and its companion `wintun.dll` into the admin-ACL
+/// `%ProgramData%\Billow-Rust\service\runtime\` directory so the kernel can load
+/// `wintun.dll` from its own directory after reboots and independent of the
+/// user's installation folder.
+pub fn stage_rust_runtime(
+    source_kernel: &Path,
+    client_exe: &Path,
+    pinned_kernel: &Path,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    let (canonical_src, canonical_wintun_src) = rust_runtime_sources(source_kernel, client_exe)?;
 
     let runtime_dir = pinned_kernel
         .parent()
@@ -903,7 +910,6 @@ mod platform {
         validate_launch_paths_with_policy, validate_pinned_rust_runtime, verify_client_image_path,
     };
     use crate::engine::Engine;
-    use crate::i18n::{self, Key};
 
     type Handle = *mut c_void;
     type ScHandle = *mut c_void;
@@ -911,12 +917,14 @@ mod platform {
     type PSecurityDescriptor = *mut c_void;
 
     const INVALID_HANDLE_VALUE: isize = -1;
-    const ERROR_CANCELLED: i32 = 1223;
+    const FLAG_PROGRESS: &str = "--service-progress";
     const ERROR_PIPE_CONNECTED: i32 = 535;
     const ERROR_IO_PENDING: i32 = 997;
     const ERROR_BROKEN_PIPE: i32 = 109;
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
     const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
+    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+    const ERROR_TIMEOUT: i32 = 1460;
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
     const SC_MANAGER_CONNECT: u32 = 0x0001;
@@ -962,6 +970,7 @@ mod platform {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 258;
 
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
@@ -997,6 +1006,13 @@ mod platform {
         service_specific_exit_code: u32,
         check_point: u32,
         wait_hint: u32,
+    }
+
+    #[repr(C)]
+    struct ServiceStatusProcess {
+        status: ServiceStatusRaw,
+        process_id: u32,
+        flags: u32,
     }
 
     #[repr(C)]
@@ -1126,6 +1142,13 @@ mod platform {
             bytes_needed: *mut u32,
         ) -> i32;
         fn QueryServiceStatus(service: ScHandle, status: *mut ServiceStatusRaw) -> i32;
+        fn QueryServiceStatusEx(
+            service: ScHandle,
+            level: u32,
+            buffer: *mut u8,
+            size: u32,
+            needed: *mut u32,
+        ) -> i32;
         fn StartServiceW(service: ScHandle, num_args: u32, args: *const *const u16) -> i32;
         fn ControlService(
             service: ScHandle,
@@ -1217,6 +1240,7 @@ mod platform {
             name: *const u16,
         ) -> Handle;
         fn SetEvent(event: Handle) -> i32;
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
         fn CreatePipe(
             read: *mut Handle,
             write: *mut Handle,
@@ -1317,6 +1341,7 @@ mod platform {
     struct OverlappedPipe {
         handle: OwnedHandle,
         write_lock: Mutex<()>,
+        deadline: Option<Instant>,
     }
 
     impl OverlappedPipe {
@@ -1324,11 +1349,40 @@ mod platform {
             Self {
                 handle,
                 write_lock: Mutex::new(()),
+                deadline: None,
             }
         }
 
         fn raw(&self) -> Handle {
             self.handle.as_raw_handle()
+        }
+
+        // Status probes have a single deadline across partial reads and writes.
+        // Drain cancelled operations before dropping their stack buffers.
+        fn wait_for_io(&self, ov: &mut Overlapped, cancel: Option<Handle>) -> io::Result<()> {
+            let timeout = self.deadline.map_or(u32::MAX, |at| {
+                at.saturating_duration_since(Instant::now()).as_millis() as u32
+            });
+            let wait = if let Some(cancel) = cancel {
+                let handles = [ov.h_event, cancel];
+                unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout) }
+            } else {
+                unsafe { WaitForSingleObject(ov.h_event, timeout) }
+            };
+            if wait == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            let error = match wait {
+                WAIT_TIMEOUT => io::Error::from_raw_os_error(ERROR_TIMEOUT),
+                1 => io::Error::new(io::ErrorKind::Interrupted, "pipe operation cancelled"),
+                _ => io::Error::last_os_error(),
+            };
+            let mut dummy = 0;
+            unsafe {
+                CancelIoEx(self.raw(), ov);
+                GetOverlappedResult(self.raw(), ov, &mut dummy, 1);
+            }
+            Err(error)
         }
 
         fn read_chunk(&self, buf: &mut [u8], cancel: Option<Handle>) -> io::Result<usize> {
@@ -1360,18 +1414,7 @@ mod platform {
             if err.raw_os_error() != Some(ERROR_IO_PENDING) {
                 return Err(err);
             }
-            if let Some(cancel_h) = cancel {
-                let handles = [io_event.as_raw_handle(), cancel_h];
-                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-                if wait != WAIT_OBJECT_0 {
-                    unsafe { CancelIoEx(self.raw(), &mut ov) };
-                    let mut dummy: u32 = 0;
-                    unsafe { GetOverlappedResult(self.raw(), &mut ov, &mut dummy, 1) };
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "pipe read cancelled"));
-                }
-            } else {
-                unsafe { WaitForSingleObject(io_event.as_raw_handle(), u32::MAX) };
-            }
+            self.wait_for_io(&mut ov, cancel)?;
             let mut transferred: u32 = 0;
             if unsafe { GetOverlappedResult(self.raw(), &mut ov, &mut transferred, 1) } == 0 {
                 let err = io::Error::last_os_error();
@@ -1414,6 +1457,7 @@ mod platform {
                     if err.raw_os_error() != Some(ERROR_IO_PENDING) {
                         return Err(err);
                     }
+                    self.wait_for_io(&mut ov, None)?;
                     let mut transferred: u32 = 0;
                     if unsafe { GetOverlappedResult(self.raw(), &mut ov, &mut transferred, 1) } == 0 {
                         return Err(io::Error::last_os_error());
@@ -2270,37 +2314,224 @@ mod platform {
 
     // ─────────────── SCM Management (Install / Repair / Uninstall / Restart) ───────────────
 
-    fn wait_service_state(service: ScHandle, wanted: u32, timeout: Duration) -> bool {
+    // Only the stage and a Win32 code cross the elevation boundary. Progress
+    // events carry no data and never influence the final verification.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    enum Stage {
+        Authorize = 1,
+        Stop,
+        Files,
+        Runtime,
+        Register,
+        Start,
+        Verify,
+        Pipe,
+        Policy,
+        Version,
+        Busy,
+    }
+
+    impl Stage {
+        const ELEVATED: [Self; 6] = [
+            Self::Policy,
+            Self::Stop,
+            Self::Files,
+            Self::Runtime,
+            Self::Register,
+            Self::Start,
+        ];
+
+        fn diagnostic(self, code: i32) -> String {
+            format!("service:{self:?}:{code}")
+        }
+
+        fn exit_code(self, error: io::Error) -> i32 {
+            let code = error.raw_os_error().unwrap_or_else(|| match error.kind() {
+                io::ErrorKind::NotFound => 2,
+                io::ErrorKind::PermissionDenied => 5,
+                _ => 0,
+            });
+            0x42000000 | ((self as i32) << 16) | (code & 0xffff)
+        }
+
+        fn decode(exit: u32) -> String {
+            for stage in Self::ELEVATED {
+                if exit >> 16 == (0x4200 | stage as u32) {
+                    return stage.diagnostic((exit & 0xffff) as i32);
+                }
+            }
+            Self::Authorize.diagnostic(0)
+        }
+
+        fn event_name(self, token: u64) -> Vec<u16> {
+            wide(&format!(r"Local\Billow-Service-{token:016x}-{self:?}"))
+        }
+    }
+
+    static ACTION: Mutex<Option<Stage>> = Mutex::new(None);
+    static REPORT_TO: OnceLock<u64> = OnceLock::new();
+
+    fn report(stage: Stage) {
+        *ACTION.lock().unwrap() = Some(stage);
+        if let Some(&token) = REPORT_TO.get() {
+            const EVENT_MODIFY_STATE: u32 = 2;
+            let handle =
+                unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, stage.event_name(token).as_ptr()) };
+            if !handle.is_null() {
+                signal_event(&unsafe { OwnedHandle::from_raw_handle(handle) });
+            }
+        }
+    }
+
+    fn current_stage() -> Stage {
+        ACTION.lock().unwrap().unwrap_or(Stage::Authorize)
+    }
+
+    fn query_state(service: ScHandle) -> io::Result<ServiceStatusRaw> {
+        let mut st = unsafe { std::mem::zeroed() };
+        if unsafe { QueryServiceStatus(service, &mut st) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    fn wait_service_state(
+        mut query: impl FnMut() -> io::Result<ServiceStatusRaw>,
+        wanted: u32,
+        timeout: Duration,
+    ) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            let mut st: ServiceStatusRaw = unsafe { std::mem::zeroed() };
-            if unsafe { QueryServiceStatus(service, &mut st) } != 0 && st.current_state == wanted {
-                return true;
+            let st = query()?;
+            if st.current_state == wanted {
+                return Ok(());
+            }
+            if wanted == SERVICE_RUNNING
+                && st.current_state == SERVICE_STOPPED
+                && st.win32_exit_code != 0
+            {
+                return Err(io::Error::from_raw_os_error(st.win32_exit_code as i32));
             }
             if Instant::now() >= deadline {
-                return false;
+                return Err(io::Error::from_raw_os_error(ERROR_TIMEOUT));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
     }
 
-    fn stop_service_if_running(service: ScHandle) -> io::Result<()> {
-        let mut st: ServiceStatusRaw = unsafe { std::mem::zeroed() };
-        if unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut st) } == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE) {
-                return Ok(());
+    fn stop_and_wait(
+        mut query: impl FnMut() -> io::Result<ServiceStatusRaw>,
+        stop: impl FnOnce() -> io::Result<()>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        match query()?.current_state {
+            SERVICE_STOPPED => return Ok(()),
+            SERVICE_STOP_PENDING => {}
+            _ => {
+                if let Err(error) = stop() {
+                    // The service may have begun stopping between query and control.
+                    if error.raw_os_error() != Some(ERROR_SERVICE_NOT_ACTIVE)
+                        && !matches!(
+                            query()?.current_state,
+                            SERVICE_STOP_PENDING | SERVICE_STOPPED
+                        )
+                    {
+                        return Err(error);
+                    }
+                }
             }
-            return Err(err);
         }
-        wait_service_state(service, SERVICE_STOPPED, Duration::from_secs(10));
+        wait_service_state(query, SERVICE_STOPPED, timeout)
+    }
+
+    // Hold the original process handle across the stop request. A service
+    // can report STOPPED before its last thread releases the executable.
+    fn running_process(service: ScHandle) -> Option<OwnedHandle> {
+        let mut info: ServiceStatusProcess = unsafe { std::mem::zeroed() };
+        let mut needed = 0;
+        let ok = unsafe {
+            QueryServiceStatusEx(
+                service,
+                0,
+                (&mut info as *mut ServiceStatusProcess).cast(),
+                std::mem::size_of::<ServiceStatusProcess>() as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0
+            || info.process_id == 0
+            || info.status.current_state != SERVICE_RUNNING
+            || info.status.service_type != SERVICE_WIN32_OWN_PROCESS
+        {
+            return None;
+        }
+        let raw = unsafe { OpenProcess(SYNCHRONIZE, 0, info.process_id) };
+        (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    fn stop_service_if_running(service: ScHandle) -> io::Result<()> {
+        let process = running_process(service);
+        let timeout = Duration::from_secs(12);
+        let started = Instant::now();
+        stop_and_wait(
+            || query_state(service),
+            || {
+                let mut st = unsafe { std::mem::zeroed() };
+                if unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut st) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            },
+            timeout,
+        )?;
+        if let Some(process) = process {
+            let remaining = timeout.saturating_sub(started.elapsed()).as_millis() as u32;
+            match unsafe { WaitForSingleObject(process.as_raw_handle(), remaining) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => return Err(io::Error::from_raw_os_error(ERROR_TIMEOUT)),
+                _ => return Err(io::Error::last_os_error()),
+            }
+        }
         Ok(())
+    }
+
+    fn start_service(service: ScHandle) -> io::Result<()> {
+        report(Stage::Start);
+        if unsafe { StartServiceW(service, 0, std::ptr::null()) } == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
+                return Err(err);
+            }
+        }
+        wait_service_state(
+            || query_state(service),
+            SERVICE_RUNNING,
+            Duration::from_secs(12),
+        )
+    }
+
+    // SCM reports STOPPED slightly before Windows can release the executable,
+    // DLL or kernel file. A mapped executable may also return ACCESS_DENIED.
+    fn retry_file<T>(deadline: Instant, mut write: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        loop {
+            match write() {
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224))
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(125));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn install_or_repair_elevated(
         cfg: EditionConfig,
         install_ctx: Option<ServiceInstallContext>,
     ) -> io::Result<()> {
+        report(Stage::Policy);
         let program_data = program_data_root();
         let install_dir = cfg.install_dir(&program_data);
         let target_exe = cfg.service_exe_path(&program_data);
@@ -2312,14 +2543,48 @@ mod platform {
             Some(c) => c,
             None => discover_default_install_context(&cfg).map_err(io::Error::other)?,
         };
-        let allowed_client_exe = ctx
-            .client_exe
-            .canonicalize()
-            .unwrap_or_else(|_| current_exe.clone());
-        if has_reparse_or_symlink(&allowed_client_exe).map_err(io::Error::other)? {
-            return Err(io::Error::other("客户端程序路径包含非法重解析点"));
+        let allowed_client_exe = ctx.client_exe.canonicalize()?;
+        if !paths_equal(&allowed_client_exe, &current_exe)
+            || ctx.allowed_config_roots.is_empty()
+            || ctx.allowed_home_roots.is_empty()
+            || (cfg.edition == Engine::Mihomo && ctx.mihomo_kernels_root.is_none())
+            || [
+                &allowed_client_exe,
+                &target_exe,
+                &version_file,
+                &policy_file,
+            ]
+            .iter()
+            .any(|path| has_reparse_or_symlink(path).unwrap_or(true))
+        {
+            return Err(io::Error::other("服务安装路径无效"));
         }
+        // Check the bundled runtime before stopping a working previous version.
+        // The copy step rechecks both paths after the service has stopped.
+        let runtime_source = if cfg.edition == Engine::Rust {
+            let src = ctx.rust_kernel_source.or_else(|| {
+                allowed_client_exe
+                    .parent()
+                    .map(|p| p.join("runtime").join("billow-kernel.exe"))
+                    .filter(|p| p.is_file())
+            });
+            let Some(source) = src else {
+                report(Stage::Runtime);
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "未找到 Billow Rust 内核文件，无法安装后台服务",
+                ));
+            };
+            if let Err(error) = super::rust_runtime_sources(&source, &allowed_client_exe) {
+                report(Stage::Runtime);
+                return Err(error);
+            }
+            Some(source)
+        } else {
+            None
+        };
 
+        report(Stage::Stop);
         let scm_raw =
             unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
         if scm_raw.is_null() {
@@ -2329,42 +2594,39 @@ mod platform {
         let name_w = wide(cfg.service_name);
         let existing_raw = unsafe { OpenServiceW(scm.0, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
         let existing = if existing_raw.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_DOES_NOT_EXIST) {
+                return Err(error);
+            }
             None
         } else {
             Some(ScGuard(existing_raw))
         };
         if let Some(svc) = existing.as_ref() {
-            let _ = stop_service_if_running(svc.0);
+            stop_service_if_running(svc.0)?;
         }
 
+        report(Stage::Files);
+        let deadline = Instant::now() + Duration::from_secs(8);
         std::fs::create_dir_all(&install_dir)?;
-        let _ = apply_restricted_dir_acl(&install_dir);
-        if current_exe.canonicalize().ok() != target_exe.canonicalize().ok() {
-            std::fs::copy(&current_exe, &target_exe)?;
+        retry_file(deadline, || apply_restricted_dir_acl(&install_dir))?;
+        if target_exe.canonicalize().as_ref().ok() != Some(&current_exe) {
+            retry_file(deadline, || std::fs::copy(&current_exe, &target_exe))?;
         }
 
         // For Rust edition, copy billow-kernel.exe and wintun.dll into the admin-ACL service directory.
-        let (rust_kernel_exe, rust_kernel_source) = if cfg.edition == Engine::Rust {
-            let src = ctx.rust_kernel_source.or_else(|| {
-                allowed_client_exe
-                    .parent()
-                    .map(|p| p.join("runtime").join("billow-kernel.exe"))
-                    .filter(|p| p.is_file())
-            });
-            let Some(source) = src else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "未找到 Billow Rust 内核文件，无法安装后台服务",
-                ));
-            };
+        let (rust_kernel_exe, rust_kernel_source) = if let Some(source) = runtime_source {
+            report(Stage::Runtime);
             let pinned = cfg.pinned_rust_kernel_path(&program_data);
-            let (pinned_exe, canonical_src) =
-                stage_rust_runtime(&source, &allowed_client_exe, &pinned)?;
+            let (pinned_exe, canonical_src) = retry_file(deadline, || {
+                stage_rust_runtime(&source, &allowed_client_exe, &pinned)
+            })?;
             (Some(pinned_exe), Some(canonical_src))
         } else {
             (None, None)
         };
 
+        report(Stage::Register);
         let policy = TrustedServicePolicy {
             edition: cfg.edition.as_str().to_string(),
             allowed_client_exe,
@@ -2385,9 +2647,11 @@ mod platform {
                 .collect(),
         };
         let policy_json = serde_json::to_vec_pretty(&policy).map_err(io::Error::other)?;
-        std::fs::write(&policy_file, policy_json)?;
-        std::fs::write(&version_file, expected_version())?;
-        let _ = apply_restricted_dir_acl(&install_dir);
+        retry_file(deadline, || std::fs::write(&policy_file, &policy_json))?;
+        retry_file(deadline, || {
+            std::fs::write(&version_file, expected_version())
+        })?;
+        retry_file(deadline, || apply_restricted_dir_acl(&install_dir))?;
 
         let bin_cmd_w = wide(&expected_bin_command(&cfg, &program_data));
         let display_w = wide(cfg.display_name);
@@ -2447,14 +2711,7 @@ mod platform {
             );
         }
 
-        if unsafe { StartServiceW(service.0, 0, std::ptr::null()) } == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
-                return Err(err);
-            }
-        }
-        wait_service_state(service.0, SERVICE_RUNNING, Duration::from_secs(10));
-        Ok(())
+        start_service(service.0)
     }
 
     fn uninstall_elevated(cfg: EditionConfig) -> io::Result<()> {
@@ -2468,9 +2725,14 @@ mod platform {
         let scm = ScGuard(scm_raw);
         let name_w = wide(cfg.service_name);
         let svc_raw = unsafe { OpenServiceW(scm.0, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
-        if !svc_raw.is_null() {
+        if svc_raw.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_DOES_NOT_EXIST) {
+                return Err(error);
+            }
+        } else {
             let svc = ScGuard(svc_raw);
-            let _ = stop_service_if_running(svc.0);
+            stop_service_if_running(svc.0)?;
             if unsafe { DeleteService(svc.0) } == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -2500,44 +2762,59 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         let svc = ScGuard(svc_raw);
-        let _ = stop_service_if_running(svc.0);
-        if unsafe { StartServiceW(svc.0, 0, std::ptr::null()) } == 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
-                return Err(err);
-            }
+        stop_service_if_running(svc.0)?;
+        start_service(svc.0)
+    }
+
+    fn run_elevated(flag: &str, install_ctx: Option<ServiceInstallContext>) -> io::Result<()> {
+        let cfg = EditionConfig::current();
+        if matches!(flag, FLAG_UNINSTALL | FLAG_RESTART) {
+            report(Stage::Stop);
         }
-        wait_service_state(svc.0, SERVICE_RUNNING, Duration::from_secs(10));
-        Ok(())
+        match flag {
+            FLAG_INSTALL | FLAG_REPAIR => install_or_repair_elevated(cfg, install_ctx),
+            FLAG_UNINSTALL => uninstall_elevated(cfg),
+            FLAG_RESTART => restart_elevated(cfg),
+            _ => Err(io::Error::other("未知的服务操作")),
+        }
+    }
+
+    fn authorization_error(error: io::Error) -> String {
+        Stage::Authorize.diagnostic(error.raw_os_error().unwrap_or(0))
     }
 
     fn run_uac_action(
         flag: &str,
         install_ctx: Option<&ServiceInstallContext>,
     ) -> Result<(), String> {
-        let cfg = EditionConfig::current();
         if crate::elevation::is_admin() {
-            let res = match flag {
-                FLAG_INSTALL | FLAG_REPAIR => install_or_repair_elevated(cfg, install_ctx.cloned()),
-                FLAG_UNINSTALL => uninstall_elevated(cfg),
-                FLAG_RESTART => restart_elevated(cfg),
-                _ => Err(io::Error::other("未知的服务操作")),
-            };
-            return res.map_err(|err| err.to_string());
+            return run_elevated(flag, install_ctx.cloned())
+                .map_err(|err| Stage::decode(current_stage().exit_code(err) as u32));
         }
-        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let mut temp_policy_file: Option<tempfile::NamedTempFile> = None;
-        let arg_string = if let Some(ctx) = install_ctx {
-            let mut tf = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-            let bytes = serde_json::to_vec(ctx).map_err(|e| e.to_string())?;
-            tf.write_all(&bytes).map_err(|e| e.to_string())?;
-            tf.flush().map_err(|e| e.to_string())?;
-            let path_str = tf.path().display().to_string();
+        use std::hash::BuildHasher;
+        let token = std::hash::RandomState::new().hash_one(());
+        let mut events = Vec::new();
+        for stage in Stage::ELEVATED {
+            let name = stage.event_name(token);
+            let event = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
+            if !event.is_null() {
+                events.push((stage, unsafe { OwnedHandle::from_raw_handle(event) }));
+            }
+        }
+        let exe = std::env::current_exe().map_err(authorization_error)?;
+        let mut temp_policy_file = None;
+        let mut arg_string = format!("{flag} {FLAG_PROGRESS} {token}");
+        if let Some(ctx) = install_ctx {
+            let mut tf = tempfile::NamedTempFile::new().map_err(authorization_error)?;
+            let bytes = serde_json::to_vec(ctx).map_err(|_| Stage::Policy.diagnostic(0))?;
+            tf.write_all(&bytes).map_err(authorization_error)?;
+            tf.flush().map_err(authorization_error)?;
+            arg_string.push_str(&format!(
+                " {FLAG_POLICY_SOURCE} \"{}\"",
+                tf.path().display()
+            ));
             temp_policy_file = Some(tf);
-            format!("{flag} {FLAG_POLICY_SOURCE} \"{path_str}\"")
-        } else {
-            flag.to_string()
-        };
+        }
 
         let file = wide_path(&exe);
         let args = wide(&arg_string);
@@ -2558,31 +2835,45 @@ mod platform {
             error
         };
         if let Some(error) = err {
-            drop(temp_policy_file);
-            if error.raw_os_error() == Some(ERROR_CANCELLED) {
-                return Err(i18n::tr(Key::WinServiceUacCancelled).to_string());
-            }
-            return Err(error.to_string());
+            return Err(authorization_error(error));
         }
         if info.process.is_null() {
-            drop(temp_policy_file);
-            return Err("系统未返回授权进程".to_string());
+            return Err(Stage::Authorize.diagnostic(0));
         }
         let process = unsafe { OwnedHandle::from_raw_handle(info.process) };
-        let wait = unsafe { WaitForSingleObject(process.as_raw_handle(), 30_000) };
-        drop(temp_policy_file);
-        if wait != WAIT_OBJECT_0 {
-            return Err("服务操作超时".to_string());
+        let mut handles = vec![process.as_raw_handle()];
+        handles.extend(events.iter().map(|(_, event)| event.as_raw_handle()));
+        let deadline = Instant::now() + Duration::from_secs(75);
+        loop {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            let wait = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, remaining)
+            };
+            if wait == WAIT_OBJECT_0 {
+                break;
+            }
+            if wait == WAIT_TIMEOUT || remaining == 0 {
+                return Err(current_stage().diagnostic(ERROR_TIMEOUT));
+            }
+            let Some((stage, _)) = events.get((wait - WAIT_OBJECT_0 - 1) as usize) else {
+                return Err(authorization_error(io::Error::last_os_error()));
+            };
+            report(*stage);
         }
-        let mut exit_code: u32 = 1;
-        unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) };
+        drop(temp_policy_file);
+        let mut exit_code = 1;
+        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit_code) } == 0 {
+            return Err(authorization_error(io::Error::last_os_error()));
+        }
         if exit_code != 0 {
-            return Err(format!("后台服务操作失败（退出码 {exit_code}）"));
+            return Err(Stage::decode(exit_code));
         }
         Ok(())
     }
 
-    fn connect_pipe_overlapped(pipe_name: &str, timeout_ms: u32) -> io::Result<Arc<OverlappedPipe>> {
+    fn connect_pipe_overlapped(pipe_name: &str, timeout_ms: u32) -> io::Result<OverlappedPipe> {
         let pipe_w = wide(pipe_name);
         let _ = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), timeout_ms) };
         let raw = unsafe {
@@ -2599,34 +2890,40 @@ mod platform {
         if raw.is_null() || raw as isize == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        Ok(Arc::new(OverlappedPipe::new(unsafe {
+        Ok(OverlappedPipe::new(unsafe {
             OwnedHandle::from_raw_handle(raw)
-        })))
+        }))
     }
 
-    fn ping_service(cfg: &EditionConfig) -> Result<(String, Option<u32>), String> {
-        let pipe = connect_pipe_overlapped(cfg.pipe_name, 500).map_err(|err| err.to_string())?;
-        let req =
-            serde_json::to_string(&ServiceRequest::Ping).map_err(|e| e.to_string())? + "\n";
-        pipe.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let mut reader = OverlappedLineReader::new(Arc::clone(&pipe));
-        let Some(line) = reader.read_line(None).map_err(|e| e.to_string())? else {
-            return Err("服务连接提前关闭".to_string());
-        };
-        match serde_json::from_str::<ServiceResponse>(line.trim())
-            .map_err(|e| format!("服务响应无效: {e}"))?
-        {
-            ServiceResponse::Pong { version, pid, .. } => Ok((version, pid)),
-            ServiceResponse::Error { message } => Err(message),
-            _ => Err("服务握手响应异常".to_string()),
+    fn ping_service(cfg: &EditionConfig) -> io::Result<(String, Option<u32>)> {
+        let mut pipe = connect_pipe_overlapped(cfg.pipe_name, 250)?;
+        pipe.deadline = Some(Instant::now() + Duration::from_millis(750));
+        let req = serde_json::to_string(&ServiceRequest::Ping).map_err(io::Error::other)? + "\n";
+        pipe.write_all(req.as_bytes())?;
+        let mut reader = OverlappedLineReader::new(Arc::new(pipe));
+        let line = reader
+            .read_line(None)?
+            .ok_or_else(|| io::Error::from_raw_os_error(ERROR_BROKEN_PIPE))?;
+        validate_pong(cfg, &line)
+    }
+
+    fn validate_pong(cfg: &EditionConfig, line: &str) -> io::Result<(String, Option<u32>)> {
+        match serde_json::from_str::<ServiceResponse>(line.trim()).map_err(io::Error::other)? {
+            ServiceResponse::Pong {
+                version,
+                edition,
+                pid,
+                ..
+            } if edition == cfg.edition.as_str() => Ok((version, pid)),
+            _ => Err(io::Error::other("服务握手响应异常")),
         }
     }
 
-    fn query_scm_info(cfg: &EditionConfig) -> (bool, bool, Option<String>) {
+    fn query_scm_info(cfg: &EditionConfig) -> io::Result<(bool, String)> {
         let scm_raw =
             unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
         if scm_raw.is_null() {
-            return (false, false, None);
+            return Err(io::Error::last_os_error());
         }
         let scm = ScGuard(scm_raw);
         let name_w = wide(cfg.service_name);
@@ -2638,91 +2935,160 @@ mod platform {
             )
         };
         if svc_raw.is_null() {
-            return (false, false, None);
+            return Err(io::Error::last_os_error());
         }
         let svc = ScGuard(svc_raw);
-        let mut st: ServiceStatusRaw = unsafe { std::mem::zeroed() };
-        let running = unsafe { QueryServiceStatus(svc.0, &mut st) } != 0
-            && st.current_state == SERVICE_RUNNING;
-
+        let running = query_state(svc.0)?.current_state == SERVICE_RUNNING;
         let mut needed: u32 = 0;
         unsafe { QueryServiceConfigW(svc.0, std::ptr::null_mut(), 0, &mut needed) };
-        let bin_path = if needed > 0
-            && io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER)
+        let err = io::Error::last_os_error();
+        if needed == 0 || err.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+            return Err(err);
+        }
+        let mut buf = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        if unsafe { QueryServiceConfigW(svc.0, buf.as_mut_ptr().cast(), needed, &mut needed) } == 0
         {
-            let mut buf = vec![0u8; needed as usize];
-            if unsafe { QueryServiceConfigW(svc.0, buf.as_mut_ptr(), needed, &mut needed) } != 0 {
-                let header = unsafe { &*(buf.as_ptr() as *const QueryServiceConfigWHeader) };
-                Some(read_wide_z(header.binary_path_name))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        (true, running, bin_path)
+            return Err(io::Error::last_os_error());
+        }
+        let header = unsafe { &*buf.as_ptr().cast::<QueryServiceConfigWHeader>() };
+        Ok((running, read_wide_z(header.binary_path_name)))
     }
 
-    pub fn status() -> WinServiceStatus {
+    fn check_status() -> WinServiceStatus {
         let cfg = EditionConfig::current();
         let program_data = program_data_root();
-        let (installed, scm_running, bin_path) = query_scm_info(&cfg);
-        let expected_cmd = expected_bin_command(&cfg, &program_data);
-        let bin_matches = bin_path
-            .as_deref()
-            .is_some_and(|actual| actual.trim().eq_ignore_ascii_case(expected_cmd.trim()));
-        let (policy_valid, policy_err) = match load_policy(&cfg) {
-            Ok(policy) => {
-                let client_ok = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|exe| paths_equal(&exe, &policy.allowed_client_exe));
-                if !client_ok {
-                    (false, None)
-                } else {
-                    match validate_pinned_rust_runtime(&policy) {
-                        Ok(()) => (true, None),
-                        Err(err) => (false, Some(err)),
-                    }
-                }
-            }
-            Err(_) => (false, None),
+        let mut result = WinServiceStatus {
+            supported: true,
+            state: ServiceState::NeedsRepair,
+            service_name: cfg.service_name.to_string(),
+            installed_version: None,
+            expected_version: expected_version().to_string(),
+            active_kernel_pid: None,
+            detail: None,
         };
-        let marker_version = std::fs::read_to_string(cfg.version_marker_path(&program_data))
+        let (running, bin_path) = match query_scm_info(&cfg) {
+            Ok(info) => info,
+            Err(error) => {
+                if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
+                    result.state = ServiceState::NotInstalled;
+                } else {
+                    result.detail =
+                        Some(Stage::Register.diagnostic(error.raw_os_error().unwrap_or(0)));
+                }
+                return result;
+            }
+        };
+        let expected_cmd = expected_bin_command(&cfg, &program_data);
+        let bin_matches = bin_path.trim().eq_ignore_ascii_case(expected_cmd.trim());
+        let policy_valid = load_policy(&cfg).is_ok_and(|policy| {
+            std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .is_ok_and(|exe| paths_equal(&exe, &policy.allowed_client_exe))
+                && !policy.allowed_config_roots.is_empty()
+                && !policy.allowed_home_roots.is_empty()
+                && match cfg.edition {
+                    Engine::Rust => {
+                        policy.rust_kernel_exe.as_ref().is_some_and(|exe| {
+                            paths_equal(exe, &cfg.pinned_rust_kernel_path(&program_data))
+                        }) && validate_pinned_rust_runtime(&policy).is_ok()
+                    }
+                    Engine::Mihomo => policy.mihomo_kernels_root.is_some(),
+                }
+        });
+        result.installed_version = std::fs::read_to_string(cfg.version_marker_path(&program_data))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-
-        let (ping_version, active_pid, ping_err) = if installed && scm_running {
-            match ping_service(&cfg) {
-                Ok((ver, pid)) => (Some(ver), pid, None),
-                Err(err) => (None, None, Some(err)),
-            }
-        } else {
-            (None, None, None)
-        };
-
-        let installed_version = ping_version.or(marker_version);
-        let mut state = classify_service_state(
-            installed,
-            scm_running,
+        result.state = classify_service_state(
+            true,
+            running,
             bin_matches,
             policy_valid,
-            installed_version.as_deref(),
+            result.installed_version.as_deref(),
             expected_version(),
         );
-        if state == ServiceState::Running && ping_err.is_some() {
-            state = ServiceState::NeedsRepair;
+        if !bin_matches {
+            result.detail = Some(Stage::Register.diagnostic(0));
+        } else if !policy_valid {
+            result.detail = Some(Stage::Policy.diagnostic(0));
+        } else if result.state == ServiceState::NeedsRepair {
+            result.detail = Some(Stage::Version.diagnostic(0));
+        } else if running {
+            match ping_service(&cfg) {
+                Ok((version, pid)) if version == expected_version() => {
+                    result.active_kernel_pid = pid;
+                }
+                Ok((version, _)) => {
+                    result.installed_version = Some(version);
+                    result.state = ServiceState::NeedsRepair;
+                    result.detail = Some(Stage::Version.diagnostic(0));
+                }
+                Err(error) => {
+                    result.state = ServiceState::NeedsRepair;
+                    result.detail = Some(Stage::Pipe.diagnostic(error.raw_os_error().unwrap_or(0)));
+                }
+            }
         }
-        WinServiceStatus {
-            supported: true,
-            state,
-            service_name: cfg.service_name.to_string(),
-            installed_version,
-            expected_version: expected_version().to_string(),
-            active_kernel_pid: active_pid,
-            detail: ping_err.or(policy_err),
+        result
+    }
+
+    pub fn status() -> WinServiceStatus {
+        if let Some(stage) = *ACTION.lock().unwrap() {
+            // The sync status command is also polled by the UI. Never block
+            // that thread on an in-flight handshake or claim readiness early.
+            return WinServiceStatus {
+                supported: true,
+                state: ServiceState::NeedsRepair,
+                service_name: EditionConfig::current().service_name.to_string(),
+                installed_version: None,
+                expected_version: expected_version().to_string(),
+                active_kernel_pid: None,
+                detail: Some(format!("progress:{stage:?}")),
+            };
         }
+        check_status()
+    }
+
+    fn wait_ready(
+        mut check: impl FnMut() -> WinServiceStatus,
+        timeout: Duration,
+    ) -> Result<WinServiceStatus, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = check();
+            if status.state == ServiceState::Running && status.detail.is_none() {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(status
+                    .detail
+                    .unwrap_or_else(|| Stage::Verify.diagnostic(ERROR_TIMEOUT)));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    fn perform_action(
+        flag: &str,
+        context: Option<&ServiceInstallContext>,
+    ) -> Result<WinServiceStatus, String> {
+        {
+            let mut active = ACTION.lock().unwrap();
+            if active.is_some() {
+                return Err(Stage::Busy.diagnostic(0));
+            }
+            *active = Some(Stage::Authorize);
+        }
+        let result = run_uac_action(flag, context).and_then(|_| {
+            report(Stage::Verify);
+            if flag == FLAG_UNINSTALL {
+                Ok(check_status())
+            } else {
+                wait_ready(check_status, Duration::from_secs(8))
+            }
+        });
+        *ACTION.lock().unwrap() = None;
+        result
     }
 
     pub fn install() -> Result<WinServiceStatus, String> {
@@ -2731,9 +3097,10 @@ mod platform {
         install_with_context(&ctx)
     }
 
-    pub fn install_with_context(context: &ServiceInstallContext) -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_INSTALL, Some(context))?;
-        Ok(status())
+    pub fn install_with_context(
+        context: &ServiceInstallContext,
+    ) -> Result<WinServiceStatus, String> {
+        perform_action(FLAG_INSTALL, Some(context))
     }
 
     pub fn repair() -> Result<WinServiceStatus, String> {
@@ -2742,19 +3109,140 @@ mod platform {
         repair_with_context(&ctx)
     }
 
-    pub fn repair_with_context(context: &ServiceInstallContext) -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_REPAIR, Some(context))?;
-        Ok(status())
+    pub fn repair_with_context(
+        context: &ServiceInstallContext,
+    ) -> Result<WinServiceStatus, String> {
+        perform_action(FLAG_REPAIR, Some(context))
     }
 
     pub fn restart() -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_RESTART, None)?;
-        Ok(status())
+        perform_action(FLAG_RESTART, None)
     }
 
     pub fn uninstall() -> Result<WinServiceStatus, String> {
-        run_uac_action(FLAG_UNINSTALL, None)?;
-        Ok(status())
+        perform_action(FLAG_UNINSTALL, None)
+    }
+
+    #[cfg(test)]
+    mod repair_tests {
+        use super::*;
+
+        fn state(current_state: u32) -> io::Result<ServiceStatusRaw> {
+            let mut status: ServiceStatusRaw = unsafe { std::mem::zeroed() };
+            status.current_state = current_state;
+            Ok(status)
+        }
+
+        #[test]
+        fn stops_only_a_running_service_and_waits_for_pending_stop() {
+            for initial in [SERVICE_RUNNING, SERVICE_STOP_PENDING, SERVICE_STOPPED] {
+                let mut sequence = [initial, SERVICE_STOPPED].into_iter();
+                let mut stops = 0;
+                stop_and_wait(
+                    || state(sequence.next().unwrap()),
+                    || {
+                        stops += 1;
+                        Ok(())
+                    },
+                    Duration::ZERO,
+                )
+                .unwrap();
+                assert_eq!(stops, usize::from(initial == SERVICE_RUNNING));
+                assert_eq!(sequence.len(), usize::from(initial == SERVICE_STOPPED));
+            }
+        }
+
+        #[test]
+        fn wait_errors_stop_the_operation_with_the_correct_stage_and_code() {
+            let error = stop_and_wait(
+                || state(SERVICE_RUNNING),
+                || Err(io::Error::from_raw_os_error(5)),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+            assert_eq!(
+                Stage::decode(Stage::Stop.exit_code(error) as u32),
+                "service:Stop:5"
+            );
+            for (pending, target) in [
+                (SERVICE_STOP_PENDING, SERVICE_STOPPED),
+                (SERVICE_START_PENDING, SERVICE_RUNNING),
+            ] {
+                let error =
+                    wait_service_state(|| state(pending), target, Duration::ZERO).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(ERROR_TIMEOUT));
+            }
+            assert_eq!(
+                authorization_error(io::Error::from_raw_os_error(1223)),
+                "service:Authorize:1223"
+            );
+            let error = io::Error::new(io::ErrorKind::NotFound, "C:/Users/user/private");
+            assert_eq!(
+                Stage::decode(Stage::Runtime.exit_code(error) as u32),
+                "service:Runtime:2"
+            );
+        }
+
+        #[test]
+        fn transient_file_locks_recover_but_permanent_locks_remain_errors() {
+            let mut attempts = 0;
+            retry_file(Instant::now() + Duration::from_secs(2), || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(io::Error::from_raw_os_error(32))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+            assert_eq!(attempts, 2);
+            let error = retry_file::<()>(Instant::now(), || Err(io::Error::from_raw_os_error(32)))
+                .unwrap_err();
+            assert_eq!(
+                Stage::decode(Stage::Files.exit_code(error) as u32),
+                "service:Files:32"
+            );
+        }
+
+        #[test]
+        fn only_accepts_a_pong_from_the_requested_edition() {
+            let pong = encode_response_line(&ServiceResponse::Pong {
+                version: expected_version().to_string(),
+                edition: Engine::Rust.as_str().to_string(),
+                running: false,
+                pid: None,
+            })
+            .unwrap();
+            assert!(validate_pong(&EditionConfig::for_engine(Engine::Rust), &pong).is_ok());
+            assert!(validate_pong(&EditionConfig::for_engine(Engine::Mihomo), &pong).is_err());
+            assert!(validate_pong(&EditionConfig::current(), "{}").is_err());
+        }
+
+        #[test]
+        fn a_delayed_pipe_must_verify_before_either_edition_is_ready() {
+            for edition in [Engine::Mihomo, Engine::Rust] {
+                let cfg = EditionConfig::for_engine(edition);
+                let mut status = WinServiceStatus {
+                    supported: true,
+                    state: ServiceState::NeedsRepair,
+                    service_name: cfg.service_name.to_string(),
+                    installed_version: Some(expected_version().into()),
+                    expected_version: expected_version().into(),
+                    active_kernel_pid: None,
+                    detail: Some(Stage::Pipe.diagnostic(109)),
+                };
+                assert_eq!(
+                    wait_ready(|| status.clone(), Duration::ZERO).unwrap_err(),
+                    "service:Pipe:109"
+                );
+                let delayed = status.clone();
+                status.state = ServiceState::Running;
+                status.detail = None;
+                let mut checks = [delayed, status.clone()].into_iter();
+                let result = wait_ready(|| checks.next().unwrap(), Duration::from_secs(2)).unwrap();
+                assert_eq!(result, status);
+            }
+        }
     }
 
     fn parse_policy_source_arg(args: &[String]) -> Option<ServiceInstallContext> {
@@ -2788,24 +3276,23 @@ mod platform {
                 unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
                 true
             }
-            FLAG_INSTALL | FLAG_REPAIR => {
+            FLAG_INSTALL | FLAG_REPAIR | FLAG_RESTART | FLAG_UNINSTALL => {
                 crate::shutdown::configure_helper_process();
+                if let Some(token) = args
+                    .windows(2)
+                    .find(|pair| pair[0] == FLAG_PROGRESS)
+                    .and_then(|pair| pair[1].parse().ok())
+                {
+                    let _ = REPORT_TO.set(token);
+                }
                 let ctx = parse_policy_source_arg(&args);
-                let code = if install_or_repair_elevated(cfg, ctx).is_ok() {
-                    0
-                } else {
-                    1
+                if ctx.is_none() && args.iter().any(|a| a == FLAG_POLICY_SOURCE) {
+                    std::process::exit(Stage::Register.exit_code(io::Error::other("策略无效")));
+                }
+                let code = match run_elevated(flag, ctx) {
+                    Ok(()) => 0,
+                    Err(error) => current_stage().exit_code(error),
                 };
-                std::process::exit(code);
-            }
-            FLAG_UNINSTALL => {
-                crate::shutdown::configure_helper_process();
-                let code = if uninstall_elevated(cfg).is_ok() { 0 } else { 1 };
-                std::process::exit(code);
-            }
-            FLAG_RESTART => {
-                crate::shutdown::configure_helper_process();
-                let code = if restart_elevated(cfg).is_ok() { 0 } else { 1 };
                 std::process::exit(code);
             }
             _ => false,
@@ -2814,7 +3301,7 @@ mod platform {
 
     fn kill_switch_request(request: &ServiceRequest) -> Result<bool, String> {
         let cfg = EditionConfig::current();
-        let pipe = connect_pipe_overlapped(cfg.pipe_name, 800).map_err(|err| err.to_string())?;
+        let pipe = Arc::new(connect_pipe_overlapped(cfg.pipe_name, 800).map_err(|err| err.to_string())?);
         let line = serde_json::to_string(request).map_err(|e| e.to_string())? + "\n";
         pipe.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         let mut reader = OverlappedLineReader::new(Arc::clone(&pipe));
@@ -3218,8 +3705,7 @@ mod platform {
     impl WinServiceSession {
         pub fn try_connect() -> Result<Self, String> {
             let cfg = EditionConfig::current();
-            let pipe =
-                connect_pipe_overlapped(cfg.pipe_name, 800).map_err(|err| err.to_string())?;
+            let pipe = Arc::new(connect_pipe_overlapped(cfg.pipe_name, 800).map_err(|err| err.to_string())?);
             let req =
                 serde_json::to_string(&ServiceRequest::Ping).map_err(|e| e.to_string())? + "\n";
             pipe.write_all(req.as_bytes()).map_err(|e| e.to_string())?;

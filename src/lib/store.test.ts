@@ -2075,6 +2075,98 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
     expect(await store.openDataDir()).toBeTruthy()
   })
 
+  it('tracks a single Windows service repair and replaces stale errors without touching takeover preferences', async () => {
+    const backend = createDemoBackend({ os: 'windows', winServiceState: 'needs_repair' })
+    const store = createStore(backend)
+    cleanup.push(() => store.stop())
+    await store.start()
+    await flushPromises()
+    const before = store.snapshot.value
+    const initial = await backend.winServiceStatus()
+    const read = vi.spyOn(backend, 'winServiceStatus')
+    const first = deferred<typeof initial>()
+    const repair = vi.spyOn(backend, 'repairWinService').mockReturnValueOnce(first.promise)
+    const pending = store.repairWinService()
+    await store.repairWinService()
+    expect(repair).toHaveBeenCalledTimes(1)
+    expect(store.winServiceStage.value).toBe('Authorize')
+    read.mockResolvedValueOnce({ ...initial, detail: 'progress:Stop' })
+    await vi.advanceTimersByTimeAsync(150)
+    expect(store.winServiceStage.value).toBe('Stop')
+    read.mockResolvedValueOnce({ ...initial, detail: 'progress:Start' })
+    await vi.advanceTimersByTimeAsync(150)
+    expect(store.winServiceStage.value).toBe('Start')
+    first.resolve({ ...initial, detail: 'service:Pipe:109' })
+    expect(await pending).toBeUndefined()
+    expect(store.winService.value).toEqual(initial)
+    expect(store.winServiceStage.value).toBeNull()
+    expect(store.toasts.value.map(item => item.tone)).toEqual(['error'])
+    expect(store.toasts.value[0]?.text).toContain('Win32 109')
+    const retry = store.repairWinService()
+    await vi.advanceTimersByTimeAsync(150)
+    expect((await retry)?.state).toBe('running')
+    expect(store.winServiceFailure.value).toBeNull()
+    expect(store.winServiceHistory.value[0]).toContain('Win32 109')
+    expect(store.toasts.value.map(item => item.tone)).toEqual(['success'])
+    expect(store.snapshot.value.tun_wanted).toBe(before.tun_wanted)
+    expect(store.snapshot.value.tun).toBe(false)
+    expect(store.snapshot.value.system_proxy).toBe(before.system_proxy)
+  })
+
+  it('does not re-prompt after Windows service authorization is cancelled or report stale running status as repaired', async () => {
+    const backend = createDemoBackend({ os: 'windows', winServiceState: 'needs_repair' })
+    const store = createStore(backend)
+    cleanup.push(() => store.stop())
+    const initial = await backend.winServiceStatus()
+    const read = vi.spyOn(backend, 'winServiceStatus')
+    const repair = vi.spyOn(backend, 'repairWinService').mockRejectedValueOnce('service:Authorize:1223')
+    await store.repairWinService()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(repair).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(store.toasts.value[0]?.text).toContain('已取消授权')
+    expect(store.toasts.value[0]?.tone).toBe('info')
+    repair.mockResolvedValueOnce({ ...initial, detail: null, state: 'running' })
+    await store.repairWinService()
+    expect(store.toasts.value.map(item => item.tone)).toEqual(['error'])
+    expect(store.winService.value?.state).toBe('needs_repair')
+    repair.mockRejectedValueOnce(new Error('C:/Users/private/profile?token=secret'))
+    await store.repairWinService()
+    expect(JSON.stringify([store.toasts.value, store.winServiceHistory.value])).not.toMatch(/secret|private/)
+  })
+
+  it.each([
+    ['Stop', 1460, '等待进程退出'],
+    ['Start', 1053, '启动超时'],
+    ['Runtime', 2, 'wintun.dll'],
+    ['Register', 5, '管理员权限'],
+    ['Pipe', 109, '服务通信未就绪'],
+  ])('shows Windows service recovery advice at %s', async (stage, code, advice) => {
+    const backend = createDemoBackend({ os: 'windows', winServiceState: 'needs_repair' })
+    const store = createStore(backend)
+    cleanup.push(() => store.stop())
+    vi.spyOn(backend, 'repairWinService').mockRejectedValueOnce(new Error(`service:${stage}:${code}`))
+    await store.repairWinService()
+    expect(store.toasts.value).toHaveLength(1)
+    expect(store.toasts.value[0]?.text).toContain(advice)
+    expect(store.toasts.value[0]?.text).toContain(`Win32 ${code}`)
+    expect(store.winServiceHistory.value[0]).toContain(advice)
+  })
+
+  it('keeps GEO save exceptions and input errors out of logs and notifications even when clearing URLs', async () => {
+    const { store, backend } = setupLiveDemo()
+    const secret = 'https://name:pass@private.invalid/?token=secret'
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(backend, 'saveSettings')
+      .mockRejectedValueOnce(new Error(secret))
+      .mockResolvedValueOnce({ ...emptySnapshot(), input_error: secret })
+    await store.saveSettings({ geo_urls: store.snapshot.value.settings.geo_urls })
+    await store.saveSettings({ geo_urls: store.snapshot.value.settings.geo_urls })
+    expect(log.mock.calls[0]?.[0].message).not.toContain(secret)
+    expect(store.snapshot.value.input_error).toContain('GEO')
+    expect(JSON.stringify(store.toasts.value)).not.toContain('secret')
+  })
+
   it('exercises R4 Windows service, R5 Wi-Fi scene, R6 WebDAV auto-sync & conflict, and catalog platform gating', async () => {
     // R4 Windows service on Windows demo
     const winBackend = createDemoBackend({

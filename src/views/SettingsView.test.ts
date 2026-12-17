@@ -542,6 +542,40 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
+  it('exposes Windows repair progress and sanitized diagnostics, then verifies readiness on retry', async () => {
+    const backend = createDemoBackend({ os: 'windows', winServiceState: 'needs_repair' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      await store.start()
+      store.settingsTab.value = 'tun'
+      await flushPromises()
+      const status = await backend.winServiceStatus()
+      vi.spyOn(backend, 'winServiceStatus').mockResolvedValueOnce({ ...status, detail: 'C:/Users/name?token=secret' })
+      vi.spyOn(backend, 'repairWinService').mockRejectedValueOnce('service:Files:32')
+      const copy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+      const repair = wrapper.get('[data-testid="win-service-repair"]')
+      await repair.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="win-service-failure"]').text()).toContain('文件仍被占用')
+      await wrapper.get('[data-testid="win-service-copy"]').trigger('click')
+      expect(copy.mock.calls[0]?.[0]).toContain('Win32 32')
+      expect(copy.mock.calls[0]?.[0]).not.toMatch(/Users|secret/)
+      expect(wrapper.get('[data-testid="win-service-row"]').text()).not.toContain('secret')
+      expect(repair.text()).toContain('重试修复')
+      await repair.trigger('click')
+      expect(wrapper.get('[data-testid="win-service-progress"]').text()).toContain('等待系统授权')
+      expect(repair.attributes('disabled')).toBeDefined()
+      await vi.waitFor(() => expect(store.busy.winService).toBeFalsy())
+      expect(wrapper.find('[data-testid="win-service-failure"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="win-service-row"]').text()).toContain('后台服务已就绪')
+      expect(store.toasts.value.map(item => item.tone)).toEqual(['success'])
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
   it('shows Windows background service controls in TunPane only on Windows and supports install/repair/restart/uninstall (R4)', async () => {
     // Non-Windows (macOS): completely hidden from TunPane and settings search.
     const macBackend = createDemoBackend({ os: 'macos' })
@@ -986,7 +1020,7 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
 
-    // Mobile (Android): hides desktop takeover -> 6 categories in 3 groups (+ Android apps entry) + dedicated Tools & Diagnostics section.
+    // Android keeps the Apps entry and groups Tools & Diagnostics under System.
     const androidBackend = createDemoBackend({ platform: 'android' })
     const androidStore = createStore(androidBackend)
     const androidWrapper = mount(SettingsView, {
@@ -998,12 +1032,11 @@ describe('SettingsView & panes (T7)', () => {
       androidStore.start()
       await flushPromises()
       const groups = androidWrapper.findAll('section.sgroup[data-group]')
-      expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system', 'tools'])
+      expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
       expect(groups.map((group) => group.findAll('[data-testid^="open-"]').map((row) => row.attributes('data-testid')))).toEqual([
         ['open-network', 'open-apps', 'open-nodes'],
         ['open-general', 'open-appearance'],
-        ['open-kernel', 'open-about'],
-        ['open-tools'],
+        ['open-kernel', 'open-tools', 'open-about'],
       ])
       expect(androidWrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
       expect(androidWrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
@@ -1223,7 +1256,7 @@ describe('SettingsView & panes (T7)', () => {
 
       // Grouped rows show live current values.
       const value = (id: string) => wrapper.get(`[data-testid="open-${id}"] .srow-value`).text()
-      expect(value('network')).toBe(':7890')
+      expect(value('network')).toBe('端口 7890')
       expect(value('appearance')).toBe('自动')
       expect(value('about')).toMatch(/^v\d/)
       expect(value('tools')).toBe('连接 · 诊断 · 统计')
