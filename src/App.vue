@@ -573,15 +573,14 @@ watch(
   },
 )
 
-let lastWidth = width.value
-
 function onResize() {
   const nextWidth = props.width ?? window.innerWidth
+  // A soft keyboard can shrink a tablet's height without rotating it. Keep
+  // the current layout and focused input until the viewport width changes.
+  if (nextWidth === width.value) return
+  width.value = nextWidth
   height.value = window.innerHeight
-  if (props.width == null) width.value = nextWidth
   // Width changes invalidate saved offsets of inactive pages while preserving the active scroll position.
-  if (nextWidth === lastWidth) return
-  lastWidth = nextWidth
   scrollPositions.clear()
 }
 

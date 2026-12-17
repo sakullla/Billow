@@ -629,6 +629,35 @@ describe('phone layout', () => {
     }
   })
 
+  it('preserves Android tablet search focus when the keyboard changes only the viewport height', async () => {
+    vi.useFakeTimers()
+    const original = [window.innerWidth, window.innerHeight]
+    try {
+      window.innerWidth = 1280
+      window.innerHeight = 800
+      const backend = createDemoBackend({ platform: 'android' })
+      const wrapper = mount(App, { props: { backend }, attachTo: document.body })
+      mounted.push(wrapper)
+      await settle(50)
+      storeOf(wrapper).go('settings')
+      await flushPromises()
+      const search = wrapper.get<HTMLInputElement>('[data-testid="settings-search"]')
+      search.element.focus()
+      await search.setValue('dns')
+      for (const height of [480, 800]) {
+        window.innerHeight = height
+        window.dispatchEvent(new Event('resize'))
+        await flushPromises()
+        expect(wrapper.find('.sidebar').exists()).toBe(true)
+        expect(document.activeElement).toBe(search.element)
+        expect(search.element.value).toBe('dns')
+      }
+    } finally {
+      window.innerWidth = original[0]
+      window.innerHeight = original[1]
+    }
+  })
+
   it('marks iPad-width iOS viewports with data-ios without data-ios-compact and cleans up on unmount', async () => {
     vi.useFakeTimers()
     const backend = createDemoBackend({ os: 'ios' })
