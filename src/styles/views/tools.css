@@ -1477,6 +1477,12 @@ html[data-col-resizing] * {
 .geo-url-actions .btn {
   min-height: var(--touch-min);
 }
+html.compact[data-keyboard] .modal-foot .geo-url-actions .btn {
+  flex: 0 1 auto;
+}
+html[data-keyboard] .geo-url-row {
+  scroll-margin-block: 4px;
+}
 @container (max-width: 500px) {
   .geo-url-row {
     grid-template-columns: minmax(0, 1fr);

@@ -8,7 +8,109 @@ use crate::packed::{self, PackedResource};
 const FILES: [&str; 4] = ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"];
 const COUNTRY_NAMES: [&str; 3] = ["Country.mmdb", "geoip.db", "geoip.metadb"];
 
-fn usable_cache(path: &Path) -> bool { usable_geo(path, path) }
+pub(crate) fn usable_cache(path: &Path) -> bool { usable_geo(path, path) }
+
+/// Downloads are untrusted. Use the destination name because the temporary
+/// file still ends in ".part". Inspect DAT records before publishing them.
+pub(crate) fn usable_download(path: &Path, name: &Path) -> bool {
+    if !name.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dat")) {
+        // A marker alone may survive a truncated download. Check the metadata
+        // map and its search-tree dimensions before replacing a usable file.
+        return mmdb_metadata(path).is_some_and(|metadata| {
+            let number = |key: &[u8]| -> Option<u64> {
+                let at = metadata.windows(key.len()).position(|part| part == key)? + key.len();
+                let tag = *metadata.get(at)?;
+                let size = (tag & 31) as usize;
+                if !matches!(tag >> 5, 5 | 6) || size > 4 { return None; }
+                Some(metadata.get(at + 1..at + 1 + size)?.iter().fold(0, |v, &b| v * 256 + u64::from(b)))
+            };
+            metadata.first().is_some_and(|tag| tag >> 5 == 7)
+                && matches!(number(b"ip_version"), Some(4 | 6))
+                && matches!(number(b"record_size"), Some(24 | 28 | 32))
+                && number(b"node_count").is_some_and(|n| n > 0)
+                && metadata.windows(13).any(|key| key == b"database_type")
+        });
+    }
+    let geoip = name.file_name().is_some_and(|name| name.eq_ignore_ascii_case("geoip.dat"));
+    valid_dat(path, geoip).unwrap_or(false)
+}
+
+fn varint(input: &mut impl Read) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let mut byte = [0];
+        input.read_exact(&mut byte).ok()?;
+        if shift == 63 && byte[0] > 1 { return None; }
+        value |= u64::from(byte[0] & 127) << shift;
+        if byte[0] < 128 { return Some(value); }
+    }
+    None
+}
+
+// GeoIPList and GeoSiteList use the same protobuf envelope. Validate every
+// length and nested rule, keeping only one country or domain group in memory.
+fn valid_dat(path: &Path, geoip: bool) -> Option<bool> {
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut input = BufReader::new(file).take(len);
+    let mut entry = Vec::new();
+    let mut has_rules = false;
+    while input.limit() > 0 {
+        if varint(&mut input)? != 10 { return None; }
+        let size = varint(&mut input)?;
+        if size > input.limit() { return None; }
+        entry.resize(usize::try_from(size).ok()?, 0);
+        input.read_exact(&mut entry).ok()?;
+        let mut code = false;
+        dat_fields(&entry, |tag, bytes, _| {
+            match tag {
+                10 => code = !std::str::from_utf8(bytes).ok()?.trim().is_empty(),
+                18 => {
+                    let mut value = false;
+                    let mut kind = 0;
+                    let mut max_prefix = 0;
+                    dat_fields(bytes, |tag, bytes, number| {
+                        match (geoip, tag) {
+                            (true, 10) if matches!(bytes.len(), 4 | 16) => {
+                                value = true;
+                                max_prefix = bytes.len() * 8;
+                            }
+                            (true, 16) | (false, 8) => kind = number,
+                            (false, 18) => value = !std::str::from_utf8(bytes).ok()?.is_empty(),
+                            _ => {}
+                        }
+                        Some(())
+                    })?;
+                    if !value || kind > if geoip { max_prefix as u64 } else { 3 } { return None; }
+                    has_rules = true;
+                }
+                _ => {}
+            }
+            Some(())
+        })?;
+        if !code { return None; }
+    }
+    Some(has_rules)
+}
+
+fn dat_fields(mut data: &[u8], mut visit: impl FnMut(u64, &[u8], u64) -> Option<()>) -> Option<()> {
+    while !data.is_empty() {
+        let tag = varint(&mut data)?;
+        if tag < 8 { return None; }
+        let mut number = 0;
+        let size = match tag & 7 {
+            0 => { number = varint(&mut data)?; 0 }
+            1 => 8,
+            2 => usize::try_from(varint(&mut data)?).ok()?,
+            5 => 4,
+            _ => return None,
+        };
+        let (bytes, rest) = data.split_at_checked(size)?;
+        visit(tag, bytes, number)?;
+        data = rest;
+    }
+    Some(())
+}
 
 fn usable_geo(path: &Path, name: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else { return false; };
@@ -18,15 +120,18 @@ fn usable_geo(path: &Path, name: &Path) -> bool {
     }) { return true; }
     // Interrupted upstream downloads can leave nonempty MMDB files. Their
     // required metadata footer is missing; do not mistake them for user updates.
-    let read_footer = || -> io::Result<bool> {
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(meta.len().saturating_sub(128 * 1024)))?;
-        let mut footer = Vec::new();
-        file.take(128 * 1024).read_to_end(&mut footer)?;
-        let marker = b"\xab\xcd\xefMaxMind.com";
-        Ok(footer.windows(marker.len()).any(|part| part == marker))
-    };
-    read_footer().unwrap_or(false)
+    mmdb_metadata(path).is_some()
+}
+
+fn mmdb_metadata(path: &Path) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut footer = Vec::new();
+    file.take(128 * 1024).read_to_end(&mut footer).ok()?;
+    let marker = b"\xab\xcd\xefMaxMind.com";
+    let at = footer.windows(marker.len()).rposition(|part| part == marker)?;
+    Some(footer.split_off(at + marker.len()))
 }
 
 pub fn country_file(home: &Path) -> Option<PathBuf> {

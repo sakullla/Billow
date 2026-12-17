@@ -8,6 +8,7 @@ export interface GeoUpdate {
   file: GeoFile
   mirror: Exclude<GeoSource, ''> | null
   error: string | null
+  sync?: 'pending' | 'synced' | 'reconnect' | 'failed' | null
 }
 
 export interface GeoBatch {

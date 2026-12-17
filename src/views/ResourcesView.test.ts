@@ -135,6 +135,29 @@ describe('GEO download URLs', () => {
     })
   })
 
+  it('distinguishes private downloads from synced and active Packet Tunnel files', async () => {
+    const { backend } = await setup()
+    const files = await backend.geoFiles()
+    const update = vi.spyOn(backend, 'upgradeGeo')
+    await openEditor()
+    for (const sync of ['failed', 'reconnect', 'synced'] as const) {
+      update.mockImplementationOnce(async (_keys, _once, progress) => {
+        const item = { file: files[0], error: null, mirror: null }
+        progress({ ...item, sync: 'pending' })
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        return { files, results: [{ ...item, sync }], activation_failed: sync === 'failed' }
+      })
+      button('upgrade-geo-geoip').click()
+      await settle()
+      expect(button('geo-file-list').textContent).toContain('已下载，等待同步')
+      await settle(150)
+      const status = { failed: '已下载，同步或重载失败', reconnect: '已同步，重新连接后生效', synced: '已同步' }
+      expect(button('geo-file-list').textContent).toContain(status[sync])
+      expect(button('geo-modal-report').textContent).toContain('已下载 1 项')
+      expect(button('geo-modal-report').textContent).not.toContain('成功 1 项')
+    }
+  })
+
   it('streams partial success, ignores late progress, and retries only failures via the requested source', async () => {
     const { backend, store } = await setup()
     const urls = { ...defaultGeoUrls(), geoip: 'https://custom.invalid/ip?token=secret' }

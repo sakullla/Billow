@@ -403,15 +403,19 @@ const GEO_URL_FIELDS: { key: keyof GeoUrls; label: string }[] = [
 ]
 const geoOpen = ref(false)
 const geoSheet = ref<HTMLElement | null>(null)
+
+function revealGeoRow() {
+  const row = document.activeElement?.closest('.geo-url-row')
+  if (row && geoSheet.value?.contains(row)) row.scrollIntoView?.({ block: 'nearest' })
+}
+
 watch(geoSheet, (sheet, _, onCleanup) => {
   const body = sheet?.closest('.modal-body')
   if (!body || typeof ResizeObserver === 'undefined') return
   // Native IME insets can shrink the sheet after the browser focused the field.
-  const observer = new ResizeObserver(() => {
-    const row = document.activeElement?.closest('.geo-url-row')
-    if (row && body.contains(row)) row.scrollIntoView({ block: 'nearest' })
-  })
+  const observer = new ResizeObserver(revealGeoRow)
   observer.observe(body)
+  sheet?.querySelectorAll('.geo-url-row').forEach((row) => observer.observe(row))
   onCleanup(() => observer.disconnect())
 })
 const geoSettings = computed(() => snap.value.settings)
@@ -531,7 +535,7 @@ function saveGeo(patch: Partial<KernelSettings>) {
   if (!geoLocked.value) void store.saveSettings(patch)
 }
 
-type GeoStatus = { origin: GeoOrigin; state: 'pending' | 'success' | 'failed'; error?: string }
+type GeoStatus = { origin: GeoOrigin; state: 'pending' | 'success' | 'failed'; error?: string; sync?: GeoUpdate['sync'] }
 const geoStatus = reactive<Record<string, GeoStatus>>({})
 const activationFailed = ref(false)
 const failedGeoKeys = computed(() => geoKeys.filter((key) => geoStatus[key]?.state === 'failed'))
@@ -542,6 +546,7 @@ const geoReport = computed(() => {
   const done = statuses.filter((row) => row.state === 'success').length
   const failed = failedGeoKeys.value.length
   if (geoBusy.value) return tr('更新中 · 已完成 {0}/{1}', { 0: done + failed, 1: statuses.length })
+  if (statuses.some((row) => row.sync)) return tr('已下载 {0} 项 · 下载失败 {1} 项', { 0: done, 1: failed })
   return tr('成功 {0} 项 · 失败 {1} 项', { 0: done, 1: failed })
 })
 const retrySource = computed(() => failedGeoKeys.value.map((key) => {
@@ -552,7 +557,11 @@ const retrySource = computed(() => failedGeoKeys.value.map((key) => {
 function geoStatusText(key: string) {
   const row = geoStatus[key]
   if (!row) return ''
-  const status = row.state === 'pending' ? tr('更新中') : row.state === 'success' ? tr('更新成功') : geoFailure(row.error ?? '')
+  let status = row.state === 'pending' ? tr('更新中') : row.state === 'success' ? tr('更新成功') : geoFailure(row.error ?? '')
+  if (row.sync === 'pending') status = tr('已下载，等待同步')
+  if (row.sync === 'synced') status = tr('已同步')
+  if (row.sync === 'reconnect') status = tr('已同步，重新连接后生效')
+  if (row.sync === 'failed') status = tr('已下载，同步或重载失败')
   return `${status} · ${originLabel(row.origin)}`
 }
 
@@ -580,12 +589,13 @@ async function upgradeGeo(keys: GeoKey[] = geoKeys, jsdelivrOnce = false) {
   for (const key of keys) {
     geoStatus[key] = { state: 'pending', origin: jsdelivrOnce ? 'jsdelivr' : geoOrigin(geoSettings.value, key) }
   }
-  const update = ({ file, error, mirror }: GeoUpdate) => {
+  const update = ({ file, error, mirror, sync }: GeoUpdate) => {
     if (disposed || version !== geoLoadVersion || !geoBusy.value || !keys.includes(file.key as GeoKey)) return
     geoStatus[file.key] = {
       origin: mirror ?? geoStatus[file.key].origin,
       state: error ? 'failed' : 'success',
       error: error ?? undefined,
+      sync,
     }
     geoFiles.value = geoFiles.value.map((old) => old.key === file.key ? file : old)
   }
@@ -1233,6 +1243,7 @@ onMounted(() => {
                   :aria-invalid="Boolean(geoErrors[item.key])"
                   :aria-describedby="geoErrors[item.key] ? `geo-error-${item.key}` : undefined"
                   :data-testid="`geo-url-${item.key}`"
+                  @focus="revealGeoRow"
                   @keydown.enter.prevent="($event.target as HTMLTextAreaElement).blur()"
                 />
                 <p v-if="geoErrors[item.key]" :id="`geo-error-${item.key}`" class="small is-failed" role="alert">{{ geoErrors[item.key] }}</p>
