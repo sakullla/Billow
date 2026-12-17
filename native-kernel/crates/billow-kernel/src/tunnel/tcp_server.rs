@@ -48,6 +48,11 @@ const ADVERTISED_WINDOW: u16 = u16::MAX;
 const DEFAULT_MSS: u16 = 536;
 /// RFC 6298 initial RTO before any RTT measurement.
 const INITIAL_RTO: Duration = Duration::from_secs(1);
+/// Minimum RTO after an RTT sample: a local TUN has sub-millisecond RTT, so
+/// recovering a tail drop in 50 ms avoids multi-second stalls without spurious
+/// retransmissions under mobile scheduling jitter.
+const MIN_RTO: Duration = Duration::from_millis(50);
+const RTT_GRANULARITY: Duration = Duration::from_millis(20);
 const MAX_RTO: Duration = Duration::from_secs(8);
 const MAX_RETRIES: u32 = 8;
 
@@ -159,10 +164,13 @@ pub struct ServerTcp {
     fin_sent: bool,
     fin_acked: bool,
     fin_received: bool,
+    srtt: Option<Duration>,
+    rttvar: Duration,
     rto: Duration,
     window_probe: Option<Instant>,
     window_probe_interval: Duration,
     dup_acks: u32,
+    fast_recovery_end: Option<u32>,
     error: Option<io::Error>,
     outbox: VecDeque<Vec<u8>>,
     reset_pending: bool,
@@ -222,10 +230,13 @@ impl ServerTcp {
             fin_sent: false,
             fin_acked: false,
             fin_received: false,
+            srtt: None,
+            rttvar: Duration::ZERO,
             rto: INITIAL_RTO,
             window_probe: None,
             window_probe_interval: INITIAL_RTO,
             dup_acks: 0,
+            fast_recovery_end: None,
             error: None,
             outbox: VecDeque::new(),
             reset_pending: false,
@@ -457,10 +468,14 @@ impl ServerTcp {
         }
         if seq_after(segment.ack, self.snd_una) {
             self.snd_una = segment.ack;
+            let mut rtt_sample = None;
             while let Some(front) = self.unacked.front() {
                 let end = front.seq.wrapping_add(front.len as u32);
                 if !seq_after(end, self.snd_una) {
                     let sent = self.unacked.pop_front().expect("front exists");
+                    if sent.retransmits == 0 && sent.flags & FLAG_SYN == 0 && sent.len > 0 {
+                        rtt_sample = Some(now.saturating_duration_since(sent.sent_at));
+                    }
                     if sent.flags & FLAG_FIN != 0 {
                         self.fin_acked = true;
                     }
@@ -468,10 +483,25 @@ impl ServerTcp {
                     break;
                 }
             }
-            self.rto = INITIAL_RTO;
+            if let Some(sample) = rtt_sample {
+                self.update_rtt(sample);
+            }
+            self.rto = self.base_rto();
             self.dup_acks = 0;
+            // NewReno partial-ACK recovery: if multiple segments in one burst
+            // were dropped, retransmit the next missing head immediately rather
+            // than waiting for the retransmission timer.
+            let partial_ack = self
+                .fast_recovery_end
+                .is_some_and(|recover| seq_before(self.snd_una, recover));
+            if !partial_ack {
+                self.fast_recovery_end = None;
+            }
             for sent in self.unacked.iter_mut() {
                 sent.retransmits = 0;
+            }
+            if partial_ack && !self.unacked.is_empty() {
+                self.retransmit_front(now, 1);
             }
             // A slow device can grow the send queue to its full window. Free
             // that extra capacity once all data was delivered, without a timer.
@@ -489,6 +519,7 @@ impl ServerTcp {
         {
             self.dup_acks = self.dup_acks.saturating_add(1);
             if self.dup_acks == 3 && self.unacked.front().is_some_and(|sent| sent.retransmits == 0) {
+                self.fast_recovery_end = Some(self.snd_nxt);
                 self.retransmit_front(now, 1);
             }
         }
@@ -619,6 +650,28 @@ impl ServerTcp {
         }
     }
 
+    fn update_rtt(&mut self, sample: Duration) {
+        match self.srtt {
+            None => {
+                self.srtt = Some(sample);
+                self.rttvar = sample / 2;
+            }
+            Some(srtt) => {
+                let delta = srtt.abs_diff(sample);
+                self.rttvar = (self.rttvar * 3 + delta) / 4;
+                self.srtt = Some((srtt * 7 + sample) / 8);
+            }
+        }
+    }
+
+    fn base_rto(&self) -> Duration {
+        let Some(srtt) = self.srtt else {
+            return INITIAL_RTO;
+        };
+        let variance = (self.rttvar * 4).max(RTT_GRANULARITY);
+        srtt.saturating_add(variance).clamp(MIN_RTO, MAX_RTO)
+    }
+
     fn retransmit_front(&mut self, now: Instant, retransmits: u32) {
         let Some(front) = self.unacked.front_mut() else {
             return;
@@ -630,8 +683,35 @@ impl ServerTcp {
         self.outbox.push_back(packet);
     }
 
+    /// True when queued stream bytes or a pending FIN are ready to transmit
+    /// within the peer's receive window (used to pause and resume emission
+    /// under egress backpressure).
+    pub(super) fn has_pending_data(&self) -> bool {
+        if self.error.is_some()
+            || !matches!(
+                self.state,
+                ServerState::Established | ServerState::CloseWait
+            )
+        {
+            return false;
+        }
+        let fin_due = self.app_shutdown && self.send_queue.is_empty() && !self.fin_sent;
+        if self.send_queue.is_empty() && !fin_due {
+            return false;
+        }
+        let inflight = self.snd_nxt.wrapping_sub(self.snd_una) as usize;
+        (self.snd_wnd as usize).saturating_sub(inflight) > 0
+    }
+
     /// The next IP packet this connection wants to emit, if any.
     pub fn poll_transmit(&mut self, now: Instant) -> Option<Vec<u8>> {
+        self.poll_transmit_with_data(now, true)
+    }
+
+    /// Like [`ServerTcp::poll_transmit`], but when `allow_data` is false only
+    /// control packets (RST, retransmissions, SYN-ACK, ACKs) are emitted while
+    /// queued stream data waits for egress capacity.
+    pub(super) fn poll_transmit_with_data(&mut self, now: Instant, allow_data: bool) -> Option<Vec<u8>> {
         if self.reset_pending {
             self.reset_pending = false;
             return Some(self.packet(self.snd_nxt, self.rcv_nxt, FLAG_RST | FLAG_ACK, None, &[]));
@@ -669,7 +749,7 @@ impl ServerTcp {
             self.ack_pending = false;
             return Some(self.packet(self.snd_nxt, self.rcv_nxt, FLAG_ACK, None, &[]));
         }
-        if self.state == ServerState::Closed {
+        if self.state == ServerState::Closed || !allow_data {
             return None;
         }
         let can_send = matches!(
@@ -1358,5 +1438,120 @@ mod tests {
         connection.on_packet(&packet, Instant::now());
         assert!(connection.failure().is_none());
         assert!(connection.take_received().is_none());
+    }
+
+    #[test]
+    fn rtt_estimation_lowers_rto_for_fast_local_tun_and_ignores_retransmits() {
+        let syn_bytes = syn_packet(1, Some(1200));
+        let syn = parse_segment(&syn_bytes).unwrap();
+        let mut connection = ServerTcp::accept(config(), &syn);
+        let device_seq = permissive_peer(&mut connection);
+        let t0 = Instant::now();
+        assert_eq!(connection.enqueue(&[1u8; 2400]), 2400);
+        let first_raw = connection.poll_transmit(t0).unwrap();
+        let first = parse_segment(&first_raw).unwrap();
+        let second_raw = connection.poll_transmit(t0).unwrap();
+        let second = parse_segment(&second_raw).unwrap();
+
+        // Acknowledge first segment after a 2 ms local TUN round trip.
+        let t1 = t0 + Duration::from_millis(2);
+        let ack1 = build_tcp_packet(
+            config().remote, config().local, config().remote_port, config().local_port,
+            device_seq, first.seq.wrapping_add(first.payload.len() as u32),
+            FLAG_ACK, 65_535, None, &[], 64,
+        ).unwrap();
+        connection.on_packet(&ack1, t1);
+        assert_eq!(connection.rto, MIN_RTO);
+
+        // Second segment times out at MIN_RTO (50 ms), not INITIAL_RTO (1 s).
+        let t2 = t0 + MIN_RTO;
+        connection.on_timer(t2);
+        let retry_raw = connection.poll_transmit(t2).unwrap();
+        let retry = parse_segment(&retry_raw).unwrap();
+        assert_eq!(retry.seq, second.seq);
+        assert_eq!(connection.rto, MIN_RTO * 2);
+
+        // Karn's algorithm: acknowledging a retransmitted segment resets RTO to
+        // base_rto without folding the retransmission delay into SRTT.
+        let t3 = t2 + Duration::from_millis(400);
+        let ack2 = build_tcp_packet(
+            config().remote, config().local, config().remote_port, config().local_port,
+            device_seq, second.seq.wrapping_add(second.payload.len() as u32),
+            FLAG_ACK, 65_535, None, &[], 64,
+        ).unwrap();
+        connection.on_packet(&ack2, t3);
+        assert_eq!(connection.rto, MIN_RTO);
+    }
+
+    #[test]
+    fn partial_ack_in_fast_recovery_retransmits_next_missing_segment() {
+        let syn_bytes = syn_packet(1, Some(1200));
+        let syn = parse_segment(&syn_bytes).unwrap();
+        let mut connection = ServerTcp::accept(config(), &syn);
+        let device_seq = permissive_peer(&mut connection);
+        let now = Instant::now();
+        assert_eq!(connection.enqueue(&[7u8; 6000]), 6000);
+        let mut sent = Vec::new();
+        while let Some(pkt) = connection.poll_transmit(now) {
+            sent.push(parse_segment(&pkt).unwrap().seq);
+        }
+        assert_eq!(sent.len(), 5);
+
+        // Simulate segments 0 and 1 dropped while 2, 3, 4 arrive -> 3 dup ACKs for sent[0].
+        let dup_ack = build_tcp_packet(
+            config().remote, config().local, config().remote_port, config().local_port,
+            device_seq, sent[0], FLAG_ACK, 65_535, None, &[], 64,
+        ).unwrap();
+        let soon = now + Duration::from_millis(5);
+        for _ in 0..3 {
+            connection.on_packet(&dup_ack, soon);
+        }
+        let r0_raw = connection.poll_transmit(soon).unwrap();
+        let r0 = parse_segment(&r0_raw).unwrap();
+        assert_eq!(r0.seq, sent[0]);
+
+        // Device receives r0 and sends a partial ACK for sent[1] (still missing sent[1]).
+        let partial_ack = build_tcp_packet(
+            config().remote, config().local, config().remote_port, config().local_port,
+            device_seq, sent[1], FLAG_ACK, 65_535, None, &[], 64,
+        ).unwrap();
+        connection.on_packet(&partial_ack, soon + Duration::from_millis(2));
+        let r1_raw = connection.poll_transmit(soon + Duration::from_millis(2)).unwrap();
+        let r1 = parse_segment(&r1_raw).unwrap();
+        assert_eq!(r1.seq, sent[1], "NewReno partial ACK must immediately retransmit next gap");
+    }
+
+    #[test]
+    fn egress_backpressure_pauses_data_while_allowing_acks() {
+        let syn_bytes = syn_packet(1, Some(1200));
+        let syn = parse_segment(&syn_bytes).unwrap();
+        let mut connection = ServerTcp::accept(config(), &syn);
+        let device_seq = permissive_peer(&mut connection);
+        let now = Instant::now();
+
+        // Device sends data -> our ACK is pending; upstream also queues data.
+        let inbound = build_tcp_packet(
+            config().remote, config().local, config().remote_port, config().local_port,
+            device_seq, connection.snd_una, FLAG_ACK | FLAG_PSH, 65_535, None, b"ping", 64,
+        ).unwrap();
+        connection.on_packet(&inbound, now);
+        assert_eq!(connection.enqueue(&[9u8; 2400]), 2400);
+        assert!(connection.has_pending_data());
+
+        // Under backpressure, the pure ACK goes out but stream data stays queued.
+        let ack_raw = connection.poll_transmit_with_data(now, false).unwrap();
+        let ack = parse_segment(&ack_raw).unwrap();
+        assert_eq!(ack.flags & FLAG_ACK, FLAG_ACK);
+        assert!(ack.payload.is_empty());
+        assert!(connection.poll_transmit_with_data(now, false).is_none());
+        assert!(connection.has_pending_data());
+
+        // Once capacity returns, all 2400 queued bytes transmit cleanly.
+        let mut sent = 0;
+        while let Some(pkt) = connection.poll_transmit_with_data(now, true) {
+            sent += parse_segment(&pkt).unwrap().payload.len();
+        }
+        assert_eq!(sent, 2400);
+        assert!(!connection.has_pending_data());
     }
 }

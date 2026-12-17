@@ -27,7 +27,7 @@ use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -55,8 +55,24 @@ pub struct AndroidVpnOptions {
 impl Default for AndroidVpnOptions {
     fn default() -> Self {
         AndroidVpnOptions {
-            tunnel: TunnelOptions::default(),
-            egress_queue: 256,
+            tunnel: TunnelOptions {
+                // Match the window-scaled data plane while bounding per-flow
+                // memory (queued + in-flight) on mobile so a fast upstream
+                // cannot bloat unacked buffers up to Android's 8 MiB receive
+                // window or overflow the TUN egress queue.
+                inbound_queue: 64,
+                max_tcp_flows: 256,
+                max_udp_flows: 256,
+                datagram_queue: 512,
+                tcp_window: 1024 * 1024,
+                tcp_buffer_limit: Some(1024 * 1024),
+                buffer_size: 64 * 1024,
+                ..TunnelOptions::default()
+            },
+            // Absorbs multi-flow bursts while the writer drains the TUN fd
+            // (~3 MiB worst-case at 1500 MTU) and leaves headroom for control
+            // packets when TCP data emission applies backpressure.
+            egress_queue: 2048,
         }
     }
 }
@@ -93,6 +109,20 @@ pub struct AndroidVpnStats {
 struct FdSink {
     tx: SyncSender<Option<Vec<u8>>>,
     counters: Arc<FdCounters>,
+    queued: Arc<AtomicUsize>,
+    data_limit: usize,
+    space_available: Arc<Notify>,
+}
+
+fn egress_watermarks(capacity: usize) -> (usize, usize) {
+    let capacity = capacity.max(1);
+    let data_limit = if capacity <= 1 {
+        1
+    } else {
+        capacity.saturating_sub((capacity / 8).clamp(1, 64)).max(1)
+    };
+    let low_water = data_limit / 2;
+    (data_limit, low_water)
 }
 
 impl PacketSink for FdSink {
@@ -104,11 +134,24 @@ impl PacketSink for FdSink {
         if packet.is_empty() {
             return false;
         }
+        self.queued.fetch_add(1, Ordering::AcqRel);
         if self.tx.try_send(Some(packet)).is_ok() {
             return true;
         }
+        let prev = self.queued.fetch_sub(1, Ordering::AcqRel);
+        if prev == self.data_limit {
+            self.space_available.notify_waiters();
+        }
         self.counters.dropped.fetch_add(1, Ordering::Relaxed);
         false
+    }
+
+    fn available_data_slots(&self) -> usize {
+        self.data_limit.saturating_sub(self.queued.load(Ordering::Acquire))
+    }
+
+    fn capacity_notify(&self) -> Option<Arc<Notify>> {
+        Some(self.space_available.clone())
     }
 }
 
@@ -116,6 +159,7 @@ impl PacketSink for FdSink {
 struct PumpControl {
     stopped: AtomicBool,
     stopped_event: Notify,
+    space_available: Arc<Notify>,
     notify: UnixStream,
     wake: UnixStream,
     writer: SyncSender<Option<Vec<u8>>>,
@@ -130,6 +174,7 @@ impl PumpControl {
             // before writing the next packet.
             let _ = self.writer.try_send(None);
             self.stopped_event.notify_waiters();
+            self.space_available.notify_waiters();
         }
     }
 
@@ -197,16 +242,24 @@ impl AndroidVpn {
     ) -> Result<AndroidVpn, String> {
         validate_fd(fd)?;
         let counters = Arc::new(FdCounters::default());
-        let (tx, rx) = sync_channel(options.egress_queue.max(1));
+        let capacity = options.egress_queue.max(1);
+        let (data_limit, low_water) = egress_watermarks(capacity);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let space_available = Arc::new(Notify::new());
+        let (tx, rx) = sync_channel(capacity);
         let sink = Arc::new(FdSink {
             tx: tx.clone(),
             counters: counters.clone(),
+            queued: queued.clone(),
+            data_limit,
+            space_available: space_available.clone(),
         });
         let (notify, wake) = UnixStream::pair()
             .map_err(|error| format!("android-vpn: create pump wake socket: {error}"))?;
         let control = Arc::new(PumpControl {
             stopped: AtomicBool::new(false),
             stopped_event: Notify::new(),
+            space_available: space_available.clone(),
             notify,
             wake,
             writer: tx,
@@ -248,7 +301,19 @@ impl AndroidVpn {
             let tunnel = tunnel.clone();
             std::thread::Builder::new()
                 .name("billow-tun-write".to_string())
-                .spawn(move || writer_loop(fd, control, counters, tunnel, rx))
+                .spawn(move || {
+                    writer_loop(
+                        fd,
+                        control,
+                        counters,
+                        tunnel,
+                        rx,
+                        queued,
+                        data_limit,
+                        low_water,
+                        space_available,
+                    )
+                })
         };
         let writer = match writer {
             Ok(handle) => handle,
@@ -391,14 +456,23 @@ fn reader_loop(fd: RawFd, control: Arc<PumpControl>, counters: Arc<FdCounters>, 
     control.stop();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn writer_loop(
     fd: RawFd,
     control: Arc<PumpControl>,
     counters: Arc<FdCounters>,
     tunnel: Arc<Tunnel>,
     rx: Receiver<Option<Vec<u8>>>,
+    queued: Arc<AtomicUsize>,
+    data_limit: usize,
+    low_water: usize,
+    space_available: Arc<Notify>,
 ) {
     while let Ok(Some(packet)) = rx.recv() {
+        let prev = queued.fetch_sub(1, Ordering::AcqRel);
+        if prev == data_limit || prev == low_water + 1 {
+            space_available.notify_waiters();
+        }
         match write_packet(fd, &packet, &control, &counters, &tunnel) {
             PacketWrite::Written => {
                 counters.written.fetch_add(1, Ordering::Relaxed);
@@ -791,6 +865,7 @@ mod pump_tests {
         let control = PumpControl {
             stopped: AtomicBool::new(false),
             stopped_event: Notify::new(),
+            space_available: Arc::new(Notify::new()),
             notify,
             wake,
             writer,

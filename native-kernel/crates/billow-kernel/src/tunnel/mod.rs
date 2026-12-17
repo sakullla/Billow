@@ -189,6 +189,19 @@ pub trait PacketSink: Send + Sync {
         }
         accepted
     }
+
+    /// Approximate number of additional TCP data packets the sink can queue
+    /// right now without dropping. Non-blocking control traffic (ACK, RST, DNS,
+    /// UDP) still emits directly through `emit`/`emit_batch`.
+    fn available_data_slots(&self) -> usize {
+        usize::MAX
+    }
+
+    /// Signalled when a backpressured sink drains enough packets to accept TCP
+    /// data again (or when the sink stops).
+    fn capacity_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
 }
 
 /// Why an inbound packet did not start or continue a flow.
@@ -404,13 +417,28 @@ impl Inner {
     /// otherwise.
     fn emit(&self, packet: Vec<u8>) {
         if !packet.is_empty() {
-            self.emit_batch(&mut [packet]);
+            let _ = self.emit_batch(&mut [packet]);
         }
     }
 
-    fn emit_batch(&self, packets: &mut [Vec<u8>]) {
+    fn available_data_slots(&self) -> usize {
+        if self.closed.load(Ordering::Relaxed) {
+            return 0;
+        }
         let sink = self.sink.read().unwrap_or_else(|error| error.into_inner());
-        if self.closed.load(Ordering::Relaxed) { return; }
+        sink.as_ref().map_or(usize::MAX, |sink| sink.available_data_slots())
+    }
+
+    fn egress_space_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        let sink = self.sink.read().unwrap_or_else(|error| error.into_inner());
+        sink.as_ref().and_then(|sink| sink.capacity_notify())
+    }
+
+    fn emit_batch(&self, packets: &mut [Vec<u8>]) -> usize {
+        let sink = self.sink.read().unwrap_or_else(|error| error.into_inner());
+        if self.closed.load(Ordering::Relaxed) {
+            return packets.len();
+        }
         let (count, bytes) = if let Some(sink) = sink.as_ref() {
             sink.emit_batch(packets)
         } else {
@@ -426,9 +454,11 @@ impl Inner {
         };
         self.stats.out_packets.fetch_add(count as u64, Ordering::Relaxed);
         self.stats.out_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-        if count < packets.len() {
-            self.stats.dropped_egress.fetch_add((packets.len() - count) as u64, Ordering::Relaxed);
+        let dropped = packets.len().saturating_sub(count);
+        if dropped > 0 {
+            self.stats.dropped_egress.fetch_add(dropped as u64, Ordering::Relaxed);
         }
+        dropped
     }
 
     fn spawn<F>(&self, future: F)
@@ -1242,7 +1272,38 @@ fn reset_for(segment: &crate::outbound::tcp::TcpSegment<'_>) -> Option<Vec<u8>> 
 
 fn flush(inner: &Inner, tcp: &mut ServerTcp) {
     let ready = std::iter::from_fn(|| tcp.poll_transmit(Instant::now()));
-    emit_ready(ready, |packets| inner.emit_batch(packets));
+    emit_ready(ready, |packets| {
+        let _ = inner.emit_batch(packets);
+    });
+}
+
+/// Flushes control and data packets while respecting sink egress backpressure.
+/// Returns `true` when stream data remains queued waiting for egress space.
+fn flush_tcp(inner: &Inner, tcp: &mut ServerTcp) -> bool {
+    let mut batch = Vec::with_capacity(EGRESS_BATCH);
+    loop {
+        let data_budget = inner.available_data_slots().min(EGRESS_BATCH);
+        let mut data_emitted = 0;
+        while batch.len() < EGRESS_BATCH {
+            let allow_data = data_emitted < data_budget;
+            let Some(packet) = tcp.poll_transmit_with_data(Instant::now(), allow_data) else {
+                break;
+            };
+            if allow_data {
+                data_emitted += 1;
+            }
+            batch.push(packet);
+        }
+        if batch.is_empty() {
+            break;
+        }
+        let dropped = inner.emit_batch(&mut batch);
+        batch.clear();
+        if dropped > 0 || inner.available_data_slots() == 0 {
+            break;
+        }
+    }
+    inner.available_data_slots() == 0 && tcp.has_pending_data()
 }
 
 fn emit_ready(mut ready: impl Iterator<Item = Vec<u8>>, mut emit: impl FnMut(&mut [Vec<u8>])) {
@@ -1533,7 +1594,7 @@ async fn tcp_flow(
             pending_write = tcp.take_received_batch(buffer_size);
             write_offset = 0;
         }
-        flush(inner, &mut tcp);
+        let egress_backpressured = flush_tcp(inner, &mut tcp);
         if !upstream_writable && tcp.output_finished() {
             break;
         }
@@ -1542,6 +1603,10 @@ async fn tcp_flow(
             break;
         }
         let deadline = tcp.next_timer().unwrap_or(idle).min(idle);
+        let space_notify = egress_backpressured
+            .then(|| inner.egress_space_notify())
+            .flatten();
+        let wait_egress = space_notify.is_some();
         tokio::select! {
             packet = rx.recv() => match packet {
                 Some(packet) => {
@@ -1550,7 +1615,7 @@ async fn tcp_flow(
                     tcp.on_segment(packet, now);
                     // Coalesce already queued ACKs and small uploads. Bound
                     // each batch so upstream I/O and other flows keep running.
-                    for _ in 0..3 {
+                    for _ in 0..15 {
                         let Ok(packet) = rx.try_recv() else { break };
                         tcp.on_segment(packet, now);
                     }
@@ -1566,6 +1631,15 @@ async fn tcp_flow(
                     break;
                 }
             },
+            _ = async {
+                if let Some(notify) = &space_notify {
+                    let mut notified = std::pin::pin!(notify.notified());
+                    notified.as_mut().enable();
+                    if inner.available_data_slots() == 0 {
+                        notified.await;
+                    }
+                }
+            }, if wait_egress => {},
             write = async {
                 let write_half = write_half.as_mut().expect("writable upstream");
                 if let Some(data) = &pending_write {
@@ -1609,7 +1683,7 @@ async fn tcp_flow(
             read = async {
                 let read_half = read_half.as_mut().expect("readable upstream");
                 read_into_tcp(read_half, &mut tcp, buffer_size).await
-            }, if read_half.is_some() && tcp.can_accept() => match read {
+            }, if read_half.is_some() && !egress_backpressured && tcp.can_accept() => match read {
                 Ok(0) => {
                     read_half = None;
                     tcp.shutdown();

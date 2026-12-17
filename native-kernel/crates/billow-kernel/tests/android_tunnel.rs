@@ -917,3 +917,133 @@ fn a_failed_start_leaves_the_descriptor_open_for_the_caller() {
     unsafe { libc::close(fd) };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn burst_download_under_tight_egress_queue_applies_backpressure_without_drops() {
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let expected = payload.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let target = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept");
+        let mut req = [0u8; 4];
+        socket.read_exact(&mut req).expect("request");
+        socket.write_all(&payload).expect("write payload");
+    });
+
+    let dir = test_dir("egress-backpressure");
+    let config = direct_config();
+    std::fs::write(dir.join("config.yaml"), &config).expect("config.yaml");
+    let (host, peer) = std::os::unix::net::UnixDatagram::pair().expect("socketpair");
+    host.set_nonblocking(true).expect("nonblocking");
+    // macOS defaults AF_UNIX SOCK_DGRAM buffers to ~2 KiB (returning ENOBUFS
+    // after 1–2 packets); size the socketpair buffer like a real TUN queue so
+    // backpressure is exercised through `egress_queue` rather than ENOBUFS.
+    let sock_buf: libc::c_int = 256 * 1024;
+    for sock_fd in [host.as_raw_fd(), peer.as_raw_fd()] {
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            unsafe {
+                libc::setsockopt(
+                    sock_fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&sock_buf as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&sock_buf) as libc::socklen_t,
+                );
+            }
+        }
+    }
+    peer.set_read_timeout(Some(Duration::from_millis(200))).expect("timeout");
+    let fd = host.into_raw_fd();
+    let vpn = AndroidVpn::start(
+        fd,
+        &config,
+        dir.clone(),
+        AndroidVpnOptions {
+            tunnel: TunnelOptions {
+                tcp_window: 256 * 1024,
+                tcp_buffer_limit: Some(256 * 1024),
+                buffer_size: 64 * 1024,
+                ..TunnelOptions::default()
+            },
+            // Tight queue that would overflow without egress backpressure.
+            egress_queue: 24,
+        },
+    )
+    .expect("android tunnel starts");
+
+    let port: u16 = 45_123;
+    // Offer RFC 7323 window scaling (shift 4 -> 1 MiB peer receive window) + MSS 1460.
+    let mut syn_seg = Vec::with_capacity(28);
+    syn_seg.extend_from_slice(&port.to_be_bytes());
+    syn_seg.extend_from_slice(&target.port().to_be_bytes());
+    syn_seg.extend_from_slice(&100u32.to_be_bytes());
+    syn_seg.extend_from_slice(&0u32.to_be_bytes());
+    syn_seg.push(7 << 4); // 28-byte TCP header (20 + 8 bytes of options)
+    syn_seg.push(FLAG_SYN);
+    syn_seg.extend_from_slice(&65_535u16.to_be_bytes());
+    syn_seg.extend_from_slice(&[0, 0]);
+    syn_seg.extend_from_slice(&[0, 0]);
+    // Options: MSS=1460 (4B), NOP (1B), Window Scale=4 (3B)
+    syn_seg.extend_from_slice(&[2, 4, (1460 >> 8) as u8, (1460 & 0xff) as u8, 1, 3, 3, 4]);
+    let syn_csum = ipstack::transport_checksum(DEVICE_IP, target.ip(), ipstack::IPPROTO_TCP, &syn_seg);
+    syn_seg[16..18].copy_from_slice(&syn_csum.to_be_bytes());
+    let syn = ipstack::build_packet(DEVICE_IP, target.ip(), ipstack::IPPROTO_TCP, &syn_seg, 64).unwrap();
+    peer.send(&syn).expect("send SYN");
+
+    let mut buffer = vec![0u8; 65_535];
+    let syn_ack = loop {
+        let n = peer.recv(&mut buffer).expect("recv SYN-ACK");
+        let seg = parse_segment(&buffer[..n]).unwrap();
+        if seg.flags & (FLAG_SYN | FLAG_ACK) == (FLAG_SYN | FLAG_ACK) {
+            break (seg.seq, seg.ack);
+        }
+    };
+    let mut server_next = syn_ack.0.wrapping_add(1);
+    let mut device_seq = syn_ack.1;
+
+    // Third ACK + 4-byte trigger request with large scaled window (65535 << 4 = 1 MiB).
+    let req_pkt = tcp_packet(
+        DEVICE_IP, target.ip(), port, target.port(),
+        device_seq, server_next, FLAG_ACK | FLAG_PSH, b"GET!",
+    );
+    peer.send(&req_pkt).expect("send request");
+    device_seq = device_seq.wrapping_add(4);
+
+    let mut received = Vec::with_capacity(expected.len());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while received.len() < expected.len() {
+        assert!(Instant::now() < deadline, "timed out after {} / {} bytes", received.len(), expected.len());
+        match peer.recv(&mut buffer) {
+            Ok(n) => {
+                let Ok(seg) = parse_segment(&buffer[..n]) else { continue };
+                if seg.src != target.ip() || seg.src_port != target.port() || seg.dst_port != port {
+                    continue;
+                }
+                if !seg.payload.is_empty() && seg.seq == server_next {
+                    received.extend_from_slice(seg.payload);
+                    server_next = server_next.wrapping_add(seg.payload.len() as u32);
+                    // Acknowledge every ~8 segments like a real TCP receiver.
+                    if received.len() % (8 * 1460) < 1460 || received.len() == expected.len() {
+                        let ack_pkt = tcp_packet(
+                            DEVICE_IP, target.ip(), port, target.port(),
+                            device_seq, server_next, FLAG_ACK, &[],
+                        );
+                        peer.send(&ack_pkt).expect("send ACK");
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock || err.kind() == std::io::ErrorKind::TimedOut => continue,
+            Err(err) => panic!("recv failed: {err}"),
+        }
+    }
+
+    assert_eq!(received, expected);
+    let stats = vpn.stats();
+    assert_eq!(stats.fd.dropped, 0, "backpressure must prevent fd egress drops: {stats:?}");
+    assert_eq!(stats.tunnel.dropped_egress, 0, "backpressure must prevent tunnel egress drops: {stats:?}");
+
+    vpn.stop();
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}

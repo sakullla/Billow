@@ -334,20 +334,22 @@ fn run_android_tunnel(
 
     let log_bus = billow_kernel::LogBus::new();
     billow_kernel::install_line_logger(tracing::Level::INFO, log_bus.clone(), true);
+    let defaults = AndroidVpnOptions::default();
     let options = AndroidVpnOptions {
         tunnel: TunnelOptions {
             log_bus: Some(log_bus),
             smart_profile_id: standalone_profile_id(args),
             cache_dir: args.cache_dir.clone(),
             geodata_dir: args.geosite_dir.clone(),
+            max_tcp_flows: args.max_sessions,
             limits: Limits {
                 buffer_size: args.buffer_bytes,
                 max_sessions: args.max_sessions,
                 ..Limits::default()
             },
-            ..TunnelOptions::default()
+            ..defaults.tunnel
         },
-        ..AndroidVpnOptions::default()
+        ..defaults
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

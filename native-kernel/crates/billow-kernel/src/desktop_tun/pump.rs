@@ -7,7 +7,7 @@
 //! Android's inherited-fd pump uses; both entries share it.
 
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -41,6 +41,20 @@ pub struct PumpStats {
 struct DeviceSink {
     tx: SyncSender<Vec<u8>>,
     counters: Arc<PumpCounters>,
+    queued: Arc<AtomicUsize>,
+    data_limit: usize,
+    space_available: Arc<tokio::sync::Notify>,
+}
+
+fn egress_watermarks(capacity: usize) -> (usize, usize) {
+    let capacity = capacity.max(1);
+    let data_limit = if capacity <= 1 {
+        1
+    } else {
+        capacity.saturating_sub((capacity / 8).clamp(1, 64)).max(1)
+    };
+    let low_water = data_limit / 2;
+    (data_limit, low_water)
 }
 
 impl PacketSink for DeviceSink {
@@ -52,13 +66,26 @@ impl PacketSink for DeviceSink {
         if packet.is_empty() {
             return false;
         }
+        self.queued.fetch_add(1, Ordering::AcqRel);
         match self.tx.try_send(packet) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                let prev = self.queued.fetch_sub(1, Ordering::AcqRel);
+                if prev == self.data_limit {
+                    self.space_available.notify_waiters();
+                }
                 self.counters.dropped.fetch_add(1, Ordering::Relaxed);
                 false
             }
         }
+    }
+
+    fn available_data_slots(&self) -> usize {
+        self.data_limit.saturating_sub(self.queued.load(Ordering::Acquire))
+    }
+
+    fn capacity_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.space_available.clone())
     }
 }
 
@@ -73,6 +100,7 @@ pub struct Pump {
 struct Shutdown {
     requested: AtomicBool,
     wake_writer: SyncSender<Vec<u8>>,
+    space_available: Arc<tokio::sync::Notify>,
     device: Arc<dyn TunDevice>,
     on_failure: Option<Arc<tokio::sync::Notify>>,
 }
@@ -91,6 +119,7 @@ impl Shutdown {
             // An empty packet only wakes a blocked writer. If the queue is
             // full, its existing packets already make the writer runnable.
             let _ = self.wake_writer.try_send(Vec::new());
+            self.space_available.notify_waiters();
             self.device.interrupt_read();
             if failed {
                 if let Some(notify) = &self.on_failure {
@@ -119,10 +148,15 @@ impl Pump {
         on_failure: Option<Arc<tokio::sync::Notify>>,
     ) -> Result<Pump, String> {
         let counters = Arc::new(PumpCounters::default());
-        let (tx, rx) = sync_channel::<Vec<u8>>(egress_queue.max(1));
+        let capacity = egress_queue.max(1);
+        let (data_limit, low_water) = egress_watermarks(capacity);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let space_available = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = sync_channel::<Vec<u8>>(capacity);
         let stop = Arc::new(Shutdown {
             requested: AtomicBool::new(false),
             wake_writer: tx.clone(),
+            space_available: space_available.clone(),
             device,
             on_failure,
         });
@@ -147,9 +181,13 @@ impl Pump {
         let writer = {
             let stop = stop.clone();
             let counters = counters.clone();
+            let queued = queued.clone();
+            let space_available = space_available.clone();
             std::thread::Builder::new()
                 .name("billow-tun-write".to_string())
-                .spawn(move || writer_loop(stop, counters, rx))
+                .spawn(move || {
+                    writer_loop(stop, counters, rx, queued, data_limit, low_water, space_available)
+                })
         };
         let writer = match writer {
             Ok(handle) => handle,
@@ -162,6 +200,9 @@ impl Pump {
         tunnel.set_sink(Arc::new(DeviceSink {
             tx,
             counters: counters.clone(),
+            queued,
+            data_limit,
+            space_available,
         }));
         let _ = start_reader.send(());
         Ok(Pump {
@@ -249,8 +290,18 @@ fn writer_loop(
     stop: Arc<Shutdown>,
     counters: Arc<PumpCounters>,
     rx: Receiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+    data_limit: usize,
+    low_water: usize,
+    space_available: Arc<tokio::sync::Notify>,
 ) {
     while let Ok(packet) = rx.recv() {
+        if !packet.is_empty() {
+            let prev = queued.fetch_sub(1, Ordering::AcqRel);
+            if prev == data_limit || prev == low_water + 1 {
+                space_available.notify_waiters();
+            }
+        }
         if stop.requested() {
             break;
         }
