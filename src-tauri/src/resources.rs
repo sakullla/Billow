@@ -995,13 +995,53 @@ mod tests {
     const MMDB: &[u8] = b"\0\0\x11\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
         \xe1\x47country\xe1\x48iso_code\x42ZZ\xab\xcd\xefMaxMind.com\
         \xe4\x4anode_count\xc1\x01\x4brecord_size\xa1\x18\x4aip_version\xa1\x04\x4ddatabase_type\x50GeoLite2-Country";
+    const ASN: &[u8] = b"\0\0\x11\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+        \xe1\x58autonomous_system_number\xc2\xfc\x00\xab\xcd\xefMaxMind.com\
+        \xe4\x4anode_count\xc1\x01\x4brecord_size\xa1\x18\x4aip_version\xa1\x04\x4ddatabase_type\x4cGeoLite2-ASN";
+
+    #[test]
+    fn geo_mmdb_rejects_swapped_databases_and_missing_trees_before_replacement() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let country = home.join("geoip.metadb");
+        let asn = home.join("GeoLite2-ASN.mmdb");
+        fs::write(&country, MMDB).unwrap();
+        fs::write(&asn, ASN).unwrap();
+        assert!(crate::bundled_geo::usable_download(&country, &country));
+        assert!(crate::bundled_geo::usable_download(&asn, &asn));
+        let urls = ["mmdb", "asn"].map(|key| (key.to_owned(), vec![key.to_owned()]));
+        let keys = ["mmdb".into(), "asn".into()];
+        for invalid in ["swapped", "footer-only", "overlapping", "truncated"] {
+            let batch = run_geo_batch(home, &urls, &keys, false, |_| {}, |key, temp| {
+                let mut data = if (key == "mmdb") != (invalid == "swapped") { MMDB } else { ASN }.to_vec();
+                match invalid {
+                    "footer-only" => {
+                        let marker = data.iter().position(|&b| b == 0xab).unwrap();
+                        data.drain(..marker);
+                    }
+                    "overlapping" => {
+                        let at = data.windows(10).position(|w| w == b"node_count").unwrap();
+                        data[at + 11] = 255;
+                    }
+                    "truncated" => { data.pop(); }
+                    _ => {}
+                }
+                fs::write(temp, data).unwrap();
+                Ok(())
+            }).unwrap();
+            assert!(batch.results.iter().all(|item| item.error.as_deref() == Some("invalid")), "{invalid}");
+            assert_eq!(fs::read(&country).unwrap(), MMDB);
+            assert_eq!(fs::read(&asn).unwrap(), ASN);
+            assert_eq!(fs::read_dir(home).unwrap().count(), 2);
+        }
+    }
 
     #[test]
     fn packet_geo_uses_live_metadata_on_progress_failure_and_activation() {
         let home = temp_home("geo-packet-home");
         let live = temp_home("geo-packet-live");
         for (file, data) in ["GeoIP.dat", "GeoSite.dat", "Country.mmdb", "ASN.mmdb"]
-            .into_iter().zip([GEOIP, GEOSITE, MMDB, MMDB]) {
+            .into_iter().zip([GEOIP, GEOSITE, MMDB, ASN]) {
             fs::write(live.join(file), data).unwrap();
         }
         let effective = || geo_files(Some(&live));
@@ -1093,7 +1133,7 @@ mod tests {
         let requested = Mutex::new(Vec::new());
         let fetch = |url: &str, temp: &Path| {
             requested.lock().unwrap().push(url.to_string());
-            fs::write(temp, if url.ends_with(".mmdb") { MMDB } else { GEOIP }).unwrap();
+            fs::write(temp, if url.ends_with(".mmdb") { ASN } else { GEOIP }).unwrap();
             Ok(())
         };
         let retry = run_geo_batch(&home, &urls, &failed, true, |_| {}, fetch).unwrap();
@@ -1360,6 +1400,8 @@ rule-providers:
                     GEOIP.to_vec()
                 } else if req.contains("GET /geosite") {
                     GEOSITE.to_vec()
+                } else if req.contains("GET /asn") {
+                    ASN.to_vec()
                 } else {
                     MMDB.to_vec()
                 };
@@ -1395,7 +1437,7 @@ rule-providers:
         assert_eq!(files[2].file, "country.mmdb");
         assert_eq!(files[2].size, Some(MMDB.len() as u64));
         assert_eq!(files[3].file, "ASN.mmdb");
-        assert_eq!(files[3].size, Some(MMDB.len() as u64));
+        assert_eq!(files[3].size, Some(ASN.len() as u64));
 
         let invalid = keys.clone().map(|key| (key, vec![format!("http://127.0.0.1:{port}/invalid")]));
         let batch = download_geo_files(&home, &invalid, &keys, false, None, |item| {
@@ -1403,7 +1445,7 @@ rule-providers:
         }).unwrap();
         assert_eq!(batch.files, files);
         assert!(batch.results.iter().all(|item| item.error.as_deref() == Some("invalid")));
-        for (file, contents) in files.iter().zip([GEOIP, GEOSITE, MMDB, MMDB]) {
+        for (file, contents) in files.iter().zip([GEOIP, GEOSITE, MMDB, ASN]) {
             assert_eq!(fs::read(home.join(&file.file)).unwrap(), contents);
         }
         assert!(fs::read_dir(&home).unwrap().all(|item| !item.unwrap().file_name().to_string_lossy().ends_with(".part")));

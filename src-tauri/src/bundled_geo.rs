@@ -14,25 +14,83 @@ pub(crate) fn usable_cache(path: &Path) -> bool { usable_geo(path, path) }
 /// file still ends in ".part". Inspect DAT records before publishing them.
 pub(crate) fn usable_download(path: &Path, name: &Path) -> bool {
     if !name.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dat")) {
-        // A marker alone may survive a truncated download. Check the metadata
-        // map and its search-tree dimensions before replacing a usable file.
-        return mmdb_metadata(path).is_some_and(|metadata| {
-            let number = |key: &[u8]| -> Option<u64> {
-                let at = metadata.windows(key.len()).position(|part| part == key)? + key.len();
-                let tag = *metadata.get(at)?;
-                let size = (tag & 31) as usize;
-                if !matches!(tag >> 5, 5 | 6) || size > 4 { return None; }
-                Some(metadata.get(at + 1..at + 1 + size)?.iter().fold(0, |v, &b| v * 256 + u64::from(b)))
-            };
-            metadata.first().is_some_and(|tag| tag >> 5 == 7)
-                && matches!(number(b"ip_version"), Some(4 | 6))
-                && matches!(number(b"record_size"), Some(24 | 28 | 32))
-                && number(b"node_count").is_some_and(|n| n > 0)
-                && metadata.windows(13).any(|key| key == b"database_type")
-        });
+        return valid_mmdb(path, name).unwrap_or(false);
     }
     let geoip = name.file_name().is_some_and(|name| name.eq_ignore_ascii_case("geoip.dat"));
     valid_dat(path, geoip).unwrap_or(false)
+}
+
+// Parse the metadata map, rather than matching arbitrary byte sequences in
+// descriptions. Bound nesting and never allocate based on a metadata count.
+fn mmdb_header(bytes: &mut &[u8]) -> Option<(u8, usize)> {
+    let control = bytes.split_off_first().copied()?;
+    let kind = match control >> 5 {
+        0 => bytes.split_off_first()?.checked_add(7)?,
+        1 => return Some((1, usize::from((control >> 3) & 3) + 1)),
+        kind => kind,
+    };
+    let size = match control & 31 {
+        29 => 29 + usize::from(*bytes.split_off_first()?),
+        30 => 285 + usize::from(u16::from_be_bytes(bytes.split_off(..2)?.try_into().ok()?)),
+        31 => 65_821 + bytes.split_off(..3)?.iter().fold(0, |n, b| n * 256 + usize::from(*b)),
+        size => usize::from(size),
+    };
+    Some((kind, size))
+}
+
+fn mmdb_field<'a>(bytes: &mut &'a [u8], depth: usize) -> Option<(u8, &'a [u8])> {
+    if depth > 32 { return None; }
+    let (kind, size) = mmdb_header(bytes)?;
+    let length = match kind {
+        7 | 11 => {
+            let fields = if kind == 7 { size.checked_mul(2)? } else { size };
+            for _ in 0..fields { mmdb_field(bytes, depth + 1)?; }
+            0
+        }
+        14 => 0,
+        1..=6 | 8..=10 | 15 => size,
+        _ => return None,
+    };
+    Some((kind, bytes.split_off(..length)?))
+}
+
+fn valid_mmdb(path: &Path, name: &Path) -> Option<bool> {
+    let (marker, metadata) = mmdb_metadata(path)?;
+    let mut bytes = metadata.as_slice();
+    let (7, entries) = mmdb_header(&mut bytes)? else { return None; };
+    let (mut nodes, mut bits, mut ip, mut database) = (None, None, None, None);
+    for _ in 0..entries {
+        let (2, key) = mmdb_field(&mut bytes, 0)? else { return None; };
+        let (kind, raw) = mmdb_field(&mut bytes, 0)?;
+        let number = || {
+            (matches!(kind, 5 | 6 | 9 | 10) && raw.len() <= 8)
+                .then(|| raw.iter().fold(0u64, |value, b| (value << 8) | u64::from(*b)))
+        };
+        match key {
+            b"node_count" => nodes = number(),
+            b"record_size" => bits = number(),
+            b"ip_version" => ip = number(),
+            b"database_type" if kind == 2 => database = Some(std::str::from_utf8(raw).ok()?),
+            _ => {}
+        }
+    }
+    let (nodes, bits) = (nodes?, bits?);
+    if !bytes.is_empty() || nodes == 0 || !matches!(bits, 16 | 24 | 28 | 32) || !matches!(ip?, 4 | 6) {
+        return None;
+    }
+    // Same two records per node and 16-byte separator as the native kernel's
+    // Mmdb::from_storage. The complete tree must precede the metadata marker.
+    if nodes.checked_mul(bits / 4)?.checked_add(16)? > marker { return None; }
+    let name = name.file_name()?.to_str()?;
+    // Match Mmdb::supports_asn and supports_country. Reject untyped downloads:
+    // they cannot establish which existing database may safely be replaced.
+    if ["ASN.mmdb", "GeoLite2-ASN.mmdb"].iter().any(|alias| name.eq_ignore_ascii_case(alias)) {
+        Some(matches!(database?, "GeoLite2-ASN" | "DBIP-ASN-Lite (compat=GeoLite2-ASN)" | "ipinfo generic_asn_free.mmdb"))
+    } else {
+        Some(COUNTRY_NAMES.iter().any(|alias| name.eq_ignore_ascii_case(alias))
+            && matches!(database?, "Meta-geoip0" | "sing-geoip" | "GeoLite2-Country" | "GeoIP2-Country"
+                | "DBIP-Country" | "DBIP-Country-Lite"))
+    }
 }
 
 fn varint(input: &mut impl Read) -> Option<u64> {
@@ -123,7 +181,7 @@ fn usable_geo(path: &Path, name: &Path) -> bool {
     mmdb_metadata(path).is_some()
 }
 
-fn mmdb_metadata(path: &Path) -> Option<Vec<u8>> {
+fn mmdb_metadata(path: &Path) -> Option<(u64, Vec<u8>)> {
     let mut file = File::open(path).ok()?;
     let start = file.metadata().ok()?.len().saturating_sub(128 * 1024);
     file.seek(SeekFrom::Start(start)).ok()?;
@@ -131,7 +189,7 @@ fn mmdb_metadata(path: &Path) -> Option<Vec<u8>> {
     file.take(128 * 1024).read_to_end(&mut footer).ok()?;
     let marker = b"\xab\xcd\xefMaxMind.com";
     let at = footer.windows(marker.len()).rposition(|part| part == marker)?;
-    Some(footer.split_off(at + marker.len()))
+    Some((start + at as u64, footer.split_off(at + marker.len())))
 }
 
 pub fn country_file(home: &Path) -> Option<PathBuf> {
@@ -230,13 +288,21 @@ pub fn seed_directory(resources: &Path, home: &Path) -> Result<(), String> {
 
 /// Copy usable downloaded resources into the Packet Tunnel staging directory.
 /// Fill missing resources from the signed bundle without writing to the cache.
-pub fn stage_ios(resources: &Path, home: &Path, cache: &Path, staging: &Path) -> Result<(), String> {
+pub fn stage_ios(
+    resources: &Path,
+    home: &Path,
+    cache: &Path,
+    staging: &Path,
+    geo_sources: &[(&str, PathBuf)],
+) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     // The bundle manifest changes when its packaged data changes. Reuse its
     // verified extraction on subsequent connections, keeping user updates first.
     let mut packaged = None;
     for name in FILES {
-        let source = if let Some(path) = cached_file(home, name) {
+        let source = if let Some((_, path)) = geo_sources.iter().find(|(key, _)| *key == name) {
+            path.clone()
+        } else if let Some(path) = cached_file(home, name) {
             path
         } else if usable_cache(&resources.join(name)) {
             resources.join(name)
@@ -331,7 +397,7 @@ mod tests {
         let stage = root.join("ios");
         fs::create_dir(&stage).unwrap();
         let missing_cache = root.join("missing-cache");
-        stage_ios(&resources, &missing_cache, &root.join("bundled-cache"), &stage).unwrap();
+        stage_ios(&resources, &missing_cache, &root.join("bundled-cache"), &stage, &[]).unwrap();
         assert!(!missing_cache.exists());
         for name in FILES {
             assert!(usable_cache(&desktop.join(name)));
@@ -367,7 +433,7 @@ mod tests {
         for (alias, _, contents) in runtime_files {
             fs::write(home.join(alias), contents).unwrap();
         }
-        stage_ios(&resources, &home, &root.join("bundled-cache"), &stage).unwrap();
+        stage_ios(&resources, &home, &root.join("bundled-cache"), &stage, &[]).unwrap();
         for (alias, canonical, contents) in runtime_files {
             assert_eq!(fs::read(home.join(alias)).unwrap(), contents);
             assert_eq!(fs::read(stage.join(canonical)).unwrap(), contents);

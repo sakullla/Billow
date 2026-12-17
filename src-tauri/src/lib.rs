@@ -2710,22 +2710,19 @@ struct PacketStaging {
     home: std::path::PathBuf,
     geo: std::path::PathBuf,
     cache: std::path::PathBuf,
+    geo_sources: Vec<(&'static str, std::path::PathBuf)>,
 }
 
 impl PacketStaging {
-    #[cfg(any(target_os = "ios", test))]
-    fn prepare_geo(
-        &self,
-        yaml: &str,
-        engine: Engine,
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
+    fn set_geo_updates(
+        &mut self,
         current: Option<&std::path::Path>,
         updates: &[resources::GeoUpdate],
-        publish: impl FnOnce(&str, &str, Option<&str>, bool) -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError>,
-    ) -> Result<ios_vpn::IosPrepareResult, String> {
-        let rust = engine == Engine::Rust;
-        let (version, directory) = self.stage(yaml, None, rust).map_err(|error| error.to_string())?;
+    ) {
         // Preserve the extension's own updates for failed and unrequested files.
         // Never write into an active, signed App Group resource directory.
+        self.geo_sources.clear();
         let live = resources::geo_files(current);
         for (key, _, canonical, _) in resources::GEO_SPECS {
             let downloaded = updates.iter().find(|item| item.file.key == key && item.error.is_none());
@@ -2739,17 +2736,26 @@ impl PacketStaging {
             } else {
                 continue;
             };
-            std::fs::copy(source, directory.path().join(canonical)).map_err(|error| error.to_string())?;
+            self.geo_sources.push((canonical, source));
         }
-        publish(&version, &directory.path().to_string_lossy(), Some(engine.as_str()), rust)
-            .map_err(|error| error.to_string())
     }
 
     fn prepare_ios(&self, yaml: &str, version: Option<&str>, engine: Option<&str>, rust_tunnel: bool)
         -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError> {
+        self.prepare_ios_with(yaml, version, engine, rust_tunnel, ios_vpn::prepare_staged)
+    }
+
+    fn prepare_ios_with(
+        &self,
+        yaml: &str,
+        version: Option<&str>,
+        engine: Option<&str>,
+        rust_tunnel: bool,
+        publish: impl FnOnce(&str, &str, Option<&str>, bool) -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError>,
+    ) -> Result<ios_vpn::IosPrepareResult, ios_vpn::IosVpnError> {
         let identify_by_contents = rust_tunnel && !version.is_some_and(|value| !value.trim().is_empty());
         let (version, directory) = self.stage(yaml, version, rust_tunnel)?;
-        ios_vpn::prepare_staged(&version, &directory.path().to_string_lossy(), engine, identify_by_contents)
+        publish(&version, &directory.path().to_string_lossy(), engine, identify_by_contents)
     }
 
     fn new(app: &AppHandle) -> Result<Self, ios_vpn::IosVpnError> {
@@ -2757,10 +2763,11 @@ impl PacketStaging {
             home: kernel_home(app).ok_or_else(|| ios_vpn::IosVpnError::host("Packet Tunnel 资源目录不可用"))?,
             geo: app.path().resource_dir().map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?.join("runtime/geo"),
             cache: app.path().app_cache_dir().map_err(|error| ios_vpn::IosVpnError::host(error.to_string()))?,
+            geo_sources: Vec::new(),
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     fn with_staged_rust_resources(&self, yaml: &str, perform: impl FnOnce(&str, &str) -> Result<(), ios_vpn::IosVpnError>)
         -> Result<(), ios_vpn::IosVpnError> {
         let (version, directory) = self.stage(yaml, None, true)?;
@@ -2798,7 +2805,8 @@ impl PacketStaging {
             .map_err(|error| ios_vpn::IosVpnError::host(format!("create resource staging directory: {error}")))?;
         let staging = directory.path();
         stage_provider_files(&mut value, &self.home, staging)?;
-        bundled_geo::stage_ios(&self.geo, &self.home, &self.cache.join("bundled-geo"), staging).map_err(ios_vpn::IosVpnError::host)?;
+        bundled_geo::stage_ios(&self.geo, &self.home, &self.cache.join("bundled-geo"), staging, &self.geo_sources)
+            .map_err(ios_vpn::IosVpnError::host)?;
         let staged_yaml = serialize_packet_config(&value, rust_tunnel)?;
         std::fs::write(staging.join("config.yaml"), staged_yaml).map_err(|error| {
             ios_vpn::IosVpnError::host(format!("Packet Tunnel staging: write config.yaml: {error}"))
@@ -3899,14 +3907,14 @@ fn activate_packet_geo(
         // Downloads run outside the lock. Stage the current profile once per batch.
         let rows = sync_packet_session(session, false).ok_or("Packet Tunnel 状态不可用")?;
         let yaml = session.book.effective_config()?;
+        let mut staging = PacketStaging::new(app).map_err(|error| error.to_string())?;
+        staging.set_geo_updates(session.runtime.packet_geodata_dir().as_deref(), updates);
         #[cfg(target_os = "ios")]
         {
             let engine = rows.iter().find(|row| row.connected)
                 .map(|row| Engine::parse(&row.engine)).transpose()?.unwrap_or(session.book.engine());
-            let prepared = PacketStaging::new(app).map_err(|error| error.to_string())?.prepare_geo(
-                &yaml, engine, session.runtime.packet_geodata_dir().as_deref(),
-                updates, ios_vpn::prepare_staged,
-            )?;
+            let prepared = staging.prepare_ios(&yaml, None, Some(engine.as_str()), engine == Engine::Rust)
+                .map_err(|error| error.to_string())?;
             let rows = sync_packet_session(session, false).ok_or("Packet Tunnel 状态不可用")?;
             let installed = rows.iter().find(|row| row.installed && row.engine == engine.as_str())
                 .ok_or("Packet Tunnel 不可用")?;
@@ -3923,12 +3931,16 @@ fn activate_packet_geo(
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = (rows, updates);
-            if session.runtime.running() {
-                session.runtime.reload_config(&yaml)?;
+            // Keep the existing macOS reconnect/rollback path. Only this locked
+            // activation uses the sources selected for this download batch.
+            let previous = session.runtime.packet_staging.replace(Ok(staging));
+            let applied = if rows.iter().any(|row| row.connected && row.engine == "rust") {
+                session.runtime.reload_config(&yaml)
             } else {
-                session.runtime.select_packet_profile(&yaml)?;
-            }
+                session.runtime.select_packet_profile(&yaml)
+            };
+            session.runtime.packet_staging = previous;
+            applied?;
             session.runtime.refresh_mac_tunnel()?;
         }
         session.runtime.packet_geodata_dir().ok_or("Packet Tunnel 资源目录不可用")?;
@@ -8522,6 +8534,7 @@ fn resolve_ios_headless_dirs() -> Result<(std::path::PathBuf, PacketStaging), St
             home: kernel_home,
             geo,
             cache,
+            geo_sources: Vec::new(),
         },
     ))
 }
@@ -9021,47 +9034,63 @@ mod tests {
     }
 
     #[test]
-    fn ios_geo_stages_downloads_and_preserves_the_extensions_other_databases() {
+    fn apple_geo_stages_downloads_and_preserves_the_extensions_other_databases() {
         let root = tempfile::tempdir().unwrap();
-        let staging = PacketStaging {
+        let mut staging = PacketStaging {
             home: root.path().join("home"),
             geo: root.path().join("bundle"),
             cache: root.path().join("cache"),
+            geo_sources: Vec::new(),
         };
-        let live = root.path().join("app-group");
+        let live = root.path().join("app-group/.billow-geodata");
         for dir in [&staging.home, &staging.geo, &live] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let downloaded = b"\x0a\x0e\x0a\x02ZZ\x12\x08\x0a\x04\x0a\0\0\0\x10\x08";
         let previous = b"previous\xab\xcd\xefMaxMind.commetadata";
         std::fs::write(staging.home.join("geoip.dat"), downloaded).unwrap();
+        std::fs::write(live.join("GeoIP.dat"), b"old geoip").unwrap();
         std::fs::write(staging.geo.join("GeoSite.dat"), b"bundled").unwrap();
+        std::fs::write(live.join("GeoSite.dat"), b"live site").unwrap();
+        let stale = b"stale\xab\xcd\xefMaxMind.commetadata";
         for name in ["Country.mmdb", "ASN.mmdb"] {
             std::fs::write(staging.geo.join(name), b"bundle\xab\xcd\xefMaxMind.commetadata").unwrap();
+            std::fs::write(staging.home.join(name), stale).unwrap();
             std::fs::write(live.join(name), previous).unwrap();
         }
         let files = resources::geo_files(Some(&staging.home));
-        let updates = [0, 2].map(|index| resources::GeoUpdate {
+        let updates = [0, 3].map(|index| resources::GeoUpdate {
             file: files[index].clone(),
             mirror: None,
-            error: (index == 2).then(|| "network".into()),
+            error: (index == 3).then(|| "network".into()),
             sync: None,
         });
+        staging.set_geo_updates(Some(&live), &updates);
+        let check = |path: &str| {
+            let path = std::path::Path::new(path);
+            assert_eq!(std::fs::read(path.join("GeoIP.dat")).unwrap(), downloaded);
+            assert_eq!(std::fs::read(path.join("GeoSite.dat")).unwrap(), b"live site");
+            assert_eq!(std::fs::read(path.join("Country.mmdb")).unwrap(), previous);
+            assert_eq!(std::fs::read(path.join("ASN.mmdb")).unwrap(), previous);
+            assert!(path.join("config.yaml").is_file());
+        };
+        // The macOS reload and disconnected prepare both use this callback.
+        staging.with_staged_rust_resources("mode: rule", |_, path| {
+            check(path);
+            Ok(())
+        }).unwrap();
         for engine in [Engine::Rust, Engine::Mihomo] {
-            let result = staging.prepare_geo("mode: rule", engine, Some(&live), &updates,
+            let result = staging.prepare_ios_with("mode: rule", None, Some(engine.as_str()), engine == Engine::Rust,
                 |version, path, target, identify| {
-                    let path = std::path::Path::new(path);
                     assert_eq!(target, Some(engine.as_str()));
                     assert_eq!(identify, engine == Engine::Rust);
-                    assert_eq!(std::fs::read(path.join("GeoIP.dat")).unwrap(), downloaded);
-                    assert_eq!(std::fs::read(path.join("Country.mmdb")).unwrap(), previous);
-                    assert_eq!(std::fs::read(path.join("ASN.mmdb")).unwrap(), previous);
-                    assert!(path.join("config.yaml").is_file());
+                    check(path);
                     Ok(ios_vpn::IosPrepareResult { version: version.to_owned(), engines: vec![engine.as_str().into()], files: 5 })
                 });
             assert!(result.is_ok(), "{result:?}");
         }
-        assert!(!live.join("GeoIP.dat").exists());
+        assert_eq!(std::fs::read(live.join("GeoIP.dat")).unwrap(), b"old geoip");
+        assert_eq!(std::fs::read(staging.home.join("ASN.mmdb")).unwrap(), stale);
     }
 
     #[test]
