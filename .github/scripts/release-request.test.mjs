@@ -38,6 +38,20 @@ test('recovery selects only failed platforms without changing the target version
   assert.equal(result.matrix[1].appimageCompression, 'zstd')
 })
 
+test('iOS capacity recovery switches only the build host and keeps the tagged ARM64 target', () => {
+  const sha = 'c'.repeat(40)
+  const inputs = { tag: 'rust-v0.1.43', platforms: 'ios', source_sha: sha }
+  const options = { eventName: 'workflow_dispatch', ref: 'refs/heads/main', rustVersion: '0.1.43', sha }
+  const recover = changes => releaseRequest({ ...options, inputs: { ...inputs, ios_runner: 'macos-26-intel', ...changes } })
+  const original = releaseRequest({ ...options, inputs })
+  assert.equal(original.matrix[0].os, 'macos-26')
+  assert.equal(original.matrix[0].target, 'aarch64-apple-ios')
+  assert.deepEqual(recover({}), { ...original, matrix: [{ ...original.matrix[0], os: 'macos-26-intel' }] })
+  assert.throws(() => recover({ ios_runner: 'self-hosted' }))
+  assert.throws(() => recover({ platforms: 'all' }))
+  assert.throws(() => recover({ source_sha: '' }))
+})
+
 test('release and recovery reject mismatched versions, untrusted events, and arbitrary runners', () => {
   const valid = { eventName: 'workflow_dispatch', ref: 'refs/heads/main', version: '0.1.16', inputs: { tag: 'v0.1.16' } }
   for (const change of [

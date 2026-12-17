@@ -33,6 +33,11 @@ function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion, sha
   if (compression !== 'zstd') throw new Error('Unknown AppImage compression')
   const macosRunner = inputs.macos_runner || 'macos-15'
   if (!['macos-15', 'macos-latest'].includes(macosRunner)) throw new Error('Unsupported macOS runner')
+  const iosRunner = inputs.ios_runner || 'macos-26'
+  if (iosRunner !== 'macos-26' && (iosRunner !== 'macos-26-intel' || eventName !== 'workflow_dispatch'
+      || inputs.platforms !== 'ios' || !inputs.source_sha)) {
+    throw new Error('Alternate iOS runner requires a pinned iOS-only recovery')
+  }
   const prebuilt = inputs.macos_manifest_sha256 || ''
   if (prebuilt && (edition === 'rust' || eventName !== 'workflow_dispatch' || !names.includes('macos') || !/^[a-f0-9]{64}$/.test(prebuilt))) throw new Error('Invalid macOS recovery manifest')
   const matrix = targets.filter(target => names.includes(target.platform)).map(target => {
@@ -44,7 +49,8 @@ function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion, sha
         edition,
         product: edition === 'rust' ? 'Billow-Rust' : 'Billow',
         args: rustConfig + target.args,
-        os: target.platform === 'macos' ? (usePrebuilt ? 'ubuntu-22.04' : macosRunner) : target.os,
+        os: target.platform === 'ios' ? iosRunner
+          : target.platform === 'macos' ? (usePrebuilt ? 'ubuntu-22.04' : macosRunner) : target.os,
         prebuiltMacos: usePrebuilt,
         macosManifestSha256: usePrebuilt ? prebuilt : '',
         appimageCompression: compression,

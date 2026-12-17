@@ -32,6 +32,11 @@ on:
         default: macos-15
         type: choice
         options: [macos-15, macos-latest]
+      ios_runner:
+        description: Host for iOS builds (Intel recovery requires platforms=ios and source_sha)
+        default: macos-26
+        type: choice
+        options: [macos-26, macos-26-intel]
       ios_packaging_recovery:
         description: Rebuild iOS using the CI-verified IPA packer on main and app source from the tag
         default: false
@@ -104,9 +109,9 @@ jobs:
               if (context.ref !== 'refs/heads/main' || recovery.length !== 1 || inputs.platforms !== recovery[0]) {
                 throw new Error('Packaging recovery must select only its platform and run from main');
               }
-              if (process.env.WORKFLOW_SHA !== process.env.RELEASE_SHA) {
-                await waitForMainCi({ github, repo: context.repo, sha: process.env.WORKFLOW_SHA, log: core.info });
-              }
+            }
+            if ((recovery.length || inputs?.ios_runner === 'macos-26-intel') && process.env.WORKFLOW_SHA !== process.env.RELEASE_SHA) {
+              await waitForMainCi({ github, repo: context.repo, sha: process.env.WORKFLOW_SHA, log: core.info });
             }
 
   forward:
