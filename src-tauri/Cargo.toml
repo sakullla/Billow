@@ -1,6 +1,6 @@
 [package]
 name = "billow"
-version = "0.1.81"
+version = "0.1.82"
 description = "Billow"
 license = "GPL-3.0-only"
 edition = "2024"
