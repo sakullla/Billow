@@ -731,9 +731,9 @@ pub struct DnsImpact {
 }
 
 impl DnsImpact {
-    // Validate the parts that a global override would hide, before accepting a
-    // download. Keep resolver schemes and extension keys opaque to the app.
-    fn valid_sections(value: &Value) -> bool {
+    // Packet tunnels and hosts without an installed CLI cannot run --check.
+    // Keep these Rust-specific checks out of generic subscription decoding.
+    fn valid_rust_sections(value: &Value) -> bool {
         if let Some(hosts) = mapping_get(value, "hosts").filter(|v| !v.is_null()) {
             let Some(entries) = hosts.as_mapping() else { return false };
             for (domain, targets) in entries {
@@ -766,7 +766,7 @@ impl DnsImpact {
             Some("ipv6-timeout" | "cache-max-size") => field.as_u64().is_some(),
             Some("fake-ip-ttl") => field.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
             Some("listen-routing-mark") => field.as_i64().is_some_and(|n| (i32::MIN as i64..=u32::MAX as i64).contains(&n)),
-            Some("listen") => field.is_string(),
+            Some("listen") => field.as_str().is_some_and(|s| s.parse::<std::net::SocketAddr>().is_ok()),
             Some("cache-algorithm") => !field.is_mapping() && !field.is_sequence(),
             Some("enhanced-mode") => field.as_str().is_some_and(|s|
                 matches!(s.to_ascii_lowercase().as_str(), "normal" | "redir-host" | "fake-ip")),
@@ -774,6 +774,7 @@ impl DnsImpact {
                 matches!(s.to_ascii_lowercase().as_str(), "blacklist" | "whitelist" | "rule")),
             Some("fake-ip-range") => field.as_str().is_some_and(|s| Self::valid_prefix(s, Some(true))),
             Some("fake-ip-range6") => field.as_str().is_some_and(|s| Self::valid_prefix(s, Some(false))),
+            Some("default-nameserver") if enabled => !empty(field) && Self::valid_list(field, Self::bootstrap_ip),
             Some("nameserver" | "default-nameserver") => (!enabled || !empty(field)) && Self::valid_servers(field),
             Some("fallback" | "direct-nameserver" | "proxy-server-nameserver") => Self::valid_servers(field),
             Some("nameserver-policy" | "proxy-server-nameserver-policy") => field.is_null()
@@ -797,13 +798,38 @@ impl DnsImpact {
         match value {
             Value::Null => true,
             Value::String(text) => check(text),
-            Value::Sequence(items) => items.iter().all(|v| v.as_str().is_some_and(check)),
+            // The Rust kernel's yaml_string converts numeric list entries.
+            Value::Sequence(items) => items.iter().all(|item| match item {
+                Value::Number(number) => check(&number.to_string()),
+                Value::String(text) => check(text),
+                _ => false,
+            }),
             _ => false,
         }
     }
 
     fn valid_servers(value: &Value) -> bool {
         Self::valid_list(value, |s| !s.trim().is_empty())
+    }
+
+    fn bootstrap_ip(server: &str) -> bool {
+        use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+        let raw = server.trim();
+        if raw.eq_ignore_ascii_case("system") || raw.eq_ignore_ascii_case("system://")
+            || raw == "dhcp://system" || raw.parse::<IpAddr>().is_ok()
+        {
+            return true;
+        }
+        let address = match raw.split_once("://") {
+            Some(("udp" | "tcp" | "tls" | "http" | "https" | "quic", address)) => address,
+            Some(_) => return false,
+            None => raw,
+        };
+        let authority = address.split(['/', '#']).next().unwrap_or_default();
+        authority.parse::<SocketAddr>().is_ok()
+            || authority.parse::<std::net::Ipv4Addr>().is_ok()
+            || authority.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| s.parse::<Ipv6Addr>().is_ok())
     }
 
     fn valid_prefix(text: &str, ipv4: Option<bool>) -> bool {
@@ -815,9 +841,6 @@ impl DnsImpact {
 
     fn from_document(value: &Value) -> Self {
         use sha2::{Digest, Sha256};
-        if !Self::valid_sections(value) {
-            return Self { invalid: true, ..Self::default() };
-        }
         let mut impact = Self::default();
         let mut sections = BTreeMap::new();
         for name in ["dns", "hosts"] {
@@ -3303,6 +3326,11 @@ impl KernelLaunch for ProcessRuntime {
                 command.arg("--check").arg("--port").arg("0");
             }
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
         let output = command.stdin(Stdio::null()).output();
         let _ = fs::remove_file(&config_path);
         let output = output.map_err(|error| format!("{}：{error}", kernel_error()))?;
@@ -5667,6 +5695,10 @@ impl ProfileBook {
                 return self.snapshot();
             }
         };
+        if self.settings.dns_override && !self.can_restore_dns(&prepared.value, kernel) {
+            self.fail_activation(index, content_error());
+            return self.publish(kernel);
+        }
         let overlaid = match custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes) {
             Ok(result) => result,
             Err(message) => {
@@ -8593,26 +8625,72 @@ fn is_uri_list_mapping(value: &Value) -> bool {
         .any(|key| key.contains("://"))
 }
 
-fn subscription_proxy_count(text: &str) -> Result<Option<usize>, String> {
-    let Ok(value) = parse_config(text) else { return Ok(None) };
+fn subscription_proxy_count(text: &str) -> Option<usize> {
+    let value = parse_config(text).ok()?;
     if is_uri_list_mapping(&value) {
-        return Ok(None);
+        return None;
     }
-    // Validate before global overrides can hide a malformed section. A broken
-    // YAML profile must not fall through to node-list conversion either.
-    if !DnsImpact::valid_sections(&value) {
-        return Err(content_error());
-    }
-    Ok(Some(mapping_get(&value, "proxies").and_then(Value::as_sequence).map_or(0, Vec::len)))
+    Some(mapping_get(&value, "proxies").and_then(Value::as_sequence).map_or(0, Vec::len))
 }
 
 fn count_proxies(content: &str) -> usize {
-    subscription_proxy_count(content).ok().flatten().unwrap_or(0)
+    subscription_proxy_count(content).unwrap_or(0)
 }
 
 const REFRESH_SLACK_MS: u64 = 60_000;
 
 impl ProfileBook {
+    /// Check the configuration that would be exposed by switching off the
+    /// override. The subscription decoder does not know the selected engine.
+    fn can_restore_dns(&self, document: &Value, kernel: &mut dyn KernelLaunch) -> bool {
+        let mut sections = BTreeMap::new();
+        for key in ["dns", "hosts"] {
+            if let Some(value) = mapping_get(document, key).filter(|v| !v.is_null()) {
+                let Some(map) = value.as_mapping() else { return false };
+                if !map.is_empty() {
+                    sections.insert(key, value);
+                }
+            }
+        }
+        if sections.is_empty() {
+            return true;
+        }
+        if self.engine == Engine::Mihomo {
+            // Mihomo accepts listen forms such as ":1053". Do not impose Rust
+            // socket or bootstrap parsing, or start Mihomo's resource loader.
+            return document.get("dns").and_then(|dns| dns.get("enable")).is_none_or(|v| {
+                v.is_bool() || v.is_null() || v.as_str().is_some_and(|s|
+                    matches!(s.to_ascii_lowercase().as_str(), "yes" | "no" | "on" | "off" | "y" | "n"))
+            });
+        }
+        if self.platform == ClientPlatform::Desktop && kernel.engine() == Engine::Rust
+            && kernel.executable_path().is_some_and(|path| path.is_file())
+        {
+            let Ok(yaml) = serde_yaml::to_string(&sections) else { return false };
+            // Rust --check performs no downloads. Named rule sets depend on
+            // providers deliberately omitted from this DNS-only document.
+            if !yaml.to_ascii_lowercase().contains("rule-set") {
+                // The validator's diagnostics may include resolver URLs.
+                return kernel.validate_config(&yaml).is_ok();
+            }
+        }
+        DnsImpact::valid_rust_sections(document)
+    }
+
+    fn can_restore_profile_dns(&self, profile: &Profile, content: &str, kernel: &mut dyn KernelLaunch) -> bool {
+        let Ok(candidate) = self.prepare_profile_pipeline(
+            content, &profile.id, &profile.name, &profile.override_ids, &profile.applied_override,
+            ChainApplyOptions::default(),
+        ) else { return false };
+        if content != profile.content && let Some(previous) = profile.node_metadata_with(&self.override_library) {
+            let impact = DnsImpact::from_document(&candidate.value);
+            if !impact.invalid && previous.config.dns_impact.fingerprint == impact.fingerprint {
+                return true;
+            }
+        }
+        self.can_restore_dns(&candidate.value, kernel)
+    }
+
     fn config_values(&self) -> ConfigValues {
         let Some(active) = self.active_id.as_deref() else {
             return ConfigValues::default();
@@ -8795,7 +8873,9 @@ impl ProfileBook {
             self.input_error = Some(missing_profile());
             return self.snapshot();
         };
-        let Ok(Some(proxy_count)) = subscription_proxy_count(content) else {
+        let Some(proxy_count) = subscription_proxy_count(content).filter(|_| {
+            !self.settings.dns_override || self.can_restore_profile_dns(&self.profiles[index], content, kernel)
+        }) else {
             self.profiles[index].failure = Some(content_error());
             self.input_error = Some(content_error());
             return self.snapshot();
@@ -8877,6 +8957,13 @@ impl ProfileBook {
                 return false;
             }
         };
+        if self.settings.dns_override && self.profiles[index].content != fetched.content
+            && !self.can_restore_profile_dns(&self.profiles[index], &fetched.content, kernel)
+        {
+            self.profiles[index].failure = Some(content_error());
+            self.persist();
+            return false;
+        }
         if !self.profiles[index].content.trim().is_empty()
             && self.profiles[index].content != fetched.content
         {
@@ -9446,6 +9533,13 @@ impl ProfileBook {
             // takes the session lock. Never apply a decision to different DNS.
             let impact = self.config_values().dns_impact;
             if impact.invalid || reviewed.is_some_and(|value| value != impact.fingerprint) {
+                self.input_error = Some(content_error());
+                return self.snapshot();
+            }
+            if settings.dns_override && !impact.fingerprint.is_empty()
+                && let Some(index) = self.active_id.as_deref().and_then(|id| self.index_of(id))
+                && !self.can_restore_profile_dns(&self.profiles[index], &self.profiles[index].content, kernel)
+            {
                 self.input_error = Some(content_error());
                 return self.snapshot();
             }
@@ -12418,7 +12512,7 @@ fn parse_subscription_content(mut content: String) -> Result<(String, usize), St
         text.drain(..start);
     }
     trim_body(&mut content);
-    if let Some(count) = subscription_proxy_count(&content)? {
+    if let Some(count) = subscription_proxy_count(&content) {
         return Ok((content, count));
     }
     let raw_trimmed = content.clone();
@@ -12428,7 +12522,7 @@ fn parse_subscription_content(mut content: String) -> Result<(String, usize), St
         if let Ok(bytes) = engine.decode(&content) {
             if let Ok(mut decoded) = String::from_utf8(bytes) {
                 trim_body(&mut decoded);
-                if let Some(count) = subscription_proxy_count(&decoded)? {
+                if let Some(count) = subscription_proxy_count(&decoded) {
                     return Ok((decoded, count));
                 }
                 if let Some(wrapped) = wrap_nodes_as_subscription_yaml(&decoded) {
@@ -18006,6 +18100,9 @@ proxy-groups:
         assert!(!book.takeover.tun);
         for invalid in [
             "dns: {enable: invalid, nameserver: [1.1.1.1]}",
+            "dns: {enable: true, listen: ':1053'}",
+            "dns: {enable: true, default-nameserver: [resolver.test]}",
+            "dns: {enable: true, default-nameserver: ['https://resolver.test/dns-query']}",
             "dns: invalid",
             "hosts: [invalid]",
             "dns: {ipv6: [true]}",
@@ -18027,7 +18124,7 @@ proxy-groups:
         ] {
             let refreshed = book.refresh_profile("p1", &source(invalid), &mut kernel);
             assert_eq!(refreshed.profiles[0].failure, Some(content_error()), "{invalid}");
-            assert!(DnsImpact::from_document(&parse_yaml(invalid).unwrap()).invalid, "{invalid}");
+            assert!(!DnsImpact::valid_rust_sections(&parse_yaml(invalid).unwrap()), "{invalid}");
             assert_eq!(refreshed.profiles[0].last_success_ms, last_success);
             assert_eq!(refreshed.config_values.dns_impact, enabled.config_values.dns_impact);
             assert!(refreshed.settings.dns_override);
@@ -18036,6 +18133,70 @@ proxy-groups:
         }
         assert!(!toggle(&mut book, &mut kernel, false).settings.dns_override);
         assert!(book.effective_config().unwrap().contains("local.test"));
+    }
+
+    #[test]
+    fn dns_override_checks_only_changed_masked_sections_against_the_installed_rust_engine() {
+        #[derive(Default)]
+        struct Checker(Vec<Value>);
+        impl KernelLaunch for Checker {
+            fn engine(&self) -> Engine { Engine::Rust }
+            fn executable_path(&self) -> Option<PathBuf> { std::env::current_exe().ok() }
+            fn start_or_reload(&mut self, _: &str) -> Result<(), String> { Ok(()) }
+            fn validate_config(&mut self, yaml: &str) -> Result<(), String> {
+                let value = parse_yaml(yaml).unwrap();
+                assert!(value.as_mapping().unwrap().keys().all(|k| matches!(k.as_str(), Some("dns" | "hosts"))));
+                self.0.push(value);
+                if yaml.contains("bad-scheme://") { Err("secret resolver credentials".into()) } else { Ok(()) }
+            }
+        }
+        let dir = temp_dir("dns-native-check");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.engine = Engine::Rust;
+        let mut kernel = Checker::default();
+        let url = "https://example.com/check";
+        let source = |extra: &str| MapSource { items: HashMap::from([(
+            url.into(), Ok(FetchedSubscription { content: format!("{}{extra}\n", config(7890)), userinfo: None }),
+        )]) };
+        book.add_subscription(url);
+        book.enable("p1", &source("dns: {enable: true}"), &mut kernel);
+        book.refresh_profile("p1", &source("dns: {enable: false}"), &mut kernel);
+        book.settings.dns_override = true;
+        book.refresh_profile("p1", &source("ipv6: true"), &mut kernel);
+        assert!(kernel.0.is_empty());
+        let accepted = "dns: {enhanced-mode: normal, fake-ip-filter: [123]}\nhosts: {a.test: 1.1.1.1}";
+        book.refresh_profile("p1", &source(accepted), &mut kernel);
+        book.refresh_profile("p1", &source(&format!("{accepted}\nipv6: false")), &mut kernel);
+        assert_eq!(kernel.0.len(), 1);
+        assert_eq!(kernel.0[0], parse_yaml(accepted).unwrap());
+        let before = book.profile_content("p1");
+        let result = book.refresh_profile("p1", &source("dns: {nameserver: ['bad-scheme://host']}"), &mut kernel);
+        assert_eq!(kernel.0.len(), 2);
+        assert_eq!(result.profiles[0].failure, Some(content_error()));
+        assert_eq!(book.profile_content("p1"), before);
+        assert!(!serde_json::to_string(&result).unwrap().contains("secret resolver credentials"));
+    }
+
+    #[test]
+    fn dns_override_respects_engine_specific_listeners_bootstrap_and_numeric_filters() {
+        let dir = temp_dir("dns-engine-boundary");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = node_kernel();
+        let shorthand = parse_yaml("dns: {enable: true, listen: ':1053'}").unwrap();
+        book.engine = Engine::Mihomo;
+        assert!(book.can_restore_dns(&shorthand, &mut kernel));
+        book.engine = Engine::Rust;
+        assert!(!book.can_restore_dns(&shorthand, &mut kernel));
+        for raw in [
+            "dns: {enhanced-mode: normal, fake-ip-filter: [123]}",
+            "dns: {listen: '[::1]:1053', fake-ip-filter: '+.test'}",
+            "dns: {enable: true, listen: '0.0.0.0:1053', default-nameserver: [system, 'system://', 'dhcp://system']}",
+            "dns: {enable: true, default-nameserver: ['1.1.1.1:53', 'tls://[::1]:853', 'https://1.1.1.1/dns-query#group']}",
+            "dns: {enable: false, default-nameserver: [resolver.test]}",
+        ] {
+            assert!(book.can_restore_dns(&parse_yaml(raw).unwrap(), &mut kernel), "{raw}");
+        }
     }
 
     #[test]
@@ -18049,7 +18210,7 @@ proxy-groups:
             "dns: {nameserver-policy: {'+.private.test': system, 'geosite:cn': ['rcode://refused', 'tcp://1.1.1.1']}}",
             "dns: {fallback-filter: {geoip: false, geoip-code: CN, domain: '+.test', ipcidr: ['::1/128', '198.18.0.0/16']}}",
             "dns: {enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, fake-ip-range6: 'fc00::/18', fake-ip-filter: ['+.test'], fake-ip-filter-mode: rule}",
-            "dns: {listen: ':1053', listen-routing-mark: -1, cache-algorithm: false, custom-field: {unknown: [1, 2]}}",
+            "dns: {listen: '127.0.0.1:1053', listen-routing-mark: -1, cache-algorithm: false, custom-field: {unknown: [1, 2]}}",
             "hosts: {alias.test: canonical.test, local.test: lan, '+.multi.test': [127.0.0.1, '::1']}",
         ] {
             let (content, _) = parse_subscription_content(raw.to_string()).unwrap();
