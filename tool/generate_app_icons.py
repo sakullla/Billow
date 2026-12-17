@@ -21,16 +21,22 @@ Then `npm run icons` runs `tauri icon` and syncs the web, tray and Android files
 The tile is a mid-tone indigo gradient (not a fixed dark navy), so the logo
 sits naturally on both the light and the dark theme; styles.css uses the same stops.
 
-Requirements: Python 3.11+, Pillow.
+Requirements: Python 3.11+, Pillow, numpy (for vector tracing).
 
     python tool/generate_app_icons.py --force          # new generation
     python tool/generate_app_icons.py --reuse-source --force   # offline rebuild
     python tool/generate_app_icons.py --dry-run        # show the request only
+    python tool/generate_app_icons.py --check          # check the provider's model list
+    python tool/generate_app_icons.py --prompt-file icons.txt --output sheet.png
+
+With --output, generate just one PNG without touching the installed icon set.
+Custom requests send the prompt text and generation options, without source images.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 from collections import deque
 from io import BytesIO
 import json
@@ -41,9 +47,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
-
-from trace_mark import write_android_vector, write_svg
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, UnidentifiedImageError
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets"
@@ -85,11 +89,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default=os.environ.get("IMAGE_MODEL", DEFAULT_MODEL),
                         help="Image model exposed by the configured provider.")
     parser.add_argument("--quality", default="high", choices=("low", "medium", "high", "auto"))
+    parser.add_argument("--output", type=Path, help="Save a standalone PNG instead of rebuilding app icons.")
+    parser.add_argument("--prompt-file", type=Path, help="UTF-8 design brief for a standalone image.")
+    parser.add_argument("--size", default="1024x1024", choices=("1024x1024", "1024x1536", "1536x1024"))
     parser.add_argument("--force", action="store_true", help="Replace existing icon files.")
-    parser.add_argument("--reuse-source", action="store_true",
-                        help="Rebuild every asset from assets/icon-source.png without calling the provider.")
-    parser.add_argument("--dry-run", action="store_true", help="Print the request without calling the provider.")
-    return parser.parse_args()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reuse-source", action="store_true",
+                      help="Rebuild every asset from assets/icon-source.png without calling the provider.")
+    mode.add_argument("--dry-run", action="store_true", help="Print the request without calling the provider.")
+    mode.add_argument("--check", action="store_true", help="Check model availability without generating images.")
+    args = parser.parse_args()
+    if args.output:
+        if args.reuse_source or args.output.suffix.lower() != ".png":
+            parser.error("--output requires a .png path and cannot be used with --reuse-source")
+        if args.prompt_file and args.output.resolve() == args.prompt_file.resolve():
+            parser.error("Output must differ from the prompt file")
+    elif args.prompt_file or args.size != "1024x1024":
+        parser.error("Use --output for custom prompts or non-square images")
+    return args
 
 
 # ── Provider ────────────────────────────────────────────────────────────────
@@ -122,6 +139,10 @@ def request_json(url: str, token: str, payload: dict[str, Any] | None = None, ti
     except HTTPError as error:
         # Never echo a provider body: it can contain request credentials.
         fail(f"Image provider returned HTTP {error.code}")
+    except ValueError:
+        fail("Image provider returned invalid JSON.")
+    except TimeoutError:
+        fail("Image provider timed out.")
     except URLError as error:
         fail(f"Could not reach image provider: {error.reason}")
     if not isinstance(decoded, dict):
@@ -135,7 +156,10 @@ def generated_image(response: dict[str, Any]) -> bytes:
             result = str(item["result"])
             if result.startswith("data:") and "," in result:
                 result = result.split(",", 1)[1]
-            return base64.b64decode(result, validate=True)
+            try:
+                return base64.b64decode(result, validate=True)
+            except (binascii.Error, ValueError):
+                fail("Image provider returned invalid base64 data.")
     fail("Provider returned no completed image_generation_call.")
     raise AssertionError
 
@@ -295,6 +319,8 @@ def monochrome(mark: Image.Image) -> Image.Image:
 
 
 def write_assets(source_bytes: bytes, force: bool) -> None:
+    from trace_mark import write_android_vector, write_svg
+
     targets = {
         ASSETS / "mark.png": None,
         ASSETS / "icon-desktop.png": None,
@@ -352,28 +378,48 @@ def main() -> None:
         print("Now run `npm run icons` to derive the native, tray and web icons.")
         return
 
+    prompt = PROMPT
+    if args.prompt_file:
+        prompt = args.prompt_file.read_text(encoding="utf-8-sig").strip()
+        if not prompt:
+            fail("The prompt file is empty.")
+    target = args.output or SOURCE
+    if not args.check and not args.dry_run and not args.force and target.exists():
+        fail(f"{target} exists; rerun with --force to replace it.")
     name, base_url, token, response_model = load_provider(args.config)
     payload = {
         "model": response_model,
-        "input": PROMPT,
+        "input": prompt,
         "tools": [{"type": "image_generation", "model": args.model, "action": "generate",
-                   "quality": args.quality, "size": "1024x1024"}],
+                   "quality": args.quality, "size": args.size}],
     }
-    print(f"Provider: {name} ({base_url})\nResponses model: {response_model}\nImage model: {args.model}")
+    print(f"Provider: {name}\nResponses model: {response_model}\nImage model: {args.model}")
     if args.dry_run:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
-    if not args.force and SOURCE.exists():
-        fail(f"{SOURCE} exists; rerun with --force to replace it.")
+    # Some Responses providers do not expose /models. Keep discovery optional.
+    if args.check:
+        models = request_json(f"{base_url}/models", token, timeout=60)
+        available = {item.get("id") for item in models.get("data", []) if isinstance(item, dict)}
+        if args.model not in available:
+            fail(f"Provider does not list {args.model!r}; image models: "
+                 + ", ".join(sorted(m for m in available if isinstance(m, str) and "image" in m)))
+        print("Image model listed. No generation requested.")
+        return
 
-    models = request_json(f"{base_url}/models", token, timeout=60)
-    available = {item.get("id") for item in models.get("data", []) if isinstance(item, dict)}
-    if args.model not in available:
-        fail(f"Provider does not expose {args.model!r}; image models: "
-             + ", ".join(sorted(m for m in available if isinstance(m, str) and "image" in m)))
-
-    print("Generating one 1024x1024 source image…", flush=True)
+    print(f"Generating one {args.size} image...", flush=True)
     source_bytes = generated_image(request_json(f"{base_url}/responses", token, payload))
+    try:
+        image = Image.open(BytesIO(source_bytes))
+        image.load()
+    except (UnidentifiedImageError, OSError, ValueError):
+        fail("Image provider returned an unreadable image. No files were written.")
+    if args.output:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb" if args.force else "xb") as out:
+            image.save(out, format="PNG")
+        print(f"Saved {target} ({image.width}x{image.height})")
+        return
     SOURCE.parent.mkdir(parents=True, exist_ok=True)
     SOURCE.write_bytes(source_bytes)
     (ASSETS / "icon-prompt.txt").write_text(f"Model: {args.model}\n\n{PROMPT}\n", encoding="utf-8")

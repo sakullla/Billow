@@ -1,0 +1,7 @@
+Use case: logo-brand
+A carefully crafted professional app icon family sheet for Billow desktop and mobile navigation. Exactly 16 separate functional symbols on an absolutely white square sheet in a strict 4 by 4 regular grid. No text, letters, labels, numbers, borders, dividers, tiles, shadows or decorations of any kind. Each glyph optically centered in its equal square cell, occupies 55% of cell width, identical stroke thickness with round caps and smooth joins. Very legible at 20px. Crisp and minimal duotone flat vector look. Dark ink indigo outline with one vivid periwinkle filled accent per symbol. Lots of pure white gutters.
+Row one from left to right: hierarchical network tree with three terminals, two-by-two app grid with plus at bottom right, bold lightning bolt, three vertical adjustment sliders.
+Row two: sun with rays, CPU microchip, circled information i, pulse waveform.
+Row three: home, globe with meridians, three stacked diamond layers, settings gear.
+Row four: connected nodes on a curved route, database cylinder, terminal command window with prompt, power button.
+No extra symbols. All four rows evenly spaced. No perspective or 3D.
