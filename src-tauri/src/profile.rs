@@ -193,6 +193,7 @@ impl NodeMetadata {
             global_group,
             types: nodes::proxy_infos(value),
             config: ConfigValues {
+                dns_impact: DnsImpact::from_document(value),
                 mixed_port: read_i64(value, "mixed-port").or_else(|| read_i64(value, "port")),
                 allow_lan: flag("allow-lan"), ipv6: flag("ipv6"),
                 log_level: read_string(value, "log-level"),
@@ -327,6 +328,9 @@ pub struct KernelSettings {
     /// When on, the app's `dns` block replaces the profile's.
     #[serde(default)]
     pub dns_override: bool,
+    /// One-time precondition from the preview. Never persist it with the settings.
+    #[serde(default, skip_serializing)]
+    pub dns_impact_guard: Option<String>,
     #[serde(default)]
     pub dns: DnsSettings,
     #[serde(default)]
@@ -691,9 +695,63 @@ impl TunSettings {
     }
 }
 
+/// Only aggregate counts and a change token cross the IPC boundary. Computed
+/// once on the cached document after profile overrides, before global settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DnsImpact {
+    pub dns_fields: usize,
+    pub nameserver_count: usize,
+    pub policy_entries: usize,
+    pub host_entries: usize,
+    pub fingerprint: String,
+    pub invalid: bool,
+}
+
+impl DnsImpact {
+    fn from_document(value: &Value) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut impact = Self::default();
+        let mut sections = BTreeMap::new();
+        for name in ["dns", "hosts"] {
+            let Some(section) = mapping_get(value, name).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let Some(entries) = section.as_mapping() else {
+                return Self { invalid: true, ..Self::default() };
+            };
+            if entries.is_empty() {
+                continue;
+            }
+            if name == "dns" {
+                impact.dns_fields = entries.len();
+                impact.nameserver_count = mapping_get(section, "nameserver")
+                    .and_then(Value::as_sequence)
+                    .map_or(0, Vec::len);
+                impact.policy_entries = mapping_get(section, "nameserver-policy")
+                    .and_then(Value::as_mapping)
+                    .map_or(0, |map| map.len());
+            } else {
+                impact.host_entries = entries.len();
+            }
+            sections.insert(name, section);
+        }
+        if !sections.is_empty() {
+            // Canonical object order prevents comments and key reordering from
+            // making a refresh look like a new override conflict.
+            let Ok(mut json) = serde_json::to_value(sections) else {
+                return Self { invalid: true, ..Self::default() };
+            };
+            json.sort_all_objects();
+            impact.fingerprint = format!("{:x}", Sha256::digest(json.to_string()));
+        }
+        impact
+    }
+}
+
 /// What the active profile itself says, so the settings page can show "follow profile" values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ConfigValues {
+    pub dns_impact: DnsImpact,
     pub mixed_port: Option<i64>,
     pub allow_lan: Option<bool>,
     pub ipv6: Option<bool>,
@@ -6322,8 +6380,7 @@ impl ProfileBook {
         let _ = self.persist_checked();
     }
 
-    /// Writes the persisted state and reports the reason. The restore path needs
-    /// the error so it can roll back; every other caller ignores it.
+    /// Reports write failures so transactional callers can roll back.
     fn persist_checked(&self) -> Result<(), String> {
         #[cfg(test)]
         if self.persist_failures.load(Ordering::SeqCst) > 0 {
@@ -8438,7 +8495,10 @@ impl ProfileBook {
         profile
             .node_metadata_with(&self.override_library)
             .map(|metadata| metadata.config.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|| ConfigValues {
+                dns_impact: DnsImpact { invalid: true, ..Default::default() },
+                ..Default::default()
+            })
     }
 
     fn index_of(&self, id: &str) -> Option<usize> {
@@ -8702,7 +8762,7 @@ impl ProfileBook {
             self.recompute_effective();
             if live {
                 let result = if self.platform == ClientPlatform::Android {
-                    self.reload_android_subscription(kernel)
+                    self.reload_android_config(kernel)
                 } else {
                     self.reload(kernel, self.takeover.tun, None)
                 };
@@ -8826,12 +8886,13 @@ impl ProfileBook {
         probe_listener_port(&value)
     }
 
-    fn reload_android_subscription(&mut self, kernel: &mut dyn KernelLaunch) -> Result<u16, StartError> {
+    fn reload_android_config(&mut self, kernel: &mut dyn KernelLaunch) -> Result<u16, StartError> {
         let (tun, fd) = self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
         let (yaml, port) = self.kernel_yaml(tun, fd)?;
         // Keep the live VpnService descriptor. Rust already owns it in the
         // child; Mihomo receives the same descriptor number in the new YAML.
-        kernel.reload_config(&yaml).map_err(StartError::Failed)?;
+        let filtered = self.filtered_runtime_yaml(&yaml).map_err(StartError::Failed)?;
+        kernel.reload_config(&filtered).map_err(StartError::Failed)?;
         self.runtime_base = Some(yaml);
         self.mixed_port = Some(i64::from(port));
         self.apply_live_selections(kernel);
@@ -8903,8 +8964,9 @@ impl ProfileBook {
     /// A system-initiated iOS connection starts from the App Group even when a
     /// live controller already accepted the change. Publish that version last
     /// so a rejected save can restore the previous settings and live listener.
-    fn save_ios_settings_with_reload(&mut self, settings: KernelSettings, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
-        if let Err(error) = kernel.refresh_packet_status() {
+    fn save_mobile_settings_with_reload(&mut self, settings: KernelSettings, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+        let android = self.platform == ClientPlatform::Android;
+        if !android && let Err(error) = kernel.refresh_packet_status() {
             self.input_error = Some(error);
             return self.snapshot();
         }
@@ -8915,14 +8977,22 @@ impl ProfileBook {
         let result = (|| -> Result<(), String> {
             self.persist_checked()?;
             saved = true;
+            if android {
+                // A DNS toggle does not need to replace the active VPN or its fd.
+                self.reload_android_config(kernel).map_err(reason)?;
+                return Ok(());
+            }
             if kernel.running() {
                 self.reload(kernel, self.takeover.tun, None).map_err(reason)?;
                 reloaded = true;
             } else {
                 self.runtime_base = None;
             }
-            kernel.set_engine(self.engine);
-            kernel.select_packet_profile(&self.effective_config()?)?;
+            // A live macOS reload already published the App Group configuration.
+            if !reloaded || self.platform == ClientPlatform::Ios {
+                kernel.set_engine(self.engine);
+                kernel.select_packet_profile(&self.effective_config()?)?;
+            }
             Ok(())
         })();
         if let Err(mut error) = result {
@@ -9224,6 +9294,17 @@ impl ProfileBook {
         let mut settings = settings.normalized();
         settings.subscription_user_agent = user_agent;
         self.input_error = None;
+        let reviewed = settings.dns_impact_guard.take();
+        let dns_changed = settings.dns_override != self.settings.dns_override;
+        if dns_changed {
+            // A refresh can finish after the preview and before this command
+            // takes the session lock. Never apply a decision to different DNS.
+            let impact = self.config_values().dns_impact;
+            if impact.invalid || reviewed.is_some_and(|value| value != impact.fingerprint) {
+                self.input_error = Some(content_error());
+                return self.snapshot();
+            }
+        }
         let requested_kernel = settings.kernel_part();
         let mut previous_kernel = self.settings.kernel_part();
         let restart = requested_kernel != previous_kernel;
@@ -9235,6 +9316,16 @@ impl ProfileBook {
             && self.settings.changed_inbound_fields(&settings).next().is_some();
         let android_inbound = self.platform == ClientPlatform::Android && self.connected
             && self.takeover.vpn && self.runtime_base.is_some();
+        if dns_changed && self.active_id.is_some()
+            && (matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel)
+                || (android_inbound && kernel.running()))
+        {
+            let mut toggle = self.settings.clone();
+            toggle.dns_override = settings.dns_override;
+            if settings == toggle {
+                return self.save_mobile_settings_with_reload(settings, kernel);
+            }
+        }
         if restart && (packet_inbound || android_inbound) {
             previous_kernel.allow_lan = settings.allow_lan;
             previous_kernel.mixed_port = settings.mixed_port;
@@ -9246,7 +9337,7 @@ impl ProfileBook {
                 return self.save_inbound_settings(settings, kernel, proxy, tun, vpn);
             }
             if self.platform == ClientPlatform::Ios {
-                return self.save_ios_settings_with_reload(settings, kernel);
+                return self.save_mobile_settings_with_reload(settings, kernel);
             }
         }
         if self.platform == ClientPlatform::MacPacketTunnel && self.settings.auto_connect != settings.auto_connect {
@@ -9256,10 +9347,14 @@ impl ProfileBook {
             }
         }
         let proxy_changed = settings.system_proxy != self.settings.system_proxy;
-        self.settings = settings;
+        let previous = std::mem::replace(&mut self.settings, settings);
+        if self.persist_checked().is_err() {
+            self.settings = previous;
+            self.input_error = Some(persist_error());
+            return self.snapshot();
+        }
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
         self.recompute_effective();
-        self.persist();
         if !kernel.running() {
             return self.publish(kernel);
         }
@@ -17611,6 +17706,159 @@ proxy-groups:
         assert!(events.iter().all(|event| event.4 == 3));
         assert!(events.iter().any(|event| event.0 == "m-node" && event.2 && event.1.is_none()));
         assert!(events.iter().any(|event| event.0 == "a-node" && !event.2 && event.1 == Some(5)));
+    }
+
+    #[test]
+    fn dns_impact_guards_refreshes_and_restores_the_unmodified_subscription() {
+        let dir = temp_dir("dns-guard");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let url = "https://example.com/dns";
+        book.add_subscription(url);
+        let source = |server: &str| MapSource { items: HashMap::from([(
+            url.into(),
+            Ok(FetchedSubscription {
+                content: format!("{}dns: {{enable: true, nameserver: [{server}]}}\n", config(7890)),
+                userinfo: None,
+            }),
+        )]) };
+        let mut kernel = node_kernel();
+        let first = book.enable("p1", &source("resolver-one.test"), &mut kernel);
+        let mut next = first.settings;
+        next.dns_override = true;
+        next.dns_impact_guard = Some(first.config_values.dns_impact.fingerprint);
+        let second = book.refresh_profile("p1", &source("resolver-two.test"), &mut kernel);
+        let raw = book.profile_content("p1").unwrap();
+        assert!(raw.contains("resolver-two.test"));
+        let mut save = |book: &mut ProfileBook, next| {
+            book.save_settings(
+                next, &mut kernel, &mut MemoryProxy::default(), &mut MemoryTun::default(),
+                &mut MemoryVpn::default(),
+            )
+        };
+        let rejected = save(&mut book, next.clone());
+        assert!(rejected.input_error.is_some());
+        assert!(!rejected.settings.dns_override);
+        assert!(book.effective_config().unwrap().contains("resolver-two.test"));
+
+        let impact = second.config_values.dns_impact;
+        next.dns_impact_guard = Some(impact.fingerprint.clone());
+        book.fail_next_save(1);
+        let failed = save(&mut book, next.clone());
+        assert!(failed.input_error.is_some());
+        assert!(!failed.settings.dns_override);
+        assert!(book.effective_config().unwrap().contains("resolver-two.test"));
+        assert!(!ProfileBook::open(&dir.0).settings.dns_override);
+
+        let saved = save(&mut book, next);
+        assert!(saved.settings.dns_override);
+        assert!(saved.settings.dns_impact_guard.is_none());
+        assert_eq!(saved.config_values.dns_impact, impact);
+        assert!(!book.effective_config().unwrap().contains("resolver-two.test"));
+        let reopened = ProfileBook::open(&dir.0).snapshot();
+        assert!(reopened.settings.dns_override);
+        assert_eq!(reopened.config_values.dns_impact, impact);
+        assert_eq!(book.profile_content("p1").unwrap(), raw);
+        let mut restore = saved.settings;
+        restore.dns_override = false;
+        restore.dns_impact_guard = Some(impact.fingerprint);
+        assert!(!save(&mut book, restore).settings.dns_override);
+        assert!(book.effective_config().unwrap().contains("resolver-two.test"));
+        assert_eq!(ProfileBook::open(&dir.0).profile_content("p1").unwrap(), raw);
+    }
+
+    #[test]
+    fn dns_override_rejected_vpn_reload_or_packet_publish_restores_settings() {
+        #[derive(Default)]
+        struct DnsKernel {
+            running: bool,
+            reject: bool,
+            current: String,
+        }
+
+        impl KernelLaunch for DnsKernel {
+            fn running(&mut self) -> bool { self.running }
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                self.select_packet_profile(yaml)?;
+                self.running = true;
+                Ok(())
+            }
+            fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+                if self.reject {
+                    return Err(kernel_error());
+                }
+                self.current = yaml.to_string();
+                Ok(())
+            }
+        }
+
+        for platform in [ClientPlatform::Android, ClientPlatform::Ios, ClientPlatform::MacPacketTunnel] {
+            let dir = temp_dir("dns-vpn-save");
+            let mut book = ProfileBook::open(&dir.0);
+            book.set_platform(platform);
+            book.add_local("vpn.yaml", "mixed-port: 7890\ndns: {enable: true, nameserver: [local.test]}\n");
+            let mut kernel = DnsKernel::default();
+            let mut proxy = MemoryProxy::default();
+            let mut tun = MemoryTun::default();
+            let mut vpn = MemoryVpn { grant: true, ..MemoryVpn::default() };
+            let enabled = book.enable("p1", &RejectSource, &mut kernel);
+            if platform == ClientPlatform::Android {
+                assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).vpn);
+            }
+            let live = kernel.current.clone();
+            let establishes = vpn.establish_calls;
+            let mut next = enabled.settings;
+            next.dns_override = true;
+            next.dns_impact_guard = Some(enabled.config_values.dns_impact.fingerprint);
+            kernel.reject = true;
+            let failed = book.save_settings(next.clone(), &mut kernel, &mut proxy, &mut tun, &mut vpn);
+            assert!(failed.input_error.is_some());
+            assert!(!failed.settings.dns_override);
+            assert!(!ProfileBook::open(&dir.0).settings.dns_override);
+            assert_eq!(kernel.current, live);
+            kernel.reject = false;
+            let saved = book.save_settings(next, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+            assert!(saved.settings.dns_override);
+            assert!(!kernel.current.is_empty() && !kernel.current.contains("local.test"));
+            assert_eq!(vpn.establish_calls, establishes);
+        }
+    }
+
+    #[test]
+    fn dns_impact_failed_save_retains_the_previous_override_and_addresses() {
+        let dir = temp_dir("dns-save-rejected");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = FakeKernel { running: None, calls: 0, fail: false };
+        let previous = book.snapshot().settings;
+        let mut next = previous.clone();
+        next.dns_override = !previous.dns_override;
+        next.geo_urls.geoip = "https://example.org/geoip".into();
+        book.fail_next_save(1);
+        let result = book.save_settings(
+            next, &mut kernel, &mut MemoryProxy::default(), &mut MemoryTun::default(),
+            &mut MemoryVpn::default(),
+        );
+        assert!(result.input_error.is_some());
+        assert_eq!(result.settings, previous);
+        assert_eq!(kernel.calls, 0);
+    }
+
+    #[test]
+    fn dns_impact_is_stable_and_does_not_expose_hosts_or_resolvers() {
+        let summary = |yaml: &str| {
+            NodeMetadata::from_value(&serde_yaml::from_str(yaml).unwrap()).config.dns_impact
+        };
+        let first = summary("dns: {enable: true, nameserver: [secret.test]}\nhosts: {local.test: 127.0.0.1}");
+        assert_eq!((first.dns_fields, first.host_entries), (2, 1));
+        assert_eq!(first.nameserver_count, 1);
+        assert_eq!(summary("dns: {nameserver-policy: {secret.test: private}}").policy_entries, 1);
+        assert_eq!(first.fingerprint.len(), 64);
+        assert!(!serde_json::to_string(&first).unwrap().contains("test"));
+        assert_eq!(first, summary("mode: rule\nhosts: {local.test: 127.0.0.1}\ndns: {nameserver: [secret.test], enable: true}"));
+        assert_ne!(first, summary("dns: {enable: true, nameserver: [new.test]}\nhosts: {local.test: 127.0.0.1}"));
+        assert_eq!(summary("dns: {}\nhosts: {}"), DnsImpact::default());
+        assert!(summary("dns: invalid").invalid);
+        assert!(summary("hosts: [invalid]").invalid);
     }
 
     #[test]

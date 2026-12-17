@@ -254,6 +254,8 @@ export interface KernelSettings {
   lan_allowed_ips: string[]
   system_proxy: SystemProxySettings
   dns_override: boolean
+  /** Sent only when toggling the override, never included in saved settings. */
+  dns_impact_guard?: string
   dns: DnsSettings
   tun: TunSettings
   /** GEO databases; null follows the profile (false = db/MMDB, true = dat). */
@@ -316,7 +318,17 @@ export interface ProviderDetail {
   source: string | null
 }
 
+export interface DnsImpact {
+  dns_fields: number
+  nameserver_count?: number
+  policy_entries?: number
+  host_entries: number
+  fingerprint: string
+  invalid: boolean
+}
+
 export interface ConfigValues {
+  dns_impact?: DnsImpact
   mixed_port: number | null
   allow_lan: boolean | null
   ipv6: boolean | null
@@ -2651,6 +2663,26 @@ function normalizeSmartDecision(raw: unknown): SmartDecision | undefined {
   }
 }
 
+function normalizeDnsImpact(raw: unknown): DnsImpact | undefined {
+  if (raw === undefined) return undefined
+  const data = obj(raw)
+  const dns_fields = num(data.dns_fields)
+  const host_entries = num(data.host_entries)
+  const fingerprint = str(data.fingerprint)
+  if (data.invalid !== false || dns_fields == null || host_entries == null ||
+    !Number.isSafeInteger(dns_fields) || !Number.isSafeInteger(host_entries) ||
+    (dns_fields || host_entries ? !/^[0-9a-f]{64}$/.test(fingerprint) : data.fingerprint !== '')) {
+    return { dns_fields: 0, host_entries: 0, fingerprint: '', invalid: true }
+  }
+  const nameserver_count = num(data.nameserver_count)
+  const policy_entries = num(data.policy_entries)
+  return {
+    dns_fields, host_entries, fingerprint, invalid: false,
+    nameserver_count: nameserver_count != null && Number.isSafeInteger(nameserver_count) ? nameserver_count : undefined,
+    policy_entries: policy_entries != null && Number.isSafeInteger(policy_entries) ? policy_entries : undefined,
+  }
+}
+
 export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_catalog' | 'node_catalog_revision'>): Snapshot {
   const source = obj(raw)
   const config = obj(source.config_values)
@@ -2770,6 +2802,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     download_total: num(source.download_total),
     settings: normalizeSettings(source.settings),
     config_values: {
+      dns_impact: normalizeDnsImpact(config.dns_impact),
       mixed_port: num(config.mixed_port),
       allow_lan: optBool(config.allow_lan),
       ipv6: optBool(config.ipv6),

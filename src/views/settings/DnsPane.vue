@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import DnsImpactNotice from '../../components/DnsImpactNotice.vue'
 import Icon from '../../components/Icon.vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
@@ -399,6 +400,16 @@ const dnsAdvancedSummary = computed(() =>
     : tr('辅助上游、分流策略、Hosts 与底层参数'),
 )
 
+const reviewingDns = ref(false)
+function toggleOverride(on: boolean) {
+  const impact = snap.value.config_values.dns_impact
+  if (impact?.invalid || (on && impact?.fingerprint)) {
+    reviewingDns.value = true
+    return
+  }
+  void save(impact ? { dns_override: on, dns_impact_guard: impact.fingerprint } : { dns_override: on })
+}
+
 const confirmReset = ref(false)
 async function resetDns() {
   confirmReset.value = false
@@ -411,14 +422,14 @@ async function resetDns() {
     <SettingsSection>
       <SettingsRow :title="tr('DNS 覆写')" setting="dns-override" class="srow-master" :class="{ on: snap.settings.dns_override }">
         <template #description>
-          {{ snap.settings.dns_override ? tr('正在用下面的设置替换每份配置里的 dns 段与 hosts') : tr('关闭时使用配置文件自带的 DNS 设置') }}
+          {{ snap.settings.dns_override ? tr('正在使用全局 DNS 设置，并合并已启用的 Hosts 映射') : tr('关闭时使用配置文件自带的 DNS 设置') }}
         </template>
         <Toggle
           :model-value="snap.settings.dns_override"
           :busy="busy"
           :label="tr('DNS 覆写')"
           data-testid="dns-override"
-          @update:model-value="(on) => save({ dns_override: on })"
+          @update:model-value="toggleOverride"
         />
       </SettingsRow>
     </SettingsSection>
@@ -749,6 +760,7 @@ async function resetDns() {
       </div>
     </EditorDialog>
 
+    <DnsImpactNotice v-if="reviewingDns" enable @close="reviewingDns = false" />
     <Modal :open="confirmReset" :title="tr('恢复 DNS 默认设置')" @close="confirmReset = false">
       <p class="small">{{ tr('服务器、解析策略、Hosts 与高级选项都会恢复为默认值。DNS 覆写的开关状态不变。') }}</p>
       <template #footer>
