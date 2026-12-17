@@ -3353,8 +3353,20 @@ mod tests {
                     control.write_all(&reply).unwrap();
                     let _ = relay.set_read_timeout(Some(Duration::from_secs(5)));
                     let mut buffer = [0u8; 1500];
-                    while let Ok((size, client)) = relay.recv_from(&mut buffer) {
-                        let datagram = buffer[..size].to_vec();
+                    // A UDP association has one client. Forward both directions
+                    // on the same socket so a silent target never stalls retries
+                    // or requests to the next STUN server.
+                    let mut client = None;
+                    while let Ok((size, from)) = relay.recv_from(&mut buffer) {
+                        let client = *client.get_or_insert(from);
+                        let datagram = &buffer[..size];
+                        if from != client {
+                            let mut wrapped = vec![0, 0, 0];
+                            wrapped.extend_from_slice(&socks_address(&from.ip().to_string(), from.port()));
+                            wrapped.extend_from_slice(datagram);
+                            relay.send_to(&wrapped, client).unwrap();
+                            continue;
+                        }
                         assert_eq!(&datagram[..3], &[0, 0, 0]);
                         let target = match datagram[3] {
                             0x01 => std::net::SocketAddr::from((
@@ -3364,18 +3376,8 @@ mod tests {
                             other => panic!("unexpected atyp {other}"),
                         };
                         seen.lock().unwrap().push(target.to_string());
-                        if mode == SocksMode::Blackhole {
-                            continue;
-                        }
-                        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-                        let _ = upstream.set_read_timeout(Some(Duration::from_secs(1)));
-                        upstream.send_to(&datagram[10..], target).unwrap();
-                        let mut answer = [0u8; 1500];
-                        if let Ok((n, from)) = upstream.recv_from(&mut answer) {
-                            let mut wrapped = vec![0, 0, 0];
-                            wrapped.extend_from_slice(&socks_address(&from.ip().to_string(), from.port()));
-                            wrapped.extend_from_slice(&answer[..n]);
-                            let _ = relay.send_to(&wrapped, client);
+                        if mode == SocksMode::Relay {
+                            relay.send_to(&datagram[10..], target).unwrap();
                         }
                     }
                 });
@@ -3414,9 +3416,13 @@ mod tests {
         // The first server never answers; the backup does.
         let dead = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let servers = vec![dead.local_addr().unwrap().to_string(), stun.clone()];
-        let outcome = stun_via_socks5(socks, &servers, Duration::from_secs(2), &AtomicBool::new(false));
+        // The backup must be reachable even while both attempts at the first
+        // server are unanswered. Each server has 800 ms, including a retry.
+        let outcome = stun_via_socks5(socks, &servers, Duration::from_millis(1600), &AtomicBool::new(false));
         assert_eq!(outcome, StunOutcome::Mapped("198.51.100.7:40000".parse().unwrap()));
-        assert!(targets.lock().unwrap().contains(&stun), "{targets:?}");
+        let seen = targets.lock().unwrap().clone();
+        assert_eq!(seen.first(), Some(&servers[0]));
+        assert!(seen.contains(&stun), "{seen:?}");
         assert_eq!(judge_stun(&exit_sg(), &outcome).status, LeakStatus::Safe);
 
         let other = spawn_stun("203.0.113.50:1234");
