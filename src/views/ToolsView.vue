@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import Icon from '../components/Icon.vue'
+import TroubleshootingPanel from '../components/TroubleshootingPanel.vue'
 import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { haptic } from '../lib/ui/haptics'
 
 defineProps<{ compact?: boolean; embedded?: boolean }>()
 const store = useStore()
+const troubleshooting = ref<InstanceType<typeof TroubleshootingPanel>>()
 const snap = computed(() => store.snapshot.value)
 
 function openTool(page: 'connections' | 'logs' | 'rules' | 'resources') {
@@ -67,6 +69,17 @@ function openExitIpTool() {
     </header>
 
     <div class="tools-sections" data-testid="tool-grid">
+      <div class="sgroup-card">
+        <button type="button" class="srow srow-nav" data-testid="tool-troubleshoot" @click="troubleshooting?.open()">
+          <span class="icon-pill tone-blue" data-tone="cyan"><Icon name="activity" :size="16" /></span>
+          <span class="srow-main">
+            <span class="srow-title">{{ tr('连接排障') }}</span>
+            <span class="srow-desc">{{ tr('检查流量接管与转发') }}</span>
+          </span>
+          <Icon name="chevron-right" :size="16" class="srow-chevron" />
+        </button>
+      </div>
+      <TroubleshootingPanel ref="troubleshooting" />
       <section class="sgroup">
         <header class="sgroup-head"><h3>{{ tr('运行监控') }}</h3></header>
         <div class="sgroup-card">

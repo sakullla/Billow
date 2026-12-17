@@ -20,6 +20,7 @@ import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
 import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent } from '../lib/format'
 import { computeLineDiff } from '../lib/lineDiff'
+import { takeProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
 import {
   canScanNativeQr,
   extractImageFromClipboardData,
@@ -48,6 +49,23 @@ const saveShortcut = shortcutKeyLabel('mod+s').replace(/\s+/g, '')
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const recovery = useProfileRecovery(store)
+
+function recover(profile: ProfileItem) {
+  const { action } = recovery.value[profile.id]!
+  if (action === 'retry') void store.update(profile.id)
+  else if (action === 'logs') store.go('logs')
+  else if (action === 'override') void openYaml(profile, 'override')
+  else openEdit(profile, action === 'key')
+}
+
+function recoveryTestId(id: string) {
+  const action = recovery.value[id]!.action
+  const updated = store.profileUpdates[id]?.state === 'failure'
+  if (action === 'retry') return updated ? 'retry-update' : 'retry-failure'
+  if (action === 'key') return updated ? 'age-fix-update' : 'age-fix'
+  return `recovery-${action}`
+}
 
 const ordered = computed(() => snap.value.profiles)
 const profileQuery = ref('')
@@ -303,7 +321,7 @@ type ProfileStatus = { id: 'updating' | 'failed' | 'override' | 'expired' | 'exp
 function profileStatus(profile: ProfileItem): ProfileStatus | null {
   const update = store.profileUpdates[profile.id]?.state
   if (store.busy[`update:${profile.id}`] || update === 'updating') return { id: 'updating', label: tr('更新中'), tone: 'accent' }
-  if (update === 'failure' || (profile.failure && update !== 'success')) {
+  if (recovery.value[profile.id]?.reason) {
     return { id: 'failed', label: tr('更新失败'), tone: 'danger' }
   }
   if (profile.override_error) return { id: 'override', label: tr('覆写有误'), tone: 'danger' }
@@ -671,7 +689,6 @@ const fieldErrors = reactive<Partial<Record<EditFieldKey, string>>>({})
 const savedFields = reactive<Partial<Record<EditFieldKey, boolean>>>({})
 const sessionAgeSecretSaved = ref(false)
 const initialNeedsAgeRefresh = ref(false)
-const AGE_FAILURE = /age/i
 
 /** Obvious paste mistakes are named before the backend's strict check. */
 const ageHint = computed(() => {
@@ -736,7 +753,7 @@ function shortKey(key: string): string {
 }
 
 function ageFailure(profile: ProfileItem): boolean {
-  return profile.kind === 'subscription' && AGE_FAILURE.test(profile.failure ?? '')
+  return profile.kind === 'subscription' && recovery.value[profile.id]?.action === 'key'
 }
 const INTERVALS = [
   { hours: 0, get label() { return tr('不自动更新') } },
@@ -1431,6 +1448,11 @@ watch(
 
 onMounted(() => {
   window.addEventListener('paste', onPagePaste)
+  const request = takeProfileEdit(store)
+  if (request) {
+    const profile = snap.value.profiles.find((item) => item.id === request.id)
+    if (profile) openEdit(profile, request.focusAge)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -1788,7 +1810,7 @@ const showRefreshBanner = computed(() => {
         class="card profile"
         :class="{
           current: profile.current,
-          failed: profile.failure || profile.override_error,
+          failed: recovery[profile.id]?.reason || profile.override_error,
           busy: store.busy[`enable:${profile.id}`],
           'drag-over': dragOverProfileId === profile.id,
         }"
@@ -1896,7 +1918,11 @@ const showRefreshBanner = computed(() => {
         </div>
 
         <footer class="profile-foot small muted">
-          <span><Icon name="clock" :size="13" />{{ formatRelative(profile.updated_ms ?? profile.last_success_ms) }}</span>
+          <span>
+            <Icon name="clock" :size="13" />
+            {{ profile.kind === 'local' ? formatRelative(profile.updated_ms ?? profile.last_success_ms) : recovery[profile.id]!.success }}
+          </span>
+          <span v-if="profile.kind === 'subscription' && recovery[profile.id]?.reason">{{ recovery[profile.id]!.attempt }}</span>
           <span v-if="profile.proxy_count"><Icon name="globe" :size="13" />{{ profile.proxy_count }} {{ tr('节点') }}</span>
           <span v-if="profile.interval_hours"><Icon name="refresh" :size="13" />{{ profile.interval_hours >= 24 && profile.interval_hours % 24 === 0 ? tr('{0} 天', { 0: profile.interval_hours / 24 }) : tr('{0} 时', { 0: profile.interval_hours }) }}</span>
           <button
@@ -1927,27 +1953,26 @@ const showRefreshBanner = computed(() => {
             <Icon name="layers" :size="11" />+{{ overlayActiveCount }} {{ tr('自建') }}
           </span>
         </footer>
-        <p v-if="profile.failure && store.profileUpdates[profile.id]?.state !== 'failure'" class="field-error small profile-inline-error">
+        <p
+          v-if="recovery[profile.id]?.reason && store.profileUpdates[profile.id]?.state !== 'updating'"
+          class="field-error small profile-inline-error"
+          :data-update-state="store.profileUpdates[profile.id]?.state === 'failure' ? 'failure' : undefined"
+          role="alert"
+        >
           <Icon name="alert" :size="13" />
-          <span class="grow min0">{{ tr(profile.failure) }}</span>
+          <span class="grow min0">
+            {{ tr(recovery[profile.id]!.reason!) }}
+            <strong v-if="profile.kind === 'subscription'">{{ recovery[profile.id]!.version }}</strong>
+          </span>
           <button
-            v-if="ageFailure(profile)"
+            v-if="profile.kind === 'subscription' && !(profile.override_error && recovery[profile.id]?.action === 'override')"
             type="button"
             class="btn ghost sm"
-            data-testid="age-fix"
-            @click.stop="openEdit(profile, true)"
-          >
-            {{ profile.age_recipients.length ? tr('更换私钥') : tr('填写私钥') }}
-          </button>
-          <button
-            v-else-if="profile.kind === 'subscription'"
-            type="button"
-            class="btn ghost sm"
-            data-testid="retry-failure"
+            :data-testid="recoveryTestId(profile.id)"
             :disabled="store.busy[`update:${profile.id}`]"
-            @click.stop="store.update(profile.id)"
+            @click.stop="recover(profile)"
           >
-            <Icon name="refresh" :size="13" />{{ tr('重试') }}
+            {{ recovery[profile.id]!.label }}
           </button>
         </p>
         <p v-if="profile.override_error" class="field-error small profile-inline-error">
@@ -1961,7 +1986,7 @@ const showRefreshBanner = computed(() => {
           > {{ tr('修改覆写') }} </button>
         </p>
         <div
-          v-if="store.profileUpdates[profile.id]"
+          v-if="store.profileUpdates[profile.id]?.state === 'updating' || (store.profileUpdates[profile.id]?.state === 'success' && !recovery[profile.id]?.reason && !profile.override_error)"
           class="profile-update small"
           :data-update-state="store.profileUpdates[profile.id]?.state"
           aria-live="polite"
@@ -1971,19 +1996,6 @@ const showRefreshBanner = computed(() => {
           </template>
           <template v-else-if="store.profileUpdates[profile.id]?.state === 'success'">
             <span class="text-ok"><Icon name="check" :size="13" /> {{ tr('已更新') }}</span>
-          </template>
-          <template v-else>
-            <span class="field-error grow min0" role="alert"><Icon name="alert" :size="13" /> {{ store.profileUpdates[profile.id]?.reason }}</span>
-            <button
-              v-if="/age/i.test(store.profileUpdates[profile.id]?.reason ?? '')"
-              type="button"
-              class="btn ghost sm"
-              data-testid="age-fix-update"
-              @click.stop="openEdit(profile, true)"
-            >
-              {{ profile.age_recipients.length ? tr('更换私钥') : tr('填写私钥') }}
-            </button>
-            <button v-else type="button" class="btn ghost sm" data-testid="retry-update" @click.stop="store.update(profile.id)"><Icon name="refresh" :size="13" />{{ tr('重试') }}</button>
           </template>
         </div>
       </article>
@@ -3038,6 +3050,7 @@ textarea.pf-input {
 
 .profile-inline-error {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   margin: 0;
@@ -3045,6 +3058,11 @@ textarea.pf-input {
   border-radius: var(--radius-control);
   background: var(--poor-soft);
   border: 1px solid color-mix(in srgb, var(--poor) 22%, transparent);
+}
+
+.profile-inline-error strong {
+  display: block;
+  color: var(--text);
 }
 
 .profile-inline-error .btn,

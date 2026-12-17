@@ -4,6 +4,7 @@ import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
 import HomeView from './HomeView.vue'
+import ProfilesView from './ProfilesView.vue'
 
 const cleanups: (() => void)[] = []
 
@@ -37,6 +38,40 @@ afterEach(() => {
   localStorage.clear()
   vi.restoreAllMocks()
   vi.useRealTimers()
+})
+
+describe('Home troubleshooting and subscription recovery', () => {
+  it('opens the same checks after a failure and routes to TUN settings without switching it on', async () => {
+    const { wrapper, store } = await mountHome()
+    expect(wrapper.find('[data-testid="home-troubleshoot"]').exists()).toBe(true)
+    store.lastActionError.value = '启动失败'
+    await flushPromises()
+    await wrapper.get('[data-testid="failure-troubleshoot"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="troubleshooting"]')?.textContent).toContain('均未开启')
+    document.querySelector<HTMLButtonElement>('[data-testid="trouble-tun"]')!.click()
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('tun')
+    expect(store.snapshot.value.tun).toBe(false)
+  })
+
+  it('keeps the selected profile and opens its credentials from an HTTP 401 failure', async () => {
+    const { wrapper, store } = await mountHome()
+    const profile = store.current.value!
+    store.profileUpdates[profile.id] = { state: 'failure', attemptedMs: Date.now(), reason: 'HTTP 401' }
+    await flushPromises()
+    const card = wrapper.get('[data-testid="profile-card"]')
+    expect(card.text()).toContain('上次成功')
+    expect(card.text()).toContain('最近尝试')
+    expect(card.text()).toContain('仍在使用')
+    await card.get('[data-testid="home-profile-edit"]').trigger('click')
+    expect(store.page.value).toBe('profiles')
+    const editor = mount(ProfilesView, { global: { provide: { [STORE]: store } } })
+    cleanups.push(() => editor.unmount())
+    await flushPromises()
+    expect(document.querySelector<HTMLInputElement>('[data-testid="profile-edit-url"]')?.value).toBe(profile.source)
+    expect(store.current.value?.id).toBe(profile.id)
+  })
 })
 
 describe('HomeView switch-gated Exit IP & Traffic Stats entries (R4, T9)', () => {

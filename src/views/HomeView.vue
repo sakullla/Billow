@@ -11,6 +11,7 @@ import NodePickerModal from '../components/NodePickerModal.vue'
 import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import TrafficChart from '../components/TrafficChart.vue'
+import TroubleshootingPanel from '../components/TroubleshootingPanel.vue'
 import {
   daysLeft,
   delayText,
@@ -18,7 +19,6 @@ import {
   effectiveGroupDelay,
   formatBytes,
   formatDate,
-  formatRelative,
   formatSpeed,
   canPickNode,
   autoTypeLabel,
@@ -29,17 +29,21 @@ import {
   type SubscriptionInfo,
 } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
+import { requestProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
 import type { Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
+const troubleshooting = ref<InstanceType<typeof TroubleshootingPanel>>()
 const snap = computed(() => store.snapshot.value)
 const connected = store.connected
 const trafficHistoryEnabled = computed(() => Boolean(store.app.value?.traffic_history))
 const desktop = computed(() => !store.isAndroid.value && !store.isIos.value)
 const profile = computed(() => store.current.value)
+const recovery = useProfileRecovery(store)
+const currentRecovery = computed(() => profile.value && recovery.value[profile.value.id])
 const activeProfileLabel = computed(
   () => profile.value?.name ?? (snap.value.custom_profile_active ? t('customNodes.standaloneActive') : null),
 )
@@ -251,6 +255,19 @@ function openProfileOverride(id: string) {
   store.go('profiles')
 }
 
+function recover(item: ProfileItem, fromSheet = false) {
+  const action = recovery.value[item.id]!.action
+  if (action === 'retry') {
+    if (fromSheet) refreshFromSheet(item)
+    else void store.update(item.id)
+    return
+  }
+  profileSheetOpen.value = false
+  if (action === 'override') openProfileOverride(item.id)
+  else if (action === 'logs') store.go('logs')
+  else requestProfileEdit(store, item.id, action === 'key')
+}
+
 function onProfileCardClick(event: MouseEvent) {
   const target = event.target as HTMLElement | null
   if (target?.closest('button, a')) return
@@ -261,8 +278,16 @@ const profileSheetOpen = ref(false)
 const profileSheetQuery = ref('')
 const switchingProfileId = ref<string | null>(null)
 const sheetFailure = ref<{ id: string; reason: string } | null>(null)
-const sheetRefreshStatus = ref<Record<string, 'success' | 'error'>>({})
-const sheetRefreshErrors = ref<Record<string, string>>({})
+const refreshedInSheet = ref(new Set<string>())
+const sheetRefreshStatus = computed(() => {
+  const status: Record<string, 'success' | 'error'> = {}
+  for (const id of refreshedInSheet.value) {
+    const update = store.profileUpdates[id]
+    if (update?.state === 'failure') status[id] = 'error'
+    if (update?.state === 'success' && !recovery.value[id]?.reason) status[id] = 'success'
+  }
+  return status
+})
 const pickerGroupName = ref<string | null>(null)
 const pickerGroup = computed(() =>
   pickerGroupName.value ? snap.value.node_catalog.find((group) => group.name === pickerGroupName.value) ?? null : null,
@@ -312,15 +337,10 @@ function sheetFailureFor(id: string): string | null {
   return sheetFailure.value?.id === id ? sheetFailure.value.reason : null
 }
 
-function sheetRefreshErrorFor(id: string): string | null {
-  return sheetRefreshErrors.value[id] ?? null
-}
-
 function openProfileSheet() {
   sheetFailure.value = null
   profileSheetQuery.value = ''
-  sheetRefreshStatus.value = {}
-  sheetRefreshErrors.value = {}
+  refreshedInSheet.value.clear()
   profileSheetOpen.value = true
 }
 
@@ -329,37 +349,10 @@ function closeProfileSheet() {
   profileSheetOpen.value = false
 }
 
-async function refreshFromSheet(item: ProfileItem) {
+function refreshFromSheet(item: ProfileItem) {
   if (item.kind !== 'subscription' || isSheetSwitching.value || isUpdatingProfile(item.id)) return
-  const nextStatus = { ...sheetRefreshStatus.value }
-  delete nextStatus[item.id]
-  sheetRefreshStatus.value = nextStatus
-  const nextErrors = { ...sheetRefreshErrors.value }
-  delete nextErrors[item.id]
-  sheetRefreshErrors.value = nextErrors
-
-  const ok = await store.update(item.id)
-  const after = snap.value.profiles.find((p) => p.id === item.id)
-  const succeeded = ok && !after?.failure
-  sheetRefreshStatus.value = {
-    ...sheetRefreshStatus.value,
-    [item.id]: succeeded ? 'success' : 'error',
-  }
-  if (succeeded) {
-    const cleared = { ...sheetRefreshErrors.value }
-    delete cleared[item.id]
-    sheetRefreshErrors.value = cleared
-  } else {
-    const reason =
-      store.profileUpdates[item.id]?.reason ||
-      after?.failure ||
-      store.lastRunError.value ||
-      tr('更新失败')
-    sheetRefreshErrors.value = {
-      ...sheetRefreshErrors.value,
-      [item.id]: reason,
-    }
-  }
+  refreshedInSheet.value.add(item.id)
+  void store.update(item.id)
 }
 
 function sheetInitialFocus(): HTMLElement | null | undefined {
@@ -673,6 +666,7 @@ onBeforeUnmount(() => {
         @click="store.retryLastAction()"
       > {{ tr('重试') }} </button>
       <button v-if="!connected && snap.kernel_running" type="button" class="btn ghost sm" data-testid="stop-failed-session" :disabled="store.connecting.value" @click="store.disconnect()">{{ tr('停止') }}</button>
+      <button type="button" class="btn ghost sm" data-testid="failure-troubleshoot" @click="troubleshooting?.open()">{{ tr('连接排障') }}</button>
       <button type="button" class="btn ghost sm" @click="store.go('logs')">{{ tr('查看日志') }}</button>
     </div>
 
@@ -1183,9 +1177,10 @@ onBeforeUnmount(() => {
               <span class="list-row-icon" data-tone="accent" aria-hidden="true"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ profile.name }}</span>
-                <span class="home-row-sub">
-                  {{ profile.kind === 'local' ? tr('本地配置') : tr('更新于 {0}', { 0: formatRelative(profile.updated_ms ?? profile.last_success_ms) }) }}
+                <span class="home-row-sub" :class="{ 'profile-times': currentRecovery?.reason }">
+                  {{ profile.kind === 'local' ? tr('本地配置') : currentRecovery?.success }}
                   <template v-if="profile.proxy_count"> · {{ profile.proxy_count }} {{ tr('个节点') }}</template>
+                  <span v-if="profile.kind === 'subscription' && currentRecovery?.reason">{{ currentRecovery.attempt }}</span>
                 </span>
                 <span v-if="usage != null || profile.expire" class="home-usage">
                   <span v-if="usage != null" class="usage-bar">
@@ -1234,20 +1229,23 @@ onBeforeUnmount(() => {
                     <span v-else-if="infoNodeQuota.resetDays">{{ resetDaysText(infoNodeQuota.resetDays.value) }}</span>
                   </span>
                 </span>
-                <span v-if="profile.failure" class="field-error home-profile-failure" role="alert">
+                <span v-if="currentRecovery?.reason" class="field-error home-profile-failure" role="alert">
                   <Icon name="alert" :size="13" />
-                  <span class="grow">{{ tr(profile.failure) }}</span>
+                  <span class="grow">
+                    {{ tr(currentRecovery.reason) }}
+                    <strong v-if="profile.kind === 'subscription'">{{ currentRecovery.version }}</strong>
+                  </span>
                   <button
-                    v-if="profile.kind === 'subscription'"
+                    v-if="profile.kind === 'subscription' && !(profile.override_error && currentRecovery.action === 'override')"
                     type="button"
                     class="link-btn"
                     :disabled="updateBusy"
                     :aria-busy="updateBusy || undefined"
-                    data-testid="home-profile-retry"
-                    @click.stop="store.update(profile.id)"
+                    :data-testid="`home-profile-${currentRecovery.action}`"
+                    @click.stop="recover(profile)"
                   >
                     <span v-if="updateBusy" class="spinner xs" aria-hidden="true" />
-                    {{ updateBusy ? tr('更新中') : tr('重试') }}
+                    {{ updateBusy ? tr('更新中') : currentRecovery.label }}
                   </button>
                 </span>
                 <span v-if="profile.override_error" class="field-error home-profile-failure">
@@ -1302,6 +1300,21 @@ onBeforeUnmount(() => {
               </span>
               <span v-else class="home-row-main home-row-sub">{{ tr('还没有启用配置，去配置页选择一份') }}</span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
+            </button>
+
+            <button
+              v-if="!failureText"
+              type="button"
+              class="home-row home-row-btn"
+              data-testid="home-troubleshoot"
+              @click="troubleshooting?.open()"
+            >
+              <span class="list-row-icon" data-tone="cyan" aria-hidden="true"><Icon name="activity" :size="15" /></span>
+              <span class="home-row-main">
+                <span class="home-row-title">{{ tr('连接排障') }}</span>
+                <span class="home-row-sub">{{ tr('检查流量接管与转发') }}</span>
+              </span>
+              <Icon name="chevron-right" :size="14" class="home-chevron" />
             </button>
 
             <!-- Exit IP (R3, R7): one row; the sheet holds copy, details and re-query. -->
@@ -1394,6 +1407,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
+    <TroubleshootingPanel ref="troubleshooting" />
     <Modal
       :open="profileSheetOpen"
       :title="tr('切换配置')"
@@ -1452,7 +1466,7 @@ onBeforeUnmount(() => {
           :class="{
             active: item.current,
             enabling: isEnablingProfile(item.id),
-            failed: sheetFailureFor(item.id) !== null || sheetRefreshErrorFor(item.id) !== null,
+            failed: sheetFailureFor(item.id) !== null || sheetRefreshStatus[item.id] === 'error',
           }"
           :data-testid="`sheet-item-${item.id}`"
         >
@@ -1533,24 +1547,28 @@ onBeforeUnmount(() => {
             > {{ tr('重试') }} </button>
           </div>
           <div
-            v-if="sheetRefreshErrorFor(item.id)"
+            v-if="sheetRefreshStatus[item.id] === 'error'"
             :id="`sheet-refresh-error-${item.id}`"
             class="profile-sheet-error field-error small"
             role="alert"
             :data-testid="`sheet-refresh-error-${item.id}`"
           >
             <Icon name="alert" :size="14" />
-            <span class="grow">{{ tr(sheetRefreshErrorFor(item.id) ?? '') }}</span>
+            <span class="grow">
+              {{ tr(recovery[item.id]?.reason ?? '') }}
+              <strong>{{ recovery[item.id]?.version }}</strong>
+              {{ recovery[item.id]?.attempt }} · {{ recovery[item.id]?.success }}
+            </span>
             <button
               type="button"
               class="btn ghost sm"
               :disabled="isSheetSwitching || isUpdatingProfile(item.id)"
               :aria-busy="isUpdatingProfile(item.id) || undefined"
-              :data-testid="`sheet-refresh-retry-${item.id}`"
-              @click.stop="refreshFromSheet(item)"
+              :data-testid="`sheet-refresh-${recovery[item.id]?.action}-${item.id}`"
+              @click.stop="recover(item, true)"
             >
               <span v-if="isUpdatingProfile(item.id)" class="spinner xs" aria-hidden="true" />
-              {{ isUpdatingProfile(item.id) ? tr('更新中') : tr('重试') }}
+              {{ isUpdatingProfile(item.id) ? tr('更新中') : recovery[item.id]?.label }}
             </button>
           </div>
         </div>
@@ -1570,6 +1588,21 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.profile-times {
+  white-space: normal;
+}
+
+.profile-times span,
+.home-profile-failure strong,
+.profile-sheet-error strong {
+  display: block;
+}
+
+.home-profile-failure,
+.profile-sheet-error {
+  flex-wrap: wrap;
+}
+
 .profile-sheet-search {
   margin-bottom: 4px;
 }

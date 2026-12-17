@@ -45,6 +45,77 @@ function menuItem(id: string) {
   return document.querySelector<HTMLElement>(`[role="menu"] [data-menu-item="${id}"]`)
 }
 
+describe('subscription failure recovery', () => {
+  it('explains an invalid initial import and opens its editor without enabling it', async () => {
+    const { wrapper, store } = await mountProfiles()
+    const originalId = store.snapshot.value.active_id
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((item) => item.id === 'p2'
+        ? { ...item, failure: '配置无法应用', updated_ms: Date.now(), last_success_ms: null, proxy_count: 0 }
+        : item),
+    }
+    await flushPromises()
+    const card = wrapper.get('[data-profile="p2"]')
+    expect(card.text()).toContain('尚无可用版本')
+    expect(card.text()).toContain('上次成功 从未')
+    await card.get('[data-testid="recovery-edit"]').trigger('click')
+    expect(document.querySelector('[data-testid="profile-edit-url"]')).not.toBeNull()
+    expect(store.snapshot.value.active_id).toBe(originalId)
+  })
+
+  it('keeps the previous selection on reload failure and sends only the failed ID on retry', async () => {
+    const { wrapper, store, backend, profile } = await mountProfiles()
+    const before = store.snapshot.value
+    const content = await backend.content(profile.id)
+    const failed = {
+      ...before,
+      profiles: before.profiles.map((item) => item.id === profile.id
+        ? { ...item, failure: '内核重载失败', updated_ms: Date.now() }
+        : item),
+    }
+    const refresh = vi.spyOn(backend, 'refresh').mockResolvedValue(failed)
+    await store.updateAll()
+    await flushPromises()
+    expect(store.snapshot.value.active_id).toBe(before.active_id)
+    expect(store.current.value?.last_success_ms).toBe(profile.last_success_ms)
+    expect(await backend.content(profile.id)).toBe(content)
+    const card = wrapper.get(`[data-profile="${profile.id}"]`)
+    expect(card.text()).toContain('仍在使用上次成功的配置')
+    expect(card.get('[data-testid="recovery-logs"]').text()).toContain('重载日志')
+    refresh.mockClear().mockResolvedValue(before)
+    await wrapper.get('[data-testid="refresh-banner-retry"]').trigger('click')
+    await flushPromises()
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(profile.id)
+    expect(card.text()).not.toContain('重载失败')
+    expect(card.text()).toContain('已更新')
+  })
+
+  it('does not let a slower failed request replace the result for a corrected address', async () => {
+    const { wrapper, store, backend, profile } = await mountProfiles()
+    const initial = store.snapshot.value
+    let finish!: (value: typeof initial) => void
+    const refresh = vi.spyOn(backend, 'refresh').mockReturnValueOnce(new Promise((resolve) => { finish = resolve }))
+    const pending = store.update(profile.id)
+    await flushPromises()
+    const corrected = {
+      ...initial, profiles: initial.profiles.map((item) => item.id === profile.id
+        ? { ...item, source: 'https://corrected.test', last_success_ms: Date.now(), updated_ms: Date.now() }
+        : item),
+    }
+    store.snapshot.value = corrected
+    refresh.mockResolvedValueOnce(corrected)
+    await store.update(profile.id)
+    finish({ ...initial, profiles: initial.profiles.map((item) => ({ ...item, failure: 'HTTP 401' })) })
+    await pending
+    await flushPromises()
+    expect(store.current.value?.source).toBe('https://corrected.test')
+    expect(store.current.value?.last_success_ms).toBe(Date.now())
+    expect(wrapper.get(`[data-profile="${profile.id}"]`).text()).toContain('已更新')
+    expect(wrapper.text()).not.toContain('HTTP 401')
+  })
+})
+
 describe('ProfilesView subscription auto test and timeout hiding (R6, R9)', () => {
   it('adds nothing to the cards or menus while the options are off', async () => {
     const { wrapper, profile } = await mountProfiles()
