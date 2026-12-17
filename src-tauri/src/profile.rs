@@ -1571,6 +1571,11 @@ pub trait KernelLaunch {
         Vec::new()
     }
 
+    /// Host errors are independent of the kernel's configured verbosity.
+    fn pull_app_diagnostics(&mut self) -> Vec<LogView> {
+        Vec::new()
+    }
+
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
     fn set_log_subscription(&mut self, _level: KernelLogLevel) {}
 
@@ -2134,6 +2139,7 @@ pub struct ProcessRuntime {
     tun_fd: Option<i32>,
     log_buffer: Option<CapturedLogs>,
     pending_logs: Vec<LogView>,
+    pending_app_diagnostics: Vec<LogView>,
     exit_detail: Option<String>,
     /// Structured hint for the failure this runtime just reported (T8).
     pending_failure_hint: Option<FailureHint>,
@@ -2240,6 +2246,7 @@ impl ProcessRuntime {
             tun_fd: None,
             log_buffer: None,
             pending_logs: Vec::new(),
+            pending_app_diagnostics: Vec::new(),
             exit_detail: None,
             pending_failure_hint: None,
             traffic_watch: None,
@@ -2437,7 +2444,7 @@ impl ProcessRuntime {
                     read_string(config.get("profile")?, "x-billow-profile-id"));
                 if let Some(profile) = profile {
                     if let Err(message) = diagnostics::checkpoint_smart_cache(endpoint, &profile, instance) {
-                        diagnostics::push_logs(&mut self.pending_logs, vec![LogView {
+                        diagnostics::push_logs(&mut self.pending_app_diagnostics, vec![LogView {
                             level: "warning".into(), message, time_ms: now_ms(), hint: None, hint_kind: None,
                         }]);
                     }
@@ -2744,7 +2751,9 @@ impl ProcessRuntime {
             // A failed switch may have restored the previous version. Keep a
             // working VPN even if saving the recovery rule fails.
             if let Err(error) = crate::ios_vpn::set_mac_recovery(true) {
-                self.pending_logs.push(diagnostics::failure_log(&format!("VPN 自动恢复设置失败：{error}")));
+                diagnostics::push_logs(&mut self.pending_app_diagnostics, [
+                    diagnostics::failure_log(&format!("VPN 自动恢复设置失败：{error}")),
+                ]);
             }
         }
         if intent == PacketIntent::SelectProfile && applied.is_ok() {
@@ -3620,6 +3629,10 @@ impl KernelLaunch for ProcessRuntime {
             });
             (level, watch)
         });
+    }
+
+    fn pull_app_diagnostics(&mut self) -> Vec<LogView> {
+        std::mem::take(&mut self.pending_app_diagnostics)
     }
 
     fn pull_logs(&mut self) -> Vec<LogView> {
@@ -6000,11 +6013,11 @@ impl ProfileBook {
 
     fn collect_kernel_logs(&mut self, kernel: &mut dyn KernelLaunch) {
         let lines = kernel.pull_logs();
-        if lines.is_empty() { return; }
-        let level = self.kernel_log_level();
-        // Only filter new kernel output. Keep previously collected lines and
-        // application diagnostics, including startup failures, available.
-        diagnostics::push_logs(&mut self.logs, lines.into_iter().filter(|line| level.accepts(line)));
+        if !lines.is_empty() {
+            let level = self.kernel_log_level();
+            diagnostics::push_logs(&mut self.logs, lines.into_iter().filter(|line| level.accepts(line)));
+        }
+        self.append_logs(kernel.pull_app_diagnostics());
     }
 
     /// Runs a deferred proxy clear. The flag and port are dropped only when the clear succeeds.
@@ -13223,10 +13236,15 @@ proxy-groups:
             runtime.shutdown();
             assert!(start.elapsed() < Duration::from_millis(1700), "stop exceeded the checkpoint budget");
             assert!(runtime.controller.is_none());
+            let mut book = ProfileBook::open(&dir.0);
+            book.settings.log_level = Some("silent".into());
+            runtime.pending_logs.push(diagnostics::failure_log("muted kernel event"));
+            book.collect_kernel_logs(&mut runtime);
+            book.collect_kernel_logs(&mut runtime);
+            let logs = book.snapshot().logs;
+            assert_eq!(logs.len(), usize::from(warning.is_some()), "{status}");
             if let Some(text) = warning {
-                assert!(runtime.pending_logs.iter().any(|line| line.message.contains(text)), "{status}");
-            } else {
-                assert!(runtime.pending_logs.is_empty());
+                assert!(logs[0].message.contains(text), "{status}");
             }
             peer.join().unwrap();
         }
