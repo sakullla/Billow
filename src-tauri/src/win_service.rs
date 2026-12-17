@@ -28,6 +28,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Engine;
+#[cfg(not(target_os = "windows"))]
 use crate::i18n::{self, Key};
 
 pub const FLAG_RUN: &str = "--billow-service-run";
@@ -419,11 +420,21 @@ pub fn stage_rust_runtime(
     client_exe: &Path,
     pinned_kernel: &Path,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
+    stage_runtime_checked(source_kernel, client_exe, pinned_kernel, || Ok(()))
+}
+
+fn stage_runtime_checked(
+    source_kernel: &Path,
+    client_exe: &Path,
+    pinned_kernel: &Path,
+    check: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<(PathBuf, PathBuf)> {
     let (canonical_src, canonical_wintun_src) = rust_runtime_sources(source_kernel, client_exe)?;
 
     let runtime_dir = pinned_kernel
         .parent()
         .ok_or_else(|| std::io::Error::other("受信任 Billow Rust 运行时目录无效"))?;
+    check()?;
     std::fs::create_dir_all(runtime_dir)?;
     if has_reparse_or_symlink(pinned_kernel).map_err(std::io::Error::other)? {
         return Err(std::io::Error::other(
@@ -436,6 +447,7 @@ pub fn stage_rust_runtime(
             &pinned_kernel.canonicalize().unwrap_or_default(),
         )
     {
+        check()?;
         std::fs::copy(&canonical_src, pinned_kernel)?;
     }
 
@@ -451,6 +463,7 @@ pub fn stage_rust_runtime(
             &pinned_wintun.canonicalize().unwrap_or_default(),
         )
     {
+        check()?;
         std::fs::copy(&canonical_wintun_src, &pinned_wintun)?;
     }
 
@@ -464,34 +477,37 @@ pub fn stage_rust_runtime(
 /// `billow-kernel.exe` and its companion `wintun.dll` without symlinks or
 /// Windows reparse points.
 pub fn validate_pinned_rust_runtime(policy: &TrustedServicePolicy) -> Result<(), String> {
+    check_pinned_runtime(policy).map_err(|error| {
+        if error.raw_os_error().is_some() {
+            "后台服务运行时不可用，请修复后台服务".to_string()
+        } else {
+            error.to_string()
+        }
+    })
+}
+
+fn check_pinned_runtime(policy: &TrustedServicePolicy) -> std::io::Result<()> {
+    use std::io::Error;
     if policy.edition != Engine::Rust.as_str() {
         return Ok(());
     }
-    let Some(ref pinned_exe) = policy.rust_kernel_exe else {
-        return Err("后台服务未配置受信任 Billow Rust 内核副本，请修复后台服务".to_string());
-    };
-    if has_reparse_or_symlink(pinned_exe)? {
-        return Err("受信任 Billow Rust 内核副本包含非法重解析点".to_string());
-    }
-    let pinned_canonical = pinned_exe
-        .canonicalize()
-        .map_err(|_| "受信任 Billow Rust 内核副本不存在，请修复后台服务".to_string())?;
-    let pinned_meta = std::fs::symlink_metadata(&pinned_canonical)
-        .map_err(|_| "受信任 Billow Rust 内核副本不存在，请修复后台服务".to_string())?;
-    if !pinned_meta.file_type().is_file() {
-        return Err("受信任 Billow Rust 内核副本无效，请修复后台服务".to_string());
-    }
-    let pinned_wintun = pinned_canonical
+    let pinned = policy
+        .rust_kernel_exe
+        .as_deref()
+        .ok_or_else(|| Error::other("后台服务未配置受信任 Billow Rust 内核副本，请修复后台服务"))?;
+    let wintun = pinned
         .parent()
-        .ok_or_else(|| "受信任 Billow Rust 运行时目录无效，请修复后台服务".to_string())?
+        .ok_or_else(|| Error::other("受信任 Billow Rust 运行时目录无效，请修复后台服务"))?
         .join("wintun.dll");
-    if has_reparse_or_symlink(&pinned_wintun)? {
-        return Err("受信任 wintun.dll 副本包含非法重解析点".to_string());
-    }
-    let wintun_meta = std::fs::symlink_metadata(&pinned_wintun)
-        .map_err(|_| "受信任 Billow Rust 运行时缺少 wintun.dll，请修复后台服务".to_string())?;
-    if !wintun_meta.file_type().is_file() {
-        return Err("受信任 wintun.dll 副本无效，请修复后台服务".to_string());
+    for path in [pinned, &wintun] {
+        if has_reparse_or_symlink(path).map_err(Error::other)?
+            || !std::fs::symlink_metadata(path)?.file_type().is_file()
+        {
+            return Err(Error::other(
+                "受信任 Billow Rust 运行时无效，请修复后台服务",
+            ));
+        }
+        std::fs::File::open(path)?;
     }
     Ok(())
 }
@@ -906,7 +922,7 @@ mod platform {
         ServiceState, TrustedServicePolicy, ValidatedLaunch, WinServiceStatus,
         KillSwitchPlanInput, KillSwitchWatchers, WfpCondition, WfpLayer, plan_kill_switch_filters,
         classify_service_state, decode_request_line, encode_response_line, expected_version,
-        has_reparse_or_symlink, paths_equal, stage_rust_runtime,
+        has_reparse_or_symlink, paths_equal, stage_runtime_checked,
         validate_launch_paths_with_policy, validate_pinned_rust_runtime, verify_client_image_path,
     };
     use crate::engine::Engine;
@@ -1545,20 +1561,28 @@ mod platform {
         }
     }
 
-    fn load_policy(cfg: &EditionConfig) -> Result<TrustedServicePolicy, String> {
-        let program_data = program_data_root();
-        let path = cfg.policy_path(&program_data);
-        if has_reparse_or_symlink(&path)? {
-            return Err("后台服务策略文件包含非法重解析点".to_string());
+    fn read_policy(cfg: &EditionConfig, root: &Path) -> io::Result<TrustedServicePolicy> {
+        let path = cfg.policy_path(root);
+        if has_reparse_or_symlink(&path).map_err(io::Error::other)? {
+            return Err(io::Error::other("后台服务策略文件包含非法重解析点"));
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|_| "后台服务策略文件缺失，请修复服务".to_string())?;
-        let policy: TrustedServicePolicy =
-            serde_json::from_str(&text).map_err(|_| "后台服务策略文件已损坏，请修复服务".to_string())?;
+        let bytes = std::fs::read(path)?;
+        let policy: TrustedServicePolicy = serde_json::from_slice(&bytes)
+            .map_err(|_| io::Error::other("后台服务策略文件已损坏，请修复服务"))?;
         if policy.edition != cfg.edition.as_str() {
-            return Err("后台服务策略发行版不匹配".to_string());
+            return Err(io::Error::other("后台服务策略发行版不匹配"));
         }
         Ok(policy)
+    }
+
+    fn load_policy(cfg: &EditionConfig) -> Result<TrustedServicePolicy, String> {
+        read_policy(cfg, &program_data_root()).map_err(|error| {
+            if error.raw_os_error().is_some() {
+                "后台服务策略文件不可用，请修复服务".to_string()
+            } else {
+                error.to_string()
+            }
+        })
     }
 
     fn discover_default_install_context(cfg: &EditionConfig) -> Result<ServiceInstallContext, String> {
@@ -2330,6 +2354,7 @@ mod platform {
         Policy,
         Version,
         Busy,
+        Cancelling,
     }
 
     impl Stage {
@@ -2344,6 +2369,10 @@ mod platform {
 
         fn diagnostic(self, code: i32) -> String {
             format!("service:{self:?}:{code}")
+        }
+
+        fn failure(self, error: io::Error) -> String {
+            self.diagnostic(error.raw_os_error().unwrap_or(0))
         }
 
         fn exit_code(self, error: io::Error) -> i32 {
@@ -2386,6 +2415,82 @@ mod platform {
 
     fn current_stage() -> Stage {
         ACTION.lock().unwrap().unwrap_or(Stage::Authorize)
+    }
+
+    const ACTION_TIMEOUT: Duration = Duration::from_secs(75);
+
+    struct ActionLimit {
+        deadline: Instant,
+        cancel: Option<OwnedHandle>,
+    }
+
+    impl ActionLimit {
+        fn new(token: Option<u64>) -> io::Result<Self> {
+            let cancel = if let Some(token) = token {
+                let name = Stage::Cancelling.event_name(token);
+                let raw = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+                if raw.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+            } else {
+                None
+            };
+            Ok(Self {
+                deadline: Instant::now() + ACTION_TIMEOUT,
+                cancel,
+            })
+        }
+
+        fn check(&self) -> io::Result<()> {
+            if Instant::now() >= self.deadline
+                || self.cancel.as_ref().is_some_and(|event| unsafe {
+                    WaitForSingleObject(event.as_raw_handle(), 0) != WAIT_TIMEOUT
+                })
+            {
+                return Err(io::Error::from_raw_os_error(ERROR_TIMEOUT));
+            }
+            Ok(())
+        }
+
+        fn enter(&self, stage: Stage) -> io::Result<()> {
+            self.check()?;
+            report(stage);
+            Ok(())
+        }
+    }
+
+    fn create_cancel_event(token: u64) -> io::Result<OwnedHandle> {
+        let name = Stage::Cancelling.event_name(token);
+        let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, name.as_ptr()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+    }
+
+    // A synchronous file or SCM call already in progress may still be returning.
+    // Hold ACTION and the IPC request until the helper really exits. It checks
+    // the cancellation event before every further mutation.
+    fn cancel_and_join(
+        cancel: &OwnedHandle,
+        process: &OwnedHandle,
+        reason: String,
+    ) -> Result<(), String> {
+        signal_event(cancel);
+        report(Stage::Cancelling);
+        loop {
+            if unsafe { WaitForSingleObject(process.as_raw_handle(), u32::MAX) } == WAIT_OBJECT_0 {
+                return Err(reason);
+            }
+            // A failed wait is not evidence that the process has terminated.
+            let mut code = 0;
+            if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0 && code != 259
+            {
+                return Err(reason);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn query_state(service: ScHandle) -> io::Result<ServiceStatusRaw> {
@@ -2470,13 +2575,17 @@ mod platform {
         (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
     }
 
-    fn stop_service_if_running(service: ScHandle) -> io::Result<()> {
+    fn stop_service_if_running(service: ScHandle, limit: &ActionLimit) -> io::Result<()> {
         let process = running_process(service);
         let timeout = Duration::from_secs(12);
         let started = Instant::now();
         stop_and_wait(
-            || query_state(service),
             || {
+                limit.check()?;
+                query_state(service)
+            },
+            || {
+                limit.check()?;
                 let mut st = unsafe { std::mem::zeroed() };
                 if unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut st) } == 0 {
                     return Err(io::Error::last_os_error());
@@ -2496,8 +2605,8 @@ mod platform {
         Ok(())
     }
 
-    fn start_service(service: ScHandle) -> io::Result<()> {
-        report(Stage::Start);
+    fn start_service(service: ScHandle, limit: &ActionLimit) -> io::Result<()> {
+        limit.enter(Stage::Start)?;
         if unsafe { StartServiceW(service, 0, std::ptr::null()) } == 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING) {
@@ -2505,7 +2614,10 @@ mod platform {
             }
         }
         wait_service_state(
-            || query_state(service),
+            || {
+                limit.check()?;
+                query_state(service)
+            },
             SERVICE_RUNNING,
             Duration::from_secs(12),
         )
@@ -2513,8 +2625,13 @@ mod platform {
 
     // SCM reports STOPPED slightly before Windows can release the executable,
     // DLL or kernel file. A mapped executable may also return ACCESS_DENIED.
-    fn retry_file<T>(deadline: Instant, mut write: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    fn retry_file<T>(
+        limit: &ActionLimit,
+        deadline: Instant,
+        mut write: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
         loop {
+            limit.check()?;
             match write() {
                 Err(e)
                     if matches!(e.raw_os_error(), Some(5 | 32 | 33 | 1224))
@@ -2530,8 +2647,9 @@ mod platform {
     fn install_or_repair_elevated(
         cfg: EditionConfig,
         install_ctx: Option<ServiceInstallContext>,
+        limit: &ActionLimit,
     ) -> io::Result<()> {
-        report(Stage::Policy);
+        limit.enter(Stage::Policy)?;
         let program_data = program_data_root();
         let install_dir = cfg.install_dir(&program_data);
         let target_exe = cfg.service_exe_path(&program_data);
@@ -2569,14 +2687,14 @@ mod platform {
                     .filter(|p| p.is_file())
             });
             let Some(source) = src else {
-                report(Stage::Runtime);
+                limit.enter(Stage::Runtime)?;
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "未找到 Billow Rust 内核文件，无法安装后台服务",
                 ));
             };
             if let Err(error) = super::rust_runtime_sources(&source, &allowed_client_exe) {
-                report(Stage::Runtime);
+                limit.enter(Stage::Runtime)?;
                 return Err(error);
             }
             Some(source)
@@ -2584,7 +2702,7 @@ mod platform {
             None
         };
 
-        report(Stage::Stop);
+        limit.enter(Stage::Stop)?;
         let scm_raw =
             unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
         if scm_raw.is_null() {
@@ -2603,30 +2721,30 @@ mod platform {
             Some(ScGuard(existing_raw))
         };
         if let Some(svc) = existing.as_ref() {
-            stop_service_if_running(svc.0)?;
+            stop_service_if_running(svc.0, limit)?;
         }
 
-        report(Stage::Files);
+        limit.enter(Stage::Files)?;
         let deadline = Instant::now() + Duration::from_secs(8);
         std::fs::create_dir_all(&install_dir)?;
-        retry_file(deadline, || apply_restricted_dir_acl(&install_dir))?;
+        retry_file(limit, deadline, || apply_restricted_dir_acl(&install_dir))?;
         if target_exe.canonicalize().as_ref().ok() != Some(&current_exe) {
-            retry_file(deadline, || std::fs::copy(&current_exe, &target_exe))?;
+            retry_file(limit, deadline, || std::fs::copy(&current_exe, &target_exe))?;
         }
 
         // For Rust edition, copy billow-kernel.exe and wintun.dll into the admin-ACL service directory.
         let (rust_kernel_exe, rust_kernel_source) = if let Some(source) = runtime_source {
-            report(Stage::Runtime);
+            limit.enter(Stage::Runtime)?;
             let pinned = cfg.pinned_rust_kernel_path(&program_data);
-            let (pinned_exe, canonical_src) = retry_file(deadline, || {
-                stage_rust_runtime(&source, &allowed_client_exe, &pinned)
+            let (pinned_exe, canonical_src) = retry_file(limit, deadline, || {
+                stage_runtime_checked(&source, &allowed_client_exe, &pinned, || limit.check())
             })?;
             (Some(pinned_exe), Some(canonical_src))
         } else {
             (None, None)
         };
 
-        report(Stage::Register);
+        limit.enter(Stage::Register)?;
         let policy = TrustedServicePolicy {
             edition: cfg.edition.as_str().to_string(),
             allowed_client_exe,
@@ -2647,14 +2765,17 @@ mod platform {
                 .collect(),
         };
         let policy_json = serde_json::to_vec_pretty(&policy).map_err(io::Error::other)?;
-        retry_file(deadline, || std::fs::write(&policy_file, &policy_json))?;
-        retry_file(deadline, || {
+        retry_file(limit, deadline, || {
+            std::fs::write(&policy_file, &policy_json)
+        })?;
+        retry_file(limit, deadline, || {
             std::fs::write(&version_file, expected_version())
         })?;
-        retry_file(deadline, || apply_restricted_dir_acl(&install_dir))?;
+        retry_file(limit, deadline, || apply_restricted_dir_acl(&install_dir))?;
 
         let bin_cmd_w = wide(&expected_bin_command(&cfg, &program_data));
         let display_w = wide(cfg.display_name);
+        limit.check()?;
         let service = if let Some(svc) = existing {
             if unsafe {
                 ChangeServiceConfigW(
@@ -2699,6 +2820,7 @@ mod platform {
             ScGuard(created)
         };
 
+        limit.check()?;
         let mut desc_w = wide(cfg.description);
         let mut desc = ServiceDescriptionW {
             description: desc_w.as_mut_ptr(),
@@ -2711,10 +2833,10 @@ mod platform {
             );
         }
 
-        start_service(service.0)
+        start_service(service.0, limit)
     }
 
-    fn uninstall_elevated(cfg: EditionConfig) -> io::Result<()> {
+    fn uninstall_elevated(cfg: EditionConfig, limit: &ActionLimit) -> io::Result<()> {
         let program_data = program_data_root();
         let install_dir = cfg.install_dir(&program_data);
         let scm_raw =
@@ -2732,18 +2854,20 @@ mod platform {
             }
         } else {
             let svc = ScGuard(svc_raw);
-            stop_service_if_running(svc.0)?;
+            stop_service_if_running(svc.0, limit)?;
+            limit.check()?;
             if unsafe { DeleteService(svc.0) } == 0 {
                 return Err(io::Error::last_os_error());
             }
         }
         if install_dir.exists() {
+            limit.check()?;
             let _ = std::fs::remove_dir_all(&install_dir);
         }
         Ok(())
     }
 
-    fn restart_elevated(cfg: EditionConfig) -> io::Result<()> {
+    fn restart_elevated(cfg: EditionConfig, limit: &ActionLimit) -> io::Result<()> {
         let scm_raw =
             unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
         if scm_raw.is_null() {
@@ -2762,21 +2886,26 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         let svc = ScGuard(svc_raw);
-        stop_service_if_running(svc.0)?;
-        start_service(svc.0)
+        stop_service_if_running(svc.0, limit)?;
+        start_service(svc.0, limit)
     }
 
-    fn run_elevated(flag: &str, install_ctx: Option<ServiceInstallContext>) -> io::Result<()> {
+    fn run_elevated(
+        flag: &str,
+        install_ctx: Option<ServiceInstallContext>,
+        limit: &ActionLimit,
+    ) -> io::Result<()> {
         let cfg = EditionConfig::current();
         if matches!(flag, FLAG_UNINSTALL | FLAG_RESTART) {
-            report(Stage::Stop);
+            limit.enter(Stage::Stop)?;
         }
         match flag {
-            FLAG_INSTALL | FLAG_REPAIR => install_or_repair_elevated(cfg, install_ctx),
-            FLAG_UNINSTALL => uninstall_elevated(cfg),
-            FLAG_RESTART => restart_elevated(cfg),
+            FLAG_INSTALL | FLAG_REPAIR => install_or_repair_elevated(cfg, install_ctx, limit),
+            FLAG_UNINSTALL => uninstall_elevated(cfg, limit),
+            FLAG_RESTART => restart_elevated(cfg, limit),
             _ => Err(io::Error::other("未知的服务操作")),
-        }
+        }?;
+        limit.check()
     }
 
     fn authorization_error(error: io::Error) -> String {
@@ -2788,11 +2917,13 @@ mod platform {
         install_ctx: Option<&ServiceInstallContext>,
     ) -> Result<(), String> {
         if crate::elevation::is_admin() {
-            return run_elevated(flag, install_ctx.cloned())
+            let limit = ActionLimit::new(None).map_err(authorization_error)?;
+            return run_elevated(flag, install_ctx.cloned(), &limit)
                 .map_err(|err| Stage::decode(current_stage().exit_code(err) as u32));
         }
         use std::hash::BuildHasher;
         let token = std::hash::RandomState::new().hash_one(());
+        let cancel = create_cancel_event(token).map_err(authorization_error)?;
         let mut events = Vec::new();
         for stage in Stage::ELEVATED {
             let name = stage.event_name(token);
@@ -2838,12 +2969,13 @@ mod platform {
             return Err(authorization_error(error));
         }
         if info.process.is_null() {
+            signal_event(&cancel);
             return Err(Stage::Authorize.diagnostic(0));
         }
         let process = unsafe { OwnedHandle::from_raw_handle(info.process) };
         let mut handles = vec![process.as_raw_handle()];
         handles.extend(events.iter().map(|(_, event)| event.as_raw_handle()));
-        let deadline = Instant::now() + Duration::from_secs(75);
+        let deadline = Instant::now() + ACTION_TIMEOUT;
         loop {
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
@@ -2855,10 +2987,18 @@ mod platform {
                 break;
             }
             if wait == WAIT_TIMEOUT || remaining == 0 {
-                return Err(current_stage().diagnostic(ERROR_TIMEOUT));
+                return cancel_and_join(
+                    &cancel,
+                    &process,
+                    current_stage().diagnostic(ERROR_TIMEOUT),
+                );
             }
             let Some((stage, _)) = events.get((wait - WAIT_OBJECT_0 - 1) as usize) else {
-                return Err(authorization_error(io::Error::last_os_error()));
+                return cancel_and_join(
+                    &cancel,
+                    &process,
+                    authorization_error(io::Error::last_os_error()),
+                );
             };
             report(*stage);
         }
@@ -2919,7 +3059,7 @@ mod platform {
         }
     }
 
-    fn query_scm_info(cfg: &EditionConfig) -> io::Result<(bool, String)> {
+    fn query_scm_info(cfg: &EditionConfig) -> io::Result<(u32, String)> {
         let scm_raw =
             unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
         if scm_raw.is_null() {
@@ -2938,7 +3078,7 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         let svc = ScGuard(svc_raw);
-        let running = query_state(svc.0)?.current_state == SERVICE_RUNNING;
+        let state = query_state(svc.0)?.current_state;
         let mut needed: u32 = 0;
         unsafe { QueryServiceConfigW(svc.0, std::ptr::null_mut(), 0, &mut needed) };
         let err = io::Error::last_os_error();
@@ -2951,10 +3091,110 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         let header = unsafe { &*buf.as_ptr().cast::<QueryServiceConfigWHeader>() };
-        Ok((running, read_wide_z(header.binary_path_name)))
+        Ok((state, read_wide_z(header.binary_path_name)))
     }
 
-    fn check_status() -> WinServiceStatus {
+    fn scm_running(state: u32) -> Result<bool, String> {
+        match state {
+            SERVICE_RUNNING => Ok(true),
+            SERVICE_STOPPED => Ok(false),
+            SERVICE_START_PENDING => Err(Stage::Start.diagnostic(0)),
+            SERVICE_STOP_PENDING => Err(Stage::Stop.diagnostic(0)),
+            _ => Err(Stage::Verify.diagnostic(0)),
+        }
+    }
+
+    fn validate_policy_context(
+        cfg: &EditionConfig,
+        root: &Path,
+        policy: &TrustedServicePolicy,
+        ctx: &ServiceInstallContext,
+    ) -> Result<(), String> {
+        let matches_roots = |actual: &[PathBuf], required: &[PathBuf]| {
+            let covers = |a: &[PathBuf], b: &[PathBuf]| {
+                a.iter().all(|p| b.iter().any(|q| paths_equal(p, q)))
+            };
+            !required.is_empty() && covers(actual, required) && covers(required, actual)
+        };
+        let mismatch = || Stage::Policy.diagnostic(0);
+        if policy.edition != cfg.edition.as_str()
+            || !paths_equal(&ctx.client_exe, &policy.allowed_client_exe)
+            || !matches_roots(&policy.allowed_config_roots, &ctx.allowed_config_roots)
+            || !matches_roots(&policy.allowed_home_roots, &ctx.allowed_home_roots)
+        {
+            return Err(mismatch());
+        }
+        match cfg.edition {
+            Engine::Mihomo => {
+                let expected = ctx.mihomo_kernels_root.as_deref().ok_or_else(mismatch)?;
+                let actual = policy.mihomo_kernels_root.as_deref().ok_or_else(mismatch)?;
+                if !paths_equal(expected, actual) {
+                    return Err(mismatch());
+                }
+            }
+            Engine::Rust => {
+                let source = policy.rust_kernel_source.as_deref().ok_or_else(mismatch)?;
+                let expected = ctx
+                    .rust_kernel_source
+                    .clone()
+                    .or_else(|| {
+                        ctx.client_exe
+                            .parent()
+                            .map(|dir| dir.join("runtime/billow-kernel.exe"))
+                    })
+                    .ok_or_else(mismatch)?;
+                let pinned = policy.rust_kernel_exe.as_deref().ok_or_else(mismatch)?;
+                if !paths_equal(&expected, source)
+                    || !paths_equal(pinned, &cfg.pinned_rust_kernel_path(root))
+                {
+                    return Err(mismatch());
+                }
+                if has_reparse_or_symlink(source).unwrap_or(true) {
+                    return Err(mismatch());
+                }
+                File::open(source).map_err(|e| Stage::Runtime.failure(e))?;
+                super::check_pinned_runtime(policy).map_err(|e| Stage::Runtime.failure(e))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Keep the caller's precise roots for status refreshes after repair, including
+    // the first refresh following a failed policy check.
+    static CLIENT_CONTEXT: Mutex<Option<ServiceInstallContext>> = Mutex::new(None);
+
+    fn check_policy(
+        cfg: &EditionConfig,
+        root: &Path,
+        context: Option<&ServiceInstallContext>,
+    ) -> Result<(), String> {
+        let policy = read_policy(cfg, root).map_err(|e| Stage::Policy.failure(e))?;
+        if let Some(ctx) = context {
+            return validate_policy_context(cfg, root, &policy, ctx);
+        }
+        let mut ctx =
+            discover_default_install_context(cfg).map_err(|_| Stage::Policy.diagnostic(0))?;
+        // The fallback installer allows a legacy local profiles directory too.
+        // Only the current roaming profile root is required by the app.
+        if policy.allowed_config_roots.len() == 1 {
+            ctx.allowed_config_roots.truncate(1);
+        }
+        #[cfg(debug_assertions)]
+        if cfg.edition == Engine::Rust && ctx.rust_kernel_source.is_none() {
+            let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("resources/runtime/billow-kernel.exe");
+            ctx.rust_kernel_source = dev.canonicalize().ok();
+        }
+        validate_policy_context(cfg, root, &policy, &ctx)
+    }
+
+    fn read_version(path: &Path) -> Result<String, String> {
+        std::fs::read_to_string(path)
+            .map(|s| s.trim().to_string())
+            .map_err(|error| Stage::Version.failure(error))
+    }
+
+    fn check_status(context: Option<&ServiceInstallContext>) -> WinServiceStatus {
         let cfg = EditionConfig::current();
         let program_data = program_data_root();
         let mut result = WinServiceStatus {
@@ -2966,7 +3206,7 @@ mod platform {
             active_kernel_pid: None,
             detail: None,
         };
-        let (running, bin_path) = match query_scm_info(&cfg) {
+        let (state, bin_path) = match query_scm_info(&cfg) {
             Ok(info) => info,
             Err(error) => {
                 if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST) {
@@ -2980,37 +3220,34 @@ mod platform {
         };
         let expected_cmd = expected_bin_command(&cfg, &program_data);
         let bin_matches = bin_path.trim().eq_ignore_ascii_case(expected_cmd.trim());
-        let policy_valid = load_policy(&cfg).is_ok_and(|policy| {
-            std::env::current_exe()
-                .and_then(|p| p.canonicalize())
-                .is_ok_and(|exe| paths_equal(&exe, &policy.allowed_client_exe))
-                && !policy.allowed_config_roots.is_empty()
-                && !policy.allowed_home_roots.is_empty()
-                && match cfg.edition {
-                    Engine::Rust => {
-                        policy.rust_kernel_exe.as_ref().is_some_and(|exe| {
-                            paths_equal(exe, &cfg.pinned_rust_kernel_path(&program_data))
-                        }) && validate_pinned_rust_runtime(&policy).is_ok()
-                    }
-                    Engine::Mihomo => policy.mihomo_kernels_root.is_some(),
-                }
-        });
-        result.installed_version = std::fs::read_to_string(cfg.version_marker_path(&program_data))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let running = match scm_running(state) {
+            Ok(running) => running,
+            Err(reason) => {
+                result.detail = Some(reason);
+                return result;
+            }
+        };
+        let policy = check_policy(&cfg, &program_data, context);
+        let version = read_version(&cfg.version_marker_path(&program_data));
+        if let Ok(value) = &version {
+            if !value.is_empty() {
+                result.installed_version = Some(value.clone());
+            }
+        }
         result.state = classify_service_state(
             true,
             running,
             bin_matches,
-            policy_valid,
+            policy.is_ok(),
             result.installed_version.as_deref(),
             expected_version(),
         );
         if !bin_matches {
             result.detail = Some(Stage::Register.diagnostic(0));
-        } else if !policy_valid {
-            result.detail = Some(Stage::Policy.diagnostic(0));
+        } else if let Err(reason) = policy {
+            result.detail = Some(reason);
+        } else if let Err(reason) = version {
+            result.detail = Some(reason);
         } else if result.state == ServiceState::NeedsRepair {
             result.detail = Some(Stage::Version.diagnostic(0));
         } else if running {
@@ -3046,7 +3283,8 @@ mod platform {
                 detail: Some(format!("progress:{stage:?}")),
             };
         }
-        check_status()
+        let context = CLIENT_CONTEXT.lock().unwrap().clone();
+        check_status(context.as_ref())
     }
 
     fn wait_ready(
@@ -3068,27 +3306,41 @@ mod platform {
         }
     }
 
-    fn perform_action(
-        flag: &str,
-        context: Option<&ServiceInstallContext>,
-    ) -> Result<WinServiceStatus, String> {
-        {
+    struct ActionGuard;
+
+    impl ActionGuard {
+        fn acquire() -> Result<Self, String> {
             let mut active = ACTION.lock().unwrap();
             if active.is_some() {
                 return Err(Stage::Busy.diagnostic(0));
             }
             *active = Some(Stage::Authorize);
+            Ok(Self)
         }
-        let result = run_uac_action(flag, context).and_then(|_| {
-            report(Stage::Verify);
-            if flag == FLAG_UNINSTALL {
-                Ok(check_status())
-            } else {
-                wait_ready(check_status, Duration::from_secs(8))
-            }
-        });
-        *ACTION.lock().unwrap() = None;
-        result
+    }
+
+    impl Drop for ActionGuard {
+        fn drop(&mut self) {
+            *ACTION.lock().unwrap() = None;
+        }
+    }
+
+    fn perform_action(
+        flag: &str,
+        context: Option<&ServiceInstallContext>,
+    ) -> Result<WinServiceStatus, String> {
+        let _guard = ActionGuard::acquire()?;
+        if let Some(ctx) = context {
+            *CLIENT_CONTEXT.lock().unwrap() = Some(ctx.clone());
+        }
+        let expected = CLIENT_CONTEXT.lock().unwrap().clone();
+        run_uac_action(flag, context)?;
+        report(Stage::Verify);
+        if flag == FLAG_UNINSTALL {
+            Ok(check_status(expected.as_ref()))
+        } else {
+            wait_ready(|| check_status(expected.as_ref()), Duration::from_secs(8))
+        }
     }
 
     pub fn install() -> Result<WinServiceStatus, String> {
@@ -3131,6 +3383,139 @@ mod platform {
             let mut status: ServiceStatusRaw = unsafe { std::mem::zeroed() };
             status.current_state = current_state;
             Ok(status)
+        }
+
+        #[test]
+        fn timeout_blocks_late_changes_and_keeps_exclusion_until_helper_exits() {
+            use std::hash::BuildHasher;
+            let token = std::hash::RandomState::new().hash_one(());
+            let cancel = create_cancel_event(token).unwrap();
+            let helper = ActionLimit::new(Some(token)).unwrap();
+            let exited = create_manual_event().unwrap();
+            let timeout = Stage::Files.diagnostic(ERROR_TIMEOUT);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    let _guard = ActionGuard::acquire().unwrap();
+                    cancel_and_join(&cancel, &exited, timeout.clone())
+                });
+                let signalled = unsafe { WaitForSingleObject(cancel.as_raw_handle(), 5000) };
+                let blocked = ActionGuard::acquire().err();
+                let late_write = retry_file(&helper, Instant::now(), || Ok(()));
+                let still_waiting = !worker.is_finished();
+                signal_event(&exited);
+                assert_eq!(worker.join().unwrap(), Err(timeout.clone()));
+                assert_eq!(signalled, WAIT_OBJECT_0);
+                assert!(still_waiting);
+                assert_eq!(blocked, Some("service:Busy:0".into()));
+                assert_eq!(late_write.unwrap_err().raw_os_error(), Some(ERROR_TIMEOUT));
+                assert!(helper.enter(Stage::Register).is_err());
+                assert!(helper.enter(Stage::Start).is_err());
+            });
+            assert!(ActionGuard::acquire().is_ok());
+            let expired = ActionLimit {
+                deadline: Instant::now(),
+                cancel: None,
+            };
+            assert!(expired.enter(Stage::Files).is_err());
+        }
+
+        #[test]
+        fn pending_scm_states_never_report_stopped() {
+            assert_eq!(
+                scm_running(SERVICE_START_PENDING).unwrap_err(),
+                "service:Start:0"
+            );
+            assert_eq!(
+                scm_running(SERVICE_STOP_PENDING).unwrap_err(),
+                "service:Stop:0"
+            );
+            assert_eq!(scm_running(SERVICE_STOPPED), Ok(false));
+            assert_eq!(scm_running(SERVICE_RUNNING), Ok(true));
+        }
+
+        #[test]
+        fn final_policy_must_match_each_launch_root_and_the_kernel_source() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let source = root.join("app-kernel.exe");
+            std::fs::write(&source, b"kernel").unwrap();
+            for edition in [Engine::Mihomo, Engine::Rust] {
+                let cfg = EditionConfig::for_engine(edition);
+                let ctx = ServiceInstallContext {
+                    client_exe: root.join("app.exe"),
+                    mihomo_kernels_root: (edition == Engine::Mihomo).then(|| root.join("kernels")),
+                    rust_kernel_source: (edition == Engine::Rust).then(|| source.clone()),
+                    allowed_config_roots: vec![root.join("profiles")],
+                    allowed_home_roots: vec![root.join("profiles"), root.join("home")],
+                };
+                let policy = TrustedServicePolicy {
+                    edition: edition.as_str().to_string(),
+                    allowed_client_exe: ctx.client_exe.clone(),
+                    mihomo_kernels_root: ctx.mihomo_kernels_root.clone(),
+                    rust_kernel_source: ctx.rust_kernel_source.clone(),
+                    rust_kernel_exe: (edition == Engine::Rust)
+                        .then(|| cfg.pinned_rust_kernel_path(root)),
+                    allowed_config_roots: ctx.allowed_config_roots.clone(),
+                    allowed_home_roots: ctx.allowed_home_roots.clone(),
+                };
+                let verify =
+                    |p: &TrustedServicePolicy| validate_policy_context(&cfg, root, p, &ctx);
+                if edition == Engine::Rust {
+                    let pinned = cfg.pinned_rust_kernel_path(root);
+                    std::fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+                    std::fs::write(&pinned, b"kernel").unwrap();
+                    assert_eq!(verify(&policy).unwrap_err(), "service:Runtime:2");
+                    std::fs::write(cfg.pinned_rust_wintun_path(root), b"dll").unwrap();
+                    let mut wrong = policy.clone();
+                    wrong.rust_kernel_source = None;
+                    assert_eq!(verify(&wrong).unwrap_err(), "service:Policy:0");
+                } else {
+                    let mut wrong = policy.clone();
+                    wrong.mihomo_kernels_root = Some(root.join("old-kernels"));
+                    assert_eq!(verify(&wrong).unwrap_err(), "service:Policy:0");
+                }
+                assert_eq!(verify(&policy), Ok(()));
+                let mut wrong = policy.clone();
+                wrong.allowed_config_roots = vec![root.join("other-user")];
+                assert_eq!(verify(&wrong).unwrap_err(), "service:Policy:0");
+                let mut wrong = policy.clone();
+                wrong.allowed_home_roots.pop();
+                assert_eq!(verify(&wrong).unwrap_err(), "service:Policy:0");
+                let mut wrong = policy.clone();
+                wrong.allowed_home_roots.push(root.join("old-home"));
+                assert_eq!(verify(&wrong).unwrap_err(), "service:Policy:0");
+            }
+        }
+
+        #[test]
+        fn locked_version_and_policy_keep_the_stage_and_win32_code_only() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let cfg = EditionConfig::for_engine(Engine::Mihomo);
+            std::fs::create_dir_all(cfg.install_dir(root)).unwrap();
+            let locked = |path: PathBuf| {
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(path)
+                    .unwrap()
+            };
+            let _policy = locked(cfg.policy_path(root));
+            let _version = locked(cfg.version_marker_path(root));
+            assert_eq!(
+                check_policy(&cfg, root, None).unwrap_err(),
+                "service:Policy:32"
+            );
+            assert_eq!(
+                read_version(&cfg.version_marker_path(root)).unwrap_err(),
+                "service:Version:32"
+            );
+            assert_eq!(
+                Stage::Version.failure(io::Error::from_raw_os_error(5)),
+                "service:Version:5"
+            );
         }
 
         #[test]
@@ -3186,7 +3571,8 @@ mod platform {
         #[test]
         fn transient_file_locks_recover_but_permanent_locks_remain_errors() {
             let mut attempts = 0;
-            retry_file(Instant::now() + Duration::from_secs(2), || {
+            let limit = ActionLimit::new(None).unwrap();
+            retry_file(&limit, Instant::now() + Duration::from_secs(2), || {
                 attempts += 1;
                 if attempts == 1 {
                     Err(io::Error::from_raw_os_error(32))
@@ -3196,8 +3582,10 @@ mod platform {
             })
             .unwrap();
             assert_eq!(attempts, 2);
-            let error = retry_file::<()>(Instant::now(), || Err(io::Error::from_raw_os_error(32)))
-                .unwrap_err();
+            let error = retry_file::<()>(&limit, Instant::now(), || {
+                Err(io::Error::from_raw_os_error(32))
+            })
+            .unwrap_err();
             assert_eq!(
                 Stage::decode(Stage::Files.exit_code(error) as u32),
                 "service:Files:32"
@@ -3245,11 +3633,17 @@ mod platform {
         }
     }
 
-    fn parse_policy_source_arg(args: &[String]) -> Option<ServiceInstallContext> {
-        let idx = args.iter().position(|a| a == FLAG_POLICY_SOURCE)?;
-        let path = args.get(idx + 1)?;
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
+    fn parse_policy_source_arg(args: &[String]) -> io::Result<Option<ServiceInstallContext>> {
+        let Some(idx) = args.iter().position(|a| a == FLAG_POLICY_SOURCE) else {
+            return Ok(None);
+        };
+        let path = args
+            .get(idx + 1)
+            .ok_or_else(|| io::Error::other("策略参数无效"))?;
+        let bytes = std::fs::read(path)?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| io::Error::other("策略无效"))
     }
 
     /// Dispatches Windows service CLI flags before Tauri initializes.
@@ -3278,18 +3672,18 @@ mod platform {
             }
             FLAG_INSTALL | FLAG_REPAIR | FLAG_RESTART | FLAG_UNINSTALL => {
                 crate::shutdown::configure_helper_process();
-                if let Some(token) = args
+                let token = args
                     .windows(2)
                     .find(|pair| pair[0] == FLAG_PROGRESS)
-                    .and_then(|pair| pair[1].parse().ok())
-                {
+                    .and_then(|pair| pair[1].parse().ok());
+                if let Some(token) = token {
                     let _ = REPORT_TO.set(token);
                 }
-                let ctx = parse_policy_source_arg(&args);
-                if ctx.is_none() && args.iter().any(|a| a == FLAG_POLICY_SOURCE) {
-                    std::process::exit(Stage::Register.exit_code(io::Error::other("策略无效")));
-                }
-                let code = match run_elevated(flag, ctx) {
+                let limit = ActionLimit::new(token)
+                    .unwrap_or_else(|error| std::process::exit(Stage::Policy.exit_code(error)));
+                let ctx = parse_policy_source_arg(&args)
+                    .unwrap_or_else(|error| std::process::exit(Stage::Policy.exit_code(error)));
+                let code = match run_elevated(flag, ctx, &limit) {
                     Ok(()) => 0,
                     Err(error) => current_stage().exit_code(error),
                 };

@@ -211,6 +211,12 @@ const winServiceStatus = computed(() => {
   }
 })
 const serviceError = computed(() => store.winServiceFailure.value)
+const pendingService = computed(() => {
+  const detail = winServiceStatus.value?.detail
+  if (detail === 'service:Start:0') return 'starting'
+  if (detail === 'service:Stop:0') return 'stopping'
+  return null
+})
 const retryRepair = computed(() => serviceError.value?.action === 'repair')
 const winServiceChecking = ref(false)
 const winServiceBusy = computed(() => Boolean(store.busy.winService))
@@ -229,6 +235,8 @@ async function refreshWinService() {
 
 const winServiceBadge = computed(() => {
   if (winServiceBusy.value) return undefined
+  if (pendingService.value === 'starting') return tr('正在启动')
+  if (pendingService.value === 'stopping') return tr('正在停止')
   const state = winServiceStatus.value?.state
   if (!state) return undefined
   switch (state) {
@@ -248,6 +256,8 @@ const winServiceBadge = computed(() => {
 const winServiceDescription = computed(() => {
   const status = winServiceStatus.value
   if (winServiceBusy.value) return ''
+  if (pendingService.value === 'starting') return tr('服务正在启动，请稍后刷新状态。')
+  if (pendingService.value === 'stopping') return tr('服务正在停止，请稍后刷新状态。')
   if (!status && serviceError.value) return tr('未能读取服务状态，请刷新后重试。')
   if (!status) {
     return tr('安装 Windows 系统服务托管内核，开启 TUN 免反复 UAC 弹窗；未安装时自动回退 UAC 提权')
@@ -465,7 +475,7 @@ watch(
             >{{ tr('复制脱敏诊断') }}</button>
           </div>
           <p
-            v-else-if="winServiceStatus?.state === 'needs_repair'"
+            v-else-if="!pendingService && winServiceStatus?.state === 'needs_repair'"
             class="field-error small linux-tun-note"
             role="alert"
             data-testid="win-service-repair-hint"

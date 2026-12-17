@@ -2096,6 +2096,12 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
     read.mockResolvedValueOnce({ ...initial, detail: 'progress:Start' })
     await vi.advanceTimersByTimeAsync(150)
     expect(store.winServiceStage.value).toBe('Start')
+    read.mockResolvedValueOnce({ ...initial, detail: 'progress:Cancelling' })
+    await vi.advanceTimersByTimeAsync(150)
+    expect(store.winServiceStage.value).toBe('Cancelling')
+    await store.repairWinService()
+    expect(repair).toHaveBeenCalledTimes(1)
+    expect(store.busy.winService).toBe(true)
     first.resolve({ ...initial, detail: 'service:Pipe:109' })
     expect(await pending).toBeUndefined()
     expect(store.winService.value).toEqual(initial)
@@ -2139,6 +2145,8 @@ describe('Competitive parity & UX upgrade store + demo + catalog contract (T6)',
     ['Stop', 1460, '等待进程退出'],
     ['Start', 1053, '启动超时'],
     ['Runtime', 2, 'wintun.dll'],
+    ['Policy', 32, '文件仍被占用'],
+    ['Version', 5, '管理员权限'],
     ['Register', 5, '管理员权限'],
     ['Pipe', 109, '服务通信未就绪'],
   ])('shows Windows service recovery advice at %s', async (stage, code, advice) => {

@@ -576,6 +576,29 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
+  it.each([['Start', '正在启动'], ['Stop', '正在停止']])('shows pending Windows service %s after timeout', async (stage, label) => {
+    const backend = createDemoBackend({ os: 'windows', winServiceState: 'needs_repair' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      await store.start()
+      store.settingsTab.value = 'tun'
+      await flushPromises()
+      const status = await backend.winServiceStatus()
+      vi.spyOn(backend, 'winServiceStatus').mockResolvedValueOnce({ ...status, detail: `service:${stage}:0` })
+      vi.spyOn(backend, 'repairWinService').mockRejectedValueOnce(`service:${stage}:1460`)
+      await wrapper.get('[data-testid="win-service-repair"]').trigger('click')
+      await flushPromises()
+      const row = wrapper.get('[data-testid="win-service-row"]')
+      expect(row.text()).toContain(label)
+      expect(row.text()).not.toContain('已停止')
+      expect(row.text()).toContain('Win32 1460')
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
   it('shows Windows background service controls in TunPane only on Windows and supports install/repair/restart/uninstall (R4)', async () => {
     // Non-Windows (macOS): completely hidden from TunPane and settings search.
     const macBackend = createDemoBackend({ os: 'macos' })

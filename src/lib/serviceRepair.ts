@@ -13,6 +13,7 @@ const stages = {
   Version: '校验服务版本',
   Policy: '校验服务策略',
   Busy: '后台服务操作',
+  Cancelling: '等待超时操作退出',
 }
 
 export type ServiceStage = keyof typeof stages
