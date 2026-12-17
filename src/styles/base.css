@@ -969,6 +969,7 @@ pre,
   grid-auto-columns: minmax(0, 1fr);
 }
 .compact .tabbar {
+  --tabbar-bg: var(--surface-solid);
   position: fixed;
   left: calc(12px + var(--safe-left));
   right: calc(12px + var(--safe-right));
@@ -980,7 +981,7 @@ pre,
   padding: 5px 6px;
   border: 1px solid var(--card-border);
   border-radius: 24px;
-  background: var(--surface-solid);
+  background: var(--tabbar-bg);
   box-shadow: var(--dock-shadow), var(--card-highlight);
 }
 .compact .tab {
