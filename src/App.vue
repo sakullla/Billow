@@ -54,7 +54,11 @@ watch(
 )
 
 const width = ref(props.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024))
-const compact = computed(() => width.value < 760)
+const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
+// Keep phone navigation and Settings drill-downs mounted in landscape.
+const compact = computed(() =>
+  width.value < 760 || ((store.isAndroid.value || store.isIos.value) && height.value < 760),
+)
 const SIDEBAR_STORAGE_KEY = 'billow.sidebarCollapsed'
 function readSidebarCollapsed(): boolean {
   try {
@@ -573,6 +577,7 @@ let lastWidth = width.value
 
 function onResize() {
   const nextWidth = props.width ?? window.innerWidth
+  height.value = window.innerHeight
   if (props.width == null) width.value = nextWidth
   // Width changes invalidate saved offsets of inactive pages while preserving the active scroll position.
   if (nextWidth === lastWidth) return

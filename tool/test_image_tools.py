@@ -94,3 +94,62 @@ class ImageToolsTest(unittest.TestCase):
         for size in ((128, 64), (128, 128)):
             with self.assertRaises(ValueError):
                 split(Image.new("RGB", size, "white"))
+
+    def use_temp_assets(self):
+        assets = self.root / "assets"
+        assets.mkdir()
+        self.enterContext(patch.multiple(
+            icons, ROOT=self.root, ASSETS=assets, SOURCE=assets / "icon-source.png",
+            PUBLIC=self.root / "public", ANDROID_RES=self.root / "res",
+        ))
+
+    @patch.object(icons, "request_json")
+    def test_default_checks_all_outputs_before_generation(self, request):
+        self.use_temp_assets()
+        for relative in ("assets/icon-prompt.txt", "assets/mark.png", "public/brand-mark.svg",
+                         "res/drawable/ic_tile.xml", "res/drawable/ic_stat_billow.xml"):
+            with self.subTest(relative=relative):
+                target = self.root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"keep")
+                with self.assertRaisesRegex(SystemExit, "force"):
+                    self.run_cli()
+                self.assertEqual(target.read_bytes(), b"keep")
+                self.assertFalse(icons.SOURCE.exists())
+                target.unlink()
+        request.assert_not_called()
+
+    @patch.object(icons, "request_json")
+    def test_reuse_source_protects_android_drawables_and_preserves_prompt(self, request):
+        self.use_temp_assets()
+        icons.SOURCE.write_bytes(b"source")
+        prompt = icons.ASSETS / "icon-prompt.txt"
+        prompt.write_bytes(b"brief")
+        drawables = icons.ANDROID_RES / "drawable"
+        drawables.mkdir(parents=True)
+        for name in ("ic_tile.xml", "ic_stat_billow.xml"):
+            target = drawables / name
+            target.write_bytes(b"keep")
+            with self.assertRaisesRegex(SystemExit, name):
+                self.run_cli("--reuse-source")
+            self.assertEqual(target.read_bytes(), b"keep")
+            target.unlink()
+        self.assertEqual(prompt.read_bytes(), b"brief")
+        self.assertEqual(icons.SOURCE.read_bytes(), b"source")
+        request.assert_not_called()
+
+    @patch.object(icons, "write_assets")
+    @patch.object(icons, "request_json")
+    def test_app_icon_generation_records_the_sent_prompt(self, request, write):
+        self.use_temp_assets()
+        brief = self.root / "custom.txt"
+        brief.write_text("自定义浪形标志", encoding="utf-8-sig")
+        buf = BytesIO()
+        Image.new("RGB", (32, 32)).save(buf, format="PNG")
+        request.return_value = {"output": [{"type": "image_generation_call",
+                                           "result": base64.b64encode(buf.getvalue()).decode()}]}
+        self.run_cli("--prompt-file", str(brief), "--model", "demo-model")
+        self.assertEqual(request.call_args.args[2]["input"], "自定义浪形标志")
+        self.assertEqual((icons.ASSETS / "icon-prompt.txt").read_text(encoding="utf-8"),
+                         "Model: demo-model\n\n自定义浪形标志\n")
+        write.assert_called_once_with(buf.getvalue(), force=False)

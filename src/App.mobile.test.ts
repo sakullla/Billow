@@ -599,6 +599,36 @@ describe('phone layout', () => {
     }
   })
 
+  it.each([{ os: 'ios' }, { platform: 'android' as const }])('keeps Tools and its single entry after rotation on %o', async (options) => {
+    vi.useFakeTimers()
+    const original = [window.innerWidth, window.innerHeight]
+    try {
+      window.innerWidth = 390
+      window.innerHeight = 844
+      const wrapper = mount(App, { props: { backend: createDemoBackend(options) }, attachTo: document.body })
+      mounted.push(wrapper)
+      await settle(50)
+      storeOf(wrapper).go('settings')
+      await flushPromises()
+      await wrapper.get('[data-testid="open-tools"]').trigger('click')
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
+      window.innerWidth = 844
+      window.innerHeight = 390
+      window.dispatchEvent(new Event('resize'))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
+      expect(wrapper.findAll('.tabbar .tab')).toHaveLength(4)
+      await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      await settle(50)
+      expect(wrapper.findAll('[data-testid="open-tools"]')).toHaveLength(1)
+      await wrapper.get('[data-testid="open-tools"]').trigger('click')
+      expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
+    } finally {
+      window.innerWidth = original[0]
+      window.innerHeight = original[1]
+    }
+  })
+
   it('marks iPad-width iOS viewports with data-ios without data-ios-compact and cleans up on unmount', async () => {
     vi.useFakeTimers()
     const backend = createDemoBackend({ os: 'ios' })

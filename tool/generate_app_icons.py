@@ -42,6 +42,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import tomllib
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -90,7 +91,7 @@ def parse_args() -> argparse.Namespace:
                         help="Image model exposed by the configured provider.")
     parser.add_argument("--quality", default="high", choices=("low", "medium", "high", "auto"))
     parser.add_argument("--output", type=Path, help="Save a standalone PNG instead of rebuilding app icons.")
-    parser.add_argument("--prompt-file", type=Path, help="UTF-8 design brief for a standalone image.")
+    parser.add_argument("--prompt-file", type=Path, help="UTF-8 design brief for image generation.")
     parser.add_argument("--size", default="1024x1024", choices=("1024x1024", "1024x1536", "1536x1024"))
     parser.add_argument("--force", action="store_true", help="Replace existing icon files.")
     mode = parser.add_mutually_exclusive_group()
@@ -104,8 +105,10 @@ def parse_args() -> argparse.Namespace:
             parser.error("--output requires a .png path and cannot be used with --reuse-source")
         if args.prompt_file and args.output.resolve() == args.prompt_file.resolve():
             parser.error("Output must differ from the prompt file")
-    elif args.prompt_file or args.size != "1024x1024":
-        parser.error("Use --output for custom prompts or non-square images")
+    elif args.size != "1024x1024":
+        parser.error("Use --output for non-square images")
+    if args.reuse_source and args.prompt_file:
+        parser.error("--reuse-source keeps the original prompt")
     return args
 
 
@@ -318,22 +321,34 @@ def monochrome(mark: Image.Image) -> Image.Image:
     return layer
 
 
+def asset_targets() -> list[Path]:
+    drawables = ANDROID_RES / "drawable"
+    targets = [
+        ASSETS / "mark.png",
+        ASSETS / "icon-desktop.png",
+        ASSETS / "icon.png",
+        ASSETS / "icon-android-fg.png",
+        ASSETS / "icon-android-bg.png",
+        ASSETS / "icon-android-mono.png",
+        PUBLIC / "brand-mark.svg",
+    ]
+    if drawables.is_dir():
+        targets.extend([drawables / "ic_tile.xml", drawables / "ic_stat_billow.xml"])
+    return targets
+
+
+def check_targets(targets: list[Path]) -> None:
+    existing = [str(path) for path in targets if path.exists() or path.is_symlink()]
+    if existing:
+        fail("Output already exists; rerun with --force to replace: " + ", ".join(existing))
+
+
 def write_assets(source_bytes: bytes, force: bool) -> None:
     from trace_mark import write_android_vector, write_svg
 
-    targets = {
-        ASSETS / "mark.png": None,
-        ASSETS / "icon-desktop.png": None,
-        ASSETS / "icon.png": None,
-        ASSETS / "icon-android-fg.png": None,
-        ASSETS / "icon-android-bg.png": None,
-        ASSETS / "icon-android-mono.png": None,
-        PUBLIC / "brand-mark.svg": None,
-    }
+    targets = asset_targets()
     if not force:
-        existing = [str(path) for path in targets if path.exists()]
-        if existing:
-            fail("Icon targets already exist; rerun with --force: " + ", ".join(existing))
+        check_targets(targets)
 
     with Image.open(BytesIO(source_bytes)) as raw:
         art = ImageOps.exif_transpose(raw).convert("RGBA")
@@ -352,19 +367,20 @@ def write_assets(source_bytes: bytes, force: bool) -> None:
         ASSETS / "icon-android-bg.png": gradient(CANVAS),
         ASSETS / "icon-android-mono.png": monochrome(placed(mark, CANVAS, 0.46)),
     }
-    for path, image in images.items():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        image.save(path, optimize=True)
-        print(f"  wrote {path.relative_to(ROOT)}")
-
-    # Vectors stay crisp at every size and follow the theme / system tint.
-    write_svg(mark, PUBLIC / "brand-mark.svg", body="#FFFFFF", accent_rgb=MARK_ACCENT)
-    drawables = ANDROID_RES / "drawable"
-    if drawables.is_dir():
-        write_android_vector(mark, drawables / "ic_tile.xml", "Quick Settings tile icon; the system tints it.")
-        write_android_vector(mark, drawables / "ic_stat_billow.xml", "Notification small icon; white silhouette, the system tints it.")
-    for path in (PUBLIC / "brand-mark.svg", drawables / "ic_tile.xml", drawables / "ic_stat_billow.xml"):
-        if path.exists():
+    # Finish tracing before changing installed files, even for a forced rebuild.
+    with TemporaryDirectory() as tmp:
+        staged = Path(tmp)
+        for path, image in images.items():
+            image.save(staged / path.name, optimize=True)
+        write_svg(mark, staged / "brand-mark.svg", body="#FFFFFF", accent_rgb=MARK_ACCENT)
+        if (ANDROID_RES / "drawable").is_dir():
+            write_android_vector(mark, staged / "ic_tile.xml", "Quick Settings tile icon; the system tints it.")
+            write_android_vector(mark, staged / "ic_stat_billow.xml", "Notification small icon; white silhouette, the system tints it.")
+        for path in targets:
+            data = (staged / path.name).read_bytes()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb" if force else "xb") as dest:
+                dest.write(data)
             print(f"  wrote {path.relative_to(ROOT)}")
 
 
@@ -384,8 +400,10 @@ def main() -> None:
         if not prompt:
             fail("The prompt file is empty.")
     target = args.output or SOURCE
-    if not args.check and not args.dry_run and not args.force and target.exists():
-        fail(f"{target} exists; rerun with --force to replace it.")
+    prompt_path = ASSETS / "icon-prompt.txt"
+    targets = [target] if args.output else [SOURCE, prompt_path, *asset_targets()]
+    if not args.check and not args.dry_run and not args.force:
+        check_targets(targets)
     name, base_url, token, response_model = load_provider(args.config)
     payload = {
         "model": response_model,
@@ -420,10 +438,14 @@ def main() -> None:
             image.save(out, format="PNG")
         print(f"Saved {target} ({image.width}x{image.height})")
         return
+    if not args.force:
+        check_targets(targets)
+    write_assets(source_bytes, force=args.force)
     SOURCE.parent.mkdir(parents=True, exist_ok=True)
-    SOURCE.write_bytes(source_bytes)
-    (ASSETS / "icon-prompt.txt").write_text(f"Model: {args.model}\n\n{PROMPT}\n", encoding="utf-8")
-    write_assets(source_bytes, force=True)
+    with SOURCE.open("wb" if args.force else "xb") as out:
+        out.write(source_bytes)
+    with prompt_path.open("w" if args.force else "x", encoding="utf-8") as out:
+        out.write(f"Model: {args.model}\n\n{prompt}\n")
     print("Now run `npm run icons` to derive the native, tray and web icons.")
 
 
