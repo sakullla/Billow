@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
-import { normalizeSnapshot, type KernelSettings } from '../lib/types'
+import { normalizeSnapshot, type DnsImpact, type KernelSettings } from '../lib/types'
 import DnsPane from '../views/settings/DnsPane.vue'
 import DnsImpactNotice from './DnsImpactNotice.vue'
 
@@ -28,8 +28,8 @@ function setup(char: string, on = false) {
     pane.unmount()
     notice.unmount()
   })
-  function refresh(next: string) {
-    state.config_values = { ...state.config_values, dns_impact: impact(next) }
+  function refresh(next: string, metadata: Partial<DnsImpact> = {}) {
+    state.config_values = { ...state.config_values, dns_impact: { ...impact(next), ...metadata } }
     store.snapshot.value = { ...state }
   }
   return { state, save, pane, notice, refresh }
@@ -49,6 +49,64 @@ afterEach(() => {
 })
 
 describe('DNS override conflicts', () => {
+  it('sends the guard with the real store save even when normalization fills an unset native default', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const native = {
+      config_values: { dns_impact: impact('0') },
+      settings: { close_connections_on_switch: null, dns_override: false },
+    }
+    store.snapshot.value = normalizeSnapshot(native)
+    const save = vi.spyOn(backend, 'saveSettings').mockImplementation(async settings => {
+      const payload = JSON.parse(JSON.stringify(settings))
+      return normalizeSnapshot({ ...native, settings: { ...native.settings, dns_override: payload.dns_override } })
+    })
+    const pane = mount(DnsPane, { global: { provide: { [STORE]: store } }, attachTo: document.body })
+    cleanups.push(() => pane.unmount())
+    await click('dns-override')
+    await click('dns-impact-accept')
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      close_connections_on_switch: true, dns_override: true, dns_impact_guard: '0'.repeat(64),
+    }))
+    expect(store.snapshot.value.settings.dns_override).toBe(true)
+    expect(store.snapshot.value.settings.dns_impact_guard).toBeUndefined()
+  })
+
+  it('distinguishes same-size resolver and Hosts changes and reports exact overlap without exposing values', async () => {
+    const { state, refresh } = setup('6')
+    state.settings.dns.use_hosts = true
+    const category_hashes = { nameserver: '1'.repeat(64), hosts: '2'.repeat(64) }
+    refresh('6', { category_hashes, overlapping_hosts: 1 })
+    await click('dns-override')
+    expect(document.querySelector('[data-testid="dns-impact-details"]')?.textContent).toContain('替换其中 1 条同名映射')
+    await click('dns-impact-accept')
+    const updated = { ...category_hashes, nameserver: '3'.repeat(64) }
+    refresh('7', { category_hashes: updated, overlapping_hosts: 1 })
+    await flushPromises()
+    await click('dns-impact-view')
+    const changes = () => document.querySelector('[data-testid="dns-impact-changes"]')?.textContent
+    expect(changes()).toContain('nameserver')
+    expect(changes()).not.toContain('Hosts')
+    await click('dns-impact-accept')
+    refresh('8', { category_hashes: { ...updated, hosts: '4'.repeat(64) }, overlapping_hosts: 1 })
+    await flushPromises()
+    await click('dns-impact-view')
+    expect(changes()).toContain('Hosts')
+    expect(changes()).not.toContain('nameserver')
+    expect(document.body.textContent).not.toContain('4'.repeat(64))
+  })
+
+  it('explains retained Rust resolver lookups when the DNS server skips Hosts', async () => {
+    const { state } = setup('7')
+    state.settings.dns.use_hosts = false
+    state.engine = 'rust'
+    await click('dns-override')
+    const details = document.querySelector('[data-testid="dns-impact-details"]')?.textContent
+    expect(details).toContain('不合并全局映射')
+    expect(details).toContain('直连解析时仍优先查找配置中的 Hosts')
+    expect(details).not.toContain('已关闭 Hosts 解析')
+  })
+
   it('keeps the existing toggle path for a profile without DNS or hosts', async () => {
     const { save, state, notice, refresh } = setup('')
     state.config_values.dns_impact = { dns_fields: 0, host_entries: 0, fingerprint: '', invalid: false }
@@ -97,14 +155,18 @@ describe('DNS override conflicts', () => {
   })
 
   it('reads the remembered decision on restart and prompts for changed contents only', async () => {
-    const { save } = setup('d', true)
+    const { save, refresh } = setup('d', true)
+    refresh('d', { category_hashes: { nameserver: '7'.repeat(64), hosts: '8'.repeat(64) } })
     await click('dns-impact-view')
     await click('dns-impact-accept')
     expect(save).not.toHaveBeenCalled()
     vi.resetModules()
-    const { hasAcknowledgedDns } = await import('../lib/dnsImpact')
+    const { hasAcknowledgedDns, changedDnsCategories } = await import('../lib/dnsImpact')
     expect(hasAcknowledgedDns(impact('d'))).toBe(true)
     expect(hasAcknowledgedDns(impact('e'))).toBe(false)
+    expect(changedDnsCategories({
+      ...impact('e'), category_hashes: { nameserver: '7'.repeat(64), hosts: '9'.repeat(64) },
+    })).toEqual(['hosts'])
   })
 
   it('ignores an old confirmation button even before the modal unmounts', async () => {

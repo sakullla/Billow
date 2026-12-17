@@ -181,9 +181,27 @@ struct NodeMetadata {
     global_group: Option<ParsedGroup>,
     types: BTreeMap<String, nodes::ProxyInfo>,
     config: ConfigValues,
+    // Count exact key collisions with current global Hosts without retaining
+    // subscription host names or exposing individual hashes over IPC.
+    host_keys: BTreeSet<[u8; 32]>,
 }
 
 impl NodeMetadata {
+    fn host_key(name: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(name.as_bytes()).into()
+    }
+
+    fn config_with_hosts(&self, dns: &DnsSettings) -> ConfigValues {
+        let mut config = self.config.clone();
+        if dns.use_hosts && !self.host_keys.is_empty() {
+            config.dns_impact.overlapping_hosts = dns.hosts.keys()
+                .filter(|name| self.host_keys.contains(&Self::host_key(name)))
+                .count();
+        }
+        config
+    }
+
     fn from_value(value: &Value) -> Self {
         let flag = |name: &str| mapping_get(value, name).and_then(Value::as_bool);
         let groups = nodes::parse_proxy_groups(value);
@@ -192,6 +210,9 @@ impl NodeMetadata {
             groups,
             global_group,
             types: nodes::proxy_infos(value),
+            host_keys: mapping_get(value, "hosts").and_then(Value::as_mapping)
+                .into_iter().flat_map(|map| map.keys()).filter_map(Value::as_str)
+                .map(Self::host_key).collect(),
             config: ConfigValues {
                 dns_impact: DnsImpact::from_document(value),
                 mixed_port: read_i64(value, "mixed-port").or_else(|| read_i64(value, "port")),
@@ -703,11 +724,19 @@ pub struct DnsImpact {
     pub nameserver_count: usize,
     pub policy_entries: usize,
     pub host_entries: usize,
+    pub overlapping_hosts: usize,
+    pub category_hashes: BTreeMap<&'static str, String>,
     pub fingerprint: String,
     pub invalid: bool,
 }
 
 impl DnsImpact {
+    fn valid_sections(value: &Value) -> bool {
+        ["dns", "hosts"].iter().all(|name| {
+            mapping_get(value, name).is_none_or(|section| section.is_null() || section.is_mapping())
+        })
+    }
+
     fn from_document(value: &Value) -> Self {
         use sha2::{Digest, Sha256};
         let mut impact = Self::default();
@@ -743,6 +772,25 @@ impl DnsImpact {
             };
             json.sort_all_objects();
             impact.fingerprint = format!("{:x}", Sha256::digest(json.to_string()));
+            // Only fixed category names leave the process. This also detects
+            // address and target edits that leave every count unchanged.
+            let mut record = |name, section: &serde_json::Value| {
+                impact.category_hashes.insert(name, format!("{:x}", Sha256::digest(section.to_string())));
+            };
+            if let Some(hosts) = json.get("hosts") {
+                record("hosts", hosts);
+            }
+            if let Some(dns) = json.get_mut("dns").and_then(serde_json::Value::as_object_mut) {
+                for key in ["nameserver", "nameserver-policy", "fallback", "default-nameserver",
+                    "proxy-server-nameserver", "direct-nameserver"] {
+                    if let Some(field) = dns.remove(key) {
+                        record(key, &field);
+                    }
+                }
+                if !dns.is_empty() {
+                    record("other", &json["dns"]);
+                }
+            }
         }
         impact
     }
@@ -8464,16 +8512,21 @@ fn is_uri_list_mapping(value: &Value) -> bool {
         .any(|key| key.contains("://"))
 }
 
-fn subscription_proxy_count(text: &str) -> Option<usize> {
-    let value = parse_config(text).ok()?;
+fn subscription_proxy_count(text: &str) -> Result<Option<usize>, String> {
+    let Ok(value) = parse_config(text) else { return Ok(None) };
     if is_uri_list_mapping(&value) {
-        return None;
+        return Ok(None);
     }
-    Some(mapping_get(&value, "proxies").and_then(Value::as_sequence).map_or(0, Vec::len))
+    // Validate before global overrides can hide a malformed section. A broken
+    // YAML profile must not fall through to node-list conversion either.
+    if !DnsImpact::valid_sections(&value) {
+        return Err(content_error());
+    }
+    Ok(Some(mapping_get(&value, "proxies").and_then(Value::as_sequence).map_or(0, Vec::len)))
 }
 
 fn count_proxies(content: &str) -> usize {
-    subscription_proxy_count(content).unwrap_or(0)
+    subscription_proxy_count(content).ok().flatten().unwrap_or(0)
 }
 
 const REFRESH_SLACK_MS: u64 = 60_000;
@@ -8486,7 +8539,7 @@ impl ProfileBook {
         if active == CUSTOM_PROFILE_ID {
             return self
                 .nodes_document(NodesTarget::Custom)
-                .map(|value| NodeMetadata::from_value(&value).config)
+                .map(|value| NodeMetadata::from_value(&value).config_with_hosts(&self.settings.dns))
                 .unwrap_or_default();
         }
         let Some(profile) = self.profiles.iter().find(|profile| profile.id == active) else {
@@ -8494,7 +8547,7 @@ impl ProfileBook {
         };
         profile
             .node_metadata_with(&self.override_library)
-            .map(|metadata| metadata.config.clone())
+            .map(|metadata| metadata.config_with_hosts(&self.settings.dns))
             .unwrap_or_else(|| ConfigValues {
                 dns_impact: DnsImpact { invalid: true, ..Default::default() },
                 ..Default::default()
@@ -8661,7 +8714,7 @@ impl ProfileBook {
             self.input_error = Some(missing_profile());
             return self.snapshot();
         };
-        let Some(proxy_count) = subscription_proxy_count(content) else {
+        let Ok(Some(proxy_count)) = subscription_proxy_count(content) else {
             self.profiles[index].failure = Some(content_error());
             self.input_error = Some(content_error());
             return self.snapshot();
@@ -9229,6 +9282,16 @@ impl ProfileBook {
         tun: &mut dyn TunGrant,
         vpn: &mut dyn VpnGrant,
     ) -> ProfileSnapshot {
+        // A preview-confirmed request edits only the DNS switch. The UI sends
+        // the whole snapshot and materializes some defaults (e.g. None → true).
+        // Preserve every other native value, including concurrent edits.
+        if settings.dns_impact_guard.is_some() {
+            settings = KernelSettings {
+                dns_override: settings.dns_override,
+                dns_impact_guard: settings.dns_impact_guard,
+                ..self.settings.clone()
+            };
+        }
         // The Kill Switch has its own guarded setter (R5).
         settings.kill_switch = self.settings.kill_switch;
         settings.kill_switch_allow_lan = self.settings.kill_switch_allow_lan;
@@ -9295,6 +9358,7 @@ impl ProfileBook {
         settings.subscription_user_agent = user_agent;
         self.input_error = None;
         let reviewed = settings.dns_impact_guard.take();
+        let guarded_toggle = reviewed.is_some();
         let dns_changed = settings.dns_override != self.settings.dns_override;
         if dns_changed {
             // A refresh can finish after the preview and before this command
@@ -9322,7 +9386,7 @@ impl ProfileBook {
         {
             let mut toggle = self.settings.clone();
             toggle.dns_override = settings.dns_override;
-            if settings == toggle {
+            if guarded_toggle || settings == toggle {
                 return self.save_mobile_settings_with_reload(settings, kernel);
             }
         }
@@ -12273,7 +12337,7 @@ fn parse_subscription_content(mut content: String) -> Result<(String, usize), St
         text.drain(..start);
     }
     trim_body(&mut content);
-    if let Some(count) = subscription_proxy_count(&content) {
+    if let Some(count) = subscription_proxy_count(&content)? {
         return Ok((content, count));
     }
     let raw_trimmed = content.clone();
@@ -12283,7 +12347,7 @@ fn parse_subscription_content(mut content: String) -> Result<(String, usize), St
         if let Ok(bytes) = engine.decode(&content) {
             if let Ok(mut decoded) = String::from_utf8(bytes) {
                 trim_body(&mut decoded);
-                if let Some(count) = subscription_proxy_count(&decoded) {
+                if let Some(count) = subscription_proxy_count(&decoded)? {
                     return Ok((decoded, count));
                 }
                 if let Some(wrapped) = wrap_nodes_as_subscription_yaml(&decoded) {
@@ -17807,9 +17871,13 @@ proxy-groups:
             }
             let live = kernel.current.clone();
             let establishes = vpn.establish_calls;
-            let mut next = enabled.settings;
-            next.dns_override = true;
-            next.dns_impact_guard = Some(enabled.config_values.dns_impact.fingerprint);
+            // Reproduce the native snapshot → normalizeSettings → IPC path.
+            let mut wire = serde_json::to_value(&enabled.settings).unwrap();
+            assert!(wire["close_connections_on_switch"].is_null());
+            wire["close_connections_on_switch"] = true.into();
+            wire["dns_override"] = true.into();
+            wire["dns_impact_guard"] = enabled.config_values.dns_impact.fingerprint.into();
+            let next: KernelSettings = serde_json::from_value(wire).unwrap();
             kernel.reject = true;
             let failed = book.save_settings(next.clone(), &mut kernel, &mut proxy, &mut tun, &mut vpn);
             assert!(failed.input_error.is_some());
@@ -17819,9 +17887,72 @@ proxy-groups:
             kernel.reject = false;
             let saved = book.save_settings(next, &mut kernel, &mut proxy, &mut tun, &mut vpn);
             assert!(saved.settings.dns_override);
+            assert_eq!(saved.settings.close_connections_on_switch, None);
             assert!(!kernel.current.is_empty() && !kernel.current.contains("local.test"));
             assert_eq!(vpn.establish_calls, establishes);
         }
+    }
+
+    #[test]
+    fn dns_override_does_not_mask_invalid_subscription_refreshes() {
+        let dir = temp_dir("dns-invalid-refresh");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let url = "https://example.com/sub";
+        let source = |sections: &str| MapSource { items: HashMap::from([(
+            url.into(),
+            Ok(FetchedSubscription { content: format!("{}{sections}\n", config(7890)), userinfo: None }),
+        )]) };
+        book.add_subscription(url);
+        let mut kernel = node_kernel();
+        let enabled = book.enable("p1", &source("dns: {nameserver: [local.test]}"), &mut kernel);
+        let original = book.profile_content("p1").unwrap();
+        let last_success = enabled.profiles[0].last_success_ms;
+        let toggle = |book: &mut ProfileBook, kernel: &mut NodeKernel, on| {
+            let settings = KernelSettings {
+                dns_override: on,
+                dns_impact_guard: Some(enabled.config_values.dns_impact.fingerprint.clone()),
+                ..book.settings.clone()
+            };
+            book.save_settings(
+                settings, kernel, &mut MemoryProxy::default(), &mut MemoryTun::default(),
+                &mut MemoryVpn::default(),
+            )
+        };
+        assert!(toggle(&mut book, &mut kernel, true).settings.dns_override);
+        let calls = kernel.calls;
+        for invalid in ["dns: invalid", "hosts: [invalid]"] {
+            let refreshed = book.refresh_profile("p1", &source(invalid), &mut kernel);
+            assert!(refreshed.profiles[0].failure.is_some());
+            assert_eq!(refreshed.profiles[0].last_success_ms, last_success);
+            assert_eq!(refreshed.config_values.dns_impact, enabled.config_values.dns_impact);
+            assert!(refreshed.settings.dns_override);
+            assert_eq!(kernel.calls, calls);
+            assert_eq!(ProfileBook::open(&dir.0).profile_content("p1").unwrap(), original);
+        }
+        assert!(!toggle(&mut book, &mut kernel, false).settings.dns_override);
+        assert!(book.effective_config().unwrap().contains("local.test"));
+    }
+
+    #[test]
+    fn dns_impact_identifies_same_size_edits_and_exact_hosts_collisions() {
+        let metadata = |server, target| NodeMetadata::from_value(&serde_yaml::from_str(&format!(
+            "dns: {{enable: true, nameserver: [{server}]}}\nhosts: {{secret.test: {target}, keep.test: 127.0.0.1}}"
+        )).unwrap());
+        let original = metadata("private.test", "10.0.0.1");
+        let mut dns = DnsSettings { use_hosts: true, ..Default::default() };
+        dns.hosts.insert("secret.test".into(), vec!["10.0.0.2".into()]);
+        dns.hosts.insert("new.test".into(), vec!["10.0.0.3".into()]);
+        let impact = original.config_with_hosts(&dns).dns_impact;
+        assert_eq!(impact.overlapping_hosts, 1);
+        assert!(!serde_json::to_string(&impact).unwrap().contains(".test"));
+        let changed = |next: NodeMetadata| impact.category_hashes.iter()
+            .filter(|(name, hash)| next.config.dns_impact.category_hashes.get(*name) != Some(*hash))
+            .map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(changed(metadata("another.test", "10.0.0.1")), ["nameserver"]);
+        assert_eq!(changed(metadata("private.test", "10.0.0.7")), ["hosts"]);
+        dns.use_hosts = false;
+        assert_eq!(original.config_with_hosts(&dns).dns_impact.overlapping_hosts, 0);
     }
 
     #[test]

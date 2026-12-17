@@ -318,11 +318,21 @@ export interface ProviderDetail {
   source: string | null
 }
 
+export const DNS_IMPACT_CATEGORIES = [
+  'nameserver', 'nameserver-policy', 'fallback', 'default-nameserver',
+  'proxy-server-nameserver', 'direct-nameserver', 'other', 'hosts',
+] as const
+
+export type DnsImpactCategory = typeof DNS_IMPACT_CATEGORIES[number]
+export type DnsCategoryHashes = Partial<Record<DnsImpactCategory, string>>
+
 export interface DnsImpact {
   dns_fields: number
   nameserver_count?: number
   policy_entries?: number
   host_entries: number
+  overlapping_hosts?: number
+  category_hashes?: DnsCategoryHashes
   fingerprint: string
   invalid: boolean
 }
@@ -2663,6 +2673,16 @@ function normalizeSmartDecision(raw: unknown): SmartDecision | undefined {
   }
 }
 
+export function normalizeDnsCategoryHashes(raw: unknown): DnsCategoryHashes {
+  const values = obj(raw)
+  const hashes: DnsCategoryHashes = {}
+  for (const key of DNS_IMPACT_CATEGORIES) {
+    const value = str(values[key])
+    if (/^[0-9a-f]{64}$/.test(value)) hashes[key] = value
+  }
+  return hashes
+}
+
 function normalizeDnsImpact(raw: unknown): DnsImpact | undefined {
   if (raw === undefined) return undefined
   const data = obj(raw)
@@ -2676,8 +2696,11 @@ function normalizeDnsImpact(raw: unknown): DnsImpact | undefined {
   }
   const nameserver_count = num(data.nameserver_count)
   const policy_entries = num(data.policy_entries)
+  const overlap = num(data.overlapping_hosts)
   return {
     dns_fields, host_entries, fingerprint, invalid: false,
+    overlapping_hosts: overlap != null && Number.isSafeInteger(overlap) && overlap <= host_entries ? overlap : undefined,
+    category_hashes: normalizeDnsCategoryHashes(data.category_hashes),
     nameserver_count: nameserver_count != null && Number.isSafeInteger(nameserver_count) ? nameserver_count : undefined,
     policy_entries: policy_entries != null && Number.isSafeInteger(policy_entries) ? policy_entries : undefined,
   }

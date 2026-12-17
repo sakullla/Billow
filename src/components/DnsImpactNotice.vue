@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { acknowledgeDns, hasAcknowledgedDns } from '../lib/dnsImpact'
+import { acknowledgeDns, changedDnsCategories, hasAcknowledgedDns } from '../lib/dnsImpact'
 import { tr } from '../lib/i18n'
 import { useSettingsSave } from '../lib/settings/save'
 import { useStore } from '../lib/store'
@@ -13,6 +13,15 @@ const store = useStore()
 const { save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const impact = computed(() => snap.value.config_values.dns_impact)
+const changes = computed(() => {
+  if (props.enable || !impact.value) return ''
+  return changedDnsCategories(impact.value).map(key => {
+    if (key === 'hosts') return 'Hosts'
+    if (key === 'nameserver') return tr('主 DNS 服务器（nameserver）')
+    if (key === 'other') return tr('其他 DNS 字段')
+    return key
+  }).join(' / ')
+})
 const busy = computed(() => Boolean(store.busy.settings))
 const details = ref(false)
 const failed = ref(false)
@@ -79,6 +88,7 @@ async function changeOverride(on: boolean) {
       <div class="impact-body" data-testid="dns-impact-details">
         <p v-if="impact.invalid" role="alert">{{ tr('无法读取配置中的 DNS 或 Hosts。请检查配置后重试，现有设置未更改。') }}</p>
         <template v-else>
+          <p v-if="changes" data-testid="dns-impact-changes">{{ tr('自上次确认后，{0} 有变动。', { 0: changes }) }}</p>
           <p>{{ tr('此开关影响全部配置，不会改写订阅原文。') }}</p>
           <p v-if="impact.dns_fields">{{ tr('当前配置的 DNS 段含 {0} 个字段，启用后整段由全局 DNS 设置替换。', { 0: impact.dns_fields }) }}</p>
           <p v-if="impact.dns_fields && impact.nameserver_count != null && impact.policy_entries != null">
@@ -93,7 +103,17 @@ async function changeOverride(on: boolean) {
           }) }}</p>
           <p v-if="impact.host_entries">
             {{ tr('当前配置含 {0} 条 Hosts 映射。', { 0: impact.host_entries }) }}
-            {{ snap.settings.dns.use_hosts ? tr('同名条目优先使用全局映射，其他条目保留。') : tr('已关闭 Hosts 解析，现有映射会保留。') }}
+            <template v-if="snap.settings.dns.use_hosts">
+              {{ impact.overlapping_hosts == null
+                ? tr('同名条目优先使用全局映射，其他条目保留。')
+                : tr('全局映射替换其中 {0} 条同名映射，其余保留。', { 0: impact.overlapping_hosts }) }}
+            </template>
+            <template v-else>
+              {{ tr('DNS 服务不查询 Hosts，也不合并全局映射。配置中的映射保留。') }}
+              <template v-if="(snap.running_engine ?? snap.engine) === 'rust'">
+                {{ tr('Billow Rust 在查询 IP 和直连解析时仍优先查找配置中的 Hosts。') }}
+              </template>
+            </template>
           </p>
           <p class="muted small">{{ tr('关闭覆写后恢复配置的 DNS 和 Hosts。启用 TUN 且配置未开启 DNS 时，仍使用全局 DNS。') }}</p>
         </template>
@@ -122,5 +142,6 @@ async function changeOverride(on: boolean) {
   display: grid;
   gap: 12px;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 </style>
