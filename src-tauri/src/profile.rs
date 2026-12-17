@@ -841,8 +841,9 @@ impl DnsImpact {
         if scheme.eq_ignore_ascii_case("rcode") {
             let base = address.split('?').next().unwrap_or_default();
             let authority = base.split('/').next().unwrap_or_default();
-            let code = authority.rsplit('@').next().unwrap_or_default();
+            let (userinfo, code) = authority.rsplit_once('@').unwrap_or(("", authority));
             return !bootstrap && valid_escapes(base) && !address.bytes().any(|b| b.is_ascii_control())
+                && userinfo.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b))
                 && matches!(code, "success" | "format_error" | "server_failure" | "name_error" | "not_implemented" | "refused");
         }
         if !matches!(scheme, "udp" | "tcp" | "tls" | "http" | "https" | "quic") {
@@ -852,10 +853,10 @@ impl DnsImpact {
         for (key, value) in percent_decode(fragment).split('&').filter_map(|p| p.split_once('=')) {
             if key == "h3" {
                 h3 = value == "true";
-            } else if let Some(qtype) = key.strip_prefix("disable-qtype-") {
-                if qtype.parse::<u16>().is_err() {
-                    return false;
-                }
+            } else if key.starts_with("disable-qtype-")
+                && key.trim_start_matches("disable-qtype-").parse::<u16>().is_err()
+            {
+                return false;
             }
         }
         if scheme == "http" && h3 {
@@ -18447,6 +18448,11 @@ proxy-groups:
             "dns: {direct-nameserver: ['udp://[::1]x']}",
             "dns: {proxy-server-nameserver: ['tcp://dns.test:65536']}",
             "dns: {nameserver-policy: {'rule-set:private': ['rcode://invalid']}}",
+            "dns: {enable: true, nameserver: ['rcode://bad user@refused']}",
+            "dns: {nameserver: ['rcode://bad|user@success']}",
+            "dns: {nameserver: ['rcode://bad%zz@refused']}",
+            "dns: {nameserver: ['rcode://refused/%za']}",
+            "dns: {nameserver: ['rcode://refused#abc%']}",
             "dns: {proxy-server-nameserver-policy: {example: ['system://host']}}",
             "dns: {nameserver: ['http://dns.test/dns-query#h3=true']}",
             "dns: {nameserver: ['https://dns.test#disable-qtype-x=true']}",
@@ -18547,6 +18553,7 @@ proxy-groups:
             "dns: {enable: true, default-nameserver: ['1.1.1.1:53', 'tls://[::1]:853', 'https://1.1.1.1/dns-query#group']}",
             "dns: {enable: false, default-nameserver: [resolver.test]}",
             "dns: {nameserver: ['::1', 'tls://[::1]:853', 'tcp://foo:53', 'quic://bar', 'rcode://refused', 'system']}",
+            "dns: {nameserver: ['rcode://a%20b@refused/path?abc#group', 'RCODE://name_error', 'rcode://user:pw@success']}",
             "dns: {nameserver-policy: {'rule-set:private': ['https://example/dns-query#group%201&disable-qtype-28=true']}}",
         ] {
             assert!(book.can_restore_dns(&parse_yaml(raw).unwrap(), &mut kernel), "{raw}");
