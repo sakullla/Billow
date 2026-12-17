@@ -448,6 +448,11 @@ pre,
   font-weight: 520;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
+.nav-item:not(.active) .icon,
+.compact .tab:not(.active) .icon,
+.settings-tab:not(.active) .icon {
+  --icon-accent: color-mix(in srgb, currentColor 74%, transparent);
+}
 .nav-item .icon {
   color: var(--text-3);
   transition: color var(--dur-fast) var(--ease);
@@ -3802,6 +3807,13 @@ html.compact[data-keyboard] .modal-foot {
 .select-option-label {
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.select-option-hint,
+.option-hint {
+  max-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

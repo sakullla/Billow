@@ -13,7 +13,6 @@ import type { KernelEngine } from '../types'
  */
 
 export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
-export type CategoryTone = 'slate' | 'blue' | 'indigo' | 'teal' | 'amber' | 'violet' | 'orange' | 'green' | 'gray'
 /** Groups on the phone root list and the desktop source list. */
 export type CategoryGroup = 'connection' | 'app' | 'system'
 
@@ -40,7 +39,6 @@ export interface SettingsCategory {
   label: () => string
   description: (ctx?: PlatformContext) => string
   icon: string
-  tone: CategoryTone
   /** Panes shown on this page, in order. */
   panes: readonly CategoryId[]
   /** How multi-pane categories present their panes: segmented sub-tabs or flat stacked sections. */
@@ -82,7 +80,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('通用'),
     description: (ctx) => (ctx?.android || ctx?.ios ? tr('启动、语言与 Wi-Fi 自动化') : tr('启动、窗口、快捷键与 Wi-Fi 自动化')),
     icon: 'sliders',
-    tone: 'gray',
     panes: ['general'],
     group: 'app',
   },
@@ -91,7 +88,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('外观与首页'),
     description: () => tr('主题配色、出口 IP 与流量统计'),
     icon: 'sun',
-    tone: 'indigo',
     panes: ['appearance', 'stats'],
     layout: 'stack',
     group: 'app',
@@ -101,7 +97,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('代理与接管'),
     description: () => tr('系统代理与 TUN 虚拟网卡'),
     icon: 'shield',
-    tone: 'blue',
     panes: ['proxy', 'tun'],
     layout: 'tabs',
     when: desktopTakeover,
@@ -112,7 +107,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('网络与 DNS'),
     description: () => tr('代理端口、局域网、DNS 与域名嗅探'),
     icon: 'network',
-    tone: 'teal',
     panes: ['network', 'dns'],
     layout: 'tabs',
     group: 'connection',
@@ -122,7 +116,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('节点与测速'),
     description: () => tr('节点切换、延迟测试与订阅'),
     icon: 'zap',
-    tone: 'amber',
     panes: ['nodes'],
     group: 'connection',
   },
@@ -131,7 +124,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('内核与备份'),
     description: () => tr('内核版本、日志、备份与云同步'),
     icon: 'cpu',
-    tone: 'orange',
     panes: ['kernel', 'backup'],
     layout: 'tabs',
     group: 'system',
@@ -141,7 +133,6 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     label: () => tr('关于'),
     description: () => tr('版本、应用更新与数据目录'),
     icon: 'info',
-    tone: 'slate',
     panes: ['about'],
     group: 'system',
   },

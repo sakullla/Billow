@@ -134,10 +134,11 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.findAll('.settings-phone h1')).toHaveLength(1)
       expect(wrapper.get('.settings-subhead h1').text()).toBe('工具与诊断')
       expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
-      // All ToolsView category icons use OS-native semantic .tone-* classes (never legacy bare color classes).
+      // Tools and settings follow the same theme, including the troubleshooting shortcut.
       const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange']
-      for (const icon of wrapper.findAll('[data-testid="tool-grid"] .cat-icon')) {
-        expect(icon.classes().some((cls) => cls.startsWith('tone-'))).toBe(true)
+      for (const icon of wrapper.findAll('[data-testid="tool-grid"] .icon-pill')) {
+        expect(icon.classes()).toContain('tone-accent')
+        expect(icon.attributes('data-tone')).toBeUndefined()
         for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 
@@ -1269,11 +1270,11 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="tile-apps"]').exists()).toBe(false)
       // Android App Access Control appears strictly once in the connection settings group.
       expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
-      // Root rows are clean single-line entries with OS-native semantic .tone-* icons.
+      // Root rows are single-line entries in the selected palette.
       expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
       const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
       for (const icon of wrapper.findAll('.settings-root .cat-icon')) {
-        expect(icon.classes().some((cls) => cls.startsWith('tone-'))).toBe(true)
+        expect(icon.classes()).toContain('tone-accent')
         for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 

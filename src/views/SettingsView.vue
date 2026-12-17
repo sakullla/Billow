@@ -27,7 +27,7 @@ import ToolsView from './ToolsView.vue'
  * - Desktop: centered single-column workspace (max 780px) with aligned header
  *   + search, unified flagship frosted horizontal category bar (6–7 categories,
  *   preserving vDragScroll), and full-width grouped cards without duplicate titles.
- * - Phone: unified flagship grouped settings root with tinted semantic category
+ * - Phone: unified flagship grouped settings root with theme-aware category
  *   icons, clean single-line root rows with live values, single Android Apps
  *   entry, single-title frosted subpages, and Tools & Diagnostics drill-down.
  */
@@ -384,7 +384,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 :data-testid="`open-${category.id}`"
                 @click="openCategory(category.id)"
               >
-                <span class="cat-icon" :class="`tone-${category.tone}`"><Icon navigation :name="category.icon" :size="20" /></span>
+                <span class="cat-icon tone-accent"><Icon navigation :name="category.icon" :size="20" /></span>
                 <div class="srow-main">
                   <span class="srow-title">{{ category.label() }}</span>
                 </div>
@@ -399,7 +399,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 data-testid="open-apps"
                 @click="openApps()"
               >
-                <span class="cat-icon tone-green"><Icon navigation name="apps" :size="20" /></span>
+                <span class="cat-icon tone-accent"><Icon navigation name="apps" :size="20" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
                 <span class="srow-value">{{ appSummary }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -411,7 +411,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 data-testid="open-tools"
                 @click="openTools"
               >
-                <span class="cat-icon tone-blue"><Icon navigation name="activity" :size="20" /></span>
+                <span class="cat-icon tone-accent"><Icon navigation name="activity" :size="20" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('工具与诊断') }}</span></div>
                 <span class="srow-value">{{ toolsSummary }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />

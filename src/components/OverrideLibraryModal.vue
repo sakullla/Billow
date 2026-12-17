@@ -43,11 +43,14 @@ const targetProfile = computed(
   () => profiles.value.find((p) => p.id === selectedProfileId.value) ?? null,
 )
 const profileOptions = computed<SelectOption[]>(() =>
-  profiles.value.map((p) => ({
-    value: p.id,
-    label: p.current ? `${p.name}（${tr('使用中')}）` : p.name,
-    hint: p.kind === 'local' ? tr('本地') : hostOf(p.source),
-  })),
+  profiles.value.map((p) => {
+    const source = p.kind === 'local' ? tr('本地') : hostOf(p.source)
+    return {
+      value: p.id,
+      label: p.current ? `${p.name}（${tr('使用中')}）` : p.name,
+      hint: source.toLowerCase() === p.name.trim().toLowerCase() ? undefined : source,
+    }
+  }),
 )
 
 const boundIds = computed<string[]>(() => {
@@ -819,6 +822,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               :sheet="compact"
               size="sm"
               :label="tr('目标配置')"
+              :title="targetProfile?.name"
               class="ov-profile-select"
               data-testid="override-target-profile"
               @update:model-value="(val) => { selectedProfileId = String(val) }"
@@ -1243,13 +1247,24 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
 
 .ov-profile-picker {
   display: flex;
+  flex: 1 1 320px;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 
-.ov-profile-select {
-  min-width: 170px;
-  max-width: 280px;
+.ov-profile-picker :deep(.ov-profile-select) {
+  flex: 1 1 216px;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+}
+
+.ov-profile-picker :deep(.select-trigger-hint) {
+  max-width: 36%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ov-toolbar-actions {

@@ -1434,6 +1434,28 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(store.customNodes.value.nodes.map((n) => n.id)).toEqual([n2!.id, n1!.id])
   })
 
+  it('shows a domain-named override target once and keeps distinct source hints', async () => {
+    const { store } = await setupProfiles()
+    const current = store.current.value!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((p) => p.id === current.id
+        ? { ...p, name: 'Sub.example.net', source: 'https://sub.example.net/path?token=private' }
+        : p),
+    }
+    await openProfilesMoreItem('open-override-library')
+    await vi.dynamicImportSettled()
+    await waitDemo(100)
+    const picker = find('[data-testid="override-target-profile"]')
+    expect(picker.textContent).toBe('Sub.example.net（使用中）')
+    expect(picker.querySelector('.select-trigger-hint')).toBeNull()
+    await click('[data-testid="override-target-profile"]')
+    const selected = find('.select-option.selected')
+    expect(selected.querySelector('.select-option-hint')).toBeNull()
+    expect(find('.select-options').textContent).not.toContain('private')
+    expect(find('.select-option:not(.selected) .select-option-hint').textContent).toBe('backup.example.net')
+  })
+
   it('T7: manages OverrideLibraryModal local/remote overrides, remote JS SHA-256 confirmation, and profile binding', async () => {
     const { store } = await setupProfiles()
 

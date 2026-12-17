@@ -3,8 +3,7 @@
    - Desktop: centered 780px single-column workspace with translucent frosted
      horizontal category bar (preserving vDragScroll), unified search, and
      hairline-bordered grouped cards with zero duplicate titles.
-   - Mobile: unified flagship grouped list with refined tinted semantic icon
-     pills (.cat-icon.tone-*), single-line root rows, frosted single-title
+   - Mobile: grouped list with theme-aware two-tone icons, single-line root rows, frosted single-title
      subpages, and unified PaneStack segmented sub-tabs.
    - Forms & Inputs: unified hairline border, subtle surface fill, and focus
      ring across all text/url/number/password inputs, 100% width for all
@@ -151,122 +150,19 @@
   font-weight: 620;
 }
 
-/* Unified Flagship Tinted Semantic Category Icon Pills (.cat-icon.tone-*) */
-.cat-icon {
+/* Settings and diagnostics share the selected palette, including custom themes. */
+.cat-icon.tone-accent {
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 9px;
-  color: var(--cat-fg, var(--text-2));
-  background: var(--cat-bg, var(--surface-2));
-  border: 1px solid var(--cat-border, var(--card-border-subtle));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
-  transition:
-    background var(--dur-fast) var(--ease),
-    border-color var(--dur-fast) var(--ease),
-    color var(--dur-fast) var(--ease);
-}
-.cat-icon.tone-blue {
-  --cat-bg: rgba(37, 99, 235, 0.11);
-  --cat-fg: #1d4ed8;
-  --cat-border: rgba(37, 99, 235, 0.22);
-  --cat-dark-bg: rgba(96, 165, 250, 0.16);
-  --cat-dark-fg: #93c5fd;
-  --cat-dark-border: rgba(96, 165, 250, 0.26);
-}
-.cat-icon.tone-teal {
-  --cat-bg: rgba(15, 118, 110, 0.11);
-  --cat-fg: #0f766e;
-  --cat-border: rgba(15, 118, 110, 0.22);
-  --cat-dark-bg: rgba(45, 212, 191, 0.16);
-  --cat-dark-fg: #5eead4;
-  --cat-dark-border: rgba(45, 212, 191, 0.26);
-}
-.cat-icon.tone-amber {
-  --cat-bg: rgba(217, 119, 6, 0.12);
-  --cat-fg: #b45309;
-  --cat-border: rgba(217, 119, 6, 0.24);
-  --cat-dark-bg: rgba(245, 158, 11, 0.17);
-  --cat-dark-fg: #fcd34d;
-  --cat-dark-border: rgba(245, 158, 11, 0.28);
-}
-.cat-icon.tone-gray {
-  --cat-bg: rgba(100, 116, 139, 0.11);
-  --cat-fg: #374151;
-  --cat-border: rgba(100, 116, 139, 0.20);
-  --cat-dark-bg: rgba(148, 163, 184, 0.15);
-  --cat-dark-fg: #cbd5e1;
-  --cat-dark-border: rgba(148, 163, 184, 0.24);
-}
-.cat-icon.tone-indigo {
-  --cat-bg: rgba(79, 70, 229, 0.11);
-  --cat-fg: #4338ca;
-  --cat-border: rgba(79, 70, 229, 0.22);
-  --cat-dark-bg: rgba(129, 140, 248, 0.16);
-  --cat-dark-fg: #a5b4fc;
-  --cat-dark-border: rgba(129, 140, 248, 0.26);
-}
-.cat-icon.tone-orange {
-  --cat-bg: rgba(234, 88, 12, 0.11);
-  --cat-fg: #c2410c;
-  --cat-border: rgba(234, 88, 12, 0.23);
-  --cat-dark-bg: rgba(251, 146, 60, 0.16);
-  --cat-dark-fg: #fdba74;
-  --cat-dark-border: rgba(251, 146, 60, 0.26);
-}
-.cat-icon.tone-slate {
-  --cat-bg: rgba(71, 85, 105, 0.11);
-  --cat-fg: #334155;
-  --cat-border: rgba(71, 85, 105, 0.20);
-  --cat-dark-bg: rgba(148, 163, 184, 0.16);
-  --cat-dark-fg: #cbd5e1;
-  --cat-dark-border: rgba(148, 163, 184, 0.25);
-}
-.cat-icon.tone-green {
-  --cat-bg: rgba(22, 163, 74, 0.11);
-  --cat-fg: #15803d;
-  --cat-border: rgba(22, 163, 74, 0.22);
-  --cat-dark-bg: rgba(52, 211, 153, 0.16);
-  --cat-dark-fg: #6ee7b7;
-  --cat-dark-border: rgba(52, 211, 153, 0.26);
-}
-.cat-icon.tone-violet {
-  --cat-bg: rgba(147, 51, 234, 0.11);
-  --cat-fg: #7e22ce;
-  --cat-border: rgba(147, 51, 234, 0.22);
-  --cat-dark-bg: rgba(192, 132, 252, 0.16);
-  --cat-dark-fg: #d8b4fe;
-  --cat-dark-border: rgba(192, 132, 252, 0.26);
-}
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .cat-icon {
-    color: var(--cat-dark-fg, var(--text-2));
-    background: var(--cat-dark-bg, var(--surface-2));
-    border-color: var(--cat-dark-border, var(--card-border-subtle));
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  }
-}
-:root[data-theme='dark'] .cat-icon {
-  color: var(--cat-dark-fg, var(--text-2));
-  background: var(--cat-dark-bg, var(--surface-2));
-  border-color: var(--cat-dark-border, var(--card-border-subtle));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-}
-.cat-icon.sm {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-2);
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
   border: 0;
-  box-shadow: none;
-}
-.cat-icon.lg {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
+  color: color-mix(in srgb, var(--text) 55%, var(--accent-ink));
+  --icon-accent: var(--accent);
+  background: var(--accent-soft);
+  transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 
 /* Full-width content column */
@@ -968,11 +864,6 @@ button.copy-chip:hover {
   min-height: 50px;
   padding: 9px 14px;
 }
-.settings-phone .cat-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-}
 .settings-subhead {
   position: sticky;
   top: 0;
@@ -1118,9 +1009,6 @@ button.copy-chip:hover {
   white-space: normal;
   text-align: end;
   overflow-wrap: anywhere;
-}
-.settings-root .cat-icon {
-  --icon-accent: color-mix(in srgb, currentColor 65%, var(--surface));
 }
 @media (max-width: 420px) {
   .settings-root:lang(en) .srow-cat {

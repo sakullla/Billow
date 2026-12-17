@@ -399,7 +399,7 @@ onBeforeUnmount(detachDesktopListeners)
             />
             <Icon v-else-if="option.icon" :name="option.icon" :size="16" class="select-option-glyph" />
             <span class="option-label">{{ option.label }}</span>
-            <span v-if="option.hint" class="option-hint">{{ option.hint }}</span>
+            <span v-if="option.hint" class="option-hint" :title="option.hint">{{ option.hint }}</span>
             <Icon v-if="option.value === modelValue" name="check" :size="18" :stroke="2.4" class="option-check" />
           </button>
           <p v-if="!visibleOptions.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
@@ -499,8 +499,8 @@ onBeforeUnmount(detachDesktopListeners)
               class="select-option-icon"
             />
             <Icon v-else-if="option.icon" :name="option.icon" :size="15" class="select-option-glyph" />
-            <span class="select-option-label">{{ option.label }}</span>
-            <span v-if="option.hint" class="select-option-hint mono">{{ option.hint }}</span>
+            <span class="select-option-label" :title="option.label">{{ option.label }}</span>
+            <span v-if="option.hint" class="select-option-hint mono" :title="option.hint">{{ option.hint }}</span>
           </button>
           <p v-if="!visibleOptions.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
         </div>
