@@ -1068,6 +1068,12 @@ describe('UX parity & polish store + demo contract (T7)', () => {
     await vi.advanceTimersByTimeAsync(120)
     expect(await gcP).toBe(true)
 
+    const quiet = store.setRuntimeLogLevel('silent')
+    await vi.advanceTimersByTimeAsync(100)
+    const logs = (await quiet)?.snapshot.logs ?? []
+    expect(logs.some(row => row.level === 'debug' && row.message.includes('内存回收'))).toBe(true)
+    expect(logs.some(row => row.message.includes('已切换为 silent'))).toBe(false)
+
     // macOS tray speed preference roundtrips via setBehavior.
     expect(store.showTraySpeed.value).toBe(false)
     await store.setBehavior(true, false, false, true)

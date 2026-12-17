@@ -22,7 +22,7 @@ use crate::custom_nodes::{
     DialerTarget, LANDING_PRESETS, LandingPresetInfo, LandingRule, LandingRuleKind,
     ParseItemError, ParseNodesResult, SimpleProxyForm,
 };
-use crate::diagnostics::{self, ConnectionView, LogView, TrafficCadence, TrafficRate, TrafficTotals};
+use crate::diagnostics::{self, ConnectionView, KernelLogLevel, LogView, TrafficCadence, TrafficRate, TrafficTotals};
 use crate::engine::{Engine, EngineIdentity};
 use crate::nodes::{
     self, ControllerEndpoint, KERNEL_DOWN, NEED_PROFILE, NO_MATCH, NO_NODES, NOT_MANUAL, NodeDelay,
@@ -1571,6 +1571,9 @@ pub trait KernelLaunch {
         Vec::new()
     }
 
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
+    fn set_log_subscription(&mut self, _level: KernelLogLevel) {}
+
     fn set_mode(&mut self, _mode: &str) -> Result<(), String> {
         Ok(())
     }
@@ -2097,7 +2100,7 @@ pub struct ProcessRuntime {
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
     packet_memory: Option<u64>,
     #[cfg(any(target_os = "ios", target_os = "macos", test))]
-    controller_logs: Option<MetricWatch<Vec<LogView>>>,
+    controller_logs: Option<(KernelLogLevel, MetricWatch<Vec<LogView>>)>,
     /// Engine the next launch uses; kept in sync with the profile book selection.
     engine: Engine,
     /// Mihomo binary installed by [`crate::kernel::KernelManager`].
@@ -2307,7 +2310,6 @@ impl ProcessRuntime {
                 if traffic.is_none() || cfg!(target_os = "macos") {
                     self.traffic_watch = Some(watch_traffic(endpoint.clone(), TrafficCadence::Live, None));
                 }
-                self.controller_logs = Some(MetricWatch::spawn(endpoint.clone(), diagnostics::watch_controller_logs));
             }
         }
         self.packet_session = session;
@@ -2535,7 +2537,7 @@ impl ProcessRuntime {
 
     fn halt_metrics(&mut self) {
         #[cfg(any(target_os = "ios", target_os = "macos", test))]
-        if let Some(watch) = self.controller_logs.take() {
+        if let Some((_, watch)) = self.controller_logs.take() {
             watch.halt();
             if let Some(lines) = watch.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 diagnostics::push_logs(&mut self.pending_logs, lines);
@@ -3601,10 +3603,29 @@ impl KernelLaunch for ProcessRuntime {
         Some(detail)
     }
 
+    #[cfg(any(target_os = "ios", target_os = "macos", test))]
+    fn set_log_subscription(&mut self, level: KernelLogLevel) {
+        // The controller's /logs request has its own minimum severity. PATCH
+        // updates console output but cannot change a stream already in flight.
+        if !self.packet_tunnel_attached || self.controller.is_none() || level == KernelLogLevel::Silent {
+            self.controller_logs = None;
+            return;
+        }
+        if self.controller_logs.as_ref().is_some_and(|(current, _)| *current == level) {
+            return;
+        }
+        self.controller_logs = self.controller.clone().map(|endpoint| {
+            let watch = MetricWatch::spawn(endpoint, move |endpoint, lines| {
+                diagnostics::watch_controller_logs(endpoint, lines, level)
+            });
+            (level, watch)
+        });
+    }
+
     fn pull_logs(&mut self) -> Vec<LogView> {
         let mut lines = std::mem::take(&mut self.pending_logs);
         #[cfg(any(target_os = "ios", target_os = "macos", test))]
-        if let Some(watch) = &self.controller_logs {
+        if let Some((_, watch)) = &self.controller_logs {
             if let Some(pending) = watch.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 diagnostics::push_logs(&mut lines, pending);
             }
@@ -4699,7 +4720,7 @@ impl ProfileBook {
             return None;
         }
         let exit_status = kernel.take_exit_detail()?;
-        self.append_logs(kernel.pull_logs());
+        self.collect_kernel_logs(kernel);
         if !self.connected && !self.takeover.system_proxy && !self.takeover.tun && !self.takeover.vpn {
             return None;
         }
@@ -4913,7 +4934,7 @@ impl ProfileBook {
             // No restart Billow owns: leave the block and its schedule alone.
             _ => return self.publish(kernel),
         };
-        self.append_logs(kernel.pull_logs());
+        self.collect_kernel_logs(kernel);
         if restarted {
             self.kill_switch_block = None;
             self.kernel_running = true;
@@ -5970,6 +5991,22 @@ impl ProfileBook {
         diagnostics::push_logs(&mut self.logs, lines);
     }
 
+    fn kernel_log_level(&self) -> KernelLogLevel {
+        if let Some(level) = self.settings.log_level.as_deref() {
+            return KernelLogLevel::parse(level);
+        }
+        KernelLogLevel::parse(self.config_values().log_level.as_deref().unwrap_or("info"))
+    }
+
+    fn collect_kernel_logs(&mut self, kernel: &mut dyn KernelLaunch) {
+        let lines = kernel.pull_logs();
+        if lines.is_empty() { return; }
+        let level = self.kernel_log_level();
+        // Only filter new kernel output. Keep previously collected lines and
+        // application diagnostics, including startup failures, available.
+        diagnostics::push_logs(&mut self.logs, lines.into_iter().filter(|line| level.accepts(line)));
+    }
+
     /// Runs a deferred proxy clear. The flag and port are dropped only when the clear succeeds.
     pub fn apply_release(
         &mut self,
@@ -6930,7 +6967,7 @@ impl ProfileBook {
             self.connected = running;
             self.takeover.vpn = running;
         }
-        self.append_logs(kernel.pull_logs());
+        self.collect_kernel_logs(kernel);
         self.engine_runtime = if running { kernel.identity() } else { None };
         if running {
             self.runtime_catalog = kernel.node_catalog();
@@ -7065,6 +7102,7 @@ impl ProfileBook {
     ) {
         self.packet_status_error = None;
         runtime.attach_packet_tunnel(live);
+        runtime.set_log_subscription(self.kernel_log_level());
         self.connected = runtime.packet_tunnel_attached;
         self.packet_session_state = if self.connected { PacketSessionState::Connected } else { PacketSessionState::Disconnected };
         self.packet_controller_ready = runtime.controller.is_some();
@@ -7165,7 +7203,7 @@ impl ProfileBook {
             return;
         }
         self.kernel_running = true;
-        self.append_logs(kernel.pull_logs());
+        self.collect_kernel_logs(kernel);
         self.runtime_catalog = kernel.node_catalog();
         self.auto_now = self.runtime_catalog.now.clone();
     }
@@ -10231,6 +10269,7 @@ impl ProfileBook {
         ) {
             return Err("不支持的日志级别".to_string());
         }
+        self.collect_kernel_logs(kernel);
         self.settings.log_level = Some(normalized.clone());
         self.recompute_effective();
         self.persist();
@@ -10261,6 +10300,8 @@ impl ProfileBook {
             false
         };
 
+        #[cfg(any(target_os = "ios", target_os = "macos", test))]
+        kernel.set_log_subscription(KernelLogLevel::parse(&normalized));
         Ok(RuntimeLogLevelResult {
             level: normalized,
             applied_live,
@@ -13722,6 +13763,56 @@ proxy-groups:
     /// The macOS menu bar speed only updates from the controller stream, so
     /// provider counters must not stop it (iOS still drops it to save power).
     #[test]
+    fn packet_log_subscription_tracks_level_changes_and_stops_when_silent() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let dir = temp_dir("packet-log-subscription");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.packet_tunnel_attached = true;
+        runtime.controller = Some(ControllerEndpoint {
+            host: "127.0.0.1".into(), port: listener.local_addr().unwrap().port(), secret: String::new(),
+        });
+        for (name, count) in [("info", 3), ("debug", 4), ("warning", 2), ("error", 1)] {
+            let level = KernelLogLevel::parse(name);
+            runtime.set_log_subscription(level);
+            let buffer = Arc::clone(&runtime.controller_logs.as_ref().unwrap().1.latest);
+            runtime.set_log_subscription(level);
+            assert!(Arc::ptr_eq(&buffer, &runtime.controller_logs.as_ref().unwrap().1.latest));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut stream = loop {
+                if let Ok((stream, _)) = listener.accept() { break stream; }
+                assert!(Instant::now() < deadline, "no log subscription for {name}");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = [0; 2048];
+            let n = stream.read(&mut request).unwrap();
+            assert!(std::str::from_utf8(&request[..n]).unwrap().starts_with(&format!("GET /logs?level={name} ")));
+            // Simulate a controller that ignores the requested minimum.
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n").unwrap();
+            for severity in ["debug", "info", "warning", "error"] {
+                writeln!(stream, r#"{{"type":"{severity}","payload":"{severity} event"}}"#).unwrap();
+            }
+            while !buffer.lock().unwrap().as_ref().is_some_and(|lines| lines.last().is_some_and(|line| line.level == "error")) {
+                assert!(Instant::now() < deadline, "missing log response for {name}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let logs = runtime.pull_logs();
+            assert_eq!(logs.len(), count);
+            assert_eq!(logs[0].level, name);
+        }
+        runtime.set_log_subscription(KernelLogLevel::Silent);
+        assert!(runtime.controller_logs.is_none());
+        runtime.set_log_subscription(KernelLogLevel::Info);
+        assert!(runtime.controller_logs.is_some());
+        runtime.halt_metrics();
+        assert!(runtime.controller_logs.is_none());
+    }
+
+    #[test]
     fn packet_counters_keep_the_controller_traffic_stream_only_on_macos() {
         use crate::ios_vpn::IosEngineState;
 
@@ -16450,6 +16541,37 @@ proxy-groups:
         fail: bool,
         connections: Vec<ConnectionView>,
         logs: Vec<LogView>,
+    }
+
+    #[test]
+    fn kernel_log_level_limits_new_records_without_filtering_history_or_app_errors() {
+        let dir = temp_dir("kernel-log-level");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = TrafficKernel { running: true, fail: false, connections: vec![], logs: vec![] };
+        let records = || ["debug", "info", "warning", "error"].map(|level| LogView {
+            level: level.into(), message: format!("{level} event"), ..Default::default()
+        }).to_vec();
+        kernel.logs = records();
+        assert!(book.set_log_filter("debug", &mut kernel).logs.is_empty());
+        book.set_log_filter("all", &mut kernel);
+        assert_eq!(book.logs.len(), 3);
+
+        let profile = book.add_local("a.yaml", "mixed-port: 7890\nlog-level: warning\n");
+        book.enable(&profile.profiles[0].id, &RejectSource, &mut kernel);
+        book.clear_logs();
+        kernel.logs = records();
+        book.sync_runtime(&mut kernel);
+        assert_eq!(book.logs.iter().map(|row| row.level.as_str()).collect::<Vec<_>>(), ["warning", "error"]);
+        for (level, count) in [("debug", 4), ("info", 3), ("warning", 2), ("error", 1), ("silent", 0)] {
+            book.set_runtime_log_level(level, &mut kernel).unwrap();
+            let history = book.logs.len();
+            kernel.logs = records();
+            book.sync_runtime(&mut kernel);
+            assert_eq!(book.logs.len(), history + count, "{level}");
+        }
+        assert_eq!(book.set_log_filter("debug", &mut kernel).logs.len(), 1);
+        book.append_logs(vec![diagnostics::failure_log("app failure")]);
+        assert_eq!(book.logs.last().unwrap().message, "app failure");
     }
 
     impl KernelLaunch for TrafficKernel {

@@ -29,6 +29,7 @@ import {
   normalizeCustomNodesState,
   normalizeOverrideItemView,
   normalizePalette,
+  normalizeRuntimeLogLevel,
   normalizeVisualRulesState,
   shiftDateKey,
   visualRuleSupportsNoResolve,
@@ -856,6 +857,11 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     if (state.logs.length > 1000) state.logs.splice(0, state.logs.length - 1000)
   }
 
+  function kernelLog(level: LogLine['level'], message: string) {
+    const threshold = normalizeRuntimeLogLevel(state.settings.log_level || state.config_values.log_level)
+    if (RUNTIME_LOG_LEVELS.indexOf(level) >= RUNTIME_LOG_LEVELS.indexOf(threshold)) log(level, message)
+  }
+
   function enabledCustomNodes(): CustomNode[] {
     return state.custom_nodes.nodes.filter((item) => item.enabled)
   }
@@ -1145,9 +1151,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
     if (Math.random() > 0.6) {
       const row = connections[Math.floor(Math.random() * connections.length)]
-      log('info', `[TCP] ${row.source} --> ${row.host}:443 match ${row.rule}(${row.rule_payload}) using ${row.chains.join('[')}${row.chains.length > 1 ? ']' : ''}`)
+      kernelLog('info', `[TCP] ${row.source} --> ${row.host}:443 match ${row.rule}(${row.rule_payload}) using ${row.chains.join('[')}${row.chains.length > 1 ? ']' : ''}`)
     }
-    if (Math.random() > 0.97) log('warning', `[UDP] dial ${selections.get('节点选择')} error: i/o timeout`)
+    if (Math.random() > 0.97) kernelLog('warning', `[UDP] dial ${selections.get('节点选择')} error: i/o timeout`)
   }
 
   function snapshot(): Snapshot {
@@ -2149,7 +2155,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
     fixed.forEach((node, group) => autoNow.set(group, node))
     const label = state.engine === 'rust' ? 'Rust' : `Mihomo ${kernel.version}`
-    log('info', `${label} started, mixed proxy listening at 127.0.0.1:${state.mixed_port ?? 7890}`)
+    kernelLog('info', `${label} started, mixed proxy listening at 127.0.0.1:${state.mixed_port ?? 7890}`)
     return true
   }
 
@@ -4008,7 +4014,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!state.kernel_running) throw new Error('内核没有运行')
       if (level !== 'debug') throw new Error('内存没有回收：日志级别为 debug 时才可用，请稍后重试')
       await wait(80)
-      log('debug', '已手动触发内存回收')
+      kernelLog('debug', '已手动触发内存回收')
     },
     async clearLogs() {
       state.logs = []
@@ -4021,7 +4027,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       state.settings.log_level = normalized
       const applied_live = Boolean(state.kernel_running)
-      if (applied_live) log('info', `内核日志级别已切换为 ${normalized}`)
+      if (applied_live) kernelLog('info', `内核日志级别已切换为 ${normalized}`)
       const snap = await done(60)
       return { level: normalized, applied_live, snapshot: snap }
     },

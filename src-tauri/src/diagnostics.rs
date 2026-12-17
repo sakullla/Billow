@@ -1246,6 +1246,39 @@ pub fn failure_log(message: &str) -> LogView {
     }
 }
 
+/// The collection threshold is independent of the exact-level history filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KernelLogLevel {
+    Debug,
+    Info,
+    Warning,
+    Error,
+    Silent,
+}
+
+impl KernelLogLevel {
+    pub(crate) fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "debug" => Self::Debug,
+            "warning" | "warn" => Self::Warning,
+            "error" => Self::Error,
+            "silent" => Self::Silent,
+            _ => Self::Info,
+        }
+    }
+
+    pub(crate) fn accepts(self, line: &LogView) -> bool {
+        // The parsers canonicalize severity before records reach the buffer.
+        match line.level.as_str() {
+            "debug" => self == Self::Debug,
+            "info" => self <= Self::Info,
+            "warning" => self <= Self::Warning,
+            "error" => self <= Self::Error,
+            _ => false,
+        }
+    }
+}
+
 pub fn normalize_log_filter(filter: &str) -> &'static str {
     match filter.trim().to_ascii_lowercase().as_str() {
         "error" | "错误" => "error",
@@ -3248,9 +3281,18 @@ async fn watch_metric<T: Copy>(
 pub async fn watch_controller_logs(
     endpoint: ControllerEndpoint,
     lines: Arc<Mutex<Option<Vec<LogView>>>>,
+    level: KernelLogLevel,
 ) {
-    watch_controller_stream(endpoint, "/logs?level=debug", Duration::from_secs(10), |line| {
+    let path = match level {
+        KernelLogLevel::Debug => "/logs?level=debug",
+        KernelLogLevel::Info => "/logs?level=info",
+        KernelLogLevel::Warning => "/logs?level=warning",
+        KernelLogLevel::Error => "/logs?level=error",
+        KernelLogLevel::Silent => return,
+    };
+    watch_controller_stream(endpoint, path, Duration::from_secs(10), |line| {
         if let Some(log) = parse_log_json(line) {
+            if !level.accepts(&log) { return true; }
             let mut pending = lines.lock().unwrap_or_else(|e| e.into_inner());
             push_logs(pending.get_or_insert_with(Vec::new), [log]);
             true
