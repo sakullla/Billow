@@ -6,6 +6,8 @@
  * English text, with `{0}`, `{1}`, … standing for interpolated values.
  */
 export const UI_EN: Record<string, string> = {
+  '端口 {0}': 'Port {0}',
+  '{0} 个活动连接': '{0} active connections',
   '按站点选择出口': 'Selects an exit for each site',
   'Smart 选路': 'Smart route',
   '选择原因': 'Selection reason',
@@ -3109,3 +3111,9 @@ export const UI_EN: Record<string, string> = {
   '连接 · 诊断 · 统计': 'Connections · Diagnostics · Stats',
   '与明暗模式自由组合，适配当前系统原生界面': 'Combine freely with light or dark mode while adapting to your OS',
 }
+
+const featureMessages = import.meta.glob<Record<string, string>>('./*-messages.ts', {
+  eager: true,
+  import: 'default',
+})
+Object.assign(UI_EN, ...Object.values(featureMessages))

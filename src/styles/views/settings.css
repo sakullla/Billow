@@ -1111,10 +1111,37 @@ button.copy-chip:hover {
     background-size: calc(100% - 16px) 0.5px;
   }
 }
-.settings-foot {
-  text-align: center;
-  font-size: var(--text-sm);
-  color: var(--text-3);
+.settings-root .srow-cat .srow-title {
+  overflow-wrap: anywhere;
+}
+.settings-root .srow-cat .srow-value {
+  white-space: normal;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+.settings-root .cat-icon {
+  --icon-accent: color-mix(in srgb, currentColor 65%, var(--surface));
+}
+@media (max-width: 420px) {
+  .settings-root:lang(en) .srow-cat {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    row-gap: 2px;
+  }
+  .settings-root:lang(en) .srow-cat .cat-icon,
+  .settings-root:lang(en) .srow-cat .srow-chevron {
+    grid-row: 1 / 3;
+  }
+  .settings-root:lang(en) .srow-cat .srow-chevron {
+    grid-column: 3;
+  }
+  .settings-root:lang(en) .srow-cat .srow-value,
+  .settings-root:lang(en) .srow-cat .tag {
+    grid-column: 2;
+    justify-self: start;
+    max-width: 100%;
+    text-align: start;
+  }
 }
 .compact .port-field-wrap {
   width: 100%;

@@ -141,7 +141,7 @@ function summary(id: CategoryId): string {
       return on.length ? on.join(' · ') : tr('已关闭')
     }
     case 'network': {
-      const port = `:${s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890}`
+      const port = tr('端口 {0}', { 0: s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890 })
       return s.settings.dns_override ? `${port} · DNS` : port
     }
     case 'nodes':
@@ -167,7 +167,7 @@ const appSummary = computed(() => {
 
 const toolsSummary = computed(() =>
   snap.value.connected
-    ? tr('{0} 个活动', { 0: snap.value.connection_total })
+    ? tr('{0} 个活动连接', { 0: snap.value.connection_total })
     : tr('连接 · 诊断 · 统计'),
 )
 
@@ -384,7 +384,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 :data-testid="`open-${category.id}`"
                 @click="openCategory(category.id)"
               >
-                <span class="cat-icon" :class="`tone-${category.tone}`"><Icon :name="category.icon" :size="16" /></span>
+                <span class="cat-icon" :class="`tone-${category.tone}`"><Icon navigation :name="category.icon" :size="20" /></span>
                 <div class="srow-main">
                   <span class="srow-title">{{ category.label() }}</span>
                 </div>
@@ -399,33 +399,26 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 data-testid="open-apps"
                 @click="openApps()"
               >
-                <span class="cat-icon tone-green"><Icon name="apps" :size="16" /></span>
+                <span class="cat-icon tone-green"><Icon navigation name="apps" :size="20" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
                 <span class="srow-value">{{ appSummary }}</span>
+                <Icon name="chevron-right" :size="16" class="srow-chevron" />
+              </button>
+              <button
+                v-if="category.id === 'kernel'"
+                type="button"
+                class="srow srow-nav srow-cat"
+                data-testid="open-tools"
+                @click="openTools"
+              >
+                <span class="cat-icon tone-blue"><Icon navigation name="activity" :size="20" /></span>
+                <div class="srow-main"><span class="srow-title">{{ tr('工具与诊断') }}</span></div>
+                <span class="srow-value">{{ toolsSummary }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
               </button>
             </template>
           </div>
         </section>
-
-        <section class="sgroup" data-group="tools">
-          <header class="sgroup-head"><h3>{{ tr('工具与诊断') }}</h3></header>
-          <div class="sgroup-card">
-            <button
-              type="button"
-              class="srow srow-nav srow-cat"
-              data-testid="open-tools"
-              @click="openTools"
-            >
-              <span class="cat-icon tone-blue"><Icon name="activity" :size="16" /></span>
-              <div class="srow-main"><span class="srow-title">{{ tr('工具与诊断') }}</span></div>
-              <span class="srow-value">{{ toolsSummary }}</span>
-              <Icon name="chevron-right" :size="16" class="srow-chevron" />
-            </button>
-          </div>
-        </section>
-
-        <p class="settings-foot">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
       </template>
     </template>
 
@@ -579,7 +572,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
           :data-testid="`open-${category.id}`"
           @click="openCategory(category.id)"
         >
-          <Icon :name="category.icon" :size="15" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
+          <Icon navigation :name="category.icon" :size="15" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
           <span class="settings-tab-label">{{ category.label() }}</span>
           <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
         </button>
@@ -590,7 +583,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
           data-testid="open-apps"
           @click="store.go('apps')"
         >
-          <Icon name="apps" :size="15" />
+          <Icon navigation name="apps" :size="15" />
           <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
         </button>
       </template>

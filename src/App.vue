@@ -6,6 +6,7 @@ import CommandPalette from './components/CommandPalette.vue'
 import ConfigViewer from './components/ConfigViewer.vue'
 import HotkeySection from './components/HotkeySection.vue'
 import BrandMark from './components/BrandMark.vue'
+import DnsImpactNotice from './components/DnsImpactNotice.vue'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
@@ -932,7 +933,7 @@ defineExpose({ store })
             :data-page="item.id"
             @click="store.go(item.id)"
           >
-            <Icon :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
+            <Icon navigation :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
             <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connection_total }}</span>
           </button>
@@ -949,7 +950,7 @@ defineExpose({ store })
           :data-page="settingsPage.id"
           @click="store.go(settingsPage.id)"
         >
-          <Icon :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
+          <Icon navigation :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
           <span class="nav-item-label">{{ settingsPage.label }}</span>
           <span v-if="store.appUpdate.offer.value" class="tag nav-update-tag">{{ tr('更新') }}</span>
         </button>
@@ -999,9 +1000,9 @@ defineExpose({ store })
             @click="store.toggleConnection()"
           >
             <span v-if="store.connecting.value" class="spinner sm" />
-            <Icon v-else name="power" :size="16" :stroke="2.2" />
+            <Icon v-else navigation name="power" :size="16" :stroke="2.2" />
           </button>
-          <Icon v-else-if="sidebarCollapsed" name="power" :size="16" class="muted" aria-hidden="true" />
+          <Icon v-else-if="sidebarCollapsed" navigation name="power" :size="16" class="muted" aria-hidden="true" />
         </div>
       </div>
     </aside>
@@ -1060,6 +1061,7 @@ defineExpose({ store })
           {{ tr('恢复网络') }}
         </button>
       </div>
+      <DnsImpactNotice v-if="store.loaded.value && snap.settings.dns_override" />
       <component :is="view" v-if="store.loaded.value" :compact="compact" />
       <div
         v-else
@@ -1114,7 +1116,7 @@ defineExpose({ store })
         @click="selectMobileTab(item.id)"
       >
         <span class="tab-icon-wrap">
-          <Icon :name="item.icon" :size="21" :stroke="isTabCurrent(item.id) ? 2.05 : 1.75" />
+          <Icon navigation :name="item.icon" :size="21" :stroke="isTabCurrent(item.id) ? 2.05 : 1.75" />
         </span>
         <span class="tab-label">{{ item.label }}</span>
       </button>

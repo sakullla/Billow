@@ -629,6 +629,12 @@ pre,
 .side-power:active:not(:disabled) {
   transform: scale(0.94);
 }
+.side-status.on .side-power,
+.home-power:not(.on),
+.btn.primary {
+  /* The power glyph's inner line must stay visible on accent backgrounds. */
+  --icon-accent: currentColor;
+}
 .side-status.on .side-power {
   background: var(--primary-gradient);
   border-color: transparent;
@@ -956,7 +962,7 @@ pre,
   color: var(--on-accent);
 }
 
-/* Floating Frosted 4-Tab Dock (with high-opacity solid fallback & zero bleed-through) */
+/* Opaque floating dock keeps scrolling text out of the controls */
 .tabbar {
   display: grid;
   grid-auto-flow: column;
@@ -974,9 +980,7 @@ pre,
   padding: 5px 6px;
   border: 1px solid var(--card-border);
   border-radius: 24px;
-  background: var(--tabbar-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--surface-solid);
   box-shadow: var(--dock-shadow), var(--card-highlight);
 }
 .compact .tab {

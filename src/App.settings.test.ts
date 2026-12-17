@@ -65,6 +65,31 @@ describe('settings catalog', () => {
 })
 
 describe('settings page', () => {
+  it('uses two-layer icons for desktop navigation and power while retaining accessible labels', async () => {
+    const { wrapper } = await mountApp()
+    expect(wrapper.findAll('.sidebar .nav-item .nav-art')).toHaveLength(8)
+    expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
+    expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
+    for (const action of ['side-power', 'power']) {
+      const icon = wrapper.get(`[data-testid="${action}"] .icon`)
+      expect(icon.attributes('aria-hidden')).toBe('true')
+      expect(icon.findAll('.nav-art path')).toHaveLength(2)
+    }
+  })
+
+  it('shows the active connection count and About license on iOS without Android app controls', async () => {
+    const { wrapper } = await mountApp({ os: 'ios' }, 390)
+    const store = storeOf(wrapper)
+    store.snapshot.value = { ...store.snapshot.value, packet_session_state: 'connected', connected: true, connection_total: 12 }
+    store.go('settings')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="open-tools"] .srow-value').text()).toBe('12 个活动连接')
+    await wrapper.get('[data-testid="open-about"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="settings-about"]').text()).toContain('GPL-3.0')
+  })
+
   it('keeps desktop window controls when the system login item status is unavailable', async () => {
     const { wrapper } = await mountApp({ os: 'macos' })
     const store = storeOf(wrapper)
@@ -186,6 +211,11 @@ describe('settings page', () => {
     expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
+    expect(wrapper.findAll('.settings-root .nav-art')).toHaveLength(8)
+    expect(wrapper.findAll('.tabbar .nav-art')).toHaveLength(4)
+    expect(wrapper.find('[data-group="system"] [data-testid="open-tools"]').exists()).toBe(true)
+    expect(wrapper.find('.settings-root').text().match(/工具与诊断/g)).toHaveLength(1)
+    expect(wrapper.find('.settings-foot').exists()).toBe(false)
     // Six mobile categories + per-app access row + Tools & Diagnostics entry, all clean single-line rows.
     expect(wrapper.findAll('.srow-cat')).toHaveLength(8)
     expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)

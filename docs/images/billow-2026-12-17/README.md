@@ -8,8 +8,8 @@
 
 - [桌面圆角图标](brand/icon-desktop.png)、[iOS 满版图标](brand/icon.png)、Android [前景](brand/icon-android-fg.png) / [背景](brand/icon-android-bg.png) / [单色](brand/icon-android-mono.png) 源图分别适配各端的遮罩。预览中的系统圆角与 Android 圆形裁剪为示意。
 - [品牌原稿](brand/icon-source.png)、[透明波浪](brand/mark.png)和[应用内标志](brand/brand-mark.svg)来自同一张 AI 原稿。缩小后保留单个浪尖和内侧浅色弧线。
-- [功能图标原稿](function-icons.png)已切分为 [16 个独立 SVG](icons/)，均采用 24 × 24 视图框。内联使用时可通过 `--icon-ink` 和 `--icon-accent` 控制两层颜色。外部 img 不继承页面变量。浅色预览采用默认色，深色预览使用 #ECEEFC 和 #9894FF。实际接入时需绑定主题色。
-- 这批图标独立存放，未替换正式启动图标、托盘标志、应用资源或安装包。页面验证使用 [Android 设置](before-settings.png)、[Android GEO](before-geo-android-light.png) 和 [Windows GEO](before-geo-windows-light.png) 的 Vite 演示截图，均为改动前的界面。
+- [功能图标原稿](function-icons.png)已切分为 [16 个独立 SVG](icons/)，均采用 24 × 24 视图框。浅色预览采用默认色，深色预览使用 #ECEEFC 和 #9894FF。应用中的 [Icon 组件](../../../src/components/Icon.vue)读取这组 SVG 的两层路径，主色跟随文字，辅色使用主题强调色或入口指定的 `--icon-accent`。
+- 桌面、iOS、Android、托盘和网页图标已从同一品牌原稿生成。以下 Vite 演示截图保留改动前的界面，便于对照 [Android 设置](before-settings.png)、[Android GEO](before-geo-android-light.png) 和 [Windows GEO](before-geo-windows-light.png)。
 
 | 场景 | 对应图标，按原稿每行从左到右 |
 | --- | --- |
@@ -33,4 +33,12 @@ python -m unittest discover -s tool -p test_image_tools.py
 
 `--check` 只查模型列表，`--dry-run` 只预览请求。两条单独带 `--output` 的生成命令会向配置的服务提交设计描述并可能产生费用。已有同名文件默认拒绝覆盖。服务即便未开放模型列表，也可以直接用 `--output` 调用 Responses。模型可能返回与请求尺寸不同的图像，工具保留原始比例并报告实际尺寸。重新生图后需要核对 4 × 4 的顺序和图形含义，切图工具会拒绝空白、截断或缺色的图标。
 
-本次使用 Billow 项目脚本完成生图，未改变 Codex 客户端的内置工具注册。正式应用图标仍沿用原来的 `assets/icon-source.png` 和 `npm run icons` 流程。
+## 离线重建
+
+仓库中的 [应用原稿](../../../assets/icon-source.png)与本目录的 [品牌原稿](brand/icon-source.png)一致。下列前两条命令会覆盖正式派生资源。最后一条将功能图标输出到新的预览目录，方便同 [应用正在使用的 SVG](icons/) 逐一核对。
+
+```powershell
+python -B tool/generate_app_icons.py --reuse-source --force
+npm run icons
+python tool/split_function_icons.py docs/images/billow-2026-12-17/function-icons.png .ui-shots/icons-rebuilt
+```

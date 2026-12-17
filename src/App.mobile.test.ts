@@ -159,8 +159,8 @@ describe('phone layout', () => {
     }
     expect(rule(baseCss, '.compact .page')).toMatch(/padding-bottom:\s*calc\(var\(--dock-clearance\)/)
     expect(tokensCss).toMatch(/--dock-clearance:\s*calc\(var\(--tabbar-h\) \+ var\(--safe-bottom\) \+ var\(--dock-gap\)/)
-    expect(rule(baseCss, '.compact .tabbar')).toMatch(/background:\s*var\(--tabbar-bg\)/)
-    expect(rule(baseCss, '.compact .tabbar')).toMatch(/backdrop-filter:\s*var\(--glass-blur\)/)
+    expect(rule(baseCss, '.compact .tabbar')).toMatch(/background:\s*var\(--surface-solid\)/)
+    expect(rule(baseCss, '.compact .tabbar')).not.toContain('backdrop-filter')
     expect(tokensCss).toMatch(/--tabbar-solid:\s*rgba\([^)]*0\.97\)/)
     expect(tokensCss).toMatch(/@supports not \(\(backdrop-filter[\s\S]*--tabbar-bg:\s*var\(--tabbar-solid\)/)
     // The picker list scrolls with the sheet body, never in a nested box that could clip its last row.
@@ -223,7 +223,7 @@ describe('phone layout', () => {
     await flushPromises()
 
     // The root is a grouped list of categories; each says what is on without opening it.
-    expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe(':7890')
+    expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
     expect(wrapper.find('[data-testid="open-appearance"] .srow-value').text()).toBe('自动')
     expect(wrapper.find('[data-testid="open-tools"] .srow-value').text()).toBe('连接 · 诊断 · 统计')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)

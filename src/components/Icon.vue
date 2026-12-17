@@ -1,5 +1,19 @@
 <script lang="ts">
 // Outline icons on a 24×24 grid, drawn with currentColor.
+// Only the reviewed two-path artwork can enter the navigation variant.
+// Extract path data at startup so imported SVG markup never reaches the DOM.
+const artwork = import.meta.glob<string>('../../docs/images/billow-2026-12-17/icons/*.svg', {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+})
+const navigationPaths: Record<string, string[]> = {}
+for (const [file, svg] of Object.entries(artwork)) {
+  const name = file.slice(file.lastIndexOf('/') + 1, -4)
+  const layers = Array.from(svg.matchAll(/<path\b[^>]* d="([^"]+)"/g), (match) => match[1])
+  if (layers.length === 2) navigationPaths[name === 'bolt' ? 'zap' : name] = layers
+}
+
 const PATHS: Record<string, string> = {
   home: 'M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z',
   globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18',
@@ -105,11 +119,13 @@ import { computed } from 'vue'
 
 // Sizes stay a plain number so callers can pick 12/14/16/18 (inline), 20/21 (navigation)
 // or 30/40 (empty states and the power action) without a second scale to maintain.
-const props = withDefaults(defineProps<{ name: string; size?: number; stroke?: number; label?: string }>(), {
+const props = withDefaults(defineProps<{ name: string; navigation?: boolean; size?: number; stroke?: number; label?: string }>(), {
   size: 18,
   stroke: 1.75,
 })
 
+// Power is shared by the home action, sidebar and disconnected page prompts.
+const layers = computed(() => props.navigation || props.name === 'power' ? navigationPaths[props.name] : undefined)
 const d = computed(() => PATHS[props.name] ?? PATHS[ALIASES[props.name] ?? ''] ?? PATHS.info)
 </script>
 
@@ -128,6 +144,10 @@ const d = computed(() => PATHS[props.name] ?? PATHS[ALIASES[props.name] ?? ''] ?
     :aria-label="label"
     :aria-hidden="label ? undefined : 'true'"
   >
-    <path :d="d" />
+    <g v-if="layers" stroke="none" fill-rule="evenodd" class="nav-art">
+      <path :d="layers[0]" fill="currentColor" />
+      <path :d="layers[1]" fill="var(--icon-accent, var(--accent))" />
+    </g>
+    <path v-else :d="d" />
   </svg>
 </template>
