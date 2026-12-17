@@ -1,4 +1,5 @@
 import type { Backend, NodeTestEvent } from './backend'
+import { geoOrigin, type GeoUpdate } from './geo'
 import { locale, resolveLanguage, translate } from './i18n'
 import {
   normalizeFavoriteNodes,
@@ -839,6 +840,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     geosite: { exists: true, size: 5_976_883, modified_ms: initialGeoAt },
     mmdb: { exists: true, size: 9_123_456, modified_ms: initialGeoAt },
     asn: { exists: false, size: null, modified_ms: null },
+  }
+
+  function demoGeoFiles() {
+    return [
+      { key: 'geoip', label: 'GeoIP', file: 'GeoIP.dat', ...geoStore.geoip },
+      { key: 'geosite', label: 'GeoSite', file: 'GeoSite.dat', ...geoStore.geosite },
+      { key: 'mmdb', label: 'MMDB', file: 'Country.mmdb', ...geoStore.mmdb },
+      { key: 'asn', label: 'ASN', file: 'ASN.mmdb', ...geoStore.asn },
+    ]
   }
 
   function log(level: LogLine['level'], message: string) {
@@ -3884,28 +3894,25 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (row && action === 'update') row.updated_at = new Date().toISOString()
       log('info', `${action === 'update' ? '更新' : '健康检查'} ${name} 完成`)
     },
-    async upgradeGeo(key) {
-      await wait(400)
-      const now = Date.now()
-      const defaultSizes: Record<string, number> = {
-        geoip: 11_534_336,
-        geosite: 5_976_883,
-        mmdb: 9_123_456,
-        asn: 8_421_376,
-      }
-      const keys = key ? [key] : ['geoip', 'geosite', 'mmdb', 'asn']
-      for (const k of keys) {
-        if (geoStore[k]) {
-          geoStore[k] = { exists: true, size: defaultSizes[k] ?? 4_194_304, modified_ms: now }
+    async upgradeGeo(keys, jsdelivrOnce, progress) {
+      const sizes = { geoip: 11_534_336, geosite: 5_976_883, mmdb: 9_123_456, asn: 8_421_376 }
+      const settings = state.settings
+      const results: GeoUpdate[] = []
+      const targets = [...new Set(keys)]
+      for (const key of targets) {
+        await wait(400 / targets.length)
+        const origin = jsdelivrOnce ? 'jsdelivr' : geoOrigin(settings, key)
+        geoStore[key] = { exists: true, size: sizes[key], modified_ms: Date.now() }
+        const update: GeoUpdate = {
+          file: demoGeoFiles().find((row) => row.key === key)!,
+          mirror: origin && origin !== 'custom' ? origin : null,
+          error: null,
         }
+        results.push(update)
+        progress(update)
       }
-      log('info', key ? `GEO 数据库 (${key}) 已更新` : 'GEO 数据库已更新')
-      return [
-        { key: 'geoip', label: 'GeoIP', file: 'GeoIP.dat', ...geoStore.geoip },
-        { key: 'geosite', label: 'GeoSite', file: 'GeoSite.dat', ...geoStore.geosite },
-        { key: 'mmdb', label: 'MMDB', file: 'Country.mmdb', ...geoStore.mmdb },
-        { key: 'asn', label: 'ASN', file: 'ASN.mmdb', ...geoStore.asn },
-      ]
+      log('info', 'GEO 数据库已更新')
+      return { files: demoGeoFiles(), results, activation_failed: false }
     },
     async openUwpTool() {
       await wait(60)
@@ -3973,12 +3980,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return options.latin ? latinize(result) : result
     },
     async geoFiles() {
-      return [
-        { key: 'geoip', label: 'GeoIP', file: 'GeoIP.dat', ...geoStore.geoip },
-        { key: 'geosite', label: 'GeoSite', file: 'GeoSite.dat', ...geoStore.geosite },
-        { key: 'mmdb', label: 'MMDB', file: 'Country.mmdb', ...geoStore.mmdb },
-        { key: 'asn', label: 'ASN', file: 'ASN.mmdb', ...geoStore.asn },
-      ]
+      return demoGeoFiles()
     },
     async flushCache(which, profileId) {
       if (which === 'smart') {

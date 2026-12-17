@@ -809,7 +809,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
     // Seven grouped categories on desktop-compact + dedicated Tools & Diagnostics entry.
     expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(8)
-    expect(wrapper.find('[data-testid="open-network"]').text()).toContain(':7890')
+    expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与 DNS')
@@ -819,7 +819,7 @@ describe('App', () => {
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(false)
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="open-network"]').text()).toContain(':7890')
+    expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
   })
 
   it('opens TUN settings from home and saves a changed stack', async () => {
@@ -2037,27 +2037,34 @@ describe('App', () => {
     // Download ASN individually while disconnected: turns "尚未下载" into downloaded size/time
     q('[data-testid="upgrade-geo-asn"]').click()
     await settle(500)
-    expect(upgrade).toHaveBeenCalledWith('asn')
+    expect(upgrade).toHaveBeenCalledWith(['asn'], false, expect.any(Function))
     expect(document.body.querySelectorAll('[data-testid="geo-file-list"] li')[3].textContent).not.toContain('尚未下载')
     expect(wrapper.find('[data-testid="geo-summary"]').text()).toContain('全部就绪')
 
     q('[data-testid="geodata-mode"] [data-value="db"]').click()
-    await settle(200)
+    await settle(400)
     expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ geodata_mode: false }))
 
     q('[data-testid="geo-auto-update"]').click()
     await settle(500)
     expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ geo_auto_update: true, geo_update_interval: 24 }))
     q('[data-testid="geo-source"] [data-value="jsdelivr"]').click()
-    await settle(200)
+    await settle(400)
     expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ geo_source: 'jsdelivr', geo_auto_update: true }))
 
     // Configure an individual database URL and save it
-    const asnUrlInput = q<HTMLInputElement>('[data-testid="geo-url-asn"]')
+    q('.geo-disclosure').click()
+    await flushPromises()
+    const asnUrlInput = q<HTMLTextAreaElement>('[data-testid="geo-url-asn"]')
     asnUrlInput.value = 'https://mirror.example.com/ASN.mmdb'
     asnUrlInput.dispatchEvent(new Event('input'))
     asnUrlInput.dispatchEvent(new Event('blur'))
     await settle(300)
+    expect(save).not.toHaveBeenCalledWith(expect.objectContaining({
+      geo_urls: expect.objectContaining({ asn: asnUrlInput.value }),
+    }))
+    q('[data-testid="save-geo-urls"]').click()
+    await settle(400)
     expect(save).toHaveBeenLastCalledWith(
       expect.objectContaining({
         geo_urls: expect.objectContaining({ asn: 'https://mirror.example.com/ASN.mmdb' }),
@@ -3271,7 +3278,7 @@ describe('App', () => {
     expect(wrapper.find(`[data-testid="${testId}"]`).classes('open')).toBe(true)
   })
 
-  it('recovers from a GEO upgrade failure by switching to jsDelivr and retrying', async () => {
+  it('retries a GEO upgrade with jsDelivr once without changing preferences', async () => {
     const { wrapper, backend } = await mountApp({}, 360)
     await wrapper.find('[data-testid="power"]').trigger('click')
     await settle(1500)
@@ -3279,14 +3286,7 @@ describe('App', () => {
     await settle(300)
 
     const saveSpy = vi.spyOn(backend, 'saveSettings')
-    let calls = 0
-    vi.spyOn(backend, 'upgradeGeo').mockImplementation(async () => {
-      calls += 1
-      if (calls === 1) {
-        throw new Error('GEO 数据库下载超时或连接受阻，可切换下载源为「jsDelivr 加速」后重试')
-      }
-      return backend.geoFiles()
-    })
+    const upgrade = vi.spyOn(backend, 'upgradeGeo').mockRejectedValueOnce(new Error('https://private.invalid/?token=secret'))
 
     await wrapper.find('[data-testid="upgrade-geo"]').trigger('click')
     await flushPromises()
@@ -3296,8 +3296,9 @@ describe('App', () => {
 
     await wrapper.find('[data-testid="geo-switch-jsdelivr"]').trigger('click')
     await settle(500)
-    expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({ geo_source: 'jsdelivr' }))
-    expect(calls).toBe(2)
+    expect(saveSpy).not.toHaveBeenCalled()
+    expect(upgrade).toHaveBeenCalledTimes(2)
+    expect(upgrade).toHaveBeenLastCalledWith(['geoip', 'geosite', 'mmdb', 'asn'], true, expect.any(Function))
     expect(wrapper.find('[data-testid="geo-error"]').exists()).toBe(false)
   })
 

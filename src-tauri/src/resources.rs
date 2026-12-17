@@ -769,27 +769,31 @@ fn fetch_geo_file(url: &str, local_proxy: Option<&str>, temp: &Path) -> Result<(
             }
         }
         let response = builder.build().get(url).set("User-Agent", "Billow").call()
-            .map_err(|error| format!("请求失败：{error}"))?;
+            .map_err(|error| match error {
+                ureq::Error::Status(code, _) => format!("HTTP {code}"),
+                // Transport errors may include the URL, credentials and query string.
+                ureq::Error::Transport(_) => "network".to_string(),
+            })?;
         let mut reader = response.into_reader();
         let mut head = Vec::with_capacity(64);
         reader.by_ref().take(64).read_to_end(&mut head)
-            .map_err(|error| format!("读取失败：{error}"))?;
+            .map_err(|_| "interrupted")?;
         if head.len() < 16 {
-            return Err("下载到的文件为空或已损坏".to_string());
+            return Err("invalid".to_string());
         }
         let prefix = String::from_utf8_lossy(&head).to_ascii_lowercase();
         if prefix.trim_start().starts_with("<!doctype") || prefix.trim_start().starts_with("<html") {
-            return Err("下载源返回了网页而非数据库文件".to_string());
+            return Err("invalid".to_string());
         }
-        let file = fs::File::create(temp).map_err(|error| format!("写入临时文件失败：{error}"))?;
+        let file = fs::File::create(temp).map_err(|_| "write")?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        writer.write_all(&head).map_err(|error| format!("写入失败：{error}"))?;
+        writer.write_all(&head).map_err(|_| "write")?;
         let copied = std::io::copy(&mut reader.take(MAX_GEO_BYTES - head.len() as u64 + 1), &mut writer)
-            .map_err(|error| format!("下载写入失败：{error}"))?;
+            .map_err(|_| "interrupted")?;
         if copied + head.len() as u64 > MAX_GEO_BYTES {
-            return Err("GEO 数据库体积超过 128 MiB 上限".to_string());
+            return Err("oversize".to_string());
         }
-        writer.flush().map_err(|error| format!("写入失败：{error}"))?;
+        writer.flush().map_err(|_| "write")?;
         Ok(())
     };
     if let Some(proxy) = local_proxy {
@@ -801,78 +805,116 @@ fn fetch_geo_file(url: &str, local_proxy: Option<&str>, temp: &Path) -> Result<(
     result
 }
 
-/// Downloads one (`target = Some("geoip")`) or all (`target = None`) GEO databases
-/// into `home` atomically. Uses `urls` (`key -> Vec<candidate_url>`) and tries the
-/// active local proxy first when provided.
+#[derive(Clone, Debug, Serialize)]
+pub struct GeoUpdate {
+    pub file: GeoFile,
+    pub mirror: Option<&'static str>,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct GeoBatch {
+    pub files: Vec<GeoFile>,
+    pub results: Vec<GeoUpdate>,
+    pub activation_failed: bool,
+}
+
+fn geo_mirror(key: &str, url: &str) -> Option<&'static str> {
+    ["jsdelivr", "github", "testingcf"].into_iter().find(|source| {
+        crate::profile::geo_source_urls(source)
+            .is_some_and(|urls| urls.iter().any(|(k, candidate)| *k == key && candidate == url))
+    })
+}
+
+fn download_one_geo(
+    home: &Path,
+    key: &str,
+    canonical: &str,
+    candidates: &[&str],
+    urls: &[String],
+    fetch: &impl Fn(&str, &Path) -> Result<(), String>,
+) -> GeoUpdate {
+    let dest = target_geo_path(home, canonical, candidates);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let temp = home.join(format!(".{key}.{}.{nanos}.part", std::process::id()));
+    let mut error = Some("missing".to_string());
+    let mut mirror = None;
+    for url in urls.iter().map(|url| url.trim()).filter(|url| !url.is_empty()) {
+        mirror = geo_mirror(key, url);
+        match fetch(url, &temp) {
+            Ok(()) => {
+                error = fs::rename(&temp, &dest).err().map(|_| {
+                    let _ = fs::remove_file(&temp);
+                    "write".to_string()
+                });
+                break;
+            }
+            Err(reason) => error = Some(reason),
+        }
+    }
+    // GEO_SPECS also defines geo_files(), including absent databases.
+    let file = geo_files(Some(home)).into_iter().find(|file| file.key == key).unwrap();
+    GeoUpdate { file, mirror, error }
+}
+
+/// A one-off mirror replaces the entire candidate list, including any custom URL.
+/// Iterating the specs once also deduplicates repeated keys in the request.
 pub fn download_geo_files(
     home: &Path,
     urls: &[(String, Vec<String>)],
-    target: Option<&str>,
+    keys: &[String],
+    jsdelivr_once: bool,
     local_proxy: Option<&str>,
-) -> Result<Vec<GeoFile>, String> {
-    fs::create_dir_all(home).map_err(|error| format!("无法创建 GEO 目录：{error}"))?;
-    let selected: Vec<(&str, &str, &str, &[&str], &[String])> = GEO_SPECS
-        .into_iter()
-        .filter(|(key, _, _, _)| target.is_none_or(|wanted| wanted == *key))
-        .filter_map(|(key, label, canonical, candidates)| {
-            let candidates_urls = urls
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, list)| list.as_slice())?;
-            Some((key, label, canonical, candidates, candidates_urls))
-        })
-        .collect();
-    if selected.is_empty() {
+    progress: impl Fn(GeoUpdate) + Sync,
+) -> Result<GeoBatch, String> {
+    run_geo_batch(home, urls, keys, jsdelivr_once, progress, |url, temp| {
+        fetch_geo_file(url, local_proxy, temp)
+    })
+}
+
+fn run_geo_batch(
+    home: &Path,
+    urls: &[(String, Vec<String>)],
+    keys: &[String],
+    jsdelivr_once: bool,
+    progress: impl Fn(GeoUpdate) + Sync,
+    fetch: impl Fn(&str, &Path) -> Result<(), String> + Sync,
+) -> Result<GeoBatch, String> {
+    if keys.is_empty() || keys.iter().any(|key| !GEO_SPECS.iter().any(|spec| spec.0 == key)) {
         return Err("未知的 GEO 数据库类型".to_string());
     }
-
-    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = selected
+    fs::create_dir_all(home).map_err(|_| "无法创建 GEO 目录".to_string())?;
+    let override_urls;
+    let urls = if jsdelivr_once {
+        override_urls = crate::profile::geo_source_urls("jsdelivr")
+            .ok_or("没有可用的下载地址")?
             .into_iter()
-            .map(|(key, label, canonical, candidates, candidate_urls)| {
+            .map(|(key, url)| (key.to_string(), vec![url]))
+            .collect::<Vec<_>>();
+        &override_urls[..]
+    } else {
+        urls
+    };
+    let progress = &progress;
+    let fetch = &fetch;
+    let results = std::thread::scope(|scope| {
+        let handles: Vec<_> = GEO_SPECS.into_iter()
+            .filter(|(key, ..)| keys.iter().any(|k| k == key))
+            .map(|(key, _, canonical, candidates)| {
+                let targets = urls.iter().find(|(k, _)| k == key)
+                    .map(|(_, targets)| targets.as_slice()).unwrap_or_default();
                 scope.spawn(move || {
-                    let mut last_err = String::from("没有可用的下载地址");
-                    let dest = target_geo_path(home, canonical, candidates);
-                    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-                    let temp = home.join(format!(".{key}.{}.{nanos}.part", std::process::id()));
-                    let mut downloaded = false;
-                    for url in candidate_urls {
-                        let url = url.trim();
-                        if url.is_empty() {
-                            continue;
-                        }
-                        match fetch_geo_file(url, local_proxy, &temp) {
-                            Ok(()) => {
-                                downloaded = true;
-                                break;
-                            }
-                            Err(err) => {
-                                last_err = format!("{label} ({url})：{err}");
-                            }
-                        }
-                    }
-                    if !downloaded {
-                        return Err(last_err);
-                    }
-                    if let Err(err) = fs::rename(&temp, &dest) {
-                        let _ = fs::remove_file(&temp);
-                        return Err(format!("替换 {label} 数据库失败：{err}"));
-                    }
-                    Ok(())
+                    let update = download_one_geo(home, key, canonical, candidates, targets, fetch);
+                    progress(update.clone());
+                    update
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_else(|_| Err("GEO 下载线程异常终止".to_string())))
-            .collect()
-    });
-
-    let failures: Vec<String> = results.into_iter().filter_map(Result::err).collect();
-    if !failures.is_empty() {
-        return Err(failures.join("；"));
-    }
-    Ok(geo_files(Some(home)))
+        handles.into_iter().map(|handle| {
+            handle.join().map_err(|_| "GEO 下载线程异常终止".to_string())
+        }).collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok(GeoBatch { files: geo_files(Some(home)), results, activation_failed: false })
 }
 
 #[cfg(test)]
@@ -909,6 +951,60 @@ mod tests {
     }
 
     #[test]
+    fn geo_batch_reports_partial_results_and_only_overrides_failed_targets_once() {
+        let home = temp_home("geo-partial");
+        let keys = GEO_SPECS.map(|(key, ..)| key.to_owned());
+        let mut settings = crate::profile::KernelSettings::default();
+        settings.geo_urls.geoip = "https://user:secret@custom.invalid/file?token=sensitive".into();
+        settings.geo_urls.asn = "https://slow.invalid/ASN.mmdb".into();
+        let urls = settings.resolve_geo_download_urls(None);
+        for file in ["GeoIP.dat", "ASN.mmdb"] {
+            fs::write(home.join(file), b"previous").unwrap();
+        }
+        let events = Mutex::new(Vec::new());
+        let batch = run_geo_batch(
+            &home, &urls, &keys, false,
+            |result| events.lock().unwrap().push(result),
+            |url, temp| {
+                if url.contains("custom.invalid") { return Err("HTTP 404".into()); }
+                if url.contains("slow.invalid") { return Err("network".into()); }
+                fs::write(temp, [0x11; 80]).unwrap();
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(events.into_inner().unwrap().len(), 4);
+        let serialized = serde_json::to_string(&batch).unwrap();
+        assert!(!serialized.contains("secret") && !serialized.contains("sensitive"));
+        assert_eq!(batch.files[1].size, Some(80));
+        assert_eq!(batch.files[2].size, Some(80));
+        for file in ["GeoIP.dat", "ASN.mmdb"] {
+            assert_eq!(fs::read(home.join(file)).unwrap(), b"previous");
+        }
+        let mut failed: Vec<_> = batch.results.iter().filter(|item| item.error.is_some())
+            .map(|item| item.file.key.clone()).collect();
+        assert_eq!(failed, ["geoip", "asn"]);
+        failed.push("geoip".into());
+        let requested = Mutex::new(Vec::new());
+        let fetch = |url: &str, temp: &Path| {
+            requested.lock().unwrap().push(url.to_string());
+            fs::write(temp, [0x22; 96]).unwrap();
+            Ok(())
+        };
+        let retry = run_geo_batch(&home, &urls, &failed, true, |_| {}, fetch).unwrap();
+        assert_eq!(retry.results.len(), 2);
+        assert!(retry.results.iter().all(|item| item.error.is_none() && item.mirror == Some("jsdelivr")));
+        let mut requests = std::mem::take(&mut *requested.lock().unwrap());
+        requests.sort();
+        assert_eq!(requests, [
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/GeoLite2-ASN.mmdb",
+            "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat",
+        ]);
+        run_geo_batch(&home, &urls, &["geoip".into()], false, |_| {}, fetch).unwrap();
+        assert_eq!(requested.into_inner().unwrap(), [settings.geo_urls.geoip]);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn interrupted_geo_download_keeps_the_previous_file_and_removes_partial_data() {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -925,7 +1021,8 @@ mod tests {
         let path = home.join("GeoIP.dat");
         fs::write(&path, b"previous database").unwrap();
         let urls = vec![("geoip".to_string(), vec![format!("http://127.0.0.1:{port}/geoip")])];
-        assert!(download_geo_files(&home, &urls, Some("geoip"), None).is_err());
+        let batch = download_geo_files(&home, &urls, &["geoip".into()], false, None, |_| {}).unwrap();
+        assert!(batch.results[0].error.is_some());
         assert_eq!(fs::read(&path).unwrap(), b"previous database");
         assert!(fs::read_dir(&home).unwrap().all(|entry| entry.unwrap().path().extension().is_none_or(|ext| ext != "part")));
         server.join().unwrap();
@@ -1180,7 +1277,10 @@ rule-providers:
             ("mmdb".to_string(), vec![format!("http://127.0.0.1:{port}/mmdb")]),
             ("asn".to_string(), vec![format!("http://127.0.0.1:{port}/asn")]),
         ];
-        let files = download_geo_files(&home, &urls, None, None).unwrap();
+        let keys = GEO_SPECS.map(|(key, ..)| key.to_string());
+        let batch = download_geo_files(&home, &urls, &keys, false, None, |_| {}).unwrap();
+        assert!(batch.results.iter().all(|result| result.error.is_none()));
+        let files = batch.files;
         assert!(files.iter().all(|f| f.exists));
         assert_eq!(files[0].file, "GeoIP.dat");
         assert_eq!(files[0].size, Some(64));

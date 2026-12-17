@@ -1,3 +1,4 @@
+import type { GeoBatch, GeoKey, GeoUpdate } from './geo'
 import {
   normalizeConfigOverview,
   normalizeCustomNodeDelayResult,
@@ -367,7 +368,7 @@ export interface Backend {
   matchRule(input: RuleMatchInput): Promise<RuleMatchResult>
   providers(): Promise<ProvidersResult>
   providerAction(kind: 'proxy' | 'rule', name: string, action: 'update' | 'healthcheck'): Promise<void>
-  upgradeGeo(key?: string): Promise<GeoFile[]>
+  upgradeGeo(keys: GeoKey[], jsdelivrOnce: boolean, progress: (item: GeoUpdate) => void): Promise<GeoBatch>
   /** Opens the Windows UWP loopback exemption tool. */
   openUwpTool(): Promise<void>
   /** Lists installed Windows UWP / AppContainer apps with loopback exemption state. */
@@ -888,7 +889,11 @@ function createTauriBackend(): Backend {
       return { providers: Array.isArray(raw.providers) ? raw.providers : [], error: raw.error ?? null }
     },
     providerAction: (kind, name, action) => call<void>('provider_action', { kind, name, action }),
-    upgradeGeo: (key) => call<GeoFile[]>('upgrade_geo', key ? { key } : {}),
+    async upgradeGeo(keys, jsdelivrOnce, onProgress) {
+      const { Channel } = await import('@tauri-apps/api/core')
+      const progress = new Channel<GeoUpdate>(onProgress)
+      return call<GeoBatch>('upgrade_geo', { keys, jsdelivrOnce, progress })
+    },
     openUwpTool: () => call<void>('open_uwp_tool'),
     listUwpApps: () => call<UwpApp[]>('list_uwp_apps'),
     saveUwpExemptions: (familyNames) => call<UwpApp[]>('save_uwp_exemptions', { familyNames }),

@@ -1385,13 +1385,121 @@ html[data-col-resizing] * {
 .geo-chips li {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
-  height: 27px;
-  padding: 0 11px;
+  min-height: 27px;
+  padding: 4px 11px;
   border-radius: var(--radius-pill);
   background: var(--surface-2);
   border: 1px solid var(--border);
   font-size: var(--text-xs);
+}
+.geo-sheet {
+  container-type: inline-size;
+}
+.geo-file-name,
+.geo-alert-actions,
+.geo-disclosure,
+.geo-url-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.geo-results,
+.geo-url-list,
+.geo-url-row {
+  display: grid;
+  gap: var(--space-3);
+}
+.geo-results {
+  gap: var(--space-2);
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border-radius: var(--radius-control);
+}
+.geo-sheet .is-failed,
+.geo-card .is-failed {
+  color: var(--poor-ink);
+}
+.geo-options .setting-row,
+.geo-options .segmented {
+  flex-wrap: wrap;
+}
+.geo-options .segmented {
+  max-width: 100%;
+}
+.geo-advanced {
+  border-top: 1px solid var(--separator);
+}
+.geo-disclosure {
+  width: 100%;
+  min-height: var(--touch-min);
+  padding: 10px 0;
+  text-align: start;
+}
+.geo-disclosure[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.geo-url-list {
+  padding: var(--space-1) 0;
+}
+.geo-url-list > button {
+  justify-self: start;
+}
+.geo-url-row {
+  grid-template-columns: 8rem minmax(0, 1fr);
+  align-items: center;
+  scroll-margin-block: 16px;
+}
+.geo-url-row label {
+  display: grid;
+  gap: 2px;
+}
+.geo-url-row textarea.input {
+  display: block;
+  width: 100%;
+  resize: none;
+  white-space: pre;
+  overflow-x: auto;
+  scroll-margin-block: 32px;
+}
+.geo-url-row .is-failed {
+  margin-top: 6px;
+}
+.geo-url-actions {
+  width: 100%;
+  justify-content: end;
+}
+.geo-url-actions span {
+  flex: 1 1 7rem;
+}
+.geo-url-actions .btn {
+  min-height: var(--touch-min);
+}
+@container (max-width: 500px) {
+  .geo-url-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .geo-url-row label {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+  .geo-url-row textarea.input {
+    min-height: var(--touch-min);
+    font-size: 16px;
+  }
+  .geo-options .setting-row:has(.segmented) {
+    flex-direction: column;
+    align-items: start;
+    gap: 6px;
+  }
+  .geo-options .segmented.sm .segment {
+    padding-inline: 7px;
+  }
 }
 .geo-file-list,
 .detail-list {

@@ -962,7 +962,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click('[data-testid="open-geo-settings"]')
     await click('[data-testid="upgrade-geo-geoip"]')
     await waitDemo(100)
-    expect(find('[data-testid="geo-modal-error"]').textContent).toContain('geo download timeout')
+    expect(find('[data-testid="geo-modal-error"]').textContent).toContain('失败')
     expect(document.querySelector('[data-testid="geo-modal-retry"]')).not.toBeNull()
     find<HTMLButtonElement>('.modal-head .icon-btn').click()
     await flushPromises()

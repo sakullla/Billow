@@ -11,13 +11,13 @@ import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import Skeleton from '../components/Skeleton.vue'
 import { delayText, delayTone, formatBytes, formatDate, formatRelative, protocolLabel, usagePercent } from '../lib/format'
+import { geoFailure, geoKeys, geoOrigin, geoUrlError, originLabel, type GeoKey, type GeoOrigin, type GeoUpdate } from '../lib/geo'
 import { runPool } from '../lib/pool'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
   defaultGeoUrls,
-  GEO_SOURCE_PRESETS,
   type GeoFile,
   type GeoSource,
   type GeoUrls,
@@ -103,7 +103,6 @@ const error = ref<string | null>(null)
 const loading = ref(false)
 const loaded = ref(false)
 const geoBusy = ref(false)
-const geoError = ref<string | null>(null)
 const progress = reactive<Record<string, RowProgress>>({})
 const batchState = reactive<Record<'proxy' | 'rule', BatchState>>({
   proxy: { running: false, action: null, done: 0, total: 0 },
@@ -372,10 +371,7 @@ async function retry(row: ProviderRow) {
   await single(row, state.action)
 }
 
-const geoBusyKey = ref<string | null>(null)
-const lastFailedGeoKey = ref<string | undefined>(undefined)
-
-// ── GEO databases: file state, mode, source preset, and per-database URLs ──
+// ── GEO file state, mode, source preset and per-database URLs ──
 const geoFiles = shallowRef<GeoFile[]>([])
 const GEO_INTERVALS = [
   { id: '24', get label() { return tr('每天') } },
@@ -406,6 +402,18 @@ const GEO_URL_FIELDS: { key: keyof GeoUrls; label: string }[] = [
   { key: 'asn', label: 'ASN' },
 ]
 const geoOpen = ref(false)
+const geoSheet = ref<HTMLElement | null>(null)
+watch(geoSheet, (sheet, _, onCleanup) => {
+  const body = sheet?.closest('.modal-body')
+  if (!body || typeof ResizeObserver === 'undefined') return
+  // Native IME insets can shrink the sheet after the browser focused the field.
+  const observer = new ResizeObserver(() => {
+    const row = document.activeElement?.closest('.geo-url-row')
+    if (row && body.contains(row)) row.scrollIntoView({ block: 'nearest' })
+  })
+  observer.observe(body)
+  onCleanup(() => observer.disconnect())
+})
 const geoSettings = computed(() => snap.value.settings)
 const geoMissing = computed(() => geoFiles.value.filter((file) => !file.exists).length)
 const geoLatest = computed(() =>
@@ -437,7 +445,9 @@ const geodataModeId = computed(() => {
   const mode = geoSettings.value.geodata_mode
   return mode == null ? '' : mode ? 'dat' : 'db'
 })
-const shownGeoFiles = computed(() => geoFiles.value)
+const shownGeoFiles = computed(() => geoFiles.value.filter(
+  (file): file is GeoFile & { key: GeoKey } => geoKeys.some((key) => key === file.key),
+))
 const rustGeoLoader = computed(() => store.displayedKernel.value.id === 'rust')
 const geodataLoaderId = computed(() => geoSettings.value.geodata_loader ?? '')
 const geodataLoaderHint = computed(() => {
@@ -447,67 +457,62 @@ const geodataLoaderHint = computed(() => {
   return tr('沿用配置；未设置时内核默认低内存模式')
 })
 
-const geoUrlsDraft = reactive<GeoUrls>(defaultGeoUrls())
-const geoUrlFocused = ref(false)
-let lastSyncedGeoUrls = ''
-watch(
-  () => snap.value.settings.geo_urls,
-  (urls) => {
-    const serialized = JSON.stringify(urls)
-    if (serialized === lastSyncedGeoUrls) return
-    lastSyncedGeoUrls = serialized
-    if (!geoUrlFocused.value) {
-      geoUrlsDraft.geoip = urls.geoip
-      geoUrlsDraft.mmdb = urls.mmdb
-      geoUrlsDraft.geosite = urls.geosite
-      geoUrlsDraft.asn = urls.asn
-    }
-  },
-  { immediate: true, deep: true },
-)
+const geoUrlsDraft = reactive<GeoUrls>({ ...geoSettings.value.geo_urls })
+const geoExpanded = ref(false)
+const geoSaving = ref(false)
+const geoSaveError = ref(false)
+const discardGeoOpen = ref(false)
+const resetGeoConfirmOpen = ref(false)
+const geoUrlsDirty = computed(() => geoKeys.some((key) => geoUrlsDraft[key] !== geoSettings.value.geo_urls[key]))
+const geoErrors = computed(() => Object.fromEntries(geoKeys.map((key) => [key, geoUrlError(geoUrlsDraft[key])])))
+const hasCustomGeoUrls = computed(() => geoKeys.some((key) => geoUrlsDraft[key]))
+const geoLocked = computed(() => geoBusy.value || geoSaving.value || store.busy.settings)
+const downloadBlocked = computed(() => geoLocked.value || geoUrlsDirty.value || geoSaveError.value)
 
-const normalizedGeoUrlsDraft = computed<GeoUrls>(() => ({
-  geoip: geoUrlsDraft.geoip.trim(),
-  mmdb: geoUrlsDraft.mmdb.trim(),
-  geosite: geoUrlsDraft.geosite.trim(),
-  asn: geoUrlsDraft.asn.trim(),
-}))
-const geoUrlsDirty = computed(
-  () => JSON.stringify(normalizedGeoUrlsDraft.value) !== JSON.stringify(snap.value.settings.geo_urls),
-)
-const hasCustomGeoUrls = computed(() =>
-  Object.values(normalizedGeoUrlsDraft.value).some((url) => url.length > 0),
-)
+watch(() => geoSettings.value.geo_urls, (urls, previous) => {
+  if (!geoSaveError.value && geoKeys.every((key) => geoUrlsDraft[key] === previous[key])) {
+    Object.assign(geoUrlsDraft, urls)
+  }
+})
 
-function geoUrlPlaceholder(key: keyof GeoUrls): string {
-  const src = geoSettings.value.geo_source || 'github'
-  const preset = GEO_SOURCE_PRESETS[src === 'jsdelivr' || src === 'testingcf' ? src : 'github']
-  return preset[key]
+function cancelGeoUrls() {
+  Object.assign(geoUrlsDraft, geoSettings.value.geo_urls)
+  geoSaveError.value = false
+}
+
+function beforeCloseGeo() {
+  if (geoSaving.value) return false
+  if (!geoUrlsDirty.value && !geoSaveError.value) return true
+  discardGeoOpen.value = true
+  return false
+}
+
+function discardGeoUrls() {
+  cancelGeoUrls()
+  discardGeoOpen.value = false
+  geoOpen.value = false
 }
 
 async function commitGeoUrls() {
-  if (!geoUrlsDirty.value) return
-  const nextUrls = { ...normalizedGeoUrlsDraft.value }
-  lastSyncedGeoUrls = JSON.stringify(nextUrls)
-  geoError.value = null
-  await store.saveSettings({ geo_urls: nextUrls })
-}
-
-const resetGeoConfirmOpen = ref(false)
-
-function requestResetGeoUrls() {
-  resetGeoConfirmOpen.value = true
+  if (geoLocked.value || Object.values(geoErrors.value).some(Boolean)) return
+  if (!geoUrlsDirty.value && !geoSaveError.value) return
+  geoSaving.value = true
+  const urls = { ...geoUrlsDraft }
+  try {
+    const saved = await store.saveSettings({ geo_urls: urls }, { quiet: true })
+    geoSaveError.value = !saved || geoKeys.some((key) => saved.settings.geo_urls[key] !== urls[key])
+    if (!geoSaveError.value) store.toast(tr('GEO 下载地址已保存'), 'success')
+  } catch {
+    geoSaveError.value = true
+  } finally {
+    geoSaving.value = false
+  }
 }
 
 function confirmResetGeoUrls() {
   resetGeoConfirmOpen.value = false
-  const empty = defaultGeoUrls()
-  geoUrlsDraft.geoip = empty.geoip
-  geoUrlsDraft.mmdb = empty.mmdb
-  geoUrlsDraft.geosite = empty.geosite
-  geoUrlsDraft.asn = empty.asn
-  lastSyncedGeoUrls = JSON.stringify(empty)
-  void store.saveSettings({ geo_urls: empty })
+  Object.assign(geoUrlsDraft, defaultGeoUrls())
+  void commitGeoUrls()
 }
 
 let geoLoadVersion = 0
@@ -518,46 +523,87 @@ async function loadGeo() {
     const files = await store.backend.geoFiles()
     if (!disposed && version === geoLoadVersion) geoFiles.value = files
   } catch {
-    if (!disposed && version === geoLoadVersion) geoFiles.value = []
+    // Preserve the last known files on a transient read failure.
   }
 }
 
 function saveGeo(patch: Partial<KernelSettings>) {
-  if (patch.geo_source !== undefined || patch.geo_urls !== undefined) geoError.value = null
-  void store.saveSettings(patch)
+  if (!geoLocked.value) void store.saveSettings(patch)
 }
 
-async function upgradeGeo(key?: string) {
-  if (geoBusy.value) return
+type GeoStatus = { origin: GeoOrigin; state: 'pending' | 'success' | 'failed'; error?: string }
+const geoStatus = reactive<Record<string, GeoStatus>>({})
+const activationFailed = ref(false)
+const failedGeoKeys = computed(() => geoKeys.filter((key) => geoStatus[key]?.state === 'failed'))
+const geoError = computed(() => failedGeoKeys.value.length > 0 && !geoBusy.value)
+const geoReport = computed(() => {
+  const statuses = Object.values(geoStatus)
+  if (!statuses.length) return ''
+  const done = statuses.filter((row) => row.state === 'success').length
+  const failed = failedGeoKeys.value.length
+  if (geoBusy.value) return tr('更新中 · 已完成 {0}/{1}', { 0: done + failed, 1: statuses.length })
+  return tr('成功 {0} 项 · 失败 {1} 项', { 0: done, 1: failed })
+})
+const retrySource = computed(() => failedGeoKeys.value.map((key) => {
+  const origin = geoOrigin(geoSettings.value, key)
+  return `${geoFiles.value.find((file) => file.key === key)?.label ?? key} · ${originLabel(origin)}`
+}).join(' / '))
+
+function geoStatusText(key: string) {
+  const row = geoStatus[key]
+  if (!row) return ''
+  const status = row.state === 'pending' ? tr('更新中') : row.state === 'success' ? tr('更新成功') : geoFailure(row.error ?? '')
+  return `${status} · ${originLabel(row.origin)}`
+}
+
+const geoFocusKey = ref<GeoKey | null>(null)
+
+function geoInitialFocus() {
+  return geoFocusKey.value && geoExpanded.value ? document.getElementById(`geo-url-${geoFocusKey.value}`) : null
+}
+
+async function editFailedGeo() {
+  geoOpen.value = true
+  geoExpanded.value = true
+  geoFocusKey.value = failedGeoKeys.value.find((key) => geoSettings.value.geo_urls[key]) ?? failedGeoKeys.value[0]
+  await nextTick()
+  const input = geoInitialFocus()
+  input?.focus()
+  input?.scrollIntoView?.({ block: 'center' })
+}
+
+async function upgradeGeo(keys: GeoKey[] = geoKeys, jsdelivrOnce = false) {
+  if (downloadBlocked.value || !keys.length) return
+  const version = ++geoLoadVersion
   geoBusy.value = true
-  geoBusyKey.value = key ?? 'all'
-  geoError.value = null
-  try {
-    if (geoUrlsDirty.value) await commitGeoUrls()
-    const updated = await store.backend.upgradeGeo(key)
-    geoError.value = null
-    lastFailedGeoKey.value = undefined
-    if (Array.isArray(updated)) {
-      geoFiles.value = updated
-    } else {
-      await loadGeo()
-    }
-    const label = key ? (shownGeoFiles.value.find((f) => f.key === key)?.label ?? key.toUpperCase()) : 'GEO'
-    store.toast(tr('{0} 数据库已更新', { 0: label }), 'success')
-  } catch (err) {
-    lastFailedGeoKey.value = key
-    geoError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    geoBusy.value = false
-    geoBusyKey.value = null
+  activationFailed.value = false
+  for (const key of keys) {
+    geoStatus[key] = { state: 'pending', origin: jsdelivrOnce ? 'jsdelivr' : geoOrigin(geoSettings.value, key) }
   }
-}
-
-async function switchJsdelivrAndUpgrade() {
-  if (geoBusy.value) return
-  geoError.value = null
-  await store.saveSettings({ geo_source: 'jsdelivr' })
-  await upgradeGeo(lastFailedGeoKey.value)
+  const update = ({ file, error, mirror }: GeoUpdate) => {
+    if (disposed || version !== geoLoadVersion || !geoBusy.value || !keys.includes(file.key as GeoKey)) return
+    geoStatus[file.key] = {
+      origin: mirror ?? geoStatus[file.key].origin,
+      state: error ? 'failed' : 'success',
+      error: error ?? undefined,
+    }
+    geoFiles.value = geoFiles.value.map((old) => old.key === file.key ? file : old)
+  }
+  try {
+    const batch = await store.backend.upgradeGeo(keys, jsdelivrOnce, update)
+    if (disposed) return
+    batch.results.forEach(update)
+    geoFiles.value = batch.files
+    activationFailed.value = batch.activation_failed
+  } catch {
+    // Native or IPC errors may contain a full URL. Keep completed results.
+    await loadGeo()
+  } finally {
+    for (const key of keys) {
+      if (geoStatus[key].state === 'pending') geoStatus[key].state = 'failed'
+    }
+    geoBusy.value = false
+  }
 }
 
 // ── Provider detail sheet ──
@@ -992,14 +1038,14 @@ onMounted(() => {
           :title="tr('GEO 设置')"
           :aria-label="tr('GEO 设置')"
           data-testid="open-geo-settings"
-          @click="geoOpen = true"
+          @click="geoFocusKey = null; geoExpanded = hasCustomGeoUrls; geoOpen = true"
         >
           <Icon name="sliders" :size="16" />
         </button>
         <button
           type="button"
           class="btn ghost sm res-geo-action"
-          :disabled="geoBusy"
+          :disabled="downloadBlocked"
           :aria-busy="geoBusy || undefined"
           :title="tr('下载并更新全部 GEO 数据库')"
           data-testid="upgrade-geo"
@@ -1014,59 +1060,56 @@ onMounted(() => {
         <li v-for="file in shownGeoFiles" :key="file.key" :class="{ missing: !file.exists }" :title="file.file">
           <strong>{{ file.label }}</strong>
           <span class="muted">{{ file.exists ? formatBytes(file.size) : tr('未下载') }}</span>
+          <span v-if="geoStatus[file.key]" :class="{ 'is-failed': geoStatus[file.key].state === 'failed' }">{{ geoStatusText(file.key) }}</span>
         </li>
       </ul>
-      <div v-if="geoError" class="geo-alert" role="alert" data-testid="geo-error">
-        <Icon name="alert" :size="15" />
-        <span class="geo-alert-text small">{{ tr(geoError) }}</span>
-        <div class="geo-alert-actions">
-          <button
-            v-if="geoSettings.geo_source !== 'jsdelivr'"
-            type="button"
-            class="btn primary sm"
-            :disabled="geoBusy"
-            data-testid="geo-switch-jsdelivr"
-            @click="switchJsdelivrAndUpgrade"
-          > {{ tr('切换 jsDelivr 重试') }} </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="geoBusy"
-            data-testid="geo-retry"
-            @click="upgradeGeo(lastFailedGeoKey)"
-          > {{ tr('重试') }} </button>
-        </div>
+      <div v-if="geoReport" class="geo-results small" role="status" :class="{ 'is-failed': geoError }" :data-testid="geoError ? 'geo-error' : 'geo-report'">
+        <strong>{{ geoReport }}</strong>
+        <p v-if="activationFailed">{{ tr('文件已下载，同步或重载失败。请重新连接。') }}</p>
+        <template v-if="geoError">
+          <p>{{ tr('按当前设置重试') }} · {{ retrySource }}</p>
+          <div class="geo-alert-actions">
+            <button type="button" class="btn ghost sm" data-testid="geo-edit" @click="editFailedGeo">{{ tr('编辑地址') }}</button>
+            <button type="button" class="btn ghost sm" :disabled="downloadBlocked" data-testid="geo-switch-jsdelivr" @click="upgradeGeo(failedGeoKeys, true)">{{ tr('仅本次用 jsDelivr 重试') }}</button>
+            <button type="button" class="btn primary sm" :disabled="downloadBlocked" data-testid="geo-retry" @click="upgradeGeo(failedGeoKeys)">{{ tr('重试失败项') }}</button>
+          </div>
+        </template>
       </div>
     </section>
 
-    <Modal :open="geoOpen" :title="tr('GEO 数据库')" :subtitle="tr('GEOIP、GEOSITE 规则使用的地域与域名数据')" detent="medium" @close="geoOpen = false">
-      <div class="geo-sheet" data-testid="geo-settings">
-        <div v-if="geoError" class="geo-alert geo-modal-alert" role="alert" data-testid="geo-modal-error">
-          <Icon name="alert" :size="15" />
-          <span class="geo-alert-text small">{{ tr(geoError) }}</span>
-          <div class="geo-alert-actions">
-            <button
-              v-if="geoSettings.geo_source !== 'jsdelivr'"
-              type="button"
-              class="btn primary sm"
-              :disabled="geoBusy"
-              data-testid="geo-modal-switch-jsdelivr"
-              @click="switchJsdelivrAndUpgrade"
-            > {{ tr('切换 jsDelivr 重试') }} </button>
-            <button
-              type="button"
-              class="btn ghost sm"
-              :disabled="geoBusy"
-              data-testid="geo-modal-retry"
-              @click="upgradeGeo(lastFailedGeoKey)"
-            > {{ tr('重试') }} </button>
-          </div>
+    <Modal
+      :open="geoOpen"
+      :title="tr('GEO 数据库')"
+      :subtitle="tr('GEOIP、GEOSITE 规则使用的地域与域名数据')"
+      wide
+      detent="medium"
+      :before-close="beforeCloseGeo"
+      :initial-focus="geoInitialFocus"
+      @close="geoOpen = false"
+    >
+      <div ref="geoSheet" class="geo-sheet" data-testid="geo-settings">
+        <div v-if="geoReport" class="geo-results small" role="status" :class="{ 'is-failed': geoError }" :data-testid="geoError ? 'geo-modal-error' : 'geo-modal-report'">
+          <strong>{{ geoReport }}</strong>
+          <p v-if="activationFailed">{{ tr('文件已下载，同步或重载失败。请重新连接。') }}</p>
+          <template v-if="geoError">
+            <p>{{ tr('按当前设置重试') }} · {{ retrySource }}</p>
+            <div class="geo-alert-actions">
+              <button type="button" class="btn ghost sm" data-testid="geo-modal-edit" @click="editFailedGeo">{{ tr('编辑地址') }}</button>
+              <button type="button" class="btn ghost sm" :disabled="downloadBlocked" data-testid="geo-modal-switch-jsdelivr" @click="upgradeGeo(failedGeoKeys, true)">{{ tr('仅本次用 jsDelivr 重试') }}</button>
+              <button type="button" class="btn primary sm" :disabled="downloadBlocked" data-testid="geo-modal-retry" @click="upgradeGeo(failedGeoKeys)">{{ tr('重试失败项') }}</button>
+            </div>
+          </template>
         </div>
         <ul class="geo-file-list" data-testid="geo-file-list">
           <li v-for="file in shownGeoFiles" :key="file.key" :class="{ missing: !file.exists }">
             <div class="grow min0">
-              <strong>{{ file.label }}</strong>
-              <span class="muted small mono">{{ file.file }}</span>
+              <div class="geo-file-name">
+                <strong>{{ file.label }}</strong>
+                <span class="muted small mono">{{ file.file }}</span>
+              </div>
+              <p class="small" :class="{ 'is-failed': geoStatus[file.key]?.state === 'failed' }">
+                {{ geoStatusText(file.key) || originLabel(geoOrigin(geoSettings, file.key)) }}
+              </p>
             </div>
             <span class="muted small geo-file-meta">
               {{ file.exists ? `${formatBytes(file.size)} · ${formatRelative(file.modified_ms)}` : tr('尚未下载') }}
@@ -1074,13 +1117,13 @@ onMounted(() => {
             <button
               type="button"
               class="icon-btn sm"
-              :disabled="geoBusy"
-              :title="tr('更新 {0}', { 0: file.label })"
-              :aria-label="tr('更新 {0}', { 0: file.label })"
+              :disabled="downloadBlocked"
+              :title="tr('更新 {0} · {1}', { 0: file.label, 1: originLabel(geoOrigin(geoSettings, file.key)) })"
+              :aria-label="tr('更新 {0} · {1}', { 0: file.label, 1: originLabel(geoOrigin(geoSettings, file.key)) })"
               :data-testid="`upgrade-geo-${file.key}`"
-              @click="upgradeGeo(file.key)"
+              @click="upgradeGeo([file.key])"
             >
-              <span v-if="geoBusy && (geoBusyKey === file.key || geoBusyKey === 'all')" class="spinner xs" aria-hidden="true" />
+              <span v-if="geoStatus[file.key]?.state === 'pending'" class="spinner xs" aria-hidden="true" />
               <Icon v-else name="download" :size="14" />
             </button>
           </li>
@@ -1093,6 +1136,7 @@ onMounted(() => {
               <p class="muted small">{{ tr('内核运行时在后台定期同步') }}</p>
             </div>
             <Toggle
+              :disabled="geoLocked"
               :model-value="geoSettings.geo_auto_update === true"
               :label="tr('GEO 自动更新')"
               data-testid="geo-auto-update"
@@ -1102,6 +1146,7 @@ onMounted(() => {
           <div v-if="geoSettings.geo_auto_update" class="setting-row">
             <div class="grow"><strong>{{ tr('更新频率') }}</strong></div>
             <Segmented
+              :disabled="geoLocked"
               :model-value="geoInterval"
               :options="GEO_INTERVALS"
               size="sm"
@@ -1115,6 +1160,7 @@ onMounted(() => {
               <p class="muted small">{{ geoSettings.geo_source ? tr('下载慢或失败时可换用加速镜像') : tr('沿用配置中的 geox-url') }}</p>
             </div>
             <Segmented
+              :disabled="geoLocked"
               :model-value="geoSettings.geo_source"
               :options="GEO_SOURCES"
               size="sm"
@@ -1129,6 +1175,7 @@ onMounted(() => {
               <p class="muted small">{{ geodataModeId === 'dat' ? tr('使用 GeoIP.dat') : geodataModeId === 'db' ? tr('使用 Country.mmdb') : tr('沿用配置中的 geodata-mode') }}</p>
             </div>
             <Segmented
+              :disabled="geoLocked"
               :model-value="geodataModeId"
               :options="GEODATA_MODES"
               size="sm"
@@ -1144,6 +1191,7 @@ onMounted(() => {
             </div>
             <Segmented
               v-if="!rustGeoLoader"
+              :disabled="geoLocked"
               :model-value="geodataLoaderId"
               :options="GEODATA_LOADERS"
               size="sm"
@@ -1154,50 +1202,66 @@ onMounted(() => {
           </div>
         </div>
 
-        <details class="geo-advanced" data-testid="geo-urls-section" :open="hasCustomGeoUrls || undefined">
-          <summary>
-            <Icon name="chevron-right" :size="14" />
-            <span class="grow">{{ tr('自定义下载地址') }}</span>
-            <span v-if="hasCustomGeoUrls" class="tag accent sm">{{ tr('已自定义') }}</span>
-          </summary>
-          <p class="muted small">{{ tr('留空则使用上方下载源。') }}</p>
-          <div class="geo-url-list">
-            <label v-for="item in GEO_URL_FIELDS" :key="item.key" class="geo-url-row" :for="`geo-url-${item.key}`">
-              <span class="geo-url-label">{{ item.label }}</span>
-              <input
-                :id="`geo-url-${item.key}`"
-                v-model="geoUrlsDraft[item.key]"
-                type="url"
-                class="input sm mono"
-                spellcheck="false"
-                :placeholder="geoUrlPlaceholder(item.key)"
-                :aria-label="tr('{0} 下载地址', { 0: item.label })"
-                :data-testid="`geo-url-${item.key}`"
-                @focus="geoUrlFocused = true"
-                @blur="geoUrlFocused = false; commitGeoUrls()"
-                @keydown.enter="($event.target as HTMLInputElement).blur()"
-              />
-            </label>
+        <section class="geo-advanced" data-testid="geo-urls-section">
+          <button type="button" class="geo-disclosure" :aria-expanded="geoExpanded" aria-controls="geo-url-editor" @click="geoExpanded = !geoExpanded">
+            <Icon name="chevron-right" :size="16" />
+            <strong class="grow">{{ tr('自定义下载地址') }}</strong>
+            <span v-if="geoUrlsDirty" class="tag accent sm">{{ tr('未保存') }}</span>
+            <span v-else-if="hasCustomGeoUrls" class="tag accent sm">{{ tr('已自定义') }}</span>
+          </button>
+          <div v-show="geoExpanded" id="geo-url-editor" class="geo-url-list">
+            <p class="muted small">{{ tr('留空则使用上方下载源。') }} {{ tr('四项地址一起保存。') }}</p>
+            <div v-for="item in GEO_URL_FIELDS" :key="item.key" class="geo-url-row">
+              <label :for="`geo-url-${item.key}`">
+                <strong>{{ item.label }}</strong>
+                <span class="muted small">{{ originLabel(geoUrlsDraft[item.key] ? 'custom' : geoSettings.geo_source) }}</span>
+              </label>
+              <div class="min0">
+                <textarea
+                  :id="`geo-url-${item.key}`"
+                  v-model="geoUrlsDraft[item.key]"
+                  rows="1"
+                  wrap="off"
+                  inputmode="url"
+                  class="input mono"
+                  spellcheck="false"
+                  autocapitalize="off"
+                  autocomplete="off"
+                  :disabled="geoLocked"
+                  :placeholder="tr('留空使用 {0}', { 0: originLabel(geoSettings.geo_source) })"
+                  :aria-label="tr('{0} 下载地址', { 0: item.label })"
+                  :aria-invalid="Boolean(geoErrors[item.key])"
+                  :aria-describedby="geoErrors[item.key] ? `geo-error-${item.key}` : undefined"
+                  :data-testid="`geo-url-${item.key}`"
+                  @keydown.enter.prevent="($event.target as HTMLTextAreaElement).blur()"
+                />
+                <p v-if="geoErrors[item.key]" :id="`geo-error-${item.key}`" class="small is-failed" role="alert">{{ geoErrors[item.key] }}</p>
+              </div>
+            </div>
+            <p v-if="geoSaveError" data-testid="geo-save-error" class="small is-failed" role="alert">{{ tr('GEO 下载地址保存失败，请检查后重试。') }}</p>
+            <button type="button" class="btn ghost sm" :disabled="geoLocked || (!hasCustomGeoUrls && !geoUrlsDirty)" data-testid="reset-geo-urls" @click="resetGeoConfirmOpen = true">
+              {{ tr('恢复默认') }}
+            </button>
           </div>
-          <div v-if="geoUrlsDirty || hasCustomGeoUrls" class="geo-url-actions">
-            <button
-              v-if="hasCustomGeoUrls && !geoUrlsDirty"
-              type="button"
-              class="btn ghost sm"
-              data-testid="reset-geo-urls"
-              @click="requestResetGeoUrls"
-            > {{ tr('恢复默认') }} </button>
-            <button
-              v-if="geoUrlsDirty"
-              type="button"
-              class="btn primary sm"
-              data-testid="save-geo-urls"
-              @mousedown.prevent
-              @click="commitGeoUrls"
-            > {{ tr('保存地址') }} </button>
-          </div>
-        </details>
+        </section>
       </div>
+      <template v-if="geoExpanded || geoUrlsDirty || geoSaveError" #footer>
+        <div class="geo-url-actions">
+          <span v-if="geoUrlsDirty || geoSaveError" class="muted small">{{ tr('保存或取消编辑后可更新') }}</span>
+          <button type="button" class="btn ghost sm" :disabled="geoSaving || (!geoUrlsDirty && !geoSaveError)" data-testid="cancel-geo-urls" @click="cancelGeoUrls">{{ tr('取消') }}</button>
+          <button type="button" class="btn primary sm" data-testid="save-geo-urls" :disabled="geoLocked || (!geoUrlsDirty && !geoSaveError) || Object.values(geoErrors).some(Boolean)" @click="commitGeoUrls">
+            {{ tr('保存地址') }}
+          </button>
+        </div>
+      </template>
+    </Modal>
+
+    <Modal :open="discardGeoOpen" :title="tr('放弃未保存的 GEO 地址？')" @close="discardGeoOpen = false">
+      <p>{{ tr('放弃后将继续使用原来的下载地址。') }}</p>
+      <template #footer>
+        <button type="button" class="btn ghost" data-testid="continue-geo-edit" @click="discardGeoOpen = false">{{ tr('继续编辑') }}</button>
+        <button type="button" class="btn danger" data-testid="discard-geo-urls" @click="discardGeoUrls">{{ tr('放弃修改') }}</button>
+      </template>
     </Modal>
 
     <Modal :open="resetGeoConfirmOpen" :title="tr('恢复默认 GEO 下载地址？')" @close="resetGeoConfirmOpen = false">
@@ -1443,8 +1507,9 @@ onMounted(() => {
   color: var(--text-2);
 }
 
-.geo-modal-alert {
-  margin-bottom: 2px;
+.geo-file-meta {
+  max-width: 40%;
+  text-align: end;
 }
 
 .detail-rules-virtual {

@@ -3111,6 +3111,18 @@ fn save_kernel_settings(app: AppHandle, settings: KernelSettings) -> ProfileSnap
             tun,
             vpn,
         } = session;
+        // Reject values the normalizer would silently strip or truncate.
+        let urls = &settings.geo_urls;
+        if urls.clone().normalized() != *urls || resources::GEO_SPECS.iter().any(|(key, ..)| {
+            let raw = urls.get(key);
+            !raw.is_empty() && !tauri::Url::parse(raw).is_ok_and(|url| url.has_host())
+        }) {
+            let mut snapshot = book.snapshot();
+            if snapshot.settings.geo_urls != *urls {
+                snapshot.input_error = Some("GEO 下载地址保存失败，请检查后重试。".into());
+                return snapshot;
+            }
+        }
         book.save_settings(settings, runtime, proxy, tun, vpn)
     });
     publish_android(&app);
@@ -3846,27 +3858,35 @@ fn geo_files(app: AppHandle) -> Vec<resources::GeoFile> {
 }
 
 #[tauri::command]
-async fn upgrade_geo(app: AppHandle, key: Option<String>) -> Result<Vec<resources::GeoFile>, String> {
-    let home = kernel_home(&app).ok_or_else(|| "GEO 数据目录不可用".to_string())?;
-    let (urls, local_proxy, controller, effective_yaml) = with_profile(&app, |session| {
-        let ProfileSession { book, runtime, .. } = session;
-        book.geo_download_context(runtime)
-    });
-    let target = key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+async fn upgrade_geo(
+    app: AppHandle,
+    keys: Vec<String>,
+    jsdelivr_once: bool,
+    progress: tauri::ipc::Channel<resources::GeoUpdate>,
+) -> Result<resources::GeoBatch, String> {
+    static GEO_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     tauri::async_runtime::spawn_blocking(move || {
-        let files = resources::download_geo_files(
+        // Also prevent overlapping requests across view remounts.
+        let _guard = GEO_UPDATE.try_lock().map_err(|_| "GEO 更新正在进行")?;
+        let home = kernel_home(&app).ok_or("GEO 数据目录不可用")?;
+        let (urls, local_proxy, _, _) = with_profile(&app, |session| {
+            session.book.geo_download_context(&mut session.runtime)
+        });
+        let mut batch = resources::download_geo_files(
             &home,
             &urls,
-            target.as_deref(),
+            &keys,
+            jsdelivr_once,
             local_proxy.as_deref(),
+            |update| { let _ = progress.send(update); },
         )?;
+        if batch.results.iter().all(|item| item.error.is_some()) {
+            return Ok(batch);
+        }
+        // Sync once on partial success too. A sync error must not erase download results.
         #[cfg(target_os = "macos")]
         if ios_vpn::mac_packet_tunnel() {
-            return with_profile(&app, |session| {
+            let activation = with_profile(&app, |session| -> Result<(), String> {
                 // Downloads run without the lock. Re-read the current profile
                 // and OS state before updating the extension's resource tree.
                 session.runtime.refresh_mac_tunnel()?;
@@ -3881,19 +3901,24 @@ async fn upgrade_geo(app: AppHandle, key: Option<String>) -> Result<Vec<resource
                         }).map_err(|error| error.to_string())?;
                         session.runtime.refresh_mac_tunnel()?;
                     }
-                    return Ok(resources::geo_files(session.runtime.packet_geodata_dir().as_deref()));
+                    batch.files = resources::geo_files(session.runtime.packet_geodata_dir().as_deref());
                 }
-                Ok(files)
+                Ok(())
             });
+            batch.activation_failed = activation.is_err();
+            return Ok(batch);
         }
+        let (_, _, controller, effective_yaml) = with_profile(&app, |session| {
+            session.book.geo_download_context(&mut session.runtime)
+        });
         if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
             let rewritten = nodes::rewrite_controller_endpoint(&yaml, &endpoint);
-            let _ = nodes::put_config(&endpoint, &rewritten);
+            batch.activation_failed = nodes::put_config(&endpoint, &rewritten).is_err();
         }
-        Ok(files)
+        Ok(batch)
     })
     .await
-    .map_err(|err| err.to_string())?
+    .map_err(|_| "GEO 下载线程异常终止".to_string())?
 }
 
 #[tauri::command(async)]
