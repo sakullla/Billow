@@ -731,14 +731,93 @@ pub struct DnsImpact {
 }
 
 impl DnsImpact {
+    // Validate the parts that a global override would hide, before accepting a
+    // download. Keep resolver schemes and extension keys opaque to the app.
     fn valid_sections(value: &Value) -> bool {
-        ["dns", "hosts"].iter().all(|name| {
-            mapping_get(value, name).is_none_or(|section| section.is_null() || section.is_mapping())
+        if let Some(hosts) = mapping_get(value, "hosts").filter(|v| !v.is_null()) {
+            let Some(entries) = hosts.as_mapping() else { return false };
+            for (domain, targets) in entries {
+                if !domain.is_string() {
+                    return false;
+                }
+                let targets = targets.as_sequence().map_or(std::slice::from_ref(targets), Vec::as_slice);
+                match targets {
+                    [] => return false,
+                    [single] if single.as_str().is_some_and(|s| !s.trim().is_empty()) => {}
+                    list if list.iter().all(|v| v.as_str().is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_ok())) => {}
+                    _ => return false,
+                }
+            }
+        }
+        let Some(dns) = mapping_get(value, "dns").filter(|v| !v.is_null()) else { return true };
+        let Some(fields) = dns.as_mapping() else { return false };
+        let enabled = dns.get("enable").and_then(Value::as_bool) == Some(true);
+        let empty = |v: &Value| v.is_null() || v.as_sequence().is_some_and(Vec::is_empty);
+        if enabled && (dns.get("respect-rules").and_then(Value::as_bool) == Some(true)
+            || dns.get("proxy-server-nameserver-policy").and_then(Value::as_mapping).is_some_and(|m| !m.is_empty()))
+            && dns.get("proxy-server-nameserver").is_none_or(empty)
+        {
+            return false;
+        }
+        fields.iter().all(|(key, field)| match key.as_str() {
+            None => false,
+            Some("enable" | "ipv6" | "prefer-h3" | "use-hosts" | "use-system-hosts" |
+                "respect-rules" | "fallback-lazy-query" | "direct-nameserver-follow-policy") => field.is_bool(),
+            Some("ipv6-timeout" | "cache-max-size") => field.as_u64().is_some(),
+            Some("fake-ip-ttl") => field.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+            Some("listen-routing-mark") => field.as_i64().is_some_and(|n| (i32::MIN as i64..=u32::MAX as i64).contains(&n)),
+            Some("listen") => field.is_string(),
+            Some("cache-algorithm") => !field.is_mapping() && !field.is_sequence(),
+            Some("enhanced-mode") => field.as_str().is_some_and(|s|
+                matches!(s.to_ascii_lowercase().as_str(), "normal" | "redir-host" | "fake-ip")),
+            Some("fake-ip-filter-mode") => field.as_str().is_some_and(|s|
+                matches!(s.to_ascii_lowercase().as_str(), "blacklist" | "whitelist" | "rule")),
+            Some("fake-ip-range") => field.as_str().is_some_and(|s| Self::valid_prefix(s, Some(true))),
+            Some("fake-ip-range6") => field.as_str().is_some_and(|s| Self::valid_prefix(s, Some(false))),
+            Some("nameserver" | "default-nameserver") => (!enabled || !empty(field)) && Self::valid_servers(field),
+            Some("fallback" | "direct-nameserver" | "proxy-server-nameserver") => Self::valid_servers(field),
+            Some("nameserver-policy" | "proxy-server-nameserver-policy") => field.is_null()
+                || field.as_mapping().is_some_and(|m| m.iter().all(|(key, v)| key.is_string() && Self::valid_servers(v))),
+            Some("fake-ip-filter") => Self::valid_list(field, |_| true),
+            Some("fallback-filter") => field.is_null() || field.as_mapping().is_some_and(|m| {
+                m.iter().all(|(key, v)| match key.as_str() {
+                    None => false,
+                    Some("geoip") => v.is_bool(),
+                    Some("geoip-code") => v.is_string(),
+                    Some("ipcidr") => Self::valid_list(v, |s| Self::valid_prefix(s, None)),
+                    Some("domain" | "geosite") => Self::valid_list(v, |_| true),
+                    _ => true,
+                })
+            }),
+            _ => true,
         })
+    }
+
+    fn valid_list(value: &Value, check: fn(&str) -> bool) -> bool {
+        match value {
+            Value::Null => true,
+            Value::String(text) => check(text),
+            Value::Sequence(items) => items.iter().all(|v| v.as_str().is_some_and(check)),
+            _ => false,
+        }
+    }
+
+    fn valid_servers(value: &Value) -> bool {
+        Self::valid_list(value, |s| !s.trim().is_empty())
+    }
+
+    fn valid_prefix(text: &str, ipv4: Option<bool>) -> bool {
+        let Some((address, width)) = text.split_once('/') else { return false };
+        let Ok(ip) = address.parse::<std::net::IpAddr>() else { return false };
+        ipv4.is_none_or(|v4| v4 == ip.is_ipv4())
+            && width.parse::<u8>().is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 })
     }
 
     fn from_document(value: &Value) -> Self {
         use sha2::{Digest, Sha256};
+        if !Self::valid_sections(value) {
+            return Self { invalid: true, ..Self::default() };
+        }
         let mut impact = Self::default();
         let mut sections = BTreeMap::new();
         for name in ["dns", "hosts"] {
@@ -753,9 +832,11 @@ impl DnsImpact {
             }
             if name == "dns" {
                 impact.dns_fields = entries.len();
-                impact.nameserver_count = mapping_get(section, "nameserver")
-                    .and_then(Value::as_sequence)
-                    .map_or(0, Vec::len);
+                impact.nameserver_count = match mapping_get(section, "nameserver") {
+                    Some(Value::Sequence(items)) => items.len(),
+                    Some(Value::String(_)) => 1,
+                    _ => 0,
+                };
                 impact.policy_entries = mapping_get(section, "nameserver-policy")
                     .and_then(Value::as_mapping)
                     .map_or(0, |map| map.len());
@@ -17898,6 +17979,7 @@ proxy-groups:
         let dir = temp_dir("dns-invalid-refresh");
         let mut book = ProfileBook::open(&dir.0);
         book.set_platform(ClientPlatform::Desktop);
+        book.engine = Engine::Rust;
         let url = "https://example.com/sub";
         let source = |sections: &str| MapSource { items: HashMap::from([(
             url.into(),
@@ -17921,9 +18003,31 @@ proxy-groups:
         };
         assert!(toggle(&mut book, &mut kernel, true).settings.dns_override);
         let calls = kernel.calls;
-        for invalid in ["dns: invalid", "hosts: [invalid]"] {
+        assert!(!book.takeover.tun);
+        for invalid in [
+            "dns: {enable: invalid, nameserver: [1.1.1.1]}",
+            "dns: invalid",
+            "hosts: [invalid]",
+            "dns: {ipv6: [true]}",
+            "dns: {enable: true, nameserver: []}",
+            "dns: {enable: true, default-nameserver: null}",
+            "dns: {enable: true, respect-rules: true}",
+            "dns: {nameserver: {server: 1.1.1.1}}",
+            "dns: {fallback: [true]}",
+            "dns: {fallback-filter: {geoip: invalid}}",
+            "dns: {fallback-filter: {ipcidr: [invalid]}}",
+            "dns: {nameserver-policy: {private.test: {upstream: private}}}",
+            "dns: {proxy-server-nameserver-policy: [invalid]}",
+            "dns: {fake-ip-range: 198.18.0.1/99}",
+            "dns: {fake-ip-ttl: -1}",
+            "dns: {enhanced-mode: unknown}",
+            "hosts: {private.test: {address: 127.0.0.1}}",
+            "hosts: {private.test: []}",
+            "hosts: {private.test: [127.0.0.1, alias.test]}",
+        ] {
             let refreshed = book.refresh_profile("p1", &source(invalid), &mut kernel);
-            assert!(refreshed.profiles[0].failure.is_some());
+            assert_eq!(refreshed.profiles[0].failure, Some(content_error()), "{invalid}");
+            assert!(DnsImpact::from_document(&parse_yaml(invalid).unwrap()).invalid, "{invalid}");
             assert_eq!(refreshed.profiles[0].last_success_ms, last_success);
             assert_eq!(refreshed.config_values.dns_impact, enabled.config_values.dns_impact);
             assert!(refreshed.settings.dns_override);
@@ -17932,6 +18036,30 @@ proxy-groups:
         }
         assert!(!toggle(&mut book, &mut kernel, false).settings.dns_override);
         assert!(book.effective_config().unwrap().contains("local.test"));
+    }
+
+    #[test]
+    fn dns_override_accepts_scalar_list_policy_and_hosts_formats_without_rewriting_them() {
+        for raw in [
+            "dns: null\nhosts: null",
+            "dns: {enable: true}",
+            "dns: {enable: false, nameserver: [], fallback: null}",
+            "dns: {enable: true, nameserver: system, default-nameserver: [1.1.1.1, '::1']}",
+            "dns: {enable: true, nameserver: ['tls://dns.test', 'https://dns.test/query#group'], respect-rules: true, proxy-server-nameserver: 'dhcp://en0'}",
+            "dns: {nameserver-policy: {'+.private.test': system, 'geosite:cn': ['rcode://refused', 'tcp://1.1.1.1']}}",
+            "dns: {fallback-filter: {geoip: false, geoip-code: CN, domain: '+.test', ipcidr: ['::1/128', '198.18.0.0/16']}}",
+            "dns: {enhanced-mode: fake-ip, fake-ip-range: 198.18.0.1/16, fake-ip-range6: 'fc00::/18', fake-ip-filter: ['+.test'], fake-ip-filter-mode: rule}",
+            "dns: {listen: ':1053', listen-routing-mark: -1, cache-algorithm: false, custom-field: {unknown: [1, 2]}}",
+            "hosts: {alias.test: canonical.test, local.test: lan, '+.multi.test': [127.0.0.1, '::1']}",
+        ] {
+            let (content, _) = parse_subscription_content(raw.to_string()).unwrap();
+            assert_eq!(content, raw);
+            let impact = DnsImpact::from_document(&parse_yaml(raw).unwrap());
+            assert!(!impact.invalid, "{raw}");
+            if raw.contains("nameserver: system") {
+                assert_eq!(impact.nameserver_count, 1);
+            }
+        }
     }
 
     #[test]
