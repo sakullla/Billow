@@ -5696,8 +5696,11 @@ impl ProfileBook {
             }
         };
         if self.settings.dns_override && !self.can_restore_dns(&prepared.value, kernel) {
-            self.fail_activation(index, content_error());
-            return self.publish(kernel);
+            // Only the candidate was rejected. The active listener and its
+            // takeover are still live, so do not schedule a platform release.
+            self.profiles[index].failure = Some(content_error());
+            self.persist();
+            return self.snapshot();
         }
         let overlaid = match custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes) {
             Ok(result) => result,
@@ -18065,6 +18068,58 @@ proxy-groups:
             assert_eq!(saved.settings.close_connections_on_switch, None);
             assert!(!kernel.current.is_empty() && !kernel.current.contains("local.test"));
             assert_eq!(vpn.establish_calls, establishes);
+        }
+    }
+
+    #[test]
+    fn dns_override_rejected_switch_keeps_the_active_session_and_takeover() {
+        for (platform, use_tun) in [
+            (ClientPlatform::Desktop, false),
+            (ClientPlatform::Desktop, true),
+            (ClientPlatform::Android, false),
+        ] {
+            let dir = temp_dir("dns-switch-rejected");
+            let mut book = ProfileBook::open(&dir.0);
+            book.set_platform(platform);
+            book.engine = Engine::Rust;
+            book.settings.dns_override = true;
+            book.settings.auto_connect = true;
+            book.add_local("a.yaml", &config(7890));
+            book.add_local("b.yaml", "mixed-port: 7891\ndns: {enable: true, listen: ':1053'}\n");
+            let mut kernel = RestartKernel::default();
+            let mut proxy = MemoryProxy::default();
+            let mut tun = MemoryTun::default();
+            let mut vpn = MemoryVpn { grant: true, ..MemoryVpn::default() };
+            book.enable("p1", &RejectSource, &mut kernel);
+            let before = if use_tun {
+                book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn)
+            } else {
+                book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn)
+            };
+            assert!(before.connected && (before.system_proxy || before.tun || before.vpn));
+            let launches = kernel.launches.len();
+            let endpoint = proxy.http.clone();
+            let runtime = book.effective_config().unwrap();
+
+            book.enable("p2", &RejectSource, &mut kernel);
+            assert!(book.pending_release.is_none());
+            // Follow activate_profile through the deferred cleanup steps.
+            book.apply_release(&mut proxy, &mut tun, &mut vpn);
+            book.rearm_kill_switch_if_due(&mut tun);
+            book.reconcile_system_proxy(&mut proxy);
+            let after = book.snapshot();
+            assert_eq!(after.active_id.as_deref(), Some("p1"));
+            assert_eq!(current_ids(&after), ["p1"]);
+            assert!(after.connected && after.kernel_running && kernel.alive);
+            assert_eq!(after.failure, before.failure);
+            assert!(after.profiles[0].failure.is_none());
+            assert_eq!(after.profiles[1].failure, Some(content_error()));
+            assert_eq!(after.settings, before.settings);
+            assert_eq!(after.tun_wanted, before.tun_wanted);
+            assert_eq!((after.system_proxy, after.tun, after.vpn), (before.system_proxy, before.tun, before.vpn));
+            assert_eq!((proxy.http, tun.enabled, vpn.open), (endpoint, before.tun, before.vpn));
+            assert_eq!(kernel.launches.len(), launches);
+            assert_eq!(book.effective_config().unwrap(), runtime);
         }
     }
 
