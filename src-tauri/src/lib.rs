@@ -3205,11 +3205,65 @@ fn dns_query(app: AppHandle, name: String, qtype: String) -> diagnostics::DnsQue
     diagnostics::dns_query(endpoint.as_ref(), &name, &qtype, std::time::Duration::from_secs(8))
 }
 
-/// Queries the exit IP through the local mixed port (R40). It only runs when the
-/// user asks for it: disconnected Billow rejects without sending a request, and
-/// the network call runs without the session lock.
-#[tauri::command(async)]
-fn exit_ip(app: AppHandle) -> Result<diagnostics::ExitIp, String> {
+/// Only explicit troubleshooting requests register a cancellation token. Automatic
+/// lookups and leak tests have separate lifetimes.
+#[derive(Default)]
+struct ExitIpRuns {
+    running: std::collections::BTreeMap<u64, std::sync::Arc<AtomicBool>>,
+    cancelled: std::collections::VecDeque<u64>,
+}
+
+impl ExitIpRuns {
+    fn cancel(&mut self, id: u64) {
+        if let Some(flag) = self.running.get(&id) {
+            flag.store(true, Ordering::SeqCst);
+        } else {
+            // Async IPC can deliver cancellation before registration, or after completion.
+            // Retain a bounded list of unmatched cancellations, never a network request.
+            if self.cancelled.len() == 128 {
+                self.cancelled.pop_front();
+            }
+            self.cancelled.push_back(id);
+        }
+    }
+
+    fn begin(&mut self, id: u64) -> Option<std::sync::Arc<AtomicBool>> {
+        if self.cancelled.contains(&id) || self.running.contains_key(&id) {
+            return None;
+        }
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        self.running.insert(id, flag.clone());
+        Some(flag)
+    }
+}
+
+static EXIT_IP_RUNS: std::sync::LazyLock<Mutex<ExitIpRuns>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+#[tauri::command]
+async fn exit_ip(
+    app: AppHandle,
+    run_id: Option<u64>,
+    cancel_run_id: Option<u64>,
+) -> Result<Option<diagnostics::ExitIp>, String> {
+    let runs = || EXIT_IP_RUNS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(id) = cancel_run_id {
+        runs().cancel(id);
+        return Ok(None);
+    }
+    let token = run_id.and_then(|id| runs().begin(id));
+    if run_id.is_some() && token.is_none() {
+        return Ok(None);
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || exit_ip_inner(app, token.as_deref())).await;
+    if let Some(id) = run_id {
+        runs().running.remove(&id);
+    }
+    result.map_err(|err| err.to_string())?
+}
+
+/// Queries the local mixed port without holding the session lock during network I/O.
+fn exit_ip_inner(app: AppHandle, cancel: Option<&AtomicBool>) -> Result<Option<diagnostics::ExitIp>, String> {
     let Some(port) = with_profile(&app, |session| session.book.connected_mixed_port()) else {
         return Err(i18n::tr(i18n::Key::ExitIpNotConnected).to_string());
     };
@@ -3219,7 +3273,10 @@ fn exit_ip(app: AppHandle) -> Result<diagnostics::ExitIp, String> {
         let enabled = lock(&store.state).exit_ip_details;
         enabled
     };
-    query_exit_ip_with_details(&proxy, details)
+    match cancel {
+        Some(flag) => diagnostics::cancellable_exit_ip(&proxy, details, flag),
+        None => query_exit_ip_with_details(&proxy, details).map(Some),
+    }
 }
 
 /// The basic lookup, plus the purity details for that exact address through the same proxy
@@ -3232,30 +3289,6 @@ fn query_exit_ip_with_details(proxy: &str, details: bool) -> Result<diagnostics:
         diagnostics::apply_exit_ip_details(&mut exit, extra);
     }
     Ok(exit)
-}
-
-/// Same as [`query_exit_ip_with_details`], checking `cancel` before and between
-/// requests so cancelling a leak test stops exit-IP lookup as early as possible.
-fn query_exit_ip_with_details_cancelable(
-    proxy: &str,
-    details: bool,
-    cancel: &AtomicBool,
-) -> Option<diagnostics::ExitIp> {
-    if cancel.load(Ordering::SeqCst) {
-        return None;
-    }
-    let mut exit = diagnostics::query_exit_ip(proxy, std::time::Duration::from_secs(8)).ok()?;
-    if cancel.load(Ordering::SeqCst) {
-        return None;
-    }
-    if details {
-        let extra = diagnostics::query_exit_ip_details(proxy, std::time::Duration::from_millis(2500), &exit.ip);
-        diagnostics::apply_exit_ip_details(&mut exit, extra);
-    }
-    if cancel.load(Ordering::SeqCst) {
-        return None;
-    }
-    Some(exit)
 }
 
 // ---------------------------------------------------------------------------
@@ -3492,7 +3525,7 @@ async fn leak_test(
             webrtc_candidates,
             run_id,
             &cancel,
-            |proxy, cancel| query_exit_ip_with_details_cancelable(proxy, true, cancel),
+            |proxy, cancel| diagnostics::cancellable_exit_ip(proxy, true, cancel).ok().flatten(),
             probe::leak_test_streaming_default,
             |event| {
                 let _ = app.emit("leak-test-item", event);
@@ -8995,6 +9028,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_ip_cancellation_handles_early_and_in_flight_requests_independently() {
+        let mut runs = ExitIpRuns::default();
+        let first = runs.begin(12).unwrap();
+        runs.cancel(13);
+        assert!(runs.begin(13).is_none());
+        assert!(!first.load(Ordering::SeqCst));
+        let next = runs.begin(14).unwrap();
+        runs.cancel(12);
+        assert!(first.load(Ordering::SeqCst));
+        assert!(!next.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn profile_poll_skips_unchanged_node_rows_and_sends_live_changes() {

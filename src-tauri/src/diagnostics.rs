@@ -2168,7 +2168,7 @@ fn has_details(details: &ExitIpDetails) -> bool {
 /// proxycheck.io first, ipapi.is as the fallback. Any failure (timeout, rate
 /// limit, bad body) returns empty details and never turns the lookup into an error.
 pub fn query_exit_ip_details(proxy: &str, timeout: Duration, ip: &str) -> ExitIpDetails {
-    query_exit_ip_details_from(proxy, timeout, ip, PROXYCHECK_URL, IPAPI_IS_URL)
+    query_exit_ip_details_from(proxy, timeout, ip, PROXYCHECK_URL, IPAPI_IS_URL, None)
 }
 
 pub fn query_exit_ip_details_from(
@@ -2177,14 +2177,18 @@ pub fn query_exit_ip_details_from(
     ip: &str,
     proxycheck: &str,
     ipapi: &str,
+    cancel: Option<&AtomicBool>,
 ) -> ExitIpDetails {
     let Ok(address) = ip.trim().parse::<std::net::IpAddr>() else {
         return ExitIpDetails::default();
     };
-    let Ok(agent) = exit_ip_agent(proxy, timeout) else {
+    let Ok(agent) = exit_ip_agent(proxy, timeout, cancel.is_some()) else {
         return ExitIpDetails::default();
     };
     let fetch = |url: String| -> Option<String> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return None;
+        }
         let response = agent.get(&url).set("User-Agent", "Billow").call().ok()?;
         let mut body = String::new();
         response.into_reader().take(64 * 1024).read_to_string(&mut body).ok()?;
@@ -2237,7 +2241,7 @@ pub fn exit_ip_from_body(service: &str, body: &str, time_ms: u64) -> Result<Exit
     Ok(ExitIp { ip, region, isp, service: service.to_string(), time_ms, ..Default::default() })
 }
 
-fn exit_ip_agent(proxy: &str, timeout: Duration) -> Result<ureq::Agent, String> {
+fn exit_ip_agent(proxy: &str, timeout: Duration, cancellable: bool) -> Result<ureq::Agent, String> {
     let proxy = ureq::Proxy::new(proxy).map_err(|err| {
         crate::i18n::tr_args(
             crate::i18n::Key::ExitIpRequestFailed,
@@ -2247,7 +2251,8 @@ fn exit_ip_agent(proxy: &str, timeout: Duration) -> Result<ureq::Agent, String> 
     Ok(ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(1500).min(timeout))
         .timeout(timeout)
-        .redirects(2)
+        // Automatic redirects would bypass the cancellation check before a new request.
+        .redirects(if cancellable { 0 } else { 2 })
         .try_proxy_from_env(false)
         .proxy(proxy)
         .build())
@@ -2268,17 +2273,21 @@ fn exit_ip_transport_error(transport: &ureq::Transport) -> String {
 /// answers. Every failure is reported as UI text; the caller keeps the previous
 /// result (R40).
 pub fn query_exit_ip(proxy: &str, timeout: Duration) -> Result<ExitIp, String> {
-    query_exit_ip_via(proxy, timeout, &EXIT_IP_SOURCES)
+    query_exit_ip_via(proxy, timeout, &EXIT_IP_SOURCES, None)
 }
 
 pub fn query_exit_ip_via(
     proxy: &str,
     timeout: Duration,
     sources: &[ExitIpSource],
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExitIp, String> {
-    let agent = exit_ip_agent(proxy, timeout)?;
+    let agent = exit_ip_agent(proxy, timeout, cancel.is_some())?;
     let mut last = crate::i18n::tr(crate::i18n::Key::ExitIpBadResponse).to_string();
     for source in sources {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            break;
+        }
         match agent.get(source.url).set("User-Agent", "Billow").call() {
             Ok(response) => {
                 let mut body = String::new();
@@ -2301,6 +2310,36 @@ pub fn query_exit_ip_via(
         }
     }
     Err(last)
+}
+
+/// Blocking reads may finish after cancellation. Neither a fallback nor an optional
+/// detail lookup may start afterwards, and a late response is never published.
+pub fn cancellable_exit_ip(
+    proxy: &str,
+    details: bool,
+    cancel: &AtomicBool,
+) -> Result<Option<ExitIp>, String> {
+    cancellable_exit_ip_via(proxy, details, cancel, &EXIT_IP_SOURCES)
+}
+
+fn cancellable_exit_ip_via(
+    proxy: &str,
+    details: bool,
+    cancel: &AtomicBool,
+    sources: &[ExitIpSource],
+) -> Result<Option<ExitIp>, String> {
+    let result = query_exit_ip_via(proxy, Duration::from_secs(8), sources, Some(cancel));
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let mut exit = result?;
+    if details {
+        let extra = query_exit_ip_details_from(
+            proxy, Duration::from_millis(2500), &exit.ip, PROXYCHECK_URL, IPAPI_IS_URL, Some(cancel),
+        );
+        apply_exit_ip_details(&mut exit, extra);
+    }
+    Ok((!cancel.load(Ordering::SeqCst)).then_some(exit))
 }
 
 /// Resolves `name` through the kernel's live DNS config with `GET /dns/query`.
@@ -3749,6 +3788,7 @@ mod tests {
             "203.0.113.42",
             "http://proxycheck.invalid/v2/",
             "http://api.ipapi.is.invalid/",
+            None,
         );
         assert_eq!(details.ip_type.as_deref(), Some("datacenter"));
         assert_eq!(details.country_code.as_deref(), Some("JP"));
@@ -3758,6 +3798,7 @@ mod tests {
             "203.0.113.42",
             "http://proxycheck.invalid/v2/",
             "http://api.ipapi.is.invalid/",
+            None,
         );
         assert_eq!(limited, ExitIpDetails::default());
         let lines = handle.join().unwrap();
@@ -3810,6 +3851,77 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_exit_ip_lookup_still_follows_redirects_through_the_proxy() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let sources = [ExitIpSource { name: "first", url: "http://first.invalid/" }];
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| query_exit_ip_via(&proxy, Duration::from_secs(2), &sources, None));
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_proxy_request(&mut stream).contains("first.invalid"));
+            stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://second.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            drop(stream);
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut redirected = loop {
+                if let Ok((stream, _)) = listener.accept() {
+                    break stream;
+                }
+                assert!(!lookup.is_finished() && Instant::now() < deadline, "redirect was not followed");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            redirected.set_nonblocking(false).unwrap();
+            assert!(read_proxy_request(&mut redirected).contains("second.invalid"));
+            reply(&mut redirected, "200 OK", r#"{"ip":"192.0.2.1"}"#);
+            assert_eq!(lookup.join().unwrap().unwrap().ip, "192.0.2.1");
+        });
+    }
+
+    #[test]
+    fn cancelled_exit_ip_stops_before_the_next_source_or_details_request() {
+        let sources = [
+            ExitIpSource { name: "first", url: "http://first.invalid/" },
+            ExitIpSource { name: "fallback", url: "http://fallback.invalid/" },
+        ];
+        for (status, body) in [("503 Unavailable", ""), ("200 OK", r#"{"ip":"192.0.2.1"}"#)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let lookup = scope.spawn(|| cancellable_exit_ip_via(&proxy, true, &cancel, &sources));
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(read_proxy_request(&mut stream).contains("first.invalid"));
+                cancel.store(true, Ordering::SeqCst);
+                reply(&mut stream, status, body);
+                assert_eq!(lookup.join().unwrap().unwrap(), None);
+                listener.set_nonblocking(true).unwrap();
+                assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            });
+        }
+    }
+
+    #[test]
+    fn cancelled_exit_ip_details_skip_the_secondary_provider() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| query_exit_ip_details_from(
+                &proxy, Duration::from_secs(2), "192.0.2.1",
+                "http://first.invalid/", "http://fallback.invalid/", Some(&cancel),
+            ));
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_proxy_request(&mut stream).contains("first.invalid"));
+            cancel.store(true, Ordering::SeqCst);
+            reply(&mut stream, "429 Too Many Requests", "");
+            assert_eq!(lookup.join().unwrap(), ExitIpDetails::default());
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        });
+    }
+
+    #[test]
     fn exit_ip_falls_back_to_the_second_service_and_reports_timeouts() {
         use std::net::{Shutdown, TcpListener};
         use std::time::Duration;
@@ -3839,6 +3951,7 @@ mod tests {
             &format!("http://127.0.0.1:{port}"),
             Duration::from_secs(2),
             &sources,
+            None,
         )
         .unwrap();
         let seen = handle.join().unwrap();
@@ -3865,6 +3978,7 @@ mod tests {
             &format!("http://127.0.0.1:{slow_port}"),
             Duration::from_millis(120),
             &sources,
+            None,
         )
         .unwrap_err();
         slow_handle.join().unwrap();

@@ -865,7 +865,7 @@ function openEdit(profile: ProfileItem, focusAge = false) {
   ageFocus.value = focusAge
   advancedOpen.value = focusAge || Boolean(profile.user_agent)
   sessionAgeSecretSaved.value = false
-  initialNeedsAgeRefresh.value = ageFailure(profile) || !profile.last_success_ms
+  initialNeedsAgeRefresh.value = ageFailure(profile) || !(profile.has_content ?? !!profile.last_success_ms)
 }
 
 function closeEdit() {

@@ -1,5 +1,6 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createBackend } from '../lib/backend'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
 import type { ServiceProbeResult } from '../lib/types'
@@ -32,9 +33,61 @@ afterEach(() => {
   cleanups.splice(0).reverse().forEach((cleanup) => cleanup())
   document.body.innerHTML = ''
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe('guided connection checks', () => {
+  it('sends cancellation for the exact exit lookup and keeps ordinary lookups untracked', async () => {
+    let resolve!: (answer: unknown) => void
+    const invoke = vi.fn().mockReturnValueOnce(new Promise((done) => { resolve = done }))
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ ip: '192.0.2.55', service: 'sample' })
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+    const backend = createBackend()
+    const controller = new AbortController()
+    const pending = backend.exitIp(controller.signal)
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce())
+    expect(invoke.mock.calls[0]![0]).toBe('exit_ip')
+    const runId = invoke.mock.calls[0]![1].runId
+    expect(runId).toEqual(expect.any(Number))
+    controller.abort()
+    await vi.waitFor(() => expect(invoke.mock.calls[1]?.[1]).toEqual({ cancelRunId: runId }))
+    resolve(null)
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect((await backend.exitIp()).ip).toBe('192.0.2.55')
+    expect(invoke.mock.calls[2]?.[1]).toEqual({})
+  })
+
+  it('uses the iOS app platform for both the available action and VPN evidence', async () => {
+    const { store, backend, mountTools } = setup()
+    store.app.value = { ...await backend.appInfo(), platform: 'ios' }
+    store.snapshot.value = { ...store.snapshot.value, platform: 'desktop', system_proxy: false }
+    mountTools()
+    await click('tool-troubleshoot')
+    const panel = body().get('[data-testid="troubleshooting"]')
+    expect(panel.text()).toContain('VPN 已连接')
+    expect(panel.text()).not.toContain('系统代理和 TUN')
+    expect(panel.find('[data-testid="trouble-tun"]').exists()).toBe(false)
+  })
+
+  it('propagates cancellation to the exit-IP lookup and ignores a late result', async () => {
+    const { backend, mountTools } = setup()
+    let resolve!: (value: Awaited<ReturnType<typeof backend.exitIp>>) => void
+    const lookup = vi.spyOn(backend, 'exitIp').mockReturnValue(new Promise((done) => { resolve = done }))
+    mountTools()
+    await click('tool-troubleshoot')
+    await click('trouble-step')
+    await click('trouble-exit')
+    const signal = lookup.mock.calls[0]![0]!
+    expect(signal.aborted).toBe(false)
+    await click('trouble-cancel')
+    expect(signal.aborted).toBe(true)
+    resolve({ ip: '192.0.2.25', region: '', isp: '', service: '', time_ms: 0 })
+    await flushPromises()
+    expect(body().text()).toContain('已取消')
+    expect(body().text()).not.toContain('192.0.2.25')
+  })
+
   it('does not probe on open, identifies hidden records and clears the search for Connections', async () => {
     const { store, backend, mountTools } = setup()
     const dns = vi.spyOn(backend, 'dnsQuery')

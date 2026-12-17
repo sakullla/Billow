@@ -27,6 +27,7 @@ export interface ProfileItem {
   user_agent: string
   current: boolean
   failure: string | null
+  refresh_failure?: string | null
   override_text: string
   override_ids?: string[]
   override_error: string | null
@@ -34,6 +35,8 @@ export interface ProfileItem {
   total: number | null
   expire: number | null
   last_success_ms: number | null
+  /** Saved content can predate the available download history, for example after a restore. */
+  has_content?: boolean
   interval_hours: number
   updated_ms: number | null
   proxy_count: number
@@ -2721,6 +2724,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
         user_agent: str(profile.user_agent).trim(),
         current: Boolean(profile.current),
         failure: optStr(profile.failure),
+        refresh_failure: optStr(profile.refresh_failure),
         override_text: str(profile.override_text),
         override_ids: strings(profile.override_ids).filter((item) => item.trim().length > 0),
         override_error: optStr(profile.override_error),
@@ -2728,6 +2732,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
         total: num(profile.total) || null,
         expire: num(profile.expire) || null,
         last_success_ms: num(profile.last_success_ms) || null,
+        has_content: typeof profile.has_content === 'boolean' ? profile.has_content : undefined,
         interval_hours: num(profile.interval_hours) ?? 0,
         updated_ms: num(profile.updated_ms) || null,
         proxy_count: num(profile.proxy_count) ?? 0,

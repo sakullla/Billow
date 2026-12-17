@@ -20,9 +20,9 @@ function connectionEvidence(snap: Snapshot, filtered: boolean) {
   return tr('内核报告 {0} 个活动连接。请重现问题并核对目标请求', { 0: snap.connection_total })
 }
 
-function takeoverEvidence(snap: Snapshot) {
+function takeoverEvidence(snap: Snapshot, isIos: boolean) {
   if (snap.packet_session_state === 'unknown') return tr('无法判断，系统仍在确认 VPN 状态')
-  if (snap.packet_tunnel || snap.platform === 'ios') {
+  if (snap.packet_tunnel || isIos) {
     return snap.packet_session_state === 'connected' || (snap.packet_session_state == null && snap.connected)
       ? tr('VPN 已连接') : tr('VPN 未开启')
   }
@@ -78,10 +78,10 @@ function resultLabel(result: CheckResult | undefined, success: string, failure: 
 }
 
 /** Only fixed labels and a count may reach the clipboard. Keep all request details outside this object. */
-export function troubleshootingEvidence(snap: Snapshot, filtered: boolean, findings: Findings) {
+export function troubleshootingEvidence(snap: Snapshot, filtered: boolean, findings: Findings, isIos = snap.platform === 'ios') {
   return {
     kernel: snap.packet_session_state === 'unknown' ? tr('无法判断') : snap.kernel_running ? tr('内核运行中') : tr('内核未运行'),
-    takeover: takeoverEvidence(snap),
+    takeover: takeoverEvidence(snap, isIos),
     records: connectionEvidence(snap, filtered),
     rules: ruleEvidence(snap, filtered),
     dns: resultLabel(findings.dns, tr('DNS 返回了 A 记录'), tr('DNS 查询失败，请核对域名和 DNS 设置')),

@@ -129,6 +129,8 @@ struct Profile {
     override_ids: Vec<String>,
     override_error: Option<String>,
     failure: Option<String>,
+    /// A cached activation can succeed without resolving the previous refresh error.
+    refresh_failure: Option<String>,
     last_success_ms: Option<u64>,
     usage: Option<Usage>,
     selected: BTreeMap<String, String>,
@@ -1111,6 +1113,7 @@ pub struct ProfileView {
     pub user_agent: String,
     pub current: bool,
     pub failure: Option<String>,
+    pub refresh_failure: Option<String>,
     pub override_text: String,
     pub override_ids: Vec<String>,
     pub override_error: Option<String>,
@@ -1118,6 +1121,7 @@ pub struct ProfileView {
     pub total: Option<u64>,
     pub expire: Option<u64>,
     pub last_success_ms: Option<u64>,
+    pub has_content: bool,
     pub interval_hours: u32,
     pub updated_ms: Option<u64>,
     pub proxy_count: usize,
@@ -3698,6 +3702,8 @@ struct DiskProfile<'a> {
     override_error: Option<String>,
     #[serde(default)]
     failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_failure: Option<String>,
     #[serde(default)]
     last_success_ms: Option<u64>,
     #[serde(default)]
@@ -4057,6 +4063,7 @@ impl ProfileBook {
                 user_agent: profile.user_agent.clone(),
                 current: self.active_id.as_deref() == Some(profile.id.as_str()),
                 failure: profile.failure.clone(),
+                refresh_failure: profile.refresh_failure.clone(),
                 override_text: profile.override_text.clone(),
                 override_ids: profile.override_ids.clone(),
                 override_error: profile.override_error.clone(),
@@ -4064,6 +4071,7 @@ impl ProfileBook {
                 total: profile.usage.as_ref().and_then(|usage| usage.total),
                 expire: profile.usage.as_ref().and_then(|usage| usage.expire),
                 last_success_ms: profile.last_success_ms,
+                has_content: !profile.content.trim().is_empty(),
                 interval_hours: profile.interval_hours,
                 updated_ms: profile.updated_ms,
                 proxy_count: profile.proxy_count,
@@ -5656,11 +5664,14 @@ impl ProfileBook {
             && (refresh || self.profiles[index].content.trim().is_empty());
         let fetched = if needs_fetch {
             self.profiles[index].refresh_revision += 1;
+            self.profiles[index].updated_ms = Some(now_ms());
+            self.profiles[index].refresh_failure = None;
             match source.fetch_with_user_agent(&self.profiles[index].source, self.subscription_user_agent(index))
                 .and_then(|fetched| fetched.into_profile(&self.profiles[index].age_key))
             {
                 Ok(profile) => Some(profile),
                 Err(message) => {
+                    self.profiles[index].refresh_failure = Some(message.clone());
                     self.fail_activation(index, message);
                     return self.publish(kernel);
                 }
@@ -5789,6 +5800,10 @@ impl ProfileBook {
         }
         {
             let profile = &mut self.profiles[index];
+            // Running a cached subscription (including a restored backup) is not a download.
+            if profile.kind == ProfileKind::Local || fetched.is_some() {
+                profile.last_success_ms = Some(now);
+            }
             if let Some(fetched) = fetched {
                 profile.node_metadata.take();
                 profile.content = fetched.content;
@@ -5802,7 +5817,6 @@ impl ProfileBook {
             }
             profile.override_error = None;
             profile.failure = None;
-            profile.last_success_ms = Some(now);
             self.active_id = Some(profile.id.clone());
         }
         self.mixed_port = settled_port.or(prepared.mixed_port);
@@ -6363,6 +6377,7 @@ impl ProfileBook {
             override_ids: Vec::new(),
             override_error: None,
             failure: None,
+            refresh_failure: None,
             last_success_ms: None,
             usage: None,
             selected: BTreeMap::new(),
@@ -6415,7 +6430,11 @@ impl ProfileBook {
                     override_ids: profile.override_ids,
                     override_error: profile.override_error,
                     failure: profile.failure,
-                    last_success_ms: profile.last_success_ms,
+                    refresh_failure: profile.refresh_failure,
+                    // Older clients stamped a cached activation as a successful download.
+                    last_success_ms: profile.last_success_ms.filter(|time| {
+                        profile.kind == ProfileKind::Local || Some(*time) <= profile.updated_ms
+                    }),
                     usage,
                     proxy_count,
                     refresh_revision: 0,
@@ -6609,6 +6628,7 @@ impl ProfileBook {
                     override_ids: profile.override_ids.clone(),
                     override_error: profile.override_error.clone(),
                     failure: profile.failure.clone(),
+                    refresh_failure: profile.refresh_failure.clone(),
                     last_success_ms: profile.last_success_ms,
                     used: profile.usage.as_ref().and_then(|usage| usage.used),
                     total: profile.usage.as_ref().and_then(|usage| usage.total),
@@ -6827,6 +6847,7 @@ impl ProfileBook {
                     override_ids: entry.override_ids,
                     override_error: None,
                     failure: None,
+                    refresh_failure: None,
                     last_success_ms: None,
                     usage: None,
                     selected: entry.selected,
@@ -8894,6 +8915,7 @@ impl ProfileBook {
         profile.proxy_count = proxy_count;
         profile.updated_ms = Some(now_ms());
         profile.failure = None;
+        profile.refresh_failure = None;
         self.input_error = None;
         let active = self.active_id.as_deref() == Some(id);
         self.persist();
@@ -8955,6 +8977,7 @@ impl ProfileBook {
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err(message) => {
+                profile.refresh_failure = Some(message.clone());
                 profile.failure = Some(message);
                 self.persist();
                 return false;
@@ -8964,6 +8987,7 @@ impl ProfileBook {
             && !self.can_restore_profile_dns(&self.profiles[index], &fetched.content, kernel)
         {
             self.profiles[index].failure = Some(content_error());
+            self.profiles[index].refresh_failure = self.profiles[index].failure.clone();
             self.persist();
             return false;
         }
@@ -8998,6 +9022,7 @@ impl ProfileBook {
                     self.disabled_rules = disabled;
                     self.notice = Some(message.clone());
                     self.recompute_effective();
+                    self.profiles[index].refresh_failure = Some(message.clone());
                     if kernel.running() {
                         self.profiles[index].failure = Some(message);
                         self.persist();
@@ -9015,6 +9040,7 @@ impl ProfileBook {
         profile.proxy_count = fetched.proxy_count;
         profile.last_success_ms = Some(now);
         profile.failure = None;
+        profile.refresh_failure = None;
         if live && profile.auto_test {
             self.auto_test_pending.insert(request.id.clone());
         }
@@ -11864,6 +11890,7 @@ impl ProfileBook {
                     profile.proxy_count = proxy_count;
                     profile.override_error = None;
                     profile.failure = None;
+                    profile.refresh_failure = None;
                     profile.updated_ms = Some(now_ms());
                     profile.node_metadata.take();
                     book.visual_rules
@@ -15072,6 +15099,9 @@ rules:\n  - MATCH,pick\n",
         let first = book.enable("p2", &online, &mut kernel);
         assert_eq!(first.active_id.as_deref(), Some("p2"));
         let updated_ms = first.profiles.iter().find(|p| p.id == "p2").unwrap().updated_ms;
+        assert_eq!(first.profiles[1].last_success_ms, updated_ms);
+        assert!(first.profiles[1].has_content);
+        book.profiles[1].last_success_ms = Some(123);
         book.enable("p1", &RejectSource, &mut kernel);
 
         // Offline switch back: the cached copy runs, nothing is fetched or marked failed.
@@ -15081,13 +15111,53 @@ rules:\n  - MATCH,pick\n",
         let p2 = back.profiles.iter().find(|p| p.id == "p2").unwrap();
         assert!(p2.failure.is_none());
         assert_eq!(p2.updated_ms, updated_ms, "a switch must not pretend the subscription was refreshed");
+        assert_eq!(p2.last_success_ms, Some(123));
 
         // An explicit update still goes to the network and reports its failure.
         let update = book.update("p2", &RejectSource, &mut kernel);
+        assert_eq!(update.profiles[1].last_success_ms, Some(123));
         assert_eq!(
             update.profiles.iter().find(|p| p.id == "p2").unwrap().failure.as_deref(),
             Some(fetch_error().as_str())
         );
+        let attempt = update.profiles[1].updated_ms;
+        book.enable("p1", &RejectSource, &mut kernel);
+        let cached = book.enable("p2", &RejectSource, &mut kernel);
+        assert!(cached.profiles[1].failure.is_none(), "cached activation succeeded");
+        assert_eq!(cached.profiles[1].refresh_failure, update.profiles[1].failure);
+        assert_eq!(cached.profiles[1].updated_ms, attempt);
+        assert_eq!(cached.profiles[1].last_success_ms, Some(123));
+        let mut reopened = ProfileBook::open(&dir.0);
+        assert_eq!(reopened.snapshot().profiles[1].refresh_failure, update.profiles[1].failure);
+        let fixed = reopened.refresh_profile("p2", &online, &mut kernel);
+        assert!(fixed.profiles[1].refresh_failure.is_none());
+        assert_eq!(fixed.profiles[1].last_success_ms, fixed.profiles[1].updated_ms);
+    }
+
+    #[test]
+    fn restored_subscription_keeps_content_without_inventing_download_history() {
+        let dir = temp_dir("restored-subscription");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_subscription("https://sub.example/a");
+        book.add_subscription("https://sub.example/b");
+        let mut backup = book.backup_state();
+        backup.profiles[0].content = config(7890);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let restored = book.restore_backup(backup, &RejectSource, &mut kernel).unwrap();
+        assert!(!restored.connected);
+        assert!(restored.profiles[0].has_content);
+        assert!(restored.profiles[0].last_success_ms.is_none());
+        let failed = book.refresh_profile("p1", &RejectSource, &mut kernel);
+        assert!(failed.profiles[0].failure.is_some());
+        assert!(failed.profiles[0].has_content);
+        assert!(failed.profiles[0].last_success_ms.is_none());
+        assert!(!failed.profiles[1].has_content);
+        let cached = book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(cached.active_id.as_deref(), Some("p1"));
+        assert!(cached.profiles[0].failure.is_none());
+        assert_eq!(cached.profiles[0].refresh_failure, failed.profiles[0].failure);
+        assert!(cached.profiles[0].last_success_ms.is_none());
+        assert!(cached.profiles[0].has_content);
     }
 
     #[test]

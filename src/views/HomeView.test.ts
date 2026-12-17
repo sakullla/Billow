@@ -58,12 +58,19 @@ describe('Home troubleshooting and subscription recovery', () => {
   it('keeps the selected profile and opens its credentials from an HTTP 401 failure', async () => {
     const { wrapper, store } = await mountHome()
     const profile = store.current.value!
-    store.profileUpdates[profile.id] = { state: 'failure', attemptedMs: Date.now(), reason: 'HTTP 401' }
+    store.profileUpdates[profile.id] = { state: 'failure', attemptedMs: Date.now() - 1000, reason: '断网' }
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: store.snapshot.value.profiles.map((item) => item.id === profile.id
+        ? { ...item, updated_ms: Date.now(), failure: 'HTTP 401' } : item),
+    }
     await flushPromises()
     const card = wrapper.get('[data-testid="profile-card"]')
     expect(card.text()).toContain('上次成功')
     expect(card.text()).toContain('最近尝试')
     expect(card.text()).toContain('仍在使用')
+    expect(card.text()).toContain('HTTP 401')
+    expect(card.text()).not.toContain('断网')
     await card.get('[data-testid="home-profile-edit"]').trigger('click')
     expect(store.page.value).toBe('profiles')
     const editor = mount(ProfilesView, { global: { provide: { [STORE]: store } } })

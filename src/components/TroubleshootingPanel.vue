@@ -42,7 +42,7 @@ const running = ref<Probe | null>(null)
 const desktop = computed(() => !store.isIos.value && !store.isAndroid.value && !snap.value.packet_tunnel)
 const filtered = computed(() => hasConnectionFilter(store.connectionReturn.value)
   || store.diagnosticTarget.value?.kind === 'connection-search')
-const evidence = computed(() => troubleshootingEvidence(snap.value, filtered.value, state.findings))
+const evidence = computed(() => troubleshootingEvidence(snap.value, filtered.value, state.findings, store.isIos.value))
 const canProbe = computed(() => snap.value.connected && snap.value.kernel_running && snap.value.packet_controller_ready !== false)
 
 function open() {
@@ -55,11 +55,15 @@ function open() {
 defineExpose({ open })
 
 let generation = 0
+let exitRequest: AbortController | undefined
 function cancel() {
   if (!running.value) return
   generation++
   if (running.value === 'services') void store.cancelServiceProbe()
-  // DNS and IP are one-shot host commands. Discard late replies even if the user starts another check.
+  if (running.value === 'exit') {
+    exitRequest?.abort()
+    exitRequest = undefined
+  }
   state.findings[running.value] = 'cancelled'
   running.value = null
 }
@@ -107,7 +111,8 @@ async function probe(type: Probe) {
       if (run === generation) state.findings.dns = dnsFinding(result)
     } else if (type === 'exit') {
       ip.value = ''
-      const result = await store.backend.exitIp()
+      exitRequest = new AbortController()
+      const result = await store.backend.exitIp(exitRequest.signal)
       if (run !== generation) return
       ip.value = result.ip
       state.findings.exit = result.ip ? 'ok' : 'unknown'
@@ -121,7 +126,10 @@ async function probe(type: Probe) {
   } catch {
     if (run === generation) state.findings[type] = 'failed'
   } finally {
-    if (run === generation) running.value = null
+    if (run === generation) {
+      exitRequest = undefined
+      running.value = null
+    }
   }
 }
 

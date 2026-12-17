@@ -307,7 +307,7 @@ export interface Backend {
   /** Resolve `name` through the kernel's live DNS config (R31); failures come back in `error`. */
   dnsQuery(name: string, qtype: DnsQueryType): Promise<DnsQueryResult>
   /** Query the exit IP through the local mixed port (R40); rejects with the reason. */
-  exitIp(): Promise<ExitIpInfo>
+  exitIp(signal?: AbortSignal): Promise<ExitIpInfo>
   /** Turn the optional automatic exit IP query on or off (R40); off by default. */
   setExitIpAuto(enabled: boolean): Promise<AppInfo>
   /** Aggregated traffic history for a range (R43); the switch and rows come back together. */
@@ -558,6 +558,7 @@ export function normalizeHotkeys(raw: unknown): HotkeySettings {
 }
 
 function createTauriBackend(): Backend {
+  let nextExitRunId = Date.now() * 1000
   const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
     const { invoke } = await import('@tauri-apps/api/core')
     return invoke<T>(command, args)
@@ -807,10 +808,19 @@ function createTauriBackend(): Backend {
     closeConnection: (id) => snap('close_connection', { id }),
     closeConnections: (ids) => snap('close_connections', { ids }),
     dnsQuery: async (name, qtype) => normalizeDnsQueryResult(await call<unknown>('dns_query', { name, qtype })),
-    exitIp: async () => {
-      const result = normalizeExitIp(await call<unknown>('exit_ip'))
-      if (!result) throw new Error(t('exitIp.badResponse'))
-      return result
+    exitIp: async (signal) => {
+      signal?.throwIfAborted()
+      const runId = signal ? ++nextExitRunId : undefined
+      const cancel = () => { void call<unknown>('exit_ip', { cancelRunId: runId }).catch(() => undefined) }
+      signal?.addEventListener('abort', cancel, { once: true })
+      try {
+        const result = normalizeExitIp(await call<unknown>('exit_ip', runId ? { runId } : undefined))
+        signal?.throwIfAborted()
+        if (!result) throw new Error(t('exitIp.badResponse'))
+        return result
+      } finally {
+        signal?.removeEventListener('abort', cancel)
+      }
     },
     setExitIpAuto: (enabled) => call<AppInfo>('set_exit_ip_auto', { enabled }),
     trafficHistory: async (range, from, to) =>

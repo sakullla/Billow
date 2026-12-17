@@ -1497,7 +1497,7 @@ onBeforeUnmount(() => {
                   <span v-else-if="sheetRefreshStatus[item.id] === 'error'" class="text-error"> · {{ tr('更新失败') }}</span>
                   <span v-else-if="item.expire && daysLeft(item.expire) < 0" class="text-error">{{ tr('· 已过期') }}</span>
                   <span v-else-if="item.expire && daysLeft(item.expire) <= 7" class="text-warn">{{ tr('· 剩 {0} 天', { 0: daysLeft(item.expire) }) }}</span>
-                  <span v-else-if="item.failure || item.override_error" class="text-error">{{ tr('· 有异常') }}</span>
+                  <span v-else-if="recovery[item.id]?.reason || item.override_error" class="text-error">{{ tr('· 有异常') }}</span>
                 </span>
               </span>
               <span

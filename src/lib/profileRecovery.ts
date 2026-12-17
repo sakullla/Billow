@@ -30,20 +30,24 @@ function timestamp(ms: number | null) {
 }
 
 export function profileRecovery(profile: ProfileItem, update?: ProfileUpdateState) {
-  // A poll or a concurrent refresh of another profile can still carry this profile's previous failure.
-  const newerSuccess = update?.state === 'success' && update.attemptedMs != null
-    && update.attemptedMs > (profile.updated_ms ?? 0)
-  const reason = newerSuccess ? null : update?.state === 'failure' ? update.reason ?? profile.failure : profile.failure
-  const attempted = update?.state === 'failure' || newerSuccess ? update.attemptedMs ?? profile.updated_ms : profile.updated_ms
+  // Polls can contain either an older response or a newer automatic/tray refresh.
+  const latest = update?.attemptedMs != null && update.attemptedMs < (profile.updated_ms ?? 0) ? undefined : update
+  const newerSuccess = latest?.state === 'success' && latest.attemptedMs != null
+    && latest.attemptedMs > (profile.updated_ms ?? 0)
+  const snapshotReason = profile.failure ?? profile.refresh_failure ?? null
+  const reason = newerSuccess ? null : latest?.state === 'failure' ? latest.reason ?? snapshotReason : snapshotReason
+  const attempted = latest?.attemptedMs ?? profile.updated_ms
   const success = newerSuccess ? attempted : profile.last_success_ms
-  const version = !success
-    ? tr('尚无可用版本')
-    : profile.current ? tr('仍在使用上次成功的配置') : tr('已保留上次成功的配置，当前未选用')
+  const hasContent = newerSuccess || (profile.has_content ?? !!success)
+  const version = !hasContent ? tr('尚无可用版本')
+    : !success ? (profile.current ? tr('仍在使用本地缓存的配置') : tr('已保留本地缓存的配置，当前未选用'))
+      : profile.current ? tr('仍在使用上次成功的配置') : tr('已保留上次成功的配置，当前未选用')
+  const lastSuccess = !success && hasContent ? tr('时间未知') : reason ? timestamp(success) : formatRelative(success)
   return {
     reason,
     version,
     attempt: tr('最近尝试 {0}', { 0: timestamp(attempted) }),
-    success: tr('上次成功 {0}', { 0: reason ? timestamp(success) : formatRelative(success) }),
+    success: tr('上次成功 {0}', { 0: lastSuccess }),
     ...recoveryAction(reason ?? '', profile.age_recipients.length > 0),
   }
 }

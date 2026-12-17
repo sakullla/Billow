@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { failureKind, profileRecovery } from './profileRecovery'
-import type { ProfileItem } from './types'
+import { normalizeSnapshot, type ProfileItem } from './types'
 
 const profile: ProfileItem = {
   id: 'p1', name: 'Example', kind: 'subscription', source: '', user_agent: '',
@@ -43,5 +43,25 @@ describe('subscription recovery', () => {
     const success = { state: 'success', reason: null, attemptedMs: 1700000120000 } as const
     expect(profileRecovery(profile, success).reason).toBeNull()
     expect(profileRecovery({ ...profile, updated_ms: 1700000180000 }, success).reason).toBe(profile.failure)
+  })
+
+  it('uses a newer background failure after an earlier manual failure', () => {
+    const manual = { state: 'failure', attemptedMs: 1700000030000, reason: '断网' } as const
+    const latest = profileRecovery(profile, manual)
+    expect(latest.reason).toBe(profile.failure)
+    expect(latest.action).toBe('edit')
+    expect(latest.attempt).toBe(profileRecovery(profile).attempt)
+  })
+
+  it('recognizes restored content even when the last successful download is unknown', () => {
+    const cached = normalizeSnapshot({ profiles: [{
+      ...profile, has_content: true, last_success_ms: null, failure: null, refresh_failure: 'HTTP 401',
+    }] }).profiles[0]!
+    expect(profileRecovery(cached).reason).toBe('HTTP 401')
+    expect(profileRecovery(cached).action).toBe('edit')
+    expect(profileRecovery(cached).version).toContain('仍在使用本地缓存')
+    expect(profileRecovery(cached).success).toContain('时间未知')
+    expect(profileRecovery({ ...cached, current: false }).version).toContain('当前未选用')
+    expect(profileRecovery({ ...profile, has_content: false }).version).toBe('尚无可用版本')
   })
 })
