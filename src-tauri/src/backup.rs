@@ -5,6 +5,7 @@
 //! touched when the user presses a button: nothing uploads or downloads on its
 //! own, and there is no automatic-sync setting anywhere (R45).
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -16,8 +17,9 @@ use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{self, Key};
-use crate::profile::{ProfileBackup, ProfileKind};
+use crate::profile::{ProfileBackup, ProfileBackupEntry, ProfileKind};
 use crate::shell::{ShellBackup, ShellState};
+use crate::visual_rules::VisualRuleScope;
 
 pub const FORMAT: &str = "billow-backup";
 pub const VERSION: u32 = 1;
@@ -826,6 +828,653 @@ pub struct BackupProfileSummary {
     pub active: bool,
 }
 
+/// Top-level backup/sync data categories for diff preview, selective restore,
+/// and per-category conflict merge (R7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupCategory {
+    Profiles,
+    OverrideLibrary,
+    VisualRules,
+    CustomNodes,
+    AppSettings,
+}
+
+impl BackupCategory {
+    pub const ALL: [BackupCategory; 5] = [
+        Self::Profiles,
+        Self::OverrideLibrary,
+        Self::VisualRules,
+        Self::CustomNodes,
+        Self::AppSettings,
+    ];
+}
+
+/// Which side wins for a category during conflict merge (R7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CategorySource {
+    Local,
+    Remote,
+}
+
+/// How to handle same-name profile conflicts when merging or selectively
+/// restoring the `Profiles` category (R7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileNameConflictPolicy {
+    /// Incoming/remote profiles replace the local profiles category.
+    #[default]
+    Overwrite,
+    /// Keep local profiles and save differing incoming profiles as separate copies.
+    KeepCopy,
+}
+
+/// Sanitized diff for one [`BackupCategory`] between local state and an
+/// incoming/remote backup. Never exposes subscription URLs, credentials, age
+/// keys, script bodies, or raw node YAML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryDiff {
+    pub category: BackupCategory,
+    pub changed: bool,
+    pub local_count: usize,
+    pub remote_count: usize,
+    #[serde(default)]
+    pub added: Vec<String>,
+    #[serde(default)]
+    pub modified: Vec<String>,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    /// Profile names present on both sides with different content.
+    #[serde(default)]
+    pub name_conflicts: Vec<String>,
+}
+
+/// Structured, sanitized local-vs-incoming backup diff summary (R7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupDiffSummary {
+    pub has_changes: bool,
+    pub categories: Vec<CategoryDiff>,
+}
+
+fn profile_semantically_equal(a: &ProfileBackupEntry, b: &ProfileBackupEntry) -> bool {
+    a.name == b.name
+        && a.kind == b.kind
+        && a.source == b.source
+        && a.user_agent == b.user_agent
+        && a.content == b.content
+        && a.override_text == b.override_text
+        && a.applied_override == b.applied_override
+        && a.override_ids == b.override_ids
+        && a.selected == b.selected
+        && a.fixed == b.fixed
+        && a.interval_hours == b.interval_hours
+        && a.age_key == b.age_key
+        && a.auto_test == b.auto_test
+        && a.auto_hide_timeouts == b.auto_hide_timeouts
+        && a.hide_threshold == b.hide_threshold
+}
+
+fn override_item_semantically_equal(
+    a: &crate::override_library::OverrideItem,
+    b: &crate::override_library::OverrideItem,
+) -> bool {
+    a.name == b.name
+        && a.source_kind == b.source_kind
+        && a.global == b.global
+        && a.enabled == b.enabled
+        && a.content == b.content
+        && a.url == b.url
+        && a.user_agent == b.user_agent
+        && a.interval_hours == b.interval_hours
+}
+
+fn active_profile_name(backup: &ProfileBackup) -> Option<&str> {
+    let active = backup.active_id.as_deref()?;
+    backup
+        .profiles
+        .iter()
+        .find(|p| p.id == active)
+        .map(|p| p.name.as_str())
+        .or(Some(active))
+}
+
+fn diff_profiles_category(local: &ProfileBackup, incoming: &ProfileBackup) -> CategoryDiff {
+    let mut local_by_name: BTreeMap<String, Vec<&ProfileBackupEntry>> = BTreeMap::new();
+    for entry in &local.profiles {
+        local_by_name
+            .entry(entry.name.clone())
+            .or_default()
+            .push(entry);
+    }
+    let mut incoming_by_name: BTreeMap<String, Vec<&ProfileBackupEntry>> = BTreeMap::new();
+    for entry in &incoming.profiles {
+        incoming_by_name
+            .entry(entry.name.clone())
+            .or_default()
+            .push(entry);
+    }
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+    let mut name_conflicts = Vec::new();
+
+    for (name, inc_list) in &incoming_by_name {
+        match local_by_name.get(name) {
+            None => added.push(name.clone()),
+            Some(loc_list) => {
+                let same = loc_list.len() == inc_list.len()
+                    && loc_list
+                        .iter()
+                        .zip(inc_list.iter())
+                        .all(|(l, r)| profile_semantically_equal(l, r));
+                if !same {
+                    modified.push(name.clone());
+                    name_conflicts.push(name.clone());
+                }
+            }
+        }
+    }
+    for name in local_by_name.keys() {
+        if !incoming_by_name.contains_key(name) {
+            removed.push(name.clone());
+        }
+    }
+
+    let active_changed = active_profile_name(local) != active_profile_name(incoming);
+    let changed = !added.is_empty() || !modified.is_empty() || !removed.is_empty() || active_changed;
+
+    CategoryDiff {
+        category: BackupCategory::Profiles,
+        changed,
+        local_count: local.profiles.len(),
+        remote_count: incoming.profiles.len(),
+        added,
+        modified,
+        removed,
+        name_conflicts,
+    }
+}
+
+fn diff_override_library_category(local: &ProfileBackup, incoming: &ProfileBackup) -> CategoryDiff {
+    let local_map: BTreeMap<&str, &crate::override_library::OverrideItem> = local
+        .override_library
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+    let incoming_map: BTreeMap<&str, &crate::override_library::OverrideItem> = incoming
+        .override_library
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+
+    let label_of = |item: &crate::override_library::OverrideItem| {
+        let trimmed = item.name.trim();
+        if trimmed.is_empty() {
+            item.id.clone()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+
+    for (id, inc) in &incoming_map {
+        match local_map.get(id) {
+            None => added.push(label_of(inc)),
+            Some(loc) => {
+                if !override_item_semantically_equal(loc, inc) {
+                    modified.push(label_of(inc));
+                }
+            }
+        }
+    }
+    for (id, loc) in &local_map {
+        if !incoming_map.contains_key(id) {
+            removed.push(label_of(loc));
+        }
+    }
+
+    let changed = !added.is_empty() || !modified.is_empty() || !removed.is_empty();
+    CategoryDiff {
+        category: BackupCategory::OverrideLibrary,
+        changed,
+        local_count: local.override_library.items.len(),
+        remote_count: incoming.override_library.items.len(),
+        added,
+        modified,
+        removed,
+        name_conflicts: Vec::new(),
+    }
+}
+
+fn diff_visual_rules_category(local: &ProfileBackup, incoming: &ProfileBackup) -> CategoryDiff {
+    let local_map: BTreeMap<&str, &crate::visual_rules::VisualRule> = local
+        .visual_rules
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let incoming_map: BTreeMap<&str, &crate::visual_rules::VisualRule> = incoming
+        .visual_rules
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+
+    for (id, inc) in &incoming_map {
+        match local_map.get(id) {
+            None => added.push(inc.format_rule_line()),
+            Some(loc) => {
+                if *loc != *inc {
+                    modified.push(inc.format_rule_line());
+                }
+            }
+        }
+    }
+    for (id, loc) in &local_map {
+        if !incoming_map.contains_key(id) {
+            removed.push(loc.format_rule_line());
+        }
+    }
+
+    let order_changed = !added.is_empty()
+        || !modified.is_empty()
+        || !removed.is_empty()
+        || local.visual_rules.rules != incoming.visual_rules.rules;
+    CategoryDiff {
+        category: BackupCategory::VisualRules,
+        changed: order_changed,
+        local_count: local.visual_rules.rules.len(),
+        remote_count: incoming.visual_rules.rules.len(),
+        added,
+        modified,
+        removed,
+        name_conflicts: Vec::new(),
+    }
+}
+
+fn diff_custom_nodes_category(local: &ProfileBackup, incoming: &ProfileBackup) -> CategoryDiff {
+    let local_map: BTreeMap<&str, &crate::custom_nodes::CustomNode> = local
+        .custom_nodes
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let incoming_map: BTreeMap<&str, &crate::custom_nodes::CustomNode> = incoming
+        .custom_nodes
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+
+    let label_of = |node: &crate::custom_nodes::CustomNode| {
+        let trimmed = node.name.trim();
+        if trimmed.is_empty() {
+            node.id.clone()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    let mut removed = Vec::new();
+
+    for (id, inc) in &incoming_map {
+        match local_map.get(id) {
+            None => added.push(label_of(inc)),
+            Some(loc) => {
+                if *loc != *inc {
+                    modified.push(label_of(inc));
+                }
+            }
+        }
+    }
+    for (id, loc) in &local_map {
+        if !incoming_map.contains_key(id) {
+            removed.push(label_of(loc));
+        }
+    }
+
+    let meta_changed = local.custom_nodes.overlay_enabled != incoming.custom_nodes.overlay_enabled
+        || local.custom_nodes.rules_enabled != incoming.custom_nodes.rules_enabled
+        || local.custom_nodes.rules != incoming.custom_nodes.rules
+        || local.custom_selected != incoming.custom_selected
+        || local.custom_fixed != incoming.custom_fixed;
+
+    if meta_changed && added.is_empty() && modified.is_empty() && removed.is_empty() {
+        modified.push("routing_rules".to_string());
+    }
+
+    let changed = !added.is_empty() || !modified.is_empty() || !removed.is_empty() || meta_changed;
+    CategoryDiff {
+        category: BackupCategory::CustomNodes,
+        changed,
+        local_count: local.custom_nodes.nodes.len(),
+        remote_count: incoming.custom_nodes.nodes.len(),
+        added,
+        modified,
+        removed,
+        name_conflicts: Vec::new(),
+    }
+}
+
+fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> CategoryDiff {
+    let mut modified = Vec::new();
+    let lp = &local.profiles;
+    let rp = &incoming.profiles;
+    let ls = &local.shell;
+    let rs = &incoming.shell;
+
+    if lp.settings.dns != rp.settings.dns {
+        modified.push("dns".to_string());
+    }
+    if lp.settings.tun != rp.settings.tun || lp.tun_wanted != rp.tun_wanted {
+        modified.push("tun".to_string());
+    }
+    if lp.settings.system_proxy != rp.settings.system_proxy {
+        modified.push("system_proxy".to_string());
+    }
+    if lp.excluded_packages != rp.excluded_packages
+        || lp.included_packages != rp.included_packages
+        || lp.app_mode != rp.app_mode
+    {
+        modified.push("app_routing".to_string());
+    }
+    if lp.chosen_mode != rp.chosen_mode {
+        modified.push("outbound_mode".to_string());
+    }
+    // Check remaining kernel settings by comparing serialized values after ignoring already-checked sub-objects.
+    let mut lk = serde_json::to_value(&lp.settings).unwrap_or(serde_json::Value::Null);
+    let mut rk = serde_json::to_value(&rp.settings).unwrap_or(serde_json::Value::Null);
+    for key in ["dns", "tun", "system_proxy"] {
+        if let Some(map) = lk.as_object_mut() {
+            map.remove(key);
+        }
+        if let Some(map) = rk.as_object_mut() {
+            map.remove(key);
+        }
+    }
+    if lk != rk {
+        modified.push("kernel_general".to_string());
+    }
+
+    if ls.theme != rs.theme || ls.palette != rs.palette || ls.language != rs.language {
+        modified.push("appearance".to_string());
+    }
+    if ls.close_to_tray != rs.close_to_tray
+        || ls.silent_start != rs.silent_start
+        || ls.release_ui_on_close != rs.release_ui_on_close
+        || ls.show_tray_speed != rs.show_tray_speed
+    {
+        modified.push("tray_and_window".to_string());
+    }
+    if ls.hotkeys != rs.hotkeys {
+        modified.push("hotkeys".to_string());
+    }
+    if ls.favorite_nodes != rs.favorite_nodes || ls.home_pinned_groups != rs.home_pinned_groups {
+        modified.push("favorites_and_home".to_string());
+    }
+    if ls.wifi_scene != rs.wifi_scene {
+        modified.push("wifi_scene".to_string());
+    }
+    if ls.auto_exit_ip != rs.auto_exit_ip
+        || ls.traffic_history != rs.traffic_history
+        || ls.exit_ip_details != rs.exit_ip_details
+        || ls.insecure_node_marks != rs.insecure_node_marks
+        || ls.traffic_insights != rs.traffic_insights
+        || ls.home_today_usage != rs.home_today_usage
+    {
+        modified.push("privacy_and_stats".to_string());
+    }
+
+    let changed = !modified.is_empty();
+    let count = modified.len();
+    CategoryDiff {
+        category: BackupCategory::AppSettings,
+        changed,
+        local_count: count,
+        remote_count: count,
+        added: Vec::new(),
+        modified,
+        removed: Vec::new(),
+        name_conflicts: Vec::new(),
+    }
+}
+
+/// Computes a structured, strictly sanitized diff summary between `local` and
+/// `incoming` across all five [`BackupCategory`] domains (R7).
+pub fn diff_backups(local: &BackupFile, incoming: &BackupFile) -> BackupDiffSummary {
+    let categories = vec![
+        diff_profiles_category(&local.profiles, &incoming.profiles),
+        diff_override_library_category(&local.profiles, &incoming.profiles),
+        diff_visual_rules_category(&local.profiles, &incoming.profiles),
+        diff_custom_nodes_category(&local.profiles, &incoming.profiles),
+        diff_app_settings_category(local, incoming),
+    ];
+    let has_changes = categories.iter().any(|c| c.changed);
+    BackupDiffSummary {
+        has_changes,
+        categories,
+    }
+}
+
+fn align_platform_with_backup(incoming: &mut BackupFile, local: &BackupFile) -> bool {
+    if incoming.platform == local.platform {
+        return false;
+    }
+    incoming.profiles.settings.tun = local.profiles.settings.tun.clone();
+    incoming.profiles.settings.system_proxy = local.profiles.settings.system_proxy.clone();
+    incoming.profiles.tun_wanted = local.profiles.tun_wanted;
+    incoming.profiles.excluded_packages = local.profiles.excluded_packages.clone();
+    incoming.profiles.included_packages = local.profiles.included_packages.clone();
+    incoming.profiles.app_mode = local.profiles.app_mode.clone();
+    incoming.shell.close_to_tray = local.shell.close_to_tray;
+    incoming.shell.silent_start = local.shell.silent_start;
+    incoming.shell.release_ui_on_close = local.shell.release_ui_on_close;
+    incoming.shell.show_tray_speed = local.shell.show_tray_speed;
+    incoming.shell.hotkeys = local.shell.hotkeys.clone();
+    incoming.platform = local.platform.clone();
+    true
+}
+
+fn max_profile_numeric_id(profiles: &[ProfileBackupEntry]) -> u64 {
+    profiles
+        .iter()
+        .filter_map(|p| p.id.strip_prefix('p')?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+fn alloc_profile_id(next_id: &mut u64, existing: &mut HashSet<String>) -> String {
+    let mut n = (*next_id).max(1);
+    loop {
+        let candidate = format!("p{n}");
+        n += 1;
+        if existing.insert(candidate.clone()) {
+            *next_id = n;
+            return candidate;
+        }
+    }
+}
+
+fn unique_copy_profile_name(base: &str, existing_names: &mut HashSet<String>) -> String {
+    let trimmed = base.trim();
+    let root = if trimmed.is_empty() { "Profile" } else { trimmed };
+    let first = format!("{root} (copy)");
+    if existing_names.insert(first.clone()) {
+        return first;
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{root} (copy {index})");
+        if existing_names.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+/// Applies only the selected `categories` from `incoming` onto `local`, keeping
+/// every unselected category intact. When `incoming` originated from a different
+/// platform, platform-only settings are preserved from `local` automatically.
+pub fn apply_selected_categories(
+    local: &BackupFile,
+    incoming: &BackupFile,
+    categories: &[BackupCategory],
+    profile_conflict: ProfileNameConflictPolicy,
+) -> BackupFile {
+    let selected: BTreeSet<BackupCategory> = categories.iter().copied().collect();
+    let mut aligned_incoming = incoming.clone();
+    align_platform_with_backup(&mut aligned_incoming, local);
+
+    let mut merged = local.clone();
+    let mut remapped_profile_ids: HashMap<String, String> = HashMap::new();
+
+    if selected.contains(&BackupCategory::Profiles) {
+        match profile_conflict {
+            ProfileNameConflictPolicy::Overwrite => {
+                merged.profiles.profiles = aligned_incoming.profiles.profiles.clone();
+                merged.profiles.active_id = aligned_incoming.profiles.active_id.clone();
+                merged.profiles.next_id = aligned_incoming
+                    .profiles
+                    .next_id
+                    .max(max_profile_numeric_id(&merged.profiles.profiles) + 1);
+            }
+            ProfileNameConflictPolicy::KeepCopy => {
+                let mut existing_ids: HashSet<String> = merged
+                    .profiles
+                    .profiles
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
+                let mut existing_names: HashSet<String> = merged
+                    .profiles
+                    .profiles
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect();
+                let mut next_id = merged
+                    .profiles
+                    .next_id
+                    .max(aligned_incoming.profiles.next_id)
+                    .max(max_profile_numeric_id(&merged.profiles.profiles) + 1);
+
+                for inc in &aligned_incoming.profiles.profiles {
+                    // Skip exact semantic duplicate already present locally under the same name.
+                    if merged
+                        .profiles
+                        .profiles
+                        .iter()
+                        .any(|loc| profile_semantically_equal(loc, inc))
+                    {
+                        continue;
+                    }
+                    let mut entry = inc.clone();
+                    let old_id = entry.id.clone();
+                    if existing_names.contains(&entry.name) {
+                        entry.name = unique_copy_profile_name(&entry.name, &mut existing_names);
+                        entry.id = alloc_profile_id(&mut next_id, &mut existing_ids);
+                    } else {
+                        existing_names.insert(entry.name.clone());
+                        if !existing_ids.insert(entry.id.clone()) {
+                            entry.id = alloc_profile_id(&mut next_id, &mut existing_ids);
+                        }
+                    }
+                    if entry.id != old_id {
+                        remapped_profile_ids.insert(old_id, entry.id.clone());
+                    }
+                    merged.profiles.profiles.push(entry);
+                }
+
+                merged.profiles.next_id =
+                    next_id.max(max_profile_numeric_id(&merged.profiles.profiles) + 1);
+                if merged.profiles.active_id.is_none() {
+                    if let Some(ref inc_active) = aligned_incoming.profiles.active_id {
+                        let mapped = remapped_profile_ids
+                            .get(inc_active)
+                            .cloned()
+                            .unwrap_or_else(|| inc_active.clone());
+                        if merged.profiles.profiles.iter().any(|p| p.id == mapped) {
+                            merged.profiles.active_id = Some(mapped);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if selected.contains(&BackupCategory::OverrideLibrary) {
+        merged.profiles.override_library = aligned_incoming.profiles.override_library.clone();
+    }
+
+    if selected.contains(&BackupCategory::VisualRules) {
+        let mut vr = aligned_incoming.profiles.visual_rules.clone();
+        if !remapped_profile_ids.is_empty() {
+            for rule in &mut vr.rules {
+                if let VisualRuleScope::Profile { ref mut profile_id } = rule.scope {
+                    if let Some(new_id) = remapped_profile_ids.get(profile_id) {
+                        *profile_id = new_id.clone();
+                    }
+                }
+            }
+        }
+        merged.profiles.visual_rules = vr;
+    }
+
+    if selected.contains(&BackupCategory::CustomNodes) {
+        merged.profiles.custom_nodes = aligned_incoming.profiles.custom_nodes.clone();
+        merged.profiles.custom_selected = aligned_incoming.profiles.custom_selected.clone();
+        merged.profiles.custom_fixed = aligned_incoming.profiles.custom_fixed.clone();
+    }
+
+    if selected.contains(&BackupCategory::AppSettings) {
+        merged.profiles.settings = aligned_incoming.profiles.settings.clone();
+        merged.profiles.tun_wanted = aligned_incoming.profiles.tun_wanted;
+        merged.profiles.excluded_packages = aligned_incoming.profiles.excluded_packages.clone();
+        merged.profiles.included_packages = aligned_incoming.profiles.included_packages.clone();
+        merged.profiles.app_mode = aligned_incoming.profiles.app_mode.clone();
+        merged.profiles.chosen_mode = aligned_incoming.profiles.chosen_mode.clone();
+        merged.shell = aligned_incoming.shell.clone();
+    }
+
+    // Ensure active_id stays valid unless it references the virtual custom-nodes profile.
+    if let Some(ref active) = merged.profiles.active_id {
+        let is_custom = active == crate::custom_nodes::CUSTOM_PROFILE_ID;
+        if !is_custom && !merged.profiles.profiles.iter().any(|p| &p.id == active) {
+            merged.profiles.active_id = merged.profiles.profiles.first().map(|p| p.id.clone());
+        }
+    }
+
+    merged
+}
+
+/// Merges a conflicted local and remote backup according to per-category source
+/// choices (categories omitted from `choices` default to [`CategorySource::Local`]).
+pub fn merge_conflict_backups(
+    local: &BackupFile,
+    remote: &BackupFile,
+    choices: &BTreeMap<BackupCategory, CategorySource>,
+    profile_conflict: ProfileNameConflictPolicy,
+) -> BackupFile {
+    let remote_categories: Vec<BackupCategory> = BackupCategory::ALL
+        .into_iter()
+        .filter(|cat| choices.get(cat).copied() == Some(CategorySource::Remote))
+        .collect();
+    apply_selected_categories(local, remote, &remote_categories, profile_conflict)
+}
+
 /// What a backup holds, read without restoring anything.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BackupDetail {
@@ -838,10 +1487,19 @@ pub struct BackupDetail {
     pub created_ms: u64,
     pub size: u64,
     pub profiles: Vec<BackupProfileSummary>,
+    #[serde(default)]
+    pub override_count: usize,
+    #[serde(default)]
+    pub visual_rule_count: usize,
+    #[serde(default)]
+    pub custom_node_count: usize,
 }
 
 fn detail_of_file(name: &str, size: u64, encrypted: bool, file: BackupFile) -> BackupDetail {
     let active = file.profiles.active_id.as_deref();
+    let override_count = file.profiles.override_library.items.len();
+    let visual_rule_count = file.profiles.visual_rules.rules.len();
+    let custom_node_count = file.profiles.custom_nodes.nodes.len();
     BackupDetail {
         name: name.to_string(),
         encrypted,
@@ -860,6 +1518,9 @@ fn detail_of_file(name: &str, size: u64, encrypted: bool, file: BackupFile) -> B
                 active: active == Some(entry.id.as_str()),
             })
             .collect(),
+        override_count,
+        visual_rule_count,
+        custom_node_count,
     }
 }
 
@@ -896,6 +1557,9 @@ pub fn describe_with_passphrase(
                 created_ms: envelope.created_ms,
                 size,
                 profiles: Vec::new(),
+                override_count: 0,
+                visual_rule_count: 0,
+                custom_node_count: 0,
             }),
         },
     }
@@ -2222,5 +2886,206 @@ mod tests {
         let sync_files = parse_listing_with_prefix(xml, SYNC_NAME_PREFIX);
         assert_eq!(sync_files.len(), 3);
         assert!(sync_files.iter().all(|entry| entry.name.starts_with(SYNC_NAME_PREFIX)));
+    }
+
+    #[test]
+    fn diff_backups_reports_all_five_categories_without_leaking_secrets() {
+        let mut local = sample_file();
+        local.profiles.profiles[0].source = "https://secret.example.com/sub?token=LOCAL_SECRET".to_string();
+        local.profiles.profiles[0].age_key = "AGE-SECRET-KEY-LOCAL-PRIVATE".to_string();
+        local.profiles.override_library.items.push(crate::override_library::OverrideItem {
+            id: "ov1".into(),
+            name: "Local Script".into(),
+            url: "https://secret.example.com/ov.js?token=OV_SECRET".into(),
+            content: "function main(c) { return c; }".into(),
+            ..Default::default()
+        });
+        local.profiles.visual_rules.rules.push(crate::visual_rules::VisualRule {
+            id: "vr1".into(),
+            rule_type: crate::visual_rules::VisualRuleType::DomainSuffix,
+            value: "local.test".into(),
+            policy: "DIRECT".into(),
+            ..Default::default()
+        });
+        local.profiles.custom_nodes.nodes.push(crate::custom_nodes::CustomNode {
+            id: "cn1".into(),
+            name: "Home Relay".into(),
+            protocol: "vless".into(),
+            raw_yaml: "type: vless\nserver: 1.2.3.4\nuuid: SECRET-UUID-LOCAL".into(),
+            ..Default::default()
+        });
+
+        let mut remote = local.clone();
+        // Identical backups have no changes.
+        let same = diff_backups(&local, &remote);
+        assert!(!same.has_changes);
+        assert!(same.categories.iter().all(|c| !c.changed));
+
+        // Modify profile A, add profile B; add remote override; replace visual rule; modify custom node; change theme.
+        remote.profiles.profiles[0].content = "mixed-port: 7891\nproxies: []\n".to_string();
+        remote.profiles.profiles[0].source = "https://secret.example.com/sub?token=REMOTE_SECRET".to_string();
+        let mut extra_profile = remote.profiles.profiles[0].clone();
+        extra_profile.id = "p2".into();
+        extra_profile.name = "机场 B".into();
+        remote.profiles.profiles.push(extra_profile);
+
+        remote.profiles.override_library.items.push(crate::override_library::OverrideItem {
+            id: "ov2".into(),
+            name: "Remote DNS Override".into(),
+            content: "dns:\n  enable: true\n".into(),
+            ..Default::default()
+        });
+        remote.profiles.visual_rules.rules.clear();
+        remote.profiles.visual_rules.rules.push(crate::visual_rules::VisualRule {
+            id: "vr2".into(),
+            rule_type: crate::visual_rules::VisualRuleType::Domain,
+            value: "ads.example.com".into(),
+            policy: "REJECT".into(),
+            ..Default::default()
+        });
+        remote.profiles.custom_nodes.nodes[0].raw_yaml =
+            "type: vless\nserver: 5.6.7.8\nuuid: SECRET-UUID-REMOTE".into();
+        remote.shell.theme = "light".to_string();
+
+        let diff = diff_backups(&local, &remote);
+        assert!(diff.has_changes);
+        assert_eq!(diff.categories.len(), 5);
+
+        let profiles = diff.categories.iter().find(|c| c.category == BackupCategory::Profiles).unwrap();
+        assert!(profiles.changed);
+        assert_eq!(profiles.added, vec!["机场 B"]);
+        assert_eq!(profiles.modified, vec!["机场 A"]);
+        assert_eq!(profiles.name_conflicts, vec!["机场 A"]);
+
+        let overrides = diff.categories.iter().find(|c| c.category == BackupCategory::OverrideLibrary).unwrap();
+        assert!(overrides.changed);
+        assert_eq!(overrides.added, vec!["Remote DNS Override"]);
+
+        let vrules = diff.categories.iter().find(|c| c.category == BackupCategory::VisualRules).unwrap();
+        assert!(vrules.changed);
+        assert_eq!(vrules.added, vec!["DOMAIN,ads.example.com,REJECT"]);
+        assert_eq!(vrules.removed, vec!["DOMAIN-SUFFIX,local.test,DIRECT"]);
+
+        let nodes = diff.categories.iter().find(|c| c.category == BackupCategory::CustomNodes).unwrap();
+        assert!(nodes.changed);
+        assert_eq!(nodes.modified, vec!["Home Relay"]);
+
+        let settings = diff.categories.iter().find(|c| c.category == BackupCategory::AppSettings).unwrap();
+        assert!(settings.changed);
+        assert!(settings.modified.contains(&"appearance".to_string()));
+
+        // Strict sanitization check: serialized diff must never expose tokens, age keys, or node UUIDs.
+        let serialized = serde_json::to_string(&diff).unwrap();
+        for secret in [
+            "LOCAL_SECRET",
+            "REMOTE_SECRET",
+            "AGE-SECRET-KEY",
+            "OV_SECRET",
+            "SECRET-UUID-LOCAL",
+            "SECRET-UUID-REMOTE",
+            "function main",
+        ] {
+            assert!(!serialized.contains(secret), "diff leaked secret {secret}: {serialized}");
+        }
+    }
+
+    #[test]
+    fn selective_category_restore_and_conflict_merge_preserve_unselected_and_handle_name_conflicts() {
+        let mut local = sample_file();
+        local.shell.theme = "dark".to_string();
+        local.profiles.visual_rules.rules.push(crate::visual_rules::VisualRule {
+            id: "vr1".into(),
+            rule_type: crate::visual_rules::VisualRuleType::DomainSuffix,
+            value: "keep-local.example".into(),
+            policy: "DIRECT".into(),
+            ..Default::default()
+        });
+        local.profiles.override_library.items.push(crate::override_library::OverrideItem {
+            id: "ov1".into(),
+            name: "Local Override".into(),
+            ..Default::default()
+        });
+
+        let mut remote = sample_file();
+        remote.platform = "android".to_string();
+        remote.shell.theme = "light".to_string();
+        remote.shell.close_to_tray = true; // cross-platform desktop-only field must stay local
+        remote.profiles.profiles[0].content = "mixed-port: 9999\nproxies: []\n".to_string();
+        remote.profiles.visual_rules.rules.push(crate::visual_rules::VisualRule {
+            id: "vr2".into(),
+            scope: crate::visual_rules::VisualRuleScope::Profile {
+                profile_id: "p1".into(),
+            },
+            rule_type: crate::visual_rules::VisualRuleType::Domain,
+            value: "remote-only.example".into(),
+            policy: "REJECT".into(),
+            ..Default::default()
+        });
+        remote.profiles.override_library.items.push(crate::override_library::OverrideItem {
+            id: "ov2".into(),
+            name: "Remote Override".into(),
+            ..Default::default()
+        });
+
+        // 1) Selective restore of VisualRules only: profiles, overrides, and settings stay local.
+        let only_vr = apply_selected_categories(
+            &local,
+            &remote,
+            &[BackupCategory::VisualRules],
+            ProfileNameConflictPolicy::Overwrite,
+        );
+        assert_eq!(only_vr.profiles.visual_rules.rules.len(), 1);
+        assert_eq!(only_vr.profiles.visual_rules.rules[0].value, "remote-only.example");
+        assert_eq!(only_vr.profiles.profiles, local.profiles.profiles);
+        assert_eq!(only_vr.profiles.override_library, local.profiles.override_library);
+        assert_eq!(only_vr.shell, local.shell);
+
+        // 2) Conflict merge: keep local Profiles, take remote OverrideLibrary + AppSettings.
+        //    Cross-platform AppSettings keeps local desktop `close_to_tray = false` while taking `theme = "light"`.
+        let mut choices = BTreeMap::new();
+        choices.insert(BackupCategory::Profiles, CategorySource::Local);
+        choices.insert(BackupCategory::OverrideLibrary, CategorySource::Remote);
+        choices.insert(BackupCategory::AppSettings, CategorySource::Remote);
+        let merged = merge_conflict_backups(
+            &local,
+            &remote,
+            &choices,
+            ProfileNameConflictPolicy::Overwrite,
+        );
+        assert_eq!(merged.profiles.profiles[0].content, local.profiles.profiles[0].content);
+        assert_eq!(merged.profiles.override_library.items[0].name, "Remote Override");
+        assert_eq!(merged.shell.theme, "light");
+        assert!(!merged.shell.close_to_tray, "cross-platform merge keeps local desktop tray setting");
+
+        // 3) Same-name profile conflict with KeepCopy saves remote profile as a separate copy
+        //    and remaps profile-scoped visual rules taken from remote.
+        let mut copy_choices = BTreeMap::new();
+        copy_choices.insert(BackupCategory::Profiles, CategorySource::Remote);
+        copy_choices.insert(BackupCategory::VisualRules, CategorySource::Remote);
+        let kept_copy = merge_conflict_backups(
+            &local,
+            &remote,
+            &copy_choices,
+            ProfileNameConflictPolicy::KeepCopy,
+        );
+        assert_eq!(kept_copy.profiles.profiles.len(), 2);
+        assert_eq!(kept_copy.profiles.profiles[0].name, "机场 A");
+        assert_eq!(kept_copy.profiles.profiles[0].content, local.profiles.profiles[0].content);
+        assert_eq!(kept_copy.profiles.profiles[1].name, "机场 A (copy)");
+        assert_eq!(kept_copy.profiles.profiles[1].content, remote.profiles.profiles[0].content);
+        let copy_id = kept_copy.profiles.profiles[1].id.clone();
+        assert_ne!(copy_id, "p1");
+        assert_eq!(
+            kept_copy.profiles.visual_rules.rules[0].scope,
+            crate::visual_rules::VisualRuleScope::Profile {
+                profile_id: copy_id
+            }
+        );
+
+        // BackupDetail exposes category counts.
+        let detail = describe("test.json", &to_text(&local).unwrap()).unwrap();
+        assert_eq!(detail.override_count, 1);
+        assert_eq!(detail.visual_rule_count, 1);
+        assert_eq!(detail.custom_node_count, 0);
     }
 }

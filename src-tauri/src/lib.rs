@@ -5790,6 +5790,8 @@ impl BackendAction {
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
             TrayCommand::UnfixGroup(group) => Self::UnfixGroup(group),
+            // T6 wires full handling
+            TrayCommand::TestGroup(_) | TrayCommand::SelectFastest(_) => Self::TestAll,
             TrayCommand::TestAll => Self::TestAll,
             TrayCommand::RefreshAllProfiles => Self::RefreshAllProfiles,
             TrayCommand::CopyProxyEnv => Self::CopyProxyEnv,

@@ -380,6 +380,8 @@ pub enum TrayCommand {
     Profile(String),
     Node { group: String, node: String },
     UnfixGroup(String),
+    TestGroup(String),
+    SelectFastest(String),
     TestAll,
     RefreshAllProfiles,
     CopyProxyEnv,
@@ -519,15 +521,25 @@ fn groups_menu(
                 .collect();
             ordered.sort_by_key(|&(_, fav)| !fav);
 
-            let mut nodes: Vec<TrayEntry> = Vec::with_capacity(ordered.len().min(MAX_NODES) + 4);
+            let mut nodes: Vec<TrayEntry> = Vec::with_capacity(ordered.len().min(MAX_NODES) + 6);
+            nodes.push(action(
+                format!("test-group{SEP}{}", group.name),
+                quick_action_label("test-group", locale),
+                snapshot.connected,
+            ));
+            nodes.push(action(
+                format!("select-fastest{SEP}{}", group.name),
+                quick_action_label("select-fastest", locale),
+                snapshot.connected && !group.nodes.is_empty(),
+            ));
             if group.pinnable && group.fixed.is_some() {
                 nodes.push(action(
                     format!("unfix{SEP}{}", group.name),
                     i18n::tr_at(locale, Key::TrayUnfixGroup),
                     true,
                 ));
-                nodes.push(TrayEntry::Separator);
             }
+            nodes.push(TrayEntry::Separator);
             for (node, fav) in ordered.into_iter().take(MAX_NODES) {
                 let prefix = if fav { "★ " } else { "" };
                 nodes.push(check(
@@ -582,11 +594,54 @@ fn quick_action_label(id: &str, locale: Locale) -> &'static str {
     match (id, locale) {
         ("test-all", Locale::ZhCn) => "全部测速",
         ("test-all", Locale::En) => "Test all delays",
+        ("test-group", Locale::ZhCn) => "测速本组",
+        ("test-group", Locale::En) => "Test group",
+        ("select-fastest", Locale::ZhCn) => "选最快节点",
+        ("select-fastest", Locale::En) => "Select fastest",
         ("refresh-profiles", Locale::ZhCn) => "更新全部订阅",
         ("refresh-profiles", Locale::En) => "Update all subscriptions",
         ("copy-proxy-env", Locale::ZhCn) => "复制终端代理命令",
         ("copy-proxy-env", Locale::En) => "Copy proxy env command",
+        ("quick-pages", Locale::ZhCn) => "快捷页面",
+        ("quick-pages", Locale::En) => "Quick pages",
+        ("nav-connections", Locale::ZhCn) => "连接",
+        ("nav-connections", Locale::En) => "Connections",
+        ("nav-logs", Locale::ZhCn) => "日志",
+        ("nav-logs", Locale::En) => "Logs",
+        ("nav-rules", Locale::ZhCn) => "规则",
+        ("nav-rules", Locale::En) => "Rules",
+        ("nav-troubleshooting", Locale::ZhCn) => "排障",
+        ("nav-troubleshooting", Locale::En) => "Troubleshooting",
         _ => "",
+    }
+}
+
+fn quick_pages_menu(locale: Locale) -> TrayEntry {
+    TrayEntry::Submenu {
+        text: quick_action_label("quick-pages", locale).to_string(),
+        enabled: true,
+        items: vec![
+            action(
+                format!("nav{SEP}connections"),
+                quick_action_label("nav-connections", locale),
+                true,
+            ),
+            action(
+                format!("nav{SEP}logs"),
+                quick_action_label("nav-logs", locale),
+                true,
+            ),
+            action(
+                format!("nav{SEP}rules"),
+                quick_action_label("nav-rules", locale),
+                true,
+            ),
+            action(
+                format!("nav{SEP}troubleshooting"),
+                quick_action_label("nav-troubleshooting", locale),
+                true,
+            ),
+        ],
     }
 }
 
@@ -672,6 +727,7 @@ pub fn model_with_favorites(
     }
 
     entries.push(TrayEntry::Separator);
+    entries.push(quick_pages_menu(locale));
     entries.push(action(format!("nav{SEP}settings"), i18n::tr_at(locale, Key::TraySettings), true));
     entries.push(action("quit", i18n::tr_at(locale, Key::TrayQuit), true));
     entries
@@ -698,6 +754,8 @@ pub fn parse(id: &str) -> Option<TrayCommand> {
         "nav" => Some(TrayCommand::Navigate(first)),
         "node" => Some(TrayCommand::Node { group: first, node: parts.next()?.to_string() }),
         "unfix" => Some(TrayCommand::UnfixGroup(first)),
+        "test-group" if !first.is_empty() => Some(TrayCommand::TestGroup(first)),
+        "select-fastest" if !first.is_empty() => Some(TrayCommand::SelectFastest(first)),
         _ => None,
     }
 }
@@ -795,7 +853,10 @@ mod tests {
         assert_eq!(groups.len(), 1);
         let TrayEntry::Submenu { text, items: nodes, .. } = &groups[0] else { panic!("group") };
         assert_eq!(text, "节点选择  ·  香港 01");
-        assert!(matches!(&nodes[0], TrayEntry::Check { checked: true, text, .. } if text == "香港 01  ·  120 ms"));
+        assert!(matches!(&nodes[0], TrayEntry::Action { text, enabled: true, .. } if text == "测速本组"));
+        assert!(matches!(&nodes[1], TrayEntry::Action { text, enabled: true, .. } if text == "选最快节点"));
+        assert_eq!(nodes[2], TrayEntry::Separator);
+        assert!(matches!(&nodes[3], TrayEntry::Check { checked: true, text, .. } if text == "香港 01  ·  120 ms"));
 
         let Some(TrayEntry::Submenu { text, items, .. }) = find(&entries, "配置") else { panic!("profiles") };
         assert_eq!(text, "配置  ·  星河云");
@@ -819,7 +880,9 @@ mod tests {
         assert_eq!(text, "Proxy groups");
         let TrayEntry::Submenu { text: group_text, items: nodes, .. } = &groups[0] else { panic!("group") };
         assert_eq!(group_text, "节点选择  ·  香港 01");
-        assert!(matches!(&nodes[0], TrayEntry::Check { text, .. } if text == "香港 01  ·  120 ms"));
+        assert!(matches!(&nodes[0], TrayEntry::Action { text, enabled: true, .. } if text == "Test group"));
+        assert!(matches!(&nodes[1], TrayEntry::Action { text, enabled: true, .. } if text == "Select fastest"));
+        assert!(matches!(&nodes[3], TrayEntry::Check { text, .. } if text == "香港 01  ·  120 ms"));
 
         let Some(TrayEntry::Submenu { text, .. }) = find(&entries, "Profile") else { panic!("profiles") };
         assert_eq!(text, "Profile  ·  星河云");
@@ -853,7 +916,8 @@ mod tests {
         let entries = model(&snapshot, Locale::ZhCn);
         let Some(TrayEntry::Submenu { items: groups, .. }) = find(&entries, "代理组") else { panic!("groups") };
         let TrayEntry::Submenu { items: nodes, .. } = &groups[0] else { panic!("group") };
-        assert_eq!(nodes.len(), MAX_NODES + 2);
+        // 2 group actions + separator + MAX_NODES nodes + separator + more-nodes action.
+        assert_eq!(nodes.len(), MAX_NODES + 5);
         assert!(matches!(nodes.last(), Some(TrayEntry::Action { text, .. }) if text == "其余 5 个节点…"));
     }
 
@@ -882,11 +946,17 @@ mod tests {
         let entries = model(&connected(), Locale::ZhCn);
         let Some(TrayEntry::Submenu { items: groups, .. }) = find(&entries, "代理组") else { panic!("groups") };
         let TrayEntry::Submenu { items: nodes, .. } = &groups[0] else { panic!("group") };
-        let TrayEntry::Check { id, .. } = &nodes[1] else { panic!("node") };
+        let TrayEntry::Check { id, .. } = &nodes[4] else { panic!("node") };
         assert_eq!(
             parse(id),
             Some(TrayCommand::Node { group: "节点选择".to_string(), node: "日本 01".to_string() })
         );
+        let TrayEntry::Action { id: test_id, .. } = &nodes[0] else { panic!("test-group") };
+        let TrayEntry::Action { id: fastest_id, .. } = &nodes[1] else { panic!("select-fastest") };
+        assert_eq!(parse(test_id), Some(TrayCommand::TestGroup("节点选择".to_string())));
+        assert_eq!(parse(fastest_id), Some(TrayCommand::SelectFastest("节点选择".to_string())));
+        assert_eq!(parse(&format!("test-group{SEP}")), None);
+        assert_eq!(parse(&format!("select-fastest{SEP}")), None);
         assert_eq!(parse(&format!("mode{SEP}global")), Some(TrayCommand::Mode("global".to_string())));
         assert_eq!(parse(&format!("mode{SEP}bogus")), None);
         assert_eq!(parse(&format!("profile{SEP}a:b c")), Some(TrayCommand::Profile("a:b c".to_string())));
@@ -1170,40 +1240,41 @@ mod tests {
         // Manual + 2 pinnable auto groups; hidden group excluded.
         assert_eq!(groups.len(), 3);
 
-        // Manual group pins favorited "新加坡 01" first with ★ prefix while keeping raw node id.
+        // Manual group pins favorited "新加坡 01" first after header actions with ★ prefix while keeping raw node id.
         let TrayEntry::Submenu { items: manual_items, .. } = &groups[0] else {
             panic!("manual group");
         };
         assert!(matches!(
-            &manual_items[0],
+            &manual_items[3],
             TrayEntry::Check { id, text, checked: false, .. }
                 if text.starts_with("★ 新加坡 01")
                 && parse(id) == Some(TrayCommand::Node { group: "节点选择".into(), node: "新加坡 01".into() })
         ));
 
-        // Fixed pinnable auto group starts with UnfixGroup + separator, then pinned favorite "节点 42" even beyond MAX_NODES.
+        // Fixed pinnable auto group starts with TestGroup, SelectFastest, UnfixGroup + separator, then pinned favorite "节点 42" even beyond MAX_NODES.
         let TrayEntry::Submenu { items: auto_items, .. } = &groups[1] else {
             panic!("pinnable fixed auto group");
         };
         assert!(matches!(
-            &auto_items[0],
+            &auto_items[2],
             TrayEntry::Action { id, text, enabled: true }
                 if text == "恢复自动选择"
                 && parse(id) == Some(TrayCommand::UnfixGroup("自动测速".into()))
         ));
-        assert_eq!(auto_items[1], TrayEntry::Separator);
+        assert_eq!(auto_items[3], TrayEntry::Separator);
         assert!(matches!(
-            &auto_items[2],
+            &auto_items[4],
             TrayEntry::Check { id, text, checked: true, .. }
                 if text.starts_with("★ 节点 42")
                 && parse(id) == Some(TrayCommand::Node { group: "自动测速".into(), node: "节点 42".into() })
         ));
 
-        // Unfixed pinnable auto group has no unfix item.
+        // Unfixed pinnable auto group has TestGroup + SelectFastest + Separator + Check (no unfix item).
         let TrayEntry::Submenu { items: fallback_items, .. } = &groups[2] else {
             panic!("pinnable unfixed auto group");
         };
-        assert!(matches!(&fallback_items[0], TrayEntry::Check { .. }));
+        assert_eq!(fallback_items[2], TrayEntry::Separator);
+        assert!(matches!(&fallback_items[3], TrayEntry::Check { .. }));
 
         // English label for unfix item.
         let en_entries = model_with_favorites(&snapshot, &favorites, Locale::En);
@@ -1214,8 +1285,76 @@ mod tests {
             panic!("en auto group");
         };
         assert!(matches!(
-            &en_auto_items[0],
+            &en_auto_items[2],
             TrayEntry::Action { text, .. } if text == "Restore automatic"
         ));
+    }
+
+    #[test]
+    fn quick_pages_and_group_actions_respect_connection_state_and_group_limits() {
+        let mut disconnected = connected();
+        disconnected.connected = false;
+        let zh = model(&disconnected, Locale::ZhCn);
+        let Some(TrayEntry::Submenu { items: groups, .. }) = find(&zh, "代理组") else {
+            panic!("groups");
+        };
+        let TrayEntry::Submenu { items: g0, .. } = &groups[0] else {
+            panic!("group 0");
+        };
+        assert!(matches!(
+            &g0[0],
+            TrayEntry::Action { id, text, enabled: false }
+                if text == "测速本组" && parse(id) == Some(TrayCommand::TestGroup("节点选择".into()))
+        ));
+        assert!(matches!(
+            &g0[1],
+            TrayEntry::Action { id, text, enabled: false }
+                if text == "选最快节点" && parse(id) == Some(TrayCommand::SelectFastest("节点选择".into()))
+        ));
+
+        // Quick pages submenu exposes connections, logs, rules, and troubleshooting.
+        let Some(TrayEntry::Submenu { items: pages_zh, .. }) = find(&zh, "快捷页面") else {
+            panic!("quick pages zh");
+        };
+        let targets: Vec<Option<TrayCommand>> = pages_zh
+            .iter()
+            .map(|entry| match entry {
+                TrayEntry::Action { id, enabled: true, .. } => parse(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            vec![
+                Some(TrayCommand::Navigate("connections".into())),
+                Some(TrayCommand::Navigate("logs".into())),
+                Some(TrayCommand::Navigate("rules".into())),
+                Some(TrayCommand::Navigate("troubleshooting".into())),
+            ]
+        );
+
+        let en = model(&connected(), Locale::En);
+        let Some(TrayEntry::Submenu { items: pages_en, .. }) = find(&en, "Quick pages") else {
+            panic!("quick pages en");
+        };
+        let labels_en: Vec<&str> = pages_en
+            .iter()
+            .filter_map(|e| match e {
+                TrayEntry::Action { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels_en, vec!["Connections", "Logs", "Rules", "Troubleshooting"]);
+
+        // MAX_GROUPS cap stays enforced even with new group actions.
+        let mut many = connected();
+        many.node_catalog = (0..MAX_GROUPS + 3)
+            .map(|i| group(&format!("Group {i}"), "manual", "HK", &["HK"]))
+            .collect();
+        let many_entries = model(&many, Locale::ZhCn);
+        let Some(TrayEntry::Submenu { items: capped, .. }) = find(&many_entries, "代理组") else {
+            panic!("capped groups");
+        };
+        assert_eq!(capped.len(), MAX_GROUPS + 2);
     }
 }

@@ -12,13 +12,17 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::backup::{self, BackupFile, WebDavAccount};
+use crate::backup::{
+    self, BackupCategory, BackupDiffSummary, BackupFile, CategorySource,
+    ProfileNameConflictPolicy, WebDavAccount,
+};
 use crate::i18n::{self, Key};
 use crate::secret_store::{SecretBackend, SecretStoreStatus, WEBDAV_SYNC_PASSPHRASE_KEY};
 use crate::shell::{ShellState, resolve_sync_interval_mins, resolve_sync_max_remote};
@@ -39,11 +43,17 @@ pub enum SyncPhase {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictResolution {
     KeepLocal,
     UseRemote,
+    MergeByCategory {
+        #[serde(default)]
+        categories: BTreeMap<BackupCategory, CategorySource>,
+        #[serde(default)]
+        profile_conflict: ProfileNameConflictPolicy,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +88,10 @@ pub struct SyncConflictInfo {
     pub remote_updated_ms: u64,
     pub remote_encrypted: bool,
     pub remote_hash: String,
+    /// Structured, sanitized local-vs-remote diff summary computed when the
+    /// remote revision was readable at conflict detection time (R7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<BackupDiffSummary>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +455,30 @@ fn record_failure(cursor: &mut SyncCursor, path: &Path, now_ms: u64, error: &str
     let _ = write_cursor(path, cursor);
 }
 
+/// Downloads and parses a remote sync revision to compute a sanitized local-vs-remote
+/// diff summary for conflict resolution UI (R7).
+pub fn compute_conflict_diff(
+    transport: &dyn SyncTransport,
+    local_file: &BackupFile,
+    remote_file_name: &str,
+    passphrase: Option<&str>,
+) -> Result<BackupDiffSummary, String> {
+    let raw = transport
+        .get_revision(remote_file_name)?
+        .ok_or_else(|| i18n::tr(Key::WebdavUnknownBackup).to_string())?;
+    let parsed = backup::parse_with_passphrase(&raw, passphrase)?;
+    Ok(backup::diff_backups(local_file, &parsed))
+}
+
+fn try_compute_conflict_diff(
+    transport: &dyn SyncTransport,
+    local_file: &BackupFile,
+    remote_file_name: &str,
+    passphrase: Option<&str>,
+) -> Option<BackupDiffSummary> {
+    compute_conflict_diff(transport, local_file, remote_file_name, passphrase).ok()
+}
+
 /// Runs one bidirectional sync cycle.
 ///
 /// `apply_remote` is invoked ONLY after the remote payload has been downloaded,
@@ -494,6 +532,12 @@ pub fn run_sync_cycle(
                 if ctx.local_is_empty {
                     pull_revision(transport, cursor, ctx, &meta, apply_remote)
                 } else {
+                    let diff = try_compute_conflict_diff(
+                        transport,
+                        &ctx.local_file,
+                        &meta.file,
+                        ctx.passphrase.as_deref(),
+                    );
                     let info = SyncConflictInfo {
                         detected_ms: ctx.now_ms,
                         local_hash,
@@ -503,6 +547,7 @@ pub fn run_sync_cycle(
                         remote_updated_ms: meta.updated_ms,
                         remote_encrypted: meta.encrypted,
                         remote_hash: meta.content_hash,
+                        diff,
                     };
                     cursor.conflict = Some(info.clone());
                     cursor.last_error = Some(i18n::tr(Key::SyncConflictPaused).to_string());
@@ -531,6 +576,12 @@ pub fn run_sync_cycle(
                     }
                     (false, true) => pull_revision(transport, cursor, ctx, &meta, apply_remote),
                     (true, true) => {
+                        let diff = try_compute_conflict_diff(
+                            transport,
+                            &ctx.local_file,
+                            &meta.file,
+                            ctx.passphrase.as_deref(),
+                        );
                         let info = SyncConflictInfo {
                             detected_ms: ctx.now_ms,
                             local_hash,
@@ -540,6 +591,7 @@ pub fn run_sync_cycle(
                             remote_updated_ms: meta.updated_ms,
                             remote_encrypted: meta.encrypted,
                             remote_hash: meta.content_hash,
+                            diff,
                         };
                         cursor.conflict = Some(info.clone());
                         cursor.last_error = Some(i18n::tr(Key::SyncConflictPaused).to_string());
@@ -557,8 +609,10 @@ pub fn run_sync_cycle(
     outcome
 }
 
-/// Explicitly resolves a paused sync conflict by either uploading local as the
-/// next revision (`KeepLocal`) or snapshotting + pulling remote (`UseRemote`).
+/// Explicitly resolves a paused sync conflict by uploading local (`KeepLocal`),
+/// snapshotting + pulling remote (`UseRemote`), or merging selected categories
+/// from both sides (`MergeByCategory`), snapshotting + applying locally, and
+/// uploading the merged result as the next revision (R7).
 pub fn resolve_conflict(
     resolution: ConflictResolution,
     transport: &dyn SyncTransport,
@@ -596,6 +650,77 @@ pub fn resolve_conflict(
                 return Ok(SyncOutcome::UpToDate);
             };
             pull_revision(transport, cursor, ctx, &meta, apply_remote)
+        }
+        ConflictResolution::MergeByCategory {
+            categories,
+            profile_conflict,
+        } => {
+            let secret = resolve_upload_passphrase(ctx.encrypted, ctx.passphrase.as_deref())?;
+            let target = latest_remote.or_else(|| {
+                cursor.conflict.as_ref().map(|c| RemoteSyncMeta {
+                    rev: c.remote_rev,
+                    file: c.remote_file.clone(),
+                    content_hash: c.remote_hash.clone(),
+                    encrypted: c.remote_encrypted,
+                    device: c.remote_device.clone(),
+                    updated_ms: c.remote_updated_ms,
+                })
+            });
+            let Some(meta) = target else {
+                cursor.conflict = None;
+                cursor.last_error = None;
+                let _ = write_cursor(ctx.cursor_path, cursor);
+                return Ok(SyncOutcome::UpToDate);
+            };
+            let raw = transport
+                .get_revision(&meta.file)?
+                .ok_or_else(|| i18n::tr(Key::WebdavUnknownBackup).to_string())?;
+            let remote_file = backup::parse_with_passphrase(&raw, ctx.passphrase.as_deref())?;
+            let mut merged = backup::merge_conflict_backups(
+                &ctx.local_file,
+                &remote_file,
+                &categories,
+                profile_conflict,
+            );
+            merged.created_ms = ctx.now_ms;
+
+            let post_apply_local_hash = apply_remote(merged.clone())?;
+            let merged_hash = backup::canonical_content_hash(&merged);
+            let next_rev = meta
+                .rev
+                .max(cursor.last_synced_rev)
+                .max(cursor.conflict.as_ref().map(|c| c.remote_rev).unwrap_or(0))
+                .saturating_add(1);
+            let body = backup::to_text_with_passphrase(&merged, secret)?;
+            let file_name = sync_file_name(next_rev, &merged.device, ctx.now_ms, ctx.encrypted);
+            transport.put_revision(&file_name, &body)?;
+            let new_meta = RemoteSyncMeta {
+                rev: next_rev,
+                file: file_name.clone(),
+                content_hash: merged_hash.clone(),
+                encrypted: ctx.encrypted,
+                device: merged.device.clone(),
+                updated_ms: ctx.now_ms,
+            };
+            transport.put_meta(&new_meta)?;
+            let rotated = rotate_old_revisions(transport, &file_name, ctx.max_remote);
+
+            cursor.last_synced_rev = next_rev;
+            cursor.last_synced_file = Some(file_name.clone());
+            cursor.last_synced_local_hash = Some(post_apply_local_hash);
+            cursor.last_synced_remote_hash = Some(merged_hash);
+            cursor.last_synced_ms = Some(ctx.now_ms);
+            cursor.conflict = None;
+            cursor.last_error = None;
+            cursor.consecutive_failures = 0;
+            cursor.next_retry_after_ms = None;
+            let _ = write_cursor(ctx.cursor_path, cursor);
+
+            Ok(SyncOutcome::Uploaded {
+                rev: next_rev,
+                file: file_name,
+                rotated,
+            })
         }
     }
 }
@@ -990,6 +1115,7 @@ mod tests {
             remote_updated_ms: 1_700_000_010_000,
             remote_encrypted: false,
             remote_hash: "remote".into(),
+            diff: None,
         });
         let keep_local = resolve_conflict(
             ConflictResolution::KeepLocal,
@@ -1102,5 +1228,218 @@ mod tests {
         assert!(!debouncer.mark_dirty(t0 + Duration::from_secs(6)));
         debouncer.set_suppressed(false);
         assert!(!debouncer.take_if_ready(t0 + Duration::from_secs(20)));
+    }
+
+    #[test]
+    fn conflict_carries_diff_and_merge_by_category_preserves_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_a_path = dir.path().join("cursor-a.json");
+        let cursor_b_path = dir.path().join("cursor-b.json");
+        let transport = MockTransport::new();
+
+        // Both start synced at rev 1.
+        let base = make_backup("dev-a", "light", true);
+        let mut cursor_a = SyncCursor::default();
+        let ctx_a1 = SyncContext {
+            local_file: base.clone(),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_001_000,
+            manual: false,
+            cursor_path: &cursor_a_path,
+        };
+        run_sync_cycle(&transport, &mut cursor_a, &ctx_a1, &mut |_| unreachable!()).unwrap();
+
+        let mut cursor_b = SyncCursor::default();
+        let ctx_b1 = SyncContext {
+            local_file: make_backup("dev-b", "light", true),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_002_000,
+            manual: false,
+            cursor_path: &cursor_b_path,
+        };
+        assert_eq!(
+            run_sync_cycle(&transport, &mut cursor_b, &ctx_b1, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::UpToDate
+        );
+
+        // Device A edits OverrideLibrary + modifies "Sub A" and uploads rev 2.
+        let mut remote_v2 = make_backup("dev-a", "light", true);
+        remote_v2.profiles.profiles[0].content = "mixed-port: 7892\nproxies: []\n".into();
+        remote_v2
+            .profiles
+            .override_library
+            .items
+            .push(crate::override_library::OverrideItem {
+                id: "ov1".into(),
+                name: "Remote DNS".into(),
+                content: "dns:\n  enable: true\n".into(),
+                ..Default::default()
+            });
+        let ctx_a2 = SyncContext {
+            local_file: remote_v2,
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_010_000,
+            manual: false,
+            cursor_path: &cursor_a_path,
+        };
+        assert!(matches!(
+            run_sync_cycle(&transport, &mut cursor_a, &ctx_a2, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::Uploaded { rev: 2, .. }
+        ));
+
+        // Device B edits "Sub A" differently + adds a local visual rule + changes theme.
+        let mut local_v2 = make_backup("dev-b", "dark", true);
+        local_v2.profiles.profiles[0].content = "mixed-port: 7895\nproxies: []\n".into();
+        local_v2
+            .profiles
+            .visual_rules
+            .rules
+            .push(crate::visual_rules::VisualRule {
+                id: "vr1".into(),
+                rule_type: crate::visual_rules::VisualRuleType::DomainSuffix,
+                value: "local.example".into(),
+                policy: "DIRECT".into(),
+                ..Default::default()
+            });
+        let ctx_b2 = SyncContext {
+            local_file: local_v2,
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_020_000,
+            manual: false,
+            cursor_path: &cursor_b_path,
+        };
+        let detected = run_sync_cycle(&transport, &mut cursor_b, &ctx_b2, &mut |_| unreachable!()).unwrap();
+        let SyncOutcome::ConflictDetected(info) = detected else {
+            panic!("expected conflict");
+        };
+        let diff = info.diff.expect("conflict must include structured diff summary");
+        assert!(diff.has_changes);
+        let prof_diff = diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::Profiles)
+            .unwrap();
+        assert_eq!(prof_diff.name_conflicts, vec!["Sub A"]);
+        let ov_diff = diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::OverrideLibrary)
+            .unwrap();
+        assert_eq!(ov_diff.added, vec!["Remote DNS"]);
+
+        // Resolve via MergeByCategory: take remote OverrideLibrary, merge remote Profiles with KeepCopy,
+        // keep local VisualRules & AppSettings.
+        let mut choices = BTreeMap::new();
+        choices.insert(BackupCategory::Profiles, CategorySource::Remote);
+        choices.insert(BackupCategory::OverrideLibrary, CategorySource::Remote);
+        choices.insert(BackupCategory::VisualRules, CategorySource::Local);
+        choices.insert(BackupCategory::AppSettings, CategorySource::Local);
+        let mut applied_file: Option<BackupFile> = None;
+        let outcome = resolve_conflict(
+            ConflictResolution::MergeByCategory {
+                categories: choices,
+                profile_conflict: ProfileNameConflictPolicy::KeepCopy,
+            },
+            &transport,
+            &mut cursor_b,
+            &ctx_b2,
+            &mut |merged| {
+                applied_file = Some(merged.clone());
+                Ok(backup::canonical_content_hash(&merged))
+            },
+        )
+        .unwrap();
+        assert!(matches!(outcome, SyncOutcome::Uploaded { rev: 3, .. }));
+        assert!(cursor_b.conflict.is_none());
+        assert_eq!(cursor_b.last_synced_rev, 3);
+
+        let merged = applied_file.expect("apply_remote must be called with merged backup");
+        assert_eq!(merged.profiles.profiles.len(), 2);
+        assert_eq!(merged.profiles.profiles[0].name, "Sub A");
+        assert_eq!(merged.profiles.profiles[1].name, "Sub A (copy)");
+        assert_eq!(merged.profiles.override_library.items[0].name, "Remote DNS");
+        assert_eq!(merged.profiles.visual_rules.rules[0].value, "local.example");
+        assert_eq!(merged.shell.theme, "dark");
+
+        // Backward-compatible serde representations for ConflictResolution and legacy SyncConflictInfo.
+        assert_eq!(
+            serde_json::from_str::<ConflictResolution>("\"keep_local\"").unwrap(),
+            ConflictResolution::KeepLocal
+        );
+        assert_eq!(
+            serde_json::from_str::<ConflictResolution>("\"use_remote\"").unwrap(),
+            ConflictResolution::UseRemote
+        );
+        let legacy_conflict_json = r#"{
+            "detected_ms": 1,
+            "local_hash": "a",
+            "remote_rev": 2,
+            "remote_file": "f.json",
+            "remote_device": "pc",
+            "remote_updated_ms": 3,
+            "remote_encrypted": false,
+            "remote_hash": "b"
+        }"#;
+        let legacy: SyncConflictInfo = serde_json::from_str(legacy_conflict_json).unwrap();
+        assert!(legacy.diff.is_none());
+
+        // Negative case: encrypted MergeByCategory with wrong passphrase fails cleanly
+        // without touching local state or clearing the conflict.
+        let enc_transport = MockTransport::new();
+        let mut cursor_enc_a = SyncCursor::default();
+        let enc_ctx_a = SyncContext {
+            local_file: make_backup("dev-a", "dark", true),
+            local_is_empty: false,
+            encrypted: true,
+            passphrase: Some("good-secret".into()),
+            max_remote: 10,
+            now_ms: 1_700_000_001_000,
+            manual: true,
+            cursor_path: &dir.path().join("cursor-enc-a.json"),
+        };
+        run_sync_cycle(&enc_transport, &mut cursor_enc_a, &enc_ctx_a, &mut |_| unreachable!()).unwrap();
+
+        let mut cursor_enc_b = SyncCursor::default();
+        let enc_ctx_b_wrong = SyncContext {
+            local_file: make_backup("dev-b", "light", true),
+            local_is_empty: false,
+            encrypted: true,
+            passphrase: Some("bad-secret".into()),
+            max_remote: 10,
+            now_ms: 1_700_000_002_000,
+            manual: true,
+            cursor_path: &dir.path().join("cursor-enc-b.json"),
+        };
+        let enc_conflict = run_sync_cycle(&enc_transport, &mut cursor_enc_b, &enc_ctx_b_wrong, &mut |_| unreachable!()).unwrap();
+        assert!(matches!(enc_conflict, SyncOutcome::ConflictDetected(ref c) if c.diff.is_none()));
+        let mut touched_local = false;
+        let err = resolve_conflict(
+            ConflictResolution::MergeByCategory {
+                categories: BTreeMap::from([(BackupCategory::AppSettings, CategorySource::Remote)]),
+                profile_conflict: ProfileNameConflictPolicy::Overwrite,
+            },
+            &enc_transport,
+            &mut cursor_enc_b,
+            &enc_ctx_b_wrong,
+            &mut |_| {
+                touched_local = true;
+                Ok(String::new())
+            },
+        );
+        assert!(err.is_err());
+        assert!(!touched_local, "wrong passphrase must not mutate local state");
+        assert!(cursor_enc_b.conflict.is_some(), "conflict must stay active after failed merge");
     }
 }
