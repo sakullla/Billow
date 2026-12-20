@@ -537,6 +537,7 @@ pub fn merge_platform(
     }
     backup.profiles.settings.tun = local_profiles.settings.tun.clone();
     backup.profiles.settings.system_proxy = local_profiles.settings.system_proxy.clone();
+    backup.profiles.settings.desktop_app_split = local_profiles.settings.desktop_app_split.clone();
     backup.profiles.tun_wanted = local_profiles.tun_wanted;
     backup.profiles.excluded_packages = local_profiles.excluded_packages.clone();
     backup.profiles.included_packages = local_profiles.included_packages.clone();
@@ -914,6 +915,7 @@ fn profile_semantically_equal(a: &ProfileBackupEntry, b: &ProfileBackupEntry) ->
         && a.auto_test == b.auto_test
         && a.auto_hide_timeouts == b.auto_hide_timeouts
         && a.hide_threshold == b.hide_threshold
+        && a.composite == b.composite
 }
 
 fn override_item_semantically_equal(
@@ -1189,6 +1191,7 @@ fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> Cate
     if lp.excluded_packages != rp.excluded_packages
         || lp.included_packages != rp.included_packages
         || lp.app_mode != rp.app_mode
+        || lp.settings.desktop_app_split != rp.settings.desktop_app_split
     {
         modified.push("app_routing".to_string());
     }
@@ -1198,7 +1201,7 @@ fn diff_app_settings_category(local: &BackupFile, incoming: &BackupFile) -> Cate
     // Check remaining kernel settings by comparing serialized values after ignoring already-checked sub-objects.
     let mut lk = serde_json::to_value(&lp.settings).unwrap_or(serde_json::Value::Null);
     let mut rk = serde_json::to_value(&rp.settings).unwrap_or(serde_json::Value::Null);
-    for key in ["dns", "tun", "system_proxy"] {
+    for key in ["dns", "tun", "system_proxy", "desktop_app_split"] {
         if let Some(map) = lk.as_object_mut() {
             map.remove(key);
         }
@@ -1276,6 +1279,7 @@ fn align_platform_with_backup(incoming: &mut BackupFile, local: &BackupFile) -> 
     }
     incoming.profiles.settings.tun = local.profiles.settings.tun.clone();
     incoming.profiles.settings.system_proxy = local.profiles.settings.system_proxy.clone();
+    incoming.profiles.settings.desktop_app_split = local.profiles.settings.desktop_app_split.clone();
     incoming.profiles.tun_wanted = local.profiles.tun_wanted;
     incoming.profiles.excluded_packages = local.profiles.excluded_packages.clone();
     incoming.profiles.included_packages = local.profiles.included_packages.clone();
@@ -1370,6 +1374,7 @@ pub fn apply_selected_categories(
                     .next_id
                     .max(aligned_incoming.profiles.next_id)
                     .max(max_profile_numeric_id(&merged.profiles.profiles) + 1);
+                let incoming_start = merged.profiles.profiles.len();
 
                 for inc in &aligned_incoming.profiles.profiles {
                     // Skip exact semantic duplicate already present locally under the same name,
@@ -1401,6 +1406,18 @@ pub fn apply_selected_categories(
                         remapped_profile_ids.insert(old_id, entry.id.clone());
                     }
                     merged.profiles.profiles.push(entry);
+                }
+
+                if !remapped_profile_ids.is_empty() {
+                    for profile in &mut merged.profiles.profiles[incoming_start..] {
+                        if let Some(ref mut composite) = profile.composite {
+                            for member_id in &mut composite.member_ids {
+                                if let Some(new_id) = remapped_profile_ids.get(member_id) {
+                                    *member_id = new_id.clone();
+                                }
+                            }
+                        }
+                    }
                 }
 
                 merged.profiles.next_id =
@@ -3180,5 +3197,187 @@ mod tests {
                 profile_id: "p3".into()
             }
         );
+    }
+
+    #[test]
+    fn composite_metadata_diff_keep_copy_member_remap_and_cross_platform_desktop_split() {
+        use crate::profile::{
+            CompositeConfig, CompositeDedupStrategy, DesktopAppSplit, DesktopAppSplitMode,
+            ProfileKind,
+        };
+
+        // 1) Composite metadata-only edit (same YAML content) is detected in diff_backups.
+        let mut local = sample_file();
+        local.platform = "desktop".into();
+        local.profiles.profiles[0].id = "p1".into();
+        local.profiles.profiles[0].name = "Sub A".into();
+        local.profiles.profiles[0].content = "mixed-port: 7890\n# local-a\n".into();
+        let mut local_combo = local.profiles.profiles[0].clone();
+        local_combo.id = "p2".into();
+        local_combo.name = "Local Combo".into();
+        local_combo.kind = ProfileKind::Composite;
+        local_combo.source.clear();
+        local_combo.content = "mixed-port: 7890\n# combo\n".into();
+        local_combo.composite = Some(CompositeConfig {
+            member_ids: vec!["p1".into()],
+            include_custom_nodes: false,
+            include_keywords: vec!["HK".into()],
+            exclude_keywords: Vec::new(),
+            dedup: CompositeDedupStrategy::PrefixSource,
+            auto_resync: false,
+            missing_members: Vec::new(),
+        });
+        let mut shared_local = local.profiles.profiles[0].clone();
+        shared_local.id = "p3".into();
+        shared_local.name = "Shared Sub".into();
+        shared_local.source = "https://example.com/shared.yaml".into();
+        shared_local.content = "mixed-port: 7890\n# shared\n".into();
+        local.profiles.profiles.push(local_combo.clone());
+        local.profiles.profiles.push(shared_local.clone());
+        local.profiles.next_id = 4;
+
+        let mut meta_changed = local.clone();
+        meta_changed.profiles.profiles[1]
+            .composite
+            .as_mut()
+            .unwrap()
+            .auto_resync = true;
+        let meta_diff = diff_backups(&local, &meta_changed);
+        let prof_diff = meta_diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::Profiles)
+            .unwrap();
+        assert!(prof_diff.changed, "composite metadata edit must appear in diff");
+        assert!(prof_diff.modified.contains(&"Local Combo".to_string()));
+        assert!(prof_diff.name_conflicts.contains(&"Local Combo".to_string()));
+
+        // 2) KeepCopy remaps incoming composite.member_ids (even when composite precedes its
+        //    members in the incoming list) while keeping local composite member_ids intact.
+        let mut incoming = sample_file();
+        incoming.platform = "desktop".into();
+        incoming.profiles.profiles.clear();
+        let mut remote_combo = local_combo.clone();
+        remote_combo.id = "p4".into();
+        remote_combo.name = "Remote Combo".into();
+        remote_combo.composite = Some(CompositeConfig {
+            member_ids: vec!["p1".into(), "p2".into(), "p9".into()],
+            include_custom_nodes: true,
+            include_keywords: Vec::new(),
+            exclude_keywords: Vec::new(),
+            dedup: CompositeDedupStrategy::AppendIndex,
+            auto_resync: true,
+            missing_members: Vec::new(),
+        });
+        let mut remote_sub_a = local.profiles.profiles[0].clone();
+        remote_sub_a.id = "p1".into();
+        remote_sub_a.name = "Sub A".into();
+        remote_sub_a.content = "mixed-port: 7890\n# remote-a-modified\n".into();
+        let mut remote_sub_b = local.profiles.profiles[0].clone();
+        remote_sub_b.id = "p2".into();
+        remote_sub_b.name = "Sub B".into();
+        remote_sub_b.content = "mixed-port: 7890\n# remote-b\n".into();
+        let mut remote_shared = shared_local.clone();
+        remote_shared.id = "p9".into();
+
+        // Put Remote Combo BEFORE its members to verify order-independent remapping.
+        incoming.profiles.profiles.push(remote_combo);
+        incoming.profiles.profiles.push(remote_sub_a);
+        incoming.profiles.profiles.push(remote_sub_b);
+        incoming.profiles.profiles.push(remote_shared);
+        incoming.profiles.next_id = 10;
+
+        let merged = apply_selected_categories(
+            &local,
+            &incoming,
+            &[BackupCategory::Profiles],
+            ProfileNameConflictPolicy::KeepCopy,
+        );
+        let sub_a_copy_id = merged
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.name == "Sub A (copy)")
+            .expect("Sub A (copy) created")
+            .id
+            .clone();
+        let sub_b_id = merged
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.name == "Sub B")
+            .expect("Sub B imported")
+            .id
+            .clone();
+        let local_combo_after = merged
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.name == "Local Combo")
+            .unwrap();
+        assert_eq!(
+            local_combo_after.composite.as_ref().unwrap().member_ids,
+            vec!["p1".to_string()],
+            "local composite member_ids must remain bound to local p1"
+        );
+        let remote_combo_after = merged
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.name == "Remote Combo")
+            .unwrap();
+        assert_eq!(
+            remote_combo_after.composite.as_ref().unwrap().member_ids,
+            vec![sub_a_copy_id, sub_b_id, "p3".to_string()],
+            "incoming composite member_ids must remap to merged member IDs"
+        );
+
+        // 3) Cross-platform restore from Android/iOS onto Desktop preserves local desktop_app_split
+        //    in both merge_platform and apply_selected_categories.
+        local.profiles.settings.desktop_app_split = DesktopAppSplit {
+            enabled: true,
+            mode: DesktopAppSplitMode::Exclude,
+            processes: vec!["firefox".into(), "curl".into()],
+        };
+        let mut mobile = sample_file();
+        mobile.platform = "android".into();
+        mobile.profiles.settings.desktop_app_split = DesktopAppSplit::default();
+
+        let local_shell = local.shell.apply(&ShellState::default());
+        let mut merged_full = mobile.clone();
+        assert!(merge_platform(
+            &mut merged_full,
+            "desktop",
+            &local.profiles,
+            &local_shell
+        ));
+        assert_eq!(
+            merged_full.profiles.settings.desktop_app_split,
+            local.profiles.settings.desktop_app_split
+        );
+
+        let merged_partial = apply_selected_categories(
+            &local,
+            &mobile,
+            &[BackupCategory::AppSettings],
+            ProfileNameConflictPolicy::Overwrite,
+        );
+        assert_eq!(
+            merged_partial.profiles.settings.desktop_app_split,
+            local.profiles.settings.desktop_app_split
+        );
+
+        // Same-platform diff reports desktop_app_split under app_routing (not kernel_general).
+        let mut desktop_other = local.clone();
+        desktop_other.profiles.settings.desktop_app_split.processes.push("ssh".into());
+        let split_diff = diff_backups(&local, &desktop_other);
+        let app_diff = split_diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::AppSettings)
+            .unwrap();
+        assert!(app_diff.changed);
+        assert!(app_diff.modified.contains(&"app_routing".to_string()));
+        assert!(!app_diff.modified.contains(&"kernel_general".to_string()));
     }
 }

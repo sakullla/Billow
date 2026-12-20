@@ -3440,7 +3440,7 @@ fn write_connections_export(
 ) -> Result<std::path::PathBuf, String> {
     let safe_name = validate_connections_export_filename(filename)?;
     if content.len() > MAX_CONNECTIONS_EXPORT_BYTES {
-        return Err("导出内容过大".to_string());
+        return Err(i18n::tr(i18n::Key::ExportConnectionsTooLarge).to_string());
     }
     std::fs::create_dir_all(directory)
         .map_err(|_| i18n::tr(i18n::Key::ExportConnectionsFailed).to_string())?;
@@ -4687,7 +4687,7 @@ fn restore_backup_text(
             if cats.is_empty() {
                 return Err(i18n::tr_args(
                     i18n::Key::BackupRestoreFailed,
-                    &[("reason", "请至少选择一个要恢复的分类")],
+                    &[("reason", i18n::tr(i18n::Key::BackupRestoreNoCategory))],
                 ));
             }
             let local_backup = current_backup(&app)?;

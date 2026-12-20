@@ -230,6 +230,7 @@ pub enum Key {
     TraySelectFastestDone,
     TraySelectFastestNone,
     ExportConnectionsFailed,
+    ExportConnectionsTooLarge,
     ExportProfileFailed,
     CompositeNeedMembers,
     CompositeNoNodes,
@@ -239,6 +240,7 @@ pub enum Key {
     BandwidthTestNoProbe,
     ManualCheckpointDefaultNote,
     BackupPreRestoreSnapshot,
+    BackupRestoreNoCategory,
 }
 
 impl Key {
@@ -602,6 +604,10 @@ impl Key {
                 "连接列表没有导出",
                 Some("Connections could not be exported"),
             ),
+            Self::ExportConnectionsTooLarge => (
+                "导出内容过大",
+                Some("Export content is too large"),
+            ),
             Self::ExportProfileFailed => (
                 "配置 YAML 没有导出",
                 Some("Profile YAML could not be exported"),
@@ -637,6 +643,10 @@ impl Key {
             Self::BackupPreRestoreSnapshot => (
                 "恢复备份前自动保护快照",
                 Some("Automatic protection snapshot before restore"),
+            ),
+            Self::BackupRestoreNoCategory => (
+                "请至少选择一个要恢复的分类",
+                Some("Select at least one category to restore"),
             ),
         }
     }
@@ -837,6 +847,7 @@ mod tests {
             Key::TraySelectFastestDone,
             Key::TraySelectFastestNone,
             Key::ExportConnectionsFailed,
+            Key::ExportConnectionsTooLarge,
             Key::ExportProfileFailed,
             Key::CompositeNeedMembers,
             Key::CompositeNoNodes,
@@ -846,6 +857,7 @@ mod tests {
             Key::BandwidthTestNoProbe,
             Key::ManualCheckpointDefaultNote,
             Key::BackupPreRestoreSnapshot,
+            Key::BackupRestoreNoCategory,
         ] {
             assert!(!tr_at(Locale::ZhCn, key).trim().is_empty(), "{key:?} has no Chinese text");
             assert!(!tr_at(Locale::En, key).trim().is_empty(), "{key:?} has no English text");

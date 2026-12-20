@@ -9678,21 +9678,7 @@ impl ProfileBook {
                 self.input_error = None;
                 self.persist_checked()?;
                 if self.active_id.as_deref() == Some(profile_id.as_str()) {
-                    self.disabled_rules.clear();
-                    self.recompute_effective();
-                    if kernel.running()
-                        && matches!(
-                            self.platform,
-                            ClientPlatform::Desktop | ClientPlatform::MacPacketTunnel
-                        )
-                    {
-                        let tun = self.takeover.tun;
-                        if let Err(StartError::Failed(msg) | StartError::Idle(msg)) =
-                            self.reload(kernel, tun, None)
-                        {
-                            self.notice = Some(msg);
-                        }
-                    }
+                    self.reload_active_composite_profile(kernel);
                 }
             }
             None => {
@@ -9780,20 +9766,7 @@ impl ProfileBook {
 
                 let active = self.active_id.as_deref() == Some(id);
                 if active {
-                    self.disabled_rules.clear();
-                    self.recompute_effective();
-                    if kernel.running() {
-                        let result = if self.platform == ClientPlatform::Android {
-                            self.reload_android_config(kernel)
-                        } else {
-                            self.reload(kernel, self.takeover.tun, None)
-                        };
-                        if let Err(StartError::Failed(msg) | StartError::Idle(msg)) = result {
-                            self.notice = Some(msg);
-                        } else {
-                            self.sync_runtime(kernel);
-                        }
-                    }
+                    self.reload_active_composite_profile(kernel);
                 }
                 if !config.missing_members.is_empty() {
                     self.notice = Some(crate::i18n::tr_args(
@@ -9812,6 +9785,33 @@ impl ProfileBook {
                 self.profiles[index].refresh_failure = Some(reason.clone());
                 self.persist();
                 Err(reason)
+            }
+        }
+    }
+
+    fn reload_active_composite_profile(&mut self, kernel: &mut dyn KernelLaunch) {
+        self.disabled_rules.clear();
+        self.recompute_effective();
+        if kernel.running() {
+            let result = if self.platform == ClientPlatform::Android {
+                self.reload_android_config(kernel)
+            } else {
+                self.reload(kernel, self.takeover.tun, None)
+            };
+            if let Err(StartError::Failed(msg) | StartError::Idle(msg)) = result {
+                self.notice = Some(msg);
+            } else {
+                self.sync_runtime(kernel);
+            }
+        } else {
+            self.runtime_base = None;
+            if self.platform == ClientPlatform::MacPacketTunnel {
+                if let Ok(yaml) = self.effective_config() {
+                    kernel.set_engine(self.engine);
+                    if let Err(msg) = self.apply_selected_profile(kernel, &yaml) {
+                        self.notice = Some(msg);
+                    }
+                }
             }
         }
     }
@@ -11015,6 +11015,17 @@ impl ProfileBook {
         nodes::set_probe(&self.settings.test_url, self.settings.test_timeout_ms_or_default());
         self.recompute_effective();
         if !kernel.running() {
+            if restart {
+                self.runtime_base = None;
+                if self.platform == ClientPlatform::MacPacketTunnel && self.active_id.is_some() {
+                    if let Ok(yaml) = self.effective_config() {
+                        kernel.set_engine(self.engine);
+                        if let Err(error) = self.apply_selected_profile(kernel, &yaml) {
+                            self.input_error = Some(error);
+                        }
+                    }
+                }
+            }
             return self.publish(kernel);
         }
         if self.platform == ClientPlatform::Android {
@@ -25679,5 +25690,392 @@ rules:
         assert_eq!(kernel0.seen_slot_counts, vec![3, 1, 0], "degrades 3 -> 1 -> 0");
         assert!(book3.node_probe_suppressed);
         assert!(book3.node_probe_slots().is_empty());
+    }
+
+    #[test]
+    fn offline_device_settings_and_composite_edits_invalidate_stale_runtime_base() {
+        let sub_a = "mixed-port: 7890\nproxies:\n  - {name: 'HK 01', type: ss, server: hk.example, port: 443, cipher: aes-128-gcm, password: a}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: ['HK 01']}\nrules:\n  - MATCH,Proxy\n";
+        let sub_b = "mixed-port: 7890\nproxies:\n  - {name: 'JP 01', type: ss, server: jp.example, port: 443, cipher: aes-128-gcm, password: b}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: ['JP 01']}\nrules:\n  - MATCH,Proxy\n";
+        let sub_b_v2 = "mixed-port: 7890\nproxies:\n  - {name: 'JP 01', type: ss, server: jp.example, port: 443, cipher: aes-128-gcm, password: b}\n  - {name: 'SG 01', type: ss, server: sg.example, port: 443, cipher: aes-128-gcm, password: c}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: ['JP 01', 'SG 01']}\nrules:\n  - MATCH,Proxy\n";
+
+        // 1) iOS disconnected: enable() seeds runtime_base while !kernel.running().
+        //    Subsequent TUN tuning save, composite edit, and composite resync must invalidate runtime_base
+        //    so effective_config() (and ios_vpn_prepare_active) emits the fresh YAML.
+        let dir = temp_dir("ios-offline-invalidate");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Ios);
+        let id_a = book.add_local("SubA", sub_a).profiles[0].id.clone();
+        let id_b = book.add_local("SubB", sub_b).profiles[1].id.clone();
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let combo = book
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: None,
+                    name: "Combo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec![id_a.clone()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: Vec::new(),
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: false,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        let combo_id = combo
+            .profiles
+            .iter()
+            .find(|p| p.kind == "composite")
+            .unwrap()
+            .id
+            .clone();
+        let _ = book.enable(&combo_id, &RejectSource, &mut kernel);
+        assert_eq!(book.active_id.as_deref(), Some(combo_id.as_str()));
+        let initial_yaml = book.effective_config().unwrap();
+        assert!(initial_yaml.contains("HK 01") && !initial_yaml.contains("JP 01"));
+
+        // Seed a stale runtime_base to prove save_device_settings explicitly clears it
+        // before publish / effective_config when !kernel.running().
+        book.runtime_base = Some(initial_yaml.clone());
+        let mut next_settings = book.settings.clone();
+        next_settings.tun.mtu = 1420;
+        next_settings.tun.route_exclude_address = Some(vec!["10.0.0.0/8".into()]);
+        next_settings.tun.dns_hijack = vec!["198.18.0.1:53".into()];
+        let saved = book.save_settings(
+            next_settings,
+            &mut kernel,
+            &mut MemoryProxy::default(),
+            &mut MemoryTun::default(),
+            &mut MemoryVpn::default(),
+        );
+        assert!(saved.input_error.is_none());
+        assert!(book.runtime_base.is_none());
+        let after_tun = book.effective_config().unwrap();
+        let doc: Value = serde_yaml::from_str(&after_tun).unwrap();
+        assert_eq!(doc["tun"]["mtu"].as_u64(), Some(1420));
+        assert_eq!(doc["tun"]["route-exclude-address"][0].as_str(), Some("10.0.0.0/8"));
+        assert_eq!(doc["tun"]["dns-hijack"][0].as_str(), Some("198.18.0.1:53"));
+
+        // Seed stale runtime_base, then edit active composite offline.
+        book.runtime_base = Some(after_tun.clone());
+        book.save_composite_profile(
+            SaveCompositeProfileInput {
+                id: Some(combo_id.clone()),
+                name: "Combo".into(),
+                config: CompositeConfig {
+                    member_ids: vec![id_a.clone(), id_b.clone()],
+                    include_custom_nodes: false,
+                    include_keywords: Vec::new(),
+                    exclude_keywords: Vec::new(),
+                    dedup: CompositeDedupStrategy::PrefixSource,
+                    auto_resync: false,
+                    missing_members: Vec::new(),
+                },
+            },
+            &mut kernel,
+        )
+        .unwrap();
+        assert!(book.runtime_base.is_none());
+        let after_edit = book.effective_config().unwrap();
+        assert!(after_edit.contains("JP 01"));
+
+        // Seed stale runtime_base, update member B, then resync active composite offline.
+        book.runtime_base = Some(after_edit);
+        book.profiles.iter_mut().find(|p| p.id == id_b).unwrap().content = sub_b_v2.into();
+        book.resync_composite_profile(&combo_id, &mut kernel).unwrap();
+        assert!(book.runtime_base.is_none());
+        assert!(book.effective_config().unwrap().contains("SG 01"));
+
+        // 2) MacPacketTunnel disconnected: TUN save, composite edit, and composite resync
+        //    invalidate runtime_base and re-stage the updated YAML via select_packet_profile.
+        #[derive(Default)]
+        struct MacOfflineTunnel {
+            prepared: Vec<String>,
+        }
+        impl KernelLaunch for MacOfflineTunnel {
+            fn select_packet_profile(&mut self, yaml: &str) -> Result<(), String> {
+                self.prepared.push(yaml.to_string());
+                Ok(())
+            }
+            fn start_or_reload(&mut self, _: &str) -> Result<(), String> {
+                panic!("offline macOS Packet Tunnel must not start kernel");
+            }
+        }
+        let dir2 = temp_dir("mac-packet-offline-invalidate");
+        let mut book2 = ProfileBook::open(&dir2.0);
+        book2.set_platform(ClientPlatform::MacPacketTunnel);
+        book2.engine = Engine::Rust;
+        let id_a2 = book2.add_local("SubA", sub_a).profiles[0].id.clone();
+        let id_b2 = book2.add_local("SubB", sub_b).profiles[1].id.clone();
+        let mut mac_kernel = MacOfflineTunnel::default();
+        let combo2_id = book2
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: None,
+                    name: "MacCombo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec![id_a2.clone()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: Vec::new(),
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: false,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut mac_kernel,
+            )
+            .unwrap()
+            .profiles
+            .iter()
+            .find(|p| p.kind == "composite")
+            .unwrap()
+            .id
+            .clone();
+        let _ = book2.enable(&combo2_id, &RejectSource, &mut mac_kernel);
+        assert_eq!(mac_kernel.prepared.len(), 1);
+
+        let mut mac_settings = book2.settings.clone();
+        mac_settings.tun.mtu = 1380;
+        mac_settings.tun.route_exclude_address = Some(vec!["172.16.0.0/12".into()]);
+        let mac_saved = book2.save_settings(
+            mac_settings,
+            &mut mac_kernel,
+            &mut MemoryProxy::default(),
+            &mut MemoryTun::default(),
+            &mut MemoryVpn::default(),
+        );
+        assert!(mac_saved.input_error.is_none());
+        assert_eq!(mac_kernel.prepared.len(), 2);
+        let staged_doc: Value = serde_yaml::from_str(mac_kernel.prepared.last().unwrap()).unwrap();
+        assert_eq!(staged_doc["tun"]["mtu"].as_u64(), Some(1380));
+        assert_eq!(staged_doc["tun"]["route-exclude-address"][0].as_str(), Some("172.16.0.0/12"));
+
+        book2
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: Some(combo2_id.clone()),
+                    name: "MacCombo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec![id_a2.clone(), id_b2.clone()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: Vec::new(),
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: false,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut mac_kernel,
+            )
+            .unwrap();
+        assert_eq!(mac_kernel.prepared.len(), 3);
+        assert!(mac_kernel.prepared.last().unwrap().contains("JP 01"));
+
+        book2.profiles.iter_mut().find(|p| p.id == id_b2).unwrap().content = sub_b_v2.into();
+        book2.resync_composite_profile(&combo2_id, &mut mac_kernel).unwrap();
+        assert_eq!(mac_kernel.prepared.len(), 4);
+        assert!(mac_kernel.prepared.last().unwrap().contains("SG 01"));
+
+        // 3) Desktop disconnected after enable()+disconnect(): editing desktop_app_split
+        //    clears stale runtime_base so effective_config() reflects the split rule.
+        let dir3 = temp_dir("desktop-offline-split-invalidate");
+        let mut book3 = ProfileBook::open(&dir3.0);
+        book3.set_platform(ClientPlatform::Desktop);
+        let p1 = book3.add_local("SubA", sub_a).profiles[0].id.clone();
+        let mut dk = FakeKernel { running: None, fail: false, calls: 0 };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        let _ = book3.enable(&p1, &RejectSource, &mut dk);
+        let _ = book3.disconnect(&mut dk, &mut proxy, &mut tun, &mut vpn);
+        book3.runtime_base = Some(sub_a.to_string());
+        book3
+            .set_desktop_app_split(
+                DesktopAppSplit {
+                    enabled: true,
+                    mode: DesktopAppSplitMode::Exclude,
+                    processes: vec!["firefox".into()],
+                },
+                &mut dk,
+                &mut proxy,
+                &mut tun,
+                &mut vpn,
+            )
+            .unwrap();
+        assert!(book3.runtime_base.is_none());
+        let desktop_yaml = book3.effective_config().unwrap();
+        assert!(desktop_yaml.contains("PROCESS-NAME,firefox,DIRECT"));
+    }
+
+    #[test]
+    fn save_composite_profile_reloads_android_live_and_syncs_desktop_runtime() {
+        let sub_a = "mixed-port: 7890\nproxies:\n  - {name: 'HK 01', type: ss, server: hk.example, port: 443, cipher: aes-128-gcm, password: a}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: ['HK 01']}\nrules:\n  - MATCH,Proxy\n";
+        let sub_b = "mixed-port: 7890\nproxies:\n  - {name: 'JP 01', type: ss, server: jp.example, port: 443, cipher: aes-128-gcm, password: b}\nproxy-groups:\n  - {name: Proxy, type: select, proxies: ['JP 01']}\nrules:\n  - MATCH,Proxy\n";
+
+        // 1) Android running: save_composite_profile dispatches reload_android_config
+        //    (calling reload_config rather than start_or_reload) and updates runtime_base.
+        struct AndroidLiveKernel {
+            reloaded: Vec<String>,
+            start_calls: u32,
+        }
+        impl KernelLaunch for AndroidLiveKernel {
+            fn start_or_reload(&mut self, _: &str) -> Result<(), String> {
+                self.start_calls += 1;
+                Ok(())
+            }
+            fn reload_config(&mut self, yaml: &str) -> Result<(), String> {
+                self.reloaded.push(yaml.to_string());
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                true
+            }
+        }
+        let dir = temp_dir("android-composite-live-reload");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        let id_a = book.add_local("SubA", sub_a).profiles[0].id.clone();
+        let id_b = book.add_local("SubB", sub_b).profiles[1].id.clone();
+        let mut android_kernel = AndroidLiveKernel {
+            reloaded: Vec::new(),
+            start_calls: 0,
+        };
+        let combo_id = book
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: None,
+                    name: "AndroidCombo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec![id_a.clone()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: Vec::new(),
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: false,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut android_kernel,
+            )
+            .unwrap()
+            .profiles
+            .iter()
+            .find(|p| p.kind == "composite")
+            .unwrap()
+            .id
+            .clone();
+        book.active_id = Some(combo_id.clone());
+        book.runtime_base = Some(sub_a.to_string());
+        book.save_composite_profile(
+            SaveCompositeProfileInput {
+                id: Some(combo_id.clone()),
+                name: "AndroidCombo".into(),
+                config: CompositeConfig {
+                    member_ids: vec![id_a.clone(), id_b.clone()],
+                    include_custom_nodes: false,
+                    include_keywords: Vec::new(),
+                    exclude_keywords: Vec::new(),
+                    dedup: CompositeDedupStrategy::PrefixSource,
+                    auto_resync: false,
+                    missing_members: Vec::new(),
+                },
+            },
+            &mut android_kernel,
+        )
+        .unwrap();
+        assert_eq!(android_kernel.start_calls, 0, "Android live composite edit must use reload_config");
+        assert_eq!(android_kernel.reloaded.len(), 1);
+        assert!(android_kernel.reloaded[0].contains("JP 01"));
+        assert!(book.effective_config().unwrap().contains("JP 01"));
+
+        // 2) Desktop running: save_composite_profile reloads kernel AND runs sync_runtime
+        //    to refresh runtime_catalog from the live kernel.
+        struct DesktopCatalogKernel {
+            reloaded: Vec<String>,
+            catalog_calls: usize,
+        }
+        impl KernelLaunch for DesktopCatalogKernel {
+            fn start_or_reload(&mut self, yaml: &str) -> Result<(), String> {
+                self.reloaded.push(yaml.to_string());
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                true
+            }
+            fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
+                self.catalog_calls += 1;
+                let mut catalog = nodes::RuntimeCatalog::default();
+                catalog.now.insert("Proxy".to_string(), "JP 01".to_string());
+                Arc::new(catalog)
+            }
+        }
+        let dir2 = temp_dir("desktop-composite-sync-runtime");
+        let mut book2 = ProfileBook::open(&dir2.0);
+        book2.set_platform(ClientPlatform::Desktop);
+        let id_a2 = book2.add_local("SubA", sub_a).profiles[0].id.clone();
+        let id_b2 = book2.add_local("SubB", sub_b).profiles[1].id.clone();
+        let mut desktop_kernel = DesktopCatalogKernel {
+            reloaded: Vec::new(),
+            catalog_calls: 0,
+        };
+        let combo2_id = book2
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: None,
+                    name: "DesktopCombo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec![id_a2.clone()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: Vec::new(),
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: false,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut desktop_kernel,
+            )
+            .unwrap()
+            .profiles
+            .iter()
+            .find(|p| p.kind == "composite")
+            .unwrap()
+            .id
+            .clone();
+        book2.active_id = Some(combo2_id.clone());
+        book2.runtime_base = Some(sub_a.to_string());
+        let before_calls = desktop_kernel.catalog_calls;
+        let _ = book2
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: Some(combo2_id.clone()),
+                    name: "DesktopCombo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec![id_a2.clone(), id_b2.clone()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: Vec::new(),
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: false,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut desktop_kernel,
+            )
+            .unwrap();
+        assert_eq!(desktop_kernel.reloaded.len(), 1);
+        assert!(desktop_kernel.reloaded[0].contains("JP 01"));
+        assert!(
+            desktop_kernel.catalog_calls > before_calls,
+            "save_composite_profile must call sync_runtime to refresh node_catalog"
+        );
+        assert_eq!(
+            book2.runtime_catalog.now.get("Proxy").map(String::as_str),
+            Some("JP 01")
+        );
     }
 }
