@@ -198,6 +198,11 @@ export interface BandwidthTestRequest {
   label: string | null
 }
 
+/** Cross-page launch signal for the Troubleshooting panel (R3). */
+export interface TroubleshootingRequest {
+  id: number
+}
+
 const CONFIG_TAB_KEY = 'billow.configTab'
 const CUSTOM_NODES_ENABLED_KEY = 'billow.customNodesEnabled'
 export function readConfigTab(): ConfigViewTab {
@@ -247,6 +252,7 @@ export const PAGES: { id: PageId; label: string; icon: string; mobile: boolean; 
 
 export function resolvePage(value: string | null | undefined): PageId {
   if (value === 'nodes') return 'proxies'
+  if (value === 'troubleshooting') return 'logs'
   return PAGES.some((page) => page.id === value) ? (value as PageId) : 'home'
 }
 
@@ -522,6 +528,8 @@ export function createStore(backend: Backend) {
   const rulesMatcherRequest = ref<RulesMatcherRequest | null>(null)
   /** Cross-page launch signal for the on-demand BandwidthTestDialog (R8); `null` keeps it unmounted. */
   const bandwidthTestRequest = ref<BandwidthTestRequest | null>(null)
+  /** Cross-page launch signal for opening TroubleshootingPanel from tray or palette (R3). */
+  const troubleshootingRequest = ref<TroubleshootingRequest | null>(null)
   /** The DNS query dialog, opened from settings, palette, connections, or logs (R31, R7). */
   const dnsQueryOpen = ref(false)
   /** Optional prefilled domain handed to DnsQueryDialog when opened via `openDnsQuery(domain)` (R7). */
@@ -1158,6 +1166,7 @@ export function createStore(backend: Backend) {
   let profilesActionSeq = 0
   let rulesMatcherSeq = 0
   let bandwidthRequestSeq = 0
+  let troubleshootingRequestSeq = 0
   let probeRunSeq = 0
   let bandwidthRunSeq = 0
   let activeServiceProbeRunId: number | null = null
@@ -1209,6 +1218,15 @@ export function createStore(backend: Backend) {
 
   function closeBandwidthTest() {
     bandwidthTestRequest.value = null
+  }
+
+  /** Open the Troubleshooting panel from tray navigation or global commands (R3). */
+  function openTroubleshooting() {
+    troubleshootingRequest.value = { id: ++troubleshootingRequestSeq }
+  }
+
+  function clearTroubleshooting() {
+    troubleshootingRequest.value = null
   }
 
   function nextBandwidthRunId(): number {
@@ -2988,6 +3006,9 @@ export function createStore(backend: Backend) {
     bandwidthTestRequest,
     openBandwidthTest,
     closeBandwidthTest,
+    troubleshootingRequest,
+    openTroubleshooting,
+    clearTroubleshooting,
     dnsQueryOpen,
     dnsQueryPrefill,
     openDnsQuery,

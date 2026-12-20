@@ -2297,6 +2297,11 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       throw new Error('请至少选择一个要恢复的分类')
     }
     captureWorkspaceSnapshot('auto_sync_pull')
+    if (selected.has('custom_nodes')) {
+      state.custom_nodes = profiles.custom_nodes
+        ? normalizeCustomNodesState(profiles.custom_nodes)
+        : emptyCustomNodesState()
+    }
     if (selected.has('profiles')) {
       const incoming = (profiles.profiles as unknown[]).map((raw, index): ProfileItem => {
         const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
@@ -2357,11 +2362,6 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
               ? active
               : null
       }
-    }
-    if (selected.has('custom_nodes')) {
-      state.custom_nodes = profiles.custom_nodes
-        ? normalizeCustomNodesState(profiles.custom_nodes)
-        : emptyCustomNodesState()
     }
     if (selected.has('override_library')) {
       if (profiles.override_library && typeof profiles.override_library === 'object') {

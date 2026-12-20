@@ -644,6 +644,17 @@ export function formatMbps(bytesPerSec: number | null | undefined): string {
   return `${formatNumber(mbps, digits)} Mbps`
 }
 
+const OPAQUE_SECRET_SCHEMES = new Set(['vmess:', 'ssr:'])
+
+function safeDecodeHash(hash: string): string {
+  if (!hash) return ''
+  try {
+    return decodeURIComponent(hash)
+  } catch {
+    return hash
+  }
+}
+
 /**
  * Redacts credentials, tokens and query secrets from a subscription URL,
  * deep link, or node share URI before displaying it in banners or reports (R3, R8, R9).
@@ -655,26 +666,27 @@ export function redactSecretUrl(raw: string): string {
     const parsed = new URL(trimmed)
     const scheme = parsed.protocol.toLowerCase()
     if (scheme === 'http:' || scheme === 'https:') {
+      const auth = parsed.username || parsed.password ? '•••@' : ''
       const host = parsed.host
       const path = parsed.pathname && parsed.pathname !== '/' ? `${parsed.pathname.slice(0, 20)}${parsed.pathname.length > 20 ? '…' : ''}` : ''
       const query = parsed.search ? '?•••' : ''
-      return `${scheme}//${host}${path}${query}`
+      return `${scheme}//${auth}${host}${path}${query}`
+    }
+    const hash = safeDecodeHash(parsed.hash)
+    if (OPAQUE_SECRET_SCHEMES.has(scheme) || (scheme === 'ss:' && !parsed.username && !parsed.password)) {
+      return `${scheme}//•••${hash}`
     }
     if (parsed.username || parsed.password) {
       const host = parsed.host
-      const hash = parsed.hash ? decodeURIComponent(parsed.hash) : ''
       return `${scheme}//•••@${host}${hash}`
     }
     return `${scheme}//${parsed.host || '•••'}${parsed.search ? '?•••' : ''}`
   } catch {
     const schemeIdx = trimmed.indexOf('://')
     if (schemeIdx > 0) {
-      const scheme = trimmed.slice(0, schemeIdx + 3)
-      const rest = trimmed.slice(schemeIdx + 3)
-      const preview = rest.length > 12 ? `${rest.slice(0, 6)}…${rest.slice(-4)}` : '•••'
-      return `${scheme}${preview}`
+      return `${trimmed.slice(0, schemeIdx + 3).toLowerCase()}•••`
     }
-    return trimmed.length > 24 ? `${trimmed.slice(0, 12)}…` : trimmed
+    return '•••'
   }
 }
 

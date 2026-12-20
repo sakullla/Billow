@@ -354,6 +354,9 @@ describe('T7 format helpers (formatMbps, redactSecretUrl, csvEscape)', () => {
     expect(redactSecretUrl('https://sub.example.com/api/v1/subscribe?token=secret123&flag=1')).toBe(
       'https://sub.example.com/api/v1/subscribe?•••',
     )
+    expect(redactSecretUrl('http://alice:supersecret@proxy.example.com:8080')).toBe(
+      'http://•••@proxy.example.com:8080',
+    )
     expect(redactSecretUrl('vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?security=tls#HK%2001')).toBe(
       'vless://•••@hk.example.com:443#HK 01',
     )
@@ -361,6 +364,43 @@ describe('T7 format helpers (formatMbps, redactSecretUrl, csvEscape)', () => {
       'billow://install-config?•••',
     )
     expect(redactSecretUrl('')).toBe('')
+  })
+
+  it('redacts opaque base64 node schemes, malformed percent hashes, and unparseable URIs without leaking secrets', () => {
+    const vmessPayload = 'eyJ2IjoiMiIsInBzIjoiSEsgMDEiLCJhZGQiOiIxLjIuMy40IiwicG9ydCI6IjQ0MyIsImlkIjoiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1In0='
+    const vmessRedacted = redactSecretUrl(`vmess://${vmessPayload}`)
+    expect(vmessRedacted).toBe('vmess://•••')
+    expect(vmessRedacted).not.toContain('eyJ2')
+    expect(redactSecretUrl(`vmess://${vmessPayload}#HK%2001`)).toBe('vmess://•••#HK 01')
+
+    const legacySsPayload = 'YWVzLTI1Ni1nY206c2VjcmV0cGFzc0AxLjIuMy40OjgzODg='
+    const legacySsRedacted = redactSecretUrl(`ss://${legacySsPayload}#HK%20Legacy`)
+    expect(legacySsRedacted).toBe('ss://•••#HK Legacy')
+    expect(legacySsRedacted).not.toContain('YWVz')
+    expect(redactSecretUrl(`ss://${legacySsPayload}`)).toBe('ss://•••')
+
+    // SIP002 ss:// with userinfo@host keeps host while masking credentials.
+    expect(redactSecretUrl('ss://YWVzLTI1Ni1nY206c2VjcmV0@1.2.3.4:8388#HK%2002')).toBe(
+      'ss://•••@1.2.3.4:8388#HK 02',
+    )
+
+    const ssrPayload = 'MS4yLjMuNDo4Mzg4Om9yaWdpbjphZXMtMjU2LWNmYjpwbGFpbjpjMlZqY21WMA=='
+    const ssrRedacted = redactSecretUrl(`ssr://${ssrPayload}`)
+    expect(ssrRedacted).toBe('ssr://•••')
+    expect(ssrRedacted).not.toContain('MS4y')
+
+    // Malformed percent-encoding in hash must not throw into fallback or leak UUID/password.
+    const badHash = redactSecretUrl('vless://secret-uuid-12345678@hk.example.com:443?security=tls#HK%ZZ')
+    expect(badHash).toBe('vless://•••@hk.example.com:443#HK%ZZ')
+    expect(badHash).not.toContain('secret')
+
+    // Unparseable credential URIs entering catch must never expose raw credential prefixes or suffixes.
+    const broken = redactSecretUrl('vless://secret-uuid-987654321@bad host:99999#HK')
+    expect(broken).toBe('vless://•••')
+    expect(broken).not.toContain('secret')
+    expect(broken).not.toContain('99999')
+
+    expect(redactSecretUrl('raw-opaque-secret-token-value-123456')).toBe('•••')
   })
 
   it('escapes CSV values and neutralizes spreadsheet formula injection', () => {

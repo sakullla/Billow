@@ -20,7 +20,7 @@ import {
 } from './proxyFilters'
 import { entryById, searchSettings } from './settings/catalog'
 import { classifySettingsEffect, settingsEffectMessage, useSettingsSave } from './settings/save'
-import { STORE, SETTINGS_TAB_ALIASES, createStore, resolveSettingsTab, type Store } from './store'
+import { STORE, SETTINGS_TAB_ALIASES, createStore, resolvePage, resolveSettingsTab, type Store } from './store'
 import {
   CUSTOM_PROFILE_ID,
   LANDING_GROUP_NAME,
@@ -2506,6 +2506,18 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     store.closeBandwidthTest()
     expect(store.bandwidthTestRequest.value).toBeNull()
 
+    expect(resolvePage('troubleshooting')).toBe('logs')
+    expect(resolvePage('nodes')).toBe('proxies')
+    expect(resolvePage('unknown-page')).toBe('home')
+    expect(store.troubleshootingRequest.value).toBeNull()
+    store.openTroubleshooting()
+    const firstTroubleId = store.troubleshootingRequest.value?.id ?? 0
+    expect(firstTroubleId).toBeGreaterThan(0)
+    store.openTroubleshooting()
+    expect(store.troubleshootingRequest.value?.id).toBe(firstTroubleId + 1)
+    store.clearTroubleshooting()
+    expect(store.troubleshootingRequest.value).toBeNull()
+
     // Duplicate, export YAML, manual checkpoint, full pipeline preview, composite profile
     const beforeCount = store.snapshot.value.profiles.length
     const dupTask = store.duplicateProfile('p1')
@@ -2591,5 +2603,57 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     expect(bwResult.bytes_received).toBeGreaterThan(0)
     expect(bwResult.avg_bps).toBeGreaterThan(0)
     expect(seenProgress.length).toBeGreaterThan(0)
+  })
+
+  it('demo applyBackup restores custom_nodes before resolving active_id = __custom__', async () => {
+    const backupText = JSON.stringify({
+      format: 'billow-backup',
+      version: 1,
+      app_version: '0.2.0',
+      platform: 'desktop',
+      device: 'local-pc',
+      created_ms: 1_700_000_000_000,
+      profiles: {
+        next_id: 2,
+        active_id: CUSTOM_PROFILE_ID,
+        profiles: [],
+        custom_nodes: {
+          nodes: [
+            {
+              id: 'cn-1',
+              name: '自建测试',
+              node_type: 'vless',
+              server: '1.2.3.4',
+              port: 443,
+              enabled: true,
+              raw_yaml: 'name: 自建测试\ntype: vless\nserver: 1.2.3.4\nport: 443\nuuid: 11111111-2222-3333-4444-555555555555',
+              dialer: null,
+              source: 'manual',
+              created_ms: 1_700_000_000_000,
+            },
+          ],
+          overlay_enabled: false,
+          rules_enabled: false,
+          rules: [],
+        },
+        settings: {},
+        tun_wanted: false,
+        excluded_packages: [],
+        included_packages: [],
+        app_mode: 'exclude',
+        chosen_mode: 'rule',
+      },
+      shell: { theme: 'system', close_to_tray: true, silent_start: false, language: 'zh-CN' },
+    })
+
+    // Restore into a fresh demo backend whose local custom_nodes list is empty.
+    const target = createDemoBackend({ profiles: false })
+    expect((await target.state()).custom_nodes.nodes).toHaveLength(0)
+
+    const restoring = target.restoreBackup(backupText)
+    await vi.runAllTimersAsync()
+    const restored = await restoring
+    expect(restored.custom_nodes.nodes.some((node) => node.enabled)).toBe(true)
+    expect(restored.active_id).toBe(CUSTOM_PROFILE_ID)
   })
 })
