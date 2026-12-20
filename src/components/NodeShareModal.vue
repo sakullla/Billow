@@ -32,24 +32,192 @@ const secretsRevealed = ref(false)
 const qrActionBusy = ref(false)
 let requestSeq = 0
 
+const SENSITIVE_QUERY_KEYS = new Set([
+  'password',
+  'auth',
+  'auth-str',
+  'auth_str',
+  'obfs-password',
+  'obfs_password',
+  'token',
+  'secret',
+  'secret-key',
+  'secret_key',
+  'pbk',
+  'sid',
+  'short-id',
+  'short_id',
+  'public-key',
+  'public_key',
+  'private-key',
+  'private_key',
+  'preshared-key',
+  'preshared_key',
+  'psk',
+  'uuid',
+  'pass',
+  'key',
+])
+
+const SENSITIVE_YAML_KEYS = new Set([
+  'password',
+  'uuid',
+  'token',
+  'auth',
+  'auth-str',
+  'auth_str',
+  'obfs-password',
+  'obfs_password',
+  'private-key',
+  'private_key',
+  'preshared-key',
+  'preshared_key',
+  'psk',
+  'secret',
+  'secret-key',
+  'secret_key',
+  'authorization',
+  'short-id',
+  'short_id',
+  'public-key',
+  'public_key',
+  'pbk',
+  'sid',
+])
+
 function maskSecretValue(value: string): string {
   if (!value) return '••••••••'
   return '••••••••'
+}
+
+function safeDecodeQueryKey(raw: string): string {
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
 }
 
 function maskShareUri(uri: string): string {
   const schemeIdx = uri.indexOf('://')
   if (schemeIdx < 0) return '••••••••'
   const scheme = uri.slice(0, schemeIdx).toLowerCase()
+  const prefix = uri.slice(0, schemeIdx + 3)
   if (scheme === 'vmess') {
-    return `${uri.slice(0, schemeIdx + 3)}••••••••`
+    return `${prefix}••••••••`
   }
+
   const rest = uri.slice(schemeIdx + 3)
-  const atIdx = rest.indexOf('@')
+  const hashIdx = rest.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest
+  const hash = hashIdx >= 0 ? rest.slice(hashIdx) : ''
+
+  const queryIdx = beforeHash.indexOf('?')
+  const authorityPath = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash
+  const rawQuery = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : null
+
+  let maskedAuthority = authorityPath
+  const atIdx = authorityPath.lastIndexOf('@')
   if (atIdx >= 0) {
-    return `${uri.slice(0, schemeIdx + 3)}••••••${rest.slice(atIdx)}`
+    maskedAuthority = `••••••${authorityPath.slice(atIdx)}`
+  } else if (scheme === 'ss' || scheme === 'ssr') {
+    maskedAuthority = '••••••••'
   }
-  return uri
+
+  let maskedQuery = rawQuery
+  if (rawQuery !== null && rawQuery.length > 0) {
+    maskedQuery = rawQuery
+      .split('&')
+      .map((part) => {
+        const eqIdx = part.indexOf('=')
+        if (eqIdx < 0) return part
+        const rawKey = part.slice(0, eqIdx)
+        const keyLower = safeDecodeQueryKey(rawKey).trim().toLowerCase()
+        if (SENSITIVE_QUERY_KEYS.has(keyLower)) {
+          return `${rawKey}=••••••••`
+        }
+        return part
+      })
+      .join('&')
+  }
+
+  return `${prefix}${maskedAuthority}${maskedQuery !== null ? `?${maskedQuery}` : ''}${hash}`
+}
+
+function maskInlineFlowSecrets(line: string, sensitiveKeys: ReadonlySet<string>): string {
+  if (!line.includes('{')) return line
+  return line.replace(
+    /([{,]\s*)(['"]?)([A-Za-z0-9_.-]+)\2(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^,}\]]+)/g,
+    (full, lead: string, quote: string, key: string, sep: string, val: string) => {
+      if (!sensitiveKeys.has(key.toLowerCase())) return full
+      if (!val.trim()) return full
+      return `${lead}${quote}${key}${quote}${sep}••••••••`
+    },
+  )
+}
+
+function maskYamlSecrets(
+  yaml: string,
+  fields: readonly { key: string; value: string; sensitive: boolean }[],
+): string {
+  const sensitiveKeys = new Set<string>(SENSITIVE_YAML_KEYS)
+  const sensitiveValues: string[] = []
+  for (const field of fields) {
+    if (!field.sensitive) continue
+    const lower = field.key.trim().toLowerCase()
+    if (lower) {
+      sensitiveKeys.add(lower)
+      const leaf = lower.split('.').pop()
+      if (leaf) sensitiveKeys.add(leaf)
+    }
+    if (field.value && field.value.length >= 6) {
+      sensitiveValues.push(field.value)
+    }
+  }
+
+  let maskBlockIndent: number | null = null
+  const maskedLines = yaml.split('\n').map((line) => {
+    const trimmed = line.trim()
+    const indent = line.length - line.trimStart().length
+
+    if (maskBlockIndent !== null) {
+      if (trimmed.length === 0) return line
+      if (indent > maskBlockIndent) {
+        const prefixMatch = line.match(/^(\s*(?:-\s+)?)/)
+        return `${prefixMatch ? prefixMatch[1] : ''}••••••••`
+      }
+      maskBlockIndent = null
+    }
+
+    const kvMatch = line.match(/^(\s*(?:-\s+)?)(['"]?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.*)$/)
+    if (kvMatch) {
+      const [, lead, quote, key, sep, valPart] = kvMatch
+      const keyLower = key!.toLowerCase()
+      const valTrimmed = valPart!.trim()
+      if (sensitiveKeys.has(keyLower)) {
+        if (valTrimmed.length === 0 || /^[|>][+-]?\d*$/.test(valTrimmed)) {
+          maskBlockIndent = indent
+          return line
+        }
+        if (!valTrimmed.startsWith('{') && !valTrimmed.startsWith('[')) {
+          return `${lead}${quote}${key}${quote}${sep}••••••••`
+        }
+      }
+    }
+
+    return maskInlineFlowSecrets(line, sensitiveKeys)
+  })
+
+  let result = maskedLines.join('\n')
+  if (sensitiveValues.length > 0) {
+    sensitiveValues.sort((a, b) => b.length - a.length)
+    for (const secret of sensitiveValues) {
+      if (result.includes(secret)) {
+        result = result.split(secret).join('••••••••')
+      }
+    }
+  }
+  return result
 }
 
 function matrixToSvgPath(matrix: boolean[][]): string {
@@ -149,6 +317,15 @@ const displayedUri = computed(() => {
     return maskShareUri(uri)
   }
   return uri
+})
+
+const displayedYaml = computed(() => {
+  const yaml = share.value?.yaml ?? ''
+  if (!yaml) return ''
+  if (isDetailMode.value && !secretsRevealed.value) {
+    return maskYamlSecrets(yaml, detail.value?.fields ?? [])
+  }
+  return yaml
 })
 
 async function buildQr(uri: string, seq: number) {
@@ -393,7 +570,7 @@ async function copyYaml() {
       </div>
 
       <div
-        v-if="detail && (detail.has_sensitive_fields || detail.share_uri)"
+        v-if="detail && (detail.has_sensitive_fields || detail.share_uri || displayedYaml !== (share.yaml ?? ''))"
         class="banner info small node-share-secret-bar"
         role="status"
         data-testid="node-share-secret-banner"
@@ -515,7 +692,7 @@ async function copyYaml() {
 
         <div v-if="yamlExpanded && share.yaml" class="field">
           <span>{{ t('customNodes.yamlEdit') }}</span>
-          <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ share.yaml }}</pre>
+          <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ displayedYaml }}</pre>
         </div>
       </template>
 
@@ -531,7 +708,7 @@ async function copyYaml() {
 
         <div v-if="share.yaml" class="field">
           <span>{{ t('customNodes.yamlEdit') }}</span>
-          <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ share.yaml }}</pre>
+          <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ displayedYaml }}</pre>
         </div>
       </template>
     </div>

@@ -821,8 +821,9 @@ function probeNodes(nodes: string[], label: string) {
 }
 
 function groupFailedCount(group: NodeGroup): number {
+  const nodes = catalogByName.value.get(group.name)?.nodes ?? group.nodes
   let count = 0
-  for (const node of group.nodes) {
+  for (const node of nodes) {
     if (!isFilterableProxyNode(node)) continue
     if (nodeState(node).failed) count += 1
   }
@@ -882,15 +883,27 @@ const shareNodeName = ref<string | null>(null)
 const mobileSheetTarget = ref<{ group: NodeGroup; node: NodeItem } | null>(null)
 
 let longPressTimer: ReturnType<typeof setTimeout> | null = null
+let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
 let longPressStart: { x: number; y: number } | null = null
 let suppressNextSelectClick = false
 
-function clearLongPress() {
+function clearSuppressClickTimer() {
+  if (suppressClickTimer !== null) {
+    clearTimeout(suppressClickTimer)
+    suppressClickTimer = null
+  }
+}
+
+function clearLongPress(resetSuppress = false) {
   if (longPressTimer !== null) {
     clearTimeout(longPressTimer)
     longPressTimer = null
   }
   longPressStart = null
+  if (resetSuppress) {
+    clearSuppressClickTimer()
+    suppressNextSelectClick = false
+  }
 }
 
 function openNodeDetail(node: NodeItem) {
@@ -907,16 +920,14 @@ function onNodePointerDown(event: PointerEvent, group: NodeGroup, node: NodeItem
   if (event.button !== 0 && event.pointerType !== 'touch') return
   const target = event.target as HTMLElement | null
   if (target?.closest('.delay, .node-fav, .node-more, .node-open-auto, .node-insecure')) return
-  clearLongPress()
+  clearLongPress(true)
   longPressStart = { x: event.clientX, y: event.clientY }
   longPressTimer = setTimeout(() => {
     longPressTimer = null
     longPressStart = null
-    suppressNextSelectClick = true
+    clearSuppressClickTimer()
     openMobileNodeSheet(group, node)
-    setTimeout(() => {
-      suppressNextSelectClick = false
-    }, 350)
+    suppressNextSelectClick = true
   }, 480)
 }
 
@@ -929,10 +940,18 @@ function onNodePointerMove(event: PointerEvent) {
 
 function onNodePointerEnd() {
   clearLongPress()
+  if (suppressNextSelectClick) {
+    clearSuppressClickTimer()
+    suppressClickTimer = setTimeout(() => {
+      suppressClickTimer = null
+      suppressNextSelectClick = false
+    }, 350)
+  }
 }
 
 function onNodeSelectClick(group: NodeGroup, node: NodeItem) {
   if (suppressNextSelectClick) {
+    clearSuppressClickTimer()
     suppressNextSelectClick = false
     return
   }
@@ -1352,7 +1371,7 @@ watch(toolbarEl, (element, previous) => {
 })
 
 onBeforeUnmount(() => {
-  clearLongPress()
+  clearLongPress(true)
   toolbarObserver?.disconnect()
   toolbarObserver = null
   if (locateTimer) clearTimeout(locateTimer)
@@ -2188,7 +2207,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys, store.isHomeGroupPinned(group.name)]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), groupFailedCount(group), busyKeys, store.isHomeGroupPinned(group.name)]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -2227,41 +2246,47 @@ onBeforeUnmount(() => {
             </span>
           </span>
         </button>
-        <button
-          v-if="snap.kernel_running && groupFailedCount(group) > 0"
-          type="button"
-          class="btn ghost sm group-retest-failed"
-          :disabled="store.testing.value"
-          :title="tr('仅重测该组失败节点')"
-          :aria-label="tr('仅重测该组失败节点')"
-          :data-testid="`retest-failed-group-${group.name}`"
-          @click="store.retestFailedNodes(group.name)"
+        <div
+          v-if="(snap.kernel_running && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed"
+          class="group-pill-actions"
+          :data-testid="`group-pill-actions-${group.name}`"
         >
-          <Icon name="refresh" :size="13" />
-          <span class="group-retest-failed-label">{{ tr('重测失败') }}</span>
-          <span class="mono">{{ groupFailedCount(group) }}</span>
-        </button>
-        <button
-          v-if="fastestCandidate(group)"
-          type="button"
-          class="btn ghost sm group-fastest"
-          :disabled="Boolean(store.busy[`select:${group.name}`])"
-          :title="tr('切换至当前最快的节点：{0} ({1})', { 0: fastestCandidate(group)!.node.name, 1: delayText(fastestCandidate(group)!.delay, false) })"
-          :data-testid="`pick-fastest-${group.name}`"
-          @click="pickFastest(group)"
-        >
-          <Icon name="zap" :size="13" />
-          <span class="group-fastest-label">{{ compact ? tr('最快') : tr('选最快') }}</span>
-        </button>
-        <button
-          v-if="group.fixed"
-          type="button"
-          class="btn ghost sm group-unfix"
-          :disabled="!snap.kernel_running || Boolean(store.busy[`select:${group.name}`])"
-          :title="snap.kernel_running ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
-          :data-testid="`unfix-group-${group.name}`"
-          @click="store.unfixGroup(group.name)"
-        > {{ tr('恢复自动') }} </button>
+          <button
+            v-if="snap.kernel_running && groupFailedCount(group) > 0"
+            type="button"
+            class="btn ghost sm group-retest-failed"
+            :disabled="store.testing.value"
+            :title="tr('仅重测该组失败节点')"
+            :aria-label="tr('仅重测该组失败节点')"
+            :data-testid="`retest-failed-group-${group.name}`"
+            @click="store.retestFailedNodes(group.name)"
+          >
+            <Icon name="refresh" :size="13" />
+            <span class="group-retest-failed-label">{{ tr('重测失败') }}</span>
+            <span class="mono">{{ groupFailedCount(group) }}</span>
+          </button>
+          <button
+            v-if="fastestCandidate(group)"
+            type="button"
+            class="btn ghost sm group-fastest"
+            :disabled="Boolean(store.busy[`select:${group.name}`])"
+            :title="tr('切换至当前最快的节点：{0} ({1})', { 0: fastestCandidate(group)!.node.name, 1: delayText(fastestCandidate(group)!.delay, false) })"
+            :data-testid="`pick-fastest-${group.name}`"
+            @click="pickFastest(group)"
+          >
+            <Icon name="zap" :size="13" />
+            <span class="group-fastest-label">{{ compact ? tr('最快') : tr('选最快') }}</span>
+          </button>
+          <button
+            v-if="group.fixed"
+            type="button"
+            class="btn ghost sm group-unfix"
+            :disabled="!snap.kernel_running || Boolean(store.busy[`select:${group.name}`])"
+            :title="snap.kernel_running ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
+            :data-testid="`unfix-group-${group.name}`"
+            @click="store.unfixGroup(group.name)"
+          > {{ tr('恢复自动') }} </button>
+        </div>
         <!-- Pin the group to the top of Home's group list; on phones this is the only pin entry (R4). -->
         <button
           v-if="canPickNode(group) && !group.hidden"
@@ -3456,6 +3481,12 @@ onBeforeUnmount(() => {
 .page.proxies .group.open .group-head .chevron {
   transform: rotate(180deg);
 }
+.page.proxies .group-pill-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
 .page.proxies .group-fastest,
 .page.proxies .group-unfix {
   position: relative;
@@ -3487,28 +3518,6 @@ onBeforeUnmount(() => {
   color: var(--fair-ink);
   font-size: var(--type-caption);
   font-weight: 620;
-}
-.compact .page.proxies .group-retest-failed {
-  position: absolute;
-  bottom: 11px;
-  right: 10px;
-  z-index: 1;
-  height: 24px;
-  min-height: 24px;
-  padding: 0 7px;
-  font-size: 11px;
-}
-.compact .page.proxies .group-head:has(.group-fastest) .group-retest-failed {
-  right: 72px;
-}
-.compact .page.proxies .group-head:has(.group-unfix) .group-retest-failed {
-  right: 126px;
-}
-.compact .page.proxies .group-head:has(.group-retest-failed) .group-now {
-  padding-right: 92px;
-}
-.compact .page.proxies .group-head:has(.group-fastest):has(.group-retest-failed) .group-now {
-  padding-right: 152px;
 }
 .compact .page.proxies .node-more {
   width: 28px;
@@ -3559,6 +3568,10 @@ onBeforeUnmount(() => {
   min-height: 68px;
   padding: 8px;
 }
+.compact .page.proxies .group-head:has(.group-pill-actions) .group-toggle {
+  min-height: 58px;
+  padding-bottom: 4px;
+}
 .compact .page.proxies .group-head-icon {
   width: 34px;
   height: 34px;
@@ -3576,15 +3589,6 @@ onBeforeUnmount(() => {
 .compact .page.proxies .group-now {
   min-height: 24px;
   gap: 6px;
-}
-.compact .page.proxies .group-head:has(.group-fastest) .group-now {
-  padding-right: 54px;
-}
-.compact .page.proxies .group-head:has(.group-unfix) .group-now {
-  padding-right: 116px;
-}
-.compact .page.proxies .group-head:has(.group-fastest):has(.group-unfix) .group-now {
-  padding-right: 176px;
 }
 .compact .page.proxies .group-pin,
 .compact .page.proxies .group-test,
@@ -3616,31 +3620,27 @@ onBeforeUnmount(() => {
   position: absolute;
   inset: -6px -2px -1px -2px;
 }
-.compact .page.proxies .group-fastest,
-.compact .page.proxies .group-unfix {
-  position: absolute;
-  bottom: 11px;
-  right: 10px;
-  z-index: 1;
-  height: 24px;
-  min-height: 24px;
-  padding: 0 7px;
-  font-size: 11px;
+.compact .page.proxies .group-pill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 2px 8px 6px 52px;
 }
-.compact .page.proxies .group-unfix {
-  max-width: 112px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.compact .page.proxies .group-pill-actions :is(.group-retest-failed, .group-fastest, .group-unfix) {
+  position: relative;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  max-width: 100%;
   white-space: nowrap;
 }
-.compact .page.proxies .group-head:has(.group-unfix) .group-fastest {
-  right: 126px;
-}
-.compact .page.proxies .group-fastest::after,
-.compact .page.proxies .group-unfix::after {
+.compact .page.proxies .group-pill-actions :is(.group-retest-failed, .group-fastest, .group-unfix)::after {
   content: '';
   position: absolute;
-  inset: -1px -2px -8px -2px;
+  inset: -4px -2px;
 }
 
 /* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */

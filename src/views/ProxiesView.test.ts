@@ -363,9 +363,11 @@ describe('ProxiesView native layout', () => {
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node-insecure::after\s*\{[^}]*position:\s*absolute;/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pin::after,\s*\.compact\s+\.page\.proxies\s+\.group-test::after\s*\{/)
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.node\s+\.delay::after\s*\{[^}]*position:\s*absolute;/)
-    // Compact group headers give row 2 full card width (no clipped chain badge/exit) and toolbar avoids harsh pure-black --bg stripe.
+    // Compact group headers give row 2 full card width (no clipped chain badge/exit) and place bottom pills in a non-overlapping flex row.
     expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-toggle\s*\{[^}]*width:\s*100%;/)
-    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-fastest,\s*\.compact\s+\.page\.proxies\s+\.group-unfix\s*\{[^}]*position:\s*absolute;/)
+    expect(proxiesVue).toMatch(/\.compact\s+\.page\.proxies\s+\.group-pill-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*6px;/)
+    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-retest-failed/)
+    expect(proxiesVue).not.toMatch(/\.compact\s+\.page\.proxies\s+\.group-head:has\(\.group-unfix\)\s+\.group-fastest/)
     expect(proxiesVue).toMatch(/\.page\.proxies\s+\.proxies-toolbar\s*\{[^}]*background:\s*color-mix\(in srgb,\s*var\(--chrome\)/)
   })
 
@@ -602,8 +604,155 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
       document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-pin"]')!.click()
       await flushPromises()
       expect(selectSpy).toHaveBeenCalledWith('自动选择', '日本 01')
+
+      // Holding > 830ms before releasing still suppresses the trailing click (no accidental node switch)
+      selectSpy.mockClear()
+      await nodeCard.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 50, clientY: 100 })
+      await vi.advanceTimersByTimeAsync(1200)
+      await flushPromises()
+      expect(document.querySelector('[data-testid="mobile-node-sheet"]')).not.toBeNull()
+      await nodeCard.trigger('pointerup')
+      await wrapper.get('[data-testid="node-select-日本 01"]').trigger('click')
+      await flushPromises()
+      expect(selectSpy).not.toHaveBeenCalled()
+
+      // After the post-release suppression window clears, a normal tap selects the node
+      await vi.advanceTimersByTimeAsync(400)
+      await wrapper.get('[data-testid="node-select-日本 01"]').trigger('click')
+      await flushPromises()
+      expect(selectSpy).toHaveBeenCalledWith('自动选择', '日本 01')
     } finally {
       vi.useRealTimers()
+    }
+  })
+
+  it('keeps per-group retest-failed button visible with unfiltered count when hideFailed is enabled (R2)', async () => {
+    const store = createStore(createDemoBackend())
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      active_id: 'demo',
+      node_catalog: [
+        group('节点选择', '日本 01', [
+          ['香港 01', 80],
+          ['日本 01', 120],
+          ['新加坡 01', null, true],
+          ['德国 01', null, true],
+        ]),
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="retest-failed-group-节点选择"]').text()).toContain('2')
+
+    // Enable hideFailed -> both failed nodes are filtered out of the visible list,
+    // yet the group header retest-failed button must still show the full catalog failed count (2).
+    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="hide-failed-nodes"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-group-card="节点选择"] [data-node="新加坡 01"]').exists()).toBe(false)
+    expect(wrapper.find('[data-group-card="节点选择"] [data-node="德国 01"]').exists()).toBe(false)
+    const retestBtn = wrapper.find('[data-testid="retest-failed-group-节点选择"]')
+    expect(retestBtn.exists()).toBe(true)
+    expect(retestBtn.text()).toContain('2')
+
+    const spy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined as never)
+    await retestBtn.trigger('click')
+    expect(spy).toHaveBeenCalledWith('节点选择')
+  })
+
+  it('renders compact group-head pill actions in a single non-overlapping flex container across ZH and EN (R2)', async () => {
+    const store = createStore(createDemoBackend())
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      active_id: 'demo',
+      node_catalog: [
+        {
+          name: '节点选择',
+          kind: 'manual',
+          group_type: 'select',
+          now: '日本 01',
+          sort: 'default',
+          pinnable: false,
+          fixed: '日本 01',
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '香港 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 45, failed: false },
+            { name: '日本 01', node_type: 'trojan', tags: ['UDP'], selected: true, delay_ms: 190, failed: false },
+            { name: '新加坡 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: null, failed: true },
+          ],
+        },
+        {
+          name: '自动选择',
+          kind: 'auto',
+          group_type: 'url-test',
+          now: '日本 01',
+          sort: 'default',
+          pinnable: true,
+          fixed: '日本 01',
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '香港 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: 45, failed: false },
+            { name: '日本 01', node_type: 'trojan', tags: ['UDP'], selected: true, delay_ms: 190, failed: false },
+            { name: '新加坡 01', node_type: 'vless', tags: ['UDP'], selected: false, delay_ms: null, failed: true },
+          ],
+        },
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+      applyLocale('zh-CN')
+    })
+    await flushPromises()
+
+    // Reveal the auto group via the filter sheet so both manual (3-pill stress) and pinned auto group are mounted
+    await wrapper.get('[data-testid="toggle-options"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="toggle-show-auto-groups"]')!.click()
+    document.querySelector<HTMLButtonElement>('[data-testid="close-proxy-filters"]')!.click()
+    await flushPromises()
+
+    for (const locale of ['zh-CN', 'en'] as const) {
+      applyLocale(locale)
+      await flushPromises()
+
+      // 3-pill combination: retest-failed + fastest + unfix all live in the flex container outside .group-toggle
+      const manualHead = wrapper.get('[data-group-card="节点选择"] .group-head')
+      const manualRow = manualHead.get('[data-testid="group-pill-actions-节点选择"]')
+      expect(manualRow.classes()).toContain('group-pill-actions')
+      expect(manualRow.find('[data-testid="retest-failed-group-节点选择"]').exists()).toBe(true)
+      expect(manualRow.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(true)
+      expect(manualRow.find('[data-testid="unfix-group-节点选择"]').exists()).toBe(true)
+      expect(manualHead.get('.group-toggle').find('.group-pill-actions').exists()).toBe(false)
+
+      // Pinned auto group with failed nodes: retest-failed + unfix live together in the flex container
+      const autoHead = wrapper.get('[data-group-card="自动选择"] .group-head')
+      const autoRow = autoHead.get('[data-testid="group-pill-actions-自动选择"]')
+      expect(autoRow.find('[data-testid="retest-failed-group-自动选择"]').exists()).toBe(true)
+      expect(autoRow.find('[data-testid="unfix-group-自动选择"]').exists()).toBe(true)
+      expect(autoHead.get('.group-toggle').find('.group-pill-actions').exists()).toBe(false)
     }
   })
 })
