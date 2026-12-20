@@ -1,7 +1,7 @@
 import Foundation
 import NetworkExtension
 
-/// Packet Tunnel extension embedding MetaCubeX/mihomo v1.19.34
+/// Packet Tunnel extension embedding MetaCubeX/mihomo v1.19.35
 /// (src-tauri/gen/apple/mihomo-ios -> libmihomo_ios.a).
 ///
 /// Swift owns the read side (PacketPump + readPackets), Go owns routing and

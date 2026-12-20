@@ -1,16 +1,16 @@
 {
   "repository": "https://github.com/MetaCubeX/mihomo",
-  "version": "v1.19.34",
-  "commit": "0455d0d28c4526937380505153e65a843d8612e8",
-  "sha256": "db0cc4145fe4024e9c2386bd4768bf23a69c8789610d56d7243819e2f77c0cfe",
+  "version": "v1.19.35",
+  "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
+  "sha256": "d30a404516000f336457e2e06af3b810b9296795e8ec5ff108da38fbb18b5715",
   "goVersion": "go1.26.11",
   "tags": [
     "with_gvisor",
     "cmfa"
   ],
-  "archiveUrl": "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/0455d0d28c4526937380505153e65a843d8612e8",
+  "archiveUrl": "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
   "ldflags": {
-    "main.version": "v1.19.34"
+    "main.version": "v1.19.35"
   },
   "buildMode": "c-archive",
   "moduleName": "billow_mihomo_bridge",

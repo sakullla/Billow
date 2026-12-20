@@ -114,7 +114,7 @@ let network = GoMihomoNetworkChanged()
 print("network_without_engine=\(network)")
 GoMihomoShutdown()
 
-let ok = versionLength > 0 && version == "v1.19.34" && start != 0 && message.contains("home directory")
+let ok = versionLength > 0 && version == "v1.19.35" && start != 0 && message.contains("home directory")
     && ingest == -1 && written == 0 && network == 1
 if !ok { exit(1) }
 

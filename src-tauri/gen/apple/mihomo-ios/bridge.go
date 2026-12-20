@@ -1,4 +1,4 @@
-// Package mihomoios embeds the pinned MetaCubeX/mihomo v1.19.34 build
+// Package mihomoios embeds the pinned MetaCubeX/mihomo v1.19.35 build
 // (commit 0455d0d28c4526937380505153e65a843d8612e8, build tags with_gvisor,cmfa)
 // as an iOS Go archive and drives it from the Billow Mihomo Packet Tunnel
 // extension.
