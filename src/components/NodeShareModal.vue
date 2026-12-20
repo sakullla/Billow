@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { t, tr } from '../lib/i18n'
+import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { encodeQrMatrix } from '../lib/qrEncode'
 import { useStore } from '../lib/store'
-import type { CustomNode, CustomNodeShare } from '../lib/types'
+import type { CustomNode, CustomNodeShare, NodeDetailView } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 
 const props = defineProps<{
   open: boolean
-  node: CustomNode | null
+  node?: CustomNode | null
+  nodeName?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -19,14 +21,36 @@ const emit = defineEmits<{
 const store = useStore()
 const loading = ref(false)
 const share = ref<CustomNodeShare | null>(null)
+const detail = ref<NodeDetailView | null>(null)
 const loadError = ref<string | null>(null)
 const qrSize = ref(0)
 const qrPath = ref('')
 const qrMatrix = shallowRef<boolean[][] | null>(null)
 const qrError = ref<string | null>(null)
 const yamlExpanded = ref(false)
+const secretsRevealed = ref(false)
 const qrActionBusy = ref(false)
 let requestSeq = 0
+
+function maskSecretValue(value: string): string {
+  if (!value) return '••••••••'
+  return '••••••••'
+}
+
+function maskShareUri(uri: string): string {
+  const schemeIdx = uri.indexOf('://')
+  if (schemeIdx < 0) return '••••••••'
+  const scheme = uri.slice(0, schemeIdx).toLowerCase()
+  if (scheme === 'vmess') {
+    return `${uri.slice(0, schemeIdx + 3)}••••••••`
+  }
+  const rest = uri.slice(schemeIdx + 3)
+  const atIdx = rest.indexOf('@')
+  if (atIdx >= 0) {
+    return `${uri.slice(0, schemeIdx + 3)}••••••${rest.slice(atIdx)}`
+  }
+  return uri
+}
 
 function matrixToSvgPath(matrix: boolean[][]): string {
   const parts: string[] = []
@@ -50,32 +74,108 @@ function resetState() {
   requestSeq += 1
   loading.value = false
   share.value = null
+  detail.value = null
   loadError.value = null
   qrSize.value = 0
   qrPath.value = ''
   qrMatrix.value = null
   qrError.value = null
   yamlExpanded.value = false
+  secretsRevealed.value = false
   qrActionBusy.value = false
 }
 
+const isDetailMode = computed(() => !props.node && Boolean(props.nodeName))
+
+const modalTitle = computed(() =>
+  isDetailMode.value ? tr('节点详情与分享') : t('customNodes.share.title'),
+)
+
 const modalSubtitle = computed(() => {
-  if (!props.node) return ''
-  return `${props.node.name} · ${props.node.protocol.toUpperCase()}`
+  if (props.node) {
+    return `${props.node.name} · ${props.node.protocol.toUpperCase()}`
+  }
+  if (detail.value) {
+    const proto = detail.value.protocol ? ` · ${detail.value.protocol.toUpperCase()}` : ''
+    return `${detail.value.name}${proto}`
+  }
+  return props.nodeName ?? ''
 })
 
-const isChainedNode = computed(() => Boolean(props.node && props.node.dialer.kind !== 'direct'))
+const isChainedNode = computed(() =>
+  Boolean((props.node && props.node.dialer.kind !== 'direct') || detail.value?.dialer_proxy),
+)
+
+const detailSourceLabel = computed(() => {
+  const src = detail.value?.source
+  if (!src) return ''
+  if (src === 'provider_cache') {
+    return detail.value?.provider ? `${tr('外部提供者缓存')} · ${detail.value.provider}` : tr('外部提供者缓存')
+  }
+  if (src === 'runtime_only') return tr('仅运行时元数据')
+  return tr('当前配置')
+})
+
+const detailBasicItems = computed(() => {
+  const d = detail.value
+  if (!d) return []
+  const rows: { label: string; value: string }[] = []
+  if (d.protocol) rows.push({ label: tr('协议'), value: d.protocol.toUpperCase() })
+  if (d.server) {
+    rows.push({
+      label: tr('服务器'),
+      value: d.port != null ? `${d.server}:${d.port}` : d.server,
+    })
+  }
+  if (d.transport) rows.push({ label: tr('传输层'), value: d.transport.toUpperCase() })
+  if (d.tls !== null) {
+    rows.push({
+      label: 'TLS',
+      value: d.tls ? (d.sni ? `TLS (${d.sni})` : 'TLS') : '—',
+    })
+  } else if (d.sni) {
+    rows.push({ label: 'SNI', value: d.sni })
+  }
+  if (d.udp !== null) rows.push({ label: 'UDP', value: d.udp ? 'UDP' : '—' })
+  if (d.dialer_proxy) rows.push({ label: tr('链式前置'), value: d.dialer_proxy })
+  if (detailSourceLabel.value) rows.push({ label: tr('来源'), value: detailSourceLabel.value })
+  return rows
+})
+
+const displayedUri = computed(() => {
+  const uri = share.value?.uri ?? ''
+  if (!uri) return ''
+  if (isDetailMode.value && !secretsRevealed.value) {
+    return maskShareUri(uri)
+  }
+  return uri
+})
+
+async function buildQr(uri: string, seq: number) {
+  try {
+    const matrix = await encodeQrMatrix(uri, { border: 2 })
+    if (seq !== requestSeq) return
+    qrSize.value = matrix.size
+    qrPath.value = matrixToSvgPath(matrix.data)
+    qrMatrix.value = matrix.data
+  } catch {
+    if (seq !== requestSeq) return
+    qrError.value = t('customNodes.share.qrFailed')
+  }
+}
 
 async function loadShare(nodeId: string) {
   const seq = ++requestSeq
   loading.value = true
   share.value = null
+  detail.value = null
   loadError.value = null
   qrSize.value = 0
   qrPath.value = ''
   qrMatrix.value = null
   qrError.value = null
   yamlExpanded.value = false
+  secretsRevealed.value = false
 
   const result = await store.exportNodeShare(nodeId)
   if (seq !== requestSeq) return
@@ -87,37 +187,74 @@ async function loadShare(nodeId: string) {
   share.value = result
 
   if (result.uri) {
-    try {
-      const matrix = await encodeQrMatrix(result.uri, { border: 2 })
-      if (seq !== requestSeq) return
-      qrSize.value = matrix.size
-      qrPath.value = matrixToSvgPath(matrix.data)
-      qrMatrix.value = matrix.data
-    } catch {
-      if (seq !== requestSeq) return
-      qrError.value = t('customNodes.share.qrFailed')
-    }
+    await buildQr(result.uri, seq)
   }
   if (seq === requestSeq) {
     loading.value = false
   }
 }
 
+async function loadDetail(name: string) {
+  const seq = ++requestSeq
+  loading.value = true
+  share.value = null
+  detail.value = null
+  loadError.value = null
+  qrSize.value = 0
+  qrPath.value = ''
+  qrMatrix.value = null
+  qrError.value = null
+  yamlExpanded.value = false
+  secretsRevealed.value = false
+
+  try {
+    const result = await store.nodeDetail(name)
+    if (seq !== requestSeq) return
+    detail.value = result
+    share.value = {
+      id: '',
+      name: result.name,
+      protocol: result.protocol,
+      uri: result.share_uri,
+      reason: result.share_unsupported_reason,
+      yaml: result.raw_yaml ?? '',
+    }
+    if (result.share_uri) {
+      await buildQr(result.share_uri, seq)
+    }
+  } catch (error) {
+    if (seq !== requestSeq) return
+    loadError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (seq === requestSeq) {
+      loading.value = false
+    }
+  }
+}
+
 watch(
-  () => [props.open, props.node?.id ?? null] as const,
-  ([open, nodeId]) => {
-    if (!open || !nodeId) {
+  () => [props.open, props.node?.id ?? null, props.nodeName ?? null] as const,
+  ([open, nodeId, name]) => {
+    if (!open || (!nodeId && !name)) {
       resetState()
       return
     }
-    void loadShare(nodeId)
+    if (nodeId) {
+      void loadShare(nodeId)
+    } else if (name) {
+      void loadDetail(name)
+    }
   },
   { immediate: true },
 )
 
 function retryLoad() {
-  if (!props.node?.id || loading.value) return
-  void loadShare(props.node.id)
+  if (loading.value) return
+  if (props.node?.id) {
+    void loadShare(props.node.id)
+  } else if (props.nodeName) {
+    void loadDetail(props.nodeName)
+  }
 }
 
 function buildQrSvgText(): string | null {
@@ -224,7 +361,7 @@ async function copyYaml() {
 <template>
   <Modal
     :open="open"
-    :title="t('customNodes.share.title')"
+    :title="modalTitle"
     :subtitle="modalSubtitle"
     @close="emit('close')"
   >
@@ -242,6 +379,76 @@ async function copyYaml() {
     </div>
 
     <div v-else-if="share" class="stack node-share-body">
+      <div
+        v-if="detail && detail.insecure.length"
+        class="banner warn small"
+        role="status"
+        data-testid="node-detail-insecure"
+      >
+        <Icon name="alert" :size="15" />
+        <div class="grow stack-xs">
+          <strong>{{ tr('安全风险') }}</strong>
+          <span>{{ detail.insecure.map(insecureReasonLabel).join(' · ') }}</span>
+        </div>
+      </div>
+
+      <div
+        v-if="detail && (detail.has_sensitive_fields || detail.share_uri)"
+        class="banner info small node-share-secret-bar"
+        role="status"
+        data-testid="node-share-secret-banner"
+      >
+        <Icon name="shield" :size="15" />
+        <span class="grow">{{ tr('凭据与密钥默认已遮罩，分享前请确认接收方可信') }}</span>
+        <button
+          type="button"
+          class="btn ghost sm"
+          :aria-pressed="secretsRevealed"
+          data-testid="node-share-toggle-secrets"
+          @click="secretsRevealed = !secretsRevealed"
+        >
+          <Icon :name="secretsRevealed ? 'eye-off' : 'eye'" :size="13" />
+          {{ secretsRevealed ? tr('隐藏敏感字段') : tr('显示敏感字段') }}
+        </button>
+      </div>
+
+      <section v-if="detail && detailBasicItems.length" class="node-detail-section" data-testid="node-detail-basic">
+        <h3 class="node-detail-heading small">{{ tr('基本信息') }}</h3>
+        <dl class="node-detail-grid">
+          <div v-for="item in detailBasicItems" :key="item.label" class="node-detail-cell">
+            <dt class="muted small">{{ item.label }}</dt>
+            <dd class="mono small ellipsis" :title="item.value">{{ item.value }}</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section v-if="detail && detail.fields.length" class="node-detail-section" data-testid="node-detail-fields">
+        <h3 class="node-detail-heading small">{{ tr('完整参数') }}</h3>
+        <dl class="node-detail-params">
+          <div
+            v-for="field in detail.fields"
+            :key="field.key"
+            class="node-detail-param-row"
+            :data-sensitive="field.sensitive ? 'true' : undefined"
+          >
+            <dt class="mono small muted">{{ field.key }}</dt>
+            <dd class="mono small node-detail-param-val" :data-testid="`node-field-${field.key}`">
+              {{ field.sensitive && !secretsRevealed ? maskSecretValue(field.value) : field.value }}
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <div
+        v-if="detail && detail.stripped_keys.length"
+        class="banner info small"
+        role="status"
+        data-testid="node-detail-stripped"
+      >
+        <Icon name="info" :size="15" />
+        <span>{{ tr('剥离了非 URI 扩展字段：{0}', { 0: detail.stripped_keys.join(', ') }) }}</span>
+      </div>
+
       <template v-if="share.uri">
         <div class="node-share-qr-wrap" data-testid="node-share-qr">
           <div v-if="qrPath && qrSize > 0" class="node-share-qr-frame">
@@ -303,7 +510,7 @@ async function copyYaml() {
               {{ yamlExpanded ? tr('收起 YAML') : tr('查看 YAML') }}
             </button>
           </div>
-          <p class="url-box mono node-share-code" data-testid="node-share-uri">{{ share.uri }}</p>
+          <p class="url-box mono node-share-code" data-testid="node-share-uri">{{ displayedUri }}</p>
         </div>
 
         <div v-if="yamlExpanded && share.yaml" class="field">
@@ -316,13 +523,13 @@ async function copyYaml() {
         <div class="banner warn small" role="status" data-testid="node-share-fallback">
           <Icon name="alert" :size="15" />
           <div class="grow stack-xs">
-            <strong>{{ t('customNodes.share.fallbackTitle') }}</strong>
+            <strong>{{ isDetailMode ? tr('该协议不支持标准 URI 分享') : t('customNodes.share.fallbackTitle') }}</strong>
             <p v-if="share.reason">{{ tr(share.reason) }}</p>
-            <p class="muted">{{ t('customNodes.share.fallbackHint') }}</p>
+            <p v-if="share.yaml" class="muted">{{ isDetailMode ? tr('可复制下方完整 YAML 配置') : t('customNodes.share.fallbackHint') }}</p>
           </div>
         </div>
 
-        <div class="field">
+        <div v-if="share.yaml" class="field">
           <span>{{ t('customNodes.yamlEdit') }}</span>
           <pre class="url-box mono node-share-yaml" data-testid="node-share-yaml">{{ share.yaml }}</pre>
         </div>
@@ -332,7 +539,7 @@ async function copyYaml() {
     <template #footer>
       <button type="button" class="btn ghost" @click="emit('close')">{{ tr('关闭') }}</button>
       <button
-        v-if="share"
+        v-if="share && share.yaml"
         type="button"
         class="btn"
         :class="share.uri ? 'ghost' : 'primary'"
@@ -421,5 +628,79 @@ async function copyYaml() {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.node-share-secret-bar {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.node-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.node-detail-heading {
+  margin: 0;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.node-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.node-detail-cell {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  border: 1px solid var(--border);
+  min-width: 0;
+}
+
+.node-detail-cell dt {
+  margin: 0 0 2px;
+}
+
+.node-detail-cell dd {
+  margin: 0;
+  color: var(--text);
+}
+
+.node-detail-params {
+  margin: 0;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.node-detail-param-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+
+.node-detail-param-row:last-child {
+  border-bottom: 0;
+}
+
+.node-detail-param-row dt {
+  flex: none;
+}
+
+.node-detail-param-val {
+  margin: 0;
+  text-align: right;
+  word-break: break-all;
+  min-width: 0;
 }
 </style>

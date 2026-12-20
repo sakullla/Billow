@@ -8,6 +8,7 @@ import {
   VISUAL_RULE_TYPES,
   visualRuleSupportsNoResolve,
   type VisualRule,
+  type VisualRulePosition,
   type VisualRuleScope,
   type VisualRulesPreview,
   type VisualRuleType,
@@ -66,7 +67,13 @@ const formValue = ref('')
 const formPolicy = ref('DIRECT')
 const formPolicyManual = ref(false)
 const formNoResolve = ref(false)
+const formPosition = ref<VisualRulePosition>('prepend')
 const formNote = ref('')
+
+const POSITION_OPTIONS = computed((): readonly { id: VisualRulePosition; label: string }[] => [
+  { id: 'prepend', label: tr('前置（订阅规则之前）') },
+  { id: 'before_match', label: tr('兜底前（MATCH / FINAL 之前）') },
+])
 
 // Preview state
 const previewOpen = ref(false)
@@ -269,7 +276,14 @@ function scopeKey(scope: VisualRuleScope): string {
 
 function normalizeValueForCheck(type: VisualRuleType, raw: string): string {
   const trimmed = raw.trim()
-  if (type === 'DOMAIN' || type === 'DOMAIN-SUFFIX' || type === 'DOMAIN-KEYWORD' || type === 'GEOSITE') {
+  if (
+    type === 'DOMAIN' ||
+    type === 'DOMAIN-SUFFIX' ||
+    type === 'DOMAIN-KEYWORD' ||
+    type === 'DOMAIN-WILDCARD' ||
+    type === 'GEOSITE' ||
+    type === 'NETWORK'
+  ) {
     return trimmed.toLowerCase().replace(/^\.+|\.+$/g, '')
   }
   if (type === 'GEOIP') return trimmed.toUpperCase()
@@ -303,14 +317,35 @@ function validateRuleInput(
   if (candidate.rule_type === 'IP-CIDR6' && !isValidIpv6Cidr(val)) {
     return { message: tr('IP-CIDR6 格式无效，例如 2001:db8::/32'), field: 'value' }
   }
+  if (candidate.rule_type === 'SRC-IP-CIDR' && !isValidIpv4Cidr(val) && !isValidIpv6Cidr(val)) {
+    return { message: tr('IP-CIDR 格式无效，例如 192.168.0.0/16'), field: 'value' }
+  }
   if (candidate.rule_type === 'DST-PORT' && !isValidPortExpr(val)) {
     return { message: tr('端口格式无效，请输入 1-65535 或端口范围（如 8000-9000）'), field: 'value' }
   }
   if (
-    (candidate.rule_type === 'DOMAIN' || candidate.rule_type === 'DOMAIN-SUFFIX') &&
+    (candidate.rule_type === 'DOMAIN' ||
+      candidate.rule_type === 'DOMAIN-SUFFIX' ||
+      candidate.rule_type === 'DOMAIN-WILDCARD') &&
     (/\s/.test(val) || val.includes('://') || val.includes('/'))
   ) {
     return { message: tr('请输入有效域名，不包含协议或路径'), field: 'value' }
+  }
+  if (candidate.rule_type === 'DOMAIN-REGEX') {
+    try {
+      new RegExp(val)
+    } catch {
+      const msg = `无效的正则表达式：${val}`
+      return { message: tr(msg), field: 'value' }
+    }
+  }
+  if (candidate.rule_type === 'NETWORK' && !/^(tcp|udp)$/i.test(val)) {
+    const msg = `无效的网络协议：${val}`
+    return { message: tr(msg), field: 'value' }
+  }
+  if (candidate.rule_type === 'IP-ASN' && !/^\d+$/.test(val)) {
+    const msg = `无效的 ASN 编号：${val}`
+    return { message: tr(msg), field: 'value' }
   }
   if (candidate.rule_type === 'GEOIP' && !/^[A-Za-z0-9_-]{2,64}$/.test(val)) {
     return { message: tr('GEOIP 需为国家/地区代码，例如 CN、US、PRIVATE'), field: 'value' }
@@ -336,7 +371,7 @@ function validateRuleInput(
 
 function serializeRules(list: readonly VisualRule[]): string {
   return JSON.stringify(
-    list.map((r) => [r.enabled, r.scope, r.rule_type, r.value, r.policy, r.no_resolve, r.note]),
+    list.map((r) => [r.enabled, r.scope, r.rule_type, r.value, r.policy, r.no_resolve, r.note, r.position ?? 'prepend']),
   )
 }
 
@@ -426,6 +461,7 @@ function resetForm() {
   formPolicy.value = 'DIRECT'
   formPolicyManual.value = false
   formNoResolve.value = false
+  formPosition.value = 'prepend'
   formNote.value = ''
   formError.value = null
   formErrorField.value = null
@@ -446,6 +482,7 @@ watch(
       ...r,
       id: r.id || `draft-${tempRuleSeq++}`,
       scope: r.scope.kind === 'global' ? { kind: 'global' } : { kind: 'profile', profile_id: r.scope.profile_id },
+      position: r.position === 'before_match' ? 'before_match' : 'prepend',
     }))
     initialSnapshot.value = serializeRules(draftRules.value)
     scopeFilter.value = 'all'
@@ -528,6 +565,7 @@ function submitRuleForm() {
     policy: formPolicy.value.trim(),
     no_resolve: visualRuleSupportsNoResolve(formType.value) ? formNoResolve.value : false,
     note: formNote.value.trim(),
+    position: formPosition.value,
   }
   const err = validateRuleInput(candidate, existing?.id ?? null)
   if (err) {
@@ -564,6 +602,7 @@ function startEditRule(ruleId: string) {
   formPolicy.value = target.policy
   formPolicyManual.value = false
   formNoResolve.value = target.no_resolve
+  formPosition.value = target.position === 'before_match' ? 'before_match' : 'prepend'
   formNote.value = target.note
   formOpen.value = true
 }
@@ -746,6 +785,7 @@ function applyTemplate(tpl: QuickTemplate) {
       id: `draft-${tempRuleSeq++}`,
       enabled: true,
       scope,
+      position: 'prepend',
       ...item,
     })
   }
@@ -1026,6 +1066,21 @@ async function saveAll() {
           </div>
         </div>
 
+        <div class="vr-position-row">
+          <span class="small muted">{{ tr('插入位置') }}</span>
+          <Segmented
+            v-model="formPosition"
+            :options="POSITION_OPTIONS"
+            size="sm"
+            :label="tr('插入位置')"
+            data-testid="visual-rule-position"
+          />
+        </div>
+        <p class="muted small vr-platform-note">
+          <Icon name="info" :size="13" />
+          <span>{{ tr('前置规则优先级高于订阅原规则；兜底前规则仅在订阅规则均未命中时生效') }}</span>
+        </p>
+
         <div class="vr-form-extra">
           <label class="field grow">
             <span>{{ tr('备注（可选）') }}</span>
@@ -1066,7 +1121,7 @@ async function saveAll() {
         </div>
 
         <p
-          v-if="formType === 'PROCESS-NAME'"
+          v-if="formType === 'PROCESS-NAME' || formType === 'PROCESS-PATH'"
           class="muted small vr-platform-note"
           data-testid="visual-rule-process-hint"
         >
@@ -1138,6 +1193,9 @@ async function saveAll() {
               </span>
               <span v-if="rule.no_resolve && visualRuleSupportsNoResolve(rule.rule_type)" class="tag sm mono">
                 no-resolve
+              </span>
+              <span v-if="rule.position === 'before_match'" class="tag sm" data-testid="visual-rule-position-tag">
+                {{ tr('兜底前（MATCH / FINAL 之前）') }}
               </span>
               <span v-if="rule.note" class="muted small ellipsis" :title="rule.note">{{ rule.note }}</span>
             </div>
@@ -1318,6 +1376,13 @@ async function saveAll() {
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 10px;
+}
+
+.vr-position-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .vr-no-resolve {

@@ -5,9 +5,11 @@ import { tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
 import { useStore } from '../lib/store'
 import type {
+  FullOverridePreview,
   OverrideItemView,
   OverridePreview,
   OverrideSourceKind,
+  PipelineStageSummary,
   SaveOverrideItemInput,
 } from '../lib/types'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
@@ -119,6 +121,46 @@ const previewLoading = ref(false)
 const confirmingScript = ref(false)
 let previewSeq = 0
 
+const fullPreviewOpen = ref(false)
+const fullPreviewLoading = ref(false)
+const fullPreview = ref<FullOverridePreview | null>(null)
+const fullPreviewError = ref<string | null>(null)
+const fullPreviewStage = ref<string>('')
+const fullPreviewMode = ref<'diff' | 'full'>('diff')
+let fullPreviewSeq = 0
+
+const activePipelineStageIndex = computed(() => {
+  const stages = fullPreview.value?.stages ?? []
+  if (!stages.length) return -1
+  const found = stages.findIndex((stage) => stage.stage === fullPreviewStage.value)
+  return found >= 0 ? found : stages.length - 1
+})
+
+const activePipelineStage = computed<PipelineStageSummary | null>(() => {
+  const stages = fullPreview.value?.stages ?? []
+  const idx = activePipelineStageIndex.value
+  return idx >= 0 ? (stages[idx] ?? null) : null
+})
+
+const previousPipelineStage = computed<PipelineStageSummary | null>(() => {
+  const stages = fullPreview.value?.stages ?? []
+  const idx = activePipelineStageIndex.value
+  return idx > 0 ? (stages[idx - 1] ?? null) : null
+})
+
+const activePipelineDiff = computed(() => {
+  const current = activePipelineStage.value
+  const prev = previousPipelineStage.value
+  if (!current || !prev || current.error) return null
+  return computeLineDiff(prev.yaml_preview, current.yaml_preview)
+})
+
+const fullPreviewTruncatedLines = computed<number | null>(() => {
+  if (activePipelineStage.value?.truncated) return activePipelineStage.value.total_lines
+  if (fullPreview.value?.final_truncated) return fullPreview.value.final_total_lines
+  return null
+})
+
 const draggingId = ref<string | null>(null)
 const dragOverId = ref<string | null>(null)
 const draggingBoundId = ref<string | null>(null)
@@ -179,6 +221,7 @@ watch(
   ([open]) => {
     if (!open) {
       ++previewSeq
+      ++fullPreviewSeq
       discardOpen.value = false
       deleting.value = null
       openMenuId.value = null
@@ -189,12 +232,18 @@ watch(
       return
     }
     ++previewSeq
+    ++fullPreviewSeq
     openMenuId.value = null
     editing.value = null
     editorError.value = null
     previewItem.value = null
     previewResult.value = null
     previewBaseYaml.value = null
+    fullPreviewOpen.value = false
+    fullPreviewLoading.value = false
+    fullPreview.value = null
+    fullPreviewError.value = null
+    fullPreviewStage.value = ''
     resetTargetProfile()
   },
   { immediate: true },
@@ -207,9 +256,14 @@ watch(profiles, (list) => {
 })
 
 watch(selectedProfileId, (next, prev) => {
-  if (!props.open || next === prev || !previewItem.value) return
-  const item = livePreviewItem.value ?? previewItem.value
-  void openPreview(item, item.needs_script_confirmation)
+  if (!props.open || next === prev) return
+  if (previewItem.value) {
+    const item = livePreviewItem.value ?? previewItem.value
+    void openPreview(item, item.needs_script_confirmation)
+  }
+  if (fullPreviewOpen.value) {
+    void openFullPipelinePreview()
+  }
 })
 
 function startCreate(sourceKind: OverrideSourceKind = 'local') {
@@ -217,6 +271,7 @@ function startCreate(sourceKind: OverrideSourceKind = 'local') {
   editorError.value = null
   previewItem.value = null
   previewResult.value = null
+  closeFullPipelinePreview()
   const draft: ItemDraft = {
     id: null,
     name: '',
@@ -238,6 +293,7 @@ function startEdit(item: OverrideItemView) {
   editorError.value = null
   previewItem.value = null
   previewResult.value = null
+  closeFullPipelinePreview()
   const draft: ItemDraft = {
     id: item.id,
     name: item.name,
@@ -481,6 +537,48 @@ async function refreshRemote(item: OverrideItemView) {
   }
 }
 
+function closeFullPipelinePreview() {
+  ++fullPreviewSeq
+  fullPreviewOpen.value = false
+  fullPreviewLoading.value = false
+  fullPreview.value = null
+  fullPreviewError.value = null
+  fullPreviewStage.value = ''
+}
+
+async function openFullPipelinePreview() {
+  const profile = targetProfile.value
+  if (!profile) return
+  closePreview()
+  const seq = ++fullPreviewSeq
+  fullPreviewOpen.value = true
+  fullPreviewLoading.value = true
+  fullPreviewError.value = null
+  fullPreviewMode.value = 'diff'
+  try {
+    const result = await store.previewFullOverridePipeline(profile.id, null)
+    if (seq !== fullPreviewSeq) return
+    fullPreview.value = result
+    const preferred =
+      result.error_stage ||
+      result.stages[result.stages.length - 1]?.stage ||
+      ''
+    fullPreviewStage.value = preferred
+  } catch (error) {
+    if (seq !== fullPreviewSeq) return
+    fullPreview.value = null
+    fullPreviewError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (seq === fullPreviewSeq) fullPreviewLoading.value = false
+  }
+}
+
+async function copyFullPipelineYaml() {
+  const yaml = activePipelineStage.value?.yaml_preview || fullPreview.value?.final_yaml
+  if (!yaml) return
+  await store.copyText(yaml, tr('已复制预览结果'))
+}
+
 function closePreview() {
   ++previewSeq
   previewLoading.value = false
@@ -490,6 +588,7 @@ function closePreview() {
 }
 
 async function openPreview(item: OverrideItemView, allowUnconfirmed = false) {
+  closeFullPipelinePreview()
   const seq = ++previewSeq
   previewItem.value = item
   previewResult.value = null
@@ -833,6 +932,16 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
           </div>
           <div class="ov-toolbar-actions">
             <button
+              v-if="targetProfile"
+              type="button"
+              class="btn ghost sm"
+              :class="{ active: fullPreviewOpen }"
+              data-testid="open-full-pipeline-preview"
+              @click="fullPreviewOpen ? closeFullPipelinePreview() : openFullPipelinePreview()"
+            >
+              <Icon name="code" :size="14" />{{ tr('全链路预览') }}
+            </button>
+            <button
               type="button"
               class="btn ghost sm"
               data-testid="add-remote-override"
@@ -1048,6 +1157,172 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
             </p>
           </li>
         </ul>
+
+        <!-- Full Pipeline Stage-by-Stage Preview Panel (R4) -->
+        <section
+          v-if="fullPreviewOpen"
+          class="override-preview ov-preview-panel"
+          data-testid="full-pipeline-preview-panel"
+          aria-live="polite"
+        >
+          <header>
+            <strong class="small">{{ tr('完整生效链路预览') }}</strong>
+            <span v-if="fullPreview" class="tag sm">{{ fullPreview.profile_name }}</span>
+            <span class="grow" />
+            <Segmented
+              v-if="activePipelineStage && activePipelineStageIndex > 0 && !activePipelineStage.error"
+              v-model="fullPreviewMode"
+              :options="PREVIEW_MODE_OPTIONS"
+              size="sm"
+              :label="tr('预览视图')"
+              data-testid="full-pipeline-preview-mode"
+            />
+            <button
+              v-if="activePipelineStage?.yaml_preview || fullPreview?.final_yaml"
+              type="button"
+              class="btn ghost xs"
+              data-testid="full-pipeline-copy-yaml"
+              @click="copyFullPipelineYaml"
+            >
+              <Icon name="copy" :size="13" />{{ tr('复制') }}
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              :aria-label="tr('关闭预览')"
+              data-testid="full-pipeline-close"
+              @click="closeFullPipelinePreview"
+            >
+              <Icon name="x" :size="14" />
+            </button>
+          </header>
+
+          <div v-if="fullPreviewLoading" class="ov-preview-loading muted small">
+            <span class="spinner xs" /> {{ tr('正在生成预览…') }}
+          </div>
+          <p v-else-if="fullPreviewError" class="field-error small" role="alert" data-testid="full-pipeline-error">
+            <Icon name="alert" :size="13" /> {{ fullPreviewError }}
+          </p>
+          <template v-else-if="fullPreview">
+            <div v-if="fullPreview.error" class="banner danger small" role="alert" data-testid="full-pipeline-stage-error">
+              <Icon name="alert" :size="15" />
+              <div class="grow stack-xs">
+                <strong>{{ tr('阶段出错') }}<template v-if="fullPreview.error_stage"> · {{ fullPreview.error_stage }}</template></strong>
+                <span>{{ fullPreview.error }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="fullPreviewTruncatedLines != null"
+              class="banner info small"
+              role="status"
+              data-testid="full-pipeline-truncated"
+            >
+              <Icon name="info" :size="15" />
+              <span>{{ tr('当前预览已按上限截断（共 {0} 行）', { 0: fullPreviewTruncatedLines }) }}</span>
+            </div>
+
+            <div
+              v-if="fullPreview.visual_rule_warnings.length"
+              class="banner warn small"
+              role="status"
+              data-testid="full-pipeline-vr-warnings"
+            >
+              <Icon name="alert" :size="14" />
+              <span>{{ fullPreview.visual_rule_warnings.map((w) => w.reason).join(' · ') }}</span>
+            </div>
+
+            <div class="ov-pipeline-stages" role="tablist" :aria-label="tr('完整生效链路预览')">
+              <button
+                v-for="stage in fullPreview.stages"
+                :key="stage.stage"
+                type="button"
+                role="tab"
+                class="chip-btn ov-stage-tab"
+                :class="{ active: activePipelineStage?.stage === stage.stage, warn: Boolean(stage.error) }"
+                :aria-selected="activePipelineStage?.stage === stage.stage"
+                :data-testid="`pipeline-stage-${stage.stage}`"
+                @click="fullPreviewStage = stage.stage"
+              >
+                <span>{{ tr(stage.label) }}</span>
+                <span v-if="stage.error" class="tag danger sm">{{ tr('阶段出错') }}</span>
+                <span v-else-if="stage.added_lines || stage.removed_lines" class="mono small muted">
+                  +{{ stage.added_lines }}/-{{ stage.removed_lines }}
+                </span>
+              </button>
+            </div>
+
+            <template v-if="activePipelineStage">
+              <div class="ov-stage-meta small">
+                <span class="mono muted">
+                  {{ activePipelineStage.counts.proxies }} proxies · {{ activePipelineStage.counts.proxy_groups }} groups · {{ activePipelineStage.counts.rules }} rules · {{ activePipelineStage.total_lines }} lines
+                </span>
+                <span class="grow" />
+                <span class="muted">{{ tr('变更键') }}:</span>
+                <template v-if="activePipelineStage.changed_keys.length">
+                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="tag sm mono">{{ key }}</span>
+                </template>
+                <span v-else class="muted">{{ tr('无变更') }}</span>
+              </div>
+
+              <p v-if="activePipelineStage.error" class="field-error small" role="alert">
+                <Icon name="alert" :size="13" /> {{ activePipelineStage.error }}
+              </p>
+
+              <ul v-if="activePipelineStage.steps.length" class="ov-steps-list" data-testid="full-pipeline-steps">
+                <li v-for="(step, idx) in activePipelineStage.steps" :key="`${step.source_id}-${idx}`" class="ov-step-item small">
+                  <div class="ov-step-head">
+                    <strong>{{ step.name }}</strong>
+                    <span class="tag sm mono">{{ step.kind }}</span>
+                    <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
+                    <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
+                  </div>
+                  <ol v-if="step.logs.length" class="override-logs mono small">
+                    <li v-for="(line, lIdx) in step.logs" :key="lIdx">{{ line }}</li>
+                  </ol>
+                </li>
+              </ul>
+
+              <div v-if="fullPreview.logs.length && !activePipelineStage.steps.some((s) => s.logs.length)" class="stack-xs">
+                <span class="small muted">{{ tr('脚本日志') }}</span>
+                <ol class="override-logs mono small" data-testid="full-pipeline-logs">
+                  <li v-for="(line, idx) in fullPreview.logs" :key="idx">{{ line }}</li>
+                </ol>
+              </div>
+
+              <template v-if="!activePipelineStage.error">
+                <div
+                  v-if="fullPreviewMode === 'diff' && activePipelineDiff"
+                  class="override-diff"
+                  data-testid="full-pipeline-diff"
+                >
+                  <div v-if="!activePipelineDiff.lines.length" class="override-diff-empty muted small">
+                    {{ tr('无变更') }}
+                  </div>
+                  <template v-else>
+                    <div class="override-diff-stats small mono">
+                      <span class="diff-stat-add">+{{ activePipelineDiff.added }}</span>
+                      <span class="diff-stat-del">-{{ activePipelineDiff.removed }}</span>
+                    </div>
+                    <pre class="override-diff-lines mono small"><div
+                      v-for="(line, idx) in activePipelineDiff.lines"
+                      :key="idx"
+                      class="diff-line"
+                      :class="line.kind"
+                    ><span class="diff-sign" aria-hidden="true">{{ line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'hunk' ? '⋮' : ' ' }}</span><span class="diff-text">{{ line.text }}</span></div></pre>
+                  </template>
+                </div>
+                <YamlEditor
+                  v-else
+                  class="editor preview-editor readonly"
+                  :model-value="activePipelineStage.yaml_preview"
+                  readonly
+                  :label="tr('完整生效链路预览')"
+                />
+              </template>
+            </template>
+          </template>
+        </section>
 
         <!-- Preview & Remote JS Confirmation Panel -->
         <section
@@ -1520,6 +1795,25 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
   padding: 0;
   display: flex;
   flex-direction: column;
+  gap: 6px;
+}
+
+.ov-pipeline-stages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ov-stage-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ov-stage-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 

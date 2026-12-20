@@ -415,3 +415,195 @@ describe('ProxiesView pin to Home (R4)', () => {
     expect(pin.attributes('aria-label')).toBe('Unpin OpenAI from Home')
   })
 })
+
+describe('ProxiesView competitive parity enhancements (R2)', () => {
+  it('offers per-group retest failed button only on groups with failed nodes and calls store.retestFailedNodes(group)', async () => {
+    const { wrapper, store } = await mountProxies()
+    // 节点选择 has 新加坡 01 failed; 流媒体 has no failed nodes
+    const retestBtn = wrapper.find('[data-testid="retest-failed-group-节点选择"]')
+    expect(retestBtn.exists()).toBe(true)
+    expect(retestBtn.text()).toContain('重测失败')
+    expect(wrapper.find('[data-testid="retest-failed-group-流媒体"]').exists()).toBe(false)
+
+    const spy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined as never)
+    await retestBtn.trigger('click')
+    expect(spy).toHaveBeenCalledWith('节点选择')
+  })
+
+  it('hides auto strategy groups by default and reveals them via the show-auto-groups toggle', async () => {
+    const store = createStore(createDemoBackend())
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: true,
+      kernel_running: true,
+      active_id: 'demo',
+      node_catalog: [
+        group('节点选择', '香港 01', [['香港 01', 80]]),
+        {
+          name: '自动选择',
+          kind: 'auto',
+          group_type: 'url-test',
+          now: '香港 01',
+          sort: 'default',
+          pinnable: true,
+          fixed: null,
+          hidden: false,
+          icon: null,
+          nodes: [
+            { name: '香港 01', node_type: 'vless', tags: ['UDP'], selected: true, delay_ms: 80, failed: false },
+            { name: '日本 01', node_type: 'trojan', tags: ['UDP'], selected: false, delay_ms: 120, failed: false },
+          ],
+        },
+      ],
+    }
+    const wrapper = mount(ProxiesView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // Default off: auto group is hidden
+    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
+
+    // Open filter drawer and enable show auto groups
+    await wrapper.get('[data-testid="toggle-proxy-filters"]').trigger('click')
+    await flushPromises()
+    const toggle = wrapper.get('[data-testid="toggle-show-auto-groups"]')
+    expect(toggle.attributes('aria-pressed')).toBe('false')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(toggle.attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
+
+    // Turn off again -> hides auto group
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(false)
+  })
+
+  it('opens node detail/share modal and bandwidth test from desktop context menu', async () => {
+    const { wrapper, store } = await mountProxies(false)
+    vi.spyOn(store.backend, 'nodeDetail').mockResolvedValue({
+      name: '香港 01',
+      protocol: 'vless',
+      source: 'profile',
+      provider: null,
+      server: 'hk.example.com',
+      port: 443,
+      transport: 'tcp',
+      tls: true,
+      sni: 'hk.example.com',
+      udp: true,
+      dialer_proxy: null,
+      tags: ['UDP'],
+      insecure: [],
+      fields: [{ key: 'uuid', value: 'secret-uuid', sensitive: true }],
+      share_uri: 'vless://secret-uuid@hk.example.com:443#HK',
+      share_unsupported_reason: null,
+      has_sensitive_fields: true,
+      stripped_keys: [],
+      raw_yaml: 'name: 香港 01\ntype: vless',
+    })
+
+    await wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="bandwidth"]')!.click()
+    await flushPromises()
+    expect(store.bandwidthTestRequest.value).toMatchObject({ node: '香港 01', label: '香港 01' })
+
+    await wrapper.get('[data-group-card="节点选择"] [data-node="香港 01"]').trigger('contextmenu')
+    await flushPromises()
+    document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="detail"]')!.click()
+    await vi.dynamicImportSettled()
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="node-detail-basic"]')).not.toBeNull()
+    })
+    expect(document.querySelector('[data-testid="node-field-uuid"]')?.textContent?.trim()).toBe('••••••••')
+  })
+
+  it('supports mobile anti-misclick long press and node action drawer with test, probe, bandwidth, detail, favorite and pin', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = createStore(createDemoBackend())
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        connected: true,
+        kernel_running: true,
+        active_id: 'demo',
+        settings: { ...store.snapshot.value.settings, node_probe: true },
+        node_catalog: [
+          {
+            name: '自动选择',
+            kind: 'auto',
+            group_type: 'url-test',
+            now: '香港 01',
+            sort: 'default',
+            pinnable: true,
+            fixed: null,
+            hidden: false,
+            icon: null,
+            nodes: [
+              { name: '香港 01', node_type: 'vless', tags: ['UDP'], selected: true, delay_ms: 80, failed: false },
+              { name: '日本 01', node_type: 'trojan', tags: ['UDP'], selected: false, delay_ms: 120, failed: false },
+            ],
+          },
+        ],
+      }
+      const wrapper = mount(ProxiesView, {
+        attachTo: document.body,
+        props: { compact: true },
+        global: { provide: { [STORE]: store } },
+      })
+      cleanups.push(() => {
+        wrapper.unmount()
+        store.stop()
+      })
+      await flushPromises()
+
+      const nodeCard = wrapper.get('[data-group-card="自动选择"] [data-node="日本 01"]')
+
+      // Dragging >10px cancels long press (anti-misclick while scrolling)
+      await nodeCard.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 50, clientY: 100 })
+      await nodeCard.trigger('pointermove', { clientX: 50, clientY: 120 })
+      await vi.advanceTimersByTimeAsync(600)
+      expect(document.querySelector('[data-testid="mobile-node-sheet"]')).toBeNull()
+
+      // Holding still for 480ms opens mobile node action sheet
+      await nodeCard.trigger('pointerdown', { button: 0, pointerType: 'touch', clientX: 50, clientY: 100 })
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(document.querySelector('[data-testid="mobile-node-sheet"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="mobile-sheet-pin"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="mobile-sheet-test"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="mobile-sheet-probe"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="mobile-sheet-bandwidth"]')).not.toBeNull()
+      expect(document.querySelector('[data-testid="mobile-sheet-detail"]')).not.toBeNull()
+
+      // Trigger probe from mobile action sheet
+      document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-probe"]')!.click()
+      await flushPromises()
+      expect(store.networkCheck.value).toMatchObject({ tab: 'services', nodes: ['日本 01'], label: '日本 01' })
+
+      // Lightweight trigger button also opens mobile action sheet and supports favorite + pin
+      await wrapper.get('[data-testid="node-actions-日本 01"]').trigger('click')
+      await flushPromises()
+      document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-favorite"]')!.click()
+      await flushPromises()
+      expect(store.isFavoriteNode('自动选择', '日本 01')).toBe(true)
+
+      const selectSpy = vi.spyOn(store, 'selectNode').mockResolvedValue(undefined as never)
+      await wrapper.get('[data-testid="node-actions-日本 01"]').trigger('click')
+      await flushPromises()
+      document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-pin"]')!.click()
+      await flushPromises()
+      expect(selectSpy).toHaveBeenCalledWith('自动选择', '日本 01')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

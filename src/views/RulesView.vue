@@ -289,12 +289,15 @@ async function copyRuleRow(rule: RuleRow) {
 const groupNames = computed(() => new Set(snap.value.node_catalog.map((group) => group.name)))
 const isGroup = (name: string) => groupNames.value.has(name)
 
-// ── Static rule matcher panel (R2) ──
+// ── Static rule matcher panel (R2, R4) ──
 const matcherOpen = ref(false)
 const matchExtraOpen = ref(false)
 const matchTarget = ref('')
 const matchPort = ref('')
 const matchProcess = ref('')
+const matchSrcIp = ref('')
+const matchNetwork = ref<'' | 'tcp' | 'udp'>('')
+const matchResolveDns = ref(false)
 const matchPending = ref(false)
 const matchError = ref<string | null>(null)
 const matchResult = shallowRef<RuleMatchResult | null>(null)
@@ -302,6 +305,12 @@ const matchInputRef = ref<HTMLInputElement | null>(null)
 const highlightedRowIndex = ref<number | null>(null)
 let highlightTimer: ReturnType<typeof setTimeout> | null = null
 let matchGen = 0
+
+const MATCH_NETWORK_OPTIONS = computed((): readonly { id: '' | 'tcp' | 'udp'; label: string }[] => [
+  { id: '', label: tr('不限') },
+  { id: 'tcp', label: 'TCP' },
+  { id: 'udp', label: 'UDP' },
+])
 
 function clearHighlight() {
   if (highlightTimer) {
@@ -324,6 +333,9 @@ function clearMatch() {
   matchTarget.value = ''
   matchPort.value = ''
   matchProcess.value = ''
+  matchSrcIp.value = ''
+  matchNetwork.value = ''
+  matchResolveDns.value = false
   matchError.value = null
   matchResult.value = null
   matchPending.value = false
@@ -358,6 +370,8 @@ async function runMatch() {
     return
   }
   const processName = matchProcess.value.trim() || null
+  const srcIp = matchSrcIp.value.trim() || null
+  const network = matchNetwork.value || null
   matchError.value = null
   matchPending.value = true
   const ticket = ++matchGen
@@ -366,6 +380,9 @@ async function runMatch() {
       target,
       dst_port: parsedPort.value,
       process: processName,
+      src_ip: srcIp,
+      network,
+      resolve_dns: matchResolveDns.value,
     })
     if (ticket !== matchGen) return
     matchResult.value = result
@@ -635,6 +652,32 @@ async function restoreAllDisabled() {
   }
 }
 
+function consumeRulesMatcherRequest(): boolean {
+  const req = store.rulesMatcherRequest.value
+  if (!req) return false
+  store.clearRulesMatcher()
+  matcherOpen.value = true
+  if (req.target !== undefined) matchTarget.value = req.target ?? ''
+  if (req.dstPort !== undefined) matchPort.value = req.dstPort != null ? String(req.dstPort) : ''
+  if (req.process !== undefined) matchProcess.value = req.process ?? ''
+  if (req.srcIp !== undefined) matchSrcIp.value = req.srcIp ?? ''
+  if (req.network !== undefined) {
+    const net = (req.network ?? '').toLowerCase()
+    matchNetwork.value = net === 'tcp' || net === 'udp' ? net : ''
+  }
+  if (req.resolveDns !== undefined) matchResolveDns.value = Boolean(req.resolveDns)
+  if (matchPort.value || matchProcess.value || matchSrcIp.value || matchNetwork.value) {
+    matchExtraOpen.value = true
+  }
+  matchError.value = null
+  if (matchTarget.value.trim() && snap.value.kernel_running) {
+    void runMatch()
+  } else {
+    void nextTick(() => matchInputRef.value?.focus({ preventScroll: true }))
+  }
+  return true
+}
+
 function consumeDiagnosticTarget(): boolean {
   const target = store.diagnosticTarget.value
   if (!target || target.kind !== 'rule-match') return false
@@ -693,6 +736,15 @@ watch(
   },
 )
 
+watch(
+  () => store.rulesMatcherRequest.value,
+  (req) => {
+    if (req) {
+      consumeRulesMatcherRequest()
+    }
+  },
+)
+
 // A stopped kernel or profile switch drops rows (R31), while a background refresh
 // of the same active profile reloads quietly while keeping filters and scroll position.
 watch(
@@ -733,7 +785,8 @@ watch(
 )
 
 onMounted(() => {
-  const consumedTarget = consumeDiagnosticTarget()
+  const consumedMatcher = consumeRulesMatcherRequest()
+  const consumedTarget = consumedMatcher || consumeDiagnosticTarget()
   if (!consumedTarget) {
     restoreRuleReturn()
   }
@@ -935,7 +988,13 @@ function onMore(item: MenuItem) {
       <div class="rule-matcher-head">
         <div>
           <h2 class="rule-matcher-title">{{ tr('规则匹配测试') }}</h2>
-          <p class="muted small">{{ tr('静态按顺序评估当前生效规则与本地已缓存规则集，不发起网络请求') }}</p>
+          <p class="muted small">
+            {{
+              matchResolveDns
+                ? tr('仅在勾选且遇到未带 no-resolve 的 IP 规则时发起直连 DNS 解析')
+                : tr('静态按顺序评估当前生效规则与本地已缓存规则集，不发起网络请求')
+            }}
+          </p>
         </div>
         <button
           type="button"
@@ -969,7 +1028,7 @@ function onMore(item: MenuItem) {
           <button
             type="button"
             class="btn ghost sm"
-            :class="{ active: matchExtraOpen || Boolean(matchPort || matchProcess) }"
+            :class="{ active: matchExtraOpen || Boolean(matchPort || matchProcess || matchSrcIp || matchNetwork) }"
             :aria-expanded="matchExtraOpen"
             data-testid="rule-match-extra-toggle"
             @click="matchExtraOpen = !matchExtraOpen"
@@ -989,7 +1048,7 @@ function onMore(item: MenuItem) {
             {{ matchPending ? tr('匹配中') : tr('测试') }}
           </button>
           <button
-            v-if="matchTarget || matchPort || matchProcess || matchResult || matchError"
+            v-if="matchTarget || matchPort || matchProcess || matchSrcIp || matchNetwork || matchResolveDns || matchResult || matchError"
             type="button"
             class="btn ghost sm"
             data-testid="rule-match-clear"
@@ -998,6 +1057,16 @@ function onMore(item: MenuItem) {
             {{ tr('清空') }}
           </button>
         </div>
+
+        <label class="rule-matcher-dns-opt small">
+          <input
+            v-model="matchResolveDns"
+            type="checkbox"
+            :disabled="!snap.kernel_running"
+            data-testid="rule-match-resolve-dns"
+          />
+          <span>{{ tr('允许使用 DNS 解析辅助 IP 规则匹配') }}</span>
+        </label>
 
         <div v-if="matchExtraOpen" class="rule-matcher-extra" data-testid="rule-match-extra">
           <label class="rule-matcher-field">
@@ -1027,6 +1096,31 @@ function onMore(item: MenuItem) {
               @input="matchError = null"
             />
           </label>
+          <label class="rule-matcher-field">
+            <span class="small muted">{{ tr('来源 IP（可选）') }}</span>
+            <input
+              v-model="matchSrcIp"
+              class="input mono"
+              type="text"
+              placeholder="192.168.1.10"
+              spellcheck="false"
+              autocomplete="off"
+              :disabled="!snap.kernel_running"
+              data-testid="rule-match-src-ip"
+              @input="matchError = null"
+            />
+          </label>
+          <div class="rule-matcher-field">
+            <span class="small muted">{{ tr('网络协议') }}</span>
+            <Segmented
+              v-model="matchNetwork"
+              :options="MATCH_NETWORK_OPTIONS"
+              size="sm"
+              :disabled="!snap.kernel_running"
+              :label="tr('网络协议')"
+              data-testid="rule-match-network"
+            />
+          </div>
         </div>
 
         <p v-if="!snap.kernel_running" class="muted small rule-matcher-status" role="status" data-testid="rule-match-blocked">
@@ -1040,8 +1134,22 @@ function onMore(item: MenuItem) {
       <div v-if="matchResult" class="rule-matcher-result" aria-live="polite" data-testid="rule-match-result">
         <p class="muted small rule-matcher-summary" data-testid="rule-match-summary">
           <span class="rule-matcher-summary-label">{{ tr('匹配结果') }}</span>
-          <span class="mono ellipsis">{{ matchResult.normalized_host || matchResult.normalized_ip || matchTarget.trim() }}<template v-if="matchResult.effective_port != null">:{{ matchResult.effective_port }}</template><template v-if="matchResult.effective_process"> · {{ matchResult.effective_process }}</template></span>
+          <span class="mono ellipsis">{{ matchResult.normalized_host || matchResult.normalized_ip || matchTarget.trim() }}<template v-if="matchResult.effective_port != null">:{{ matchResult.effective_port }}</template><template v-if="matchResult.effective_network"> · {{ matchResult.effective_network.toUpperCase() }}</template><template v-if="matchResult.effective_src_ip"> · {{ matchResult.effective_src_ip }}</template><template v-if="matchResult.effective_process"> · {{ matchResult.effective_process }}</template></span>
         </p>
+
+        <div
+          v-if="matchResult.dns_used || matchResult.fake_ip_detected"
+          class="rule-matcher-dns-basis small"
+          data-testid="rule-match-dns-basis"
+        >
+          <span v-if="matchResult.dns_used" class="tag accent sm">{{ tr('已通过 DNS 解析辅助判定') }}</span>
+          <span v-if="matchResult.resolved_ips?.length" class="mono muted">
+            {{ tr('解析结果') }}: {{ matchResult.resolved_ips.join(', ') }}
+          </span>
+          <span v-if="matchResult.fake_ip_detected" class="tag warn sm" data-testid="rule-match-fake-ip">
+            {{ tr('检测到 FakeIP，已回退真实解析') }}
+          </span>
+        </div>
 
         <div v-if="matchResult.matched" class="rule-matcher-hit" data-testid="rule-match-hit">
           <div class="rule-matcher-hit-main">
@@ -1497,6 +1605,22 @@ function onMore(item: MenuItem) {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.rule-matcher-dns-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  color: var(--text-2);
+  user-select: none;
+}
+
+.rule-matcher-dns-basis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .rule-matcher-field {

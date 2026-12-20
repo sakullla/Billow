@@ -1269,8 +1269,20 @@ onMounted(() => {
   syncInspectorLayer()
 })
 
+const pendingRevokes = new Map<ReturnType<typeof setTimeout>, string>()
+const REVOKE_DELAY_MS = 1000
+
+function flushPendingRevokes() {
+  for (const [timer, url] of pendingRevokes) {
+    clearTimeout(timer)
+    URL.revokeObjectURL(url)
+  }
+  pendingRevokes.clear()
+}
+
 onBeforeUnmount(() => {
   clearArmedClose()
+  flushPendingRevokes()
   cardObserver?.disconnect()
   cardObserver = null
   cardElByKey.clear()
@@ -1690,6 +1702,36 @@ async function copyRule(rule: string) {
   await store.copyText(rule, tr('已复制规则：{0}', { 0: rule }))
 }
 
+function currentRuleScope() {
+  const activeId = snap.value.active_id
+  return activeId && !store.customProfileActive.value
+    ? ({ kind: 'profile', profile_id: activeId } as const)
+    : ({ kind: 'global' } as const)
+}
+
+function normalizeVisualRuleValue(type: VisualRuleType, raw: string): string {
+  const trimmed = raw.trim()
+  if (type === 'DOMAIN' || type === 'DOMAIN-SUFFIX' || type === 'DOMAIN-KEYWORD' || type === 'GEOSITE') {
+    return trimmed.toLowerCase().replace(/^\.+|\.+$/g, '')
+  }
+  if (type === 'GEOIP') return trimmed.toUpperCase()
+  return trimmed
+}
+
+function isDuplicateVisualRule(candidate: VisualRule): boolean {
+  const scopeKey = candidate.scope.kind === 'profile' ? `profile:${candidate.scope.profile_id}` : 'global'
+  const norm = normalizeVisualRuleValue(candidate.rule_type, candidate.value)
+  return store.visualRules.value.rules.some((existing) => {
+    if (!existing.enabled) return false
+    const existingScope = existing.scope.kind === 'profile' ? `profile:${existing.scope.profile_id}` : 'global'
+    return (
+      existingScope === scopeKey &&
+      existing.rule_type === candidate.rule_type &&
+      normalizeVisualRuleValue(existing.rule_type, existing.value) === norm
+    )
+  })
+}
+
 function parseGeneratedVisualRule(ruleText: string): VisualRule | null {
   const parts = ruleText.split(',').map((part) => part.trim()).filter(Boolean)
   if (parts.length < 3) return null
@@ -1701,30 +1743,109 @@ function parseGeneratedVisualRule(ruleText: string): VisualRule | null {
   const noResolve =
     visualRuleSupportsNoResolve(ruleType) &&
     parts.slice(3).some((flag) => flag.toLowerCase() === 'no-resolve')
-  const activeId = snap.value.active_id
-  const scope =
-    activeId && !store.customProfileActive.value
-      ? ({ kind: 'profile', profile_id: activeId } as const)
-      : ({ kind: 'global' } as const)
   return {
     id: '',
     enabled: true,
-    scope,
+    scope: currentRuleScope(),
     rule_type: ruleType,
     value,
     policy,
     no_resolve: noResolve,
     note: tr('来自连接详情'),
+    position: 'prepend',
   }
+}
+
+async function quickAddVisualRule(candidate: VisualRule | null): Promise<boolean> {
+  if (!candidate) {
+    store.toast(tr('无法识别该规则类型'), 'error')
+    return false
+  }
+  if (isDuplicateVisualRule(candidate)) {
+    store.toast(tr('规则已存在，未重复添加'), 'info')
+    return false
+  }
+  const res = await store.addVisualRule(candidate, true)
+  return Boolean(res)
 }
 
 async function addRuleToVisualRules(ruleText: string) {
   const parsed = parseGeneratedVisualRule(ruleText)
-  if (!parsed) {
-    store.toast(tr('无法识别该规则类型'), 'error')
+  await quickAddVisualRule(parsed)
+}
+
+function ruleCandidateForRow(row: ConnectionRow, policy: string): VisualRule | null {
+  const first = connectionRules(row, policy)[0]
+  if (!first) return null
+  return parseGeneratedVisualRule(first.rule)
+}
+
+function ruleCandidateForAgg(item: AggregatedConnectionRow, policy: string): VisualRule | null {
+  if (viewMode.value === 'app') {
+    if (item.unknown || !item.filterValue || item.filterValue === UNKNOWN_PROCESS_KEY) return null
+    return {
+      id: '',
+      enabled: true,
+      scope: currentRuleScope(),
+      rule_type: 'PROCESS-NAME',
+      value: item.filterValue,
+      policy,
+      no_resolve: false,
+      note: tr('来自连接详情'),
+      position: 'prepend',
+    }
+  }
+  if (viewMode.value === 'domain') {
+    const raw = item.label.trim()
+    if (!raw || raw === '—') return null
+    const ipInfo = extractEndpointIp(raw)
+    if (ipInfo) {
+      return {
+        id: '',
+        enabled: true,
+        scope: currentRuleScope(),
+        rule_type: ipInfo.v6 ? 'IP-CIDR6' : 'IP-CIDR',
+        value: `${ipInfo.ip}/${ipInfo.v6 ? 128 : 32}`,
+        policy,
+        no_resolve: true,
+        note: tr('来自连接详情'),
+        position: 'prepend',
+      }
+    }
+    const cleanHost = raw.replace(/:\d+$/, '').trim()
+    if (!isDomainHost(cleanHost)) return null
+    return {
+      id: '',
+      enabled: true,
+      scope: currentRuleScope(),
+      rule_type: 'DOMAIN-SUFFIX',
+      value: cleanHost,
+      policy,
+      no_resolve: false,
+      note: tr('来自连接详情'),
+      position: 'prepend',
+    }
+  }
+  return null
+}
+
+const quickRuleTarget = ref<{ label: string; makeRule: (policy: string) => VisualRule | null } | null>(null)
+
+function triggerQuickRuleProxy(label: string, makeRule: (policy: string) => VisualRule | null) {
+  const groups = manualGroupNames.value
+  if (!groups.length) return
+  if (groups.length === 1) {
+    void quickAddVisualRule(makeRule(groups[0]!))
     return
   }
-  await store.addVisualRule(parsed, true)
+  quickRuleTarget.value = { label, makeRule }
+}
+
+async function applyQuickRuleGroup(policy: string) {
+  const target = quickRuleTarget.value
+  quickRuleTarget.value = null
+  if (!target) return
+  await quickAddVisualRule(target.makeRule(policy))
 }
 
 function writeRuleToOverride(rule: string) {
@@ -1858,10 +1979,42 @@ function openHeadMenu(event: MouseEvent) {
   }
 }
 
+function buildQuickRuleMenuItems(canAdd: boolean): MenuItem[] {
+  if (!canAdd) return []
+  const items: MenuItem[] = [
+    {
+      id: 'quick-rule-direct',
+      label: `${tr('一键添加规则')} · ${tr('直连 (DIRECT)')}`,
+      icon: 'route',
+      divider: true,
+      testId: 'quick-rule-direct',
+    },
+    {
+      id: 'quick-rule-reject',
+      label: `${tr('一键添加规则')} · ${tr('拦截 (REJECT)')}`,
+      icon: 'shield',
+      testId: 'quick-rule-reject',
+    },
+  ]
+  if (manualGroupNames.value.length > 0) {
+    items.push({
+      id: 'quick-rule-proxy',
+      label:
+        manualGroupNames.value.length === 1
+          ? `${tr('一键添加规则')} · ${manualGroupNames.value[0]}`
+          : `${tr('一键添加规则')} · ${tr('走代理组')}`,
+      icon: 'globe',
+      testId: 'quick-rule-proxy',
+    })
+  }
+  return items
+}
+
 function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuItem[] {
   const entry = entryGroupOf(row)
   const rset = ruleSetOf(row)
   const directRule = connectionRules(row, 'DIRECT')[0]
+  const canQuickRule = Boolean(ruleCandidateForRow(row, 'DIRECT'))
   const dnsDomain = dnsDomainOf(row)
   const items: MenuItem[] = [
     { id: 'detail', get label() { return tr('查看连接详情') }, icon: 'info' },
@@ -1884,6 +2037,7 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
   items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity' })
   if (entry) items.push({ id: 'open-group', label: tr('前往「{0}」', { 0: entry }), icon: 'globe' })
   if (rset) items.push({ id: 'open-ruleset', label: tr('查看规则集「{0}」', { 0: rset }), icon: 'database' })
+  items.push(...buildQuickRuleMenuItems(canQuickRule))
   if (directRule) {
     items.push({ id: 'copy-direct', label: tr('复制直连规则 ({0})', { 0: directRule.label }), icon: 'route' })
     if (snap.value.active_id) {
@@ -1897,13 +2051,15 @@ function buildRowActions(row: ConnectionRow & { closed_at_ms?: number }): MenuIt
 }
 
 function buildAggActions(item: AggregatedConnectionRow): MenuItem[] {
+  const canQuickRule = Boolean(ruleCandidateForAgg(item, 'DIRECT'))
   const items: MenuItem[] = [
     { id: 'agg-detail', get label() { return tr('查看明细') }, icon: 'list' },
   ]
   if (viewMode.value === 'domain' && item.hasHost && isDomainHost(item.label)) {
     items.push({ id: 'agg-dns', label: tr('DNS 查询「{0}」', { 0: item.label }), icon: 'locate' })
   }
-  items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity' })
+  items.push(...buildQuickRuleMenuItems(canQuickRule))
+  items.push({ id: 'traffic-stats', get label() { return tr('查看流量统计') }, icon: 'activity', divider: canQuickRule })
   if (tab.value === 'active' && item.rowIds.length) {
     items.push({
       id: 'agg-close',
@@ -1925,6 +2081,14 @@ function openAggMenu(item: AggregatedConnectionRow, event: MouseEvent) {
   if (props.compact) return
   event.preventDefault()
   ctxMenu.value = { x: event.clientX, y: event.clientY, items: buildAggActions(item), agg: item }
+}
+
+function openAggCardMenu(item: AggregatedConnectionRow, event: MouseEvent) {
+  const trigger = event.currentTarget as HTMLElement | null
+  const rect = trigger?.getBoundingClientRect()
+  const x = rect && (rect.width || rect.height) ? rect.right : event.clientX
+  const y = rect && (rect.width || rect.height) ? rect.bottom + 4 : event.clientY
+  ctxMenu.value = { x, y, items: buildAggActions(item), agg: item, trigger }
 }
 
 function openCardMenu(row: ConnectionRow & { closed_at_ms?: number }, event: MouseEvent) {
@@ -1961,6 +2125,11 @@ function onContextSelect(item: MenuItem) {
     if (item.id === 'agg-detail') selectAggregate(agg)
     else if (item.id === 'agg-dns') store.openDnsQuery(agg.label)
     else if (item.id === 'agg-close') askCloseAggregate(agg)
+    else if (item.id === 'quick-rule-direct') void quickAddVisualRule(ruleCandidateForAgg(agg, 'DIRECT'))
+    else if (item.id === 'quick-rule-reject') void quickAddVisualRule(ruleCandidateForAgg(agg, 'REJECT'))
+    else if (item.id === 'quick-rule-proxy') {
+      triggerQuickRuleProxy(agg.label, (policy) => ruleCandidateForAgg(agg, policy))
+    }
     return
   }
   if (!row) return
@@ -1983,6 +2152,10 @@ function onContextSelect(item: MenuItem) {
       saveReturnContext('resources', false)
       store.openProvider('rule', rset)
     }
+  } else if (item.id === 'quick-rule-direct') void quickAddVisualRule(ruleCandidateForRow(row, 'DIRECT'))
+  else if (item.id === 'quick-rule-reject') void quickAddVisualRule(ruleCandidateForRow(row, 'REJECT'))
+  else if (item.id === 'quick-rule-proxy') {
+    triggerQuickRuleProxy(row.host || row.process || row.destination, (policy) => ruleCandidateForRow(row, policy))
   } else if (item.id === 'copy-direct' && directRule) void copyRule(directRule.rule)
   else if (item.id === 'write-direct' && directRule) writeRuleToOverride(directRule.rule)
   else if (item.id === 'close') void closeOne(row)
@@ -2005,13 +2178,173 @@ function speedDisplay(row: ConnectionRow): SpeedPresentation {
   return formatBidirectionalSpeed(r.down, r.up)
 }
 
+function escapeCsvCell(value: string | number | boolean): string {
+  let text = String(value)
+  if (/^[\t\r ]*[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  return text
+}
+
+function buildExportTimestamp(): string {
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+}
+
+function buildConnectionsCsv(list: readonly (ConnectionRow & { closed_at_ms?: number })[]): string {
+  const header = [
+    'id',
+    'status',
+    'host',
+    'destination',
+    'source',
+    'network',
+    'type',
+    'process',
+    'rule',
+    'rule_payload',
+    'chains',
+    'outbound',
+    'upload',
+    'download',
+    'start',
+    'closed_at',
+  ]
+  const lines = [header.join(',')]
+  for (const row of list) {
+    const status = row.closed_at_ms || tab.value === 'closed' ? 'closed' : 'active'
+    const chains = hopsOf(row).join(' -> ')
+    const closedAt = row.closed_at_ms ? new Date(row.closed_at_ms).toISOString() : ''
+    lines.push(
+      [
+        row.id,
+        status,
+        row.host,
+        row.destination,
+        row.source,
+        row.network,
+        row.conn_type,
+        row.process,
+        row.rule,
+        row.rule_payload,
+        chains,
+        row.outbound,
+        row.upload,
+        row.download,
+        row.start,
+        closedAt,
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    )
+  }
+  return `\uFEFF${lines.join('\r\n')}\r\n`
+}
+
+function buildConnectionsJson(list: readonly (ConnectionRow & { closed_at_ms?: number })[]): string {
+  const records = list.map((row) => ({
+    id: row.id,
+    status: row.closed_at_ms || tab.value === 'closed' ? 'closed' : 'active',
+    host: row.host,
+    destination: row.destination,
+    source: row.source,
+    network: row.network,
+    type: row.conn_type,
+    process: row.process,
+    rule: row.rule,
+    rule_payload: row.rule_payload,
+    chains: hopsOf(row),
+    outbound: row.outbound,
+    upload: row.upload,
+    download: row.download,
+    start: row.start,
+    closed_at: row.closed_at_ms ? new Date(row.closed_at_ms).toISOString() : null,
+  }))
+  return `${JSON.stringify(records, null, 2)}\n`
+}
+
+function triggerBrowserDownload(content: string, mime: string, filename: string) {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  let clicked = false
+  try {
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    clicked = true
+  } finally {
+    if (clicked) {
+      const timer = setTimeout(() => {
+        pendingRevokes.delete(timer)
+        URL.revokeObjectURL(url)
+      }, REVOKE_DELAY_MS)
+      pendingRevokes.set(timer, url)
+    } else {
+      URL.revokeObjectURL(url)
+    }
+  }
+}
+
+async function exportCurrentView(format: 'csv' | 'json') {
+  if (!rows.value.length) return
+  const filename = `billow-connections-${tab.value}-${buildExportTimestamp()}.${format}`
+  const content = format === 'csv' ? buildConnectionsCsv(rows.value) : buildConnectionsJson(rows.value)
+  const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8'
+  try {
+    const savedPath = await store.exportConnections(filename, content)
+    if (savedPath) {
+      store.toast(tr('已导出到 {0}', { 0: savedPath }), 'success')
+      return
+    }
+    triggerBrowserDownload(content, mime, filename)
+    store.toast(tr('连接列表已导出'), 'success')
+  } catch (error) {
+    store.toast(
+      tr('导出失败：{0}', { 0: error instanceof Error ? error.message : String(error) }),
+      'error',
+    )
+  }
+}
+
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
+  const noRowsReason = isFiltered.value
+    ? tr('没有匹配的连接')
+    : tab.value === 'closed'
+      ? tr('暂无已关闭连接')
+      : tr('没有当前连接')
+  items.push(
+    {
+      id: 'export-csv',
+      label: tr('导出 CSV'),
+      icon: 'download',
+      disabled: !rows.value.length,
+      reason: noRowsReason,
+      testId: 'export-connections-csv',
+    },
+    {
+      id: 'export-json',
+      label: tr('导出 JSON'),
+      icon: 'download',
+      disabled: !rows.value.length,
+      reason: noRowsReason,
+      testId: 'export-connections-json',
+    },
+  )
   if (!props.compact && connCols.customized.value) {
     items.push({
       id: 'reset-cols',
       label: tr('恢复列宽'),
       icon: 'refresh',
+      divider: true,
       testId: 'reset-conn-cols',
     })
   }
@@ -2021,6 +2354,7 @@ const moreItems = computed<MenuItem[]>(() => {
       label: tr('清空记录'),
       icon: 'trash',
       danger: true,
+      divider: true,
       disabled: !closedRows.value.length,
       reason: tr('暂无已关闭连接'),
       testId: 'clear-closed-connections',
@@ -2031,6 +2365,7 @@ const moreItems = computed<MenuItem[]>(() => {
       label: isFiltered.value ? tr('关闭筛选结果') : tr('全部关闭'),
       icon: 'x',
       danger: true,
+      divider: true,
       disabled: !rows.value.length,
       reason: isFiltered.value ? tr('没有匹配的连接') : tr('没有当前连接'),
       testId: 'disconnect-all',
@@ -2051,7 +2386,9 @@ const moreItems = computed<MenuItem[]>(() => {
 
 function onMore(item: MenuItem) {
   mobileMoreOpen.value = false
-  if (item.id === 'reset-cols') connCols.resetAll()
+  if (item.id === 'export-csv') void exportCurrentView('csv')
+  else if (item.id === 'export-json') void exportCurrentView('json')
+  else if (item.id === 'reset-cols') connCols.resetAll()
   else if (item.id === 'clear-closed') confirmClearClosed.value = true
   else if (item.id === 'disconnect-all') askCloseAll()
 }
@@ -2102,12 +2439,12 @@ function onMore(item: MenuItem) {
         <span class="mono meta-line" data-testid="connection-summary">
           <span v-if="!snap.connected">{{ tr('未连接') }}</span>
           <template v-else-if="tab === 'closed'">
-            <span>{{ tr('已记录') }} {{ closedRows.length }} {{ tr('条已关闭连接') }}</span>
-            <span v-if="isFiltered">{{ tr('匹配') }} {{ rows.length }} {{ tr('条') }}</span>
+            <span v-if="isFiltered">{{ tr('当前筛选 {0} / 共 {1} 条已关闭连接', { 0: rows.length, 1: closedRows.length }) }}</span>
+            <span v-else>{{ tr('已记录') }} {{ closedRows.length }} {{ tr('条已关闭连接') }}</span>
           </template>
           <template v-else>
-            <span>{{ displayTotal }} {{ tr('个活动连接') }}</span>
-            <span v-if="isFiltered">{{ tr('匹配') }} {{ rows.length }} {{ tr('条') }}</span>
+            <span v-if="isFiltered">{{ tr('当前筛选 {0} / 共 {1} 条活动连接', { 0: rows.length, 1: displayTotal }) }}</span>
+            <span v-else>{{ displayTotal }} {{ tr('个活动连接') }}</span>
             <span v-if="hiddenRows">{{ tr('显示前') }} {{ activeSourceRows.length }} {{ tr('条') }}</span>
             <span v-if="paused">{{ tr('暂停于') }} {{ formatClock(pausedAt ?? 0) }}</span>
             <span v-if="paused && newCount" data-testid="new-connections">{{ newCount }} {{ tr('条新连接') }}</span>
@@ -2154,7 +2491,7 @@ function onMore(item: MenuItem) {
       :class="{ 'is-compact': compact }"
       data-testid="connection-toolbar"
       :placeholder="tr('按主机、进程、规则或节点筛选')"
-      :count="isFiltered ? `${rows.length}/${sourceRows.length}` : undefined"
+      :count="isFiltered ? `${rows.length}/${tab === 'active' ? displayTotal : closedRows.length}` : undefined"
       :menu-items="useMobileBackActions ? [] : moreItems"
       :menu-label="tr('更多操作')"
       search-test-id="connection-search"
@@ -2607,6 +2944,16 @@ function onMore(item: MenuItem) {
               @click.stop="askCloseAggregate(item)"
             >
               <Icon name="x" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm conn-card-menu"
+              :aria-label="tr('更多操作')"
+              :title="tr('快捷操作')"
+              data-testid="agg-card-actions"
+              @click.stop="openAggCardMenu(item, $event)"
+            >
+              <Icon name="more" :size="15" />
             </button>
           </div>
           <div class="conn-meta conn-card-foot small muted">
@@ -3275,6 +3622,34 @@ function onMore(item: MenuItem) {
       </template>
     </Modal>
 
+    <Modal
+      :open="Boolean(quickRuleTarget)"
+      :title="tr('一键添加规则')"
+      :subtitle="quickRuleTarget?.label"
+      detent="auto"
+      @close="quickRuleTarget = null"
+    >
+      <div class="stack-sm conn-quick-rule-picker" data-testid="quick-rule-group-modal">
+        <p class="small muted">{{ tr('走代理组') }}</p>
+        <div class="conn-quick-rule-groups">
+          <button
+            v-for="group in manualGroupNames"
+            :key="group"
+            type="button"
+            class="btn ghost sm"
+            :data-testid="`quick-rule-pick-${group}`"
+            @click="applyQuickRuleGroup(group)"
+          >
+            <Icon name="globe" :size="13" />
+            <span>{{ group }}</span>
+          </button>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="quickRuleTarget = null">{{ tr('取消') }}</button>
+      </template>
+    </Modal>
+
     <ContextMenu
       :open="Boolean(ctxMenu)"
       :x="ctxMenu?.x ?? 0"
@@ -3393,6 +3768,11 @@ function onMore(item: MenuItem) {
 }
 .conn-agg-slice-notice {
   margin-bottom: var(--space-2);
+}
+.conn-quick-rule-groups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .conn-speed-dual {
   display: inline-flex;

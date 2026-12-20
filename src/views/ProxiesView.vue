@@ -1,6 +1,6 @@
 <script setup lang="ts">import { locale, tr } from '../lib/i18n'
 
-import { computed, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChainPath from '../components/ChainPath.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import EmptyState from '../components/EmptyState.vue'
@@ -25,6 +25,8 @@ import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
 import type { Mode, NodeGroup, NodeItem } from '../lib/types'
+
+const NodeShareModal = defineAsyncComponent(() => import('../components/NodeShareModal.vue'))
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -126,9 +128,18 @@ const listView = computed(() => !props.compact && view.value === 'list')
  * config with no manual group falls back to listing them (R13).
  */
 const revealedAuto = ref<Set<string>>(new Set())
+const showAutoGroups = ref<boolean>(readPref<unknown>('proxy-show-auto-groups', false) === true)
+watch(showAutoGroups, (value) => writePref('proxy-show-auto-groups', value))
 const hasManualGroups = computed(() => listed.value.some((group) => group.kind !== 'auto'))
+const totalAutoGroupCount = computed(() => modeListed.value.filter((group) => group.kind === 'auto').length)
+const hasAutoGroups = computed(() => hasManualGroups.value && totalAutoGroupCount.value > 0)
 function autoHidden(group: NodeGroup): boolean {
-  return group.kind === 'auto' && hasManualGroups.value && !revealedAuto.value.has(group.name)
+  return (
+    group.kind === 'auto' &&
+    hasManualGroups.value &&
+    !showAutoGroups.value &&
+    !revealedAuto.value.has(group.name)
+  )
 }
 function revealAuto(group: NodeGroup) {
   if (group.kind !== 'auto' || revealedAuto.value.has(group.name)) return
@@ -809,6 +820,15 @@ function probeNodes(nodes: string[], label: string) {
   store.openNetworkCheck('services', { nodes, label })
 }
 
+function groupFailedCount(group: NodeGroup): number {
+  let count = 0
+  for (const node of group.nodes) {
+    if (!isFilterableProxyNode(node)) continue
+    if (nodeState(node).failed) count += 1
+  }
+  return count
+}
+
 function groupHealthStats(group: NodeGroup): { ok: number; tested: number } | null {
   let tested = 0
   let ok = 0
@@ -858,6 +878,82 @@ function copyNodeName(node: NodeItem) {
 }
 
 const ctxMenu = ref<{ x: number; y: number; items: MenuItem[]; group: NodeGroup; node: NodeItem | null } | null>(null)
+const shareNodeName = ref<string | null>(null)
+const mobileSheetTarget = ref<{ group: NodeGroup; node: NodeItem } | null>(null)
+
+let longPressTimer: ReturnType<typeof setTimeout> | null = null
+let longPressStart: { x: number; y: number } | null = null
+let suppressNextSelectClick = false
+
+function clearLongPress() {
+  if (longPressTimer !== null) {
+    clearTimeout(longPressTimer)
+    longPressTimer = null
+  }
+  longPressStart = null
+}
+
+function openNodeDetail(node: NodeItem) {
+  shareNodeName.value = node.name
+}
+
+function openMobileNodeSheet(group: NodeGroup, node: NodeItem) {
+  clearLongPress()
+  mobileSheetTarget.value = { group, node }
+}
+
+function onNodePointerDown(event: PointerEvent, group: NodeGroup, node: NodeItem) {
+  if (!isTouchOrCompact()) return
+  if (event.button !== 0 && event.pointerType !== 'touch') return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('.delay, .node-fav, .node-more, .node-open-auto, .node-insecure')) return
+  clearLongPress()
+  longPressStart = { x: event.clientX, y: event.clientY }
+  longPressTimer = setTimeout(() => {
+    longPressTimer = null
+    longPressStart = null
+    suppressNextSelectClick = true
+    openMobileNodeSheet(group, node)
+    setTimeout(() => {
+      suppressNextSelectClick = false
+    }, 350)
+  }, 480)
+}
+
+function onNodePointerMove(event: PointerEvent) {
+  if (!longPressStart || longPressTimer === null) return
+  if (Math.hypot(event.clientX - longPressStart.x, event.clientY - longPressStart.y) > 10) {
+    clearLongPress()
+  }
+}
+
+function onNodePointerEnd() {
+  clearLongPress()
+}
+
+function onNodeSelectClick(group: NodeGroup, node: NodeItem) {
+  if (suppressNextSelectClick) {
+    suppressNextSelectClick = false
+    return
+  }
+  void pick(group, node)
+}
+
+function runMobileSheetAction(action: 'pick' | 'unfix' | 'test' | 'probe' | 'bandwidth' | 'detail' | 'favorite' | 'copy' | 'open-auto') {
+  const target = mobileSheetTarget.value
+  mobileSheetTarget.value = null
+  if (!target) return
+  const { group, node } = target
+  if (action === 'pick') void pick(group, node)
+  else if (action === 'unfix') void store.unfixGroup(group.name)
+  else if (action === 'test') void store.testNode(node.name)
+  else if (action === 'probe') probeNodes([node.name], node.name)
+  else if (action === 'bandwidth') store.openBandwidthTest({ node: node.name, label: node.name })
+  else if (action === 'detail') openNodeDetail(node)
+  else if (action === 'favorite') toggleNodeFavorite(group.name, node.name)
+  else if (action === 'copy') copyNodeName(node)
+  else if (action === 'open-auto') openAuto(node.name)
+}
 
 /** 检测服务可用性 (R1): only while per-node checks are allowed; needs a running kernel. */
 function probeMenuItem(divider = false): MenuItem {
@@ -910,6 +1006,15 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
             ? tr('未连接')
             : undefined,
     })
+    if (isAuto && group.fixed === node.name) {
+      items.push({
+        id: 'unfix',
+        label: tr('取消固定'),
+        icon: 'x',
+        disabled: offlineAuto || busy,
+        reason: offlineAuto ? tr('未连接') : undefined,
+      })
+    }
   }
   const testBusy = store.testing.value || store.pendingTests.value.has(node.name)
   items.push({
@@ -938,6 +1043,23 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
       icon: 'chevron-right',
     })
   }
+  if (isFilterableProxyNode(node)) {
+    items.push({
+      id: 'detail',
+      label: tr('查看详情与分享'),
+      icon: 'info',
+      divider: true,
+      testId: 'node-detail-share',
+    })
+    items.push({
+      id: 'bandwidth',
+      label: tr('单节点带宽测速'),
+      icon: 'activity',
+      disabled: !snap.value.kernel_running,
+      reason: !snap.value.kernel_running ? tr('未连接') : undefined,
+      testId: 'node-bandwidth-test',
+    })
+  }
   if (nodeProbe.value && isFilterableProxyNode(node)) items.push(probeMenuItem(true))
   ctxMenu.value = { x: event.clientX, y: event.clientY, items, group, node }
 }
@@ -954,10 +1076,13 @@ function onNodeContextSelect(item: MenuItem) {
   const node = target.node
   if (!node) return
   if (item.id === 'pick') pick(target.group, node)
+  else if (item.id === 'unfix') void store.unfixGroup(target.group.name)
   else if (item.id === 'test') void store.testNode(node.name)
   else if (item.id === 'favorite') toggleNodeFavorite(target.group.name, node.name)
   else if (item.id === 'copy') copyNodeName(node)
   else if (item.id === 'open-auto') openAuto(node.name)
+  else if (item.id === 'detail') openNodeDetail(node)
+  else if (item.id === 'bandwidth') store.openBandwidthTest({ node: node.name, label: node.name })
 }
 
 const pendingSelectByGroup = ref<Record<string, string>>({})
@@ -1227,6 +1352,7 @@ watch(toolbarEl, (element, previous) => {
 })
 
 onBeforeUnmount(() => {
+  clearLongPress()
   toolbarObserver?.disconnect()
   toolbarObserver = null
   if (locateTimer) clearTimeout(locateTimer)
@@ -1298,11 +1424,22 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
         testId: 'toggle-dense',
       })
     }
+    if (hasAutoGroups.value) {
+      items.push({
+        id: 'toggle-auto-groups',
+        label: tr('显示自动策略组'),
+        icon: 'cpu',
+        badge: totalAutoGroupCount.value,
+        checked: showAutoGroups.value,
+        divider: true,
+        testId: 'menu-toggle-auto-groups',
+      })
+    }
     items.push({
       id: 'toggle-all',
       label: allExpanded.value ? tr('收起全部') : tr('展开全部'),
       icon: allExpanded.value ? 'collapse-all' : 'expand-all',
-      divider: true,
+      divider: !hasAutoGroups.value,
       testId: 'toggle-all',
     })
   }
@@ -1319,6 +1456,7 @@ function onProxiesMoreSelect(item: MenuItem) {
   else if (item.id === 'view-card') view.value = 'card'
   else if (item.id === 'view-list') view.value = 'list'
   else if (item.id === 'toggle-dense') view.value = dense.value ? 'card' : 'dense'
+  else if (item.id === 'toggle-auto-groups') showAutoGroups.value = !showAutoGroups.value
   else if (item.id === 'toggle-all') toggleAll()
 }
 
@@ -1674,6 +1812,19 @@ onBeforeUnmount(() => {
         <Icon name="x" :size="12" />
       </button>
       <button
+        v-if="!drawerExpanded && showAutoGroups && hasAutoGroups"
+        type="button"
+        class="chip-btn active proxy-active-filter-pill"
+        :aria-label="tr('显示自动策略组')"
+        :title="tr('点击清除筛选')"
+        data-testid="active-show-auto-groups-pill"
+        @click="showAutoGroups = false"
+      >
+        <span>{{ tr('显示自动策略组') }}</span>
+        <span class="proxy-quick-count mono">{{ totalAutoGroupCount }}</span>
+        <Icon name="x" :size="12" />
+      </button>
+      <button
         v-if="!drawerExpanded && autoHiddenCount > 0"
         type="button"
         class="chip-btn proxy-active-filter-pill"
@@ -1765,7 +1916,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0"
+          v-if="quickFilters.length || favoriteCount > 0 || failedNodeCount > 0 || insecureNodeCount > 0 || autoHiddenCount > 0 || hasAutoGroups"
           class="proxy-quick-row"
         >
           <span class="drawer-row-label">{{ tr('标签') }}</span>
@@ -1780,6 +1931,18 @@ onBeforeUnmount(() => {
             @wheel="onHorizontalWheel"
             @scroll.passive="onHorizontalScroll"
           >
+            <button
+              v-if="hasAutoGroups"
+              type="button"
+              class="chip-btn proxy-quick-chip show-auto-groups-chip"
+              :class="{ active: showAutoGroups }"
+              :aria-pressed="showAutoGroups"
+              data-testid="toggle-show-auto-groups"
+              @click="showAutoGroups = !showAutoGroups"
+            >
+              <span>{{ tr('显示自动策略组') }}</span>
+              <span class="proxy-quick-count mono">{{ totalAutoGroupCount }}</span>
+            </button>
             <button
               v-if="failedNodeCount > 0"
               type="button"
@@ -2025,7 +2188,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys, store.isHomeGroupPinned(group.name)]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), busyKeys, store.isHomeGroupPinned(group.name)]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -2063,6 +2226,20 @@ onBeforeUnmount(() => {
               <span v-else-if="groupTestedAt(group)" class="group-tested">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
             </span>
           </span>
+        </button>
+        <button
+          v-if="snap.kernel_running && groupFailedCount(group) > 0"
+          type="button"
+          class="btn ghost sm group-retest-failed"
+          :disabled="store.testing.value"
+          :title="tr('仅重测该组失败节点')"
+          :aria-label="tr('仅重测该组失败节点')"
+          :data-testid="`retest-failed-group-${group.name}`"
+          @click="store.retestFailedNodes(group.name)"
+        >
+          <Icon name="refresh" :size="13" />
+          <span class="group-retest-failed-label">{{ tr('重测失败') }}</span>
+          <span class="mono">{{ groupFailedCount(group) }}</span>
         </button>
         <button
           v-if="fastestCandidate(group)"
@@ -2201,6 +2378,11 @@ onBeforeUnmount(() => {
             }"
             :data-node="node.name"
             @contextmenu.prevent="openNodeContextMenu($event, group, node)"
+            @pointerdown="onNodePointerDown($event, group, node)"
+            @pointermove="onNodePointerMove"
+            @pointerup="onNodePointerEnd"
+            @pointercancel="onNodePointerEnd"
+            @pointerleave="onNodePointerEnd"
           >
             <button
               type="button"
@@ -2211,7 +2393,7 @@ onBeforeUnmount(() => {
               :aria-pressed="canPickNode(group) ? node.selected : undefined"
               :title="nodeTitle(group)"
               :data-testid="`node-select-${node.name}`"
-              @click="pick(group, node)"
+              @click="onNodeSelectClick(group, node)"
               @keydown.enter.prevent="pick(group, node)"
               @keydown.space.prevent="pick(group, node)"
             >
@@ -2310,6 +2492,17 @@ onBeforeUnmount(() => {
               <Icon name="chevron-right" :size="14" />
             </button>
             <button
+              v-if="compact && !isNodeSwitching(group.name, node.name)"
+              type="button"
+              class="icon-btn xs node-more"
+              :aria-label="tr('更多操作')"
+              :title="tr('更多操作')"
+              :data-testid="`node-actions-${node.name}`"
+              @click.stop="openMobileNodeSheet(group, node)"
+            >
+              <Icon name="more" :size="14" />
+            </button>
+            <button
               v-if="!isNodeSwitching(group.name, node.name)"
               type="button"
               class="delay"
@@ -2339,6 +2532,125 @@ onBeforeUnmount(() => {
       :label="tr('节点操作')"
       @select="onNodeContextSelect"
       @close="ctxMenu = null"
+    />
+
+    <Modal
+      :open="Boolean(mobileSheetTarget)"
+      :title="mobileSheetTarget?.node.name ?? ''"
+      :subtitle="mobileSheetTarget ? [mobileSheetTarget.group.name, protocolLabel(mobileSheetTarget.node.node_type), nodeDelay(mobileSheetTarget.node)].filter(Boolean).join(' · ') : undefined"
+      detent="auto"
+      @close="mobileSheetTarget = null"
+    >
+      <div v-if="mobileSheetTarget" class="mobile-node-sheet" data-testid="mobile-node-sheet">
+        <button
+          v-if="canPickNode(mobileSheetTarget.group) && mobileSheetTarget.group.kind === 'auto' && mobileSheetTarget.group.fixed !== mobileSheetTarget.node.name"
+          type="button"
+          class="mobile-node-action"
+          :disabled="!snap.kernel_running || isGroupSwitching(mobileSheetTarget.group.name)"
+          data-testid="mobile-sheet-pin"
+          @click="runMobileSheetAction('pick')"
+        >
+          <Icon name="pin" :size="16" />
+          <span class="grow">{{ tr('固定到此节点') }}</span>
+          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+        </button>
+        <button
+          v-if="canPickNode(mobileSheetTarget.group) && mobileSheetTarget.group.kind === 'auto' && mobileSheetTarget.group.fixed === mobileSheetTarget.node.name"
+          type="button"
+          class="mobile-node-action"
+          :disabled="!snap.kernel_running || isGroupSwitching(mobileSheetTarget.group.name)"
+          data-testid="mobile-sheet-unfix"
+          @click="runMobileSheetAction('unfix')"
+        >
+          <Icon name="x" :size="16" />
+          <span class="grow">{{ tr('取消固定') }}</span>
+          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+        </button>
+        <button
+          type="button"
+          class="mobile-node-action"
+          :disabled="!snap.kernel_running || store.testing.value || store.pendingTests.value.has(mobileSheetTarget.node.name)"
+          data-testid="mobile-sheet-test"
+          @click="runMobileSheetAction('test')"
+        >
+          <Icon name="zap" :size="16" />
+          <span class="grow">{{ tr('单节点测速') }}</span>
+          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+        </button>
+        <button
+          v-if="isFilterableProxyNode(mobileSheetTarget.node)"
+          type="button"
+          class="mobile-node-action"
+          :disabled="!snap.kernel_running || !nodeProbe"
+          data-testid="mobile-sheet-probe"
+          @click="runMobileSheetAction('probe')"
+        >
+          <Icon name="globe" :size="16" />
+          <span class="grow">{{ tr('单节点解锁检测') }}</span>
+          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+          <span v-else-if="!nodeProbe" class="muted small">{{ tr('当前不可用') }}</span>
+        </button>
+        <button
+          v-if="isFilterableProxyNode(mobileSheetTarget.node)"
+          type="button"
+          class="mobile-node-action"
+          :disabled="!snap.kernel_running"
+          data-testid="mobile-sheet-bandwidth"
+          @click="runMobileSheetAction('bandwidth')"
+        >
+          <Icon name="activity" :size="16" />
+          <span class="grow">{{ tr('单节点带宽测速') }}</span>
+          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+        </button>
+        <button
+          v-if="isFilterableProxyNode(mobileSheetTarget.node)"
+          type="button"
+          class="mobile-node-action"
+          data-testid="mobile-sheet-detail"
+          @click="runMobileSheetAction('detail')"
+        >
+          <Icon name="info" :size="16" />
+          <span class="grow">{{ tr('查看详情与分享') }}</span>
+        </button>
+        <button
+          v-if="autoOf(mobileSheetTarget.node) && !autoOf(mobileSheetTarget.node)!.hidden"
+          type="button"
+          class="mobile-node-action"
+          data-testid="mobile-sheet-open-auto"
+          @click="runMobileSheetAction('open-auto')"
+        >
+          <Icon name="chevron-right" :size="16" />
+          <span class="grow">{{ tr('查看组策略与成员') }}</span>
+        </button>
+        <button
+          type="button"
+          class="mobile-node-action"
+          data-testid="mobile-sheet-favorite"
+          @click="runMobileSheetAction('favorite')"
+        >
+          <Icon name="star" :size="16" />
+          <span class="grow">{{ store.isFavoriteNode(mobileSheetTarget.group.name, mobileSheetTarget.node.name) ? tr('取消收藏') : tr('收藏节点') }}</span>
+        </button>
+        <button
+          type="button"
+          class="mobile-node-action"
+          data-testid="mobile-sheet-copy"
+          @click="runMobileSheetAction('copy')"
+        >
+          <Icon name="copy" :size="16" />
+          <span class="grow">{{ tr('复制节点名称') }}</span>
+        </button>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="mobileSheetTarget = null">{{ tr('关闭') }}</button>
+      </template>
+    </Modal>
+
+    <NodeShareModal
+      v-if="shareNodeName"
+      :open="Boolean(shareNodeName)"
+      :node-name="shareNodeName"
+      @close="shareNodeName = null"
     />
   </div>
 </template>
@@ -3162,6 +3474,80 @@ onBeforeUnmount(() => {
   background: var(--good-soft);
   border-color: color-mix(in srgb, var(--good) 24%, transparent);
   color: var(--good-ink);
+}
+.page.proxies .group-retest-failed {
+  position: relative;
+  flex: none;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--fair) 28%, transparent);
+  border-radius: var(--radius-pill);
+  background: var(--fair-soft);
+  color: var(--fair-ink);
+  font-size: var(--type-caption);
+  font-weight: 620;
+}
+.compact .page.proxies .group-retest-failed {
+  position: absolute;
+  bottom: 11px;
+  right: 10px;
+  z-index: 1;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.compact .page.proxies .group-head:has(.group-fastest) .group-retest-failed {
+  right: 72px;
+}
+.compact .page.proxies .group-head:has(.group-unfix) .group-retest-failed {
+  right: 126px;
+}
+.compact .page.proxies .group-head:has(.group-retest-failed) .group-now {
+  padding-right: 92px;
+}
+.compact .page.proxies .group-head:has(.group-fastest):has(.group-retest-failed) .group-now {
+  padding-right: 152px;
+}
+.compact .page.proxies .node-more {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  color: var(--text-3);
+}
+.compact .page.proxies .node-more::after {
+  content: '';
+  position: absolute;
+  inset: -8px -2px;
+}
+.mobile-node-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mobile-node-action {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.mobile-node-action:hover:not(:disabled) {
+  background: var(--hover);
+}
+.mobile-node-action:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 .compact .page.proxies .group-head {
   display: block;

@@ -538,6 +538,67 @@ describe('CommandPalette', () => {
     expect(input.getAttribute('aria-activedescendant')).toBe('page:proxies')
     wrapper.unmount()
   })
+
+  it('exposes competitive parity quick actions and raises node search limit to 30 with overflow hint (R3)', async () => {
+    const nodes = Array.from({ length: 35 }, (_, idx) => ({
+      name: `Tokyo-${String(idx + 1).padStart(2, '0')}`,
+      delay_ms: 40 + idx,
+      failed: false,
+      selected: idx === 0,
+      node_type: 'vless',
+      tags: ['UDP'],
+    }))
+    const catalog = [
+      {
+        name: '节点选择',
+        kind: 'manual' as const,
+        now: 'Tokyo-01',
+        sort: 'default' as const,
+        group_type: 'select',
+        icon: null,
+        nodes,
+      },
+    ]
+
+    const { wrapper } = mountPalette({ connected: true, nodeCatalog: catalog })
+    await settle()
+
+    const expectedActions = [
+      'visual-rules',
+      'override-library',
+      'snapshots',
+      'custom-nodes',
+      'rule-matcher',
+      'test-active-group',
+      'bandwidth-test',
+    ]
+    for (const actionId of expectedActions) {
+      const opt = option(`action:${actionId}`)
+      expect(opt, `expected action:${actionId}`).not.toBeNull()
+      expect(opt?.getAttribute('aria-disabled')).not.toBe('true')
+    }
+
+    option('action:test-active-group')?.click()
+    expect(wrapper.emitted('action')).toEqual([['test-active-group']])
+
+    // Node search returns up to 30 results and shows overflow hint for the remaining 5
+    search('Tokyo')
+    await nextTick()
+    const nodeOptions = document.body.querySelectorAll('[data-command^="node:节点选择:Tokyo-"]')
+    expect(nodeOptions.length).toBe(30)
+    const overflow = document.body.querySelector('[data-testid="palette-node-overflow"]')
+    expect(overflow).not.toBeNull()
+    expect(overflow?.textContent).toContain('还有 5 个匹配节点')
+    wrapper.unmount()
+
+    // Disconnected disables test-active-group with a clear reason
+    const offline = mountPalette({ connected: false, nodeCatalog: catalog })
+    await settle()
+    const offlineTestGroup = option('action:test-active-group')
+    expect(offlineTestGroup?.getAttribute('aria-disabled')).toBe('true')
+    expect(offlineTestGroup?.textContent).toContain('连接后可测速')
+    offline.wrapper.unmount()
+  })
 })
 
 describe('App command palette Ctrl+K toggle', () => {

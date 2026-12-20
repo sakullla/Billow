@@ -126,6 +126,17 @@ const settings = computed(() =>
   ),
 )
 
+/** Config `hidden: true` groups are not offered here (R29). */
+const listedCatalog = computed(() => listedGroups(props.nodeCatalog))
+
+const primaryManualGroup = computed(() => {
+  const manual = listedCatalog.value.filter((group) => group.kind === 'manual')
+  if (props.mode === 'global') {
+    return listedCatalog.value.find((group) => group.name === 'GLOBAL') ?? manual[0] ?? null
+  }
+  return manual.find((group) => Boolean(group.now)) ?? manual[0] ?? null
+})
+
 const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'connect',
@@ -142,6 +153,14 @@ const defaultActions = computed<PaletteAction[]>(() => [
     reason: !props.connected ? tr('连接后可断开') : undefined,
   },
   {
+    id: 'test-active-group',
+    get label() { return tr('测速当前分组') },
+    icon: 'zap',
+    hint: primaryManualGroup.value?.name,
+    disabled: !props.connected || !primaryManualGroup.value,
+    reason: !props.connected ? tr('连接后可测速') : tr('没有代理组'),
+  },
+  {
     id: 'test-all',
     get label() { return tr('全部测速') },
     icon: 'zap',
@@ -156,6 +175,11 @@ const defaultActions = computed<PaletteAction[]>(() => [
     reason: !props.hasProfiles ? tr('先添加配置') : undefined,
   },
   { id: 'add-profile', get label() { return tr('添加配置') }, icon: 'plus' },
+  { id: 'visual-rules', get label() { return tr('可视化规则') }, icon: 'sliders', get hint() { return tr('可视化分流规则') } },
+  { id: 'override-library', get label() { return tr('覆写库') }, icon: 'layers', hint: 'YAML / JS' },
+  { id: 'snapshots', get label() { return tr('配置快照与回滚') }, icon: 'clock', get hint() { return tr('手动检查点') } },
+  { id: 'custom-nodes', get label() { return tr('自建节点') }, icon: 'server', hint: 'VLESS / Trojan / SS' },
+  { id: 'rule-matcher', get label() { return tr('打开规则测试') }, icon: 'locate', hint: 'Rule Matcher' },
   {
     id: 'mode-rule',
     get label() { return tr('切换为规则模式') },
@@ -247,6 +271,12 @@ const defaultActions = computed<PaletteAction[]>(() => [
   // Network check dialog (R1, R2): opens while disconnected too and explains why it cannot run.
   { id: 'service-check', get label() { return tr('服务可用性检测') }, icon: 'globe', hint: 'ChatGPT / Netflix' },
   { id: 'leak-test', get label() { return tr('泄漏检测') }, icon: 'shield', hint: 'DNS / IPv6 / WebRTC' },
+  {
+    id: 'bandwidth-test',
+    get label() { return tr('打开带宽测速') },
+    icon: 'activity',
+    hint: props.connected ? tr('带宽测速') : tr('未连接'),
+  },
   { id: 'toggle-theme', get label() { return tr('切换主题') }, icon: 'moon' },
   { id: 'cycle-palette', get label() { return tr('切换配色方案') }, icon: 'sparkles' },
   { id: 'open-logs', get label() { return tr('打开日志') }, icon: 'terminal' },
@@ -340,25 +370,17 @@ function matches(label: string, hint?: string): boolean {
   return matchesTokens(`${label} ${hint ?? ''}`, queryTokens.value)
 }
 
-/** Config `hidden: true` groups are not offered here (R29). */
-const listedCatalog = computed(() => listedGroups(props.nodeCatalog))
-
-const primaryManualGroup = computed(() => {
-  const manual = listedCatalog.value.filter((group) => group.kind === 'manual')
-  if (props.mode === 'global') {
-    return listedCatalog.value.find((group) => group.name === 'GLOBAL') ?? manual[0] ?? null
-  }
-  return manual.find((group) => Boolean(group.now)) ?? manual[0] ?? null
-})
-
 function groupHint(group: NodeGroup): string {
   const typeLabel = autoTypeLabel(group)
   const now = [typeLabel, group.now].filter(Boolean).join(' · ') || tr('未选择节点')
   return group.fixed ? tr('{0} · 已固定', { 0: now }) : now
 }
 
-const groups = computed(() => {
+const MAX_NODE_RESULTS = 30
+
+const paletteResult = computed(() => {
   let index = 0
+  let nodeOverflowCount = 0
   const build = <T extends PalettePage | PaletteSetting | PaletteAction>(
     kind: EntryKind,
     title: string,
@@ -560,13 +582,15 @@ const groups = computed(() => {
     ]
     let added = 0
     for (const targetGroup of manualGroups) {
-      if (added >= 12) break
       for (const node of targetGroup.nodes) {
-        if (added >= 12) break
         if (groupNames.has(node.name) || isInfoNode(node.name)) continue
         const proto = protocolLabel(node.node_type)
         const tagText = [targetGroup.name, proto, ...node.tags].filter(Boolean).join(' ')
         if (!matches(node.name, tagText)) continue
+        if (added >= MAX_NODE_RESULTS) {
+          nodeOverflowCount += 1
+          continue
+        }
         const delay = props.connected ? delayText(node.delay_ms, node.failed) : ''
         const pinned = targetGroup.pinnable && targetGroup.fixed === node.name
         const pinOffline = targetGroup.pinnable && !props.kernelRunning
@@ -627,8 +651,11 @@ const groups = computed(() => {
       entry.index = finalIndex++
     }
   }
-  return sections
+  return { sections, nodeOverflowCount }
 })
+
+const groups = computed(() => paletteResult.value.sections)
+const nodeOverflowCount = computed(() => paletteResult.value.nodeOverflowCount)
 
 const entries = computed(() => groups.value.flatMap((group) => group.entries))
 const activeEntry = computed(
@@ -814,6 +841,14 @@ function resolveInitialFocus(): HTMLElement | null {
                 </span>
                 <span v-else-if="entry.hint" class="palette-hint" :class="{ current: entry.hint === tr('当前') || entry.hint.endsWith(tr('· 当前')) }">{{ entry.hint }}</span>
               </div>
+              <p
+                v-if="group.id === 'proxy' && nodeOverflowCount > 0"
+                class="palette-overflow small muted"
+                role="status"
+                data-testid="palette-node-overflow"
+              >
+                {{ tr('还有 {0} 个匹配节点，请输入更精确关键词缩小范围', { 0: nodeOverflowCount }) }}
+              </p>
             </div>
             <p v-if="!groups.length" class="palette-empty">{{ tr('没有匹配的命令') }}</p>
           </div>
@@ -834,3 +869,10 @@ function resolveInitialFocus(): HTMLElement | null {
     :initial-focus="resolveInitialFocus"
   />
 </template>
+
+<style scoped>
+.palette-overflow {
+  margin: 4px 12px 6px;
+  font-size: 12px;
+}
+</style>
