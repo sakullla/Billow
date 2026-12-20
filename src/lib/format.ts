@@ -635,3 +635,60 @@ export function hostOf(url: string): string {
 export function formatKernelVersion(raw: string | null | undefined): string | null {
   return raw?.trim().replace(/^(?:billow-rust|billow-kernel|mihomo|clash\.meta)\s+/i, '').replace(/^v(?=\d+\.\d+)/, '') || null
 }
+
+/** Formats bytes/sec as Mbps (decimal megabits/sec) for bandwidth test displays (R8). */
+export function formatMbps(bytesPerSec: number | null | undefined): string {
+  if (bytesPerSec == null || !Number.isFinite(bytesPerSec) || bytesPerSec < 0) return '—'
+  const mbps = (bytesPerSec * 8) / 1_000_000
+  const digits = mbps >= 100 ? 0 : mbps >= 10 ? 1 : 2
+  return `${formatNumber(mbps, digits)} Mbps`
+}
+
+/**
+ * Redacts credentials, tokens and query secrets from a subscription URL,
+ * deep link, or node share URI before displaying it in banners or reports (R3, R8, R9).
+ */
+export function redactSecretUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    const scheme = parsed.protocol.toLowerCase()
+    if (scheme === 'http:' || scheme === 'https:') {
+      const host = parsed.host
+      const path = parsed.pathname && parsed.pathname !== '/' ? `${parsed.pathname.slice(0, 20)}${parsed.pathname.length > 20 ? '…' : ''}` : ''
+      const query = parsed.search ? '?•••' : ''
+      return `${scheme}//${host}${path}${query}`
+    }
+    if (parsed.username || parsed.password) {
+      const host = parsed.host
+      const hash = parsed.hash ? decodeURIComponent(parsed.hash) : ''
+      return `${scheme}//•••@${host}${hash}`
+    }
+    return `${scheme}//${parsed.host || '•••'}${parsed.search ? '?•••' : ''}`
+  } catch {
+    const schemeIdx = trimmed.indexOf('://')
+    if (schemeIdx > 0) {
+      const scheme = trimmed.slice(0, schemeIdx + 3)
+      const rest = trimmed.slice(schemeIdx + 3)
+      const preview = rest.length > 12 ? `${rest.slice(0, 6)}…${rest.slice(-4)}` : '•••'
+      return `${scheme}${preview}`
+    }
+    return trimmed.length > 24 ? `${trimmed.slice(0, 12)}…` : trimmed
+  }
+}
+
+/**
+ * Escapes one CSV cell per RFC 4180 and neutralizes spreadsheet formula injection
+ * (`=`, `+`, `-`, `@`, `\t`, `\r`) so exported connection and traffic tables open safely (R1, R8).
+ */
+export function csvEscape(value: unknown): string {
+  let text = value == null ? '' : String(value)
+  if (/^[=+\-@\t\r]/.test(text)) {
+    text = `'${text}`
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`
+  }
+  return text
+}

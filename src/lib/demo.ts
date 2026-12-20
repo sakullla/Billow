@@ -7,8 +7,13 @@ import {
   toPlainFavoriteNodes,
 } from './proxyFilters'
 import { ruleKeys } from './rule-keys'
+import { overrideLanguage } from './yaml/script'
 import {
+  BACKUP_CATEGORIES,
+  BANDWIDTH_TEST_SOURCES,
   CUSTOM_PROFILE_ID,
+  DEFAULT_BANDWIDTH_MAX_BYTES,
+  DEFAULT_BANDWIDTH_MAX_DURATION_MS,
   DEFAULT_LANDING_PRESETS,
   DNS_QUERY_TYPES,
   LANDING_GROUP_NAME,
@@ -26,7 +31,9 @@ import {
   isValidDnsName,
   emptySnapshot,
   localDateKey,
+  normalizeCompositeConfig,
   normalizeCustomNodesState,
+  normalizeDesktopAppSplit,
   normalizeOverrideItemView,
   normalizePalette,
   normalizeRuntimeLogLevel,
@@ -34,22 +41,42 @@ import {
   shiftDateKey,
   visualRuleSupportsNoResolve,
   type AppInfo,
+  type BackupCategory,
+  type BackupDiffSummary,
+  type BandwidthStopReason,
+  type BandwidthTestOptions,
+  type BandwidthTestProgress,
+  type BandwidthTestResult,
+  type CategoryDiff,
+  type CompositeConfig,
   type CustomNode,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodeWarning,
+  type DesktopAppSplit,
+  type DesktopProcessList,
   type DialerTarget,
+  type DnsCompareResult,
   type KernelSettings,
   type ConfigOverview,
   type ConnectionRow,
   type DnsQueryResult,
   type EnginesState,
   type ExitIpInfo,
+  type FullOverridePreview,
+  type HourlyTrafficPoint,
   type InsightsView,
   type KillSwitchEvent,
   type LeakCheck,
   type LeakReport,
   type LeakTestItemEvent,
+  type LinuxSystemProxyStatus,
+  type NodeDetailView,
+  type NodeServiceProbeResult,
+  type PipelineStageSummary,
+  type ProfileKind,
+  type ProfileNameConflictPolicy,
+  type SaveCompositeProfileInput,
   type ServiceProbeItemEvent,
   type ServiceProbeResult,
   PROBE_SERVICES,
@@ -201,6 +228,10 @@ interface DemoOptions {
   secretStoreAvailable?: boolean
   /** Pre-seed a WebDAV bidirectional auto-sync conflict state for UI/tests (R6). */
   syncConflict?: boolean
+  /** Run macOS/iOS demo in Packet Tunnel mode (R6). */
+  packetTunnel?: boolean
+  /** Override Linux system proxy environment capability & WM guidance (R6). */
+  linuxSystemProxy?: LinuxSystemProxyStatus | null
 }
 
 /** Fixed `/dns/query` answers the demo returns per record type (R31). */
@@ -354,6 +385,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const types = new Map(names.map((name, index) => [name, TYPES[index % TYPES.length]]))
   const state: Snapshot = emptySnapshot()
   state.platform = options.platform ?? 'desktop'
+  state.packet_tunnel = Boolean(options.packetTunnel)
   state.mode = 'rule'
   if (options.smart) state.engine = 'rust'
   let theme: ThemePreference = 'system'
@@ -405,6 +437,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   let probeCancel: { cancelled: boolean; wake?: () => void } | null = null
   const serviceProbeListeners = new Set<(event: ServiceProbeItemEvent) => void>()
   const leakTestListeners = new Set<(event: LeakTestItemEvent) => void>()
+  /** On-demand bandwidth test cancel flag & listeners (R8). */
+  let bandwidthCancel: { cancelled: boolean; wake?: () => void } | null = null
+  const bandwidthProgressListeners = new Set<(event: BandwidthTestProgress) => void>()
   /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
   let insightsCleared = false
   let linuxTunReady = Boolean(options.linuxTunReady)
@@ -440,6 +475,61 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         remote_updated_ms: Date.now() - 30_000,
         remote_encrypted: false,
         remote_hash: 'demo-remote-hash',
+        diff: {
+          has_changes: true,
+          categories: [
+            {
+              category: 'profiles',
+              changed: true,
+              local_count: 3,
+              remote_count: 3,
+              added: ['云端新增配置'],
+              modified: ['星河云'],
+              removed: [],
+              name_conflicts: ['星河云'],
+            },
+            {
+              category: 'override_library',
+              changed: true,
+              local_count: 0,
+              remote_count: 1,
+              added: ['云端 DNS 覆写'],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+            {
+              category: 'visual_rules',
+              changed: false,
+              local_count: 0,
+              remote_count: 0,
+              added: [],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+            {
+              category: 'custom_nodes',
+              changed: false,
+              local_count: 0,
+              remote_count: 0,
+              added: [],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+            {
+              category: 'app_settings',
+              changed: true,
+              local_count: 1,
+              remote_count: 1,
+              added: [],
+              modified: ['dns'],
+              removed: [],
+              name_conflicts: [],
+            },
+          ],
+        },
       }
     : null
   let syncLastError: string | null = null
@@ -545,6 +635,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   // adopts the open connections so bytes from before add nothing.
   let trafficSeed = false
   const trafficDays = new Map<string, Map<string, TrafficHistoryEntry>>()
+  const trafficHourly = new Map<string, { upload: number; download: number }>()
   const trafficBaselines = new Map<string, { upload: number; download: number }>()
   const DIRECT_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
 
@@ -1192,6 +1283,22 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.visual_rule_warnings = computeVisualRuleWarnings(state.active_id, state.visual_rules.rules)
     if (killSwitchBlocking) state.kill_switch_blocking = true
     else delete state.kill_switch_blocking
+    if (options.linuxSystemProxy !== undefined) {
+      state.linux_system_proxy = options.linuxSystemProxy
+    } else if (app.platform === 'linux') {
+      const host = state.settings.system_proxy.host.trim() || '127.0.0.1'
+      const port = state.mixed_port || state.settings.mixed_port || 7890
+      state.linux_system_proxy = {
+        desktop: 'gnome',
+        wm_name: null,
+        supported: true,
+        backend: 'gnome',
+        reason: null,
+        env_command: `export https_proxy=http://${host}:${port} http_proxy=http://${host}:${port} all_proxy=socks5://${host}:${port}`,
+      }
+    } else {
+      delete state.linux_system_proxy
+    }
     const result = structuredClone(state)
     return options.latin ? latinize(result) : result
   }
@@ -1214,9 +1321,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   }
 
   function detectOverrideKind(text: string): 'yaml' | 'script' {
-    return /^\s*(?:export\s+)?(?:function\s+main\b|(?:const|let|var)\s+main\s*=)/m.test(text)
-      ? 'script'
-      : 'yaml'
+    return overrideLanguage(text) === 'javascript' ? 'script' : 'yaml'
   }
 
   function demoSha256Hex(text: string): string {
@@ -1291,11 +1396,27 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const policy = raw.policy.trim()
       if (!value) throw new Error('规则匹配值不能为空')
       if (!policy) throw new Error('规则目标策略不能为空')
-      if ((ruleType === 'IP-CIDR' || ruleType === 'IP-CIDR6') && !isCidrEntry(value)) {
+      if (
+        (ruleType === 'IP-CIDR' || ruleType === 'IP-CIDR6' || ruleType === 'SRC-IP-CIDR') &&
+        !isCidrEntry(value)
+      ) {
         throw new Error(`无效的 CIDR：${value}`)
       }
       if (ruleType === 'DST-PORT' && !isPortEntry(value)) {
         throw new Error(`无效的端口表达式：${value}`)
+      }
+      if (ruleType === 'NETWORK' && !/^(tcp|udp)$/i.test(value)) {
+        throw new Error(`无效的网络协议：${value}（仅支持 tcp 或 udp）`)
+      }
+      if (ruleType === 'IP-ASN' && !/^\d+$/.test(value)) {
+        throw new Error(`无效的 ASN 编号：${value}`)
+      }
+      if (ruleType === 'DOMAIN-REGEX') {
+        try {
+          new RegExp(value)
+        } catch {
+          throw new Error(`无效的正则表达式：${value}`)
+        }
       }
       const scopeKey =
         raw.scope.kind === 'profile' ? `profile:${raw.scope.profile_id}` : 'global'
@@ -1316,6 +1437,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         policy,
         no_resolve: visualRuleSupportsNoResolve(ruleType) ? Boolean(raw.no_resolve) : false,
         note: raw.note.trim(),
+        position: raw.position === 'before_match' ? 'before_match' : 'prepend',
       })
     }
     return cleaned
@@ -1382,28 +1504,55 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     return ['# overrides', ...ovLines, '', '# visual-rules', ...vrLines].join('\n')
   }
 
-  function captureProfileSnapshot(profileId: string, trigger: SnapshotTrigger) {
+  function enforceDemoSnapshotCap(key: string, maxCount: number) {
+    const matchingIndices: number[] = []
+    demoSnapshots.forEach((entry, index) => {
+      if (snapshotScopeKey(entry.meta.scope) === key) matchingIndices.push(index)
+    })
+    if (matchingIndices.length <= maxCount) return
+    let overflow = matchingIndices.length - maxCount
+    const toRemove = new Set<number>()
+    for (let i = matchingIndices.length - 1; i >= 0 && overflow > 0; i -= 1) {
+      const idx = matchingIndices[i]!
+      if (demoSnapshots[idx]!.meta.trigger !== 'manual_checkpoint') {
+        toRemove.add(idx)
+        overflow -= 1
+      }
+    }
+    for (let i = matchingIndices.length - 1; i >= 0 && overflow > 0; i -= 1) {
+      const idx = matchingIndices[i]!
+      if (!toRemove.has(idx)) {
+        toRemove.add(idx)
+        overflow -= 1
+      }
+    }
+    demoSnapshots = demoSnapshots.filter((_, idx) => !toRemove.has(idx))
+  }
+
+  function captureProfileSnapshot(profileId: string, trigger: SnapshotTrigger, note?: string | null): SnapshotMeta | null {
     const p = profile(profileId)
-    if (!p) return
+    if (!p) return null
     const text = snapshotTextForProfile(p)
     const sha = demoSha256Hex(text)
     const scope: SnapshotScope = { kind: 'profile', profile_id: p.id, profile_name: p.name }
     const key = snapshotScopeKey(scope)
     const latest = demoSnapshots.find((entry) => snapshotScopeKey(entry.meta.scope) === key)
-    if (latest && latest.meta.content_sha256 === sha) return
+    if (trigger !== 'manual_checkpoint' && latest && latest.meta.content_sha256 === sha) return null
     const id = `snap-${Date.now()}-${nextSnapshotId++}`
+    const trimmedNote = note?.trim()
+    const meta: SnapshotMeta = {
+      id,
+      created_ms: Date.now(),
+      trigger,
+      scope,
+      content_sha256: sha,
+      byte_size: new TextEncoder().encode(text).length,
+      proxy_count: p.proxy_count,
+      rule_count: rules.length + state.visual_rules.rules.length,
+      summary: trimmedNote || p.name,
+    }
     demoSnapshots.unshift({
-      meta: {
-        id,
-        created_ms: Date.now(),
-        trigger,
-        scope,
-        content_sha256: sha,
-        byte_size: new TextEncoder().encode(text).length,
-        proxy_count: p.proxy_count,
-        rule_count: rules.length + state.visual_rules.rules.length,
-        summary: p.name,
-      },
+      meta,
       text,
       profilePayload: {
         profile_id: p.id,
@@ -1417,34 +1566,31 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         ),
       },
     })
-    // Enforce per-profile cap (15)
-    let count = 0
-    demoSnapshots = demoSnapshots.filter((entry) => {
-      if (snapshotScopeKey(entry.meta.scope) !== key) return true
-      count += 1
-      return count <= MAX_PROFILE_SNAPSHOTS
-    })
+    enforceDemoSnapshotCap(key, MAX_PROFILE_SNAPSHOTS)
+    return structuredClone(meta)
   }
 
-  function captureWorkspaceSnapshot(trigger: SnapshotTrigger) {
+  function captureWorkspaceSnapshot(trigger: SnapshotTrigger, note?: string | null): SnapshotMeta | null {
     const text = snapshotTextForWorkspace()
     const sha = demoSha256Hex(text)
     const scope: SnapshotScope = { kind: 'workspace' }
     const latest = demoSnapshots.find((entry) => entry.meta.scope.kind === 'workspace')
-    if (latest && latest.meta.content_sha256 === sha) return
+    if (trigger !== 'manual_checkpoint' && latest && latest.meta.content_sha256 === sha) return null
     const id = `snap-${Date.now()}-${nextSnapshotId++}`
+    const trimmedNote = note?.trim()
+    const meta: SnapshotMeta = {
+      id,
+      created_ms: Date.now(),
+      trigger,
+      scope,
+      content_sha256: sha,
+      byte_size: new TextEncoder().encode(text).length,
+      proxy_count: names.length,
+      rule_count: state.visual_rules.rules.length,
+      summary: trimmedNote || `${overrideItems.length} 份覆写 · ${state.visual_rules.rules.length} 条规则`,
+    }
     demoSnapshots.unshift({
-      meta: {
-        id,
-        created_ms: Date.now(),
-        trigger,
-        scope,
-        content_sha256: sha,
-        byte_size: new TextEncoder().encode(text).length,
-        proxy_count: names.length,
-        rule_count: state.visual_rules.rules.length,
-        summary: `${overrideItems.length} 份覆写 · ${state.visual_rules.rules.length} 条规则`,
-      },
+      meta,
       text,
       workspacePayload: {
         override_items: structuredClone(overrideItems),
@@ -1454,12 +1600,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         ),
       },
     })
-    let count = 0
-    demoSnapshots = demoSnapshots.filter((entry) => {
-      if (entry.meta.scope.kind !== 'workspace') return true
-      count += 1
-      return count <= MAX_WORKSPACE_SNAPSHOTS
-    })
+    enforceDemoSnapshotCap('workspace', MAX_WORKSPACE_SNAPSHOTS)
+    return structuredClone(meta)
   }
 
   function currentWinServiceStatus(): WinServiceStatus {
@@ -1608,6 +1750,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       entry.upload += upload
       entry.download += download
       day.set(key, entry)
+      const hour = String(new Date().getHours()).padStart(2, '0')
+      const hourKey = `${date} ${hour}`
+      const hourBucket = trafficHourly.get(hourKey) ?? { upload: 0, download: 0 }
+      hourBucket.upload += upload
+      hourBucket.download += download
+      trafficHourly.set(hourKey, hourBucket)
     }
     for (const id of [...trafficBaselines.keys()]) {
       if (!seen.has(id)) trafficBaselines.delete(id)
@@ -1649,6 +1797,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         right.date.localeCompare(left.date) ||
         right.upload + right.download - (left.upload + left.download),
     )
+    const hourly_today: HourlyTrafficPoint[] = Array.from({ length: 24 }, (_, hour) => {
+      const bucket = trafficHourly.get(`${bounds.today} ${String(hour).padStart(2, '0')}`)
+      return { hour, upload: bucket?.upload ?? 0, download: bucket?.download ?? 0 }
+    })
     return {
       enabled: trafficRecording,
       retention_days: TRAFFIC_RETENTION_DAYS,
@@ -1656,6 +1808,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       from: bounds.from,
       to: bounds.to,
       entries,
+      hourly_today,
     }
   }
 
@@ -1961,6 +2114,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
     const { profiles, file, encrypted } = readBackup(text, passphrase)
     const entries = profiles.profiles as Record<string, unknown>[]
+    const ovLib = profiles.override_library as { items?: unknown[] } | undefined
+    const vrState = profiles.visual_rules as { rules?: unknown[] } | undefined
+    const cnState = profiles.custom_nodes as { nodes?: unknown[] } | undefined
     return {
       name,
       encrypted,
@@ -1971,9 +2127,135 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       size: text.length,
       profiles: entries.map((entry) => ({
         name: strField(entry.name),
-        kind: entry.kind === 'subscription' ? ('subscription' as const) : ('local' as const),
+        kind:
+          entry.kind === 'subscription'
+            ? ('subscription' as const)
+            : entry.kind === 'composite'
+              ? ('composite' as const)
+              : ('local' as const),
         active: entry.id === profiles.active_id,
       })),
+      override_count: Array.isArray(ovLib?.items) ? ovLib.items.length : 0,
+      visual_rule_count: Array.isArray(vrState?.rules) ? vrState.rules.length : 0,
+      custom_node_count: Array.isArray(cnState?.nodes) ? cnState.nodes.length : 0,
+    }
+  }
+
+  function computeDemoBackupDiff(incomingProfiles: Record<string, unknown>): BackupDiffSummary {
+    const categories: CategoryDiff[] = []
+    const incomingList = Array.isArray(incomingProfiles.profiles)
+      ? (incomingProfiles.profiles as Record<string, unknown>[])
+      : []
+    const localProfileNames = new Map(state.profiles.map((p) => [p.name, p]))
+    const remoteProfileNames = new Map(
+      incomingList
+        .map((p) => [typeof p.name === 'string' ? p.name : '', p] as const)
+        .filter(([name]) => Boolean(name)),
+    )
+    const profAdded: string[] = []
+    const profModified: string[] = []
+    const profRemoved: string[] = []
+    const profConflicts: string[] = []
+    for (const [name, remote] of remoteProfileNames) {
+      const local = localProfileNames.get(name)
+      if (!local) profAdded.push(name)
+      else if (
+        (typeof remote.source === 'string' ? remote.source : '') !== local.source ||
+        (typeof remote.override_text === 'string' ? remote.override_text : '') !== local.override_text
+      ) {
+        profModified.push(name)
+        profConflicts.push(name)
+      }
+    }
+    for (const name of localProfileNames.keys()) {
+      if (!remoteProfileNames.has(name)) profRemoved.push(name)
+    }
+    categories.push({
+      category: 'profiles',
+      changed: profAdded.length > 0 || profModified.length > 0 || profRemoved.length > 0,
+      local_count: state.profiles.length,
+      remote_count: incomingList.length,
+      added: profAdded,
+      modified: profModified,
+      removed: profRemoved,
+      name_conflicts: profConflicts,
+    })
+
+    const remoteOverrides = Array.isArray((incomingProfiles.override_library as { items?: unknown[] } | undefined)?.items)
+      ? ((incomingProfiles.override_library as { items: Record<string, unknown>[] }).items)
+      : []
+    const localOvNames = new Set(overrideItems.map((o) => o.name))
+    const remoteOvNames = new Set(remoteOverrides.map((o) => String(o.name ?? '')).filter(Boolean))
+    const ovAdded = [...remoteOvNames].filter((n) => !localOvNames.has(n))
+    const ovRemoved = [...localOvNames].filter((n) => !remoteOvNames.has(n))
+    categories.push({
+      category: 'override_library',
+      changed: ovAdded.length > 0 || ovRemoved.length > 0 || overrideItems.length !== remoteOverrides.length,
+      local_count: overrideItems.length,
+      remote_count: remoteOverrides.length,
+      added: ovAdded,
+      modified: [],
+      removed: ovRemoved,
+      name_conflicts: [],
+    })
+
+    const remoteRules = Array.isArray((incomingProfiles.visual_rules as { rules?: unknown[] } | undefined)?.rules)
+      ? ((incomingProfiles.visual_rules as { rules: VisualRule[] }).rules)
+      : []
+    const localRuleSet = new Set(state.visual_rules.rules.map((r) => formatVisualRuleLine(r)))
+    const remoteRuleSet = new Set(
+      remoteRules.map((r) =>
+        `${String(r.rule_type ?? '')},${String(r.value ?? '')},${String(r.policy ?? '')}`,
+      ),
+    )
+    const vrAdded = [...remoteRuleSet].filter((r) => !localRuleSet.has(r))
+    const vrRemoved = [...localRuleSet].filter((r) => !remoteRuleSet.has(r))
+    categories.push({
+      category: 'visual_rules',
+      changed: vrAdded.length > 0 || vrRemoved.length > 0,
+      local_count: state.visual_rules.rules.length,
+      remote_count: remoteRules.length,
+      added: vrAdded,
+      modified: [],
+      removed: vrRemoved,
+      name_conflicts: [],
+    })
+
+    const remoteCustom = Array.isArray((incomingProfiles.custom_nodes as { nodes?: unknown[] } | undefined)?.nodes)
+      ? ((incomingProfiles.custom_nodes as { nodes: Record<string, unknown>[] }).nodes)
+      : []
+    const localCnNames = new Set(state.custom_nodes.nodes.map((n) => n.name))
+    const remoteCnNames = new Set(remoteCustom.map((n) => String(n.name ?? '')).filter(Boolean))
+    const cnAdded = [...remoteCnNames].filter((n) => !localCnNames.has(n))
+    const cnRemoved = [...localCnNames].filter((n) => !remoteCnNames.has(n))
+    categories.push({
+      category: 'custom_nodes',
+      changed: cnAdded.length > 0 || cnRemoved.length > 0,
+      local_count: state.custom_nodes.nodes.length,
+      remote_count: remoteCustom.length,
+      added: cnAdded,
+      modified: [],
+      removed: cnRemoved,
+      name_conflicts: [],
+    })
+
+    const settingsChanged =
+      incomingProfiles.settings != null &&
+      JSON.stringify(incomingProfiles.settings) !== JSON.stringify(state.settings)
+    categories.push({
+      category: 'app_settings',
+      changed: settingsChanged,
+      local_count: 1,
+      remote_count: 1,
+      added: [],
+      modified: settingsChanged ? ['settings'] : [],
+      removed: [],
+      name_conflicts: [],
+    })
+
+    return {
+      has_changes: categories.some((c) => c.changed),
+      categories,
     }
   }
 
@@ -2004,81 +2286,128 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
-  function applyBackup(profiles: Record<string, unknown>, shell: Record<string, unknown>) {
-    const list = (profiles.profiles as unknown[]).map((raw, index): ProfileItem => {
-      const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-      return {
-        id: typeof entry.id === 'string' && entry.id ? entry.id : `p${index + 1}`,
-        name: typeof entry.name === 'string' && entry.name ? entry.name : '配置',
-        kind: entry.kind === 'subscription' ? 'subscription' : 'local',
-        source: typeof entry.source === 'string' ? entry.source : '',
-        user_agent: typeof entry.user_agent === 'string' ? entry.user_agent : '',
-        current: false,
-        failure: null,
-        override_text: typeof entry.override_text === 'string' ? entry.override_text : '',
-        override_ids: Array.isArray(entry.override_ids)
-          ? entry.override_ids.filter((id): id is string => typeof id === 'string')
-          : [],
-        override_error: null,
-        used: null,
-        total: null,
-        expire: null,
-        last_success_ms: null,
-        interval_hours: typeof entry.interval_hours === 'number' ? entry.interval_hours : 0,
-        updated_ms: typeof entry.updated_ms === 'number' ? entry.updated_ms : null,
-        proxy_count: 0,
-        age_recipients: [],
-      }
-    })
-    const active = typeof profiles.active_id === 'string' ? profiles.active_id : null
-    state.profiles = list
-    state.custom_nodes = profiles.custom_nodes
-      ? normalizeCustomNodesState(profiles.custom_nodes)
-      : emptyCustomNodesState()
-    if (profiles.override_library && typeof profiles.override_library === 'object') {
-      const lib = profiles.override_library as Record<string, unknown>
-      const items = Array.isArray(lib.items)
-        ? lib.items
-            .map(normalizeOverrideItemView)
-            .filter((item): item is OverrideItemView => item !== null)
-            .map((view): DemoOverrideRecord => ({
-              id: view.id,
-              name: view.name,
-              source_kind: view.source_kind,
-              global: view.global,
-              enabled: view.enabled,
-              content: view.content,
-              url: view.url,
-              user_agent: view.user_agent,
-              interval_hours: view.interval_hours,
-              updated_ms: view.updated_ms,
-              last_success_ms: view.last_success_ms,
-              failure: view.failure,
-              confirmed_script_sha256: view.confirmed_script_sha256,
-            }))
-        : []
-      overrideItems = items
-      nextOverrideId = Math.max(nextOverrideId, items.length + 1)
-    } else {
-      overrideItems = []
+  function applyBackup(
+    profiles: Record<string, unknown>,
+    shell: Record<string, unknown>,
+    categories?: BackupCategory[] | null,
+    profileConflict: ProfileNameConflictPolicy = 'overwrite',
+  ) {
+    const selected = categories ? new Set<BackupCategory>(categories) : new Set<BackupCategory>(BACKUP_CATEGORIES)
+    if (selected.size === 0) {
+      throw new Error('请至少选择一个要恢复的分类')
     }
-    state.visual_rules = profiles.visual_rules
-      ? normalizeVisualRulesState(profiles.visual_rules)
-      : emptyVisualRulesState()
-    state.active_id =
-      active === CUSTOM_PROFILE_ID && state.custom_nodes.nodes.some((node) => node.enabled)
-        ? CUSTOM_PROFILE_ID
-        : list.some((item) => item.id === active)
-          ? active
-          : null
-    state.settings = { ...emptyKernelSettings(), ...(profiles.settings as KernelSettings) }
-    state.tun_wanted = Boolean(profiles.tun_wanted)
-    state.excluded = Array.isArray(profiles.excluded_packages)
-      ? profiles.excluded_packages.filter((item): item is string => typeof item === 'string')
-      : []
-    state.included = Array.isArray(profiles.included_packages)
-      ? profiles.included_packages.filter((item): item is string => typeof item === 'string')
-      : []
+    captureWorkspaceSnapshot('auto_sync_pull')
+    if (selected.has('profiles')) {
+      const incoming = (profiles.profiles as unknown[]).map((raw, index): ProfileItem => {
+        const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+        const kind: ProfileKind =
+          entry.kind === 'subscription'
+            ? 'subscription'
+            : entry.kind === 'composite'
+              ? 'composite'
+              : 'local'
+        return {
+          id: typeof entry.id === 'string' && entry.id ? entry.id : `p${index + 1}`,
+          name: typeof entry.name === 'string' && entry.name ? entry.name : '配置',
+          kind,
+          source: typeof entry.source === 'string' ? entry.source : '',
+          user_agent: typeof entry.user_agent === 'string' ? entry.user_agent : '',
+          current: false,
+          failure: null,
+          override_text: typeof entry.override_text === 'string' ? entry.override_text : '',
+          override_ids: Array.isArray(entry.override_ids)
+            ? entry.override_ids.filter((id): id is string => typeof id === 'string')
+            : [],
+          override_error: null,
+          used: null,
+          total: null,
+          expire: null,
+          last_success_ms: null,
+          interval_hours: typeof entry.interval_hours === 'number' ? entry.interval_hours : 0,
+          updated_ms: typeof entry.updated_ms === 'number' ? entry.updated_ms : null,
+          proxy_count: 0,
+          age_recipients: [],
+          ...(entry.composite && typeof entry.composite === 'object'
+            ? { composite: normalizeCompositeConfig(entry.composite) }
+            : {}),
+        }
+      })
+      if (profileConflict === 'keep_copy' && categories != null) {
+        const usedNames = new Set(state.profiles.map((p) => p.name))
+        const usedIds = new Set(state.profiles.map((p) => p.id))
+        for (const item of incoming) {
+          let name = item.name
+          if (usedNames.has(name)) {
+            let n = 2
+            while (usedNames.has(`${item.name} (${n})`)) n += 1
+            name = `${item.name} (${n})`
+          }
+          usedNames.add(name)
+          const id = usedIds.has(item.id) ? `p${nextId++}` : item.id
+          usedIds.add(id)
+          state.profiles.push({ ...item, id, name })
+        }
+      } else {
+        const active = typeof profiles.active_id === 'string' ? profiles.active_id : null
+        state.profiles = incoming
+        state.active_id =
+          active === CUSTOM_PROFILE_ID && state.custom_nodes.nodes.some((node) => node.enabled)
+            ? CUSTOM_PROFILE_ID
+            : incoming.some((item) => item.id === active)
+              ? active
+              : null
+      }
+    }
+    if (selected.has('custom_nodes')) {
+      state.custom_nodes = profiles.custom_nodes
+        ? normalizeCustomNodesState(profiles.custom_nodes)
+        : emptyCustomNodesState()
+    }
+    if (selected.has('override_library')) {
+      if (profiles.override_library && typeof profiles.override_library === 'object') {
+        const lib = profiles.override_library as Record<string, unknown>
+        const items = Array.isArray(lib.items)
+          ? lib.items
+              .map(normalizeOverrideItemView)
+              .filter((item): item is OverrideItemView => item !== null)
+              .map((view): DemoOverrideRecord => ({
+                id: view.id,
+                name: view.name,
+                source_kind: view.source_kind,
+                global: view.global,
+                enabled: view.enabled,
+                content: view.content,
+                url: view.url,
+                user_agent: view.user_agent,
+                interval_hours: view.interval_hours,
+                updated_ms: view.updated_ms,
+                last_success_ms: view.last_success_ms,
+                failure: view.failure,
+                confirmed_script_sha256: view.confirmed_script_sha256,
+              }))
+          : []
+        overrideItems = items
+        nextOverrideId = Math.max(nextOverrideId, items.length + 1)
+      } else {
+        overrideItems = []
+      }
+    }
+    if (selected.has('visual_rules')) {
+      state.visual_rules = profiles.visual_rules
+        ? normalizeVisualRulesState(profiles.visual_rules)
+        : emptyVisualRulesState()
+    }
+    if (selected.has('app_settings')) {
+      state.settings = { ...emptyKernelSettings(), ...(profiles.settings as KernelSettings) }
+      state.tun_wanted = Boolean(profiles.tun_wanted)
+      state.excluded = Array.isArray(profiles.excluded_packages)
+        ? profiles.excluded_packages.filter((item): item is string => typeof item === 'string')
+        : []
+      state.included = Array.isArray(profiles.included_packages)
+        ? profiles.included_packages.filter((item): item is string => typeof item === 'string')
+        : []
+    }
+    if (!selected.has('app_settings')) return
     state.app_mode = profiles.app_mode === 'include' ? 'include' : 'exclude'
     const mode = profiles.chosen_mode
     if (mode === 'rule' || mode === 'global' || mode === 'direct') state.mode = mode
@@ -2355,6 +2684,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       // Clearing the history removes the insight rows too.
       insightsCleared = true
       trafficDays.clear()
+      trafficHourly.clear()
       trafficBaselines.clear()
       // A running poll would otherwise count every open connection's totals
       // again; the next poll only seeds the id table.
@@ -2395,6 +2725,48 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         if (probeCancel === flag) probeCancel = null
       }
     },
+    async serviceProbeGroup(nodesList, services, runId) {
+      if (!state.connected) throw new Error('还没有连接，连接后才能检测')
+      if (!state.settings.node_probe) {
+        throw new Error('按节点检测不可用：请先在设置中开启「允许按节点检测」并重新连接')
+      }
+      if (probeCancel) throw new Error('已有检测正在进行')
+      const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
+      probeCancel = flag
+      const wanted = services?.length ? PROBE_SERVICES.filter((item) => services.includes(item.id)) : PROBE_SERVICES
+      const out: NodeServiceProbeResult[] = new Array(nodesList.length)
+      let cursor = 0
+      const runWorker = async () => {
+        while (cursor < nodesList.length) {
+          const idx = cursor
+          cursor += 1
+          const nodeName = nodesList[idx]!
+          const region = demoRegionCode(delatinName(nodeName))
+          const results: ServiceProbeResult[] = []
+          for (const [sIdx, service] of wanted.entries()) {
+            if (!flag.cancelled) {
+              await waitCancelable(sIdx === 0 ? 45 : 25, flag)
+            }
+            const result = demoServiceVerdict(service, region, flag.cancelled, flag.cancelled ? 0 : 110 + sIdx * 29)
+            results.push(result)
+            const event: ServiceProbeItemEvent = {
+              run_id: runId ?? null,
+              node: nodeName,
+              result,
+            }
+            serviceProbeListeners.forEach((handler) => handler(event))
+          }
+          out[idx] = { node: nodeName, results, error: null }
+        }
+      }
+      try {
+        const workers = Math.min(3, Math.max(1, nodesList.length))
+        await Promise.all(Array.from({ length: workers }, () => runWorker()))
+        return out
+      } finally {
+        if (probeCancel === flag) probeCancel = null
+      }
+    },
     async cancelServiceProbe() {
       if (!probeCancel) return false
       probeCancel.cancelled = true
@@ -2404,6 +2776,120 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async onServiceProbeItem(handler) {
       serviceProbeListeners.add(handler)
       return () => serviceProbeListeners.delete(handler)
+    },
+    async bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult> {
+      if (!state.connected) throw new Error('请先连接代理后再进行带宽测速')
+      const node = options?.node?.trim() || null
+      if (node && !state.settings.node_probe) {
+        throw new Error('按节点测速不可用：请先在设置中开启「允许按节点检测」并重新连接')
+      }
+      let url = BANDWIDTH_TEST_SOURCES[0]!.url
+      if (options?.customUrl?.trim()) {
+        const custom = options.customUrl.trim()
+        let parsed: URL
+        try {
+          parsed = new URL(custom)
+        } catch {
+          throw new Error('测速地址格式无效，请输入有效的公开 HTTPS 地址')
+        }
+        if (parsed.protocol !== 'https:' || /^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1)$/i.test(parsed.hostname)) {
+          throw new Error('仅允许使用公开 HTTPS 测速地址')
+        }
+        url = custom
+      } else if (options?.sourceId?.trim()) {
+        const found = BANDWIDTH_TEST_SOURCES.find((s) => s.id === options.sourceId?.trim().toLowerCase())
+        if (!found) throw new Error('未知的内置测速源')
+        url = found.url
+      }
+      if (bandwidthCancel) {
+        bandwidthCancel.cancelled = true
+        bandwidthCancel.wake?.()
+      }
+      const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
+      bandwidthCancel = flag
+      const maxDurationMs = Math.min(30_000, Math.max(1_000, options?.maxDurationMs ?? DEFAULT_BANDWIDTH_MAX_DURATION_MS))
+      const maxBytes = Math.min(100 * 1024 * 1024, Math.max(16 * 1024, options?.maxBytes ?? DEFAULT_BANDWIDTH_MAX_BYTES))
+      const runId = options?.runId ?? null
+      const steps = 4
+      const chunkBytes = Math.min(maxBytes, Math.round(maxBytes / steps))
+      let received = 0
+      let elapsedMs = 0
+      let peakBps = 0
+      let stopReason: BandwidthStopReason = 'max_bytes'
+      try {
+        for (let i = 1; i <= steps; i += 1) {
+          await waitCancelable(60, flag)
+          if (flag.cancelled) {
+            stopReason = 'cancelled'
+            break
+          }
+          const delta = Math.min(chunkBytes, maxBytes - received)
+          received += delta
+          elapsedMs += 250
+          const currentBps = Math.round((delta * 1000) / 250 * (0.85 + i * 0.1))
+          const avgBps = Math.round((received * 1000) / Math.max(1, elapsedMs))
+          peakBps = Math.max(peakBps, currentBps, avgBps)
+          const done = received >= maxBytes || elapsedMs >= maxDurationMs
+          if (done) {
+            stopReason = received >= maxBytes ? 'max_bytes' : 'max_duration'
+          }
+          const progress: BandwidthTestProgress = {
+            run_id: runId,
+            node,
+            url,
+            bytes_received: received,
+            max_bytes: maxBytes,
+            elapsed_ms: elapsedMs,
+            max_duration_ms: maxDurationMs,
+            current_bps: currentBps,
+            avg_bps: avgBps,
+            peak_bps: peakBps,
+            done,
+            stop_reason: done ? stopReason : null,
+          }
+          bandwidthProgressListeners.forEach((handler) => handler(progress))
+          if (done) break
+        }
+        const finalAvg = elapsedMs > 0 ? Math.round((received * 1000) / elapsedMs) : 0
+        if (flag.cancelled) {
+          const cancelledEvent: BandwidthTestProgress = {
+            run_id: runId,
+            node,
+            url,
+            bytes_received: received,
+            max_bytes: maxBytes,
+            elapsed_ms: elapsedMs,
+            max_duration_ms: maxDurationMs,
+            current_bps: 0,
+            avg_bps: finalAvg,
+            peak_bps: peakBps,
+            done: true,
+            stop_reason: 'cancelled',
+          }
+          bandwidthProgressListeners.forEach((handler) => handler(cancelledEvent))
+        }
+        return {
+          url,
+          node,
+          bytes_received: received,
+          elapsed_ms: elapsedMs,
+          avg_bps: finalAvg,
+          peak_bps: Math.max(peakBps, finalAvg),
+          stop_reason: stopReason,
+        }
+      } finally {
+        if (bandwidthCancel === flag) bandwidthCancel = null
+      }
+    },
+    async cancelBandwidthTest() {
+      if (!bandwidthCancel) return false
+      bandwidthCancel.cancelled = true
+      bandwidthCancel.wake?.()
+      return true
+    },
+    async onBandwidthTestProgress(handler) {
+      bandwidthProgressListeners.add(handler)
+      return () => bandwidthProgressListeners.delete(handler)
     },
     async leakTest(webrtcCandidates, runId) {
       if (!state.connected) throw new Error('还没有连接，连接后才能检测')
@@ -2815,6 +3301,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         else {
           item.last_success_ms = Date.now()
           item.failure = null
+          for (const comp of state.profiles) {
+            if (comp.kind === 'composite' && comp.composite?.auto_resync && comp.composite.member_ids.includes(id)) {
+              comp.updated_ms = item.updated_ms
+              comp.last_success_ms = item.last_success_ms
+            }
+          }
         }
       }
       return done()
@@ -2835,8 +3327,140 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       else {
         state.profiles = state.profiles.filter((item) => item.id !== id)
         if (state.active_id === id) state.active_id = null
+        for (const p of state.profiles) {
+          if (p.kind === 'composite' && p.composite?.member_ids.includes(id)) {
+            const missing = new Set(p.composite.missing_members ?? [])
+            missing.add(id)
+            p.composite = { ...p.composite, missing_members: [...missing] }
+          }
+        }
       }
       return done()
+    },
+    async duplicateProfile(id) {
+      const source = profile(id)
+      if (!source) throw new Error('没有这份配置')
+      const usedNames = new Set(state.profiles.map((p) => p.name))
+      let copyName = `${source.name} (副本)`
+      let n = 2
+      while (usedNames.has(copyName)) {
+        copyName = `${source.name} (副本 ${n})`
+        n += 1
+      }
+      const copy = addProfile({
+        name: copyName,
+        kind: 'local',
+        source: '',
+        override_text: source.override_text,
+        override_ids: [...(source.override_ids ?? [])],
+        proxy_count: source.proxy_count,
+        updated_ms: Date.now(),
+      })
+      contents.set(copy.id, contents.get(source.id) ?? '')
+      const sourceRules = state.visual_rules.rules.filter(
+        (r) => r.scope.kind === 'profile' && r.scope.profile_id === source.id,
+      )
+      for (const r of sourceRules) {
+        state.visual_rules.rules.push({
+          ...structuredClone(r),
+          id: `vr${state.visual_rules.next_id++}`,
+          scope: { kind: 'profile', profile_id: copy.id },
+        })
+      }
+      markSyncDirty()
+      return done(60)
+    },
+    async exportProfileYaml(id) {
+      const source = profile(id)
+      if (!source) throw new Error('没有这份配置')
+      const content = contents.get(source.id) ?? ''
+      if (!content.trim()) throw new Error('导出配置 YAML 失败')
+      const stem = source.name.replace(/[^A-Za-z0-9_-]/g, '-').replace(/^-+|-+$/g, '') || 'profile'
+      return `C:\\Users\\demo\\Downloads/billow-profile-${stem}-${backupStamp()}.yaml`
+    },
+    async compositeProfileSave(input: SaveCompositeProfileInput) {
+      const cleanName = input.name.trim()
+      if (!cleanName) throw new Error('请填写组合配置名称')
+      const cfg = normalizeCompositeConfig(input.config)
+      if (cfg.member_ids.length === 0 && !cfg.include_custom_nodes) {
+        throw new Error('请至少选择一个成员配置或启用自建节点')
+      }
+      const existing = input.id ? profile(input.id) : null
+      const members = cfg.member_ids
+        .map((mid) => profile(mid))
+        .filter((p): p is ProfileItem => Boolean(p && p.id !== existing?.id))
+      const missing = cfg.member_ids.filter((mid) => !members.some((m) => m.id === mid))
+      const incKw = cfg.include_keywords.map((k) => k.toLowerCase())
+      const excKw = cfg.exclude_keywords.map((k) => k.toLowerCase())
+      const synthesizedNodes: string[] = []
+      const seenNames = new Set<string>()
+      const addProxyName = (rawName: string, sourceLabel: string) => {
+        const lower = rawName.toLowerCase()
+        if (incKw.length > 0 && !incKw.some((k) => lower.includes(k))) return
+        if (excKw.some((k) => lower.includes(k))) return
+        let finalName = rawName
+        if (seenNames.has(finalName)) {
+          if (cfg.dedup === 'keep_first') return
+          if (cfg.dedup === 'prefix_source') {
+            finalName = `[${sourceLabel}] ${rawName}`
+          }
+          let idx = 2
+          while (seenNames.has(finalName)) {
+            finalName = `${rawName} #${idx}`
+            idx += 1
+          }
+        }
+        seenNames.add(finalName)
+        synthesizedNodes.push(finalName)
+      }
+      for (const m of members) {
+        for (const n of names.slice(0, Math.max(2, Math.min(names.length, m.proxy_count || 4)))) {
+          addProxyName(n, m.name)
+        }
+      }
+      if (cfg.include_custom_nodes) {
+        for (const cn of enabledCustomNodes()) addProxyName(cn.name, '自建')
+      }
+      if (synthesizedNodes.length === 0) {
+        throw new Error('过滤后没有剩余可用节点，请放宽包含/排除关键词')
+      }
+      const finalConfig: CompositeConfig = {
+        ...cfg,
+        missing_members: missing,
+      }
+      const yaml = `mixed-port: 7890\nmode: rule\nproxies:\n${synthesizedNodes.map((n) => `  - { name: ${JSON.stringify(n)}, type: vless, server: composite.example.com, port: 443 }`).join('\n')}\n`
+      if (existing) {
+        existing.name = cleanName
+        existing.kind = 'composite'
+        existing.composite = finalConfig
+        existing.proxy_count = synthesizedNodes.length
+        existing.updated_ms = Date.now()
+        existing.last_success_ms = Date.now()
+        contents.set(existing.id, yaml)
+      } else {
+        const created = addProfile({
+          name: cleanName,
+          kind: 'composite',
+          proxy_count: synthesizedNodes.length,
+          updated_ms: Date.now(),
+          last_success_ms: Date.now(),
+          composite: finalConfig,
+        })
+        contents.set(created.id, yaml)
+      }
+      markSyncDirty()
+      return done(60)
+    },
+    async resyncCompositeProfile(id) {
+      const target = profile(id)
+      if (!target || target.kind !== 'composite' || !target.composite) {
+        throw new Error('该配置不是组合配置')
+      }
+      return this.compositeProfileSave({
+        id: target.id,
+        name: target.name,
+        config: target.composite,
+      })
     },
     async rename(id, name) {
       const item = profile(id)
@@ -3029,6 +3653,94 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         yaml: `# 预览环境：仅示意合并结果\n${chunks.join('\n')}\n`,
         logs,
         steps,
+      }
+    },
+    async previewFullOverridePipeline(id, inlineDraft): Promise<FullOverridePreview> {
+      await wait(120)
+      const target = profile(id)
+      if (!target) throw new Error('没有这份配置')
+      const rawYaml = contents.get(target.id) ?? 'mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n'
+      const inlineText = inlineDraft !== undefined && inlineDraft !== null ? inlineDraft : target.override_text
+      const globalItems = overrideItems.filter((item) => item.global && item.enabled)
+      const boundItems = (target.override_ids ?? [])
+        .map((oid) => overrideItems.find((item) => item.id === oid && item.enabled))
+        .filter((item): item is DemoOverrideRecord => Boolean(item))
+      const vrPreview = compileVisualRulesForProfile(target.id, state.visual_rules.rules)
+      const allLogs: string[] = []
+      const makeStage = (
+        stage: string,
+        label: string,
+        yaml: string,
+        changedKeys: string[],
+        added: number,
+        removed: number,
+        stageSteps: OverrideStepTrace[] = [],
+      ): PipelineStageSummary => {
+        const lines = yaml.split('\n')
+        return {
+          stage,
+          label,
+          steps: stageSteps,
+          counts: {
+            proxies: target.proxy_count,
+            proxy_groups: groupsDef().length,
+            rules: rules.length + (stage === 'visual_rules' ? vrPreview.lines.length : 0),
+            lines: lines.length,
+          },
+          changed_keys: changedKeys,
+          added_lines: added,
+          removed_lines: removed,
+          yaml_preview: yaml,
+          truncated: false,
+          total_lines: lines.length,
+          error: null,
+        }
+      }
+      let currentYaml = rawYaml
+      const stages: PipelineStageSummary[] = [makeStage('raw', '原始订阅', currentYaml, [], 0, 0)]
+      const globalSteps: OverrideStepTrace[] = globalItems.map((item) => {
+        const itemLogs = [...item.content.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((m) => m[2]!)
+        allLogs.push(...itemLogs)
+        return { source_id: item.id, name: item.name, kind: detectOverrideKind(item.content), logs: itemLogs, error: null, skipped_reason: null }
+      })
+      if (globalItems.length) {
+        currentYaml = `${currentYaml}\n# global overrides (${globalItems.length})\n`
+      }
+      stages.push(makeStage('global_overrides', '全局覆写', currentYaml, globalItems.length ? ['rules'] : [], globalItems.length, 0, globalSteps))
+      const boundSteps: OverrideStepTrace[] = boundItems.map((item) => {
+        const itemLogs = [...item.content.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((m) => m[2]!)
+        allLogs.push(...itemLogs)
+        return { source_id: item.id, name: item.name, kind: detectOverrideKind(item.content), logs: itemLogs, error: null, skipped_reason: null }
+      })
+      if (boundItems.length) {
+        currentYaml = `${currentYaml}\n# profile overrides (${boundItems.length})\n`
+      }
+      stages.push(makeStage('profile_overrides', '配置覆写', currentYaml, boundItems.length ? ['proxy-groups'] : [], boundItems.length, 0, boundSteps))
+      const inlineLogs = [...inlineText.matchAll(/console\.log\((['"])(.*?)\1\)/g)].map((m) => m[2]!)
+      allLogs.push(...inlineLogs)
+      const inlineSteps: OverrideStepTrace[] = inlineText.trim()
+        ? [{ source_id: 'inline', name: '内联覆写', kind: detectOverrideKind(inlineText), logs: inlineLogs, error: null, skipped_reason: null }]
+        : []
+      if (inlineText.trim()) {
+        currentYaml = `${currentYaml}\n# inline override\n${inlineText.trim()}\n`
+      }
+      stages.push(makeStage('inline_override', '内联覆写', currentYaml, inlineText.trim() ? ['rules'] : [], inlineText.trim() ? inlineText.trim().split('\n').length : 0, 0, inlineSteps))
+      if (vrPreview.lines.length) {
+        currentYaml = `${currentYaml}\n# visual rules\n${vrPreview.lines.map((l) => `  - ${l}`).join('\n')}\n`
+      }
+      stages.push(makeStage('visual_rules', '可视化分流规则', currentYaml, vrPreview.lines.length ? ['rules'] : [], vrPreview.lines.length, 0))
+      const finalLines = currentYaml.split('\n')
+      return {
+        profile_id: target.id,
+        profile_name: target.name,
+        stages,
+        final_yaml: currentYaml,
+        final_truncated: false,
+        final_total_lines: finalLines.length,
+        logs: allLogs,
+        visual_rule_warnings: vrPreview.warnings,
+        error_stage: null,
+        error: null,
       }
     },
     async saveOverride(id, text) {
@@ -3289,6 +4001,19 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           )
         })
         .map((entry) => structuredClone(entry.meta))
+    },
+    async createManualSnapshot(scope, profileId, note) {
+      const cleanScope = scope.trim().toLowerCase()
+      if (cleanScope === 'workspace') {
+        const meta = captureWorkspaceSnapshot('manual_checkpoint', note)
+        if (!meta) throw new Error('创建检查点失败')
+        return meta
+      }
+      const targetId = profileId?.trim() || state.active_id
+      if (!targetId) throw new Error('请先选择目标配置')
+      const meta = captureProfileSnapshot(targetId, 'manual_checkpoint', note)
+      if (!meta) throw new Error('找不到目标配置')
+      return meta
     },
     async snapshotDiff(id): Promise<SnapshotDiffView> {
       const entry = demoSnapshots.find((item) => item.meta.id === id)
@@ -3734,6 +4459,131 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       else state.excluded = clean
       return done(200)
     },
+    async listDesktopProcesses(): Promise<DesktopProcessList> {
+      if (state.platform === 'android' || app.platform === 'ios') {
+        return { supported: false, reason: 'platform', processes: [] }
+      }
+      if (state.packet_tunnel) {
+        return { supported: false, reason: 'sandbox', processes: [] }
+      }
+      return {
+        supported: true,
+        reason: null,
+        processes: [
+          { name: 'Billow', path: '/Applications/Billow.app/Contents/MacOS/Billow', protected: true },
+          { name: 'Code', path: '/Applications/Visual Studio Code.app/Contents/MacOS/Electron', protected: false },
+          { name: 'Firefox', path: '/Applications/Firefox.app/Contents/MacOS/firefox', protected: false },
+          { name: 'Google Chrome', path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', protected: false },
+          { name: 'Telegram', path: '/Applications/Telegram.app/Contents/MacOS/Telegram', protected: false },
+          { name: 'curl', path: '/usr/bin/curl', protected: false },
+          { name: 'mihomo', path: '/usr/local/bin/mihomo', protected: true },
+        ],
+      }
+    },
+    async setDesktopAppSplit(split: DesktopAppSplit) {
+      if (state.platform === 'android' || app.platform === 'ios' || state.packet_tunnel) {
+        throw new Error('当前运行模式不支持桌面分应用 / 分进程分流')
+      }
+      for (const raw of split.processes) {
+        if (/[,()\r\n]/.test(raw)) {
+          throw new Error(`进程名称或路径「${raw}」不能包含逗号或括号`)
+        }
+      }
+      const protectedSet = new Set(['billow', 'billow-kernel', 'billow-rust', 'mihomo', 'clash'])
+      const cleaned = normalizeDesktopAppSplit(split)
+      cleaned.processes = cleaned.processes.filter((p) => !protectedSet.has(p.toLowerCase().replace(/\.exe$/, '')))
+      state.settings = { ...state.settings, desktop_app_split: cleaned }
+      markSyncDirty()
+      return done(120)
+    },
+    async nodeDetail(rawName: string): Promise<NodeDetailView> {
+      const lookup = options.latin ? delatinName(rawName) : rawName
+      const custom = state.custom_nodes.nodes.find((n) => n.name === lookup || n.name === rawName)
+      if (custom) {
+        const share = serializeDemoCustomNodeShare(custom)
+        const parsed = parseSimpleYamlMap(custom.raw_yaml) ?? {}
+        const fields = Object.entries(parsed).map(([key, value]) => ({
+          key,
+          value,
+          sensitive: /^(password|uuid|token|auth|auth-str|private-key)$/i.test(key),
+        }))
+        return {
+          name: custom.name,
+          protocol: custom.protocol,
+          source: 'profile',
+          provider: null,
+          server: parsed.server ?? null,
+          port: parsed.port ? Number(parsed.port) : null,
+          transport: parsed.network ?? 'tcp',
+          tls: parsed.tls ? parsed.tls === 'true' : null,
+          sni: parsed.servername ?? parsed.sni ?? null,
+          udp: parsed.udp ? parsed.udp === 'true' : null,
+          dialer_proxy: resolveCustomDialer(custom, null),
+          tags: DEMO_TAGS[custom.protocol] ?? [],
+          insecure: parsed['skip-cert-verify'] === 'true' ? ['cert_unverified'] : [],
+          fields,
+          share_uri: share.uri,
+          share_unsupported_reason: share.reason,
+          has_sensitive_fields: fields.some((f) => f.sensitive),
+          stripped_keys: [],
+          raw_yaml: custom.raw_yaml,
+        }
+      }
+      const proto = types.get(lookup) ?? types.get(rawName)
+      if (!proto) throw new Error(`未找到节点「${rawName}」`)
+      const host = `${proto}.edge.example.com`
+      const port = 443
+      const tags = DEMO_TAGS[proto] ?? []
+      const secretKey = proto === 'vless' || proto === 'vmess' || proto === 'tuic' ? 'uuid' : 'password'
+      const secretVal = secretKey === 'uuid' ? '11111111-2222-3333-4444-555555555555' : 'demo-secret-pass'
+      const rawYaml = [
+        `name: ${yamlScalar(rawName)}`,
+        `type: ${proto}`,
+        `server: ${host}`,
+        `port: ${port}`,
+        `${secretKey}: ${secretVal}`,
+        'tls: true',
+        `servername: ${host}`,
+        'udp: true',
+      ].join('\n')
+      const share = serializeDemoCustomNodeShare({
+        id: 'demo',
+        name: rawName,
+        enabled: true,
+        note: '',
+        protocol: proto,
+        raw_yaml: rawYaml,
+        dialer: { kind: 'direct' },
+      })
+      return {
+        name: rawName,
+        protocol: proto,
+        source: 'profile',
+        provider: null,
+        server: host,
+        port,
+        transport: tags.includes('WS') ? 'ws' : tags.includes('gRPC') ? 'grpc' : 'tcp',
+        tls: proto !== 'ss',
+        sni: proto !== 'ss' ? host : null,
+        udp: true,
+        dialer_proxy: lookup === DEMO_LONG_NAMES[2] ? '香港 01' : null,
+        tags,
+        insecure: proto === 'vmess' ? ['plaintext'] : [],
+        fields: [
+          { key: 'type', value: proto, sensitive: false },
+          { key: 'server', value: host, sensitive: false },
+          { key: 'port', value: String(port), sensitive: false },
+          { key: secretKey, value: secretVal, sensitive: true },
+          { key: 'tls', value: proto !== 'ss' ? 'true' : 'false', sensitive: false },
+          { key: 'udp', value: 'true', sensitive: false },
+        ],
+        share_uri: share.uri,
+        share_unsupported_reason: share.reason,
+        has_sensitive_fields: true,
+        stripped_keys: [],
+        raw_yaml: rawYaml,
+      }
+    },
     async include(pkg) {
       state.excluded = state.excluded.filter((item) => item !== pkg)
       return done()
@@ -3849,6 +4699,19 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.notice = null
       return done(60)
     },
+    async exportConnections(filename) {
+      const clean = filename.trim()
+      if (
+        !clean.startsWith('billow-connections-') ||
+        (!clean.endsWith('.csv') && !clean.endsWith('.json')) ||
+        clean.includes('..') ||
+        clean.includes('/') ||
+        clean.includes('\\')
+      ) {
+        throw new Error('导出连接失败')
+      }
+      return null
+    },
     async dnsQuery(name, qtype) {
       const result: DnsQueryResult = { name: name.trim(), qtype, status: null, answers: [], elapsed_ms: 0, error: null }
       if (!isValidDnsName(name)) return { ...result, error: '域名格式无效' }
@@ -3865,6 +4728,43 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         answers: answers.map((answer) => ({ ...answer })),
         elapsed_ms: 24,
         error: answers.length ? null : `没有找到 ${qtype} 记录`,
+      }
+    },
+    async dnsCompareQuery(name, qtype, directServer): Promise<DnsCompareResult> {
+      const cleanName = name.trim().replace(/\.$/, '').toLowerCase()
+      if (!isValidDnsName(cleanName)) {
+        const err: DnsQueryResult = { name: cleanName, qtype, status: null, answers: [], elapsed_ms: 0, error: '域名格式无效' }
+        return { name: cleanName, qtype, direct: err, proxy: err, direct_server: directServer?.trim() || '223.5.5.5:53', differs: false, fake_ip_detected: false }
+      }
+      await wait(90)
+      const serverLabel = directServer?.trim() || '223.5.5.5:53'
+      const baseAnswers = (DEMO_DNS_ANSWERS[qtype] ?? []).map((a) => ({ ...a }))
+      const direct: DnsQueryResult = cleanName.endsWith('.invalid')
+        ? { name: cleanName, qtype, status: 3, answers: [], elapsed_ms: 19, error: '没有找到记录（NXDOMAIN）' }
+        : { name: cleanName, qtype, status: 0, answers: baseAnswers, elapsed_ms: 18, error: baseAnswers.length ? null : `没有找到 ${qtype} 记录` }
+      const fakeIp = state.kernel_running && qtype === 'A' && (cleanName.endsWith('.fakeip.test') || (state.settings.dns_override && state.settings.dns.enhanced_mode === 'fake-ip'))
+      const proxy: DnsQueryResult = !state.kernel_running
+        ? { name: cleanName, qtype, status: null, answers: [], elapsed_ms: 0, error: '内核没有运行' }
+        : cleanName.endsWith('.invalid')
+          ? { name: cleanName, qtype, status: 3, answers: [], elapsed_ms: 29, error: '没有找到记录（NXDOMAIN）' }
+          : {
+              name: cleanName,
+              qtype,
+              status: 0,
+              answers: fakeIp ? [{ type: 'A', value: '198.18.0.10', ttl: 1 }] : baseAnswers.map((a) => ({ ...a })),
+              elapsed_ms: 26,
+              error: baseAnswers.length || fakeIp ? null : `没有找到 ${qtype} 记录`,
+            }
+      const directVals = direct.answers.map((a) => a.value).sort().join(',')
+      const proxyVals = proxy.answers.map((a) => a.value).sort().join(',')
+      return {
+        name: cleanName,
+        qtype,
+        direct,
+        proxy,
+        direct_server: serverLabel,
+        differs: directVals !== proxyVals || Boolean(direct.error) !== Boolean(proxy.error),
+        fake_ip_detected: fakeIp,
       }
     },
     async rules() {
@@ -4061,10 +4961,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       await wait(60)
       return describeBackup('local', text, passphrase)
     },
-    async restoreBackup(text, passphrase) {
+    async diffBackupText(text, passphrase) {
+      await wait(60)
+      const { profiles } = readBackup(text, passphrase)
+      return computeDemoBackupDiff(profiles)
+    },
+    async restoreBackup(text, passphrase, categories, profileConflict) {
       await wait(150)
       const { profiles, shell } = readBackup(text, passphrase)
-      applyBackup(profiles, shell)
+      applyBackup(profiles, shell, categories ?? null, profileConflict ?? 'overwrite')
       log('info', `已从备份恢复 ${state.profiles.length} 份配置`)
       return done(0)
     },
@@ -4123,12 +5028,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         encrypted: item.encrypted,
       }))
     },
-    async restoreRemoteBackup(name, passphrase) {
+    async restoreRemoteBackup(name, passphrase, categories, profileConflict) {
       await wait(150)
       const item = remoteBackups.find((entry) => entry.name === name)
       if (!item) throw new Error('云端没有这份备份，请刷新列表')
       const { profiles, shell } = readBackup(item.text, passphrase)
-      applyBackup(profiles, shell)
+      applyBackup(profiles, shell, categories ?? null, profileConflict ?? 'overwrite')
       log('info', `已从云端备份恢复 ${state.profiles.length} 份配置`)
       return done(0)
     },
@@ -4137,6 +5042,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const item = remoteBackups.find((entry) => entry.name === name)
       if (!item) throw new Error('云端没有这份备份，请刷新列表')
       return describeBackup(name, item.text, passphrase)
+    },
+    async diffRemoteBackup(name, passphrase) {
+      await wait(120)
+      const item = remoteBackups.find((entry) => entry.name === name)
+      if (!item) throw new Error('云端没有这份备份，请刷新列表')
+      const { profiles } = readBackup(item.text, passphrase)
+      return computeDemoBackupDiff(profiles)
     },
     async deleteRemoteBackup(name) {
       await wait(120)
@@ -4214,13 +5126,21 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!syncConflict) {
         return currentSyncStatus()
       }
-      if (resolution === 'use_remote') {
+      const takesRemote =
+        resolution === 'use_remote' ||
+        (typeof resolution === 'object' &&
+          'merge_by_category' in resolution &&
+          Object.values(resolution.merge_by_category.categories ?? {}).includes('remote'))
+      if (takesRemote) {
         if (syncConflict.remote_encrypted && !(passphrase || syncPassphrase)) {
           throw new Error(PASSPHRASE_REQUIRED)
         }
         captureWorkspaceSnapshot('auto_sync_pull')
       }
-      syncLastSyncedRev = Math.max(syncLastSyncedRev + 1, syncConflict.remote_rev + (resolution === 'keep_local' ? 1 : 0))
+      syncLastSyncedRev = Math.max(
+        syncLastSyncedRev + 1,
+        syncConflict.remote_rev + (resolution === 'use_remote' ? 0 : 1),
+      )
       syncLastSyncedMs = Date.now()
       syncConflict = null
       syncPhase = 'synced'
@@ -4744,6 +5664,9 @@ interface ParsedDemoRuleTarget {
   isV6: boolean
   port: number | null
   process: string | null
+  srcIp: string | null
+  srcIsV6: boolean
+  network: string | null
 }
 
 type DemoRuleEval =
@@ -4954,12 +5877,34 @@ function parseDemoRuleTarget(input: RuleMatchInput): ParsedDemoRuleTarget {
     }
   }
 
+  let srcIp: string | null = null
+  let srcIsV6 = false
+  if (input.src_ip?.trim()) {
+    const srcRaw = input.src_ip.trim()
+    const v4 = parseIpv4Number(srcRaw)
+    if (v4 !== null) {
+      srcIp = `${(v4 >>> 24) & 255}.${(v4 >>> 16) & 255}.${(v4 >>> 8) & 255}.${v4 & 255}`
+    } else {
+      const v6Bytes = parseIpv6Bytes(srcRaw)
+      if (!v6Bytes) throw new Error('来源 IP 格式无效')
+      srcIp = formatCanonicalIpv6(v6Bytes)
+      srcIsV6 = true
+    }
+  }
+  const network = input.network?.trim() ? input.network.trim().toLowerCase() : null
+  if (network && network !== 'tcp' && network !== 'udp') {
+    throw new Error('网络协议无效（仅支持 tcp 或 udp）')
+  }
+
   return {
     host,
     ip,
     isV6,
     port: input.dst_port ?? extractedPort,
     process: input.process?.trim() || null,
+    srcIp,
+    srcIsV6,
+    network,
   }
 }
 
@@ -5083,14 +6028,40 @@ function evaluateDemoExplicitRule(
       }
       return { state: 'not_matched' }
     }
+    case 'srcipcidr':
+      if (!target.srcIp) {
+        return { state: 'uncertain', reason: '源地址 IP 规则需结合实际来源 IP 判断', providerName: null, needsDns: false }
+      }
+      return matchIpCidr(target.srcIp, target.srcIsV6, trimmed)
+        ? { state: 'matched', subRule: null }
+        : { state: 'not_matched' }
+    case 'network':
+      if (!target.network) {
+        return { state: 'uncertain', reason: '未提供网络协议（TCP/UDP），无法排除前置网络规则', providerName: null, needsDns: false }
+      }
+      return target.network === trimmed.toLowerCase()
+        ? { state: 'matched', subRule: null }
+        : { state: 'not_matched' }
     case 'geosite':
       if (!target.host) return { state: 'not_matched' }
       return { state: 'uncertain', reason: `GEOSITE,${trimmed} 需内核查询 GeoSite 数据库判定`, providerName: null, needsDns: false }
-    case 'geoip':
+    case 'geoip': {
       if (modifiers.src) {
         return { state: 'uncertain', reason: '源地址 GEOIP 规则需结合实际来源 IP 判断', providerName: null, needsDns: false }
       }
       if (target.ip) {
+        const code = trimmed.toUpperCase()
+        if (code === 'LAN' || code === 'PRIVATE') {
+          const isLan =
+            matchIpCidr(target.ip, target.isV6, '10.0.0.0/8') ||
+            matchIpCidr(target.ip, target.isV6, '172.16.0.0/12') ||
+            matchIpCidr(target.ip, target.isV6, '192.168.0.0/16') ||
+            matchIpCidr(target.ip, target.isV6, '127.0.0.0/8')
+          return isLan ? { state: 'matched', subRule: null } : { state: 'not_matched' }
+        }
+        if (code === 'CN' && (target.ip === '114.114.114.114' || target.ip === '223.5.5.5')) {
+          return { state: 'matched', subRule: null }
+        }
         return { state: 'uncertain', reason: `GEOIP,${trimmed} 需内核查询 GeoIP 数据库判定`, providerName: null, needsDns: false }
       }
       if (modifiers.noResolve) return { state: 'not_matched' }
@@ -5100,6 +6071,7 @@ function evaluateDemoExplicitRule(
         providerName: null,
         needsDns: true,
       }
+    }
     default:
       return { state: 'uncertain', reason: `规则 ${kind} 依赖运行时连接上下文，无法静态排除`, providerName: null, needsDns: false }
   }
@@ -5187,6 +6159,22 @@ function evaluateDemoRuleMatch(
   input: RuleMatchInput,
 ): RuleMatchResult {
   const target = parseDemoRuleTarget(input)
+  let dnsUsed = false
+  let fakeIpDetected = false
+  const resolvedIps: string[] = []
+  if (input.resolve_dns && target.host && !target.ip) {
+    dnsUsed = true
+    if (target.host.endsWith('.fakeip.test')) {
+      fakeIpDetected = true
+      resolvedIps.push('198.18.0.10')
+    } else if (target.host.endsWith('.cn') || target.host.includes('bilibili')) {
+      target.ip = '114.114.114.114'
+      resolvedIps.push('114.114.114.114')
+    } else {
+      target.ip = '93.184.215.14'
+      resolvedIps.push('93.184.215.14')
+    }
+  }
   let matched: RuleMatchHit | null = null
   const skipped_disabled: RuleMatchCandidate[] = []
   const preceding_uncertain: RuleMatchUncertain[] = []
@@ -5245,9 +6233,14 @@ function evaluateDemoRuleMatch(
     normalized_ip: target.ip,
     effective_port: target.port,
     effective_process: target.process,
+    effective_src_ip: target.srcIp,
+    effective_network: target.network,
     matched,
     skipped_disabled,
     preceding_uncertain,
+    dns_used: dnsUsed,
+    resolved_ips: resolvedIps,
+    fake_ip_detected: fakeIpDetected,
   }
 }
 

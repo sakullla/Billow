@@ -3,29 +3,41 @@ import {
   CUSTOM_PROFILE_ID,
   HOTKEY_ACTIONS,
   PROBE_SERVICES,
+  VISUAL_RULE_TYPES,
   formatVisualRuleLine,
   isCidrEntry,
   isPortEntry,
   isValidDnsName,
+  normalizeBackupDiffSummary,
+  normalizeBandwidthTestProgress,
+  normalizeBandwidthTestResult,
   normalizeCustomNodesImportResult,
+  normalizeDesktopProcessList,
+  normalizeDnsCompareResult,
   normalizeDnsQueryResult,
+  normalizeFullOverridePreview,
   normalizeIcon,
   normalizeKernel,
   normalizeLeakCheck,
   normalizeLeakReport,
   normalizeLeakTestItemEvent,
+  normalizeNodeDetailView,
+  normalizeNodeServiceProbeResults,
   normalizeOverridePreview,
   normalizeParseNodesResult,
+  normalizeRuleMatchResult,
   normalizeRuleRow,
   normalizeServiceProbeItemEvent,
   normalizeSnapshot,
   normalizeSnapshotDiffView,
   normalizeSnapshotMeta,
   normalizeSyncStatus,
+  normalizeTrafficHistory,
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
   normalizeWinServiceStatus,
   visualRuleSupportsNoResolve,
+  type BandwidthTestProgress,
   type LeakTestItemEvent,
   type ServiceProbeItemEvent,
 } from './types'
@@ -813,5 +825,232 @@ describe('Network check progressive streaming bridge (R8)', () => {
     } finally {
       store.stop()
     }
+  })
+})
+
+describe('T7 competitive parity contracts (R1–R9)', () => {
+  it('supports RULE-SET and IP-ASN no-resolve plus all 16 visual rule types and position', () => {
+    expect(VISUAL_RULE_TYPES).toEqual([
+      'DOMAIN',
+      'DOMAIN-SUFFIX',
+      'DOMAIN-KEYWORD',
+      'DOMAIN-REGEX',
+      'DOMAIN-WILDCARD',
+      'IP-CIDR',
+      'IP-CIDR6',
+      'SRC-IP-CIDR',
+      'GEOIP',
+      'GEOSITE',
+      'IP-ASN',
+      'RULE-SET',
+      'PROCESS-NAME',
+      'PROCESS-PATH',
+      'DST-PORT',
+      'NETWORK',
+    ])
+    expect(visualRuleSupportsNoResolve('RULE-SET')).toBe(true)
+    expect(visualRuleSupportsNoResolve('IP-ASN')).toBe(true)
+    expect(visualRuleSupportsNoResolve('IP-CIDR')).toBe(true)
+    expect(visualRuleSupportsNoResolve('IP-CIDR6')).toBe(true)
+    expect(visualRuleSupportsNoResolve('GEOIP')).toBe(true)
+    expect(visualRuleSupportsNoResolve('DOMAIN-REGEX')).toBe(false)
+    expect(visualRuleSupportsNoResolve('NETWORK')).toBe(false)
+
+    expect(
+      formatVisualRuleLine({ rule_type: 'RULE-SET', value: 'ads', policy: 'REJECT', no_resolve: true }),
+    ).toBe('RULE-SET,ads,REJECT,no-resolve')
+    expect(
+      formatVisualRuleLine({ rule_type: 'IP-ASN', value: '13335', policy: 'DIRECT', no_resolve: true }),
+    ).toBe('IP-ASN,13335,DIRECT,no-resolve')
+    expect(
+      formatVisualRuleLine({ rule_type: 'DOMAIN-REGEX', value: '^.*\\.example\\.com$', policy: 'Proxy', no_resolve: true }),
+    ).toBe('DOMAIN-REGEX,^.*\\.example\\.com$,Proxy')
+
+    const snap = normalizeSnapshot({
+      visual_rules: {
+        next_id: 3,
+        rules: [
+          {
+            id: 'vr1',
+            rule_type: 'RULE-SET',
+            value: 'cn-ip',
+            policy: 'DIRECT',
+            no_resolve: true,
+            position: 'before_match',
+          },
+          {
+            id: 'vr2',
+            rule_type: 'NETWORK',
+            value: 'udp',
+            policy: 'REJECT',
+            no_resolve: true,
+          },
+        ],
+      },
+    })
+    expect(snap.visual_rules.rules[0]).toMatchObject({
+      rule_type: 'RULE-SET',
+      no_resolve: true,
+      position: 'before_match',
+    })
+    expect(snap.visual_rules.rules[1]).toMatchObject({
+      rule_type: 'NETWORK',
+      no_resolve: false,
+      position: 'prepend',
+    })
+  })
+
+  it('normalizes composite profiles, desktop app split, DNS advanced fields, linux proxy status, and new views', () => {
+    const snap = normalizeSnapshot({
+      profiles: [
+        {
+          id: 'c1',
+          name: 'Merged',
+          kind: 'composite',
+          composite: {
+            member_ids: ['p1', 'p2'],
+            include_custom_nodes: true,
+            include_keywords: ['HK'],
+            exclude_keywords: ['过期'],
+            dedup: 'append_index',
+            auto_resync: false,
+            missing_members: ['p3'],
+          },
+        },
+      ],
+      settings: {
+        desktop_app_split: { enabled: true, mode: 'include', processes: ['firefox', 'curl'] },
+        dns: {
+          fake_ip_range6: 'fc00::/18',
+          fallback_filter: { geoip: false, geoip_code: 'us', ipcidr: ['240.0.0.0/4'], domain: ['+.google.com'], geosite: ['gfw'] },
+          proxy_server_nameserver_policy: { '+.sub.example.com': ['223.5.5.5'] },
+        },
+      },
+      linux_system_proxy: {
+        desktop: 'unsupported_wm',
+        wm_name: 'Hyprland',
+        supported: false,
+        reason: 'no system proxy protocol',
+        env_command: 'export https_proxy=http://127.0.0.1:7890',
+      },
+    })
+    expect(snap.profiles[0]).toMatchObject({
+      kind: 'composite',
+      composite: {
+        member_ids: ['p1', 'p2'],
+        include_custom_nodes: true,
+        dedup: 'append_index',
+        auto_resync: false,
+        missing_members: ['p3'],
+      },
+    })
+    expect(snap.settings.desktop_app_split).toEqual({
+      enabled: true,
+      mode: 'include',
+      processes: ['firefox', 'curl'],
+    })
+    expect(snap.settings.dns.fake_ip_range6).toBe('fc00::/18')
+    expect(snap.settings.dns.fallback_filter).toEqual({
+      geoip: false,
+      geoip_code: 'US',
+      ipcidr: ['240.0.0.0/4'],
+      domain: ['+.google.com'],
+      geosite: ['gfw'],
+    })
+    expect(snap.settings.dns.proxy_server_nameserver_policy).toEqual({
+      '+.sub.example.com': ['223.5.5.5'],
+    })
+    expect(snap.linux_system_proxy).toMatchObject({
+      desktop: 'unsupported_wm',
+      wm_name: 'Hyprland',
+      supported: false,
+    })
+
+    expect(normalizeSnapshotMeta({ id: 's1', trigger: 'manual_checkpoint', scope: { kind: 'workspace' } })?.trigger).toBe(
+      'manual_checkpoint',
+    )
+    expect(
+      normalizeNodeDetailView({
+        name: 'HK 01',
+        protocol: 'vless',
+        source: 'provider_cache',
+        server: 'hk.example.com',
+        port: 443,
+        fields: [{ key: 'uuid', value: 'secret', sensitive: true }],
+        share_uri: 'vless://secret@hk.example.com:443#HK',
+      }),
+    ).toMatchObject({
+      source: 'provider_cache',
+      has_sensitive_fields: true,
+      share_uri: 'vless://secret@hk.example.com:443#HK',
+    })
+    expect(
+      normalizeFullOverridePreview({
+        profile_id: 'p1',
+        profile_name: 'Main',
+        stages: [{ stage: 'raw', label: 'Raw', counts: { proxies: 2, proxy_groups: 1, rules: 5, lines: 20 }, total_lines: 20 }],
+        final_yaml: 'mode: rule',
+        final_total_lines: 1,
+      }),
+    ).toMatchObject({ profile_id: 'p1', stages: [{ stage: 'raw', counts: { proxies: 2 } }] })
+    expect(
+      normalizeBackupDiffSummary({
+        has_changes: true,
+        categories: [{ category: 'profiles', changed: true, local_count: 1, remote_count: 2, added: ['B'], name_conflicts: ['A'] }],
+      }),
+    ).toMatchObject({ has_changes: true, categories: [{ category: 'profiles', added: ['B'], name_conflicts: ['A'] }] })
+    expect(
+      normalizeDnsCompareResult({
+        name: 'example.com',
+        qtype: 'A',
+        direct: { name: 'example.com', qtype: 'A', answers: [{ type: 'A', value: '93.184.215.14', ttl: 60 }] },
+        proxy: { name: 'example.com', qtype: 'A', answers: [{ type: 'A', value: '198.18.0.10', ttl: 1 }] },
+        direct_server: '223.5.5.5:53',
+        differs: true,
+        fake_ip_detected: true,
+      }),
+    ).toMatchObject({ differs: true, fake_ip_detected: true, direct_server: '223.5.5.5:53' })
+    expect(
+      normalizeRuleMatchResult({
+        normalized_host: 'example.cn',
+        effective_src_ip: '192.168.1.10',
+        effective_network: 'tcp',
+        dns_used: true,
+        resolved_ips: ['114.114.114.114'],
+        fake_ip_detected: false,
+      }),
+    ).toMatchObject({
+      effective_src_ip: '192.168.1.10',
+      effective_network: 'tcp',
+      dns_used: true,
+      resolved_ips: ['114.114.114.114'],
+    })
+    expect(normalizeDesktopProcessList({ supported: true, processes: [{ name: 'Billow', protected: true }] })).toEqual({
+      supported: true,
+      reason: null,
+      processes: [{ name: 'Billow', path: null, protected: true }],
+    })
+    const traffic = normalizeTrafficHistory({
+      today: '2026-12-20',
+      hourly_today: [{ hour: 9, upload: 100, download: 500 }],
+    })
+    expect(traffic.hourly_today).toHaveLength(24)
+    expect(traffic.hourly_today?.[9]).toEqual({ hour: 9, upload: 100, download: 500 })
+    expect(
+      normalizeNodeServiceProbeResults([{ node: 'JP 01', results: [{ id: 'chatgpt', name: 'ChatGPT', status: 'available', elapsed_ms: 80 }] }]),
+    ).toMatchObject([{ node: 'JP 01', error: null }])
+    const progress: BandwidthTestProgress | null = normalizeBandwidthTestProgress({
+      run_id: 3,
+      url: 'https://speed.cloudflare.com/__down?bytes=26214400',
+      bytes_received: 1024,
+      avg_bps: 2048,
+      peak_bps: 4096,
+      done: true,
+      stop_reason: 'max_bytes',
+    })
+    expect(progress).toMatchObject({ run_id: 3, done: true, stop_reason: 'max_bytes' })
+    expect(
+      normalizeBandwidthTestResult({ url: 'https://speed.cloudflare.com', bytes_received: 1024, elapsed_ms: 500, avg_bps: 2048, peak_bps: 4096, stop_reason: 'max_duration' }),
+    ).toMatchObject({ stop_reason: 'max_duration', avg_bps: 2048 })
   })
 })

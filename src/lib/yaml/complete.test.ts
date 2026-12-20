@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { collectNames, complete } from './complete'
+import { overrideLanguage } from './script'
 
 /** `|` marks the cursor. */
 function at(source: string, known = {}, override = false) {
@@ -95,5 +96,40 @@ describe('mihomo yaml completion', () => {
     const bang = complete('dn', 2, {}, true)?.options.map((option) => option.label)
     expect(bang).toEqual(expect.arrayContaining(['dns', 'dns!']))
     expect(complete('+ru', 3, {}, true)?.options.find((option) => option.label === '+rules')?.apply).toBe('+rules:\n  - ')
+  })
+})
+
+describe('overrideLanguage (mirrors override_engine.rs kind_of)', () => {
+  it('recognizes BOM, comments, indented declarations, ESM exports, and CommonJS exports', () => {
+    const scripts = [
+      '\uFEFFfunction main(config) { return config }',
+      '/* header */\n// comment\n  function main(config) { return config }',
+      '  async function main(config) { return config }',
+      'export default function main(config) { return config }',
+      'export default (config) => config',
+      'export function main(config) { return config }',
+      'export const main = (config) => config',
+      'const run = (c) => c\nexport { run as main }',
+      'module.exports = function(config) { return config }',
+      'module.exports.main = (config) => config',
+      'exports.main = (config) => config',
+      'exports.default = (config) => config',
+    ]
+    for (const src of scripts) {
+      expect(overrideLanguage(src), src).toBe('javascript')
+    }
+  })
+
+  it('keeps YAML documents with embedded JS inside block scalars as yaml', () => {
+    const yamls = [
+      'dns:\n  enable: true\n',
+      'script: |\n  function main(config) {\n    return config\n  }\n',
+      'items:\n  - >-\n    export default function main(config) { return config }\n',
+      'export default: not-js\n',
+      'notes: "function main() {}"\n',
+    ]
+    for (const src of yamls) {
+      expect(overrideLanguage(src), src).toBe('yaml')
+    }
   })
 })

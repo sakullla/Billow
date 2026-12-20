@@ -104,6 +104,11 @@ const UI_PATTERNS: { pattern: RegExp; render: (match: RegExpMatchArray) => strin
   { pattern: /^读取 iOS 扩展失败：(.*)$/, render: (m) => `Could not read iOS extension state: ${m[1]}` },
   { pattern: /^已准备资源 ([^（]+)（(.*)）$/, render: (m) => `Prepared resources ${m[1]} (${m[2]})` },
   { pattern: /^准备资源失败：(.*)$/, render: (m) => `Could not prepare resources: ${m[1]}` },
+  { pattern: /^进程名称或路径「(.*)」不能包含逗号或括号$/, render: (m) => `Process name or path "${m[1]}" cannot contain commas or parentheses` },
+  { pattern: /^未找到节点「(.*)」$/, render: (m) => `Node "${m[1]}" not found` },
+  { pattern: /^无效的网络协议：(.*)$/, render: (m) => `Invalid network protocol: ${m[1]}` },
+  { pattern: /^无效的 ASN 编号：(.*)$/, render: (m) => `Invalid ASN number: ${m[1]}` },
+  { pattern: /^无效的正则表达式：(.*)$/, render: (m) => `Invalid regular expression: ${m[1]}` },
 ]
 
 /**

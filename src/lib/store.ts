@@ -37,17 +37,28 @@ import {
   defaultSyncStatus,
   defaultWifiSceneStatus,
   emptySnapshot,
+  formatVisualRuleLine,
   normalizePalette,
   PALETTES,
+  visualRuleSupportsNoResolve,
   type AppInfo,
+  type BackupCategory,
+  type BackupDiffSummary,
+  type BandwidthTestOptions,
+  type BandwidthTestProgress,
+  type BandwidthTestResult,
   type ClosedConnectionRow,
   type ConnectionRow,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
+  type DesktopAppSplit,
+  type DesktopProcessList,
   type DialerTarget,
+  type DnsCompareResult,
   type DnsQueryType,
   type EnginesState,
+  type FullOverridePreview,
   type IosEngineState,
   type IosVpnStatus,
   type ExitIpInfo,
@@ -58,12 +69,16 @@ import {
   type LandingRule,
   type LinuxTunStatus,
   type Mode,
+  type NodeDetailView,
   type NodeGroup,
+  type NodeServiceProbeResult,
   type PalettePreference,
+  type ProfileNameConflictPolicy,
   type RuleMatchInput,
   type RuleMatchResult,
   type RuntimeLogLevel,
   type RuntimeLogLevelResult,
+  type SaveCompositeProfileInput,
   type SaveCustomNodeInput,
   type SaveOverrideItemInput,
   type ShellState,
@@ -89,6 +104,8 @@ import {
   type WifiSceneStatus,
   type WinServiceStatus,
 } from './types'
+
+export { formatVisualRuleLine, visualRuleSupportsNoResolve }
 
 export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'settings' | 'apps'
 /**
@@ -146,6 +163,38 @@ export interface NetworkCheckRequest {
   /** Nodes to probe one by one; empty checks the current exit. */
   nodes: string[]
   /** Group or node name shown in the dialog title. */
+  label: string | null
+}
+
+/** Cross-page launch signal for ProfilesView modals and sub-panels (R3, R8). */
+export type ProfilesActionKind =
+  | 'visual-rules'
+  | 'override-library'
+  | 'snapshots'
+  | 'custom-nodes'
+  | 'composite'
+
+export interface ProfilesActionRequest {
+  id: number
+  action: ProfilesActionKind
+  profileId?: string | null
+}
+
+/** Cross-page launch signal for RulesView rule tester (R3, R4). */
+export interface RulesMatcherRequest {
+  id: number
+  target?: string | null
+  dstPort?: number | null
+  process?: string | null
+  srcIp?: string | null
+  network?: string | null
+  resolveDns?: boolean
+}
+
+/** Cross-page launch signal for the lazily loaded BandwidthTestDialog (R8). */
+export interface BandwidthTestRequest {
+  id: number
+  node: string | null
   label: string | null
 }
 
@@ -467,6 +516,12 @@ export function createStore(backend: Backend) {
   const overrideRequest = ref<{ id: string; append: string } | null>(null)
   /** Custom node input handed off from the global add-profile dialog to ProfilesView (R4). */
   const customNodeImportRequest = ref<string | null>(null)
+  /** Cross-page launch signal for ProfilesView sub-modals (visual rules, override library, snapshots, custom nodes, composite) (R3, R8). */
+  const profilesActionRequest = ref<ProfilesActionRequest | null>(null)
+  /** Cross-page launch signal for RulesView rule matcher (R3, R4). */
+  const rulesMatcherRequest = ref<RulesMatcherRequest | null>(null)
+  /** Cross-page launch signal for the on-demand BandwidthTestDialog (R8); `null` keeps it unmounted. */
+  const bandwidthTestRequest = ref<BandwidthTestRequest | null>(null)
   /** The DNS query dialog, opened from settings, palette, connections, or logs (R31, R7). */
   const dnsQueryOpen = ref(false)
   /** Optional prefilled domain handed to DnsQueryDialog when opened via `openDnsQuery(domain)` (R7). */
@@ -582,6 +637,7 @@ export function createStore(backend: Backend) {
   let unlistenKillSwitch: (() => void) | null = null
   let unlistenServiceProbeItem: (() => void) | null = null
   let unlistenLeakTestItem: (() => void) | null = null
+  let unlistenBandwidthProgress: (() => void) | null = null
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
@@ -1097,15 +1153,121 @@ export function createStore(backend: Backend) {
     return backend.exportTrafficStats(filename, content)
   }
 
-  // ── Network check (R1, R2, R8) ──
+  // ── Network check & bandwidth test (R1, R2, R8) ──
   let networkCheckSeq = 0
+  let profilesActionSeq = 0
+  let rulesMatcherSeq = 0
+  let bandwidthRequestSeq = 0
   let probeRunSeq = 0
+  let bandwidthRunSeq = 0
   let activeServiceProbeRunId: number | null = null
   let retiredServiceProbeRunId = 0
   let activeLeakTestRunId: number | null = null
   let retiredLeakTestRunId = 0
+  let activeBandwidthRunId: number | null = null
+  let retiredBandwidthRunId = 0
   const serviceProbeSubscribers = new Set<(event: ServiceProbeItemEvent) => void>()
   const leakTestSubscribers = new Set<(event: LeakTestItemEvent) => void>()
+  const bandwidthProgressSubscribers = new Set<(event: BandwidthTestProgress) => void>()
+
+  /** Open ProfilesView and immediately open one of its sub-modals/panels (R3, R8). */
+  function openProfilesAction(action: ProfilesActionKind, profileId?: string | null) {
+    profilesActionRequest.value = {
+      id: ++profilesActionSeq,
+      action,
+      profileId: profileId ?? null,
+    }
+    go('profiles')
+  }
+
+  function clearProfilesAction() {
+    profilesActionRequest.value = null
+  }
+
+  /** Open RulesView and focus/open the rule matcher with optional prefill (R3, R4). */
+  function openRulesMatcher(payload?: Omit<RulesMatcherRequest, 'id'>) {
+    rulesMatcherRequest.value = {
+      id: ++rulesMatcherSeq,
+      ...(payload ?? {}),
+    }
+    go('rules')
+  }
+
+  function clearRulesMatcher() {
+    rulesMatcherRequest.value = null
+  }
+
+  /** Open the lazily loaded BandwidthTestDialog for the current exit or a specific node (R8). */
+  function openBandwidthTest(target?: { node?: string | null; label?: string | null }) {
+    const node = target?.node?.trim() || null
+    bandwidthTestRequest.value = {
+      id: ++bandwidthRequestSeq,
+      node,
+      label: target?.label?.trim() || node,
+    }
+  }
+
+  function closeBandwidthTest() {
+    bandwidthTestRequest.value = null
+  }
+
+  function nextBandwidthRunId(): number {
+    bandwidthRunSeq += 1
+    return bandwidthRunSeq
+  }
+
+  function dispatchBandwidthTestProgress(event: BandwidthTestProgress) {
+    if (event.run_id !== null) {
+      if (activeBandwidthRunId !== null) {
+        if (event.run_id !== activeBandwidthRunId) return
+      } else if (event.run_id <= retiredBandwidthRunId) {
+        return
+      }
+    }
+    bandwidthProgressSubscribers.forEach((handler) => handler(event))
+  }
+
+  function onBandwidthTestProgress(
+    handler: (event: BandwidthTestProgress) => void,
+    expectedRunId?: number | null,
+  ): () => void {
+    const wrapped =
+      expectedRunId == null
+        ? handler
+        : (event: BandwidthTestProgress) => {
+            if (event.run_id === expectedRunId) handler(event)
+          }
+    bandwidthProgressSubscribers.add(wrapped)
+    return () => {
+      bandwidthProgressSubscribers.delete(wrapped)
+    }
+  }
+
+  async function bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult> {
+    const runId = options?.runId ?? null
+    if (runId != null) {
+      if (activeBandwidthRunId !== null && activeBandwidthRunId !== runId) {
+        retiredBandwidthRunId = Math.max(retiredBandwidthRunId, activeBandwidthRunId)
+      }
+      activeBandwidthRunId = runId
+    }
+    try {
+      return await backend.bandwidthTest(options)
+    } finally {
+      if (runId != null && activeBandwidthRunId === runId) {
+        retiredBandwidthRunId = Math.max(retiredBandwidthRunId, runId)
+        activeBandwidthRunId = null
+      }
+    }
+  }
+
+  function cancelBandwidthTest(): Promise<boolean> {
+    if (activeBandwidthRunId !== null) {
+      retiredBandwidthRunId = Math.max(retiredBandwidthRunId, activeBandwidthRunId)
+      activeBandwidthRunId = null
+    }
+    return backend.cancelBandwidthTest().catch(() => false)
+  }
 
   /**
    * Open the lazily loaded network check dialog. A node or group check passes
@@ -1196,6 +1358,29 @@ export function createStore(backend: Backend) {
       return await (runId == null
         ? backend.serviceProbe(node ?? null, services ?? null)
         : backend.serviceProbe(node ?? null, services ?? null, runId))
+    } finally {
+      if (runId != null && activeServiceProbeRunId === runId) {
+        retiredServiceProbeRunId = Math.max(retiredServiceProbeRunId, runId)
+        activeServiceProbeRunId = null
+      }
+    }
+  }
+
+  async function serviceProbeGroup(
+    nodes: string[],
+    services?: string[] | null,
+    runId?: number | null,
+  ): Promise<NodeServiceProbeResult[]> {
+    if (runId != null) {
+      if (activeServiceProbeRunId !== null && activeServiceProbeRunId !== runId) {
+        retiredServiceProbeRunId = Math.max(retiredServiceProbeRunId, activeServiceProbeRunId)
+      }
+      activeServiceProbeRunId = runId
+    }
+    try {
+      return await (runId == null
+        ? backend.serviceProbeGroup(nodes, services ?? null)
+        : backend.serviceProbeGroup(nodes, services ?? null, runId))
     } finally {
       if (runId != null && activeServiceProbeRunId === runId) {
         retiredServiceProbeRunId = Math.max(retiredServiceProbeRunId, runId)
@@ -1431,6 +1616,7 @@ export function createStore(backend: Backend) {
           ...settings,
           tun: reuseEqual(prevSettings.tun, settings.tun),
           dns: reuseEqual(prevSettings.dns, settings.dns),
+          desktop_app_split: reuseEqual(prevSettings.desktop_app_split, settings.desktop_app_split),
           system_proxy: reuseEqual(prevSettings.system_proxy, settings.system_proxy),
           geo_urls: reuseEqual(prevSettings.geo_urls, settings.geo_urls),
         }
@@ -2239,6 +2425,21 @@ export function createStore(backend: Backend) {
       }
     }
     if (!isCurrent(session)) return
+    if (backend.onBandwidthTestProgress) {
+      try {
+        const release = await backend.onBandwidthTestProgress((event) => {
+          if (isCurrent(session)) dispatchBandwidthTestProgress(event)
+        })
+        if (!isCurrent(session)) {
+          release()
+          return
+        }
+        unlistenBandwidthProgress = release
+      } catch (error) {
+        console.error(error)
+      }
+    }
+    if (!isCurrent(session)) return
     document.addEventListener('visibilitychange', onVisibilityChange)
     if (typeof window !== 'undefined') {
       window.addEventListener('billow-ios-vpn-status', onIosNativeSync)
@@ -2290,13 +2491,21 @@ export function createStore(backend: Backend) {
     unlistenServiceProbeItem = null
     unlistenLeakTestItem?.()
     unlistenLeakTestItem = null
+    unlistenBandwidthProgress?.()
+    unlistenBandwidthProgress = null
     serviceProbeSubscribers.clear()
     leakTestSubscribers.clear()
+    bandwidthProgressSubscribers.clear()
     activeServiceProbeRunId = null
     retiredServiceProbeRunId = 0
     activeLeakTestRunId = null
     retiredLeakTestRunId = 0
+    activeBandwidthRunId = null
+    retiredBandwidthRunId = 0
     networkCheck.value = null
+    profilesActionRequest.value = null
+    rulesMatcherRequest.value = null
+    bandwidthTestRequest.value = null
     trafficInsights.value = null
     toastTimers.forEach((timer) => clearTimeout(timer))
     toastTimers.clear()
@@ -2475,9 +2684,21 @@ export function createStore(backend: Backend) {
     return backend.inspectBackupText(text, passphrase)
   }
 
-  /** Restore the whole state from a file. The confirmation happens in the UI (R38, R9). */
-  async function restoreBackup(text: string, passphrase?: string | null) {
-    const result = await run('backup', () => backend.restoreBackup(text, passphrase))
+  /** Compute a sanitized category-level diff for a local backup file without mutating state (R7). */
+  function diffBackupText(text: string, passphrase?: string | null): Promise<BackupDiffSummary> {
+    return backend.diffBackupText(text, passphrase)
+  }
+
+  /** Restore whole state or selected categories from a file. Always snapshots first on backend (R38, R7, R9). */
+  async function restoreBackup(
+    text: string,
+    passphrase?: string | null,
+    categories?: BackupCategory[] | null,
+    profileConflict?: ProfileNameConflictPolicy | null,
+  ) {
+    const result = await run('backup', () =>
+      backend.restoreBackup(text, passphrase, categories ?? null, profileConflict ?? null),
+    )
     if (!result) return undefined
     await refreshShell()
     toast(t('backup.restored'), 'success')
@@ -2494,9 +2715,21 @@ export function createStore(backend: Backend) {
     return backend.inspectRemoteBackup(name, passphrase)
   }
 
-  /** Restore a cloud backup; the upload/restore choice is always the user's (R45, R9). */
-  async function restoreRemoteBackup(name: string, passphrase?: string | null) {
-    const result = await run('backup', () => backend.restoreRemoteBackup(name, passphrase))
+  /** Compute a sanitized category-level diff for a remote WebDAV backup (R7). */
+  function diffRemoteBackup(name: string, passphrase?: string | null): Promise<BackupDiffSummary> {
+    return backend.diffRemoteBackup(name, passphrase)
+  }
+
+  /** Restore a cloud backup (full or selected categories); always snapshots first on backend (R45, R7, R9). */
+  async function restoreRemoteBackup(
+    name: string,
+    passphrase?: string | null,
+    categories?: BackupCategory[] | null,
+    profileConflict?: ProfileNameConflictPolicy | null,
+  ) {
+    const result = await run('backup', () =>
+      backend.restoreRemoteBackup(name, passphrase, categories ?? null, profileConflict ?? null),
+    )
     if (!result) return undefined
     await refreshShell()
     toast(t('backup.restored'), 'success')
@@ -2746,6 +2979,15 @@ export function createStore(backend: Backend) {
     settingsFocus,
     overrideRequest,
     customNodeImportRequest,
+    profilesActionRequest,
+    openProfilesAction,
+    clearProfilesAction,
+    rulesMatcherRequest,
+    openRulesMatcher,
+    clearRulesMatcher,
+    bandwidthTestRequest,
+    openBandwidthTest,
+    closeBandwidthTest,
     dnsQueryOpen,
     dnsQueryPrefill,
     openDnsQuery,
@@ -2834,9 +3076,11 @@ export function createStore(backend: Backend) {
     refreshShell,
     exportBackup,
     inspectBackupText,
+    diffBackupText,
     restoreBackup,
     uploadBackup,
     inspectRemoteBackup,
+    diffRemoteBackup,
     restoreRemoteBackup,
     connect,
     disconnect,
@@ -2866,6 +3110,10 @@ export function createStore(backend: Backend) {
     exclude: (pkg: string) => act(null, () => backend.exclude(pkg)),
     include: (pkg: string) => act(null, () => backend.include(pkg)),
     setAppRules: (mode: AppMode, packages: string[]) => act('apps', () => backend.setAppRules(mode, packages)),
+    listDesktopProcesses: (): Promise<DesktopProcessList> => backend.listDesktopProcesses(),
+    setDesktopAppSplit: (split: DesktopAppSplit) =>
+      act('desktopAppSplit', () => backend.setDesktopAppSplit(split), tr('分应用分流设置已保存')),
+    nodeDetail: (name: string): Promise<NodeDetailView> => backend.nodeDetail(name),
 
     addSubscription: (url: string) => act('add', () => backend.addSubscription(url)),
     addLocal: (name: string, content: string) => act('add', () => backend.addLocal(name, content)),
@@ -2893,6 +3141,13 @@ export function createStore(backend: Backend) {
     updateAll,
     refreshAll: (ids?: readonly string[]) => updateAll(ids),
     remove: (id: string) => act(`remove:${id}`, () => backend.remove(id)),
+    duplicateProfile: (id: string) =>
+      act(`duplicate:${id}`, () => backend.duplicateProfile(id), tr('已创建配置副本')),
+    exportProfileYaml: (id: string) => run(`exportProfile:${id}`, () => backend.exportProfileYaml(id)),
+    saveCompositeProfile: (input: SaveCompositeProfileInput) =>
+      act('composite:save', () => backend.compositeProfileSave(input), tr('已保存组合配置')),
+    resyncCompositeProfile: (id: string) =>
+      act(`composite:resync:${id}`, () => backend.resyncCompositeProfile(id), tr('已重新合成组合配置')),
     rename: (id: string, name: string) => act(null, () => backend.rename(id, name)),
     setSource: (id: string, url: string) => act(null, () => backend.setSource(id, url)),
     setUserAgent: (id: string, userAgent: string) => act(null, () => backend.setUserAgent(id, userAgent)),
@@ -2900,6 +3155,8 @@ export function createStore(backend: Backend) {
     setAgeKey: (id: string, key: string) => act(null, () => backend.setAgeKey(id, key)),
     saveContent: (id: string, content: string) => act('content', () => backend.saveContent(id, content), tr('配置已保存')),
     saveOverride: (id: string, text: string) => act('override', () => backend.saveOverride(id, text)),
+    previewFullOverridePipeline: (id: string, inlineDraft?: string | null): Promise<FullOverridePreview> =>
+      backend.previewFullOverridePipeline(id, inlineDraft ?? null),
     /** Re-apply the active profile so a saved 覆写 takes effect without a manual re-enable. */
     applyOverride: (id: string) => act('override', () => backend.enable(id)),
     reorderProfiles: (ids: string[]) => act('reorder:profiles', () => backend.reorderProfiles(ids)),
@@ -2934,6 +3191,8 @@ export function createStore(backend: Backend) {
     /** Bounded local snapshots & reversible rollback (R3). */
     listSnapshots: (profileId?: string | null): Promise<SnapshotMeta[]> =>
       backend.listSnapshots(profileId ?? null),
+    createManualSnapshot: (scope: string, profileId?: string | null, note?: string | null): Promise<SnapshotMeta> =>
+      backend.createManualSnapshot(scope, profileId ?? null, note ?? null),
     snapshotDiff: (id: string): Promise<SnapshotDiffView> => backend.snapshotDiff(id),
     async rollbackSnapshot(id: string) {
       if (testing.value) invalidateNodeTest(true)
@@ -3110,7 +3369,9 @@ export function createStore(backend: Backend) {
         toast(
           resolution === 'keep_local'
             ? tr('已保留本机版本并同步至云端')
-            : tr('已采用云端版本（本机快照已保留）'),
+            : resolution === 'use_remote'
+              ? tr('已采用云端版本（本机快照已保留）')
+              : tr('已按分类合并并同步至云端'),
           'success',
         )
         return status
@@ -3345,9 +3606,15 @@ export function createStore(backend: Backend) {
       else toast(ids ? tr('已关闭 {0} 条连接', { 0: ids.length }) : tr('已关闭全部连接'), 'success')
       return result
     },
+    /** Export filtered connections CSV/JSON to Downloads/Documents (R1). */
+    exportConnections: (filename: string, content: string): Promise<string | null> =>
+      backend.exportConnections(filename, content),
     /** Runs outside the action queue: a slow resolver must not hold up other controls. */
     dnsQuery: (name: string, qtype: DnsQueryType) => backend.dnsQuery(name, qtype),
-    /** Read-only static rule match evaluation outside the mutating action queue (R2). */
+    /** Side-by-side direct vs proxy DNS comparison query outside the action queue (R7). */
+    dnsCompareQuery: (name: string, qtype: DnsQueryType, directServer?: string | null): Promise<DnsCompareResult> =>
+      backend.dnsCompareQuery(name, qtype, directServer ?? null),
+    /** Read-only static rule match evaluation outside the mutating action queue (R2, R4). */
     matchRule: (input: RuleMatchInput) => backend.matchRule(input),
     /** Exit IP lookup, its stale mark, manual flag, signature and last failure (R40, R4, R7). */
     exitIp,
@@ -3384,10 +3651,16 @@ export function createStore(backend: Backend) {
     closeNetworkCheck,
     nextProbeRunId,
     serviceProbe,
+    serviceProbeGroup,
     cancelServiceProbe,
     onServiceProbeItem,
     leakTest,
     onLeakTestItem,
+    /** On-demand bounded bandwidth test (R8). */
+    nextBandwidthRunId,
+    bandwidthTest,
+    cancelBandwidthTest,
+    onBandwidthTestProgress,
     /** Default-off preferences (R3, R4, R7). */
     setExitIpDetails,
     setInsecureNodeMarks,

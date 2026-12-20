@@ -19,10 +19,42 @@ export const RUNTIME_LOG_LEVELS = ['debug', 'info', 'warning', 'error', 'silent'
 export type RuntimeLogLevel = (typeof RUNTIME_LOG_LEVELS)[number]
 export type Platform = 'desktop' | 'android' | 'ios'
 
+export type ProfileKind = 'subscription' | 'local' | 'composite'
+
+export type CompositeDedupStrategy = 'prefix_source' | 'append_index' | 'keep_first'
+
+export interface CompositeConfig {
+  member_ids: string[]
+  include_custom_nodes: boolean
+  include_keywords: string[]
+  exclude_keywords: string[]
+  dedup: CompositeDedupStrategy
+  auto_resync: boolean
+  missing_members?: string[]
+}
+
+export interface SaveCompositeProfileInput {
+  id?: string | null
+  name: string
+  config: CompositeConfig
+}
+
+export function defaultCompositeConfig(): CompositeConfig {
+  return {
+    member_ids: [],
+    include_custom_nodes: false,
+    include_keywords: [],
+    exclude_keywords: [],
+    dedup: 'prefix_source',
+    auto_resync: true,
+    missing_members: [],
+  }
+}
+
 export interface ProfileItem {
   id: string
   name: string
-  kind: 'subscription' | 'local'
+  kind: ProfileKind
   source: string
   user_agent: string
   current: boolean
@@ -48,6 +80,8 @@ export interface ProfileItem {
   auto_hide_timeouts?: boolean
   /** Consecutive timeouts before a node is hidden, 1–10 (default 3). */
   hide_threshold?: number
+  /** Local multi-subscription composite configuration (R8); present when `kind === 'composite'`. */
+  composite?: CompositeConfig | null
 }
 
 export interface InstalledApp {
@@ -172,10 +206,21 @@ export interface GeoUrls {
   asn: string
 }
 
+export interface FallbackFilterSettings {
+  geoip: boolean
+  geoip_code: string
+  ipcidr: string[]
+  domain: string[]
+  geosite: string[]
+}
+
+export type FallbackFilter = FallbackFilterSettings
+
 export interface DnsSettings {
   listen: string
   enhanced_mode: 'fake-ip' | 'redir-host' | 'normal'
   fake_ip_range: string
+  fake_ip_range6: string
   /** `rule` (mihomo v1.19.x) reads the filter as rules ending in fake-ip / real-ip. */
   fake_ip_filter_mode: 'blacklist' | 'whitelist' | 'rule'
   fake_ip_filter: string[]
@@ -189,10 +234,41 @@ export interface DnsSettings {
   default_nameserver: string[]
   nameserver: string[]
   fallback: string[]
+  fallback_filter: FallbackFilterSettings
   proxy_server_nameserver: string[]
+  proxy_server_nameserver_policy: Record<string, string[]>
   direct_nameserver: string[]
   nameserver_policy: Record<string, string[]>
   hosts: Record<string, string[]>
+}
+
+export type DesktopAppSplitMode = 'exclude' | 'include'
+
+export interface DesktopAppSplit {
+  enabled: boolean
+  mode: DesktopAppSplitMode
+  processes: string[]
+}
+
+export interface DesktopProcessEntry {
+  name: string
+  path: string | null
+  protected: boolean
+}
+
+export interface DesktopProcessList {
+  supported: boolean
+  reason: string | null
+  processes: DesktopProcessEntry[]
+}
+
+export interface LinuxSystemProxyStatus {
+  desktop: string
+  wm_name: string | null
+  supported: boolean
+  backend: string | null
+  reason: string | null
+  env_command: string
 }
 
 export interface TunSettings {
@@ -261,6 +337,8 @@ export interface KernelSettings {
   dns_impact_guard?: string
   dns: DnsSettings
   tun: TunSettings
+  /** Desktop per-app / per-process split routing rules (R6, ADR-1). */
+  desktop_app_split: DesktopAppSplit
   /** GEO databases; null follows the profile (false = db/MMDB, true = dat). */
   geodata_mode: boolean | null
   geodata_loader: 'standard' | 'memconservative' | null
@@ -421,20 +499,62 @@ export interface OverridePreview {
   steps?: OverrideStepTrace[]
 }
 
+export interface PipelineStageCounts {
+  proxies: number
+  proxy_groups: number
+  rules: number
+  lines: number
+}
+
+export interface PipelineStageSummary {
+  stage: string
+  label: string
+  steps: OverrideStepTrace[]
+  counts: PipelineStageCounts
+  changed_keys: string[]
+  added_lines: number
+  removed_lines: number
+  yaml_preview: string
+  truncated: boolean
+  total_lines: number
+  error: string | null
+}
+
+export interface FullOverridePreview {
+  profile_id: string
+  profile_name: string
+  stages: PipelineStageSummary[]
+  final_yaml: string
+  final_truncated: boolean
+  final_total_lines: number
+  logs: string[]
+  visual_rule_warnings: VisualRuleWarning[]
+  error_stage: string | null
+  error: string | null
+}
+
 export const VISUAL_RULE_TYPES = [
   'DOMAIN',
   'DOMAIN-SUFFIX',
   'DOMAIN-KEYWORD',
+  'DOMAIN-REGEX',
+  'DOMAIN-WILDCARD',
   'IP-CIDR',
   'IP-CIDR6',
+  'SRC-IP-CIDR',
   'GEOIP',
   'GEOSITE',
+  'IP-ASN',
   'RULE-SET',
   'PROCESS-NAME',
+  'PROCESS-PATH',
   'DST-PORT',
+  'NETWORK',
 ] as const
 
 export type VisualRuleType = (typeof VISUAL_RULE_TYPES)[number]
+
+export type VisualRulePosition = 'prepend' | 'before_match'
 
 export type VisualRuleScope =
   | { kind: 'global' }
@@ -449,6 +569,7 @@ export interface VisualRule {
   policy: string
   no_resolve: boolean
   note: string
+  position?: VisualRulePosition
 }
 
 export interface VisualRulesState {
@@ -472,7 +593,13 @@ export function emptyVisualRulesState(): VisualRulesState {
 }
 
 export function visualRuleSupportsNoResolve(ruleType: VisualRuleType): boolean {
-  return ruleType === 'IP-CIDR' || ruleType === 'IP-CIDR6' || ruleType === 'GEOIP'
+  return (
+    ruleType === 'IP-CIDR' ||
+    ruleType === 'IP-CIDR6' ||
+    ruleType === 'GEOIP' ||
+    ruleType === 'RULE-SET' ||
+    ruleType === 'IP-ASN'
+  )
 }
 
 export function formatVisualRuleLine(
@@ -493,6 +620,7 @@ export type SnapshotTrigger =
   | 'visual_rules_save'
   | 'auto_sync_pull'
   | 'manual_rollback'
+  | 'manual_checkpoint'
 
 export type SnapshotScope =
   | { kind: 'profile'; profile_id: string; profile_name: string }
@@ -585,8 +713,44 @@ export function defaultWifiSceneStatus(): WifiSceneStatus {
   }
 }
 
+export const BACKUP_CATEGORIES = [
+  'profiles',
+  'override_library',
+  'visual_rules',
+  'custom_nodes',
+  'app_settings',
+] as const
+
+export type BackupCategory = (typeof BACKUP_CATEGORIES)[number]
+export type CategorySource = 'local' | 'remote'
+export type ProfileNameConflictPolicy = 'overwrite' | 'keep_copy'
+
+export interface CategoryDiff {
+  category: BackupCategory
+  changed: boolean
+  local_count: number
+  remote_count: number
+  added: string[]
+  modified: string[]
+  removed: string[]
+  name_conflicts: string[]
+}
+
+export interface BackupDiffSummary {
+  has_changes: boolean
+  categories: CategoryDiff[]
+}
+
 export type SyncPhase = 'idle' | 'syncing' | 'synced' | 'conflict' | 'error'
-export type SyncConflictResolution = 'keep_local' | 'use_remote'
+export type SyncConflictResolution =
+  | 'keep_local'
+  | 'use_remote'
+  | {
+      merge_by_category: {
+        categories: Partial<Record<BackupCategory, CategorySource>>
+        profile_conflict?: ProfileNameConflictPolicy
+      }
+    }
 
 export interface SyncConflictInfo {
   detected_ms: number
@@ -597,6 +761,8 @@ export interface SyncConflictInfo {
   remote_updated_ms: number
   remote_encrypted: boolean
   remote_hash: string
+  /** Structured sanitized local-vs-remote diff summary when readable (R7). */
+  diff?: BackupDiffSummary | null
 }
 
 export interface SyncStatus {
@@ -686,6 +852,16 @@ export interface DnsQueryResult {
   error: string | null
 }
 
+export interface DnsCompareResult {
+  name: string
+  qtype: string
+  direct: DnsQueryResult
+  proxy: DnsQueryResult
+  direct_server: string
+  differs: boolean
+  fake_ip_detected: boolean
+}
+
 /**
  * Hostname check mirrored from the backend: 1–253 chars, dot-separated
  * 1–63 char labels of ASCII letters, digits, `-` or `_`, no edge hyphens.
@@ -715,6 +891,19 @@ export function normalizeDnsQueryResult(raw: unknown): DnsQueryResult {
       .filter((item) => item.value !== ''),
     elapsed_ms: count(value.elapsed_ms),
     error: typeof value.error === 'string' && value.error ? value.error : null,
+  }
+}
+
+export function normalizeDnsCompareResult(raw: unknown): DnsCompareResult {
+  const value = obj(raw)
+  return {
+    name: str(value.name),
+    qtype: str(value.qtype),
+    direct: normalizeDnsQueryResult(value.direct),
+    proxy: normalizeDnsQueryResult(value.proxy),
+    direct_server: str(value.direct_server),
+    differs: Boolean(value.differs),
+    fake_ip_detected: Boolean(value.fake_ip_detected),
   }
 }
 
@@ -835,6 +1024,197 @@ export function normalizeServiceProbeItemEvent(raw: unknown): ServiceProbeItemEv
     run_id: runId !== null ? Math.trunc(runId) : null,
     node: optStr(value.node),
     result,
+  }
+}
+
+export interface NodeServiceProbeResult {
+  node: string
+  results: ServiceProbeResult[]
+  error: string | null
+}
+
+export function normalizeNodeServiceProbeResult(raw: unknown): NodeServiceProbeResult | null {
+  const value = obj(raw)
+  const node = str(value.node)
+  if (!node) return null
+  return {
+    node,
+    results: normalizeServiceProbeResults(value.results),
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeNodeServiceProbeResults(raw: unknown): NodeServiceProbeResult[] {
+  return list(raw).flatMap((item) => {
+    const parsed = normalizeNodeServiceProbeResult(item)
+    return parsed ? [parsed] : []
+  })
+}
+
+export interface BandwidthTestSource {
+  id: string
+  name: string
+  url: string
+}
+
+export const BANDWIDTH_TEST_SOURCES: readonly BandwidthTestSource[] = [
+  { id: 'cloudflare', name: 'Cloudflare', url: 'https://speed.cloudflare.com/__down?bytes=26214400' },
+  { id: 'hetzner', name: 'Hetzner', url: 'https://fsn1-speed.hetzner.com/100MB.bin' },
+  { id: 'cachefly', name: 'CacheFly', url: 'https://cachefly.cachefly.net/100mb.test' },
+]
+
+export const DEFAULT_BANDWIDTH_MAX_DURATION_MS = 10_000
+export const DEFAULT_BANDWIDTH_MAX_BYTES = 25 * 1024 * 1024
+
+export type BandwidthStopReason = 'completed' | 'max_bytes' | 'max_duration' | 'cancelled'
+
+export interface BandwidthTestOptions {
+  node?: string | null
+  sourceId?: string | null
+  customUrl?: string | null
+  maxDurationMs?: number | null
+  maxBytes?: number | null
+  runId?: number | null
+}
+
+export interface BandwidthTestProgress {
+  run_id: number | null
+  node: string | null
+  url: string
+  bytes_received: number
+  max_bytes: number
+  elapsed_ms: number
+  max_duration_ms: number
+  current_bps: number
+  avg_bps: number
+  peak_bps: number
+  done: boolean
+  stop_reason: BandwidthStopReason | null
+}
+
+export interface BandwidthTestResult {
+  url: string
+  node: string | null
+  bytes_received: number
+  elapsed_ms: number
+  avg_bps: number
+  peak_bps: number
+  stop_reason: BandwidthStopReason
+}
+
+const BANDWIDTH_STOP_REASONS = new Set<BandwidthStopReason>([
+  'completed',
+  'max_bytes',
+  'max_duration',
+  'cancelled',
+])
+
+function normalizeBandwidthStopReason(raw: unknown): BandwidthStopReason | null {
+  const value = str(raw) as BandwidthStopReason
+  return BANDWIDTH_STOP_REASONS.has(value) ? value : null
+}
+
+export function normalizeBandwidthTestProgress(raw: unknown): BandwidthTestProgress | null {
+  const value = obj(raw)
+  const url = str(value.url)
+  if (!url && value.bytes_received == null && value.elapsed_ms == null) return null
+  const runId = num(value.run_id)
+  return {
+    run_id: runId !== null ? Math.trunc(runId) : null,
+    node: optStr(value.node),
+    url,
+    bytes_received: num(value.bytes_received) ?? 0,
+    max_bytes: num(value.max_bytes) ?? DEFAULT_BANDWIDTH_MAX_BYTES,
+    elapsed_ms: num(value.elapsed_ms) ?? 0,
+    max_duration_ms: num(value.max_duration_ms) ?? DEFAULT_BANDWIDTH_MAX_DURATION_MS,
+    current_bps: num(value.current_bps) ?? 0,
+    avg_bps: num(value.avg_bps) ?? 0,
+    peak_bps: num(value.peak_bps) ?? 0,
+    done: Boolean(value.done),
+    stop_reason: normalizeBandwidthStopReason(value.stop_reason),
+  }
+}
+
+export function normalizeBandwidthTestResult(raw: unknown): BandwidthTestResult {
+  const value = obj(raw)
+  return {
+    url: str(value.url),
+    node: optStr(value.node),
+    bytes_received: num(value.bytes_received) ?? 0,
+    elapsed_ms: num(value.elapsed_ms) ?? 0,
+    avg_bps: num(value.avg_bps) ?? 0,
+    peak_bps: num(value.peak_bps) ?? 0,
+    stop_reason: normalizeBandwidthStopReason(value.stop_reason) ?? 'completed',
+  }
+}
+
+export interface NodeDetailField {
+  key: string
+  value: string
+  sensitive: boolean
+}
+
+export type NodeDetailSource = 'profile' | 'provider_cache' | 'runtime_only'
+
+export interface NodeDetailView {
+  name: string
+  protocol: string
+  source: NodeDetailSource
+  provider: string | null
+  server: string | null
+  port: number | null
+  transport: string | null
+  tls: boolean | null
+  sni: string | null
+  udp: boolean | null
+  dialer_proxy: string | null
+  tags: string[]
+  insecure: string[]
+  fields: NodeDetailField[]
+  share_uri: string | null
+  share_unsupported_reason: string | null
+  has_sensitive_fields: boolean
+  stripped_keys: string[]
+  raw_yaml: string | null
+}
+
+export function normalizeNodeDetailView(raw: unknown): NodeDetailView {
+  const value = obj(raw)
+  const sourceRaw = str(value.source)
+  const source: NodeDetailSource =
+    sourceRaw === 'provider_cache' || sourceRaw === 'runtime_only' ? sourceRaw : 'profile'
+  const fields: NodeDetailField[] = list(value.fields)
+    .map((item) => {
+      const entry = obj(item)
+      const key = str(entry.key).trim()
+      if (!key) return null
+      return {
+        key,
+        value: str(entry.value),
+        sensitive: Boolean(entry.sensitive),
+      }
+    })
+    .filter((item): item is NodeDetailField => item !== null)
+  return {
+    name: str(value.name),
+    protocol: str(value.protocol),
+    source,
+    provider: optStr(value.provider),
+    server: optStr(value.server),
+    port: optPort(value.port),
+    transport: optStr(value.transport),
+    tls: optBool(value.tls),
+    sni: optStr(value.sni),
+    udp: optBool(value.udp),
+    dialer_proxy: optStr(value.dialer_proxy),
+    tags: strings(value.tags).filter(Boolean),
+    insecure: strings(value.insecure).filter(Boolean),
+    fields,
+    share_uri: optStr(value.share_uri),
+    share_unsupported_reason: optStr(value.share_unsupported_reason),
+    has_sensitive_fields: Boolean(value.has_sensitive_fields) || fields.some((f) => f.sensitive),
+    stripped_keys: strings(value.stripped_keys).filter(Boolean),
+    raw_yaml: optStr(value.raw_yaml),
   }
 }
 
@@ -1282,6 +1662,8 @@ export interface Snapshot {
   visual_rule_warnings: VisualRuleWarning[]
   /** The Kill Switch keeps the network closed after the kernel died (R5); absent while false. */
   kill_switch_blocking?: boolean
+  /** Structured Linux system proxy environment capability & WM guidance (R6). */
+  linux_system_proxy?: LinuxSystemProxyStatus | null
 }
 
 export interface KernelStatus {
@@ -1443,6 +1825,13 @@ export interface TrafficHistoryEntry {
   download: number
 }
 
+/** One hourly slot (`0..=23`) for a single local date (R8). */
+export interface HourlyTrafficPoint {
+  hour: number
+  upload: number
+  download: number
+}
+
 /** Everything the stats dialog needs: the switch, the window and the rows. */
 export interface TrafficHistoryView {
   enabled: boolean
@@ -1451,6 +1840,7 @@ export interface TrafficHistoryView {
   from: string
   to: string
   entries: TrafficHistoryEntry[]
+  hourly_today?: HourlyTrafficPoint[]
 }
 
 /** Local `YYYY-MM-DD`; a traffic day is the user's calendar day. */
@@ -1490,6 +1880,24 @@ export function normalizeTrafficHistory(raw: unknown): TrafficHistoryView {
       download: count(item.download),
     })
   }
+  const hourlyMap = new Map<number, HourlyTrafficPoint>()
+  const rawHourly = Array.isArray(value.hourly_today) ? value.hourly_today : []
+  for (const row of rawHourly) {
+    if (!row || typeof row !== 'object') continue
+    const item = row as Record<string, unknown>
+    const hour = typeof item.hour === 'number' && Number.isInteger(item.hour) && item.hour >= 0 && item.hour <= 23
+      ? item.hour
+      : null
+    if (hour === null) continue
+    hourlyMap.set(hour, {
+      hour,
+      upload: count(item.upload),
+      download: count(item.download),
+    })
+  }
+  const hourly_today: HourlyTrafficPoint[] = Array.from({ length: 24 }, (_, hour) =>
+    hourlyMap.get(hour) ?? { hour, upload: 0, download: 0 },
+  )
   return {
     enabled: Boolean(value.enabled),
     retention_days: count(value.retention_days) || 90,
@@ -1497,6 +1905,7 @@ export function normalizeTrafficHistory(raw: unknown): TrafficHistoryView {
     from: text(value.from) || today,
     to: text(value.to) || today,
     entries,
+    hourly_today,
   }
 }
 
@@ -1540,12 +1949,12 @@ export interface WebdavSettings {
 /** One configuration listed in a backup's detail view; secrets stay out. */
 export interface BackupProfileSummary {
   name: string
-  kind: 'subscription' | 'local'
+  kind: ProfileKind
   /** It was the active configuration when the backup was made. */
   active: boolean
 }
 
-/** What a local or cloud backup holds, read without restoring it (R38, R9). */
+/** What a local or cloud backup holds, read without restoring it (R38, R9, R7). */
 export interface RemoteBackupDetail {
   name: string
   encrypted: boolean
@@ -1556,6 +1965,9 @@ export interface RemoteBackupDetail {
   created_ms: number
   size: number
   profiles: BackupProfileSummary[]
+  override_count?: number
+  visual_rule_count?: number
+  custom_node_count?: number
 }
 
 export type BackupDetail = RemoteBackupDetail
@@ -1619,6 +2031,9 @@ export interface RuleMatchInput {
   target: string
   dst_port?: number | null
   process?: string | null
+  src_ip?: string | null
+  network?: string | null
+  resolve_dns?: boolean
 }
 
 /** Confirmed rule hit aligned with `RulesView` row indexing. */
@@ -1659,9 +2074,14 @@ export interface RuleMatchResult {
   normalized_ip: string | null
   effective_port: number | null
   effective_process: string | null
+  effective_src_ip?: string | null
+  effective_network?: string | null
   matched: RuleMatchHit | null
   skipped_disabled: RuleMatchCandidate[]
   preceding_uncertain: RuleMatchUncertain[]
+  dns_used?: boolean
+  resolved_ips?: string[]
+  fake_ip_detected?: boolean
 }
 
 export interface UwpApp {
@@ -1753,11 +2173,30 @@ export function defaultGeoUrls(): GeoUrls {
   }
 }
 
+export function defaultFallbackFilter(): FallbackFilterSettings {
+  return {
+    geoip: true,
+    geoip_code: 'CN',
+    ipcidr: [],
+    domain: [],
+    geosite: [],
+  }
+}
+
+export function defaultDesktopAppSplit(): DesktopAppSplit {
+  return {
+    enabled: false,
+    mode: 'exclude',
+    processes: [],
+  }
+}
+
 export function defaultDns(): DnsSettings {
   return {
     listen: '',
     enhanced_mode: 'fake-ip',
     fake_ip_range: '198.18.0.1/16',
+    fake_ip_range6: '',
     fake_ip_filter_mode: 'blacklist',
     fake_ip_filter: [
       '*.lan',
@@ -1782,7 +2221,9 @@ export function defaultDns(): DnsSettings {
     default_nameserver: ['223.5.5.5', '119.29.29.29'],
     nameserver: ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'],
     fallback: [],
+    fallback_filter: defaultFallbackFilter(),
     proxy_server_nameserver: ['https://doh.pub/dns-query'],
+    proxy_server_nameserver_policy: {},
     direct_nameserver: [],
     nameserver_policy: {},
     hosts: {},
@@ -1855,6 +2296,7 @@ export function emptyKernelSettings(): KernelSettings {
     dns_override: false,
     dns: defaultDns(),
     tun: defaultTun(),
+    desktop_app_split: defaultDesktopAppSplit(),
     mixed_port: null,
     allow_lan: null,
     ipv6: null,
@@ -2053,6 +2495,8 @@ export function normalizeRuleMatchResult(raw: unknown): RuleMatchResult {
     normalized_ip: optStr(value.normalized_ip),
     effective_port: port != null && port >= 1 ? port : null,
     effective_process: optStr(value.effective_process),
+    effective_src_ip: optStr(value.effective_src_ip),
+    effective_network: optStr(value.effective_network),
     matched: normalizeRuleMatchHit(value.matched),
     skipped_disabled: list(value.skipped_disabled)
       .map(normalizeRuleMatchHit)
@@ -2060,6 +2504,9 @@ export function normalizeRuleMatchResult(raw: unknown): RuleMatchResult {
     preceding_uncertain: list(value.preceding_uncertain)
       .map(normalizeRuleMatchUncertain)
       .filter((item): item is RuleMatchUncertain => item !== null),
+    dns_used: Boolean(value.dns_used),
+    resolved_ips: strings(value.resolved_ips).filter(Boolean),
+    fake_ip_detected: Boolean(value.fake_ip_detected),
   }
 }
 
@@ -2117,6 +2564,85 @@ function normalizeGeoUrls(raw: unknown): GeoUrls {
   }
 }
 
+export function normalizeFallbackFilter(raw: unknown): FallbackFilterSettings {
+  const base = defaultFallbackFilter()
+  if (!raw || typeof raw !== 'object') return base
+  const value = obj(raw)
+  const code = str(value.geoip_code).trim().toUpperCase()
+  return {
+    geoip: value.geoip !== false,
+    geoip_code: code || base.geoip_code,
+    ipcidr: strings(value.ipcidr).map((s) => s.trim()).filter(Boolean),
+    domain: strings(value.domain).map((s) => s.trim()).filter(Boolean),
+    geosite: strings(value.geosite).map((s) => s.trim()).filter(Boolean),
+  }
+}
+
+export function normalizeDesktopAppSplit(raw: unknown): DesktopAppSplit {
+  const base = defaultDesktopAppSplit()
+  if (!raw || typeof raw !== 'object') return base
+  const value = obj(raw)
+  return {
+    enabled: Boolean(value.enabled),
+    mode: value.mode === 'include' ? 'include' : 'exclude',
+    processes: strings(value.processes).map((s) => s.trim()).filter(Boolean),
+  }
+}
+
+export function normalizeDesktopProcessList(raw: unknown): DesktopProcessList {
+  const value = obj(raw)
+  return {
+    supported: Boolean(value.supported),
+    reason: optStr(value.reason),
+    processes: list(value.processes)
+      .map((item) => {
+        const entry = obj(item)
+        const name = str(entry.name).trim()
+        if (!name) return null
+        return {
+          name,
+          path: optStr(entry.path),
+          protected: Boolean(entry.protected),
+        } satisfies DesktopProcessEntry
+      })
+      .filter((item): item is DesktopProcessEntry => item !== null),
+  }
+}
+
+export function normalizeLinuxSystemProxyStatus(raw: unknown): LinuxSystemProxyStatus | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const value = obj(raw)
+  const desktop = str(value.desktop).trim()
+  if (!desktop) return null
+  return {
+    desktop,
+    wm_name: optStr(value.wm_name),
+    supported: Boolean(value.supported),
+    backend: optStr(value.backend),
+    reason: optStr(value.reason),
+    env_command: str(value.env_command),
+  }
+}
+
+export function normalizeCompositeConfig(raw: unknown): CompositeConfig {
+  const base = defaultCompositeConfig()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const value = obj(raw)
+  const dedupRaw = str(value.dedup)
+  const dedup: CompositeDedupStrategy =
+    dedupRaw === 'append_index' || dedupRaw === 'keep_first' ? dedupRaw : 'prefix_source'
+  const missing = strings(value.missing_members).map((s) => s.trim()).filter(Boolean)
+  return {
+    member_ids: strings(value.member_ids).map((s) => s.trim()).filter(Boolean),
+    include_custom_nodes: Boolean(value.include_custom_nodes),
+    include_keywords: strings(value.include_keywords).map((s) => s.trim()).filter(Boolean),
+    exclude_keywords: strings(value.exclude_keywords).map((s) => s.trim()).filter(Boolean),
+    dedup,
+    auto_resync: value.auto_resync !== false,
+    ...(missing.length > 0 ? { missing_members: missing } : {}),
+  }
+}
+
 function normalizeDns(raw: unknown): DnsSettings {
   const value = obj(raw)
   const base = defaultDns()
@@ -2128,6 +2654,7 @@ function normalizeDns(raw: unknown): DnsSettings {
     listen: str(value.listen),
     enhanced_mode: mode === 'redir-host' || mode === 'normal' ? mode : 'fake-ip',
     fake_ip_range: str(value.fake_ip_range, base.fake_ip_range),
+    fake_ip_range6: str(value.fake_ip_range6).trim(),
     fake_ip_filter_mode: filterMode === 'whitelist' || filterMode === 'rule' ? filterMode : 'blacklist',
     fake_ip_filter: strings(value.fake_ip_filter),
     ipv6: Boolean(value.ipv6),
@@ -2140,7 +2667,9 @@ function normalizeDns(raw: unknown): DnsSettings {
     default_nameserver: strings(value.default_nameserver),
     nameserver: strings(value.nameserver),
     fallback: strings(value.fallback),
+    fallback_filter: normalizeFallbackFilter(value.fallback_filter),
     proxy_server_nameserver: strings(value.proxy_server_nameserver),
+    proxy_server_nameserver_policy: normalizeStringMap(value.proxy_server_nameserver_policy),
     direct_nameserver: strings(value.direct_nameserver),
     nameserver_policy: normalizeStringMap(value.nameserver_policy),
     hosts: normalizeStringMap(value.hosts),
@@ -2187,6 +2716,7 @@ function normalizeSettings(raw: unknown): KernelSettings {
     dns_override: Boolean(value.dns_override),
     dns: normalizeDns(value.dns),
     tun: normalizeTun(value.tun),
+    desktop_app_split: normalizeDesktopAppSplit(value.desktop_app_split),
     mixed_port: num(value.mixed_port),
     allow_lan: optBool(value.allow_lan),
     ipv6: optBool(value.ipv6),
@@ -2425,6 +2955,47 @@ export function normalizeOverridePreview(raw: unknown): OverridePreview {
   }
 }
 
+export function normalizePipelineStageSummary(raw: unknown): PipelineStageSummary {
+  const value = obj(raw)
+  const counts = obj(value.counts)
+  return {
+    stage: str(value.stage),
+    label: str(value.label),
+    steps: list(value.steps).map(normalizeOverrideStepTrace),
+    counts: {
+      proxies: num(counts.proxies) ?? 0,
+      proxy_groups: num(counts.proxy_groups) ?? 0,
+      rules: num(counts.rules) ?? 0,
+      lines: num(counts.lines) ?? 0,
+    },
+    changed_keys: strings(value.changed_keys).filter(Boolean),
+    added_lines: num(value.added_lines) ?? 0,
+    removed_lines: num(value.removed_lines) ?? 0,
+    yaml_preview: str(value.yaml_preview),
+    truncated: Boolean(value.truncated),
+    total_lines: num(value.total_lines) ?? 0,
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeFullOverridePreview(raw: unknown): FullOverridePreview {
+  const value = obj(raw)
+  return {
+    profile_id: str(value.profile_id),
+    profile_name: str(value.profile_name),
+    stages: list(value.stages).map(normalizePipelineStageSummary),
+    final_yaml: str(value.final_yaml),
+    final_truncated: Boolean(value.final_truncated),
+    final_total_lines: num(value.final_total_lines) ?? 0,
+    logs: strings(value.logs),
+    visual_rule_warnings: list(value.visual_rule_warnings)
+      .map(normalizeVisualRuleWarning)
+      .filter((item): item is VisualRuleWarning => item !== null),
+    error_stage: optStr(value.error_stage),
+    error: optStr(value.error),
+  }
+}
+
 export function normalizeOverrideItemView(raw: unknown): OverrideItemView | null {
   const value = obj(raw)
   const id = str(value.id).trim()
@@ -2467,6 +3038,7 @@ export function normalizeVisualRule(raw: unknown): VisualRule | null {
   const value = obj(raw)
   const ruleType = normalizeVisualRuleType(value.rule_type)
   if (!ruleType) return null
+  const position: VisualRulePosition = value.position === 'before_match' ? 'before_match' : 'prepend'
   return {
     id: str(value.id).trim(),
     enabled: value.enabled !== false,
@@ -2476,6 +3048,7 @@ export function normalizeVisualRule(raw: unknown): VisualRule | null {
     policy: str(value.policy),
     no_resolve: visualRuleSupportsNoResolve(ruleType) ? Boolean(value.no_resolve) : false,
     note: str(value.note),
+    position,
   }
 }
 
@@ -2518,6 +3091,7 @@ const SNAPSHOT_TRIGGERS = new Set<SnapshotTrigger>([
   'visual_rules_save',
   'auto_sync_pull',
   'manual_rollback',
+  'manual_checkpoint',
 ])
 
 export function normalizeSnapshotMeta(raw: unknown): SnapshotMeta | null {
@@ -2610,6 +3184,35 @@ export function normalizeWifiSceneStatus(raw: unknown): WifiSceneStatus {
   }
 }
 
+const BACKUP_CATEGORY_SET = new Set<BackupCategory>(BACKUP_CATEGORIES)
+
+export function normalizeCategoryDiff(raw: unknown): CategoryDiff | null {
+  const value = obj(raw)
+  const category = str(value.category) as BackupCategory
+  if (!BACKUP_CATEGORY_SET.has(category)) return null
+  return {
+    category,
+    changed: Boolean(value.changed),
+    local_count: num(value.local_count) ?? 0,
+    remote_count: num(value.remote_count) ?? 0,
+    added: strings(value.added).filter(Boolean),
+    modified: strings(value.modified).filter(Boolean),
+    removed: strings(value.removed).filter(Boolean),
+    name_conflicts: strings(value.name_conflicts).filter(Boolean),
+  }
+}
+
+export function normalizeBackupDiffSummary(raw: unknown): BackupDiffSummary {
+  const value = obj(raw)
+  const categories = list(value.categories)
+    .map(normalizeCategoryDiff)
+    .filter((item): item is CategoryDiff => item !== null)
+  return {
+    has_changes: Boolean(value.has_changes) || categories.some((item) => item.changed),
+    categories,
+  }
+}
+
 const SYNC_PHASES = new Set<SyncPhase>(['idle', 'syncing', 'synced', 'conflict', 'error'])
 
 export function normalizeSyncConflictInfo(raw: unknown): SyncConflictInfo | null {
@@ -2617,6 +3220,7 @@ export function normalizeSyncConflictInfo(raw: unknown): SyncConflictInfo | null
   const value = obj(raw)
   const remoteFile = str(value.remote_file).trim()
   if (!remoteFile) return null
+  const diff = value.diff && typeof value.diff === 'object' ? normalizeBackupDiffSummary(value.diff) : null
   return {
     detected_ms: num(value.detected_ms) ?? 0,
     local_hash: str(value.local_hash),
@@ -2626,6 +3230,7 @@ export function normalizeSyncConflictInfo(raw: unknown): SyncConflictInfo | null
     remote_updated_ms: num(value.remote_updated_ms) ?? 0,
     remote_encrypted: Boolean(value.remote_encrypted),
     remote_hash: str(value.remote_hash),
+    ...(diff ? { diff } : {}),
   }
 }
 
@@ -2716,10 +3321,20 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
   return {
     profiles: list(source.profiles).map((item) => {
       const profile = obj(item)
+      const kind: ProfileKind =
+        profile.kind === 'local'
+          ? 'local'
+          : profile.kind === 'composite'
+            ? 'composite'
+            : 'subscription'
+      const composite =
+        profile.composite && typeof profile.composite === 'object'
+          ? normalizeCompositeConfig(profile.composite)
+          : undefined
       return {
         id: str(profile.id),
         name: str(profile.name),
-        kind: profile.kind === 'local' ? 'local' : 'subscription',
+        kind,
         source: str(profile.source),
         user_agent: str(profile.user_agent).trim(),
         current: Boolean(profile.current),
@@ -2744,6 +3359,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
         ...(num(profile.hide_threshold) != null && {
           hide_threshold: Math.min(10, Math.max(1, Math.round(num(profile.hide_threshold)!))),
         }),
+        ...(composite ? { composite } : {}),
       } satisfies ProfileItem
     }),
     active_id: optStr(source.active_id),
@@ -2879,6 +3495,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
       .filter((item): item is VisualRuleWarning => item !== null),
     // Omitted while false, like the backend payload (R5).
     ...(source.kill_switch_blocking === true && { kill_switch_blocking: true }),
+    ...(source.linux_system_proxy ? { linux_system_proxy: normalizeLinuxSystemProxyStatus(source.linux_system_proxy) } : {}),
   }
 }
 

@@ -4,6 +4,7 @@ import {
   autoTypeLabel,
   canPickNode,
   compareText,
+  csvEscape,
   daysLeft,
   delayText,
   delayTone,
@@ -11,6 +12,7 @@ import {
   extractEndpointIp,
   formatBytes,
   formatDate,
+  formatMbps,
   formatNumber,
   formatRelative,
   formatSpeed,
@@ -20,6 +22,7 @@ import {
   isInfoNode,
   listedGroups,
   parseSubscriptionInfo,
+  redactSecretUrl,
   resolveChain,
   protocolLabel,
   smartDecisionLabel,
@@ -334,5 +337,39 @@ describe('parseSubscriptionInfo', () => {
       failed: false,
       target: '香港|nnr',
     })
+  })
+})
+
+describe('T7 format helpers (formatMbps, redactSecretUrl, csvEscape)', () => {
+  it('formats bytes/sec as Mbps with sensible precision', () => {
+    expect(formatMbps(null)).toBe('—')
+    expect(formatMbps(-1)).toBe('—')
+    expect(formatMbps(0)).toBe('0.00 Mbps')
+    expect(formatMbps(1_250_000)).toBe('10.0 Mbps')
+    expect(formatMbps(12_500_000)).toBe('100 Mbps')
+    expect(formatMbps(125_000)).toBe('1.00 Mbps')
+  })
+
+  it('redacts query tokens and embedded credentials from URLs and share URIs', () => {
+    expect(redactSecretUrl('https://sub.example.com/api/v1/subscribe?token=secret123&flag=1')).toBe(
+      'https://sub.example.com/api/v1/subscribe?•••',
+    )
+    expect(redactSecretUrl('vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?security=tls#HK%2001')).toBe(
+      'vless://•••@hk.example.com:443#HK 01',
+    )
+    expect(redactSecretUrl('billow://install-config?url=https://sub.example.com?token=abc')).toBe(
+      'billow://install-config?•••',
+    )
+    expect(redactSecretUrl('')).toBe('')
+  })
+
+  it('escapes CSV values and neutralizes spreadsheet formula injection', () => {
+    expect(csvEscape('example.com')).toBe('example.com')
+    expect(csvEscape('a,b"c')).toBe('"a,b""c"')
+    expect(csvEscape('=SUM(A1:A2)')).toBe("'=SUM(A1:A2)")
+    expect(csvEscape('+cmd|calc')).toBe("'+cmd|calc")
+    expect(csvEscape('-1+1')).toBe("'-1+1")
+    expect(csvEscape('@evil')).toBe("'@evil")
+    expect(csvEscape(null)).toBe('')
   })
 })

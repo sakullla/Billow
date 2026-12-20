@@ -59,13 +59,15 @@ export interface SettingsPane {
 
 const desktop = (ctx: PlatformContext) => !ctx.android && !ctx.ios
 const desktopTakeover = (ctx: PlatformContext) => desktop(ctx) && !ctx.packetTunnel
+const applePacketTunnel = (ctx: PlatformContext) => Boolean(ctx.ios || ctx.packetTunnel)
+const tunEditable = (ctx: PlatformContext) => desktopTakeover(ctx) || applePacketTunnel(ctx)
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'general', label: () => tr('通用'), description: () => tr('启动、窗口、语言与自动化') },
   { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案') },
   { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察') },
   { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: desktopTakeover },
-  { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: desktopTakeover },
+  { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: tunEditable },
   { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6') },
   { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅') },
   { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探') },
@@ -95,11 +97,11 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: 'proxy',
     label: () => tr('代理与接管'),
-    description: () => tr('系统代理与 TUN 虚拟网卡'),
+    description: (ctx) => (ctx && applePacketTunnel(ctx) ? tr('隧道路由排除、MTU 与 DNS 劫持') : tr('系统代理与 TUN 虚拟网卡')),
     icon: 'shield',
     panes: ['proxy', 'tun'],
     layout: 'tabs',
-    when: desktopTakeover,
+    when: tunEditable,
     group: 'connection',
   },
   {
@@ -269,11 +271,19 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'tun-auto-route', tab: 'tun', title: () => tr('自动设置路由'), keywords: 'auto-route route 路由', when: desktopTakeover },
   { id: 'tun-strict-route', tab: 'tun', title: () => tr('严格路由'), keywords: 'strict-route dns leak 泄漏', when: desktopTakeover },
   { id: 'tun-auto-detect', tab: 'tun', title: () => tr('自动选择出口网卡'), keywords: 'auto-detect-interface', when: desktopTakeover },
-  { id: 'tun-dns-hijack', tab: 'tun', title: () => tr('DNS 劫持'), keywords: 'dns-hijack', when: desktopTakeover },
-  { id: 'tun-mtu', tab: 'tun', title: () => 'MTU', keywords: 'mtu', when: desktopTakeover },
+  { id: 'tun-dns-hijack', tab: 'tun', title: () => tr('DNS 劫持'), keywords: 'dns-hijack', when: tunEditable },
+  { id: 'tun-mtu', tab: 'tun', title: () => 'MTU', keywords: 'mtu', when: tunEditable },
   { id: 'tun-device', tab: 'tun', title: () => tr('网卡名称'), keywords: 'device utun', when: desktopTakeover },
-  { id: 'tun-route-exclude', tab: 'tun', title: () => tr('不走 TUN 的地址'), keywords: 'route-exclude-address 排除', when: desktopTakeover },
+  { id: 'tun-route-exclude', tab: 'tun', title: () => tr('不走 TUN 的地址'), keywords: 'route-exclude-address 排除', when: tunEditable },
   { id: 'tun-route-include', tab: 'tun', title: () => tr('只让这些地址走 TUN'), keywords: 'route-address', when: desktopTakeover },
+  {
+    id: 'desktop-app-split',
+    tab: 'tun',
+    title: () => tr('分应用 / 分进程分流'),
+    description: () => tr('按进程名或路径排除直连，或仅代理指定应用'),
+    keywords: 'app split process exclude include bypass direct 分应用 分进程 进程分流 绕过 仅代理',
+    when: desktop,
+  },
   // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms show it on the ports & LAN page.
   {
     id: 'kill-switch',
@@ -348,8 +358,22 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'dns-nameserver', tab: 'dns', title: () => tr('主 DNS 服务器'), keywords: 'nameserver doh dot 上游' },
   { id: 'dns-default-nameserver', tab: 'dns', title: () => tr('引导 DNS'), keywords: 'default-nameserver bootstrap' },
   { id: 'dns-proxy-nameserver', tab: 'dns', title: () => tr('节点域名解析'), keywords: 'proxy-server-nameserver' },
+  {
+    id: 'dns-proxy-nameserver-policy',
+    tab: 'dns',
+    title: () => tr('节点域名解析策略'),
+    description: () => tr('为特定节点域名指定解析服务器'),
+    keywords: 'proxy-server-nameserver-policy proxy nameserver policy 节点 域名 策略',
+  },
   { id: 'dns-direct-nameserver', tab: 'dns', title: () => tr('直连域名解析'), keywords: 'direct-nameserver' },
   { id: 'dns-fallback', tab: 'dns', title: () => tr('备用 DNS'), keywords: 'fallback' },
+  {
+    id: 'dns-fallback-filter',
+    tab: 'dns',
+    title: () => tr('备用 DNS 过滤'),
+    description: () => tr('配置 fallback-filter（GeoIP、IP CIDR、域名与 GeoSite）'),
+    keywords: 'fallback-filter fallback filter geoip geoip-code ipcidr geosite domain 备用 过滤 污染',
+  },
   { id: 'dns-policy', tab: 'dns', title: () => tr('域名解析策略'), keywords: 'nameserver-policy geosite 分流' },
   { id: 'dns-respect-rules', tab: 'dns', title: () => tr('遵循分流规则'), keywords: 'respect-rules' },
   { id: 'dns-direct-follow', tab: 'dns', title: () => tr('直连遵循解析策略'), keywords: 'direct-nameserver-follow-policy' },
@@ -361,6 +385,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     tab: 'dns',
     title: () => tr('Fake-IP 地址段'),
     keywords: 'fake-ip-range',
+    requires: { setting: 'dns-mode', hint: () => tr('请先将域名映射模式切换为 Fake-IP') },
+  },
+  {
+    id: 'dns-fake-ip-range6',
+    tab: 'dns',
+    title: () => tr('Fake-IP IPv6 地址段'),
+    keywords: 'fake-ip-range6 ipv6 fake-ip range6',
     requires: { setting: 'dns-mode', hint: () => tr('请先将域名映射模式切换为 Fake-IP') },
   },
   {
@@ -383,7 +414,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'dns-cache-algorithm', tab: 'dns', title: () => tr('缓存算法'), keywords: 'cache-algorithm lru arc' },
   { id: 'dns-flush-fakeip', tab: 'dns', title: () => tr('清除 FakeIP 缓存'), keywords: 'flush fakeip cache 缓存' },
   { id: 'dns-flush', tab: 'dns', title: () => tr('清除 DNS 缓存'), keywords: 'flush dns cache 缓存' },
-  { id: 'dns-query', tab: 'dns', title: () => tr('DNS 查询'), keywords: 'lookup resolve nslookup dig 查询' },
+  { id: 'dns-query', tab: 'dns', title: () => tr('DNS 查询'), keywords: 'lookup resolve nslookup dig compare direct proxy 查询 对照 直连' },
   // 内核
   { id: 'kernel-engine', tab: 'kernel', title: () => tr('内核引擎'), description: () => tr('查看当前发行版内核与运行状态'), keywords: 'engine kernel mihomo rust extension 引擎 内核 状态 扩展' },
   { id: 'kernel-channel', tab: 'kernel', title: () => tr('更新渠道'), keywords: 'channel stable preview alpha 预览', when: mihomoKernelManageable },

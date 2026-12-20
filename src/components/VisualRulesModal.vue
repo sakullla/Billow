@@ -190,20 +190,32 @@ function valuePlaceholder(type: VisualRuleType): string {
       return 'example.com'
     case 'DOMAIN-KEYWORD':
       return 'google'
+    case 'DOMAIN-REGEX':
+      return '^.*\\.example\\.com$'
+    case 'DOMAIN-WILDCARD':
+      return '*.example.com'
     case 'IP-CIDR':
       return '192.168.0.0/16'
     case 'IP-CIDR6':
       return '2001:db8::/32'
+    case 'SRC-IP-CIDR':
+      return '192.168.1.0/24'
     case 'GEOIP':
       return 'CN'
     case 'GEOSITE':
       return 'cn / google / openai'
+    case 'IP-ASN':
+      return '13335'
     case 'RULE-SET':
       return 'reject / proxy'
     case 'PROCESS-NAME':
       return 'curl / Chrome.exe'
+    case 'PROCESS-PATH':
+      return '/usr/bin/curl'
     case 'DST-PORT':
       return '443 / 8000-9000'
+    case 'NETWORK':
+      return 'tcp / udp'
   }
 }
 

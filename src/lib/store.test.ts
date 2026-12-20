@@ -2482,4 +2482,114 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     expect(entryById('traffic-insights')?.requires?.setting).toBe('traffic-history')
     expect(entryById('home-today-usage')?.requires?.setting).toBe('traffic-history')
   })
+
+  it('exposes cross-page launch signals and T7 demo/store parity actions (R1–R8)', async () => {
+    const { store } = setupLiveDemo()
+    await store.start()
+    await flushPromises()
+
+    // Cross-page launch signals
+    store.openProfilesAction('visual-rules', 'p1')
+    expect(store.page.value).toBe('profiles')
+    expect(store.profilesActionRequest.value).toMatchObject({ action: 'visual-rules', profileId: 'p1' })
+    store.clearProfilesAction()
+    expect(store.profilesActionRequest.value).toBeNull()
+
+    store.openRulesMatcher({ target: 'example.cn', resolveDns: true })
+    expect(store.page.value).toBe('rules')
+    expect(store.rulesMatcherRequest.value).toMatchObject({ target: 'example.cn', resolveDns: true })
+    store.clearRulesMatcher()
+    expect(store.rulesMatcherRequest.value).toBeNull()
+
+    store.openBandwidthTest({ node: '香港 01' })
+    expect(store.bandwidthTestRequest.value).toMatchObject({ node: '香港 01', label: '香港 01' })
+    store.closeBandwidthTest()
+    expect(store.bandwidthTestRequest.value).toBeNull()
+
+    // Duplicate, export YAML, manual checkpoint, full pipeline preview, composite profile
+    const beforeCount = store.snapshot.value.profiles.length
+    const dupTask = store.duplicateProfile('p1')
+    await vi.advanceTimersByTimeAsync(100)
+    await dupTask
+    expect(store.snapshot.value.profiles.length).toBe(beforeCount + 1)
+
+    const exportedPath = await store.exportProfileYaml('p1')
+    expect(exportedPath).toContain('billow-profile-')
+
+    const checkpoint = await store.createManualSnapshot('workspace', null, '修改规则前')
+    expect(checkpoint.trigger).toBe('manual_checkpoint')
+    expect(checkpoint.summary).toBe('修改规则前')
+
+    const previewTask = store.previewFullOverridePipeline('p1', '+rules:\n  - DOMAIN,a.com,DIRECT')
+    await vi.advanceTimersByTimeAsync(150)
+    const preview = await previewTask
+    expect(preview.stages.map((s) => s.stage)).toEqual([
+      'raw',
+      'global_overrides',
+      'profile_overrides',
+      'inline_override',
+      'visual_rules',
+    ])
+
+    const compTask = store.saveCompositeProfile({
+      name: '组合主力',
+      config: {
+        member_ids: ['p1', 'p2'],
+        include_custom_nodes: false,
+        include_keywords: [],
+        exclude_keywords: [],
+        dedup: 'prefix_source',
+        auto_resync: true,
+      },
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    await compTask
+    const comp = store.snapshot.value.profiles.find((p) => p.kind === 'composite')
+    expect(comp?.name).toBe('组合主力')
+
+    // Desktop process enumeration & split routing
+    const procs = await store.listDesktopProcesses()
+    expect(procs.supported).toBe(true)
+    expect(procs.processes.some((p) => p.protected)).toBe(true)
+    const splitTask = store.setDesktopAppSplit({ enabled: true, mode: 'exclude', processes: ['firefox', 'Billow'] })
+    await vi.advanceTimersByTimeAsync(150)
+    await splitTask
+    expect(store.snapshot.value.settings.desktop_app_split).toEqual({
+      enabled: true,
+      mode: 'exclude',
+      processes: ['firefox'],
+    })
+
+    // Node detail, DNS compare, concurrent service probe group & bounded bandwidth test
+    const detail = await store.nodeDetail('香港 01')
+    expect(detail.name).toBe('香港 01')
+    expect(detail.has_sensitive_fields).toBe(true)
+
+    await connectDemo(store)
+    const compareTask = store.dnsCompareQuery('example.com', 'A')
+    await vi.advanceTimersByTimeAsync(120)
+    const compare = await compareTask
+    expect(compare.direct.answers.length).toBeGreaterThan(0)
+    expect(compare.proxy.answers.length).toBeGreaterThan(0)
+
+    const enableProbe = store.saveSettings({ node_probe: true })
+    await vi.advanceTimersByTimeAsync(350)
+    await enableProbe
+
+    const groupProbeTask = store.serviceProbeGroup(['香港 01', '日本 01'], ['chatgpt', 'netflix'], store.nextProbeRunId())
+    await vi.advanceTimersByTimeAsync(500)
+    const groupProbe = await groupProbeTask
+    expect(groupProbe.map((item) => item.node)).toEqual(['香港 01', '日本 01'])
+
+    const seenProgress: number[] = []
+    const bwRunId = store.nextBandwidthRunId()
+    const offBw = store.onBandwidthTestProgress((ev) => seenProgress.push(ev.bytes_received), bwRunId)
+    const bwTask = store.bandwidthTest({ sourceId: 'cloudflare', runId: bwRunId })
+    await vi.advanceTimersByTimeAsync(500)
+    const bwResult = await bwTask
+    offBw()
+    expect(bwResult.bytes_received).toBeGreaterThan(0)
+    expect(bwResult.avg_bps).toBeGreaterThan(0)
+    expect(seenProgress.length).toBeGreaterThan(0)
+  })
 })

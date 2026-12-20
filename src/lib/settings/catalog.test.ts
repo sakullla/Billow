@@ -22,14 +22,15 @@ const CONTEXTS: Record<string, PlatformContext> = {
 
 const DESKTOP_TAKEOVER_ONLY = [
   'system-proxy', 'proxy-guard', 'proxy-mode', 'pac-script', 'proxy-host', 'proxy-bypass',
-  'tun', 'tun-stack', 'tun-auto-route', 'tun-strict-route', 'tun-auto-detect', 'tun-dns-hijack',
-  'tun-mtu', 'tun-device', 'tun-route-exclude', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth',
+  'tun', 'tun-stack', 'tun-auto-route', 'tun-strict-route', 'tun-auto-detect',
+  'tun-device', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth',
 ]
-const DESKTOP_ONLY = ['shortcuts', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode']
+const APPLE_TUNNEL_SHARED = ['tun-dns-hijack', 'tun-mtu', 'tun-route-exclude']
+const DESKTOP_ONLY = ['shortcuts', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode', 'desktop-app-split']
 
-/** Rows hidden per platform before the re-IA; moving rows between pages must not change this. */
-const HIDDEN_BEFORE_REIA: Record<string, string[]> = {
-  android: [...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY],
+/** Rows hidden per platform: Android hides all TUN/desktop rows, while iOS and macOS Packet Tunnel expose Apple tunnel tuning (R6). */
+const HIDDEN_BY_PLATFORM: Record<string, string[]> = {
+  android: [...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY, ...APPLE_TUNNEL_SHARED],
   ios: ['kernel-channel', 'kernel-update', ...DESKTOP_ONLY, ...DESKTOP_TAKEOVER_ONLY],
   macPacketTunnel: [...DESKTOP_TAKEOVER_ONLY, 'process-mode'],
   mac: ['kill-switch-vpn', 'kernel-gc', 'uwp', 'win-service', 'tun-linux-auth'],
@@ -53,7 +54,7 @@ describe('settings catalog (7-category consolidation)', () => {
       'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
     ])
     expect(SETTINGS_PANES).toHaveLength(11)
-    expect(SETTINGS_INDEX).toHaveLength(94)
+    expect(SETTINGS_INDEX).toHaveLength(98)
     const desktop = groupedCategories(CONTEXTS.mac!)
     expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
       ['connection', ['proxy', 'network', 'nodes']],
@@ -84,7 +85,7 @@ describe('settings catalog (7-category consolidation)', () => {
     }
     for (const [name, ctx] of Object.entries(CONTEXTS)) {
       const hidden = SETTINGS_INDEX.filter((entry) => !reachable(entry.id, ctx)).map((entry) => entry.id).sort()
-      expect(hidden, name).toEqual([...HIDDEN_BEFORE_REIA[name]!].sort())
+      expect(hidden, name).toEqual([...HIDDEN_BY_PLATFORM[name]!].sort())
     }
   })
 
@@ -126,5 +127,17 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(ids('外观')).toEqual(expect.arrayContaining(['theme', 'palette']))
     expect(ids('嗅探')).toEqual(expect.arrayContaining(['sniffer', 'sniffer-options']))
     expect(ids('VPN 断开', CONTEXTS.android)).toEqual(['kill-switch-vpn'])
+    // R6: Apple Packet Tunnel exposes route-exclude, MTU, and dns-hijack on iOS and macOS Packet Tunnel.
+    expect(ids('route-exclude-address', CONTEXTS.ios)).toEqual(['tun-route-exclude'])
+    expect(ids('mtu', CONTEXTS.ios)).toContain('tun-mtu')
+    expect(ids('dns-hijack', CONTEXTS.macPacketTunnel)).toEqual(['tun-dns-hijack'])
+    expect(ids('分应用', CONTEXTS.mac)).toEqual(['desktop-app-split'])
+    expect(ids('分应用', CONTEXTS.macPacketTunnel)).toEqual(['desktop-app-split'])
+    expect(ids('分应用', CONTEXTS.ios)).toEqual([])
+    expect(ids('分应用', CONTEXTS.android)).toEqual([])
+    // R7: DNS advanced entries are searchable across platforms.
+    expect(ids('fallback-filter', CONTEXTS.mac)).toEqual(['dns-fallback-filter'])
+    expect(ids('fake-ip-range6', CONTEXTS.mac)).toEqual(['dns-fake-ip-range6'])
+    expect(ids('proxy-server-nameserver-policy', CONTEXTS.mac)).toEqual(['dns-proxy-nameserver-policy'])
   })
 })

@@ -1,15 +1,23 @@
 import type { GeoBatch, GeoKey, GeoUpdate } from './geo'
 import {
+  normalizeBackupDiffSummary,
+  normalizeBandwidthTestProgress,
+  normalizeBandwidthTestResult,
   normalizeConfigOverview,
   normalizeCustomNodeDelayResult,
   normalizeCustomNodeShare,
   normalizeCustomNodesImportResult,
+  normalizeDesktopProcessList,
+  normalizeDnsCompareResult,
   normalizeDnsQueryResult,
   normalizeEngines,
   normalizeExitIp,
+  normalizeFullOverridePreview,
   normalizeKernel,
   normalizeIosEngines,
   normalizeLinuxTunStatus,
+  normalizeNodeDetailView,
+  normalizeNodeServiceProbeResults,
   normalizeOverridePreview,
   normalizePalette,
   normalizeParseNodesResult,
@@ -33,14 +41,23 @@ import {
   normalizeWinServiceStatus,
   HOTKEY_ACTIONS,
   type AppInfo,
+  type BackupCategory,
+  type BackupDiffSummary,
+  type BandwidthTestOptions,
+  type BandwidthTestProgress,
+  type BandwidthTestResult,
   type ConfigOverview,
   type CustomNodeDelayResult,
   type CustomNodeShare,
   type CustomNodesImportResult,
+  type DesktopAppSplit,
+  type DesktopProcessList,
   type DialerTarget,
+  type DnsCompareResult,
   type DnsQueryResult,
   type DnsQueryType,
   type EnginesState,
+  type FullOverridePreview,
   type IosEngineState,
   type IosPrepareResult,
   type IosVpnStatus,
@@ -50,9 +67,13 @@ import {
   type HotkeySettings,
   type LandingRule,
   type LinuxTunStatus,
+  type NodeDetailView,
+  type NodeServiceProbeResult,
   type OverridePreview,
   type PalettePreference,
   type ParseNodesResult,
+  type ProfileKind,
+  type ProfileNameConflictPolicy,
   type KernelChannel,
   type KernelEngine,
   type KernelSettings,
@@ -70,6 +91,7 @@ import {
   type RulesResult,
   type RuntimeLogLevel,
   type RuntimeLogLevelResult,
+  type SaveCompositeProfileInput,
   type SaveCustomNodeInput,
   type SaveOverrideItemInput,
   type ShellState,
@@ -186,6 +208,14 @@ export interface Backend {
   refresh(id: string): Promise<Snapshot>
   refreshAll(): Promise<Snapshot>
   remove(id: string): Promise<Snapshot>
+  /** Deep-copy a profile into an independent editable local copy without switching active state (R3). */
+  duplicateProfile(id: string): Promise<Snapshot>
+  /** Export a profile's YAML content to Downloads/Documents and return its saved path (R3). */
+  exportProfileYaml(id: string): Promise<string>
+  /** Create or update a local multi-subscription composite profile (R8). */
+  compositeProfileSave(input: SaveCompositeProfileInput): Promise<Snapshot>
+  /** Resynthesize a composite profile from its current member profiles (R8). */
+  resyncCompositeProfile(id: string): Promise<Snapshot>
   rename(id: string, name: string): Promise<Snapshot>
   setSource(id: string, url: string): Promise<Snapshot>
   setUserAgent(id: string, userAgent: string): Promise<Snapshot>
@@ -203,6 +233,8 @@ export interface Backend {
   saveOverride(id: string, text: string): Promise<Snapshot>
   /** Apply an unsaved 覆写 to the profile: merged YAML plus script `console` output. Rejects with the reason. */
   previewOverride(id: string, text: string): Promise<OverridePreview>
+  /** Read-only full override pipeline preview (raw -> global -> profile -> inline -> visual rules) (R4). */
+  previewFullOverridePipeline(id: string, inlineDraft?: string | null): Promise<FullOverridePreview>
   /** Persist profile display ordering (R7). */
   reorderProfiles(ids: string[]): Promise<Snapshot>
   /** Persist custom-node display ordering (R7). */
@@ -234,6 +266,8 @@ export interface Backend {
 
   /** List bounded local configuration snapshots (optionally filtered by profile id) (R3). */
   listSnapshots(profileId?: string | null): Promise<SnapshotMeta[]>
+  /** Create an explicit manual checkpoint snapshot with optional note (R3). */
+  createManualSnapshot(scope: string, profileId?: string | null, note?: string | null): Promise<SnapshotMeta>
   /** Read snapshot text vs current text for diff comparison (R3). */
   snapshotDiff(id: string): Promise<SnapshotDiffView>
   /** Reversibly roll back to a snapshot (captures a ManualRollback snapshot first) (R3). */
@@ -287,6 +321,12 @@ export interface Backend {
   include(pkg: string): Promise<Snapshot>
   /** Replace one access-control mode's app list and make that mode current. */
   setAppRules(mode: AppMode, packages: string[]): Promise<Snapshot>
+  /** Enumerate running desktop processes for per-app split routing (R6). */
+  listDesktopProcesses(): Promise<DesktopProcessList>
+  /** Save and apply desktop per-app / per-process split routing rules (R6). */
+  setDesktopAppSplit(split: DesktopAppSplit): Promise<Snapshot>
+  /** Read-only parameter details and share URI for any subscription, provider, or custom node (R2). */
+  nodeDetail(name: string): Promise<NodeDetailView>
 
   selectNode(group: string, node: string): Promise<Snapshot>
   /** Release a fixed `url-test` / `fallback` group back to its own strategy (R28). */
@@ -304,8 +344,12 @@ export interface Backend {
   closeConnection(id: string | null): Promise<Snapshot>
   /** Close every active connection (`null`) or exactly these ids; failures land in `notice` (R30). */
   closeConnections(ids: string[] | null): Promise<Snapshot>
+  /** Export filtered active/closed connections CSV or JSON to a native file (or null in browser demo) (R1). */
+  exportConnections(filename: string, content: string): Promise<string | null>
   /** Resolve `name` through the kernel's live DNS config (R31); failures come back in `error`. */
   dnsQuery(name: string, qtype: DnsQueryType): Promise<DnsQueryResult>
+  /** Side-by-side direct (proxy-bypassing) vs proxy/kernel DNS comparison query (R7). */
+  dnsCompareQuery(name: string, qtype: DnsQueryType, directServer?: string | null): Promise<DnsCompareResult>
   /** Query the exit IP through the local mixed port (R40); rejects with the reason. */
   exitIp(signal?: AbortSignal): Promise<ExitIpInfo>
   /** Turn the optional automatic exit IP query on or off (R40); off by default. */
@@ -325,10 +369,18 @@ export interface Backend {
    * caller looping node by node. Rejects when disconnected or busy.
    */
   serviceProbe(node?: string | null, services?: string[] | null, runId?: number | null): Promise<ServiceProbeResult[]>
+  /** Concurrent multi-node service availability check using up to 3 `BILLOW-PROBE*` slots (R8). */
+  serviceProbeGroup(nodes: string[], services?: string[] | null, runId?: number | null): Promise<NodeServiceProbeResult[]>
   /** Stop the running service or leak check; false when nothing was running. */
   cancelServiceProbe(): Promise<boolean>
   /** Progressive `service-probe-item` stream emitted as each service check completes. */
   onServiceProbeItem?(handler: (event: ServiceProbeItemEvent) => void): Promise<() => void>
+  /** On-demand bounded download bandwidth test through current exit or a specific node (R8). */
+  bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult>
+  /** Cancel any in-flight on-demand bandwidth test; returns true when active test was signalled (R8). */
+  cancelBandwidthTest(): Promise<boolean>
+  /** Progressive `bandwidth-test-progress` stream emitted during an active bandwidth test (R8). */
+  onBandwidthTestProgress?(handler: (event: BandwidthTestProgress) => void): Promise<() => void>
   /**
    * DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform. Candidates
    * matter only under the desktop system proxy; `null` means no WebView WebRTC
@@ -401,8 +453,15 @@ export interface Backend {
   exportBackup(passphrase?: string | null): Promise<string>
   /** Inspect a local backup text without restoring; reads outer metadata without passphrase (R9). */
   inspectBackupText(text: string, passphrase?: string | null): Promise<RemoteBackupDetail>
-  /** Replace the whole state from backup text; rejects with the reason (R38, R9). */
-  restoreBackup(text: string, passphrase?: string | null): Promise<Snapshot>
+  /** Compute sanitized category-level diff between local state and a local backup file (R7). */
+  diffBackupText(text: string, passphrase?: string | null): Promise<BackupDiffSummary>
+  /** Replace all state or selected categories from backup text; captures a local snapshot first (R38, R7, R9). */
+  restoreBackup(
+    text: string,
+    passphrase?: string | null,
+    categories?: BackupCategory[] | null,
+    profileConflict?: ProfileNameConflictPolicy | null,
+  ): Promise<Snapshot>
   webdavSettings(): Promise<WebdavSettings>
   setWebdav(url: string, username: string, password: string): Promise<WebdavSettings>
   /** Forget the WebDAV account on this device; cloud files stay. */
@@ -412,9 +471,16 @@ export interface Backend {
   /** Upload the current state by hand (optionally encrypted); returns the remote file name (R45, R9). */
   uploadBackup(passphrase?: string | null): Promise<string>
   listRemoteBackups(): Promise<RemoteBackup[]>
-  restoreRemoteBackup(name: string, passphrase?: string | null): Promise<Snapshot>
+  restoreRemoteBackup(
+    name: string,
+    passphrase?: string | null,
+    categories?: BackupCategory[] | null,
+    profileConflict?: ProfileNameConflictPolicy | null,
+  ): Promise<Snapshot>
   /** Read what a cloud backup holds without restoring it; decrypts when passphrase is supplied (R9). */
   inspectRemoteBackup(name: string, passphrase?: string | null): Promise<RemoteBackupDetail>
+  /** Download and compute sanitized category-level diff against a remote WebDAV backup (R7). */
+  diffRemoteBackup(name: string, passphrase?: string | null): Promise<BackupDiffSummary>
   /** Delete one cloud backup; only a user action calls this (R45). */
   deleteRemoteBackup(name: string): Promise<void>
   /** Delete every Billow backup in the cloud folder; resolves to how many went. */
@@ -506,12 +572,21 @@ export function normalizeRemoteBackupDetail(raw: unknown): RemoteBackupDetail {
     size: count(value.size),
     profiles: profiles.map((entry) => {
       const item = entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {}
+      const kind: ProfileKind =
+        item.kind === 'subscription'
+          ? 'subscription'
+          : item.kind === 'composite'
+            ? 'composite'
+            : 'local'
       return {
         name: text(item.name),
-        kind: item.kind === 'subscription' ? 'subscription' : 'local',
+        kind,
         active: Boolean(item.active),
       }
     }),
+    override_count: count(value.override_count),
+    visual_rule_count: count(value.visual_rule_count),
+    custom_node_count: count(value.custom_node_count),
   }
 }
 
@@ -659,14 +734,14 @@ function createTauriBackend(): Backend {
       const raw = await call<{ selected?: unknown }>('ios_vpn_select', { engine })
       return raw?.selected === 'rust' ? 'rust' : 'mihomo'
     },
-    iosConnect: (engine, version) => call<void>('ios_vpn_connect', { engine, version }),
+    iosConnect: (engine, version) => call<void>('ios_vpn_connect_with_tuning', { engine, version }),
     iosDisconnect: () => call<void>('ios_vpn_disconnect'),
     iosStatus: async (engine) => {
       const raw = await call<unknown>('ios_vpn_status', { engine })
       if (!raw || typeof raw !== 'object') return null
       return raw as IosVpnStatus
     },
-    iosReload: (engine) => call<void>('ios_vpn_reload', { engine }),
+    iosReload: (engine) => call<void>('ios_vpn_reload_with_tuning', { engine }),
     iosPrune: (keeping) => call<void>('ios_vpn_prune', { keeping }),
 
     async state(connectionDetails, previousCatalog) {
@@ -686,6 +761,10 @@ function createTauriBackend(): Backend {
     refresh: (id) => snap('refresh_profile', { id }),
     refreshAll: () => snap('refresh_all_profiles'),
     remove: (id) => snap('delete_profile', { id }),
+    duplicateProfile: (id) => snap('duplicate_profile', { id }),
+    exportProfileYaml: (id) => call<string>('export_profile_yaml', { id }),
+    compositeProfileSave: (input) => snap('composite_profile_save', { input }),
+    resyncCompositeProfile: (id) => snap('resync_composite_profile', { id }),
     rename: (id, name) => snap('rename_profile', { id, name }),
     setSource: (id, url) => snap('set_profile_source', { id, url }),
     setUserAgent: (id, userAgent) => snap('set_profile_user_agent', { id, userAgent }),
@@ -699,6 +778,13 @@ function createTauriBackend(): Backend {
     saveOverride: (id, text) => snap('save_profile_override', { id, text }),
     previewOverride: async (id, text) =>
       normalizeOverridePreview(await call<unknown>('preview_profile_override', { id, text })),
+    previewFullOverridePipeline: async (id, inlineDraft) =>
+      normalizeFullOverridePreview(
+        await call<unknown>('preview_full_override_pipeline', {
+          id,
+          inlineDraft: inlineDraft ?? null,
+        }),
+      ),
     reorderProfiles: (ids) => snap('reorder_profiles', { ids }),
     reorderCustomNodes: (ids) => snap('reorder_custom_nodes', { ids }),
 
@@ -731,6 +817,16 @@ function createTauriBackend(): Backend {
       return Array.isArray(raw)
         ? raw.map(normalizeSnapshotMeta).filter((item): item is SnapshotMeta => item !== null)
         : []
+    },
+    createManualSnapshot: async (scope, profileId, note) => {
+      const raw = await call<unknown>('create_manual_snapshot', {
+        scope,
+        profileId: profileId ?? null,
+        note: note ?? null,
+      })
+      const meta = normalizeSnapshotMeta(raw)
+      if (!meta) throw new Error('创建检查点失败')
+      return meta
     },
     snapshotDiff: async (id) =>
       normalizeSnapshotDiffView(await call<unknown>('snapshot_diff', { id })),
@@ -792,6 +888,11 @@ function createTauriBackend(): Backend {
     exclude: (packageName) => snap('exclude_package', { packageName }),
     include: (packageName) => snap('include_package', { packageName }),
     setAppRules: (mode, packages) => snap('set_app_rules', { mode, packages }),
+    listDesktopProcesses: async () =>
+      normalizeDesktopProcessList(await call<unknown>('list_desktop_processes')),
+    setDesktopAppSplit: (split) => snap('set_desktop_app_split', { split }),
+    nodeDetail: async (name) =>
+      normalizeNodeDetailView(await call<unknown>('node_detail', { name })),
 
     selectNode: (group, node) => snap('select_profile_node', { group, node }),
     unfixGroup: (group) => snap('unfix_profile_group', { group }),
@@ -807,7 +908,17 @@ function createTauriBackend(): Backend {
 
     closeConnection: (id) => snap('close_connection', { id }),
     closeConnections: (ids) => snap('close_connections', { ids }),
+    exportConnections: (filename, content) =>
+      call<string>('export_connections', { filename, content }),
     dnsQuery: async (name, qtype) => normalizeDnsQueryResult(await call<unknown>('dns_query', { name, qtype })),
+    dnsCompareQuery: async (name, qtype, directServer) =>
+      normalizeDnsCompareResult(
+        await call<unknown>('dns_compare_query', {
+          name,
+          qtype,
+          directServer: directServer ?? null,
+        }),
+      ),
     exitIp: async (signal) => {
       signal?.throwIfAborted()
       const runId = signal ? ++nextExitRunId : undefined
@@ -839,11 +950,38 @@ function createTauriBackend(): Backend {
           ...(runId != null ? { runId } : {}),
         }),
       ),
+    serviceProbeGroup: async (nodes, services, runId) =>
+      normalizeNodeServiceProbeResults(
+        await call<unknown>('service_probe_group', {
+          nodes,
+          services: services ?? null,
+          ...(runId != null ? { runId } : {}),
+        }),
+      ),
     cancelServiceProbe: async () => Boolean(await call<unknown>('cancel_service_probe')),
     async onServiceProbeItem(handler) {
       const { listen } = await import('@tauri-apps/api/event')
       return listen<unknown>('service-probe-item', (event) => {
         const parsed = normalizeServiceProbeItemEvent(event.payload)
+        if (parsed) handler(parsed)
+      })
+    },
+    bandwidthTest: async (options) =>
+      normalizeBandwidthTestResult(
+        await call<unknown>('bandwidth_test', {
+          node: options?.node ?? null,
+          sourceId: options?.sourceId ?? null,
+          customUrl: options?.customUrl ?? null,
+          maxDurationMs: options?.maxDurationMs ?? null,
+          maxBytes: options?.maxBytes ?? null,
+          ...(options?.runId != null ? { runId: options.runId } : {}),
+        }),
+      ),
+    cancelBandwidthTest: async () => Boolean(await call<unknown>('cancel_bandwidth_test')),
+    async onBandwidthTestProgress(handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>('bandwidth-test-progress', (event) => {
+        const parsed = normalizeBandwidthTestProgress(event.payload)
         if (parsed) handler(parsed)
       })
     },
@@ -891,6 +1029,9 @@ function createTauriBackend(): Backend {
             target: input.target,
             dst_port: input.dst_port ?? null,
             process: input.process ?? null,
+            src_ip: input.src_ip ?? null,
+            network: input.network ?? null,
+            resolve_dns: Boolean(input.resolve_dns),
           },
         }),
       ),
@@ -930,8 +1071,17 @@ function createTauriBackend(): Backend {
       normalizeRemoteBackupDetail(
         await call<unknown>('inspect_backup_text', { text, passphrase: passphrase || null }),
       ),
-    restoreBackup: (text, passphrase) =>
-      snap('restore_backup_text', { text, passphrase: passphrase || null }),
+    diffBackupText: async (text, passphrase) =>
+      normalizeBackupDiffSummary(
+        await call<unknown>('diff_backup_text', { text, passphrase: passphrase || null }),
+      ),
+    restoreBackup: (text, passphrase, categories, profileConflict) =>
+      snap('restore_backup_text', {
+        text,
+        passphrase: passphrase || null,
+        categories: categories ?? null,
+        profileConflict: profileConflict ?? null,
+      }),
     webdavSettings: async () => normalizeWebdav(await call<unknown>('webdav_settings')),
     setWebdav: async (url, username, password) =>
       normalizeWebdav(await call<unknown>('set_webdav_settings', { url, username, password })),
@@ -949,11 +1099,20 @@ function createTauriBackend(): Backend {
       const raw = await call<unknown>('list_remote_backups')
       return Array.isArray(raw) ? raw.map(normalizeRemoteBackup) : []
     },
-    restoreRemoteBackup: (name, passphrase) =>
-      snap('restore_remote_backup', { name, passphrase: passphrase || null }),
+    restoreRemoteBackup: (name, passphrase, categories, profileConflict) =>
+      snap('restore_remote_backup', {
+        name,
+        passphrase: passphrase || null,
+        categories: categories ?? null,
+        profileConflict: profileConflict ?? null,
+      }),
     inspectRemoteBackup: async (name, passphrase) =>
       normalizeRemoteBackupDetail(
         await call<unknown>('inspect_remote_backup', { name, passphrase: passphrase || null }),
+      ),
+    diffRemoteBackup: async (name, passphrase) =>
+      normalizeBackupDiffSummary(
+        await call<unknown>('diff_remote_backup', { name, passphrase: passphrase || null }),
       ),
     deleteRemoteBackup: async (name) => {
       await call<unknown>('delete_remote_backup', { name })

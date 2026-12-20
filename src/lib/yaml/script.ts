@@ -8,9 +8,261 @@ import { locale, tr } from '../i18n'
 
 export type OverrideLanguage = 'yaml' | 'javascript'
 
-/** Same rule as the backend: a top-level `main` definition makes the text a script. */
+/**
+ * Mirrors `src-tauri/src/override_engine.rs::kind_of`:
+ * Recognises top-level or indented `main` / `export` / CommonJS export
+ * definitions (after UTF-8 BOM or comments), while strictly ignoring text
+ * inside YAML block scalars (`|` / `>`) so YAML documents embedding scripts
+ * remain `'yaml'`.
+ */
+function leadingIndent(line: string): number {
+  let count = 0
+  while (count < line.length && (line[count] === ' ' || line[count] === '\t')) count += 1
+  return count
+}
+
+function isYamlBlockHeader(rest: string): boolean {
+  if (!rest) return false
+  const first = rest[0]
+  if (first !== '|' && first !== '>') return false
+  let seenChomp = false
+  let seenDigit = false
+  for (let i = 1; i < rest.length; i += 1) {
+    const ch = rest[i]!
+    if ((ch === '-' || ch === '+') && !seenChomp) {
+      seenChomp = true
+    } else if (ch >= '1' && ch <= '9' && !seenDigit) {
+      seenDigit = true
+    } else if (ch === ' ' || ch === '\t') {
+      const tail = rest.slice(i).trimStart()
+      return tail === '' || tail.startsWith('#')
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+function opensYamlBlockScalar(trimmed: string): boolean {
+  if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//') || trimmed.startsWith('/*')) {
+    return false
+  }
+  if (trimmed.startsWith('-')) {
+    const afterDash = trimmed.slice(1)
+    if (!afterDash || afterDash[0] === ' ' || afterDash[0] === '\t') {
+      if (isYamlBlockHeader(afterDash.trimStart())) return true
+    }
+  }
+  let quote: string | null = null
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"') {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+    } else if (ch === ':') {
+      const next = trimmed[i + 1]
+      if (next === undefined || next === ' ' || next === '\t') {
+        if (isYamlBlockHeader(trimmed.slice(i + 1).trimStart())) return true
+      }
+    }
+  }
+  return false
+}
+
+function stripJsCommentsOnLine(line: string, state: { inBlockComment: boolean }): string {
+  let out = ''
+  let quote: string | null = null
+  for (let i = 0; i < line.length; i += 1) {
+    if (state.inBlockComment) {
+      if (line[i] === '*' && line[i + 1] === '/') {
+        state.inBlockComment = false
+        i += 1
+        out += ' '
+      }
+      continue
+    }
+    const ch = line[i]!
+    if (quote !== null) {
+      out += ch
+      if (ch === '\\' && i + 1 < line.length) {
+        out += line[i + 1]!
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === '/' && line[i + 1] === '/') break
+    if (ch === '/' && line[i + 1] === '*') {
+      state.inBlockComment = true
+      i += 1
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') quote = ch
+    out += ch
+  }
+  return out
+}
+
+function stripKeyword(text: string, kw: string): string | null {
+  if (!text.startsWith(kw)) return null
+  const rest = text.slice(kw.length)
+  if (!rest || !/^\s/.test(rest)) return null
+  return rest.trimStart()
+}
+
+function isJsIdent(value: string): boolean {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(value)
+}
+
+function parseExportAlias(part: string): [string, string] | null {
+  const tokens = part.trim().split(/\s+/)
+  if (tokens.length === 3 && tokens[1] === 'as' && isJsIdent(tokens[0]!) && isJsIdent(tokens[2]!)) {
+    return [tokens[0]!, tokens[2]!]
+  }
+  return null
+}
+
+function stripExportPrefix(line: string): string | null {
+  if (!line.startsWith('export')) return null
+  const rest = line.slice('export'.length)
+  if (rest.startsWith('{') || /^\s/.test(rest)) return rest.trimStart()
+  return null
+}
+
+function isMainDecl(rest: string): boolean {
+  const trimmed = rest.trimStart()
+  if (!trimmed.startsWith('main')) return false
+  const after = trimmed.slice('main'.length).trimStart()
+  return after.startsWith('(') || after.startsWith('=')
+}
+
+function isJsEntryLine(line: string): boolean {
+  let body = line
+  const afterExport = stripExportPrefix(line)
+  if (afterExport !== null) {
+    const afterDefault = stripKeyword(afterExport, 'default')
+    if (afterDefault !== null) {
+      if (afterDefault.startsWith(':')) return false
+      if (
+        afterDefault.startsWith('(') ||
+        afterDefault.startsWith('{') ||
+        afterDefault.startsWith('[') ||
+        stripKeyword(afterDefault, 'function') !== null ||
+        afterDefault.startsWith('function(') ||
+        stripKeyword(afterDefault, 'async') !== null
+      ) {
+        return true
+      }
+      const identMatch = /^[A-Za-z0-9_$]+/.exec(afterDefault)
+      if (identMatch) {
+        const tail = afterDefault.slice(identMatch[0].length).trimStart()
+        return !tail.startsWith(':')
+      }
+      return false
+    }
+    if (afterExport.startsWith('{')) {
+      const close = afterExport.indexOf('}')
+      if (close === -1) return false
+      const inside = afterExport.slice(1, close)
+      const tail = afterExport.slice(close + 1).trimStart()
+      if (tail.startsWith(':')) return false
+      return inside.split(',').some((rawPart) => {
+        const part = rawPart.trim()
+        if (part === 'main') return true
+        const alias = parseExportAlias(part)
+        return alias !== null && (alias[1] === 'default' || alias[1] === 'main')
+      })
+    }
+    body = afterExport
+  }
+
+  const fnRest = stripKeyword(body, 'function')
+  if (fnRest !== null && isMainDecl(fnRest)) return true
+
+  const asyncRest = stripKeyword(body, 'async')
+  if (asyncRest !== null) {
+    const asyncFnRest = stripKeyword(asyncRest, 'function')
+    if (asyncFnRest !== null && isMainDecl(asyncFnRest)) return true
+  }
+
+  for (const decl of ['const', 'let', 'var']) {
+    const declRest = stripKeyword(body, decl)
+    if (declRest !== null && isMainDecl(declRest)) return true
+  }
+
+  if (body.startsWith('module')) {
+    const afterModule = body.slice('module'.length).trimStart()
+    if (afterModule.startsWith('.')) {
+      const afterDot = afterModule.slice(1).trimStart()
+      if (afterDot.startsWith('exports')) {
+        const afterExports = afterDot.slice('exports'.length).trimStart()
+        if (afterExports.startsWith('=') && !afterExports.startsWith('==')) return true
+        if (afterExports.startsWith('.')) {
+          const prop = afterExports.slice(1).trimStart()
+          const afterProp = prop.startsWith('main')
+            ? prop.slice('main'.length).trimStart()
+            : prop.startsWith('default')
+              ? prop.slice('default'.length).trimStart()
+              : null
+          if (afterProp !== null && afterProp.startsWith('=') && !afterProp.startsWith('==')) {
+            return true
+          }
+        }
+      }
+    }
+  }
+
+  if (body.startsWith('exports')) {
+    const afterExports = body.slice('exports'.length).trimStart()
+    if (afterExports.startsWith('.')) {
+      const prop = afterExports.slice(1).trimStart()
+      const afterProp = prop.startsWith('main')
+        ? prop.slice('main'.length).trimStart()
+        : prop.startsWith('default')
+          ? prop.slice('default'.length).trimStart()
+          : null
+      if (afterProp !== null && afterProp.startsWith('=') && !afterProp.startsWith('==')) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
 export function overrideLanguage(text: string): OverrideLanguage {
-  return /^(?:async\s+)?function\s+main\s*\(|^(?:const|let|var)\s+main\s*=/m.test(text) ? 'javascript' : 'yaml'
+  const source = text.startsWith('\uFEFF') ? text.slice(1) : text
+  let yamlBlockIndent: number | null = null
+  const commentState = { inBlockComment: false }
+
+  for (const rawLine of source.split(/\r?\n/)) {
+    const line = rawLine.replace(/[ \t]+$/, '')
+    const indent = leadingIndent(line)
+    const trimmed = line.slice(indent)
+
+    if (yamlBlockIndent !== null) {
+      if (!trimmed || indent > yamlBlockIndent) continue
+      yamlBlockIndent = null
+    }
+
+    if (!commentState.inBlockComment && opensYamlBlockScalar(trimmed)) {
+      yamlBlockIndent = indent
+      continue
+    }
+
+    const cleaned = stripJsCommentsOnLine(trimmed, commentState).trim()
+    if (!cleaned) continue
+    if (isJsEntryLine(cleaned)) return 'javascript'
+  }
+  return 'yaml'
 }
 
 export function scriptTemplate(): string {

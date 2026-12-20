@@ -108,6 +108,8 @@ function triggerLabel(trigger: SnapshotTrigger): string {
       return tr('自动同步拉取前')
     case 'manual_rollback':
       return tr('回滚前备份')
+    case 'manual_checkpoint':
+      return tr('手动检查点')
   }
 }
 
