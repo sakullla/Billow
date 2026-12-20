@@ -42,7 +42,9 @@ provide(STORE, store)
 const DnsQueryDialog = defineAsyncComponent(() => import('./components/DnsQueryDialog.vue'))
 const TrafficStatsDialog = defineAsyncComponent(() => import('./components/TrafficStatsDialog.vue'))
 const NetworkCheckDialog = defineAsyncComponent(() => import('./components/NetworkCheckDialog.vue'))
+const BandwidthTestDialog = defineAsyncComponent(() => import('./components/BandwidthTestDialog.vue'))
 const ExitIpSheet = defineAsyncComponent(() => import('./components/ExitIpSheet.vue'))
+const TroubleshootingPanel = defineAsyncComponent(() => import('./components/TroubleshootingPanel.vue'))
 /** The DNS dialog stays mounted after its first open so it can animate closed and keep its state. */
 const dnsQueryMounted = ref(false)
 watch(
@@ -52,6 +54,26 @@ watch(
   },
   { immediate: true },
 )
+const troubleshootingMounted = ref(false)
+const troubleshootingRef = ref<{ open: () => void } | null>(null)
+watch(
+  () => store.troubleshootingRequest.value,
+  (req) => {
+    if (!req) return
+    troubleshootingMounted.value = true
+    if (troubleshootingRef.value) {
+      troubleshootingRef.value.open()
+      store.clearTroubleshooting()
+    }
+  },
+  { immediate: true },
+)
+watch(troubleshootingRef, (panel) => {
+  if (panel && store.troubleshootingRequest.value) {
+    panel.open()
+    store.clearTroubleshooting()
+  }
+})
 
 const width = ref(props.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1024))
 const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
@@ -315,10 +337,14 @@ function onPaletteNavigate(page: string) {
   store.go(resolvePage(page))
 }
 
-/** Tray menu targets: a page id, or the add-profile dialog. */
+/** Tray menu targets: a page id, troubleshooting panel, or the add-profile dialog. */
 function onTrayNavigate(target: string) {
   if (target === 'add-profile') {
     store.adding.value = true
+    return
+  }
+  if (target === 'troubleshooting') {
+    store.openTroubleshooting()
     return
   }
   store.go(resolvePage(target))
@@ -436,6 +462,46 @@ function onPaletteAction(id: string) {
         store.openNetworkCheck('leak')
       })
       break
+    case 'bandwidth-test':
+      void nextTick(() => {
+        store.openBandwidthTest()
+      })
+      break
+    case 'troubleshooting':
+      void nextTick(() => {
+        store.openTroubleshooting()
+      })
+      break
+    case 'visual-rules':
+      store.openProfilesAction('visual-rules')
+      break
+    case 'override-library':
+      store.openProfilesAction('override-library')
+      break
+    case 'snapshots':
+      store.openProfilesAction('snapshots')
+      break
+    case 'custom-nodes':
+      store.openProfilesAction('custom-nodes')
+      break
+    case 'composite-profile':
+      store.openProfilesAction('composite')
+      break
+    case 'rule-matcher':
+    case 'open-rule-matcher':
+      store.openRulesMatcher()
+      break
+    case 'test-active-group': {
+      const visible = snap.value.node_catalog.filter((group) => !group.hidden)
+      const manual = visible.filter((group) => group.kind === 'manual')
+      const target =
+        snap.value.mode === 'global'
+          ? (visible.find((group) => group.name === 'GLOBAL') ?? manual[0])
+          : (manual.find((group) => Boolean(group.now)) ?? manual[0] ?? visible[0])
+      if (target) void store.testGroup(target.name)
+      else void store.testAll()
+      break
+    }
     case 'query-exit-ip':
       // Opens the in-place sheet over the current page; never jumps to Home (R7).
       void nextTick(() => {
@@ -1171,6 +1237,7 @@ defineExpose({ store })
       :open="store.dnsQueryOpen.value"
       :running="snap.kernel_running"
       :query="store.dnsQuery"
+      :compare="store.dnsCompareQuery"
       :compact="compact"
       @close="store.dnsQueryOpen.value = false"
     />
@@ -1183,6 +1250,16 @@ defineExpose({ store })
     <NetworkCheckDialog
       v-if="store.networkCheck.value"
       @close="store.closeNetworkCheck()"
+    />
+
+    <BandwidthTestDialog
+      v-if="store.bandwidthTestRequest.value"
+      @close="store.closeBandwidthTest()"
+    />
+
+    <TroubleshootingPanel
+      v-if="troubleshootingMounted"
+      ref="troubleshootingRef"
     />
 
     <ExitIpSheet

@@ -31,6 +31,11 @@ function openTrafficStatsTool() {
   store.openTrafficStats()
 }
 
+function openBandwidthTestTool() {
+  if (store.isIos.value) haptic('light')
+  store.openBandwidthTest()
+}
+
 const rulesSummary = computed(() => {
   const mode = snap.value.mode
   if (mode === 'global') return tr('全局模式不分流')
@@ -208,6 +213,22 @@ function openExitIpTool() {
             <div class="srow-main">
               <span class="srow-title">{{ tr('泄漏检测') }}</span>
               <span class="srow-desc">{{ tr('DNS、IPv6 与 WebRTC 是否绕过代理') }}</span>
+            </div>
+            <span v-if="!snap.connected" class="srow-value">{{ tr('连接后可用') }}</span>
+            <Icon name="chevron-right" :size="16" class="srow-chevron" />
+          </button>
+
+          <button
+            type="button"
+            class="srow srow-nav srow-cat"
+            data-tool="bandwidth-test"
+            data-testid="tool-bandwidth-test"
+            @click="openBandwidthTestTool"
+          >
+            <span class="icon-pill cat-icon tone-accent"><Icon name="zap" :size="16" /></span>
+            <div class="srow-main">
+              <span class="srow-title">{{ tr('带宽测速') }}</span>
+              <span class="srow-desc">{{ tr('按需单次下载测速（限时限流，零后台请求）') }}</span>
             </div>
             <span v-if="!snap.connected" class="srow-value">{{ tr('连接后可用') }}</span>
             <Icon name="chevron-right" :size="16" class="srow-chevron" />

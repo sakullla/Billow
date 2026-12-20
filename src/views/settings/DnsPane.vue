@@ -10,13 +10,14 @@ import ListEditorDialog from '../../components/settings/ListEditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import SnifferSection from './SnifferSection.vue'
-import { tr } from '../../lib/i18n'
+import { locale, tr } from '../../lib/i18n'
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
-import { defaultDns, isCidrEntry, type DnsSettings } from '../../lib/types'
+import { defaultDns, defaultFallbackFilter, isCidrEntry, type DnsSettings, type FallbackFilterSettings } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const dns = computed(() => current.value.dns)
@@ -100,20 +101,31 @@ async function saveList(items: string[]) {
   editingList.value = null
 }
 
-// ── Single fields: Fake-IP range and listen address save on blur / Enter / unmount with validation.
+// ── Single fields: Fake-IP range, Fake-IP IPv6 range, and listen address save on blur / Enter / unmount with validation.
 const fakeIpRange = ref(dns.value.fake_ip_range)
+const fakeIpRange6 = ref(dns.value.fake_ip_range6 ?? '')
 const listen = ref(dns.value.listen)
-const focused = ref<'range' | 'listen' | null>(null)
+const focused = ref<'range' | 'range6' | 'listen' | null>(null)
 const rangeError = ref<string | null>(null)
+const range6Error = ref<string | null>(null)
 const listenError = ref<string | null>(null)
 watch(() => dns.value.fake_ip_range, (value) => {
   if (focused.value !== 'range' && !rangeError.value) fakeIpRange.value = value
+})
+watch(() => dns.value.fake_ip_range6, (value) => {
+  if (focused.value !== 'range6' && !range6Error.value) fakeIpRange6.value = value ?? ''
 })
 watch(() => dns.value.listen, (value) => {
   if (focused.value !== 'listen' && !listenError.value) listen.value = value
 })
 const rangeDirty = computed(() => fakeIpRange.value.trim() !== dns.value.fake_ip_range)
+const range6Dirty = computed(() => fakeIpRange6.value.trim() !== (dns.value.fake_ip_range6 ?? ''))
 const listenDirty = computed(() => listen.value.trim() !== dns.value.listen)
+
+function isValidIpv6Cidr(raw: string): boolean {
+  const trimmed = raw.trim()
+  return trimmed.includes(':') && trimmed.includes('/') && isCidrEntry(trimmed)
+}
 
 function isValidListenAddress(raw: string): boolean {
   const colon = raw.lastIndexOf(':')
@@ -147,6 +159,22 @@ function commitRange(unmounting = false) {
   fakeIpRange.value = value
   if (value !== dns.value.fake_ip_range) void saveDns({ fake_ip_range: value })
 }
+function commitRange6(unmounting = false) {
+  focused.value = null
+  const value = fakeIpRange6.value.trim()
+  if (value && !isValidIpv6Cidr(value)) {
+    const msg = bi(
+      'Fake-IP IPv6 地址段格式无效，例如 fdfe:dcba:9876::1/64',
+      'Invalid Fake-IP IPv6 range, e.g. fdfe:dcba:9876::1/64',
+    )
+    range6Error.value = msg
+    if (unmounting) store.toast(msg, 'error')
+    return
+  }
+  range6Error.value = null
+  fakeIpRange6.value = value
+  if (value !== (dns.value.fake_ip_range6 ?? '')) void saveDns({ fake_ip_range6: value })
+}
 function commitListen(unmounting = false) {
   focused.value = null
   const value = listen.value.trim()
@@ -162,6 +190,7 @@ function commitListen(unmounting = false) {
 }
 onBeforeUnmount(() => {
   if (rangeDirty.value) commitRange(true)
+  if (range6Dirty.value) commitRange6(true)
   if (listenDirty.value) commitListen(true)
 })
 
@@ -241,7 +270,7 @@ function parseHostsBatchText(text: string): Record<string, string[]> {
   return out
 }
 
-type KvKind = 'policy' | 'hosts'
+type KvKind = 'policy' | 'proxy_policy' | 'hosts'
 const kvOpen = ref<KvKind | null>(null)
 const kvRows = ref<{ key: string; val: string }[]>([])
 const kvBatch = ref(false)
@@ -251,11 +280,21 @@ const newVal = ref('')
 const valInput = ref<HTMLInputElement | null>(null)
 const kvBatchEl = ref<HTMLTextAreaElement | null>(null)
 const kvError = ref<string | null>(null)
-const kvParse = computed(() => (kvOpen.value === 'policy' ? parsePolicyBatchText : parseHostsBatchText))
-const kvSaved = computed(() => (kvOpen.value === 'policy' ? dns.value.nameserver_policy : dns.value.hosts))
+const kvIsPolicy = computed(() => kvOpen.value === 'policy' || kvOpen.value === 'proxy_policy')
+const kvParse = computed(() => (kvIsPolicy.value ? parsePolicyBatchText : parseHostsBatchText))
+const kvSaved = computed(() => {
+  if (kvOpen.value === 'policy') return dns.value.nameserver_policy
+  if (kvOpen.value === 'proxy_policy') return dns.value.proxy_server_nameserver_policy ?? {}
+  return dns.value.hosts
+})
 
 function openKv(kind: KvKind) {
-  const map = kind === 'policy' ? dns.value.nameserver_policy : dns.value.hosts
+  const map =
+    kind === 'policy'
+      ? dns.value.nameserver_policy
+      : kind === 'proxy_policy'
+        ? (dns.value.proxy_server_nameserver_policy ?? {})
+        : dns.value.hosts
   kvRows.value = mapToRows(map)
   kvBatchText.value = formatMapText(kvRows.value)
   kvBatch.value = false
@@ -359,19 +398,97 @@ async function saveKv() {
   }
   kvError.value = null
   const map = buildKvMap()
-  await saveDns(kind === 'policy' ? { nameserver_policy: map } : { hosts: map })
+  await saveDns(
+    kind === 'policy'
+      ? { nameserver_policy: map }
+      : kind === 'proxy_policy'
+        ? { proxy_server_nameserver_policy: map }
+        : { hosts: map },
+  )
   kvOpen.value = null
 }
 const policyCount = computed(() => Object.keys(dns.value.nameserver_policy).length)
+const proxyPolicyCount = computed(() => Object.keys(dns.value.proxy_server_nameserver_policy ?? {}).length)
 const hostsCount = computed(() => Object.keys(dns.value.hosts).length)
+
+// ── Fallback filter editor (R7)
+const fallbackFilterOpen = ref(false)
+const ffGeoip = ref(true)
+const ffGeoipCode = ref('CN')
+const ffIpCidr = ref('')
+const ffDomain = ref('')
+const ffGeosite = ref('')
+const ffError = ref<string | null>(null)
+
+function parseLines(text: string): string[] {
+  return [...new Set(text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))]
+}
+
+const currentFallbackFilter = computed<FallbackFilterSettings>(() => ({
+  ...defaultFallbackFilter(),
+  ...(dns.value.fallback_filter ?? {}),
+}))
+
+const fallbackFilterSummary = computed(() => {
+  const f = currentFallbackFilter.value
+  const parts: string[] = []
+  if (f.geoip) parts.push(`GeoIP (${f.geoip_code || 'CN'})`)
+  const extra = f.ipcidr.length + f.domain.length + f.geosite.length
+  if (extra > 0) parts.push(tr('{0} 条规则', { 0: extra }))
+  return parts.length ? parts.join(' · ') : tr('不启用')
+})
+
+function openFallbackFilter() {
+  const f = currentFallbackFilter.value
+  ffGeoip.value = f.geoip
+  ffGeoipCode.value = f.geoip_code || 'CN'
+  ffIpCidr.value = f.ipcidr.join('\n')
+  ffDomain.value = f.domain.join('\n')
+  ffGeosite.value = f.geosite.join('\n')
+  ffError.value = null
+  fallbackFilterOpen.value = true
+}
+
+const fallbackFilterDraft = computed<FallbackFilterSettings>(() => ({
+  geoip: ffGeoip.value,
+  geoip_code: ffGeoipCode.value.trim().toUpperCase(),
+  ipcidr: parseLines(ffIpCidr.value),
+  domain: parseLines(ffDomain.value),
+  geosite: parseLines(ffGeosite.value),
+}))
+
+const fallbackFilterDirty = computed(
+  () => JSON.stringify(fallbackFilterDraft.value) !== JSON.stringify(currentFallbackFilter.value),
+)
+
+async function saveFallbackFilter() {
+  const draft = fallbackFilterDraft.value
+  if (draft.geoip && (!draft.geoip_code || !/^[A-Z]{2,8}$/.test(draft.geoip_code))) {
+    ffError.value = bi('GeoIP 国家代码格式无效，例如 CN', 'Invalid GeoIP country code, e.g. CN')
+    return
+  }
+  const badCidr = draft.ipcidr.find((item) => !isCidrEntry(item))
+  if (badCidr) {
+    ffError.value = tr('{0}中的「{1}」不是有效的 IP 或网段，例如 192.168.0.0/16', {
+      0: tr('备用过滤 IP CIDR'),
+      1: badCidr,
+    })
+    return
+  }
+  ffError.value = null
+  await saveDns({ fallback_filter: draft })
+  fallbackFilterOpen.value = false
+}
 
 const dnsDefaults = defaultDns()
 const dnsAdvancedCount = computed(() => {
   const d = dns.value
   let count = 0
   if (JSON.stringify(d.proxy_server_nameserver) !== JSON.stringify(dnsDefaults.proxy_server_nameserver)) count += 1
+  if (proxyPolicyCount.value > 0) count += 1
   if (d.direct_nameserver.length > 0) count += 1
   if (d.fallback.length > 0) count += 1
+  if (JSON.stringify(currentFallbackFilter.value) !== JSON.stringify(dnsDefaults.fallback_filter)) count += 1
   if (policyCount.value > 0) count += 1
   if (d.respect_rules !== dnsDefaults.respect_rules) count += 1
   if (d.direct_nameserver_follow_policy !== dnsDefaults.direct_nameserver_follow_policy) count += 1
@@ -380,6 +497,7 @@ const dnsAdvancedCount = computed(() => {
   if (hostsCount.value > 0) count += 1
   if (d.enhanced_mode === 'fake-ip') {
     if (d.fake_ip_range !== dnsDefaults.fake_ip_range) count += 1
+    if ((d.fake_ip_range6 ?? '').trim() !== '') count += 1
     if (d.fake_ip_filter_mode !== dnsDefaults.fake_ip_filter_mode) count += 1
     if (JSON.stringify(d.fake_ip_filter) !== JSON.stringify(dnsDefaults.fake_ip_filter)) count += 1
   }
@@ -487,6 +605,24 @@ async function resetDns() {
       />
       <SettingsRow
         nav
+        :title="tr('节点域名解析策略')"
+        :description="tr('为特定节点域名指定解析服务器')"
+        :value="proxyPolicyCount ? tr('{0} 条', { 0: proxyPolicyCount }) : tr('未设置')"
+        setting="dns-proxy-nameserver-policy"
+        data-testid="open-dns-proxy-nameserver-policy"
+        @open="openKv('proxy_policy')"
+      />
+      <SettingsRow
+        nav
+        :title="tr('备用 DNS 过滤')"
+        :description="tr('配置 fallback-filter（GeoIP、IP CIDR、域名与 GeoSite）')"
+        :value="fallbackFilterSummary"
+        setting="dns-fallback-filter"
+        data-testid="open-dns-fallback-filter"
+        @open="openFallbackFilter"
+      />
+      <SettingsRow
+        nav
         :title="tr('域名解析策略')"
         :description="tr('按域名或规则集指定上游 DNS，避免国内外分流污染')"
         :value="policyCount ? tr('{0} 条', { 0: policyCount }) : tr('未设置')"
@@ -556,6 +692,43 @@ async function resetDns() {
               data-testid="save-dns-range"
               @mousedown.prevent
               @click="commitRange()"
+            >{{ tr('保存') }}</button>
+          </div>
+        </SettingsRow>
+        <SettingsRow
+          :title="tr('Fake-IP IPv6 地址段')"
+          :description="bi('可选 IPv6 虚拟地址池，留空不启用，例如 fdfe:dcba:9876::1/64', 'Optional IPv6 virtual address pool, leave empty to disable, e.g. fdfe:dcba:9876::1/64')"
+          setting="dns-fake-ip-range6"
+          :stacked="compact"
+        >
+          <template #below>
+            <span v-if="range6Error" id="dns-range6-error" class="field-error small" role="alert" data-testid="dns-range6-error">
+              <Icon name="alert" :size="13" /><span>{{ range6Error }}</span>
+            </span>
+          </template>
+          <div class="inline-field">
+            <input
+              v-model="fakeIpRange6"
+              class="input sm mono srow-input"
+              spellcheck="false"
+              placeholder="fdfe:dcba:9876::1/64"
+              :aria-label="tr('Fake-IP IPv6 地址段')"
+              :aria-invalid="range6Error ? 'true' : undefined"
+              :aria-describedby="range6Error ? 'dns-range6-error' : undefined"
+              data-testid="dns-fake-ip-range6"
+              @focus="focused = 'range6'"
+              @input="range6Error = null"
+              @blur="commitRange6()"
+              @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+            />
+            <button
+              v-if="range6Dirty || range6Error"
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="save-dns-range6"
+              @mousedown.prevent
+              @click="commitRange6()"
             >{{ tr('保存') }}</button>
           </div>
         </SettingsRow>
@@ -665,16 +838,16 @@ async function resetDns() {
 
     <EditorDialog
       :open="Boolean(kvOpen)"
-      :title="kvOpen === 'policy' ? tr('域名解析策略') : tr('自定义 Hosts')"
-      :subtitle="kvOpen === 'policy' ? tr('按域名、通配符或规则集指定专属上游 DNS（nameserver-policy）') : tr('静态域名解析，支持 IP 列表与泛域名')"
+      :title="kvOpen === 'policy' ? tr('域名解析策略') : kvOpen === 'proxy_policy' ? tr('节点域名解析策略') : tr('自定义 Hosts')"
+      :subtitle="kvOpen === 'policy' ? tr('按域名、通配符或规则集指定专属上游 DNS（nameserver-policy）') : kvOpen === 'proxy_policy' ? tr('为特定节点域名指定解析服务器') : tr('静态域名解析，支持 IP 列表与泛域名')"
       wide
       :dirty="kvDirty"
       :saving="busy"
-      :save-testid="kvOpen === 'policy' ? 'save-dns-policy' : 'save-dns-hosts'"
+      :save-testid="kvOpen === 'policy' ? 'save-dns-policy' : kvOpen === 'proxy_policy' ? 'save-dns-proxy-policy' : 'save-dns-hosts'"
       @save="saveKv"
       @close="kvOpen = null"
     >
-      <div class="kv-editor" :data-testid="kvOpen === 'policy' ? 'dns-policy-card' : 'dns-hosts-editor'">
+      <div class="kv-editor" :data-testid="kvOpen === 'policy' ? 'dns-policy-card' : kvOpen === 'proxy_policy' ? 'dns-proxy-policy-card' : 'dns-hosts-editor'">
         <div class="bypass-toolbar">
           <span class="muted small">{{ tr('{0} 条', { 0: Object.keys(kvDraft).length }) }}</span>
           <span class="grow" />
@@ -684,7 +857,7 @@ async function resetDns() {
           <button
             type="button"
             class="btn ghost sm"
-            :data-testid="kvOpen === 'policy' ? 'toggle-policy-batch' : 'toggle-host-batch'"
+            :data-testid="kvIsPolicy ? 'toggle-policy-batch' : 'toggle-host-batch'"
             @click="toggleKvBatch"
           >{{ kvBatch ? tr('列表视图') : tr('批量编辑') }}</button>
         </div>
@@ -693,31 +866,31 @@ async function resetDns() {
             <input
               v-model="newKey"
               class="input sm mono kv-key"
-              :placeholder="kvOpen === 'policy' ? tr('规则，如 geosite:cn 或 +.corp.local') : tr('域名，如 router.local 或 *.dev.test')"
-              :aria-label="kvOpen === 'policy' ? tr('解析策略匹配规则') : tr('Hosts 域名')"
-              :data-testid="kvOpen === 'policy' ? 'policy-pattern-input' : 'host-domain-input'"
+              :placeholder="kvIsPolicy ? tr('规则，如 geosite:cn 或 +.corp.local') : tr('域名，如 router.local 或 *.dev.test')"
+              :aria-label="kvIsPolicy ? tr('解析策略匹配规则') : tr('Hosts 域名')"
+              :data-testid="kvIsPolicy ? 'policy-pattern-input' : 'host-domain-input'"
               @keydown.enter.prevent="onKeyEnter"
             />
             <input
               ref="valInput"
               v-model="newVal"
               class="input sm mono grow"
-              :placeholder="kvOpen === 'policy' ? tr('DNS 服务器，多个用逗号分隔') : tr('IP 或目标域名，多个用逗号分隔')"
-              :aria-label="kvOpen === 'policy' ? tr('解析策略 DNS 服务器') : tr('Hosts 目标地址')"
-              :data-testid="kvOpen === 'policy' ? 'policy-servers-input' : 'host-target-input'"
+              :placeholder="kvIsPolicy ? tr('DNS 服务器，多个用逗号分隔') : tr('IP 或目标域名，多个用逗号分隔')"
+              :aria-label="kvIsPolicy ? tr('解析策略 DNS 服务器') : tr('Hosts 目标地址')"
+              :data-testid="kvIsPolicy ? 'policy-servers-input' : 'host-target-input'"
               @keydown.enter.prevent="addKvRow"
             />
             <button
               type="button"
               class="btn sm"
               :disabled="!newKey.trim() || !newVal.trim()"
-              :data-testid="kvOpen === 'policy' ? 'add-policy-btn' : 'add-host-btn'"
+              :data-testid="kvIsPolicy ? 'add-policy-btn' : 'add-host-btn'"
               @click="addKvRow"
             >
               <Icon name="plus" :size="14" />{{ tr('添加') }}
             </button>
           </div>
-          <div v-if="kvRows.length" class="kv-list" :data-testid="kvOpen === 'policy' ? 'policy-list' : 'hosts-list'">
+          <div v-if="kvRows.length" class="kv-list" :data-testid="kvIsPolicy ? 'policy-list' : 'hosts-list'">
             <div v-for="(row, index) in kvRows" :key="index" class="kv-row">
               <input v-model="row.key" class="input sm mono kv-key" :aria-label="tr('第 {0} 条', { 0: index + 1 })" />
               <input v-model="row.val" class="input sm mono grow" :aria-label="tr('第 {0} 条的值', { 0: index + 1 })" />
@@ -727,12 +900,12 @@ async function resetDns() {
             </div>
           </div>
           <p v-else class="muted small empty-hint">
-            <template v-if="kvOpen === 'policy'">{{ tr('尚未配置专属域名解析策略，支持') }} <code>+.domain.com</code>、<code>geosite:cn</code>、<code>rule-set:name</code> {{ tr('等格式。') }}</template>
+            <template v-if="kvIsPolicy">{{ tr('尚未配置专属域名解析策略，支持') }} <code>+.domain.com</code>、<code>geosite:cn</code>、<code>rule-set:name</code> {{ tr('等格式。') }}</template>
             <template v-else>{{ tr('尚未添加自定义 Hosts 映射。') }}</template>
           </p>
         </template>
         <template v-else>
-          <p v-if="kvOpen === 'policy'" class="muted small">
+          <p v-if="kvIsPolicy" class="muted small">
             {{ tr('每行一条，格式：') }}<code>{{ tr('规则 = DNS1, DNS2') }}</code>{{ tr('（例如') }} <code>geosite:cn,private = https://doh.pub/dns-query, 223.5.5.5</code>）
           </p>
           <p v-else class="muted small">{{ tr('支持') }} <code>{{ tr('域名 = IP1, IP2') }}</code> {{ tr('或标准系统 hosts 格式') }} <code>192.168.1.1 router.local</code></p>
@@ -742,20 +915,97 @@ async function resetDns() {
             class="input list-input mono editor-area"
             rows="10"
             spellcheck="false"
-            :aria-label="kvOpen === 'policy' ? tr('域名解析策略批量编辑') : tr('Hosts 批量编辑')"
+            :aria-label="kvIsPolicy ? tr('域名解析策略批量编辑') : tr('Hosts 批量编辑')"
             :aria-invalid="kvInvalid.length ? 'true' : undefined"
-            :data-testid="kvOpen === 'policy' ? 'policy-batch-textarea' : 'host-batch-textarea'"
+            :data-testid="kvIsPolicy ? 'policy-batch-textarea' : 'host-batch-textarea'"
             @input="kvError = null"
           />
-          <p v-if="kvInvalid.length" class="field-error small" role="alert" :data-testid="kvOpen === 'policy' ? 'policy-batch-invalid' : 'host-batch-invalid'">
+          <p v-if="kvInvalid.length" class="field-error small" role="alert" :data-testid="kvIsPolicy ? 'policy-batch-invalid' : 'host-batch-invalid'">
             <Icon name="alert" :size="13" />
-            {{ kvOpen === 'policy'
+            {{ kvIsPolicy
               ? tr('第 {0} 行缺少“=”或 DNS 服务器，请修正或删除后再保存', { 0: kvInvalid.join('、') })
               : tr('第 {0} 行缺少目标地址，请修正或删除后再保存', { 0: kvInvalid.join('、') }) }}
           </p>
         </template>
         <p v-if="kvError && !kvInvalid.length" class="field-error small" role="alert" data-testid="kv-editor-error">
           <Icon name="alert" :size="13" /><span>{{ kvError }}</span>
+        </p>
+      </div>
+    </EditorDialog>
+
+    <EditorDialog
+      :open="fallbackFilterOpen"
+      :title="tr('备用 DNS 过滤')"
+      :subtitle="tr('配置 fallback-filter（GeoIP、IP CIDR、域名与 GeoSite）')"
+      wide
+      :dirty="fallbackFilterDirty"
+      :saving="busy"
+      save-testid="save-fallback-filter"
+      @save="saveFallbackFilter"
+      @close="fallbackFilterOpen = false"
+    >
+      <div class="fallback-filter-editor" data-testid="dns-fallback-filter-dialog">
+        <div class="fallback-filter-row">
+          <div class="grow">
+            <div class="small strong">{{ tr('启用 GeoIP 过滤') }}</div>
+            <div class="muted small">{{ bi('主 DNS 解析结果不属于指定国家时改用备用 DNS', 'Use fallback DNS when primary DNS answers fall outside the selected country') }}</div>
+          </div>
+          <Toggle
+            :model-value="ffGeoip"
+            :label="tr('启用 GeoIP 过滤')"
+            data-testid="fallback-filter-geoip"
+            @update:model-value="(on) => { ffGeoip = on; ffError = null }"
+          />
+        </div>
+        <label v-if="ffGeoip" class="field">
+          <span>{{ tr('GeoIP 国家代码') }}</span>
+          <input
+            v-model="ffGeoipCode"
+            class="input sm mono"
+            placeholder="CN"
+            spellcheck="false"
+            data-testid="fallback-filter-geoip-code"
+            @input="ffError = null"
+          />
+        </label>
+        <label class="field">
+          <span>{{ tr('备用过滤 IP CIDR') }}</span>
+          <textarea
+            v-model="ffIpCidr"
+            class="input list-input mono"
+            rows="3"
+            spellcheck="false"
+            placeholder="240.0.0.0/4&#10;0.0.0.0/32"
+            data-testid="fallback-filter-ipcidr"
+            @input="ffError = null"
+          />
+        </label>
+        <label class="field">
+          <span>{{ tr('备用过滤域名') }}</span>
+          <textarea
+            v-model="ffDomain"
+            class="input list-input mono"
+            rows="3"
+            spellcheck="false"
+            placeholder="+.google.com&#10;+.github.com"
+            data-testid="fallback-filter-domain"
+            @input="ffError = null"
+          />
+        </label>
+        <label class="field">
+          <span>{{ tr('备用过滤 GeoSite') }}</span>
+          <textarea
+            v-model="ffGeosite"
+            class="input list-input mono"
+            rows="2"
+            spellcheck="false"
+            placeholder="gfw"
+            data-testid="fallback-filter-geosite"
+            @input="ffError = null"
+          />
+        </label>
+        <p v-if="ffError" class="field-error small" role="alert" data-testid="fallback-filter-error">
+          <Icon name="alert" :size="13" /><span>{{ ffError }}</span>
         </p>
       </div>
     </EditorDialog>
@@ -784,5 +1034,15 @@ async function resetDns() {
 .dns-dependent.dimmed:focus-within,
 .dns-dependent.dimmed:hover {
   opacity: 0.92;
+}
+.fallback-filter-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.fallback-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 </style>

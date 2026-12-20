@@ -9,7 +9,18 @@ import SettingsSection from './settings/SettingsSection.vue'
 import { formatRelative } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
-import type { RemoteBackup, RemoteBackupDetail, SyncConflictResolution, WebdavSettings } from '../lib/types'
+import {
+  BACKUP_CATEGORIES,
+  type BackupCategory,
+  type BackupDiffSummary,
+  type CategoryDiff,
+  type CategorySource,
+  type ProfileNameConflictPolicy,
+  type RemoteBackup,
+  type RemoteBackupDetail,
+  type SyncConflictResolution,
+  type WebdavSettings,
+} from '../lib/types'
 
 /**
  * 备份与恢复 (R38, R7): a local file next to the other exports, and a WebDAV
@@ -169,6 +180,89 @@ const pending = ref<PendingRestore | null>(null)
 const restoring = ref(false)
 const probingRestoreName = ref<string | null>(null)
 
+// Selective category restore & diff preview (R7)
+type RestoreMode = 'full' | 'selective'
+const restoreMode = ref<RestoreMode>('full')
+const restoreCategories = ref<BackupCategory[]>([...BACKUP_CATEGORIES])
+const restoreProfileConflict = ref<ProfileNameConflictPolicy>('overwrite')
+const pendingDiff = ref<BackupDiffSummary | null>(null)
+const pendingDiffLoading = ref(false)
+const pendingDiffError = ref<string | null>(null)
+let pendingDiffTicket = 0
+
+function categoryLabel(category: BackupCategory): string {
+  switch (category) {
+    case 'profiles':
+      return tr('配置列表')
+    case 'override_library':
+      return tr('覆写库')
+    case 'visual_rules':
+      return tr('可视化规则')
+    case 'custom_nodes':
+      return tr('自建节点')
+    case 'app_settings':
+      return tr('应用设置')
+  }
+}
+
+function categoryDiffSummaryText(cat: CategoryDiff): string {
+  if (!cat.changed) return tr('无变更')
+  return tr('新增 {0} · 变更 {1} · 移除 {2}', {
+    0: cat.added.length,
+    1: cat.modified.length,
+    2: cat.removed.length,
+  })
+}
+
+function toggleRestoreCategory(category: BackupCategory) {
+  if (restoreCategories.value.includes(category)) {
+    restoreCategories.value = restoreCategories.value.filter((item) => item !== category)
+  } else {
+    restoreCategories.value = [...restoreCategories.value, category]
+  }
+}
+
+function diffForCategory(summary: BackupDiffSummary | null | undefined, category: BackupCategory): CategoryDiff | null {
+  return summary?.categories.find((item) => item.category === category) ?? null
+}
+
+const restoreCategoryError = computed(() =>
+  restoreMode.value === 'selective' && restoreCategories.value.length === 0
+    ? tr('请至少选择一个要恢复的分类')
+    : null,
+)
+
+watch(pending, async (target) => {
+  const ticket = ++pendingDiffTicket
+  restoreMode.value = 'full'
+  restoreCategories.value = [...BACKUP_CATEGORIES]
+  restoreProfileConflict.value = 'overwrite'
+  pendingDiff.value = null
+  pendingDiffError.value = null
+  if (!target) {
+    pendingDiffLoading.value = false
+    return
+  }
+  pendingDiffLoading.value = true
+  try {
+    const diff =
+      target.kind === 'local'
+        ? await store.diffBackupText(target.text, target.passphrase ?? null)
+        : await store.diffRemoteBackup(target.name, target.passphrase ?? null)
+    if (ticket !== pendingDiffTicket) return
+    pendingDiff.value = diff
+    const changed = diff.categories.filter((c) => c.changed).map((c) => c.category)
+    if (changed.length > 0) {
+      restoreCategories.value = changed
+    }
+  } catch (error) {
+    if (ticket !== pendingDiffTicket) return
+    pendingDiffError.value = reason(error)
+  } finally {
+    if (ticket === pendingDiffTicket) pendingDiffLoading.value = false
+  }
+})
+
 type DecryptPrompt =
   | {
       kind: 'local'
@@ -264,6 +358,40 @@ const conflictPassphrase = ref('')
 const showConflictPassphrase = ref(false)
 const conflictError = ref<string | null>(null)
 const conflictNeedsPassphraseOverride = ref(false)
+const conflictMergeOpen = ref(false)
+const conflictMergeChoices = ref<Record<BackupCategory, CategorySource>>({
+  profiles: 'local',
+  override_library: 'local',
+  visual_rules: 'local',
+  custom_nodes: 'local',
+  app_settings: 'local',
+})
+const conflictProfilePolicy = ref<ProfileNameConflictPolicy>('keep_copy')
+
+function resetConflictMergeChoices() {
+  const diff = sync.value.conflict?.diff
+  const next: Record<BackupCategory, CategorySource> = {
+    profiles: 'local',
+    override_library: 'local',
+    visual_rules: 'local',
+    custom_nodes: 'local',
+    app_settings: 'local',
+  }
+  if (diff) {
+    for (const cat of diff.categories) {
+      if (cat.changed && cat.added.length > 0 && cat.removed.length === 0 && cat.modified.length === 0) {
+        next[cat.category] = 'remote'
+      }
+    }
+  }
+  conflictMergeChoices.value = next
+  conflictProfilePolicy.value = 'keep_copy'
+  conflictMergeOpen.value = false
+}
+
+function setConflictCategorySource(category: BackupCategory, source: CategorySource) {
+  conflictMergeChoices.value = { ...conflictMergeChoices.value, [category]: source }
+}
 
 const syncOptionsNeeded = computed(() =>
   Boolean(
@@ -480,6 +608,7 @@ function openConflictModal() {
   conflictPassphrase.value = ''
   showConflictPassphrase.value = false
   conflictNeedsPassphraseOverride.value = false
+  resetConflictMergeChoices()
   conflictModalOpen.value = true
 }
 
@@ -489,13 +618,21 @@ function closeConflictModal() {
   conflictPassphrase.value = ''
   showConflictPassphrase.value = false
   conflictNeedsPassphraseOverride.value = false
+  conflictMergeOpen.value = false
   conflictError.value = null
+}
+
+function resolutionUsesRemote(resolution: SyncConflictResolution): boolean {
+  if (resolution === 'use_remote') return true
+  if (resolution === 'keep_local') return false
+  return Object.values(resolution.merge_by_category.categories ?? {}).includes('remote')
 }
 
 async function resolveConflict(resolution: SyncConflictResolution) {
   const info = sync.value.conflict
   if (!info || syncBusy.value) return
-  if (resolution === 'use_remote' && conflictPassphraseRequired.value && !conflictPassphrase.value) {
+  const needsRemote = resolutionUsesRemote(resolution)
+  if (needsRemote && conflictPassphraseRequired.value && !conflictPassphrase.value) {
     conflictError.value = tr('云端同步副本已加密，请先输入解密口令')
     return
   }
@@ -509,14 +646,24 @@ async function resolveConflict(resolution: SyncConflictResolution) {
     conflictPassphrase.value = ''
     showConflictPassphrase.value = false
     conflictNeedsPassphraseOverride.value = false
+    conflictMergeOpen.value = false
   } else {
-    if (resolution === 'use_remote' && info.remote_encrypted) {
+    if (needsRemote && info.remote_encrypted) {
       conflictNeedsPassphraseOverride.value = true
     }
     if (store.lastRunError.value) {
       conflictError.value = store.lastRunError.value
     }
   }
+}
+
+function resolveConflictByMerge() {
+  void resolveConflict({
+    merge_by_category: {
+      categories: { ...conflictMergeChoices.value },
+      profile_conflict: conflictProfilePolicy.value,
+    },
+  })
 }
 
 onBeforeUnmount(() => {
@@ -1081,10 +1228,19 @@ async function submitDecrypt() {
 async function confirmRestore() {
   const target = pending.value
   if (!target || restoring.value) return
+  if (restoreMode.value === 'selective' && restoreCategories.value.length === 0) return
   restoring.value = true
   try {
+    const categories = restoreMode.value === 'selective' ? [...restoreCategories.value] : undefined
+    const profileConflict = restoreMode.value === 'selective' ? restoreProfileConflict.value : undefined
     if (target.kind === 'local') {
-      await store.restoreBackup(target.text, target.passphrase)
+      if (categories) {
+        await store.restoreBackup(target.text, target.passphrase, categories, profileConflict)
+      } else {
+        await store.restoreBackup(target.text, target.passphrase)
+      }
+    } else if (categories) {
+      await store.restoreRemoteBackup(target.name, target.passphrase, categories, profileConflict)
     } else {
       await store.restoreRemoteBackup(target.name, target.passphrase)
     }
@@ -1807,6 +1963,75 @@ function backupTitle(item: RemoteBackup): string {
         </div>
       </dl>
 
+      <div v-if="sync.conflict.diff" class="backup-diff-box" data-testid="webdav-conflict-diff">
+        <div class="backup-diff-head">
+          <strong class="small">{{ tr('差异摘要') }}</strong>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="webdav-conflict-toggle-merge"
+            @click="conflictMergeOpen = !conflictMergeOpen"
+          >
+            {{ tr('按分类合并') }}
+          </button>
+        </div>
+        <ul class="backup-diff-list">
+          <li
+            v-for="cat in sync.conflict.diff.categories"
+            :key="cat.category"
+            class="backup-diff-row"
+            :data-testid="`webdav-conflict-diff-${cat.category}`"
+          >
+            <div class="backup-diff-main">
+              <span class="small strong">{{ categoryLabel(cat.category) }}</span>
+              <span class="muted small">{{ categoryDiffSummaryText(cat) }}</span>
+              <span v-if="cat.name_conflicts.length" class="small backup-diff-conflict">
+                {{ tr('同名冲突：{0}', { 0: cat.name_conflicts.join('、') }) }}
+              </span>
+            </div>
+            <div v-if="conflictMergeOpen" class="backup-merge-choice" :data-testid="`conflict-cat-${cat.category}`">
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: conflictMergeChoices[cat.category] === 'local' }"
+                :data-testid="`conflict-cat-${cat.category}-local`"
+                @click="setConflictCategorySource(cat.category, 'local')"
+              >{{ tr('保留本机') }}</button>
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: conflictMergeChoices[cat.category] === 'remote' }"
+                :data-testid="`conflict-cat-${cat.category}-remote`"
+                @click="setConflictCategorySource(cat.category, 'remote')"
+              >{{ tr('采用云端') }}</button>
+            </div>
+          </li>
+        </ul>
+        <div
+          v-if="conflictMergeOpen && conflictMergeChoices.profiles === 'remote'"
+          class="backup-policy-row"
+          data-testid="conflict-profile-policy"
+        >
+          <span class="small muted">{{ tr('同名配置策略') }}</span>
+          <div class="backup-merge-choice">
+            <button
+              type="button"
+              class="chip-btn"
+              :class="{ active: conflictProfilePolicy === 'overwrite' }"
+              data-testid="conflict-policy-overwrite"
+              @click="conflictProfilePolicy = 'overwrite'"
+            >{{ tr('覆盖同名配置') }}</button>
+            <button
+              type="button"
+              class="chip-btn"
+              :class="{ active: conflictProfilePolicy === 'keep_copy' }"
+              data-testid="conflict-policy-keep-copy"
+              @click="conflictProfilePolicy = 'keep_copy'"
+            >{{ tr('保留本机并另存副本') }}</button>
+          </div>
+        </div>
+      </div>
+
       <label
         v-if="showConflictPassphraseField"
         class="field"
@@ -1836,7 +2061,7 @@ function backupTitle(item: RemoteBackup): string {
 
       <p class="backup-note small muted">
         <Icon name="shield" :size="14" />
-        <span>{{ tr('选择「采用云端」前会自动为本机配置拍摄快照，之后可随时一键回滚。') }}</span>
+        <span>{{ tr('恢复前将自动创建一份本地保护快照以便回退') }}</span>
       </p>
       <p v-if="conflictError" class="field-error small backup-note" role="alert" data-testid="webdav-conflict-error">
         <Icon name="alert" :size="14" /><span>{{ conflictError }}</span>
@@ -1848,25 +2073,38 @@ function backupTitle(item: RemoteBackup): string {
       </button>
       <span class="grow" />
       <button
-        type="button"
-        class="btn"
-        :disabled="syncBusy"
-        data-testid="webdav-conflict-use-remote"
-        @click="resolveConflict('use_remote')"
-      >
-        <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
-        {{ tr('采用云端（先留本机快照）') }}
-      </button>
-      <button
+        v-if="conflictMergeOpen"
         type="button"
         class="btn primary"
         :disabled="syncBusy"
-        data-testid="webdav-conflict-keep-local"
-        @click="resolveConflict('keep_local')"
+        data-testid="webdav-conflict-merge"
+        @click="resolveConflictByMerge"
       >
         <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
-        {{ tr('保留本机并覆盖云端') }}
+        {{ tr('按分类合并') }}
       </button>
+      <template v-else>
+        <button
+          type="button"
+          class="btn"
+          :disabled="syncBusy"
+          data-testid="webdav-conflict-use-remote"
+          @click="resolveConflict('use_remote')"
+        >
+          <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+          {{ tr('采用云端（先留本机快照）') }}
+        </button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="syncBusy"
+          data-testid="webdav-conflict-keep-local"
+          @click="resolveConflict('keep_local')"
+        >
+          <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+          {{ tr('保留本机并覆盖云端') }}
+        </button>
+      </template>
     </template>
   </Modal>
 
@@ -2220,6 +2458,89 @@ function backupTitle(item: RemoteBackup): string {
           {{ t('backup.webdav.profiles', { count: pending.detail.profiles.length }) }}: {{ pending.detail.profiles.map((p) => p.name).join('、') }}
         </p>
       </div>
+
+      <div class="backup-restore-mode-bar" data-testid="backup-restore-mode">
+        <button
+          type="button"
+          class="chip-btn"
+          :class="{ active: restoreMode === 'full' }"
+          data-testid="backup-restore-mode-full"
+          @click="restoreMode = 'full'"
+        >{{ tr('全量恢复') }}</button>
+        <button
+          type="button"
+          class="chip-btn"
+          :class="{ active: restoreMode === 'selective' }"
+          data-testid="backup-restore-mode-selective"
+          @click="restoreMode = 'selective'"
+        >{{ tr('按项选择恢复') }}</button>
+      </div>
+
+      <div v-if="pendingDiffLoading || pendingDiff || restoreMode === 'selective'" class="backup-diff-box" data-testid="backup-restore-diff">
+        <div v-if="pendingDiffLoading" class="muted small backup-loading">
+          <span class="spinner xs" aria-hidden="true" />
+          <span>{{ tr('正在读取…') }}</span>
+        </div>
+        <template v-else>
+          <ul class="backup-diff-list">
+            <li
+              v-for="cat in BACKUP_CATEGORIES"
+              :key="cat"
+              class="backup-diff-row"
+              :data-testid="`backup-restore-cat-${cat}`"
+            >
+              <label v-if="restoreMode === 'selective'" class="backup-cat-check">
+                <input
+                  type="checkbox"
+                  :checked="restoreCategories.includes(cat)"
+                  :data-testid="`restore-category-${cat}`"
+                  @change="toggleRestoreCategory(cat)"
+                />
+                <span class="small strong">{{ categoryLabel(cat) }}</span>
+              </label>
+              <span v-else class="small strong">{{ categoryLabel(cat) }}</span>
+              <div class="backup-diff-main">
+                <span v-if="diffForCategory(pendingDiff, cat)" class="muted small">
+                  {{ categoryDiffSummaryText(diffForCategory(pendingDiff, cat)!) }}
+                </span>
+                <span v-if="diffForCategory(pendingDiff, cat)?.name_conflicts.length" class="small backup-diff-conflict">
+                  {{ tr('同名冲突：{0}', { 0: diffForCategory(pendingDiff, cat)!.name_conflicts.join('、') }) }}
+                </span>
+              </div>
+            </li>
+          </ul>
+          <div
+            v-if="restoreMode === 'selective' && restoreCategories.includes('profiles')"
+            class="backup-policy-row"
+            data-testid="restore-profile-conflict"
+          >
+            <span class="small muted">{{ tr('同名配置策略') }}</span>
+            <div class="backup-merge-choice">
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: restoreProfileConflict === 'overwrite' }"
+                data-testid="restore-policy-overwrite"
+                @click="restoreProfileConflict = 'overwrite'"
+              >{{ tr('覆盖同名配置') }}</button>
+              <button
+                type="button"
+                class="chip-btn"
+                :class="{ active: restoreProfileConflict === 'keep_copy' }"
+                data-testid="restore-policy-keep-copy"
+                @click="restoreProfileConflict = 'keep_copy'"
+              >{{ tr('保留本机并另存副本') }}</button>
+            </div>
+          </div>
+          <p v-if="restoreCategoryError" class="field-error small" role="alert" data-testid="backup-restore-category-error">
+            <Icon name="alert" :size="13" /><span>{{ restoreCategoryError }}</span>
+          </p>
+        </template>
+      </div>
+
+      <p class="backup-note small muted" data-testid="backup-snapshot-note">
+        <Icon name="shield" :size="14" /><span>{{ tr('恢复前将自动创建一份本地保护快照以便回退') }}</span>
+      </p>
       <p class="backup-note warn small" data-testid="backup-confirm-warning">
         <Icon name="alert" :size="14" /><span>{{ t('backup.confirm.sensitive') }}</span>
       </p>
@@ -2232,7 +2553,7 @@ function backupTitle(item: RemoteBackup): string {
         type="button"
         class="btn danger"
         data-testid="backup-confirm-restore"
-        :disabled="restoring"
+        :disabled="restoring || Boolean(restoreCategoryError)"
         @click="confirmRestore"
       >
         <span v-if="restoring" class="spinner xs" aria-hidden="true" />
@@ -2594,5 +2915,79 @@ function backupTitle(item: RemoteBackup): string {
   .backup-row-actions .backup-row-btn {
     min-width: 84px;
   }
+}
+.backup-restore-mode-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.backup-diff-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
+}
+.backup-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.backup-diff-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.backup-diff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--separator);
+}
+.backup-diff-row:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.backup-diff-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+.backup-cat-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  flex: none;
+}
+.backup-diff-conflict {
+  color: var(--fair-ink);
+}
+.backup-merge-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.backup-policy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--separator);
 }
 </style>

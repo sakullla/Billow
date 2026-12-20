@@ -277,6 +277,36 @@
 }
 
 /* Categorized Service Availability Matrix */
+.diag-service-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+  border: 1px solid var(--card-border-subtle);
+}
+.diag-service-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.diag-service-picker-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.diag-service-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.chip-btn.diag-service-chip {
+  height: 26px;
+  padding: 0 9px;
+  font-size: var(--text-xs);
+}
 .diag-categories {
   display: flex;
   flex-direction: column;

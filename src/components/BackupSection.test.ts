@@ -930,4 +930,144 @@ describe('BackupSection', () => {
     expect(phaseTag.classList.contains('bad')).toBe(true)
     expect(document.querySelector('[data-testid="webdav-sync-options"] .sgroup-fold-icon')).not.toBeNull()
   })
+
+  it('previews category diff and restores only selected categories with same-name profile policy (R7)', async () => {
+    const { backend } = await setup()
+    const restoreSpy = vi.spyOn(backend, 'restoreBackup')
+
+    await chooseFile(backupText({ names: ['星河云', '新导入配置'] }))
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-restore-diff"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="backup-snapshot-note"]').textContent).toContain('保护快照')
+
+    // Switch to selective restore mode.
+    await click('backup-restore-mode-selective')
+
+    // Uncheck every checked category to verify empty-selection guard.
+    for (const checkbox of document.querySelectorAll<HTMLInputElement>('[data-testid^="restore-category-"]')) {
+      if (checkbox.checked) {
+        checkbox.click()
+        await flushPromises()
+      }
+    }
+    expect(find('[data-testid="backup-restore-category-error"]').textContent).toContain('至少选择')
+    expect((find('[data-testid="backup-confirm-restore"]') as HTMLButtonElement).disabled).toBe(true)
+
+    // Select only profiles and pick keep_copy policy.
+    find<HTMLInputElement>('[data-testid="restore-category-profiles"]').click()
+    await flushPromises()
+    await click('restore-policy-keep-copy')
+    await click('backup-confirm-restore')
+
+    await vi.waitFor(() => {
+      expect(restoreSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        undefined,
+        ['profiles'],
+        'keep_copy',
+      )
+    })
+  })
+
+  it('displays structured category diff in WebDAV conflict modal and resolves via merge_by_category (R7)', async () => {
+    const { backend, store } = await setup({ syncConflict: true })
+    const resolveSpy = vi.spyOn(backend, 'resolveWebdavSyncConflict')
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="webdav-sync-conflict-banner"]')).not.toBeNull()
+    })
+
+    // Seed structured diff summary on the conflict payload.
+    const existing = store.syncStatus.value.conflict!
+    store.syncStatus.value = {
+      ...store.syncStatus.value,
+      conflict: {
+        ...existing,
+        diff: {
+          has_changes: true,
+          categories: [
+            {
+              category: 'profiles',
+              changed: true,
+              local_count: 2,
+              remote_count: 3,
+              added: ['云端新增'],
+              modified: ['星河云'],
+              removed: [],
+              name_conflicts: ['星河云'],
+            },
+            {
+              category: 'override_library',
+              changed: true,
+              local_count: 1,
+              remote_count: 2,
+              added: ['远程覆写'],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+            {
+              category: 'visual_rules',
+              changed: false,
+              local_count: 0,
+              remote_count: 0,
+              added: [],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+            {
+              category: 'custom_nodes',
+              changed: false,
+              local_count: 0,
+              remote_count: 0,
+              added: [],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+            {
+              category: 'app_settings',
+              changed: false,
+              local_count: 1,
+              remote_count: 1,
+              added: [],
+              modified: [],
+              removed: [],
+              name_conflicts: [],
+            },
+          ],
+        },
+      },
+    }
+    await flushPromises()
+
+    await click('webdav-sync-open-conflict')
+    expect(find('[data-testid="webdav-conflict-diff"]').textContent).toContain('同名冲突：星河云')
+
+    // Expand per-category merge mode, pick remote for profiles & override_library, keep_copy policy, and submit.
+    await click('webdav-conflict-toggle-merge')
+    await click('conflict-cat-profiles-remote')
+    await click('conflict-cat-override_library-remote')
+    await click('conflict-policy-keep-copy')
+    await click('webdav-conflict-merge')
+
+    await vi.waitFor(() => {
+      expect(resolveSpy).toHaveBeenCalledWith(
+        {
+          merge_by_category: {
+            categories: expect.objectContaining({
+              profiles: 'remote',
+              override_library: 'remote',
+              visual_rules: 'local',
+            }),
+            profile_conflict: 'keep_copy',
+          },
+        },
+        null,
+      )
+      expect(store.syncStatus.value.phase).toBe('synced')
+    })
+  })
 })

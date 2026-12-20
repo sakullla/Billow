@@ -514,4 +514,70 @@ describe('DnsQueryDialog', () => {
       })
     }
   })
+
+  it('supports Direct vs Proxy comparison mode with diff highlights, FakeIP badge, and custom direct upstream (R7)', async () => {
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name,
+      qtype,
+      status: 0,
+      answers: [{ type: 'A', value: '93.184.215.14', ttl: 300 }],
+      elapsed_ms: 10,
+      error: null,
+    }))
+    const compare = vi.fn(async (name: string, qtype: DnsQueryType, directServer?: string | null) => ({
+      name,
+      qtype,
+      direct: {
+        name,
+        qtype,
+        status: 0,
+        answers: [{ type: 'A', value: '93.184.215.14', ttl: 300 }],
+        elapsed_ms: 15,
+        error: null,
+      },
+      proxy: {
+        name,
+        qtype,
+        status: 0,
+        answers: [{ type: 'A', value: '198.18.0.10', ttl: 1 }],
+        elapsed_ms: 22,
+        error: null,
+      },
+      direct_server: directServer || '223.5.5.5:53',
+      differs: true,
+      fake_ip_detected: true,
+    }))
+
+    const wrapper = mount(DnsQueryDialog, {
+      attachTo: body(),
+      props: { open: true, running: true, query, compare },
+    })
+    await flushPromises()
+
+    find('[data-testid="dns-query-mode"] [data-value="compare"]')!.click()
+    await flushPromises()
+
+    const upstreamInput = find('[data-testid="dns-direct-server"]') as HTMLInputElement
+    upstreamInput.value = '119.29.29.29:53'
+    upstreamInput.dispatchEvent(new Event('input', { bubbles: true }))
+
+    await typeName('example.fakeip.test')
+    await submit()
+
+    expect(compare).toHaveBeenCalledWith('example.fakeip.test', 'A', '119.29.29.29:53')
+    expect(find('[data-testid="dns-compare-result"]')).not.toBeNull()
+    expect(find('[data-testid="dns-compare-differs"]')?.textContent).toContain('存在差异')
+    expect(find('[data-testid="dns-compare-fakeip"]')?.textContent).toContain('命中 FakeIP')
+    expect(find('[data-testid="dns-compare-direct"]')?.textContent).toContain('119.29.29.29:53')
+    expect(find('[data-testid="dns-compare-direct-answer"]')?.classList.contains('is-diff')).toBe(true)
+    expect(find('[data-testid="dns-compare-proxy-answer"]')?.classList.contains('is-diff')).toBe(true)
+
+    // Clicking history chip in compare mode re-runs comparison query.
+    compare.mockClear()
+    find('[data-testid="dns-history-item"]')!.click()
+    await flushPromises()
+    expect(compare).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
 })

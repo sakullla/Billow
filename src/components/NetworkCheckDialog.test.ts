@@ -120,19 +120,20 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(body().querySelector('[data-testid="network-check-run-services"]')!.textContent).toContain('重新检测')
   })
 
-  it('probes the nodes of a group one by one without touching the selection', async () => {
+  it('probes the nodes of a group concurrently without touching the selection (R8)', async () => {
     const { backend, store } = await setup()
     void store.saveSettings({ node_probe: true })
     await settle(600)
     expect(store.snapshot.value.settings.node_probe).toBe(true)
     const before = store.snapshot.value.node_catalog.map((group) => group.now)
-    const probe = vi.spyOn(backend, 'serviceProbe')
+    const groupProbe = vi.spyOn(backend, 'serviceProbeGroup')
     const select = vi.spyOn(backend, 'selectNode')
     store.openNetworkCheck('services', { nodes: ['日本 01', '美国 01'], label: '节点选择' })
     open(store)
     await settle(1200)
 
-    expect(probe.mock.calls.map((call) => call[0])).toEqual(['日本 01', '美国 01'])
+    expect(groupProbe).toHaveBeenCalledTimes(1)
+    expect(groupProbe).toHaveBeenCalledWith(['日本 01', '美国 01'], null, expect.any(Number))
     expect(select).not.toHaveBeenCalled()
     expect(store.snapshot.value.node_catalog.map((group) => group.now)).toEqual(before)
     expect(body().querySelector('.modal')!.textContent).toContain('网络检测 · 节点选择')
@@ -552,6 +553,53 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     mounted.splice(0)
     expect(cancel).toHaveBeenCalled()
     await settle(600)
+  })
+
+  it('probes only the selected service subset and guards empty selection (R8)', async () => {
+    const { backend, store } = await setup()
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    probe.mockClear()
+
+    // Deselect all -> disables Start button and shows validation hint.
+    body().querySelector<HTMLButtonElement>('[data-testid="service-deselect-all"]')!.click()
+    await settle(20)
+    expect(body().querySelector('[data-testid="service-selection-empty"]')?.textContent).toContain('至少选择一项')
+    expect((body().querySelector('[data-testid="network-check-run-services"]') as HTMLButtonElement).disabled).toBe(true)
+
+    // Pick 3 services and rerun: backend receives exact subset and only those 3 rows render.
+    body().querySelector<HTMLButtonElement>('[data-testid="service-toggle-chatgpt"]')!.click()
+    body().querySelector<HTMLButtonElement>('[data-testid="service-toggle-netflix"]')!.click()
+    body().querySelector<HTMLButtonElement>('[data-testid="service-toggle-steam"]')!.click()
+    await settle(20)
+    body().querySelector<HTMLButtonElement>('[data-testid="network-check-run-services"]')!.click()
+    await settle(600)
+
+    expect(probe).toHaveBeenCalledWith(null, ['chatgpt', 'netflix', 'steam'], expect.any(Number))
+    const renderedIds = [...body().querySelectorAll('[data-service]')].map((el) => el.getAttribute('data-service'))
+    expect(renderedIds).toEqual(['chatgpt', 'netflix', 'steam'])
+  })
+
+  it('copies a redacted diagnostic report without leaking URLs, local paths, or tokens (R8)', async () => {
+    const { store } = await setup()
+    const copySpy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+
+    const copyBtn = body().querySelector<HTMLButtonElement>('[data-testid="network-check-copy-report"]')!
+    expect(copyBtn).not.toBeNull()
+    copyBtn.click()
+    await settle(20)
+
+    expect(copySpy).toHaveBeenCalledTimes(1)
+    const report = copySpy.mock.calls[0]![0]!
+    expect(report).toContain('Billow Network Diagnostic Report')
+    expect(report).toContain('[Service Availability]')
+    expect(report).toContain('ChatGPT')
+    expect(report).not.toMatch(/\/Users\/|C:\\Users\\|token=|AGE-SECRET-KEY/)
   })
 })
 

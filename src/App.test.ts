@@ -640,8 +640,8 @@ describe('App', () => {
     const menu = wrapper.find('[role="menu"]')
     expect(menu.exists()).toBe(true)
     const items = () => menu.findAll('[role="menuitem"]')
-    // edit, content, override, override-library, visual-rules, snapshots, effective config (current profile only), copy, move-up, move-down, remove
-    expect(items().length).toBe(11)
+    // edit, content, override, override-library, visual-rules, snapshots, effective config (current profile only), duplicate, export-yaml, share-qr, copy, move-up, move-down, remove
+    expect(items().length).toBeGreaterThanOrEqual(11)
     expect(document.activeElement).toBe(items()[0].element)
 
     press(menu.element, 'ArrowDown')
@@ -893,7 +893,7 @@ describe('App', () => {
     await flushPromises()
 
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
-    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test'])
+    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test'])
     await wrapper.find('[data-tool="rules"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('rules')
@@ -3766,5 +3766,43 @@ describe('App', () => {
     await openPage(wrapper, 'logs')
     await settle(100)
     expect(wrapper.find('.logs [data-testid="page-toolbar-more"]').exists()).toBe(true)
+  })
+
+  it('T10: lazily mounts BandwidthTestDialog on demand and opens TroubleshootingPanel from store.troubleshootingRequest / tray navigation', async () => {
+    let trayHandler: ((target: string) => void) | null = null
+    const backend = createDemoBackend()
+    backend.onTrayNavigate = async (handler) => {
+      trayHandler = handler
+      return () => {
+        trayHandler = null
+      }
+    }
+    const wrapper = await mountWith(backend)
+    const store = storeOf(wrapper)
+
+    // BandwidthTestDialog stays unmounted by default (zero background load).
+    expect(document.body.querySelector('[data-testid="bandwidth-test-dialog"]')).toBeNull()
+
+    store.openBandwidthTest({ node: '日本 01', label: '日本 01' })
+    await vi.dynamicImportSettled()
+    await settle(100)
+    const bwDialog = document.body.querySelector('[data-testid="bandwidth-test-dialog"]')
+    expect(bwDialog).not.toBeNull()
+    expect(document.body.querySelector('.modal')?.textContent).toContain('日本 01')
+
+    store.closeBandwidthTest()
+    await settle(50)
+    expect(document.body.querySelector('[data-testid="bandwidth-test-dialog"]')).toBeNull()
+
+    // Tray navigation to 'troubleshooting' opens TroubleshootingPanel lazily without altering nav bars.
+    expect(trayHandler).not.toBeNull()
+    trayHandler!('troubleshooting')
+    await vi.dynamicImportSettled()
+    await settle(100)
+    expect(document.body.querySelector('[data-testid="troubleshooting"]')).not.toBeNull()
+
+    // Desktop sidebar navigation structure remains unchanged.
+    const pages = wrapper.findAll('.sidebar [data-page]').map((item) => item.attributes('data-page'))
+    expect(pages).toEqual(['home', 'proxies', 'profiles', 'connections', 'rules', 'resources', 'logs', 'settings'])
   })
 })

@@ -1295,7 +1295,7 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.get('.settings-subhead h1').text()).toBe('工具与诊断')
       const grid = wrapper.get('[data-testid="tool-grid"]')
       expect(grid.findAll('[data-tool]').map((row) => row.attributes('data-tool'))).toEqual([
-        'connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test',
+        'connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test',
       ])
       expect(grid.find('[data-tool="apps"]').exists()).toBe(false)
       expect(grid.get('[data-tool="rules"] .srow-value').text()).toBe('按规则分流')
@@ -1557,6 +1557,260 @@ describe('SettingsView & panes (T7)', () => {
     } finally {
       wrapper.unmount()
       iosStore.stop()
+    }
+  })
+
+  it('configures desktop per-app/per-process split routing with running process picker, protection, and manual entry (R6)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const splitSpy = vi.spyOn(backend, 'setDesktopAppSplit')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('tun')
+      await flushPromises()
+
+      expect(wrapper.find('[data-testid="desktop-app-split-section"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="desktop-app-split-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(splitSpy).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, mode: 'exclude' }))
+        expect(wrapper.find('[data-testid="desktop-app-split-picker"]').exists()).toBe(true)
+      })
+
+      // Protected processes (Billow / mihomo) are marked and disabled.
+      const billowBtn = wrapper.get('[data-testid="desktop-process-Billow"]')
+      expect(billowBtn.attributes('disabled')).toBeDefined()
+      expect(billowBtn.text()).toContain('已保护')
+
+      // Selecting a running process adds it to the split list.
+      await wrapper.get('[data-testid="desktop-process-Firefox"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.desktop_app_split.processes).toContain('Firefox')
+      })
+
+      // Manual input validates invalid characters and adds valid process path.
+      const manualInput = wrapper.get('[data-testid="desktop-app-split-manual-input"]')
+      await manualInput.setValue('bad,name')
+      await wrapper.get('.app-split-manual').trigger('submit')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="desktop-app-split-manual-error"]').text()).toContain('逗号')
+
+      await manualInput.setValue('/usr/local/bin/mytool')
+      await wrapper.get('.app-split-manual').trigger('submit')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.desktop_app_split.processes).toContain('/usr/local/bin/mytool')
+      })
+
+      // Switching mode to include updates backend.
+      await wrapper.get('[data-testid="desktop-app-split-mode"] [data-value="include"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(store.snapshot.value.settings.desktop_app_split.mode).toBe('include')
+      })
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('shows Apple Tunnel Parameters and hides desktop-only TUN items on iOS and macOS Packet Tunnel (R6)', async () => {
+    // macOS Packet Tunnel: Apple tunnel section + sandbox notice for desktop app split; no desktop TUN stack/master switch.
+    const macPtBackend = createDemoBackend({ os: 'macos', packetTunnel: true })
+    const macPtStore = createStore(macPtBackend)
+    const macPtWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: macPtStore } },
+    })
+    try {
+      macPtStore.start()
+      await flushPromises()
+      macPtStore.openSettings('tun')
+      await flushPromises()
+
+      expect(macPtWrapper.find('[data-testid="apple-tunnel-section"]').exists()).toBe(true)
+      expect(macPtWrapper.find('[data-testid="open-tun-route-exclude"]').exists()).toBe(true)
+      expect(macPtWrapper.find('[data-testid="tun-mtu"]').exists()).toBe(true)
+      expect(macPtWrapper.find('[data-testid="open-tun-dns-hijack"]').exists()).toBe(true)
+      expect(macPtWrapper.find('[data-testid="tun-stack"]').exists()).toBe(false)
+      expect(macPtWrapper.find('[data-testid="tun-device"]').exists()).toBe(false)
+
+      // MTU validates 576-9000 (0 = default 9000) in Apple tunnel mode.
+      const mtuInput = macPtWrapper.get('[data-testid="tun-mtu"]')
+      await mtuInput.trigger('focus')
+      await mtuInput.setValue('12000')
+      await mtuInput.trigger('blur')
+      await flushPromises()
+      expect(macPtWrapper.get('[data-testid="tun-error"]').text()).toContain('576–9000')
+
+      // Desktop app split section clearly explains macOS Packet Tunnel sandbox limitation.
+      expect(macPtWrapper.get('[data-testid="desktop-app-split-unsupported"]').text()).toContain('macOS Packet Tunnel 沙盒')
+      expect(macPtWrapper.get('[data-testid="desktop-app-split-toggle"]').attributes('disabled')).toBeDefined()
+    } finally {
+      macPtWrapper.unmount()
+      macPtStore.stop()
+    }
+
+    // iOS: shows Apple Tunnel Parameters and hides desktop split section completely.
+    const iosBackend = createDemoBackend({ os: 'ios' })
+    const iosStore = createStore(iosBackend)
+    const iosWrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: true },
+      global: { provide: { [STORE]: iosStore } },
+    })
+    try {
+      iosStore.start()
+      await flushPromises()
+      iosStore.openSettings('tun')
+      await flushPromises()
+      expect(iosWrapper.find('[data-testid="apple-tunnel-section"]').exists()).toBe(true)
+      expect(iosWrapper.find('[data-testid="desktop-app-split-section"]').exists()).toBe(false)
+    } finally {
+      iosWrapper.unmount()
+      iosStore.stop()
+    }
+  })
+
+  it('shows Linux unsupported WM proxy guidance and copies env command in ProxyPane (R6)', async () => {
+    const backend = createDemoBackend({
+      os: 'linux',
+      linuxSystemProxy: {
+        desktop: 'unsupported_wm',
+        wm_name: 'Hyprland',
+        supported: false,
+        backend: null,
+        reason: '当前桌面环境未提供统一系统代理接口',
+        env_command: 'export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7890',
+      },
+    })
+    const store = createStore(backend)
+    const copySpy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('proxy')
+      await flushPromises()
+
+      const guidance = wrapper.get('[data-testid="linux-wm-proxy-guidance"]')
+      expect(guidance.text()).toContain('暂不支持自动设置系统代理')
+      expect(wrapper.get('[data-testid="linux-wm-name"]').text()).toBe('Hyprland')
+      expect(wrapper.get('[data-testid="linux-wm-env-command"]').text()).toContain('export https_proxy=http://127.0.0.1:7890')
+
+      await wrapper.get('[data-testid="linux-wm-copy-env"]').trigger('click')
+      expect(copySpy).toHaveBeenCalledWith(
+        'export https_proxy=http://127.0.0.1:7890 http_proxy=http://127.0.0.1:7890 all_proxy=socks5://127.0.0.1:7890',
+        expect.any(String),
+      )
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('edits and validates DNS fallback-filter, fake-ip-range6, and proxy-server-nameserver-policy (R7)', async () => {
+    const backend = createDemoBackend()
+    const saveSpy = vi.spyOn(backend, 'saveSettings')
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('dns')
+      await flushPromises()
+
+      // Fake-IP IPv6 range rejects invalid IPv4/non-CIDR and saves valid IPv6 CIDR.
+      const range6 = wrapper.get('[data-testid="dns-fake-ip-range6"]')
+      await range6.trigger('focus')
+      await range6.setValue('198.18.0.1/16')
+      await range6.trigger('blur')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="dns-range6-error"]').text()).toContain('格式无效')
+
+      await range6.trigger('focus')
+      await range6.setValue('fdfe:dcba:9876::1/64')
+      await range6.trigger('blur')
+      await vi.waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dns: expect.objectContaining({ fake_ip_range6: 'fdfe:dcba:9876::1/64' }),
+          }),
+        )
+        expect(store.busy.settings).toBeFalsy()
+      })
+
+      // Fallback filter validates IP CIDR and saves valid filter settings.
+      await wrapper.get('[data-testid="open-dns-fallback-filter"]').trigger('click')
+      await flushPromises()
+      const ipCidrArea = document.body.querySelector<HTMLTextAreaElement>('[data-testid="fallback-filter-ipcidr"]')!
+      ipCidrArea.value = 'not-a-cidr'
+      ipCidrArea.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLButtonElement>('[data-testid="save-fallback-filter"]')!.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="fallback-filter-error"]')?.textContent).toContain('不是有效的 IP 或网段')
+
+      ipCidrArea.value = '240.0.0.0/4\n0.0.0.0/32'
+      ipCidrArea.dispatchEvent(new Event('input', { bubbles: true }))
+      const geositeArea = document.body.querySelector<HTMLTextAreaElement>('[data-testid="fallback-filter-geosite"]')!
+      geositeArea.value = 'gfw'
+      geositeArea.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLButtonElement>('[data-testid="save-fallback-filter"]')!.click()
+      await vi.waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dns: expect.objectContaining({
+              fallback_filter: expect.objectContaining({
+                geoip: true,
+                geoip_code: 'CN',
+                ipcidr: ['240.0.0.0/4', '0.0.0.0/32'],
+                geosite: ['gfw'],
+              }),
+            }),
+          }),
+        )
+        expect(store.busy.settings).toBeFalsy()
+      })
+
+      // Proxy server nameserver policy editor saves key/value entries.
+      await wrapper.get('[data-testid="open-dns-proxy-nameserver-policy"]').trigger('click')
+      await flushPromises()
+      const keyInput = document.body.querySelector<HTMLInputElement>('[data-testid="policy-pattern-input"]')!
+      const valInput = document.body.querySelector<HTMLInputElement>('[data-testid="policy-servers-input"]')!
+      keyInput.value = '+.airport.example'
+      keyInput.dispatchEvent(new Event('input', { bubbles: true }))
+      valInput.value = '223.5.5.5, 119.29.29.29'
+      valInput.dispatchEvent(new Event('input', { bubbles: true }))
+      await flushPromises()
+      document.body.querySelector<HTMLButtonElement>('[data-testid="add-policy-btn"]')!.click()
+      await flushPromises()
+      document.body.querySelector<HTMLButtonElement>('[data-testid="save-dns-proxy-policy"]')!.click()
+      await vi.waitFor(() => {
+        expect(saveSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dns: expect.objectContaining({
+              proxy_server_nameserver_policy: { '+.airport.example': ['223.5.5.5', '119.29.29.29'] },
+            }),
+          }),
+        )
+      })
+    } finally {
+      wrapper.unmount()
+      store.stop()
     }
   })
 })

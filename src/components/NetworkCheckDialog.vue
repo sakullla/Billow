@@ -70,11 +70,43 @@ const activeExitLabel = computed(() => {
   return bi('当前代理出口', 'Active proxy exit')
 })
 
-// ── Service availability (progressive) ──
+// ── Service availability (progressive, subset-selectable, concurrent for groups) ──
+
+const ALL_SERVICE_IDS = PROBE_SERVICES.map((svc) => svc.id)
+const selectedServiceIds = ref<string[]>([...ALL_SERVICE_IDS])
+const allServicesSelected = computed(() => selectedServiceIds.value.length === ALL_SERVICE_IDS.length)
+const noServicesSelected = computed(() => selectedServiceIds.value.length === 0)
+
+function isServiceSelected(id: string): boolean {
+  return selectedServiceIds.value.includes(id)
+}
+
+function toggleServiceSelection(id: string) {
+  if (serviceRunning.value) return
+  if (selectedServiceIds.value.includes(id)) {
+    selectedServiceIds.value = selectedServiceIds.value.filter((item) => item !== id)
+  } else {
+    selectedServiceIds.value = ALL_SERVICE_IDS.filter(
+      (svcId) => svcId === id || selectedServiceIds.value.includes(svcId),
+    )
+  }
+}
+
+function selectAllServices() {
+  if (serviceRunning.value) return
+  selectedServiceIds.value = [...ALL_SERVICE_IDS]
+}
+
+function deselectAllServices() {
+  if (serviceRunning.value) return
+  selectedServiceIds.value = []
+}
 
 interface ServiceRun {
   /** `null` checks the current exit. */
   node: string | null
+  /** Service ids included in this run. */
+  services: string[]
   pending: boolean
   /** Streamed & finalized results keyed by service id. */
   items: Record<string, ServiceProbeResult>
@@ -108,9 +140,12 @@ interface ServiceCategoryGroup {
 }
 
 function serviceCategoriesFor(run: ServiceRun): ServiceCategoryGroup[] {
-  const builtInIds = new Set<string>(PROBE_SERVICES.map((svc) => svc.id))
+  const activeSet = new Set<string>(run.services.length ? run.services : ALL_SERVICE_IDS)
+  const builtInIds = new Set<string>(ALL_SERVICE_IDS)
   const groups: ServiceCategoryGroup[] = SERVICE_CATEGORIES.map((category) => {
-    const services: ServiceCategoryItem[] = PROBE_SERVICES.filter((svc) => svc.category === category).map((svc) => ({
+    const services: ServiceCategoryItem[] = PROBE_SERVICES.filter(
+      (svc) => svc.category === category && activeSet.has(svc.id),
+    ).map((svc) => ({
       id: svc.id,
       name: svc.name,
       result: run.items[svc.id] ?? null,
@@ -118,7 +153,7 @@ function serviceCategoriesFor(run: ServiceRun): ServiceCategoryGroup[] {
     const done = services.filter((item) => item.result !== null).length
     const available = services.filter((item) => item.result?.status === 'available').length
     return { category, label: probeCategoryLabel(category), services, done, available }
-  })
+  }).filter((group) => group.services.length > 0)
   const extras: ServiceCategoryItem[] = Object.values(run.items)
     .filter((item) => !builtInIds.has(item.id))
     .map((item) => ({ id: item.id, name: item.name, result: item }))
@@ -137,7 +172,8 @@ function serviceCategoriesFor(run: ServiceRun): ServiceCategoryGroup[] {
 function runStats(run: ServiceRun) {
   const values = Object.values(run.items)
   const completed = values.length
-  const total = Math.max(PROBE_SERVICES.length, completed)
+  const expected = run.services.length || ALL_SERVICE_IDS.length
+  const total = Math.max(expected, completed)
   const available = values.filter((item) => item.status === 'available').length
   return { completed, total, available }
 }
@@ -148,9 +184,10 @@ const serviceSummary = computed(() => {
   let total = 0
   let available = 0
   for (const run of serviceRuns.value) {
+    const expected = run.services.length || ALL_SERVICE_IDS.length
     if (run.error) {
-      total += PROBE_SERVICES.length
-      completed += PROBE_SERVICES.length
+      total += expected
+      completed += expected
     } else {
       const stats = runStats(run)
       total += stats.total
@@ -162,7 +199,7 @@ const serviceSummary = computed(() => {
 })
 
 async function runServices() {
-  if (serviceRunning.value || !connected.value) return
+  if (serviceRunning.value || !connected.value || noServicesSelected.value) return
   serviceRunning.value = true
   serviceStop = false
   try {
@@ -172,44 +209,86 @@ async function runServices() {
       await pending
       if (disposed || serviceStop) return
     }
+    const chosenServices = [...selectedServiceIds.value]
+    const servicesParam = allServicesSelected.value ? null : chosenServices
     const targets: (string | null)[] = nodes.value.length ? [...nodes.value] : [null]
     serviceRuns.value = targets.map((node) => ({
       node,
+      services: chosenServices,
       pending: true,
       items: {},
       results: null,
       error: null,
       collapsed: false,
     }))
-    // A group check probes one node after another so cancelling stops between nodes too.
-    for (const [index, node] of targets.entries()) {
-      const run = serviceRuns.value[index]!
-      if (serviceStop || disposed) {
-        run.pending = false
-        run.error = tr('已取消')
-        continue
-      }
+
+    // Multi-node group probe runs concurrently (up to 3 slots) via backend serviceProbeGroup (R8).
+    if (nodes.value.length > 1) {
       const runId = store.nextProbeRunId()
+      const byNode = new Map(serviceRuns.value.map((run) => [run.node ?? '', run]))
       const off = store.onServiceProbeItem((event) => {
-        if (disposed || event.node !== node) return
-        run.items = { ...run.items, [event.result.id]: event.result }
+        if (disposed || !event.node) return
+        const targetRun = byNode.get(event.node)
+        if (!targetRun) return
+        targetRun.items = { ...targetRun.items, [event.result.id]: event.result }
       }, runId)
       activeOffService = off
       try {
-        const results = await store.serviceProbe(node, null, runId)
+        const groupResults = await store.serviceProbeGroup([...nodes.value], servicesParam, runId)
         if (disposed) return
-        const merged: Record<string, ServiceProbeResult> = { ...run.items }
-        for (const item of results) merged[item.id] = item
-        run.items = merged
-        run.results = results
+        for (const entry of groupResults) {
+          const targetRun = byNode.get(entry.node)
+          if (!targetRun) continue
+          if (entry.error) {
+            targetRun.error = tr(entry.error)
+          } else {
+            const merged: Record<string, ServiceProbeResult> = { ...targetRun.items }
+            for (const item of entry.results) merged[item.id] = item
+            targetRun.items = merged
+            targetRun.results = entry.results
+          }
+          targetRun.pending = false
+        }
       } catch (error) {
         if (disposed) return
-        run.error = tr(error instanceof Error ? error.message : String(error))
+        const msg = tr(error instanceof Error ? error.message : String(error))
+        for (const run of serviceRuns.value) {
+          if (run.pending) {
+            run.error = msg
+            run.pending = false
+          }
+        }
       } finally {
         off()
         if (activeOffService === off) activeOffService = null
-        run.pending = false
+        for (const run of serviceRuns.value) run.pending = false
       }
+      return
+    }
+
+    // Single exit or single node probe.
+    const run = serviceRuns.value[0]!
+    const node = run.node
+    const runId = store.nextProbeRunId()
+    const off = store.onServiceProbeItem((event) => {
+      if (disposed || event.node !== node) return
+      run.items = { ...run.items, [event.result.id]: event.result }
+    }, runId)
+    activeOffService = off
+    try {
+      const results = await store.serviceProbe(node, servicesParam, runId)
+      if (disposed) return
+      const merged: Record<string, ServiceProbeResult> = { ...run.items }
+      for (const item of results) merged[item.id] = item
+      run.items = merged
+      run.results = results
+    } catch (error) {
+      if (disposed) return
+      run.error = tr(error instanceof Error ? error.message : String(error))
+    } finally {
+      off()
+      if (activeOffService === off) activeOffService = null
+      run.pending = false
     }
   } finally {
     serviceRunning.value = false
@@ -485,6 +564,84 @@ async function refreshExitIp() {
   }
 }
 
+function redactDiagnosticText(raw: string): string {
+  return raw
+    .replace(/https?:\/\/[^\s)]+/gi, '[redacted-url]')
+    .replace(/(?:\/(?:Users|home|var|private|Library|AppData|storage|data)[^\s,;)]+|[A-Za-z]:\\[^\s,;)]+)/g, '[redacted-path]')
+    .replace(/(token|password|passwd|secret|key|auth)=([^&\s]+)/gi, '$1=[redacted]')
+    .replace(/AGE-SECRET-KEY-1[0-9A-Z]+/gi, '[redacted-key]')
+}
+
+const hasReportData = computed(
+  () =>
+    Boolean(displayExitIp.value) ||
+    serviceRuns.value.some((run) => Object.keys(run.items).length > 0 || Boolean(run.error)) ||
+    leakCompletedCount.value > 0,
+)
+
+function buildRedactedReport(): string {
+  const lines: string[] = []
+  const targetLabel = nodes.value.length ? (request.value?.label || nodes.value.join(', ')) : activeExitLabel.value
+  lines.push(`Billow Network Diagnostic Report (${new Date().toISOString()})`)
+  lines.push(`Target: ${redactDiagnosticText(targetLabel)}`)
+  lines.push(`Engine: ${store.displayedKernel.value.label}${store.displayedKernel.value.version ? ` ${store.displayedKernel.value.version}` : ''}`)
+
+  if (displayExitIp.value) {
+    const exit = displayExitIp.value
+    const meta = [exit.country_code, exit.region, exit.isp].filter(Boolean).join(' · ')
+    lines.push(`Exit IP: ${exit.ip}${meta ? ` (${redactDiagnosticText(meta)})` : ''}`)
+  }
+
+  if (serviceRuns.value.length) {
+    lines.push('')
+    lines.push('[Service Availability]')
+    for (const run of serviceRuns.value) {
+      const header = run.node ? `Node: ${redactDiagnosticText(run.node)}` : 'Current exit'
+      lines.push(header)
+      if (run.error) {
+        lines.push(`  Error: ${redactDiagnosticText(run.error)}`)
+      } else {
+        for (const svcId of run.services) {
+          const item = run.items[svcId]
+          if (!item) continue
+          const parts = [
+            probeStatusLabel(item.status),
+            item.region ?? '',
+            item.elapsed_ms > 0 ? probeElapsedLabel(item.elapsed_ms) : '',
+            item.reason ? probeReasonLabel(item.reason) : '',
+          ].filter(Boolean)
+          lines.push(`  - ${item.name}: ${redactDiagnosticText(parts.join(' · '))}`)
+        }
+      }
+    }
+  }
+
+  const leakItems = LEAK_ORDER.map((id) => leakChecksMap.value[id]).filter((item): item is LeakCheck => Boolean(item))
+  if (leakItems.length) {
+    lines.push('')
+    lines.push('[Leak Check]')
+    if (leakVerdict.value) {
+      lines.push(`Summary: ${leakVerdict.value.text}`)
+    }
+    for (const check of leakItems) {
+      const latency = check.elapsed_ms ? ` (${probeElapsedLabel(check.elapsed_ms)})` : ''
+      lines.push(`  - ${leakCheckLabel(check.id)}: ${leakStatusLabel(check.status)}${latency} — ${leakReasonLabel(check.reason)}`)
+      for (const ev of check.evidence) {
+        const val = redactDiagnosticText(leakEvidenceValue(ev.kind, ev.value))
+        const extra = ev.label ? ` (${redactDiagnosticText(ev.label)})` : ''
+        lines.push(`      ${leakEvidenceLabel(ev.kind)}: ${val}${extra}`)
+      }
+    }
+  }
+
+  return lines.join('\n')
+}
+
+async function copyRedactedReport() {
+  if (!hasReportData.value) return
+  await store.copyText(buildRedactedReport(), tr('已复制脱敏诊断报告'))
+}
+
 function connectNow() {
   void store.connect()
 }
@@ -534,7 +691,9 @@ const activeProgress = computed(() => {
           ? 'poor'
           : ''
     const label = serviceRunning.value
-      ? bi(`正在检测服务可用性…`, 'Probing service availability…')
+      ? nodes.value.length > 1
+        ? tr('并发探测中（最多 3 路）…')
+        : bi('正在检测服务可用性…', 'Probing service availability…')
       : bi(`服务可用性：${available}/${total} 可用`, `Availability: ${available}/${total} available`)
     return { completed, total, pct, tone, label }
   }
@@ -692,9 +851,19 @@ onBeforeUnmount(() => {
 
           <div class="diag-hero-actions">
             <button
+              v-if="hasReportData && !running"
+              type="button"
+              class="btn ghost sm"
+              data-testid="network-check-copy-report"
+              @click="copyRedactedReport"
+            >
+              <Icon name="copy" :size="14" />{{ tr('复制脱敏诊断报告') }}
+            </button>
+            <button
               v-if="!nodes.length && connected && !running"
               type="button"
               class="btn ghost sm"
+              :disabled="noServicesSelected"
               data-testid="network-check-run-all"
               @click="runAll"
             >
@@ -713,7 +882,7 @@ onBeforeUnmount(() => {
               v-else-if="tab === 'services'"
               type="button"
               class="btn primary sm"
-              :disabled="!connected"
+              :disabled="!connected || noServicesSelected"
               data-testid="network-check-run-services"
               @click="start('services')"
             >
@@ -829,6 +998,46 @@ onBeforeUnmount(() => {
 
       <!-- Service Availability Matrix (Progressive AI / Streaming / Gaming) -->
       <section v-else-if="tab === 'services'" class="netcheck-pane" data-testid="network-check-services">
+        <div class="diag-service-picker" data-testid="network-check-service-picker">
+          <div class="diag-service-picker-head">
+            <span class="diag-section-label">{{ tr('待测服务') }} ({{ selectedServiceIds.length }}/{{ ALL_SERVICE_IDS.length }})</span>
+            <div class="diag-service-picker-actions">
+              <button
+                type="button"
+                class="link-btn small"
+                :disabled="serviceRunning || allServicesSelected"
+                data-testid="service-select-all"
+                @click="selectAllServices"
+              >{{ tr('全选') }}</button>
+              <button
+                type="button"
+                class="link-btn small"
+                :disabled="serviceRunning || noServicesSelected"
+                data-testid="service-deselect-all"
+                @click="deselectAllServices"
+              >{{ tr('取消全选') }}</button>
+            </div>
+          </div>
+          <div class="diag-service-chips">
+            <button
+              v-for="svc in PROBE_SERVICES"
+              :key="svc.id"
+              type="button"
+              class="chip-btn diag-service-chip"
+              :class="{ active: isServiceSelected(svc.id) }"
+              :disabled="serviceRunning"
+              :aria-pressed="isServiceSelected(svc.id)"
+              :data-testid="`service-toggle-${svc.id}`"
+              @click="toggleServiceSelection(svc.id)"
+            >
+              {{ svc.name }}
+            </button>
+          </div>
+          <p v-if="noServicesSelected" class="field-error small" role="alert" data-testid="service-selection-empty">
+            <Icon name="alert" :size="13" /><span>{{ tr('请至少选择一项服务') }}</span>
+          </p>
+        </div>
+
         <div class="diag-node-list">
           <div
             v-for="run in serviceRuns"

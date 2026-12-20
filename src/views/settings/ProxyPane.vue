@@ -9,7 +9,7 @@ import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { bypassOverride } from '../../lib/bypass'
-import { tr } from '../../lib/i18n'
+import { locale, tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import {
@@ -22,6 +22,7 @@ import {
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const proxy = computed(() => current.value.system_proxy)
@@ -30,6 +31,20 @@ const busy = computed(() => Boolean(store.busy.settings))
 const isWindows = computed(
   () => store.app.value?.platform === 'windows' || (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)),
 )
+const linuxProxyStatus = computed(() => (store.isLinux.value ? snap.value.linux_system_proxy ?? null : null))
+const linuxWmUnsupported = computed(() => Boolean(linuxProxyStatus.value && !linuxProxyStatus.value.supported))
+const linuxWmEnvCommand = computed(() => {
+  const fromBackend = linuxProxyStatus.value?.env_command?.trim()
+  if (fromBackend) return fromBackend
+  const h = proxy.value.host.trim() || '127.0.0.1'
+  const p = snap.value.mixed_port || current.value.mixed_port || 7890
+  return `export https_proxy=http://${h}:${p} http_proxy=http://${h}:${p} all_proxy=socks5://${h}:${p}`
+})
+async function copyLinuxWmEnvCommand() {
+  const cmd = linuxWmEnvCommand.value
+  if (!cmd) return
+  await store.copyText(cmd, bi('已复制终端代理命令', 'Terminal proxy command copied'))
+}
 
 const PROXY_MODES = computed<{ id: SystemProxyMode; label: string }[]>(() => [
   { id: 'manual', label: tr('手动') },
@@ -217,6 +232,41 @@ const uwpOpen = ref(false)
         <template #description>{{ statusText }}</template>
         <Toggle :model-value="snap.system_proxy" :busy="store.busy.proxy" :label="tr('启用系统代理')" @update:model-value="store.setSystemProxy" />
       </SettingsRow>
+      <div
+        v-if="linuxWmUnsupported"
+        class="srow srow-info linux-wm-guidance"
+        role="status"
+        data-testid="linux-wm-proxy-guidance"
+      >
+        <div class="linux-wm-head">
+          <Icon name="info" :size="15" />
+          <strong class="small">{{ tr('当前窗口管理器暂不支持自动设置系统代理') }}</strong>
+          <span v-if="linuxProxyStatus?.wm_name || linuxProxyStatus?.desktop" class="srow-badge mono" data-testid="linux-wm-name">
+            {{ linuxProxyStatus.wm_name || linuxProxyStatus.desktop }}
+          </span>
+        </div>
+        <p v-if="linuxProxyStatus?.reason" class="muted small linux-wm-reason">{{ tr(linuxProxyStatus.reason) }}</p>
+        <p class="small linux-wm-desc">{{ tr('建议使用 TUN 模式，或在终端中执行以下环境变量命令：') }}</p>
+        <code class="linux-wm-cmd mono small" data-testid="linux-wm-env-command">{{ linuxWmEnvCommand }}</code>
+        <div class="linux-wm-actions">
+          <button
+            type="button"
+            class="btn primary sm"
+            data-testid="linux-wm-copy-env"
+            @click="copyLinuxWmEnvCommand"
+          >
+            <Icon name="copy" :size="14" />{{ tr('复制终端代理命令') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="linux-wm-open-tun"
+            @click="store.openSettings('tun')"
+          >
+            <Icon name="shield" :size="14" />{{ tr('前往「{0}」', { 0: tr('TUN 设置') }) }}
+          </button>
+        </div>
+      </div>
       <SettingsRow
         :title="tr('系统代理守卫')"
         :description="proxy.guard ? tr('仅在 Billow 主动开启系统代理时生效；手动关闭或断开后立即停止守护') : tr('定期核查系统代理是否被外部修改并自动恢复')"
@@ -436,3 +486,38 @@ const uwpOpen = ref(false)
     <UwpLoopbackDialog :open="uwpOpen" @close="uwpOpen = false" />
   </div>
 </template>
+
+<style scoped>
+.linux-wm-guidance {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  background: var(--surface-2);
+}
+.linux-wm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.linux-wm-reason,
+.linux-wm-desc {
+  margin: 0;
+}
+.linux-wm-cmd {
+  display: block;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  border: 1px solid var(--border);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.linux-wm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+</style>

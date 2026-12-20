@@ -1,73 +1,114 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { formatBytes } from '../lib/format'
-import { t } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
+import type { HourlyTrafficPoint } from '../lib/types'
 
 /**
- * Daily traffic bars for the stats dialog (R43): one column per local day,
- * download below and upload on top, scaled to the busiest day in the range.
- * Empty days keep a hairline baseline so a 30-day range does not collapse,
- * without painting thirty grey tracks.
+ * Traffic bars for the stats dialog (R43, R8): one column per local day (multi-day
+ * ranges) or per local hour `0..=23` (today view), download below and upload on top,
+ * scaled to the busiest slot. Empty slots keep a hairline baseline so charts do not
+ * collapse without painting empty grey tracks.
  */
 const props = withDefaults(
   defineProps<{
-    days: { date: string; upload: number; download: number }[]
+    days?: { date: string; upload: number; download: number }[]
+    hourly?: HourlyTrafficPoint[]
+    mode?: 'daily' | 'hourly'
     height?: number
   }>(),
-  { height: 112 },
+  { days: () => [], hourly: () => [], mode: 'daily', height: 112 },
 )
 
-const peak = computed(() => Math.max(1, ...props.days.map((day) => day.upload + day.download)))
-const label = computed(() => {
-  const upload = props.days.reduce((sum, day) => sum + day.upload, 0)
-  const download = props.days.reduce((sum, day) => sum + day.download, 0)
-  return `${t('traffic.daily')}: ${t('traffic.download')} ${formatBytes(download)}, ${t('traffic.upload')} ${formatBytes(upload)}`
+interface BarSlot {
+  key: string
+  upload: number
+  download: number
+  label: string
+  showLabel: boolean
+  tooltip: string
+}
+
+const isHourly = computed(() => props.mode === 'hourly')
+
+const slots = computed<BarSlot[]>(() => {
+  if (isHourly.value) {
+    const byHour = new Map(props.hourly.map((item) => [item.hour, item]))
+    return Array.from({ length: 24 }, (_, hour) => {
+      const point = byHour.get(hour) ?? { hour, upload: 0, download: 0 }
+      const hh = String(hour).padStart(2, '0')
+      const clock = `${hh}:00`
+      return {
+        key: `h-${hour}`,
+        upload: point.upload,
+        download: point.download,
+        label: clock,
+        showLabel: hour === 0 || hour === 6 || hour === 12 || hour === 18 || hour === 23,
+        tooltip: `${clock}\n${t('traffic.download')} ${formatBytes(point.download)} · ${t('traffic.upload')} ${formatBytes(point.upload)}`,
+      }
+    })
+  }
+  const count = props.days.length
+  const step = Math.ceil(count / 5)
+  return props.days.map((day, index) => {
+    const show =
+      count <= 8 ||
+      index === 0 ||
+      index === count - 1 ||
+      (index % step === 0 && count - 1 - index >= step / 2)
+    const [, month, d] = day.date.split('-')
+    const short = month && d ? `${Number(month)}/${Number(d)}` : day.date
+    return {
+      key: day.date,
+      upload: day.upload,
+      download: day.download,
+      label: short,
+      showLabel: show,
+      tooltip: `${day.date}\n${t('traffic.download')} ${formatBytes(day.download)} · ${t('traffic.upload')} ${formatBytes(day.upload)}`,
+    }
+  })
 })
 
-/** Share of the column height; any non-zero day gets at least a visible sliver. */
+const peak = computed(() => Math.max(1, ...slots.value.map((slot) => slot.upload + slot.download)))
+const label = computed(() => {
+  const upload = slots.value.reduce((sum, slot) => sum + slot.upload, 0)
+  const download = slots.value.reduce((sum, slot) => sum + slot.download, 0)
+  const titleText = isHourly.value ? tr('今日 24 小时趋势') : t('traffic.daily')
+  return `${titleText}: ${t('traffic.download')} ${formatBytes(download)}, ${t('traffic.upload')} ${formatBytes(upload)}`
+})
+
+/** Share of the column height; any non-zero slot gets at least a visible sliver. */
 function share(value: number): string {
   if (value <= 0) return '0%'
   return `${Math.max(3, (value / peak.value) * 100)}%`
 }
-
-/** Only the ends and a few stops get a date label, or 30+ days would smear. */
-function showsLabel(index: number): boolean {
-  const count = props.days.length
-  if (count <= 8) return true
-  const step = Math.ceil(count / 5)
-  return index === 0 || index === count - 1 || (index % step === 0 && count - 1 - index >= step / 2)
-}
-
-function shortDate(date: string): string {
-  const [, month, day] = date.split('-')
-  return month && day ? `${Number(month)}/${Number(day)}` : date
-}
-
-function title(day: { date: string; upload: number; download: number }): string {
-  return `${day.date}\n${t('traffic.download')} ${formatBytes(day.download)} · ${t('traffic.upload')} ${formatBytes(day.upload)}`
-}
 </script>
 
 <template>
-  <div class="daily-bars" role="img" :aria-label="label" data-testid="traffic-daily-bars">
+  <div
+    class="daily-bars"
+    role="img"
+    :aria-label="label"
+    :data-testid="isHourly ? 'traffic-hourly-bars' : 'traffic-daily-bars'"
+  >
     <div class="daily-bars-plot" :style="{ height: `${height}px` }">
       <div
-        v-for="day in days"
-        :key="day.date"
+        v-for="slot in slots"
+        :key="slot.key"
         class="daily-bar"
-        :class="{ empty: day.upload + day.download <= 0 }"
-        :title="title(day)"
-        data-testid="traffic-daily-bar"
+        :class="{ empty: slot.upload + slot.download <= 0 }"
+        :title="slot.tooltip"
+        :data-testid="isHourly ? 'traffic-hourly-bar' : 'traffic-daily-bar'"
       >
-        <span class="daily-bar-stack" :style="{ height: share(day.upload + day.download) }">
-          <span class="daily-bar-up" :style="{ flexGrow: day.upload }" />
-          <span class="daily-bar-down" :style="{ flexGrow: day.download }" />
+        <span class="daily-bar-stack" :style="{ height: share(slot.upload + slot.download) }">
+          <span class="daily-bar-up" :style="{ flexGrow: slot.upload }" />
+          <span class="daily-bar-down" :style="{ flexGrow: slot.download }" />
         </span>
       </div>
     </div>
     <div class="daily-bars-axis" aria-hidden="true">
-      <span v-for="(day, index) in days" :key="day.date" class="daily-bar-label">
-        {{ showsLabel(index) ? shortDate(day.date) : '' }}
+      <span v-for="slot in slots" :key="slot.key" class="daily-bar-label">
+        {{ slot.showLabel ? slot.label : '' }}
       </span>
     </div>
   </div>

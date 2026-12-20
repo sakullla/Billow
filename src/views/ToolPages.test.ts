@@ -8,6 +8,7 @@ import ConnectionsView from './ConnectionsView.vue'
 import LogsView from './LogsView.vue'
 import ResourcesView from './ResourcesView.vue'
 import RulesView from './RulesView.vue'
+import ToolsView from './ToolsView.vue'
 
 type Store = ReturnType<typeof createStore>
 
@@ -172,5 +173,15 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     await settle(80)
     expect(desktop.wrapper.findAll('[data-testid="copy-log-line"]').length).toBeGreaterThan(0)
     expect(desktop.wrapper.findAll('[data-testid="log-line-more"]').length).toBeGreaterThan(0)
+  })
+
+  it('exposes on-demand bandwidth test entry in ToolsView and triggers store.openBandwidthTest (R8)', async () => {
+    const { wrapper, store } = await mountPage(ToolsView, { connected: true, compact: true })
+    const btn = wrapper.get('[data-testid="tool-bandwidth-test"]')
+    expect(btn.text()).toContain('带宽测速')
+    expect(store.bandwidthTestRequest.value).toBeNull()
+    await btn.trigger('click')
+    await flushPromises()
+    expect(store.bandwidthTestRequest.value).toMatchObject({ node: null })
   })
 })

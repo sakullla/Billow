@@ -245,9 +245,17 @@ const days = computed<{ date: string; upload: number; download: number }[]>(() =
   return out
 })
 
-/** A one-day range has nothing to compare, so the daily chart only shows for longer ranges. */
+/** A one-day range has nothing to compare day-over-day, so multi-day uses daily bars and today uses 24-hour bars (R43, R8). */
 const showsDaily = computed(
   () => days.value.length > 1 && days.value.some((day) => day.upload > 0 || day.download > 0),
+)
+
+const hourlyToday = computed(() => view.value?.hourly_today ?? [])
+const showsHourly = computed(
+  () =>
+    !showsDaily.value &&
+    range.value === 'today' &&
+    hourlyToday.value.some((point) => point.upload > 0 || point.download > 0),
 )
 
 function loadInsights(): Promise<unknown> {
@@ -287,12 +295,22 @@ function enableInsights() {
   void store.setTrafficInsights(true)
 }
 
+const hasInsightsData = computed(
+  () =>
+    Boolean(
+      insightsOn.value &&
+        insights.value &&
+        (insights.value.apps.length > 0 || insights.value.domains.length > 0),
+    ),
+)
+
 /** Export and clearing live behind ···; clearing opens a confirmation first. */
 const moreItems = computed<MenuItem[]>(() => {
   const hasEntries = Boolean(view.value?.entries.length)
+  const canExport = hasEntries || hasInsightsData.value
   const items: MenuItem[] = [
-    { id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !hasEntries || busy.value, testId: 'traffic-export-csv' },
-    { id: 'export-json', label: t('traffic.exportJson'), icon: 'download', disabled: !hasEntries || busy.value, testId: 'traffic-export-json' },
+    { id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !canExport || busy.value, testId: 'traffic-export-csv' },
+    { id: 'export-json', label: t('traffic.exportJson'), icon: 'download', disabled: !canExport || busy.value, testId: 'traffic-export-json' },
   ]
   if (insightsOn.value) {
     items.push({ id: 'clear-insights', label: tr('清除洞察数据'), icon: 'trash', divider: true, disabled: busy.value, testId: 'traffic-clear-insights' })
@@ -394,7 +412,7 @@ async function exportFile(content: string, mime: string, filename: string) {
 
 async function exportCsv() {
   const current = view.value
-  if (!current || !current.entries.length) return
+  if (!current || (!current.entries.length && !hasInsightsData.value)) return
   const header = ['date', 'profile', 'group', 'node', 'direct', 'download', 'upload', 'total']
   const lines = [
     header.join(','),
@@ -413,12 +431,54 @@ async function exportCsv() {
         .join(','),
     ),
   ]
+  if (insightsOn.value && insights.value) {
+    if (insights.value.apps.length) {
+      lines.push('')
+      lines.push('insight_kind,name,download,upload,total,proxy,direct')
+      for (const item of insights.value.apps) {
+        lines.push(
+          [
+            'app',
+            insightNameLabel(item.name),
+            item.download,
+            item.upload,
+            item.download + item.upload,
+            item.proxy,
+            item.direct,
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        )
+      }
+    }
+    if (insights.value.domains.length) {
+      if (!insights.value.apps.length) {
+        lines.push('')
+        lines.push('insight_kind,name,download,upload,total,proxy,direct')
+      }
+      for (const item of insights.value.domains) {
+        lines.push(
+          [
+            'domain',
+            insightNameLabel(item.name),
+            item.download,
+            item.upload,
+            item.download + item.upload,
+            item.proxy,
+            item.direct,
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        )
+      }
+    }
+  }
   await exportFile(`\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8', exportFilename('csv'))
 }
 
 async function exportJson() {
   const current = view.value
-  if (!current || !current.entries.length) return
+  if (!current || (!current.entries.length && !hasInsightsData.value)) return
   const payload = {
     exported_at: new Date().toISOString(),
     range: range.value,
@@ -437,7 +497,34 @@ async function exportJson() {
       total: row.download + row.upload,
     })),
     daily: days.value,
+    ...(showsHourly.value ? { hourly_today: hourlyToday.value } : {}),
     entries: current.entries,
+    ...(hasInsightsData.value && insights.value
+      ? {
+          insights: {
+            proxy: insights.value.proxy,
+            direct: insights.value.direct,
+            apps: insights.value.apps.map((item) => ({
+              name: insightNameLabel(item.name),
+              raw_name: item.name,
+              download: item.download,
+              upload: item.upload,
+              total: item.download + item.upload,
+              proxy: item.proxy,
+              direct: item.direct,
+            })),
+            domains: insights.value.domains.map((item) => ({
+              name: insightNameLabel(item.name),
+              raw_name: item.name,
+              download: item.download,
+              upload: item.upload,
+              total: item.download + item.upload,
+              proxy: item.proxy,
+              direct: item.direct,
+            })),
+          },
+        }
+      : {}),
   }
   await exportFile(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', exportFilename('json'))
 }
@@ -564,6 +651,10 @@ onBeforeUnmount(() => {
           </div>
 
           <DailyBars v-if="showsDaily" :days="days" />
+          <div v-else-if="showsHourly" class="traffic-hourly-wrap" data-testid="traffic-hourly-section">
+            <div class="small muted">{{ tr('今日 24 小时趋势') }}</div>
+            <DailyBars mode="hourly" :hourly="hourlyToday" />
+          </div>
 
           <p v-if="hasUnknownApp" class="muted small traffic-insight-note" data-testid="traffic-unknown-app-note">
             <Icon name="info" :size="13" />
@@ -1099,5 +1190,10 @@ onBeforeUnmount(() => {
 :global(.compact .traffic-table td.traffic-spacer) {
   display: block;
   width: 100%;
+}
+.traffic-hourly-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 </style>

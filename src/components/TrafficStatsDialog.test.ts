@@ -524,4 +524,41 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     await flushPromises()
     expect(store.app.value?.home_today_usage).toBe(true)
   })
+
+  it('shows 24-hour hourly bars on Today view and includes Insights apps & domains in CSV/JSON export (R8)', async () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      upload: hour === 14 ? 500 : 0,
+      download: hour === 14 ? 5000 : hour === 9 ? 1200 : 0,
+    }))
+    const exported: { filename: string; content: string }[] = []
+    const ctx = await setup(view({ hourly_today: hourly }), {
+      async exportTrafficStats(filename, content) {
+        exported.push({ filename, content })
+        return `/tmp/${filename}`
+      },
+    })
+    ctx.backend.trafficInsights = async () => INSIGHTS
+    const info = await createDemoBackend().appInfo()
+    ctx.store.app.value = { ...info, traffic_history: true, traffic_insights: true }
+    await flushPromises()
+
+    // Today view renders 24 hourly bars and no multi-day daily chart.
+    expect(document.querySelector('[data-testid="traffic-daily-bars"]')).toBeNull()
+    expect(document.querySelector('[data-testid="traffic-hourly-bars"]')).not.toBeNull()
+    expect(document.querySelectorAll('[data-testid="traffic-hourly-bar"]')).toHaveLength(24)
+
+    await menu('traffic-export-csv')
+    expect(exported).toHaveLength(1)
+    expect(exported[0]!.content).toContain('insight_kind,name,download,upload,total,proxy,direct')
+    expect(exported[0]!.content).toContain('app,Google Chrome,300,30,330,300,30')
+    expect(exported[0]!.content).toContain('domain,youtube.com,200,10,210,210,0')
+
+    await menu('traffic-export-json')
+    expect(exported).toHaveLength(2)
+    const parsed = JSON.parse(exported[1]!.content)
+    expect(parsed.hourly_today).toHaveLength(24)
+    expect(parsed.insights.apps.map((a: { name: string }) => a.name)).toContain('Google Chrome')
+    expect(parsed.insights.domains.map((d: { name: string }) => d.name)).toContain('youtube.com')
+  })
 })
