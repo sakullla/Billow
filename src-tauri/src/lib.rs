@@ -41,6 +41,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Emitter, Manager};
 
+pub(crate) struct BgTask(tauri::async_runtime::JoinHandle<()>);
+
+impl BgTask {
+    pub(crate) fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) fn spawn_bg<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) -> BgTask {
+    BgTask(tauri::async_runtime::spawn(fut))
+}
+
 use kernel::{
     ConnectResult, GithubReleaseClient, KernelManager, KernelStatus, PlatformTarget, parse_channel,
 };

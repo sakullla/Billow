@@ -10,7 +10,18 @@ import DnsImpactNotice from './components/DnsImpactNotice.vue'
 import Icon from './components/Icon.vue'
 import Modal from './components/Modal.vue'
 import TitleBar from './components/TitleBar.vue'
-import { createBackend, type Backend } from './lib/backend'
+import WebLoginGate from './components/WebLoginGate.vue'
+import {
+  createBackend,
+  createWebBackend,
+  hasUrlDemoOverride,
+  inTauri,
+  logoutWebServer,
+  probeWebServer,
+  type Backend,
+} from './lib/backend'
+import type { WebServerStatus } from './lib/types'
+import { WEB_SESSION } from './lib/webSession'
 import { formatSpeed, formatSpeedCompact } from './lib/format'
 import { getPlatformSurfaceBg, paletteFaviconDataUrl } from './lib/palettes'
 import { createStore, PAGES, resolvePage, setNativeSystemDark, STORE, type PageId, type SettingsTab, type Toast } from './lib/store'
@@ -37,6 +48,63 @@ const chrome = ref<WindowChrome>(props.chrome !== undefined ? props.chrome : det
 
 const store = createStore(props.backend ?? createBackend())
 provide(STORE, store)
+
+// ── Standalone billow-server Web Panel detection & session gate ──
+const needsWebProbe = !props.backend && !inTauri() && !hasUrlDemoOverride()
+const webProbing = ref(needsWebProbe)
+const webServerStatus = ref<WebServerStatus | null>(null)
+const isWebServerMode = computed(() => webServerStatus.value !== null)
+const webAuthRequired = computed(() => Boolean(webServerStatus.value?.auth_required))
+const webAuthenticated = ref(false)
+const webAuthReason = ref<string | null>(null)
+const webLoggingOut = ref(false)
+const showLoginGate = computed(() => isWebServerMode.value && webAuthRequired.value && !webAuthenticated.value)
+const canWebLogout = computed(() => isWebServerMode.value && webAuthRequired.value && webAuthenticated.value)
+
+function handleWebUnauthorized() {
+  if (unmounted || !isWebServerMode.value) return
+  if (webAuthRequired.value && !webAuthenticated.value) return
+  releaseTray?.()
+  releaseTray = null
+  paletteOpen.value = false
+  helpOpen.value = false
+  store.stop()
+  store.loaded.value = false
+  if (webServerStatus.value) {
+    webServerStatus.value = { ...webServerStatus.value, auth_required: true, authenticated: false }
+  }
+  webAuthReason.value = tr('登录状态已失效，请重新登录')
+  webAuthenticated.value = false
+}
+
+async function handleWebLogout() {
+  if (webLoggingOut.value) return
+  webLoggingOut.value = true
+  try {
+    await logoutWebServer().catch(() => undefined)
+  } finally {
+    webLoggingOut.value = false
+  }
+  if (unmounted) return
+  releaseTray?.()
+  releaseTray = null
+  paletteOpen.value = false
+  helpOpen.value = false
+  store.stop()
+  store.loaded.value = false
+  if (webServerStatus.value) {
+    webServerStatus.value = { ...webServerStatus.value, auth_required: true, authenticated: false }
+  }
+  webAuthReason.value = null
+  webAuthenticated.value = false
+}
+
+provide(WEB_SESSION, {
+  isServerMode: isWebServerMode,
+  canLogout: canWebLogout,
+  loggingOut: webLoggingOut,
+  logout: handleWebLogout,
+})
 
 // Diagnostics dialogs are their own chunks and load the first time they open (R9).
 const DnsQueryDialog = defineAsyncComponent(() => import('./components/DnsQueryDialog.vue'))
@@ -573,8 +641,8 @@ useHotkeys(
       allowInOverlay: binding.combo === paletteCombo,
       when:
         binding.combo === paletteCombo
-          ? () => !layerOpen() || (paletteOpen.value && layerDepth() === 1)
-          : () => !layerOpen(),
+          ? () => !webProbing.value && !showLoginGate.value && (!layerOpen() || (paletteOpen.value && layerDepth() === 1))
+          : () => !webProbing.value && !showLoginGate.value && !layerOpen(),
     })),
 )
 
@@ -857,6 +925,34 @@ function onGlobalContextMenu(event: MouseEvent) {
   event.preventDefault()
 }
 
+async function startStoreSession() {
+  releaseTray?.()
+  releaseTray = null
+  void store.backend.onTrayNavigate?.(onTrayNavigate).then((stop) => {
+    if (unmounted) stop()
+    else releaseTray = stop
+  })
+  await store.start()
+  if (!unmounted && !historyReady) initHistory()
+}
+
+async function activateWebBackend() {
+  const webBackend = createWebBackend({
+    onUnauthorized: handleWebUnauthorized,
+  })
+  store.setBackend(webBackend)
+  await startStoreSession()
+}
+
+async function onWebLoginSuccess() {
+  webAuthReason.value = null
+  if (webServerStatus.value) {
+    webServerStatus.value = { ...webServerStatus.value, authenticated: true }
+  }
+  webAuthenticated.value = true
+  await activateWebBackend()
+}
+
 onMounted(async () => {
   if (chrome.value === 'windows') {
     void isWindowDecorated().then((decorated) => {
@@ -864,10 +960,6 @@ onMounted(async () => {
     })
   }
   releaseInsets = installInsets()
-  void store.backend.onTrayNavigate?.(onTrayNavigate).then((stop) => {
-    if (unmounted) stop()
-    else releaseTray = stop
-  })
   darkQuery = window.matchMedia?.('(prefers-color-scheme: dark)') ?? null
   darkQuery?.addEventListener?.('change', onSchemeChange)
   releaseNativeScheme = onNativeSystemDark(onNativeScheme)
@@ -880,8 +972,26 @@ onMounted(async () => {
   window.addEventListener('billow-ios-back-progress', onIosBackProgress)
   window.addEventListener('billow-ios-back-cancel', onIosBackCancel)
   releaseLayerWatch = onLayerChange(handleLayerDepth)
-  await store.start()
-  if (!unmounted) initHistory()
+
+  if (needsWebProbe) {
+    const status = await probeWebServer()
+    if (unmounted) return
+    if (status) {
+      webServerStatus.value = status
+      chrome.value = null
+      webProbing.value = false
+      if (status.auth_required && !status.authenticated) {
+        webAuthenticated.value = false
+        return
+      }
+      webAuthenticated.value = true
+      await activateWebBackend()
+      return
+    }
+    webProbing.value = false
+  }
+
+  await startStoreSession()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
@@ -914,7 +1024,18 @@ defineExpose({ store })
 </script>
 
 <template>
+  <div v-if="webProbing" class="web-probe-screen" role="status" aria-busy="true" data-testid="web-probe-loading">
+    <span class="spinner" aria-hidden="true" />
+    <span class="sr-only">{{ tr('正在连接服务…') }}</span>
+  </div>
+  <WebLoginGate
+    v-else-if="showLoginGate"
+    :server-status="webServerStatus"
+    :reason="webAuthReason"
+    @authenticated="onWebLoginSuccess"
+  />
   <div
+    v-else
     class="shell"
     :class="[
       {
@@ -922,8 +1043,9 @@ defineExpose({ store })
         'is-scrolled': compact && mainScrolled,
         'title-collapsed': titleCollapsed,
         'sidebar-collapsed': !compact && sidebarCollapsed,
+        'web-server-mode': isWebServerMode,
       },
-      chrome ? `chrome chrome-${chrome}` : null,
+      chrome && !isWebServerMode ? `chrome chrome-${chrome}` : null,
     ]"
   >
     <div v-if="compact" class="mobile-status-veil" aria-hidden="true" />
@@ -1024,6 +1146,19 @@ defineExpose({ store })
           <span class="nav-item-label">{{ settingsPage.label }}</span>
           <span v-if="store.appUpdate.offer.value" class="tag nav-update-tag">{{ tr('更新') }}</span>
         </button>
+        <button
+          v-if="canWebLogout"
+          type="button"
+          class="nav-item side-logout"
+          :disabled="webLoggingOut"
+          :aria-label="sidebarCollapsed ? tr('退出登录') : undefined"
+          :title="tr('退出登录')"
+          data-testid="sidebar-web-logout"
+          @click="handleWebLogout"
+        >
+          <Icon name="log-out" :size="18" />
+          <span class="nav-item-label">{{ tr('退出登录') }}</span>
+        </button>
         <div
           class="side-status"
           :class="{ on: snap.connected && !store.connecting.value, pending: store.connecting.value }"
@@ -1077,7 +1212,7 @@ defineExpose({ store })
       </div>
     </aside>
 
-    <TitleBar v-if="chrome" :chrome="chrome" :brand="compact" />
+    <TitleBar v-if="chrome && !isWebServerMode" :chrome="chrome" :brand="compact" />
 
     <main ref="mainEl" class="main" :data-page="store.page.value" @scroll.passive="onMainScroll">
       <div v-if="showBack" class="back-bar">
@@ -1359,6 +1494,18 @@ defineExpose({ store })
 </template>
 
 <style scoped>
+.web-probe-screen {
+  display: grid;
+  place-items: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--ambient-canvas), var(--bg);
+}
+
+.side-logout:hover:not(:disabled) {
+  color: var(--poor-ink);
+}
+
 .kill-switch-banner {
   margin: var(--space-4) var(--page-pad-x, 24px) 0;
 }

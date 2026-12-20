@@ -83,6 +83,7 @@
 | **Windows 10 / 11（x64）** | `Billow_*_x64-setup.exe` | `Billow-Rust_*_x64-setup.exe` | 支持独立系统服务与 TUN 模式 |
 | **macOS（Apple Silicon）** | `Billow_*_aarch64.dmg` | `Billow-Rust_*_aarch64.dmg` | 见下方首次打开说明 |
 | **Linux（x64）** | `.AppImage` / `.deb` | `.AppImage` / `.deb` | 支持 GNOME/KDE/MATE/XFCE/Cinnamon |
+| **Linux 服务端 / 软路由（x64 / arm64）** | `billow-server_*_linux_*.tar.gz` | `billow-server_*_linux_*.tar.gz` | 单二进制内置网页控制面板（静态 `musl`，支持 OpenWrt / Docker / systemd） |
 | **Android 7.0+（arm64）** | `Billow_*_arm64.apk` | `Billow-Rust_*_arm64.apk` | 支持分应用 VPN 代理 |
 | **iOS（arm64）** | `Billow_*_ios_arm64.ipa` | `Billow-Rust_*_ios_arm64.ipa` | 含 Packet Tunnel 扩展与 GEO 数据，需使用含 Network Extensions 与 App Group 的描述文件重签安装 |
 
@@ -95,6 +96,23 @@
 > # Billow Rust 版
 > xattr -dr com.apple.quarantine /Applications/Billow-Rust.app
 > ```
+
+---
+
+## Linux / 软路由网页控制面板
+
+无桌面环境的 **Linux 服务器、NAS、旁路由与 OpenWrt / iStoreOS 软路由** 可直接部署单二进制 `billow-server`（内置完整 Billow Web UI，支持 Mihomo `v1.19.35` 与 Billow Rust 双内核，默认开启局域网密码鉴权与 SSE 实时推送）：
+
+```bash
+# Linux / OpenWrt 一键安装（自动识别 x86_64/arm64 与 systemd/procd）
+curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install-linux.sh | \
+  sudo BILLOW_WEB_SECRET="your-strong-password" sh
+
+# 或使用 Docker Compose 部署
+cd deploy && BILLOW_WEB_SECRET="your-strong-password" docker compose up -d
+```
+
+安装完成后在局域网浏览器访问 `http://<设备局域网IP>:9090` 即可远程控制。详细部署、OpenWrt `procd` 配置、防火墙与静态 `musl` 编译说明请查看 [Linux / 软路由部署指南](docs/linux-router-web-panel.md)。
 
 ---
 
@@ -166,6 +184,7 @@ npm run tauri -- dev                                           # 启动原生桌
 npm test                                                       # 运行前端单测
 npm run build                                                  # 类型检查与前端构建
 cargo test --manifest-path src-tauri/Cargo.toml --locked       # 运行 Tauri Rust 测试
+cargo test --manifest-path billow-server/Cargo.toml --locked   # 运行 Web 服务端单测与端到端测试
 cargo test --manifest-path native-kernel/Cargo.toml --locked   # 运行 Billow Rust 内核测试
 ```
 

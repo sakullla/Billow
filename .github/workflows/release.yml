@@ -411,9 +411,94 @@ jobs:
           path: src-tauri/.runtime-cache
           key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
 
+  build-web-server:
+    name: Build billow-server (${{ matrix.arch }})
+    needs: [gate, prepare]
+    if: needs.prepare.outputs.alreadyPublished != 'true' && (inputs.platforms == '' || inputs.platforms == 'all' || contains(inputs.platforms, 'linux'))
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
+            mihomo_key: linux-x86_64
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
+            mihomo_key: linux-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools pkg-config
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            billow-server -> target
+            native-kernel -> target
+          key: web-server-${{ matrix.target }}
+          cache-on-failure: true
+      - run: npm ci && npx vue-tsc --noEmit && npx vite build
+      - name: Build static billow-server and bundle kernel
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_EDITION: ${{ needs.prepare.outputs.edition }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          MIHOMO_KEY: ${{ matrix.mihomo_key }}
+        run: |
+          set -euo pipefail
+          export "${{ matrix.cc_env }}=musl-gcc"
+          cargo build --release --manifest-path billow-server/Cargo.toml --locked --target "$TARGET_TRIPLE"
+
+          STAGE="$RUNNER_TEMP/billow-server-pkg"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp "billow-server/target/$TARGET_TRIPLE/release/billow-server" "$STAGE/billow-server"
+          cp deploy/billow-server.service "$STAGE/billow-server.service"
+          cp deploy/openwrt/billow-server.init "$STAGE/billow-server.init"
+          cp deploy/install-linux.sh "$STAGE/install-linux.sh"
+
+          if [ "$RELEASE_EDITION" = "rust" ]; then
+            cargo build --release --manifest-path native-kernel/Cargo.toml --locked --target "$TARGET_TRIPLE" -p billow-kernel --bin billow-kernel
+            cp "native-kernel/target/$TARGET_TRIPLE/release/billow-kernel" "$STAGE/billow-kernel"
+          else
+            read -r MIHOMO_VER MIHOMO_ASSET MIHOMO_SHA < <(node -e '
+              const cfg = JSON.parse(require("node:fs").readFileSync("src-tauri/desktop-kernel.json", "utf8"));
+              const t = cfg.targets[process.env.MIHOMO_KEY];
+              console.log(cfg.version, t.asset, t.sha256);
+            ')
+            curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/${MIHOMO_ASSET}" -o "$RUNNER_TEMP/mihomo.gz"
+            echo "${MIHOMO_SHA}  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
+            gzip -dc "$RUNNER_TEMP/mihomo.gz" > "$STAGE/mihomo"
+            chmod +x "$STAGE/mihomo"
+          fi
+
+          TARBALL="$RUNNER_TEMP/billow-server_${RELEASE_VERSION}_linux_${TARGET_ARCH}.tar.gz"
+          tar -czf "$TARBALL" -C "$STAGE" .
+          gh release upload "$RELEASE_TAG" "$TARBALL" --clobber
+
   publish:
-    needs: [prepare, build]
-    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.prepare.outputs.alreadyPublished == 'true')
+    needs: [prepare, build, build-web-server]
+    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.prepare.outputs.alreadyPublished == 'true') && (needs.build-web-server.result == 'success' || needs.build-web-server.result == 'skipped')
     concurrency:
       group: publish-billow-${{ needs.prepare.outputs.edition }}
       cancel-in-progress: false

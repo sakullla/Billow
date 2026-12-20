@@ -226,6 +226,22 @@ const parityMessages: Record<string, string> = {
   '已达时长上限停止': 'Stopped at duration limit',
   '测速完成': 'Test completed',
   '测速已取消': 'Test cancelled',
+
+  // Standalone billow-server Web Panel & Login Gate
+  '远程管理面板': 'Web Panel',
+  '访问密码': 'Access password',
+  '输入管理面板访问密码': 'Enter web panel password',
+  '请输入访问密码': 'Please enter the access password',
+  '登录': 'Sign in',
+  '登录中…': 'Signing in…',
+  '密码错误，请重试': 'Incorrect password, please try again',
+  '尝试次数过多，请稍后再试': 'Too many attempts, please try again later',
+  '无法连接到服务器，请检查网络或服务状态': 'Unable to reach the server. Check your network or server status',
+  '登录失败，请稍后重试': 'Sign in failed, please try again later',
+  '登录状态已失效，请重新登录': 'Session expired. Please sign in again',
+  '退出登录': 'Sign out',
+  '切换语言': 'Switch language',
+  '正在连接服务…': 'Connecting to server…',
 }
 
 export default parityMessages

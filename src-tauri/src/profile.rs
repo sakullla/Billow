@@ -2453,7 +2453,7 @@ pub struct ProcessRuntime {
 
 struct MetricWatch<T> {
     latest: Arc<Mutex<Option<T>>>,
-    task: tauri::async_runtime::JoinHandle<()>,
+    task: crate::BgTask,
 }
 
 impl<T: Send + 'static> MetricWatch<T> {
@@ -2462,7 +2462,7 @@ impl<T: Send + 'static> MetricWatch<T> {
         watch: impl FnOnce(ControllerEndpoint, Arc<Mutex<Option<T>>>) -> F,
     ) -> Self {
         let latest = Arc::new(Mutex::new(None));
-        let task = tauri::async_runtime::spawn(watch(endpoint, Arc::clone(&latest)));
+        let task = crate::spawn_bg(watch(endpoint, Arc::clone(&latest)));
         Self { latest, task }
     }
 

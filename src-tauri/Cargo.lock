@@ -419,6 +419,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "ureq",
+ "url",
  "webview2-com",
  "windows-core",
  "zip 2.6.1",

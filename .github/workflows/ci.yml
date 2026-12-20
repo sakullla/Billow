@@ -40,13 +40,26 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'Linux'
         run: bash .github/scripts/install-linux-deps.sh
+      - uses: actions/setup-node@v7
+        if: runner.os == 'Linux'
+        with:
+          node-version: 22
+          cache: npm
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: |
             src-tauri -> target
+            billow-server -> target
             native-kernel -> target
       - run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+      - name: Test billow-server web panel backend
+        if: runner.os == 'Linux'
+        run: |
+          npm ci
+          npx vue-tsc --noEmit
+          npx vite build
+          cargo test --manifest-path billow-server/Cargo.toml --locked
       - name: Smoke test Windows DHCP and system hosts
         if: runner.os == 'Windows'
         run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --lib windows_dns_ -- --include-ignored --test-threads=1 --nocapture

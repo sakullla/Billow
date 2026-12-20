@@ -1,0 +1,20 @@
+[Unit]
+Description=Billow Headless Web Panel & Proxy Server
+Documentation=https://github.com/sakullla/Billow
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/billow-server
+EnvironmentFile=-/etc/billow/server.env
+WorkingDirectory=/var/lib/billow
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

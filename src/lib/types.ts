@@ -1921,6 +1921,20 @@ export interface ShellState {
   favorite_nodes: Record<string, string[]>
   /** Pinned proxy group names on the Home page (R7), synced via ShellBackup. */
   home_pinned_groups: string[]
+  /** True when the UI is served by standalone `billow-server`. */
+  server_mode?: boolean
+}
+
+/** Auth and host metadata reported by `GET /api/auth/status` on `billow-server`. */
+export interface WebServerStatus {
+  mode: 'server'
+  auth_required: boolean
+  authenticated: boolean
+  version: string
+  edition: string
+  listen?: string
+  host_os?: string
+  host_arch?: string
 }
 
 /** A backup file the WebDAV listing reports (R38). */

@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt / iStoreOS procd init script for billow-server
+# Install to /etc/init.d/billow-server && chmod +x /etc/init.d/billow-server
+# Enable: /etc/init.d/billow-server enable && /etc/init.d/billow-server start
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG="/usr/local/bin/billow-server"
+ENV_FILE="/etc/billow/server.env"
+DATA_DIR="/var/lib/billow"
+
+load_env() {
+    [ -f "$ENV_FILE" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            ""|\#*) continue ;;
+            *=*)
+                key="${line%%=*}"
+                val="${line#*=}"
+                # Strip optional surrounding quotes
+                val="${val#\"}"
+                val="${val%\"}"
+                val="${val#\'}"
+                val="${val%\'}"
+                procd_append_param env "${key}=${val}"
+                ;;
+        esac
+    done < "$ENV_FILE"
+}
+
+start_service() {
+    mkdir -p "$DATA_DIR"
+    procd_open_instance "billow-server"
+    procd_set_param command "$PROG"
+    procd_set_param env BILLOW_DATA_DIR="$DATA_DIR"
+    procd_append_param env BILLOW_ALLOW_LAN="1"
+    load_env
+    procd_set_param limits nofile="1048576 1048576"
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+reload_service() {
+    stop
+    start
+}

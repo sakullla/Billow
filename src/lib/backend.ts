@@ -115,6 +115,7 @@ import {
   type VisualRulesPreview,
   type WebdavSettings,
   type WebdavTestResult,
+  type WebServerStatus,
   type WifiSceneSettings,
   type WifiSceneStatus,
   type WinServiceStatus,
@@ -632,12 +633,130 @@ export function normalizeHotkeys(raw: unknown): HotkeySettings {
   }
 }
 
-function createTauriBackend(): Backend {
-  let nextExitRunId = Date.now() * 1000
-  const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
-    const { invoke } = await import('@tauri-apps/api/core')
-    return invoke<T>(command, args)
+export interface WebBackendOptions {
+  onUnauthorized?: () => void
+}
+
+export class WebAuthError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'WebAuthError'
+    this.status = status
   }
+}
+
+interface RpcTransport {
+  call<T>(command: string, args?: Record<string, unknown>): Promise<T>
+  listen(event: string, handler: (payload: unknown) => void): Promise<() => void>
+  upgradeGeo(keys: GeoKey[], jsdelivrOnce: boolean, onProgress: (item: GeoUpdate) => void): Promise<GeoBatch>
+}
+
+async function parseResponseBody(res: Response): Promise<unknown> {
+  if (res.status === 204) return undefined
+  if (typeof res.text === 'function') {
+    const text = await res.text()
+    if (!text) return undefined
+    try {
+      return JSON.parse(text)
+    } catch {
+      return text
+    }
+  }
+  if (typeof res.json === 'function') {
+    return res.json()
+  }
+  return undefined
+}
+
+function extractErrorMessage(body: unknown, status: number): string {
+  if (body && typeof body === 'object') {
+    const err = (body as Record<string, unknown>).error
+    if (typeof err === 'string' && err.trim()) return err
+  }
+  if (typeof body === 'string' && body.trim()) return body.trim()
+  return `HTTP ${status}`
+}
+
+/** True when URL query explicitly requests demo or platform preview mode (`?demo=` / `?platform=`). */
+export function hasUrlDemoOverride(search?: string): boolean {
+  const raw = search ?? (typeof window !== 'undefined' ? window.location?.search ?? '' : '')
+  if (!raw) return false
+  const params = new URLSearchParams(raw)
+  return params.has('demo') || params.has('platform')
+}
+
+/**
+ * Probe same-origin `GET /api/auth/status` to detect standalone `billow-server`.
+ * Never probes inside Tauri or when `?demo=` / `?platform=` preview overrides are present.
+ */
+export async function probeWebServer(timeoutMs = 2500): Promise<WebServerStatus | null> {
+  if (inTauri()) return null
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return null
+  if (hasUrlDemoOverride()) return null
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+  try {
+    const res = await fetch('/api/auth/status', {
+      method: 'GET',
+      credentials: 'same-origin',
+      signal: controller?.signal,
+    })
+    if (!res.ok) return null
+    const body = await parseResponseBody(res)
+    if (!body || typeof body !== 'object') return null
+    const record = body as Record<string, unknown>
+    if (record.mode !== 'server') return null
+    return {
+      mode: 'server',
+      auth_required: Boolean(record.auth_required),
+      authenticated: Boolean(record.authenticated),
+      version: typeof record.version === 'string' ? record.version : '',
+      edition: typeof record.edition === 'string' ? record.edition : '',
+      ...(typeof record.listen === 'string' ? { listen: record.listen } : {}),
+      ...(typeof record.host_os === 'string' ? { host_os: record.host_os } : {}),
+      ...(typeof record.host_arch === 'string' ? { host_arch: record.host_arch } : {}),
+    }
+  } catch {
+    return null
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
+export async function loginWebServer(secret: string): Promise<void> {
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ secret }),
+  })
+  const body = await parseResponseBody(res).catch(() => undefined)
+  if (!res.ok) {
+    throw new WebAuthError(extractErrorMessage(body, res.status), res.status)
+  }
+  if (body && typeof body === 'object' && (body as Record<string, unknown>).authenticated === false) {
+    throw new WebAuthError(extractErrorMessage(body, 401), 401)
+  }
+}
+
+export async function logoutWebServer(): Promise<void> {
+  const res = await fetch('/api/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin',
+  })
+  if (!res.ok) {
+    const body = await parseResponseBody(res).catch(() => undefined)
+    throw new WebAuthError(extractErrorMessage(body, res.status), res.status)
+  }
+}
+
+function createRpcBackend(transport: RpcTransport): Backend {
+  let nextExitRunId = Date.now() * 1000
+  const call = <T>(command: string, args?: Record<string, unknown>): Promise<T> =>
+    transport.call<T>(command, args)
   const snap = async (command: string, args?: Record<string, unknown>) =>
     normalizeSnapshot(await call<unknown>(command, args))
   const kern = async (command: string, args?: Record<string, unknown>) =>
@@ -660,6 +779,7 @@ function createTauriBackend(): Backend {
     locale?: unknown
     favorite_nodes?: unknown
     home_pinned_groups?: unknown
+    server_mode?: unknown
   }): ShellState => ({
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'system',
     palette: normalizePalette(raw.palette),
@@ -668,6 +788,7 @@ function createTauriBackend(): Backend {
     locale: normalizeLocale(raw.locale),
     favorite_nodes: toPlainFavoriteNodes(normalizeFavoriteNodes(raw.favorite_nodes)),
     home_pinned_groups: normalizeHomePinnedGroups(raw.home_pinned_groups),
+    ...(typeof raw.server_mode === 'boolean' ? { server_mode: raw.server_mode } : {}),
   })
 
   return {
@@ -901,9 +1022,8 @@ function createTauriBackend(): Backend {
     testNode: (node) => snap('test_node', { node }),
     testFailedNodes: (group) => snap('test_failed_nodes', { group: group ?? null }),
     cancelNodeTest: async () => Boolean(await call<unknown>('cancel_node_test')),
-    async onNodeTest(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('node-test', (event) => handler(normalizeNodeTest(event.payload)))
+    onNodeTest(handler) {
+      return transport.listen('node-test', (payload) => handler(normalizeNodeTest(payload)))
     },
 
     closeConnection: (id) => snap('close_connection', { id }),
@@ -959,10 +1079,9 @@ function createTauriBackend(): Backend {
         }),
       ),
     cancelServiceProbe: async () => Boolean(await call<unknown>('cancel_service_probe')),
-    async onServiceProbeItem(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('service-probe-item', (event) => {
-        const parsed = normalizeServiceProbeItemEvent(event.payload)
+    onServiceProbeItem(handler) {
+      return transport.listen('service-probe-item', (payload) => {
+        const parsed = normalizeServiceProbeItemEvent(payload)
         if (parsed) handler(parsed)
       })
     },
@@ -978,10 +1097,9 @@ function createTauriBackend(): Backend {
         }),
       ),
     cancelBandwidthTest: async () => Boolean(await call<unknown>('cancel_bandwidth_test')),
-    async onBandwidthTestProgress(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('bandwidth-test-progress', (event) => {
-        const parsed = normalizeBandwidthTestProgress(event.payload)
+    onBandwidthTestProgress(handler) {
+      return transport.listen('bandwidth-test-progress', (payload) => {
+        const parsed = normalizeBandwidthTestProgress(payload)
         if (parsed) handler(parsed)
       })
     },
@@ -992,10 +1110,9 @@ function createTauriBackend(): Backend {
           ...(runId != null ? { runId } : {}),
         }),
       ),
-    async onLeakTestItem(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('leak-test-item', (event) => {
-        const parsed = normalizeLeakTestItemEvent(event.payload)
+    onLeakTestItem(handler) {
+      return transport.listen('leak-test-item', (payload) => {
+        const parsed = normalizeLeakTestItemEvent(payload)
         if (parsed) handler(parsed)
       })
     },
@@ -1015,9 +1132,10 @@ function createTauriBackend(): Backend {
     setProfileAutoOptions: (id, autoTest, autoHideTimeouts, hideThreshold) =>
       snap('set_profile_auto_options', { id, autoTest, autoHideTimeouts, hideThreshold }),
     restoreAutoHidden: (id) => snap('restore_auto_hidden', { id }),
-    async onKillSwitchBlocking(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('kill-switch-blocking', (event) => handler(normalizeKillSwitchEvent(event.payload)))
+    onKillSwitchBlocking(handler) {
+      return transport.listen('kill-switch-blocking', (payload) =>
+        handler(normalizeKillSwitchEvent(payload)),
+      )
     },
     rules: () => rules('kernel_rules'),
     setRuleDisabled: (key, disabled) =>
@@ -1040,10 +1158,8 @@ function createTauriBackend(): Backend {
       return { providers: Array.isArray(raw.providers) ? raw.providers : [], error: raw.error ?? null }
     },
     providerAction: (kind, name, action) => call<void>('provider_action', { kind, name, action }),
-    async upgradeGeo(keys, jsdelivrOnce, onProgress) {
-      const { Channel } = await import('@tauri-apps/api/core')
-      const progress = new Channel<GeoUpdate>(onProgress)
-      return call<GeoBatch>('upgrade_geo', { keys, jsdelivrOnce, progress })
+    upgradeGeo(keys, jsdelivrOnce, onProgress) {
+      return transport.upgradeGeo(keys, jsdelivrOnce, onProgress)
     },
     openUwpTool: () => call<void>('open_uwp_tool'),
     listUwpApps: () => call<UwpApp[]>('list_uwp_apps'),
@@ -1149,41 +1265,164 @@ function createTauriBackend(): Backend {
         }),
       ),
 
-    async onChange(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('profile-changed', (event) => handler(normalizeSnapshot(event.payload)))
+    onChange(handler) {
+      return transport.listen('profile-changed', (payload) => handler(normalizeSnapshot(payload)))
     },
 
-    async onTrayNavigate(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('tray-navigate', (event) => {
-        if (typeof event.payload === 'string') handler(event.payload)
+    onTrayNavigate(handler) {
+      return transport.listen('tray-navigate', (payload) => {
+        if (typeof payload === 'string') handler(payload)
       })
     },
 
-    async onWifiSceneChanged(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('wifi-scene-changed', (event) =>
-        handler(normalizeWifiSceneStatus(event.payload)),
+    onWifiSceneChanged(handler) {
+      return transport.listen('wifi-scene-changed', (payload) =>
+        handler(normalizeWifiSceneStatus(payload)),
       )
     },
 
-    async onSyncStateChanged(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('sync-state-changed', (event) =>
-        handler(normalizeSyncStatus(event.payload)),
+    onSyncStateChanged(handler) {
+      return transport.listen('sync-state-changed', (payload) =>
+        handler(normalizeSyncStatus(payload)),
       )
     },
 
-    async onShellChanged(handler) {
-      const { listen } = await import('@tauri-apps/api/event')
-      return listen<unknown>('shell-changed', (event) => {
-        if (event.payload && typeof event.payload === 'object') {
-          handler(shellInfo(event.payload as Record<string, unknown>))
+    onShellChanged(handler) {
+      return transport.listen('shell-changed', (payload) => {
+        if (payload && typeof payload === 'object') {
+          handler(shellInfo(payload as Record<string, unknown>))
         }
       })
     },
   }
+}
+
+function createTauriBackend(): Backend {
+  const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<T>(command, args)
+  }
+  return createRpcBackend({
+    call,
+    async listen(event, handler) {
+      const { listen } = await import('@tauri-apps/api/event')
+      return listen<unknown>(event, (ev) => handler(ev.payload))
+    },
+    async upgradeGeo(keys, jsdelivrOnce, onProgress) {
+      const { Channel } = await import('@tauri-apps/api/core')
+      const progress = new Channel<GeoUpdate>(onProgress)
+      return call<GeoBatch>('upgrade_geo', { keys, jsdelivrOnce, progress })
+    },
+  })
+}
+
+export function createWebBackend(options?: WebBackendOptions): Backend {
+  let eventSource: EventSource | null = null
+  let totalListeners = 0
+  const listeners = new Map<string, Set<(payload: unknown) => void>>()
+  const boundEvents = new Map<string, EventListener>()
+
+  const call = async <T>(command: string, args?: Record<string, unknown>): Promise<T> => {
+    const res = await fetch(`/api/rpc/${encodeURIComponent(command)}`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(args ?? {}),
+    })
+    const body = await parseResponseBody(res)
+    if (res.status === 401) {
+      const message = extractErrorMessage(body, 401)
+      options?.onUnauthorized?.()
+      throw new WebAuthError(message, 401)
+    }
+    if (!res.ok) {
+      throw new Error(extractErrorMessage(body, res.status))
+    }
+    return body as T
+  }
+
+  const ensureEventSource = () => {
+    if (!eventSource && typeof EventSource !== 'undefined') {
+      eventSource = new EventSource('/api/events', { withCredentials: true })
+    }
+    return eventSource
+  }
+
+  const listen = async (
+    eventName: string,
+    handler: (payload: unknown) => void,
+  ): Promise<() => void> => {
+    let set = listeners.get(eventName)
+    if (!set) {
+      set = new Set()
+      listeners.set(eventName, set)
+    }
+    set.add(handler)
+    totalListeners += 1
+
+    const source = ensureEventSource()
+    if (source && !boundEvents.has(eventName)) {
+      const bound: EventListener = (ev) => {
+        const rawData = (ev as MessageEvent).data
+        let payload: unknown = rawData
+        if (typeof rawData === 'string') {
+          try {
+            payload = JSON.parse(rawData)
+          } catch {
+            payload = rawData
+          }
+        }
+        const current = listeners.get(eventName)
+        if (!current) return
+        for (const fn of Array.from(current)) {
+          fn(payload)
+        }
+      }
+      boundEvents.set(eventName, bound)
+      source.addEventListener(eventName, bound)
+    }
+
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      const current = listeners.get(eventName)
+      if (current) {
+        current.delete(handler)
+        if (current.size === 0) {
+          listeners.delete(eventName)
+          const bound = boundEvents.get(eventName)
+          if (bound) {
+            eventSource?.removeEventListener(eventName, bound)
+            boundEvents.delete(eventName)
+          }
+        }
+      }
+      totalListeners = Math.max(0, totalListeners - 1)
+      if (totalListeners === 0 && eventSource) {
+        eventSource.close()
+        eventSource = null
+        boundEvents.clear()
+      }
+    }
+  }
+
+  return createRpcBackend({
+    call,
+    listen,
+    async upgradeGeo(keys, jsdelivrOnce, onProgress) {
+      const unlisten = await listen('geo-update', (payload) => {
+        if (payload && typeof payload === 'object') {
+          onProgress(payload as GeoUpdate)
+        }
+      })
+      try {
+        return await call<GeoBatch>('upgrade_geo', { keys, jsdelivrOnce })
+      } finally {
+        unlisten()
+      }
+    },
+  })
 }
 
 /** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. */

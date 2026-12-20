@@ -1,0 +1,188 @@
+#!/bin/sh
+# Billow Web Panel Server installer for Linux (Debian/Ubuntu/Alpine/Arch) & OpenWrt / iStoreOS
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install-linux.sh | sudo sh
+#   sudo BILLOW_WEB_SECRET="your-strong-password" BILLOW_WEB_LISTEN="0.0.0.0:9090" sh install-linux.sh
+#   sudo sh install-linux.sh --tarball ./billow-server_0.1.83_linux_x86_64.tar.gz
+
+set -eu
+
+REPO="${BILLOW_REPO:-sakullla/Billow}"
+INSTALL_DIR="${BILLOW_INSTALL_DIR:-/usr/local/bin}"
+DATA_DIR="${BILLOW_DATA_DIR:-/var/lib/billow}"
+ENV_DIR="/etc/billow"
+ENV_FILE="${ENV_DIR}/server.env"
+LISTEN="${BILLOW_WEB_LISTEN:-0.0.0.0:9090}"
+SECRET="${BILLOW_WEB_SECRET:-}"
+ENGINE="${BILLOW_ENGINE:-mihomo}"
+AUTO_CONNECT="${BILLOW_AUTO_CONNECT:-1}"
+ENABLE_TUN="${BILLOW_TUN:-0}"
+VERSION="${BILLOW_VERSION:-latest}"
+TARBALL_PATH=""
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --tarball) TARBALL_PATH="$2"; shift 2 ;;
+        --version) VERSION="$2"; shift 2 ;;
+        --listen)  LISTEN="$2"; shift 2 ;;
+        --secret)  SECRET="$2"; shift 2 ;;
+        --engine)  ENGINE="$2"; shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--tarball <file.tar.gz>] [--version <vX.Y.Z|latest>] [--listen 0.0.0.0:9090] [--secret <pass>] [--engine mihomo|rust]"
+            exit 0
+            ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Please run this installer as root (e.g. sudo sh $0)" >&2
+    exit 1
+fi
+
+ARCH_RAW="$(uname -m)"
+case "$ARCH_RAW" in
+    x86_64|amd64) ARCH="x86_64" ;;
+    aarch64|arm64) ARCH="aarch64" ;;
+    *)
+        echo "Unsupported architecture: $ARCH_RAW (supported: x86_64, aarch64)" >&2
+        exit 1
+        ;;
+esac
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+download_file() {
+    url="$1"
+    out="$2"
+    if have curl; then
+        curl -fsSL "$url" -o "$out"
+    elif have wget; then
+        wget -qO "$out" "$url"
+    else
+        echo "Neither curl nor wget is available." >&2
+        exit 1
+    fi
+}
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+if [ -n "$TARBALL_PATH" ]; then
+    if [ ! -f "$TARBALL_PATH" ]; then
+        echo "Tarball not found: $TARBALL_PATH" >&2
+        exit 1
+    fi
+    ARCHIVE="$TARBALL_PATH"
+else
+    if [ "$VERSION" = "latest" ]; then
+        TAG="$(download_file "https://api.github.com/repos/${REPO}/releases/latest" - | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        if [ -z "$TAG" ]; then
+            echo "Failed to resolve latest release tag from GitHub." >&2
+            exit 1
+        fi
+    else
+        TAG="$VERSION"
+    fi
+    VER_NUM="${TAG#v}"
+    VER_NUM="${VER_NUM#rust-v}"
+    ARCHIVE="${TMP_DIR}/billow-server.tar.gz"
+    URL="https://github.com/${REPO}/releases/download/${TAG}/billow-server_${VER_NUM}_linux_${ARCH}.tar.gz"
+    echo "Downloading ${URL}..."
+    download_file "$URL" "$ARCHIVE"
+fi
+
+mkdir -p "$INSTALL_DIR" "$DATA_DIR" "$ENV_DIR"
+tar -xzf "$ARCHIVE" -C "$TMP_DIR"
+
+if [ ! -f "${TMP_DIR}/billow-server" ]; then
+    echo "Archive does not contain billow-server binary." >&2
+    exit 1
+fi
+
+install -m 0755 "${TMP_DIR}/billow-server" "${INSTALL_DIR}/billow-server"
+if [ -f "${TMP_DIR}/mihomo" ]; then
+    install -m 0755 "${TMP_DIR}/mihomo" "${INSTALL_DIR}/mihomo"
+fi
+if [ -f "${TMP_DIR}/billow-kernel" ]; then
+    install -m 0755 "${TMP_DIR}/billow-kernel" "${INSTALL_DIR}/billow-kernel"
+fi
+
+if [ ! -f "$ENV_FILE" ]; then
+    cat > "$ENV_FILE" <<EOF
+# Billow Web Panel Server configuration
+BILLOW_WEB_LISTEN=${LISTEN}
+BILLOW_DATA_DIR=${DATA_DIR}
+BILLOW_ENGINE=${ENGINE}
+BILLOW_ALLOW_LAN=1
+BILLOW_AUTO_CONNECT=${AUTO_CONNECT}
+BILLOW_TUN=${ENABLE_TUN}
+EOF
+    if [ -n "$SECRET" ]; then
+        printf 'BILLOW_WEB_SECRET=%s\n' "$SECRET" >> "$ENV_FILE"
+    fi
+    chmod 0600 "$ENV_FILE"
+fi
+
+if have systemctl && [ -d /run/systemd/system ]; then
+    echo "Installing systemd service..."
+    if [ -f "${TMP_DIR}/billow-server.service" ]; then
+        install -m 0644 "${TMP_DIR}/billow-server.service" /etc/systemd/system/billow-server.service
+    else
+        cat > /etc/systemd/system/billow-server.service <<'EOF'
+[Unit]
+Description=Billow Headless Web Panel & Proxy Server
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/billow-server
+EnvironmentFile=-/etc/billow/server.env
+WorkingDirectory=/var/lib/billow
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+    systemctl daemon-reload
+    systemctl enable --now billow-server
+elif [ -f /etc/rc.common ] && [ -d /etc/init.d ]; then
+    echo "Installing OpenWrt procd init service..."
+    if [ -f "${TMP_DIR}/billow-server.init" ]; then
+        install -m 0755 "${TMP_DIR}/billow-server.init" /etc/init.d/billow-server
+    else
+        echo "OpenWrt init script missing from archive; download deploy/openwrt/billow-server.init to /etc/init.d/billow-server." >&2
+    fi
+    if [ -x /etc/init.d/billow-server ]; then
+        /etc/init.d/billow-server enable
+        /etc/init.d/billow-server restart
+    fi
+else
+    echo "No systemd or OpenWrt procd detected. Start manually with:"
+    echo "  ${INSTALL_DIR}/billow-server --listen ${LISTEN} --data-dir ${DATA_DIR}"
+fi
+
+LAN_IP="$(ip route get 1.1.1.1 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -n 1 || true)"
+[ -z "$LAN_IP" ] && LAN_IP="<this-host-ip>"
+PORT="${LISTEN##*:}"
+
+echo ""
+echo "============================================================"
+echo "  Billow Web Panel Server installed!"
+echo "  LAN Panel : http://${LAN_IP}:${PORT}"
+echo "  Config    : ${ENV_FILE}"
+echo "  Data Dir  : ${DATA_DIR}"
+if [ -n "$SECRET" ]; then
+    echo "  Secret    : (configured via BILLOW_WEB_SECRET)"
+else
+    echo "  Secret    : auto-generated on first boot; check:"
+    echo "              cat ${DATA_DIR}/server.json"
+fi
+echo "============================================================"

@@ -17,6 +17,7 @@ import {
 } from '../lib/settings/catalog'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
+import { WEB_SESSION } from '../lib/webSession'
 import { vDragScroll } from '../lib/ui/dragScroll'
 import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
@@ -305,6 +306,7 @@ onBeforeUnmount(() => clearTimeout(flashTimer))
 
 /** Phone sub-pages go back through the app history when possible (App provides it). */
 const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab.value = 'home'))
+const webSession = inject(WEB_SESSION, null)
 </script>
 
 <template>
@@ -313,6 +315,17 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     <template v-if="atRoot">
       <header class="page-head settings-phone-head">
         <h1>{{ tr('设置') }}</h1>
+        <button
+          v-if="webSession?.canLogout.value"
+          type="button"
+          class="btn ghost sm"
+          :disabled="webSession.loggingOut.value"
+          data-testid="mobile-web-logout"
+          @click="webSession.logout()"
+        >
+          <Icon name="log-out" :size="15" />
+          <span>{{ tr('退出登录') }}</span>
+        </button>
       </header>
       <label class="settings-search">
         <Icon name="search" :size="16" />

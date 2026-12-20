@@ -2,6 +2,7 @@
 node_modules/
 dist/
 src-tauri/target/
+billow-server/target/
 src-tauri/gen/schemas
 *.key
 *.key.pub

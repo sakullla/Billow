@@ -1,5 +1,5 @@
 import { computed, inject, reactive, ref, shallowRef, watch, type InjectionKey } from 'vue'
-import type { Backend, NodeTestEvent } from './backend'
+import { inTauri, type Backend, type NodeTestEvent } from './backend'
 import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
 import { formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
@@ -2305,7 +2305,7 @@ export function createStore(backend: Backend) {
           }).catch(console.error)
           if (snapshot.value.packet_session_state == null && !iosEngines.value.length) requestVisiblePoll()
         }
-        if (backend.live) void appUpdate.checkAutomatically()
+        if (backend.live && inTauri()) void appUpdate.checkAutomatically()
       }
     }).catch(console.error)
     void backend.wifiSceneStatus().then((status) => {
@@ -2973,7 +2973,12 @@ export function createStore(backend: Backend) {
   }
 
   return {
-    backend,
+    get backend() {
+      return backend
+    },
+    setBackend(next: Backend) {
+      backend = next
+    },
     appUpdate,
     snapshot,
     kernel,

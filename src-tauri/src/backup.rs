@@ -770,7 +770,7 @@ fn backup_url(account: &WebDavAccount, name: &str) -> Result<String, String> {
     {
         return Err(i18n::tr(Key::WebdavUnknownBackup).to_string());
     }
-    let mut url = tauri::Url::parse(&directory)
+    let mut url = url::Url::parse(&directory)
         .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?;
     url.path_segments_mut()
         .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?
@@ -1730,7 +1730,7 @@ fn sync_file_url(account: &WebDavAccount, name: &str) -> Result<String, String> 
     {
         return Err(i18n::tr(Key::WebdavUnknownBackup).to_string());
     }
-    let mut url = tauri::Url::parse(&directory)
+    let mut url = url::Url::parse(&directory)
         .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?;
     url.path_segments_mut()
         .map_err(|_| i18n::tr(Key::WebdavInvalidServer).to_string())?

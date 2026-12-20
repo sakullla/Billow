@@ -1,0 +1,58 @@
+[package]
+name = "billow-server"
+version = "0.1.83"
+description = "Headless Billow Web Panel & Soft-Router Server"
+license = "GPL-3.0-only"
+edition = "2024"
+rust-version = "1.90"
+
+[[bin]]
+name = "billow-server"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+# Shared core dependencies (matching src-tauri)
+age = { version = "0.12", default-features = false, features = ["armor"] }
+base64 = "0.22"
+brotli-decompressor = "6"
+flate2 = "1.1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+md-5 = "0.10"
+quick-xml = "0.42"
+regex = "1"
+rquickjs = { version = "0.14", default-features = false, features = ["std"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+sha2 = "0.10"
+sys-locale = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+ureq = "2.12"
+url = "2"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+# Web server, SSE & auth dependencies
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+mime_guess = "2"
+rand = "0.8"
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[patch.crates-io]
+serde_yaml = { path = "../src-tauri/vendor/serde_yaml" }
