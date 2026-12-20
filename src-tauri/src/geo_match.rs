@@ -934,15 +934,21 @@ impl MmdbDb {
         let node_count = metadata
             .get("node_count")
             .and_then(MmdbValue::as_u64)
-            .ok_or_else(|| "MMDB 缺少 node_count".to_string())?;
+            .filter(|&n| n > 0)
+            .ok_or_else(|| "MMDB 缺少有效 node_count".to_string())?;
         let record_size = match metadata.get("record_size").and_then(MmdbValue::as_u64) {
             Some(r @ (16 | 24 | 28 | 32)) => r as u8,
             _ => return Err("MMDB record_size 不支持".to_string()),
         };
-        let ip_version = metadata
+        let ip_version = match metadata
             .get("ip_version")
             .and_then(MmdbValue::as_u64)
-            .unwrap_or(4) as u8;
+            .unwrap_or(4)
+        {
+            4 => 4u8,
+            6 => 6u8,
+            _ => return Err("MMDB ip_version 不支持".to_string()),
+        };
         let database_type = metadata
             .get("database_type")
             .and_then(MmdbValue::as_str)
@@ -1003,7 +1009,7 @@ impl MmdbDb {
         for _ in 0..96 {
             let record = self.read_record(&mut reader, node, false)?;
             if record >= self.node_count {
-                return Ok(0);
+                return Ok(record);
             }
             node = record;
         }
@@ -1044,36 +1050,50 @@ impl MmdbDb {
         Ok(value)
     }
 
+    fn decode_record_data(
+        &self,
+        reader: &mut MmdbReader<'_>,
+        record: u64,
+    ) -> Result<MmdbValue, String> {
+        let offset = record
+            .checked_sub(self.node_count)
+            .and_then(|d| usize::try_from(d).ok())
+            .and_then(|d| d.checked_add(self.tree_size))
+            .ok_or_else(|| "MMDB 数据指针无效".to_string())?;
+        if offset >= self.storage.len() {
+            return Err("MMDB 数据指针越界".to_string());
+        }
+        let (value, _) = decode_value(reader, offset, self.data_start, 0)?;
+        Ok(value)
+    }
+
     fn lookup(&self, ip: IpAddr) -> Result<Option<MmdbValue>, String> {
         let mut reader = MmdbReader::new(&self.storage);
-        let mapped_v4 = matches!((self.ip_version, ip), (6, IpAddr::V4(_)));
-        let raw = match ip {
-            IpAddr::V4(v4) => u32::from(v4) as u128,
-            IpAddr::V6(v6) => u128::from(v6),
+        let (total, mut node, raw): (u32, u64, u128) = match (self.ip_version, ip) {
+            (4, IpAddr::V4(v4)) => (32, 0, u32::from(v4) as u128),
+            (4, IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+                Some(v4) => (32, 0, u32::from(v4) as u128),
+                None => return Ok(None),
+            },
+            (6, IpAddr::V4(v4)) => (32, self.ipv4_start, u32::from(v4) as u128),
+            (6, IpAddr::V6(v6)) => (128, 0, u128::from(v6)),
+            _ => return Err("MMDB ip_version 不支持".to_string()),
         };
-        let (total, mut node) = if mapped_v4 {
-            (32u32, self.ipv4_start)
-        } else if ip.is_ipv4() {
-            (32, 0)
-        } else {
-            (128, 0)
-        };
+
+        if node == self.node_count {
+            return Ok(None);
+        }
+        if node > self.node_count {
+            return self.decode_record_data(&mut reader, node).map(Some);
+        }
+
         for bit in (0..total).rev() {
             let record = self.read_record(&mut reader, node, (raw >> bit) & 1 == 1)?;
             if record == self.node_count {
                 return Ok(None);
             }
             if record > self.node_count {
-                let offset = record
-                    .checked_sub(self.node_count)
-                    .and_then(|d| usize::try_from(d).ok())
-                    .and_then(|d| d.checked_add(self.tree_size))
-                    .ok_or_else(|| "MMDB 数据指针无效".to_string())?;
-                if offset >= self.storage.len() {
-                    return Err("MMDB 数据指针越界".to_string());
-                }
-                let (value, _) = decode_value(&mut reader, offset, self.data_start, 0)?;
-                return Ok(Some(value));
+                return self.decode_record_data(&mut reader, record).map(Some);
             }
             node = record;
         }
@@ -1430,6 +1450,68 @@ pub(crate) mod test_fixtures {
         out
     }
 
+    pub fn build_simple_mmdb_with_version(
+        database_type: &str,
+        ip_version: u64,
+        left_data: Option<&[u8]>,
+        right_data: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let node_count: u32 = 1;
+        let tree_size = 6usize;
+        let mut data_section = Vec::new();
+        let left_record = match left_data {
+            Some(bytes) => {
+                let rec = node_count + 16 + data_section.len() as u32;
+                data_section.extend_from_slice(bytes);
+                rec
+            }
+            None => node_count,
+        };
+        let right_record = match right_data {
+            Some(bytes) => {
+                let rec = node_count + 16 + data_section.len() as u32;
+                data_section.extend_from_slice(bytes);
+                rec
+            }
+            None => node_count,
+        };
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&left_record.to_be_bytes()[1..4]);
+        out.extend_from_slice(&right_record.to_be_bytes()[1..4]);
+        assert_eq!(out.len(), tree_size);
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&data_section);
+        out.extend_from_slice(MMDB_MARKER);
+
+        mmdb_map_header(4, &mut out);
+        mmdb_string("node_count", &mut out);
+        mmdb_uint(6, u64::from(node_count), &mut out);
+        mmdb_string("record_size", &mut out);
+        mmdb_uint(5, 24, &mut out);
+        mmdb_string("ip_version", &mut out);
+        mmdb_uint(5, ip_version, &mut out);
+        mmdb_string("database_type", &mut out);
+        mmdb_string(database_type, &mut out);
+        out
+    }
+
+    pub fn build_empty_node_mmdb(database_type: &str, ip_version: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(MMDB_MARKER);
+        mmdb_map_header(4, &mut out);
+        mmdb_string("node_count", &mut out);
+        mmdb_uint(6, 0, &mut out);
+        mmdb_string("record_size", &mut out);
+        mmdb_uint(5, 24, &mut out);
+        mmdb_string("ip_version", &mut out);
+        mmdb_uint(5, ip_version, &mut out);
+        mmdb_string("database_type", &mut out);
+        mmdb_string(database_type, &mut out);
+        out
+    }
+
     pub fn build_country_mmdb_entry(iso_code: &str) -> Vec<u8> {
         let mut out = Vec::new();
         mmdb_map_header(1, &mut out);
@@ -1604,5 +1686,73 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv4_only_mmdb_does_not_fabricate_hits_for_ipv6_addresses() {
+        let dir = temp_geo_dir("mmdb-v4-v6");
+        let country_mmdb = build_simple_mmdb(
+            "GeoLite2-Country",
+            &build_country_mmdb_entry("US"),
+            &build_country_mmdb_entry("CN"),
+        );
+        let asn_mmdb = build_simple_mmdb(
+            "GeoLite2-ASN",
+            &build_asn_mmdb_entry(13335, "Cloudflare"),
+            &build_asn_mmdb_entry(4134, "ChinaNet"),
+        );
+        fs::write(dir.join("Country.mmdb"), &country_mmdb).unwrap();
+        fs::write(dir.join("ASN.mmdb"), &asn_mmdb).unwrap();
+
+        // Standard IPv6 addresses must never be reinterpreted through the 32-bit IPv4 trie.
+        let v6_low: IpAddr = "2001:db8::1".parse().unwrap();
+        let v6_high: IpAddr = "8000::1".parse().unwrap();
+        assert_eq!(match_geoip(Some(&dir), v6_low, "US", false), GeoLookup::Matched(false));
+        assert_eq!(match_geoip(Some(&dir), v6_low, "CN", false), GeoLookup::Matched(false));
+        assert_eq!(match_geoip(Some(&dir), v6_high, "CN", false), GeoLookup::Matched(false));
+        assert_eq!(match_ip_asn(Some(&dir), v6_low, "13335"), GeoLookup::Matched(false));
+        assert_eq!(match_ip_asn(Some(&dir), v6_high, "4134"), GeoLookup::Matched(false));
+
+        // IPv4-mapped IPv6 addresses (::ffff:0:0/96) still unwrap to their IPv4 target.
+        let v4_mapped: IpAddr = "::ffff:1.1.1.1".parse().unwrap();
+        assert_eq!(match_geoip(Some(&dir), v4_mapped, "US", false), GeoLookup::Matched(true));
+        assert_eq!(match_ip_asn(Some(&dir), v4_mapped, "13335"), GeoLookup::Matched(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipv6_mmdb_honors_early_termination_on_ipv4_subtree_and_rejects_zero_nodes() {
+        // Case 1: ::/1 has no data (left == node_count), 8000::/1 maps to CN.
+        // Looking up IPv4 200.1.2.3 (leading bit 1) must return None, NOT fall back to root node 0 -> CN.
+        let no_v4_subtree = build_simple_mmdb_with_version(
+            "GeoLite2-Country",
+            6,
+            None,
+            Some(&build_country_mmdb_entry("CN")),
+        );
+        let db_no_v4 = MmdbDb::from_storage(MmdbStorage::Memory(no_v4_subtree)).unwrap();
+        assert!(db_no_v4.country_codes("200.1.2.3".parse().unwrap()).is_empty());
+        assert!(db_no_v4.country_codes("1.1.1.1".parse().unwrap()).is_empty());
+        assert_eq!(db_no_v4.country_codes("8000::1".parse().unwrap()), vec!["cn"]);
+
+        // Case 2: ::/1 maps directly to a data record ("US"), covering ::/96 (all IPv4).
+        // Both 1.1.1.1 and 200.1.2.3 must resolve to that terminal data record ("US").
+        let data_covers_v4 = build_simple_mmdb_with_version(
+            "GeoLite2-Country",
+            6,
+            Some(&build_country_mmdb_entry("US")),
+            None,
+        );
+        let db_covers_v4 = MmdbDb::from_storage(MmdbStorage::Memory(data_covers_v4)).unwrap();
+        assert_eq!(db_covers_v4.country_codes("1.1.1.1".parse().unwrap()), vec!["us"]);
+        assert_eq!(db_covers_v4.country_codes("200.1.2.3".parse().unwrap()), vec!["us"]);
+        assert!(db_covers_v4.country_codes("8000::1".parse().unwrap()).is_empty());
+
+        // Case 3: node_count == 0 must be rejected for both IPv4 and IPv6 MMDBs.
+        let zero_v4 = build_empty_node_mmdb("GeoLite2-Country", 4);
+        assert!(MmdbDb::from_storage(MmdbStorage::Memory(zero_v4)).is_err());
+        let zero_v6 = build_empty_node_mmdb("GeoLite2-Country", 6);
+        assert!(MmdbDb::from_storage(MmdbStorage::Memory(zero_v6)).is_err());
     }
 }

@@ -227,6 +227,36 @@ fn strip_keyword<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
+fn is_js_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || matches!(first, '_' | '$'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+fn parse_export_alias(part: &str) -> Option<(&str, &str)> {
+    let mut iter = part.split_whitespace();
+    let orig = iter.next()?;
+    let as_kw = iter.next()?;
+    let alias = iter.next()?;
+    if as_kw == "as" && iter.next().is_none() && is_js_ident(orig) && is_js_ident(alias) {
+        Some((orig, alias))
+    } else {
+        None
+    }
+}
+
+fn strip_export_prefix(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("export")?;
+    if rest.starts_with(char::is_whitespace) || rest.starts_with('{') {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 fn is_main_decl(rest: &str) -> bool {
     let rest = rest.trim_start();
     if let Some(after) = rest.strip_prefix("main") {
@@ -238,7 +268,7 @@ fn is_main_decl(rest: &str) -> bool {
 }
 
 fn is_js_entry_line(line: &str) -> bool {
-    let body = if let Some(after_export) = strip_keyword(line, "export") {
+    let body = if let Some(after_export) = strip_export_prefix(line) {
         if let Some(after_default) = strip_keyword(after_export, "default") {
             // Avoid matching YAML keys like `export default: value`.
             if after_default.starts_with(':') {
@@ -259,6 +289,22 @@ fn is_js_entry_line(line: &str) -> bool {
             if ident_end > 0 {
                 let tail = after_default[ident_end..].trim_start();
                 return !tail.starts_with(':');
+            }
+            return false;
+        }
+        if let Some(after_brace) = after_export.strip_prefix('{') {
+            if let Some(close) = after_brace.find('}') {
+                let inside = &after_brace[..close];
+                let tail = after_brace[close + 1..].trim_start();
+                if tail.starts_with(':') {
+                    return false;
+                }
+                return inside.split(',').any(|part| {
+                    let part = part.trim();
+                    part == "main"
+                        || parse_export_alias(part)
+                            .is_some_and(|(_, alias)| matches!(alias, "default" | "main"))
+                });
             }
             return false;
         }
@@ -509,9 +555,57 @@ const RESOLVE_MAIN: &str = r#"
 })()
 "#;
 
+fn advance_escape(source: &str, i: &mut usize) {
+    let bytes = source.as_bytes();
+    if *i + 1 >= bytes.len() {
+        *i = bytes.len();
+        return;
+    }
+    if bytes[*i + 1] == b'\r' && *i + 2 < bytes.len() && bytes[*i + 2] == b'\n' {
+        *i += 3;
+    } else {
+        let ch_len = source[*i + 1..].chars().next().map_or(0, char::len_utf8);
+        *i += 1 + ch_len;
+    }
+}
+
+/// Scans a template literal body starting immediately after `` ` `` or after the
+/// closing `}` of a `${...}` interpolation. Returns `true` if paused at `${`.
+fn scan_template_chunk(
+    source: &str,
+    i: &mut usize,
+    out: &mut String,
+    brace_depth: &mut usize,
+    template_stack: &mut Vec<usize>,
+) -> bool {
+    let bytes = source.as_bytes();
+    let start = *i;
+    while *i < bytes.len() {
+        if bytes[*i] == b'\\' {
+            advance_escape(source, i);
+            continue;
+        }
+        if bytes[*i] == b'`' {
+            *i += 1;
+            out.push_str(&source[start..*i]);
+            return false;
+        }
+        if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+            *i += 2;
+            out.push_str(&source[start..*i]);
+            template_stack.push(*brace_depth);
+            *brace_depth += 1;
+            return true;
+        }
+        *i += 1;
+    }
+    out.push_str(&source[start..*i]);
+    false
+}
+
 /// Safely transpiles top-level ESM `export` statements into classic script
-/// syntax while preserving line numbers and leaving strings/comments/nested
-/// blocks untouched.
+/// syntax while preserving line numbers and leaving strings/regexes/comments/
+/// nested blocks untouched.
 fn prepare_js_source(source: &str) -> String {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let bytes = source.as_bytes();
@@ -519,6 +613,8 @@ fn prepare_js_source(source: &str) -> String {
     let mut i = 0;
     let mut brace_depth: usize = 0;
     let mut at_stmt_start = true;
+    let mut can_start_regex = true;
+    let mut template_stack: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -548,15 +644,58 @@ fn prepare_js_source(source: &str) -> String {
             out.push_str(&source[start..i]);
             continue;
         }
-        // String or template literal
-        if matches!(b, b'\'' | b'"' | b'`') {
+        // Regex literal when `/` follows a regex-starting token
+        if b == b'/' && can_start_regex {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' {
+                    if i + 1 < bytes.len() && matches!(bytes[i + 1], b'\n' | b'\r') {
+                        break;
+                    }
+                    advance_escape(source, &mut i);
+                    continue;
+                }
+                if matches!(c, b'\n' | b'\r') {
+                    break;
+                }
+                if in_class {
+                    if c == b']' {
+                        in_class = false;
+                    }
+                    i += 1;
+                } else if c == b'[' {
+                    in_class = true;
+                    i += 1;
+                } else if c == b'/' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&source[start..i]);
+            at_stmt_start = false;
+            can_start_regex = false;
+            continue;
+        }
+        // Single- or double-quoted string (cannot span unescaped newlines in JS)
+        if matches!(b, b'\'' | b'"') {
             let quote = b;
             let start = i;
             i += 1;
             while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                if bytes[i] == b'\\' {
+                    advance_escape(source, &mut i);
                     continue;
+                }
+                if matches!(bytes[i], b'\n' | b'\r') {
+                    break;
                 }
                 if bytes[i] == quote {
                     i += 1;
@@ -566,6 +705,22 @@ fn prepare_js_source(source: &str) -> String {
             }
             out.push_str(&source[start..i]);
             at_stmt_start = false;
+            can_start_regex = false;
+            continue;
+        }
+        // Template literal (may span lines and contain `${...}` expressions)
+        if b == b'`' {
+            out.push('`');
+            i += 1;
+            let entered_expr = scan_template_chunk(
+                source,
+                &mut i,
+                &mut out,
+                &mut brace_depth,
+                &mut template_stack,
+            );
+            at_stmt_start = false;
+            can_start_regex = entered_expr;
             continue;
         }
 
@@ -574,16 +729,38 @@ fn prepare_js_source(source: &str) -> String {
             out.push('{');
             i += 1;
             at_stmt_start = true;
+            can_start_regex = true;
             continue;
         }
         if b == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
             out.push('}');
             i += 1;
-            at_stmt_start = true;
+            if template_stack.last() == Some(&brace_depth) {
+                template_stack.pop();
+                let entered_expr = scan_template_chunk(
+                    source,
+                    &mut i,
+                    &mut out,
+                    &mut brace_depth,
+                    &mut template_stack,
+                );
+                at_stmt_start = false;
+                can_start_regex = entered_expr;
+            } else {
+                at_stmt_start = true;
+                can_start_regex = true;
+            }
             continue;
         }
-        if matches!(b, b';' | b'\n' | b'\r') {
+        if b == b';' {
+            out.push(';');
+            i += 1;
+            at_stmt_start = true;
+            can_start_regex = true;
+            continue;
+        }
+        if matches!(b, b'\n' | b'\r') {
             out.push(b as char);
             i += 1;
             at_stmt_start = true;
@@ -595,77 +772,133 @@ fn prepare_js_source(source: &str) -> String {
             continue;
         }
 
-        // Top-level `export` statement
-        if brace_depth == 0
-            && at_stmt_start
-            && source[i..].starts_with("export")
-            && source[i + 6..]
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_whitespace() || ch == '{')
-        {
-            let after_export = &source[i + 6..];
-            let ws_len = after_export
-                .bytes()
-                .take_while(|&c| c == b' ' || c == b'\t')
-                .count();
-            let rest = &after_export[ws_len..];
-
-            if let Some(after_default) = rest.strip_prefix("default") {
-                if after_default
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | '{' | '['))
-                {
-                    out.push_str("globalThis.__billowDefaultExport =");
-                    i += 6 + ws_len + "default".len();
-                    at_stmt_start = false;
-                    continue;
-                }
+        // Identifiers & keywords (including top-level `export`)
+        if b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
+            {
+                i += 1;
             }
-            if rest.starts_with('{') {
-                // Rewrite single-line `export { main }` or `export { fn as default }`
-                if let Some(close_rel) = rest.find('}') {
-                    let inside = &rest[1..close_rel];
-                    if !inside.contains('\n') {
-                        let mut default_expr = None;
-                        for part in inside.split(',') {
-                            let part = part.trim();
-                            if let Some((orig, alias)) = part.split_once(" as ") {
-                                if alias.trim() == "default" {
-                                    default_expr = Some(orig.trim());
-                                }
-                            }
-                        }
-                        if let Some(expr) = default_expr {
-                            out.push_str("globalThis.__billowDefaultExport = ");
-                            out.push_str(expr);
-                        } else {
-                            out.push_str("/* export */");
-                        }
-                        i += 6 + ws_len + close_rel + 1;
+            let ident = &source[start..i];
+
+            if ident == "export" && brace_depth == 0 && at_stmt_start {
+                let after_export = &source[i..];
+                let ws_len = after_export
+                    .bytes()
+                    .take_while(|&c| c == b' ' || c == b'\t')
+                    .count();
+                let rest = &after_export[ws_len..];
+
+                if let Some(after_default) = rest.strip_prefix("default") {
+                    let is_boundary = !after_default
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'));
+                    if is_boundary {
+                        out.push_str("globalThis.__billowDefaultExport =");
+                        i += ws_len + "default".len();
                         at_stmt_start = false;
+                        can_start_regex = true;
                         continue;
                     }
                 }
+                if rest.starts_with('{') {
+                    // Rewrite single-line `export { main }` or `export { fn as default }`
+                    if let Some(close_rel) = rest.find('}') {
+                        let inside = &rest[1..close_rel];
+                        if !inside.contains('\n') {
+                            let mut default_expr = None;
+                            let mut main_expr = None;
+                            for part in inside.split(',') {
+                                let part = part.trim();
+                                if let Some((orig, alias)) = parse_export_alias(part) {
+                                    if alias == "default" {
+                                        default_expr = Some(orig);
+                                    } else if alias == "main" {
+                                        main_expr = Some(orig);
+                                    }
+                                }
+                            }
+                            if let Some(expr) = default_expr.or(main_expr) {
+                                out.push_str("globalThis.__billowDefaultExport = ");
+                                out.push_str(expr);
+                            } else {
+                                out.push_str("/* export */");
+                            }
+                            i += ws_len + close_rel + 1;
+                            at_stmt_start = false;
+                            can_start_regex = false;
+                            continue;
+                        }
+                    }
+                }
+                // `export function ...` / `export async function ...` / `export const|let|var ...`
+                let is_decl_kw = ["function", "async", "const", "let", "var"].iter().any(|kw| {
+                    rest.strip_prefix(kw).is_some_and(|after| {
+                        !after
+                            .as_bytes()
+                            .first()
+                            .is_some_and(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+                    })
+                });
+                if is_decl_kw {
+                    i += ws_len;
+                    at_stmt_start = false;
+                    can_start_regex = true;
+                    continue;
+                }
             }
-            // `export function ...` / `export async function ...` / `export const|let|var ...`
-            if rest.starts_with("function")
-                || rest.starts_with("async")
-                || rest.starts_with("const")
-                || rest.starts_with("let")
-                || rest.starts_with("var")
-            {
-                i += 6 + ws_len;
-                at_stmt_start = false;
-                continue;
-            }
+
+            out.push_str(ident);
+            at_stmt_start = false;
+            can_start_regex = matches!(
+                ident,
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "instanceof"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "else"
+                    | "do"
+                    | "yield"
+                    | "await"
+                    | "of"
+            );
+            continue;
+        }
+
+        // `++` / `--` keep previous regex-start state (postfix `x++ / 2` is division)
+        if (b == b'+' || b == b'-') && i + 1 < bytes.len() && bytes[i + 1] == b {
+            out.push(b as char);
+            out.push(b as char);
+            i += 2;
+            at_stmt_start = false;
+            continue;
+        }
+
+        if matches!(
+            b,
+            b'(' | b'[' | b',' | b':' | b'?' | b'=' | b'!' | b'&' | b'|' | b'^' | b'~' | b'+'
+                | b'-' | b'*' | b'%' | b'<' | b'>' | b'/'
+        ) {
+            out.push(b as char);
+            i += 1;
+            at_stmt_start = false;
+            can_start_regex = true;
+            continue;
         }
 
         let ch = source[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
         at_stmt_start = false;
+        can_start_regex = false;
     }
 
     out
@@ -953,5 +1186,51 @@ mod tests {
 
         let err_line = run(BASE, "export default function main(config) {\n  return config.nope.x\n}\n").unwrap_err();
         assert!(err_line.contains("第 2 行"), "line number should be preserved: {err_line}");
+    }
+
+    #[test]
+    fn transpiles_esm_exports_after_regex_literals_and_detects_export_as_default() {
+        // Regex containing quotes (`/'/`, `/["']/`) and unbalanced braces (`/\{/`, `/[{]/`)
+        let script_with_regexes = r#"
+function stripQuotes(s) {
+  return s.replace(/["']/g, '').replace(/'/g, '').replace(/\{/g, '(').replace(/[{]/g, '(');
+}
+const braceRe = /\{/;
+const ratio = 10 / 2 + 6 / 3;
+const templ = `brace ${ ({ a: 1 }).a }`;
+export default function main(config) {
+  config.cleaned = stripQuotes(`"a'b{c"`);
+  config.hasBrace = braceRe.test('{');
+  config.ratio = ratio;
+  config.templ = templ;
+  return config;
+}
+"#;
+        assert_eq!(kind_of(script_with_regexes), OverrideKind::Script);
+        let value = run(BASE, script_with_regexes).unwrap();
+        assert_eq!(value["cleaned"], "ab(c");
+        assert_eq!(value["hasBrace"], true);
+        assert_eq!(value["ratio"], 7);
+        assert_eq!(value["templ"], "brace 1");
+
+        // `export { fn as default }` must be both detected by kind_of and executed cleanly
+        let named_as_default = r#"
+function customOverride(config) {
+  config['mixed-port'] = 7915;
+  return config;
+}
+export { customOverride as default };
+"#;
+        assert_eq!(kind_of(named_as_default), OverrideKind::Script);
+        let value2 = run(BASE, named_as_default).unwrap();
+        assert_eq!(value2["mixed-port"], 7915);
+
+        // `export { fn as main }` and `export{ fn as default }` also work, while YAML stays Yaml
+        assert_eq!(kind_of("function f(c) { return c }\nexport{ f as default }\n"), OverrideKind::Script);
+        assert_eq!(kind_of("function f(c) { return c }\nexport { f as main }\n"), OverrideKind::Script);
+        assert_eq!(
+            kind_of("notes: |\n  export { fn as default }\n"),
+            OverrideKind::Yaml
+        );
     }
 }

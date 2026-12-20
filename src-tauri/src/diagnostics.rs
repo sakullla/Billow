@@ -1694,11 +1694,14 @@ enum SubRuleOutcome {
 }
 
 fn evaluate_sub_rule_row(
+    row_index: usize,
+    rule_key: Option<&str>,
     payload: &str,
     sub_rule_name: &str,
     modifiers: RuleModifiers,
     target: &ParsedRuleTarget,
     ctx: &RuleEvalContext<'_>,
+    uncertain_out: &mut Vec<RuleMatchUncertain>,
     depth: usize,
 ) -> SubRuleOutcome {
     if depth > 8 {
@@ -1744,7 +1747,6 @@ fn evaluate_sub_rule_row(
         };
     };
 
-    let mut first_uncertain: Option<(String, Option<String>, bool)> = None;
     for item in sub_seq {
         let Some(line) = item.as_str() else {
             continue;
@@ -1757,11 +1759,14 @@ fn evaluate_sub_rule_row(
         let norm_sub = normalize_rule_kind(&sub_kind);
         if norm_sub == "subrule" {
             match evaluate_sub_rule_row(
+                row_index,
+                rule_key,
                 &sub_payload,
                 &sub_proxy,
                 sub_mods,
                 target,
                 ctx,
+                uncertain_out,
                 depth + 1,
             ) {
                 SubRuleOutcome::Matched { proxy, sub_rule } => {
@@ -1773,9 +1778,16 @@ fn evaluate_sub_rule_row(
                     provider_name,
                     needs_dns,
                 } => {
-                    if first_uncertain.is_none() {
-                        first_uncertain = Some((reason, provider_name, needs_dns));
-                    }
+                    uncertain_out.push(RuleMatchUncertain {
+                        row_index,
+                        rule_key: rule_key.map(str::to_string),
+                        kind: sub_kind,
+                        payload: sub_payload,
+                        proxy: sub_proxy,
+                        reason,
+                        provider_name,
+                        needs_dns,
+                    });
                 }
             }
             continue;
@@ -1803,7 +1815,14 @@ fn evaluate_sub_rule_row(
                 }
             }
         } else {
-            evaluate_explicit_rule_with_ctx(&sub_kind, &sub_payload, sub_mods, target, Some(ctx), depth + 1)
+            evaluate_explicit_rule_with_ctx(
+                &sub_kind,
+                &sub_payload,
+                sub_mods,
+                target,
+                Some(ctx),
+                depth + 1,
+            )
         };
         match eval {
             RuleEval::Matched(_) => {
@@ -1818,21 +1837,21 @@ fn evaluate_sub_rule_row(
                 provider_name,
                 needs_dns,
             } => {
-                if first_uncertain.is_none() {
-                    first_uncertain = Some((reason, provider_name, needs_dns));
-                }
+                uncertain_out.push(RuleMatchUncertain {
+                    row_index,
+                    rule_key: rule_key.map(str::to_string),
+                    kind: sub_kind,
+                    payload: sub_payload,
+                    proxy: sub_proxy,
+                    reason,
+                    provider_name,
+                    needs_dns,
+                });
             }
         }
     }
 
-    match first_uncertain {
-        Some((reason, provider_name, needs_dns)) => SubRuleOutcome::Uncertain {
-            reason,
-            provider_name,
-            needs_dns,
-        },
-        None => SubRuleOutcome::NotMatched,
-    }
+    SubRuleOutcome::NotMatched
 }
 
 /// Evaluates `input` top-down against `rows` (aligned with `RulesView`), penetrating
@@ -1908,6 +1927,7 @@ pub(crate) fn match_rules_with_resolver(
 
         let norm_kind = normalize_rule_kind(&row.kind);
         let mut effective_proxy = row.proxy.clone();
+        let mut sub_uncertain: Vec<RuleMatchUncertain> = Vec::new();
 
         let eval = if norm_kind == "ruleset" {
             match crate::resources::match_rule_provider_in_config_with_ctx(
@@ -1932,7 +1952,17 @@ pub(crate) fn match_rules_with_resolver(
                 }
             }
         } else if norm_kind == "subrule" {
-            match evaluate_sub_rule_row(&row.payload, &row.proxy, modifiers, &target, &ctx, 0) {
+            match evaluate_sub_rule_row(
+                row_index,
+                row.key.as_deref(),
+                &row.payload,
+                &row.proxy,
+                modifiers,
+                &target,
+                &ctx,
+                &mut sub_uncertain,
+                0,
+            ) {
                 SubRuleOutcome::Matched { proxy, sub_rule } => {
                     effective_proxy = proxy;
                     RuleEval::Matched(Some(sub_rule))
@@ -1972,6 +2002,8 @@ pub(crate) fn match_rules_with_resolver(
             }
             continue;
         }
+
+        preceding_uncertain.extend(sub_uncertain);
 
         match eval {
             RuleEval::Matched(sub_rule) => {
@@ -7411,5 +7443,96 @@ rules:
         let cmp_same = dns_compare_query_with(udp_res.clone(), udp_res, udp_addr.to_string());
         assert!(!cmp_same.fake_ip_detected);
         assert!(!cmp_same.differs);
+    }
+
+    #[test]
+    fn sub_rule_preserves_preceding_uncertain_entries_before_fallback_match() {
+        let yaml = r#"
+sub-rules:
+  media:
+    - DST-PORT,8443,HighPort
+    - GEOIP,JP,Japan
+    - MATCH,DefaultMedia
+  fallthrough:
+    - DST-PORT,9000,SpecialPort
+rules:
+  - SUB-RULE,(DOMAIN-SUFFIX,media.example.com),media
+  - SUB-RULE,(DOMAIN-SUFFIX,edge.example.com),fallthrough
+  - MATCH,Fallback
+"#;
+        let rows = test_match_rows(yaml, &[]);
+
+        // 1. Without dst_port and without DNS/GEO DB, DST-PORT & GEOIP sub-rules are
+        // uncertain ahead of MATCH,DefaultMedia and MUST be surfaced in preceding_uncertain.
+        let res = match_rules_with_options(
+            &rows,
+            yaml,
+            None,
+            None,
+            None,
+            &RuleMatchInput {
+                target: "cdn.media.example.com".into(),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        let hit = res.matched.as_ref().expect("fallback sub-rule matches");
+        assert_eq!(hit.row_index, 0);
+        assert_eq!(hit.proxy, "DefaultMedia");
+        assert_eq!(hit.sub_rule.as_deref(), Some("MATCH,DefaultMedia"));
+        assert_eq!(res.preceding_uncertain.len(), 2);
+        assert_eq!(res.preceding_uncertain[0].row_index, 0);
+        assert_eq!(res.preceding_uncertain[0].kind, "DST-PORT");
+        assert_eq!(res.preceding_uncertain[0].proxy, "HighPort");
+        assert_eq!(res.preceding_uncertain[1].row_index, 0);
+        assert_eq!(res.preceding_uncertain[1].kind, "GEOIP");
+        assert_eq!(res.preceding_uncertain[1].proxy, "Japan");
+        assert!(res.preceding_uncertain[1].needs_dns);
+
+        // 2. When a SUB-RULE falls through without matching any sub-rule, its uncertain
+        // sub-rules remain recorded ahead of the top-level MATCH,Fallback.
+        let res_ft = match_rules_with_options(
+            &rows,
+            yaml,
+            None,
+            None,
+            None,
+            &RuleMatchInput {
+                target: "api.edge.example.com".into(),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        let hit_ft = res_ft.matched.as_ref().expect("top-level fallback matches");
+        assert_eq!(hit_ft.row_index, 2);
+        assert_eq!(hit_ft.proxy, "Fallback");
+        assert_eq!(res_ft.preceding_uncertain.len(), 1);
+        assert_eq!(res_ft.preceding_uncertain[0].row_index, 1);
+        assert_eq!(res_ft.preceding_uncertain[0].kind, "DST-PORT");
+        assert_eq!(res_ft.preceding_uncertain[0].proxy, "SpecialPort");
+
+        // 3. Disabled SUB-RULE must not leak uncertain sub-rules into preceding_uncertain.
+        let mut disabled_rows = test_match_rows(yaml, &[]);
+        disabled_rows[0].disabled = true;
+        let res_disabled = match_rules_with_options(
+            &disabled_rows,
+            yaml,
+            None,
+            None,
+            None,
+            &RuleMatchInput {
+                target: "cdn.media.example.com".into(),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        assert_eq!(
+            res_disabled.matched.as_ref().map(|m| m.proxy.as_str()),
+            Some("Fallback")
+        );
+        assert!(res_disabled.preceding_uncertain.is_empty());
     }
 }
