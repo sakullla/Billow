@@ -14,6 +14,9 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
     private var pump: PacketPump?
     private var pathMonitor: TunnelPathMonitor?
     private var groupId: String?
+    private var activeStore: AppGroupStore?
+    private var appliedTuning: TunnelNetworkTuning?
+    private var updatingRoutes = false
     private var stopping = false
     private var pendingStart: ((Error?) -> Void)?
     private let commandQueue = DispatchQueue(label: "billow.mihomo.commands")
@@ -26,11 +29,12 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.pendingStart = completionHandler
-            self.start()
+            let startOverrides = ProviderSupport.tuningOverrides(from: options)
+            self.start(startOverrides: startOverrides)
         }
     }
 
-    private func start() {
+    private func start(startOverrides: TunnelTuningOverrides) {
         stopping = false
         let proto = protocolConfiguration as? NETunnelProviderProtocol
         groupId = BillowEngineIdentity.appGroup(from: proto)
@@ -38,6 +42,7 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
             completeStart(error: BillowVPNError.make(.resourceInvalid, "App Group unavailable"))
             return
         }
+        activeStore = store
         let eng = BillowMihomoEngine(provider: self)
         engine = eng
         do {
@@ -46,7 +51,15 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
             completeStart(error: error)
             return
         }
-        configureNetwork { [self, eng] error in
+        let tuningOverrides = ProviderSupport.mergedTuningOverrides(
+            base: proto?.providerConfiguration,
+            override: startOverrides
+        )
+        let configURL = eng.version.map {
+            store.versionURL($0).appendingPathComponent(AppGroupLayout.configFile)
+        }
+        let tuning = ProviderSupport.loadTunnelTuning(configURL: configURL, overrides: tuningOverrides)
+        configureNetwork(tuning: tuning) { [self, eng] error in
             self.commandQueue.async { [self, eng] in
                 guard self.engine === eng, !self.stopping else { return }
                 if let error {
@@ -55,6 +68,7 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
                                                                  underlying: error))
                     return
                 }
+                self.appliedTuning = tuning
                 let pump = PacketPump(flow: self.packetFlow, ingest: mihomoIngest) { [weak self, weak eng] failure in
                     guard let self, let eng else { return }
                     self.commandQueue.async {
@@ -86,14 +100,18 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
 
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         commandQueue.async { [weak self] in
-            completionHandler?(self?.handle(messageData))
+            guard let self else {
+                completionHandler?(nil)
+                return
+            }
+            self.handle(messageData, completionHandler: completionHandler)
         }
     }
 
     // MARK: - Network settings and path
 
-    private func configureNetwork(completion: @escaping (Error?) -> Void) {
-        let settings = ProviderSupport.networkSettings(ipv6Enabled: true)
+    private func configureNetwork(tuning: TunnelNetworkTuning, completion: @escaping (Error?) -> Void) {
+        let settings = ProviderSupport.networkSettings(ipv6Enabled: true, tuning: tuning)
         setTunnelNetworkSettings(settings, completionHandler: completion)
     }
 
@@ -110,33 +128,73 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - Commands from the host
 
-    private func handle(_ data: Data) -> Data? {
+    private func handle(_ data: Data, completionHandler: ((Data?) -> Void)?) {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let raw = object[ProviderMessageKey.command] as? String,
               let command = ProviderCommand(rawValue: raw)
         else {
-            return reply(error: BillowVPNError.make(.unsupportedCommand, "unparsable provider message"))
+            completionHandler?(reply(error: BillowVPNError.make(.unsupportedCommand, "unparsable provider message")))
+            return
         }
         switch command {
         case .status:
             // Canonical `ProviderStatus`, same as status/mihomo.json, so the
             // host decodes identity/version/error from the reply.
-            return ProviderSupport.encodeStatus(currentStatus())
+            completionHandler?(ProviderSupport.encodeStatus(currentStatus()))
         case .reload:
             guard let engine else {
-                return reply(error: BillowVPNError.make(.engineStopped, "engine not running"))
+                completionHandler?(reply(error: BillowVPNError.make(.engineStopped, "engine not running")))
+                return
             }
+            guard !updatingRoutes else {
+                completionHandler?(reply(error: BillowVPNError.make(.providerFailed, "Updating tunnel routes")))
+                return
+            }
+            let reloadOverrides = ProviderSupport.tuningOverrides(from: object)
+            let previousTuning = appliedTuning ?? TunnelNetworkTuning()
             do {
                 try engine.reload()
-                return reply()
             } catch {
-                return reply(error: error)
+                completionHandler?(reply(error: error))
+                return
+            }
+            let configURL = engine.version.flatMap { version in
+                activeStore?.versionURL(version).appendingPathComponent(AppGroupLayout.configFile)
+            }
+            let nextTuning = ProviderSupport.loadTunnelTuning(configURL: configURL, overrides: reloadOverrides)
+            guard nextTuning != previousTuning else {
+                publishStatus(running: true)
+                completionHandler?(reply())
+                return
+            }
+            updatingRoutes = true
+            configureNetwork(tuning: nextTuning) { [weak self, weak engine] error in
+                guard let self else {
+                    completionHandler?(nil)
+                    return
+                }
+                self.commandQueue.async {
+                    guard self.engine === engine, !self.stopping else {
+                        completionHandler?(self.reply(error: BillowVPNError.make(.engineStopped, "Tunnel stopped during reload")))
+                        return
+                    }
+                    self.updatingRoutes = false
+                    if let error {
+                        let failure = BillowVPNError.make(.tunnelSetupFailed, error.localizedDescription, underlying: error)
+                        self.runtimeFailure(failure)
+                        completionHandler?(self.reply(error: failure))
+                    } else {
+                        self.appliedTuning = nextTuning
+                        self.publishStatus(running: true)
+                        completionHandler?(self.reply())
+                    }
+                }
             }
         case .setMode:
             // Mode changes are applied through config.yaml + reload by the host.
-            return reply(error: BillowVPNError.make(.unsupportedCommand, "setMode: patch config and send reload"))
+            completionHandler?(reply(error: BillowVPNError.make(.unsupportedCommand, "setMode: patch config and send reload")))
         case .loopback:
-            return reply(error: BillowVPNError.make(.unsupportedCommand, "loopback is configured by the manifest"))
+            completionHandler?(reply(error: BillowVPNError.make(.unsupportedCommand, "loopback is configured by the manifest")))
         }
     }
 
@@ -194,6 +252,9 @@ final class MihomoTunnelProvider: NEPacketTunnelProvider {
         pump = nil
         engine?.shutdown()
         engine = nil
+        updatingRoutes = false
+        appliedTuning = nil
+        activeStore = nil
     }
 
     /// The pump saw an unrecoverable read/ingest failure after start.

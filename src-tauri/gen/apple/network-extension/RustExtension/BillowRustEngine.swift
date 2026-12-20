@@ -46,7 +46,11 @@ final class BillowRustEngine {
     private var stateLock = NSLock()
     private var failed = false
     private var stopping = false
+    private var envOverridesMTU = false
+    private var envOverridesDnsHijack = false
     private(set) var version: String?
+    private(set) var resourceDir: URL?
+    private(set) var appliedTuning = TunnelNetworkTuning()
     private(set) var embeddedVersion: String?
     private(set) var lastError: NSError?
     private(set) var startedAt: Date?
@@ -63,11 +67,14 @@ final class BillowRustEngine {
     static var startCount = 0
 
     /// Validates the App Group version for this engine and starts libapp.a.
-    func start(store: AppGroupStore, requestedVersion: String?) throws {
+    func start(store: AppGroupStore,
+               requestedVersion: String?,
+               tuningOverrides: TunnelTuningOverrides = TunnelTuningOverrides()) throws {
         let id = BillowEngineIdentity.engine
         let (manifest, dir, lease) = try store.acquireResources(requestedVersion, expectedEngine: id)
         resourceLease = lease
         version = manifest.version
+        resourceDir = dir
         guard let provider else {
             throw BillowVPNError.make(.tunnelSetupFailed, "provider deallocated")
         }
@@ -85,6 +92,9 @@ final class BillowRustEngine {
         if billow_rust_kernel_selected() == -1 {
             throw BillowVPNError.make(.hostNotReady, "app state not loaded; start Billow once")
         }
+        let configURL = dir.appendingPathComponent(AppGroupLayout.configFile)
+        let tuning = ProviderSupport.loadTunnelTuning(configURL: configURL, overrides: tuningOverrides)
+        syncKernelEnvironment(overrides: tuningOverrides)
         embeddedVersion = Self.rustEngineVersion()
         let ctx = Unmanaged.passUnretained(provider).toOpaque()
         let home = strdup(dir.path)!
@@ -92,12 +102,14 @@ final class BillowRustEngine {
         let rc = billow_rust_kernel_start(ctx, home, writePacketBatch, &error)
         free(home)
         guard rc == 0 else {
+            clearKernelEnvironmentOverrides()
             let text = error.map { String(cString: $0) } ?? "billow_ios_vpn_start failed (\(rc))"
             if let error {
                 free(error)
             }
             throw BillowVPNError.make(.engineStartFailed, text)
         }
+        appliedTuning = tuning
         Self.startCount += 1
         startedAt = Date()
         log.info("rust engine \(self.embeddedVersion ?? "?") started")
@@ -131,20 +143,102 @@ final class BillowRustEngine {
     /// Reloads `<App Group>/versions/<active>/config.yaml` in place. A rejected
     /// reload keeps the running generation (thrown as engineStartFailed with
     /// the Rust message).
-    func reload() throws {
+    func reload(tuningOverrides: TunnelTuningOverrides = TunnelTuningOverrides()) throws {
         guard Self.kernelLinked else {
             throw BillowVPNError.make(.engineNotAvailable, "libapp.a not linked into BillowRust")
         }
+        let configURL = resourceDir?.appendingPathComponent(AppGroupLayout.configFile)
+        let nextTuning = ProviderSupport.loadTunnelTuning(configURL: configURL, overrides: tuningOverrides)
+        let previousEnv = snapshotKernelEnvironment()
+        syncKernelEnvironment(overrides: tuningOverrides)
         var error: UnsafeMutablePointer<CChar>?
         let rc = billow_rust_kernel_reload(&error)
         guard rc == 0 else {
+            restoreKernelEnvironment(previousEnv)
             let text = error.map { String(cString: $0) } ?? "billow_ios_vpn_reload failed (\(rc))"
             if let error {
                 free(error)
             }
             throw BillowVPNError.make(.engineStartFailed, text)
         }
+        appliedTuning = nextTuning
         log.info("rust engine configuration reloaded")
+    }
+
+    private struct KernelEnvironmentSnapshot {
+        let mtuValue: String?
+        let dnsHijackValue: String?
+        let overridesMTU: Bool
+        let overridesDnsHijack: Bool
+    }
+
+    private func snapshotKernelEnvironment() -> KernelEnvironmentSnapshot {
+        KernelEnvironmentSnapshot(
+            mtuValue: getenv("BILLOW_TUNNEL_MTU").map { String(cString: $0) },
+            dnsHijackValue: getenv("BILLOW_TUNNEL_DNS_HIJACK").map { String(cString: $0) },
+            overridesMTU: envOverridesMTU,
+            overridesDnsHijack: envOverridesDnsHijack
+        )
+    }
+
+    private func restoreKernelEnvironment(_ snapshot: KernelEnvironmentSnapshot) {
+        if let mtu = snapshot.mtuValue {
+            setenv("BILLOW_TUNNEL_MTU", mtu, 1)
+        } else {
+            unsetenv("BILLOW_TUNNEL_MTU")
+        }
+        if let dns = snapshot.dnsHijackValue {
+            setenv("BILLOW_TUNNEL_DNS_HIJACK", dns, 1)
+        } else {
+            unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
+        }
+        envOverridesMTU = snapshot.overridesMTU
+        envOverridesDnsHijack = snapshot.overridesDnsHijack
+    }
+
+    private func syncKernelEnvironment(overrides: TunnelTuningOverrides) {
+        if overrides.hasMTU {
+            if let mtu = overrides.mtu {
+                setenv("BILLOW_TUNNEL_MTU", "\(mtu)", 1)
+                envOverridesMTU = true
+            } else {
+                unsetenv("BILLOW_TUNNEL_MTU")
+                envOverridesMTU = false
+            }
+        } else if envOverridesMTU {
+            unsetenv("BILLOW_TUNNEL_MTU")
+            envOverridesMTU = false
+        }
+
+        if overrides.hasDnsHijack {
+            if let entries = overrides.dnsHijack {
+                if entries.isEmpty {
+                    setenv("BILLOW_TUNNEL_DNS_HIJACK", "[]", 1)
+                    envOverridesDnsHijack = true
+                } else if let data = try? JSONSerialization.data(withJSONObject: entries),
+                          let json = String(data: data, encoding: .utf8) {
+                    setenv("BILLOW_TUNNEL_DNS_HIJACK", json, 1)
+                    envOverridesDnsHijack = true
+                }
+            } else {
+                unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
+                envOverridesDnsHijack = false
+            }
+        } else if envOverridesDnsHijack {
+            unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
+            envOverridesDnsHijack = false
+        }
+    }
+
+    private func clearKernelEnvironmentOverrides() {
+        if envOverridesMTU {
+            unsetenv("BILLOW_TUNNEL_MTU")
+            envOverridesMTU = false
+        }
+        if envOverridesDnsHijack {
+            unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
+            envOverridesDnsHijack = false
+        }
     }
 
     /// Packet counters and memory metrics for this extension process, published
@@ -182,6 +276,9 @@ final class BillowRustEngine {
         if Self.kernelLinked {
             billow_rust_kernel_stop()
         }
+        clearKernelEnvironmentOverrides()
+        resourceDir = nil
+        appliedTuning = TunnelNetworkTuning()
         resourceLease = nil
     }
 

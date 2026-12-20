@@ -8,11 +8,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// `notIos`: the host has no NetworkExtension bridge on this platform.
 pub const CODE_NOT_IOS: i32 = 11;
 /// `badResponse`: the host bridge returned malformed JSON or an unknown shape.
 pub const CODE_BAD_RESPONSE: i32 = 12;
+/// Minimum accepted custom Apple Packet Tunnel MTU (RFC 791).
+pub const MIN_TUNNEL_MTU: u32 = 576;
+/// Maximum accepted custom Apple Packet Tunnel MTU (jumbo/Apple cap).
+pub const MAX_TUNNEL_MTU: u32 = 9000;
 
 const ERROR_DOMAIN: &str = "app.billow.client.ios_vpn";
 
@@ -294,39 +299,220 @@ impl IosIntentResponse {
     }
 }
 
+/// Parsed IPv4 or IPv6 CIDR entry suitable for `NEIPv4Route` / `NEIPv6Route`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedCidrRoute {
+    V4 {
+        address: Ipv4Addr,
+        subnet_mask: Ipv4Addr,
+        prefix: u8,
+    },
+    V6 {
+        address: Ipv6Addr,
+        prefix: u8,
+    },
+}
+
+#[allow(dead_code)]
+impl ParsedCidrRoute {
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::V4 { address, prefix, .. } => format!("{address}/{prefix}"),
+            Self::V6 { address, prefix } => format!("{address}/{prefix}"),
+        }
+    }
+}
+
+/// Parses an IPv4/IPv6 CIDR string (or bare IP address, treated as `/32` or
+/// `/128`) into a masked network route. Malformed addresses, invalid prefix
+/// lengths, and zone-scoped strings return `None`.
+#[allow(dead_code)]
+pub fn parse_cidr_route(raw: &str) -> Option<ParsedCidrRoute> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('/');
+    let host_part = parts.next()?.trim();
+    let prefix_part = parts.next();
+    if parts.next().is_some() || host_part.is_empty() || host_part.contains('%') {
+        return None;
+    }
+    let parsed_prefix = match prefix_part {
+        Some(raw_prefix) => {
+            let p = raw_prefix.trim();
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(p.parse::<u8>().ok()?)
+        }
+        None => None,
+    };
+
+    if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
+        let prefix = parsed_prefix.unwrap_or(32);
+        if prefix > 32 {
+            return None;
+        }
+        let mask_u32 = if prefix == 0 {
+            0u32
+        } else {
+            !0u32 << (32 - u32::from(prefix))
+        };
+        let net_u32 = u32::from(ip) & mask_u32;
+        return Some(ParsedCidrRoute::V4 {
+            address: Ipv4Addr::from(net_u32),
+            subnet_mask: Ipv4Addr::from(mask_u32),
+            prefix,
+        });
+    }
+
+    if let Ok(ip) = host_part.parse::<Ipv6Addr>() {
+        let prefix = parsed_prefix.unwrap_or(128);
+        if prefix > 128 {
+            return None;
+        }
+        let mask_u128 = if prefix == 0 {
+            0u128
+        } else {
+            !0u128 << (128 - u32::from(prefix))
+        };
+        let net_u128 = u128::from(ip) & mask_u128;
+        return Some(ParsedCidrRoute::V6 {
+            address: Ipv6Addr::from(net_u128),
+            prefix,
+        });
+    }
+
+    None
+}
+
+/// Validates and canonicalizes a list of route-exclude CIDR entries, ignoring
+/// invalid items and deduplicating while preserving order.
+#[allow(dead_code)]
+pub fn sanitize_route_exclude_address<S: AsRef<str>>(entries: &[S]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if let Some(parsed) = parse_cidr_route(entry.as_ref()) {
+            let canonical = parsed.canonical();
+            if !out.contains(&canonical) {
+                out.push(canonical);
+            }
+        }
+    }
+    out
+}
+
+/// Accepts `0` (use platform default 9000) or `576..=9000`; out-of-range values
+/// return `None`.
+#[allow(dead_code)]
+pub fn sanitize_tunnel_mtu(mtu: u32) -> Option<u32> {
+    if mtu == 0 || (MIN_TUNNEL_MTU..=MAX_TUNNEL_MTU).contains(&mtu) {
+        Some(mtu)
+    } else {
+        None
+    }
+}
+
+/// Trims, strips control characters, and deduplicates `dns-hijack` entries
+/// (capped at 20 items to match `TunSettings`).
+#[allow(dead_code)]
+pub fn sanitize_dns_hijack<S: AsRef<str>>(entries: &[S]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let cleaned: String = entry
+            .as_ref()
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(300)
+            .collect();
+        if !cleaned.is_empty() && !out.contains(&cleaned) {
+            out.push(cleaned);
+        }
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// Apple Packet Tunnel network tuning parameters passed alongside host tunnel
+/// lifecycle commands (`connect` / `reload`) and mirrored in `config.yaml`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IosTunnelTuning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_exclude_address: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_hijack: Option<Vec<String>>,
+}
+
+#[allow(dead_code)]
+impl IosTunnelTuning {
+    /// Builds a sanitized tuning payload from raw TUN settings values so
+    /// `profile.rs` / `lib.rs` can forward `route_exclude_address`, `mtu`,
+    /// and `dns_hijack` directly.
+    pub fn from_tun_settings(
+        route_exclude_address: Option<&[String]>,
+        mtu: u32,
+        dns_hijack: Option<&[String]>,
+    ) -> Self {
+        Self {
+            route_exclude_address: route_exclude_address.map(sanitize_route_exclude_address),
+            mtu: sanitize_tunnel_mtu(mtu),
+            dns_hijack: dns_hijack.map(sanitize_dns_hijack),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.route_exclude_address.is_none() && self.mtu.is_none() && self.dns_hijack.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostRequest {
     pub command: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    #[serde(rename = "stagedDir", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "stagedDir", skip_serializing_if = "Option::is_none")]
     pub staged_dir: Option<String>,
-    #[serde(rename = "makeActive", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "makeActive", skip_serializing_if = "Option::is_none")]
     pub make_active: Option<bool>,
-    #[serde(rename = "identifyByContents", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "identifyByContents", skip_serializing_if = "Option::is_none")]
     pub identify_by_contents: Option<bool>,
-    #[serde(rename = "preparedFrom", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "preparedFrom", skip_serializing_if = "Option::is_none")]
     pub prepared_from: Option<String>,
-    #[serde(rename = "startedAtMs", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "startedAtMs", skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
-    #[serde(rename = "trustedSsids", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "trustedSsids", skip_serializing_if = "Option::is_none")]
     pub trusted_ssids: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeping: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<ShortcutsIndex>,
-    #[serde(rename = "allowLan", skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "allowLan", skip_serializing_if = "Option::is_none")]
     pub allow_lan: Option<bool>,
+    #[serde(default, rename = "routeExcludeAddress", skip_serializing_if = "Option::is_none")]
+    pub route_exclude_address: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(default, rename = "dnsHijack", skip_serializing_if = "Option::is_none")]
+    pub dns_hijack: Option<Vec<String>>,
 }
 
 impl HostRequest {
@@ -348,6 +534,9 @@ impl HostRequest {
             value: None,
             index: None,
             allow_lan: None,
+            route_exclude_address: None,
+            mtu: None,
+            dns_hijack: None,
         }
     }
 
@@ -375,6 +564,60 @@ impl HostRequest {
     fn keeping(mut self, keeping: Vec<String>) -> Self {
         self.keeping = Some(keeping);
         self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_route_exclude_address<S: AsRef<str>>(mut self, routes: &[S]) -> Self {
+        self.route_exclude_address = Some(sanitize_route_exclude_address(routes));
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_mtu(mut self, mtu: u32) -> Self {
+        self.mtu = sanitize_tunnel_mtu(mtu);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_dns_hijack<S: AsRef<str>>(mut self, entries: &[S]) -> Self {
+        self.dns_hijack = Some(sanitize_dns_hijack(entries));
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_tunnel_tuning(mut self, tuning: &IosTunnelTuning) -> Self {
+        if let Some(routes) = tuning.route_exclude_address.as_deref() {
+            self.route_exclude_address = Some(sanitize_route_exclude_address(routes));
+        }
+        if let Some(mtu) = tuning.mtu.and_then(sanitize_tunnel_mtu) {
+            self.mtu = Some(mtu);
+        }
+        if let Some(entries) = tuning.dns_hijack.as_deref() {
+            self.dns_hijack = Some(sanitize_dns_hijack(entries));
+        }
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn connect_request(
+        engine: &str,
+        version: &str,
+        tuning: Option<&IosTunnelTuning>,
+    ) -> Self {
+        let req = Self::new("connect").engine(engine).version(version);
+        match tuning {
+            Some(tuning) => req.with_tunnel_tuning(tuning),
+            None => req,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn reload_request(engine: &str, tuning: Option<&IosTunnelTuning>) -> Self {
+        let req = Self::new("reload").engine(engine);
+        match tuning {
+            Some(tuning) => req.with_tunnel_tuning(tuning),
+            None => req,
+        }
     }
 }
 
@@ -570,6 +813,19 @@ pub(crate) fn apply_rust_tunnel(
     live_version: Option<&str>,
     force: bool,
 ) -> Result<(), IosVpnError> {
+    apply_rust_tunnel_with_tuning(transport, version, staged, live_version, force, None)
+}
+
+#[allow(dead_code)]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn apply_rust_tunnel_with_tuning(
+    transport: &impl HostTransport,
+    version: &str,
+    staged: &str,
+    live_version: Option<&str>,
+    force: bool,
+    tuning: Option<&IosTunnelTuning>,
+) -> Result<(), IosVpnError> {
     let prepared: IosPrepareResult = decode(dispatch(transport,
         &HostRequest::new("prepare").engine("rust").version(version).staged_dir(staged).make_active(false),
     )?)?;
@@ -586,9 +842,9 @@ pub(crate) fn apply_rust_tunnel(
     if reconnect { disconnect_tunnel(transport)?; }
     let start = live_version.is_none() || reconnect;
     let command = if start {
-        HostRequest::new("connect").engine("rust").version(version)
+        HostRequest::connect_request("rust", version, tuning)
     } else {
-        HostRequest::new("reload").engine("rust")
+        HostRequest::reload_request("rust", tuning)
     };
     let result = dispatch(transport, &command).and_then(|_| activate_rust_resources(transport, version));
     if let Err(error) = result {
@@ -623,6 +879,27 @@ pub(crate) fn apply_rust_tunnel(
     // The active version and any other running session are also protected by Swift.
     let keeping = live_version.into_iter().map(str::to_string).collect();
     let _ = dispatch(transport, &HostRequest::new("prune").keeping(keeping));
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn connect_with_tuning(
+    transport: &impl HostTransport,
+    engine: &str,
+    version: &str,
+    tuning: Option<&IosTunnelTuning>,
+) -> Result<(), IosVpnError> {
+    dispatch(transport, &HostRequest::connect_request(engine, version, tuning))?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn reload_with_tuning(
+    transport: &impl HostTransport,
+    engine: &str,
+    tuning: Option<&IosTunnelTuning>,
+) -> Result<(), IosVpnError> {
+    dispatch(transport, &HostRequest::reload_request(engine, tuning))?;
     Ok(())
 }
 
@@ -1510,5 +1787,230 @@ mod tests {
         // Other requests never carry allowLan.
         let other = serde_json::to_string(&HostRequest::new("disconnect")).unwrap();
         assert!(!other.contains("allowLan"), "{other}");
+    }
+
+    #[test]
+    fn tunnel_tuning_serializes_camel_case_and_omits_unset_fields() {
+        let tuning = IosTunnelTuning::from_tun_settings(
+            Some(&[
+                "10.0.0.0/8".into(),
+                "192.168.1.42/24".into(),
+                "fc00::1/7".into(),
+                "1.1.1.1".into(),
+                "not-a-cidr".into(),
+                "10.0.0.0/8".into(),
+            ]),
+            1400,
+            Some(&[
+                " any:53 ".into(),
+                "tcp://any:53".into(),
+                "any:53".into(),
+                "".into(),
+            ]),
+        );
+        assert_eq!(
+            tuning.route_exclude_address,
+            Some(vec![
+                "10.0.0.0/8".to_string(),
+                "192.168.1.0/24".to_string(),
+                "fc00::/7".to_string(),
+                "1.1.1.1/32".to_string(),
+            ])
+        );
+        assert_eq!(tuning.mtu, Some(1400));
+        assert_eq!(
+            tuning.dns_hijack,
+            Some(vec!["any:53".to_string(), "tcp://any:53".to_string()])
+        );
+
+        let connect_mock = Mock::new(r#"{"ok":true,"data":{}}"#);
+        connect_with_tuning(&connect_mock, "rust", "v9", Some(&tuning)).unwrap();
+        let sent_connect: Value = serde_json::from_str(&connect_mock.seen.borrow()[0]).unwrap();
+        assert_eq!(
+            sent_connect,
+            serde_json::json!({
+                "command": "connect",
+                "engine": "rust",
+                "version": "v9",
+                "routeExcludeAddress": ["10.0.0.0/8", "192.168.1.0/24", "fc00::/7", "1.1.1.1/32"],
+                "mtu": 1400,
+                "dnsHijack": ["any:53", "tcp://any:53"]
+            })
+        );
+
+        let reload_mock = Mock::new(r#"{"ok":true,"data":{}}"#);
+        let reset_mtu = IosTunnelTuning::from_tun_settings(None, 0, None);
+        assert_eq!(reset_mtu.mtu, Some(0));
+        reload_with_tuning(&reload_mock, "mihomo", Some(&reset_mtu)).unwrap();
+        let sent_reload: Value = serde_json::from_str(&reload_mock.seen.borrow()[0]).unwrap();
+        assert_eq!(
+            sent_reload,
+            serde_json::json!({
+                "command": "reload",
+                "engine": "mihomo",
+                "mtu": 0
+            })
+        );
+        assert!(sent_reload.get("routeExcludeAddress").is_none());
+        assert!(sent_reload.get("dnsHijack").is_none());
+
+        // Plain requests without tuning keep legacy wire shape.
+        let plain = serde_json::to_string(&HostRequest::connect_request("rust", "v1", None)).unwrap();
+        assert!(!plain.contains("routeExcludeAddress"), "{plain}");
+        assert!(!plain.contains("\"mtu\""), "{plain}");
+        assert!(!plain.contains("dnsHijack"), "{plain}");
+    }
+
+    #[test]
+    fn tunnel_mtu_validation_accepts_zero_and_range_and_rejects_out_of_bounds() {
+        assert_eq!(sanitize_tunnel_mtu(0), Some(0));
+        assert_eq!(sanitize_tunnel_mtu(576), Some(576));
+        assert_eq!(sanitize_tunnel_mtu(1500), Some(1500));
+        assert_eq!(sanitize_tunnel_mtu(9000), Some(9000));
+        assert_eq!(sanitize_tunnel_mtu(1), None);
+        assert_eq!(sanitize_tunnel_mtu(575), None);
+        assert_eq!(sanitize_tunnel_mtu(9001), None);
+
+        let req = HostRequest::new("reload").engine("rust").with_mtu(575);
+        assert_eq!(req.mtu, None);
+        let req_valid = HostRequest::new("reload").engine("rust").with_mtu(8900);
+        assert_eq!(req_valid.mtu, Some(8900));
+    }
+
+    #[test]
+    fn cidr_route_parser_handles_ipv4_ipv6_masks_and_rejects_invalid_entries() {
+        assert_eq!(
+            parse_cidr_route("10.1.2.3/8"),
+            Some(ParsedCidrRoute::V4 {
+                address: Ipv4Addr::new(10, 0, 0, 0),
+                subnet_mask: Ipv4Addr::new(255, 0, 0, 0),
+                prefix: 8,
+            })
+        );
+        assert_eq!(
+            parse_cidr_route("192.168.10.99/24"),
+            Some(ParsedCidrRoute::V4 {
+                address: Ipv4Addr::new(192, 168, 10, 0),
+                subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+                prefix: 24,
+            })
+        );
+        assert_eq!(
+            parse_cidr_route("0.0.0.0/0"),
+            Some(ParsedCidrRoute::V4 {
+                address: Ipv4Addr::new(0, 0, 0, 0),
+                subnet_mask: Ipv4Addr::new(0, 0, 0, 0),
+                prefix: 0,
+            })
+        );
+        assert_eq!(
+            parse_cidr_route("1.1.1.1"),
+            Some(ParsedCidrRoute::V4 {
+                address: Ipv4Addr::new(1, 1, 1, 1),
+                subnet_mask: Ipv4Addr::new(255, 255, 255, 255),
+                prefix: 32,
+            })
+        );
+        assert_eq!(
+            parse_cidr_route("fc00::1234/7"),
+            Some(ParsedCidrRoute::V6 {
+                address: "fc00::".parse().unwrap(),
+                prefix: 7,
+            })
+        );
+        assert_eq!(
+            parse_cidr_route("::1"),
+            Some(ParsedCidrRoute::V6 {
+                address: "::1".parse().unwrap(),
+                prefix: 128,
+            })
+        );
+        assert_eq!(
+            parse_cidr_route("::/0"),
+            Some(ParsedCidrRoute::V6 {
+                address: "::".parse().unwrap(),
+                prefix: 0,
+            })
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "300.1.1.0/24",
+            "10.0.0.0/33",
+            "10.0.0.0/-1",
+            "10.0.0.0/",
+            "10.0.0.0/8/1",
+            "fc00::/129",
+            "fe80::1%en0/64",
+            "not-an-ip",
+            "10.0.0.0/+8",
+        ] {
+            assert_eq!(parse_cidr_route(invalid), None, "expected invalid: {invalid}");
+        }
+    }
+
+    #[test]
+    fn legacy_host_request_json_without_new_fields_still_deserializes() {
+        let legacy: HostRequest = serde_json::from_str(
+            r#"{"command":"connect","engine":"rust","version":"v4"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.command, "connect");
+        assert_eq!(legacy.engine.as_deref(), Some("rust"));
+        assert_eq!(legacy.version.as_deref(), Some("v4"));
+        assert_eq!(legacy.route_exclude_address, None);
+        assert_eq!(legacy.mtu, None);
+        assert_eq!(legacy.dns_hijack, None);
+
+        let full: HostRequest = serde_json::from_str(
+            r#"{"command":"reload","engine":"rust","routeExcludeAddress":["10.0.0.0/8"],"mtu":1450,"dnsHijack":["198.18.0.1:53"]}"#,
+        )
+        .unwrap();
+        assert_eq!(full.route_exclude_address, Some(vec!["10.0.0.0/8".into()]));
+        assert_eq!(full.mtu, Some(1450));
+        assert_eq!(full.dns_hijack, Some(vec!["198.18.0.1:53".into()]));
+    }
+
+    #[test]
+    fn apply_rust_tunnel_with_tuning_forwards_tuning_on_connect_and_reload() {
+        use serde_json::json;
+
+        struct CaptureHost {
+            requests: RefCell<Vec<HostRequest>>,
+        }
+        impl HostTransport for CaptureHost {
+            fn request(&self, payload: &str) -> Result<String, IosVpnError> {
+                let req: HostRequest = serde_json::from_str(payload).unwrap();
+                let data = match req.command.as_str() {
+                    "prepare" => json!({"version":"v2","engines":["rust"],"files":1}),
+                    _ => Value::Null,
+                };
+                self.requests.borrow_mut().push(req);
+                Ok(json!({"ok":true,"data":data}).to_string())
+            }
+        }
+
+        let tuning = IosTunnelTuning::from_tun_settings(
+            Some(&["192.168.0.0/16".into()]),
+            1420,
+            Some(&["any:53".into()]),
+        );
+
+        let connect_host = CaptureHost { requests: RefCell::default() };
+        apply_rust_tunnel_with_tuning(&connect_host, "profile", "/stage", None, false, Some(&tuning)).unwrap();
+        let connect_reqs = connect_host.requests.borrow();
+        let connect_cmd = connect_reqs.iter().find(|r| r.command == "connect").unwrap();
+        assert_eq!(connect_cmd.route_exclude_address, Some(vec!["192.168.0.0/16".into()]));
+        assert_eq!(connect_cmd.mtu, Some(1420));
+        assert_eq!(connect_cmd.dns_hijack, Some(vec!["any:53".into()]));
+
+        let reload_host = CaptureHost { requests: RefCell::default() };
+        apply_rust_tunnel_with_tuning(&reload_host, "profile", "/stage", Some("v2"), false, Some(&tuning)).unwrap();
+        let reload_reqs = reload_host.requests.borrow();
+        let reload_cmd = reload_reqs.iter().find(|r| r.command == "reload").unwrap();
+        assert_eq!(reload_cmd.route_exclude_address, Some(vec!["192.168.0.0/16".into()]));
+        assert_eq!(reload_cmd.mtu, Some(1420));
+        assert_eq!(reload_cmd.dns_hijack, Some(vec!["any:53".into()]));
     }
 }

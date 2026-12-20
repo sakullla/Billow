@@ -10,6 +10,11 @@ import NetworkExtension
 /// to the host through the completion error and the App Group status file, so
 /// the host's engine selector can show a stable state for each engine.
 final class RustTunnelProvider: NEPacketTunnelProvider {
+    private struct AppliedNetworkConfig: Equatable {
+        var ipv6Enabled: Bool
+        var tuning: TunnelNetworkTuning
+    }
+
     private let log = BillowLog("rust")
     private var engine: BillowRustEngine?
     private var groupId: String?
@@ -17,6 +22,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
     private var stopping = false
     private var pendingStart: ((Error?) -> Void)?
     private var updatingRoutes = false
+    private var appliedNetworkConfig: AppliedNetworkConfig?
     private let commandQueue = DispatchQueue(label: "billow.rust.commands")
 
     override func startTunnel(options: [String: NSObject]?,
@@ -27,11 +33,13 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                 return
             }
             self.pendingStart = completionHandler
-            self.start(requestedVersion: options?[AppGroupLayout.versionKey] as? String)
+            let startOverrides = ProviderSupport.tuningOverrides(from: options)
+            self.start(requestedVersion: options?[AppGroupLayout.versionKey] as? String,
+                       startOverrides: startOverrides)
         }
     }
 
-    private func start(requestedVersion: String?) {
+    private func start(requestedVersion: String?, startOverrides: TunnelTuningOverrides) {
         stopping = false
         let proto = protocolConfiguration as? NETunnelProviderProtocol
         groupId = BillowEngineIdentity.appGroup(from: proto)
@@ -48,8 +56,12 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                 self.handleRuntimeFailure(error)
             }
         }
+        let tuningOverrides = ProviderSupport.mergedTuningOverrides(
+            base: proto?.providerConfiguration,
+            override: startOverrides
+        )
         do {
-            try eng.start(store: store, requestedVersion: requestedVersion)
+            try eng.start(store: store, requestedVersion: requestedVersion, tuningOverrides: tuningOverrides)
         } catch {
             let ns = error as NSError
             let mapped = ns.domain == BillowVPNError.domain
@@ -59,7 +71,12 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
             completeStart(error: mapped)
             return
         }
-        let settings = ProviderSupport.networkSettings(ipv6Enabled: billow_rust_kernel_ipv6_enabled() != 0)
+        let networkConfig = AppliedNetworkConfig(
+            ipv6Enabled: billow_rust_kernel_ipv6_enabled() != 0,
+            tuning: eng.appliedTuning
+        )
+        let settings = ProviderSupport.networkSettings(ipv6Enabled: networkConfig.ipv6Enabled,
+                                                       tuning: networkConfig.tuning)
         setTunnelNetworkSettings(settings) { [weak self, weak eng] error in
             guard let self, let eng else { return }
             self.commandQueue.async {
@@ -71,6 +88,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                                                                   underlying: error))
                     return
                 }
+                self.appliedNetworkConfig = networkConfig
                 eng.startMainPump()
                 self.startPathMonitor()
                 self.completeStart(error: nil)
@@ -119,17 +137,26 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                     completionHandler?(reply(error: BillowVPNError.make(.providerFailed, "Updating tunnel routes")))
                     return
                 }
-                let hadIPv6 = billow_rust_kernel_ipv6_enabled() != 0
+                let reloadOverrides = ProviderSupport.tuningOverrides(from: object)
+                let previousConfig = self.appliedNetworkConfig ?? AppliedNetworkConfig(
+                    ipv6Enabled: billow_rust_kernel_ipv6_enabled() != 0,
+                    tuning: engine.appliedTuning
+                )
                 do {
-                    try engine.reload()
-                    let needsIPv6 = billow_rust_kernel_ipv6_enabled() != 0
-                    guard needsIPv6 != hadIPv6 else {
+                    try engine.reload(tuningOverrides: reloadOverrides)
+                    let nextConfig = AppliedNetworkConfig(
+                        ipv6Enabled: billow_rust_kernel_ipv6_enabled() != 0,
+                        tuning: engine.appliedTuning
+                    )
+                    guard nextConfig != previousConfig else {
                         publishStatus(running: true)
                         completionHandler?(reply(error: nil))
                         return
                     }
                     updatingRoutes = true
-                    setTunnelNetworkSettings(ProviderSupport.networkSettings(ipv6Enabled: needsIPv6)) { error in
+                    let settings = ProviderSupport.networkSettings(ipv6Enabled: nextConfig.ipv6Enabled,
+                                                                   tuning: nextConfig.tuning)
+                    setTunnelNetworkSettings(settings) { error in
                         self.commandQueue.async {
                             guard self.engine === engine && !self.stopping else {
                                 completionHandler?(self.reply(error: BillowVPNError.make(.engineStopped, "Tunnel stopped during reload")))
@@ -141,6 +168,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
                                 self.handleRuntimeFailure(failure)
                                 completionHandler?(self.reply(error: failure))
                             } else {
+                                self.appliedNetworkConfig = nextConfig
                                 self.publishStatus(running: true)
                                 completionHandler?(self.reply(error: nil))
                             }
@@ -218,6 +246,7 @@ final class RustTunnelProvider: NEPacketTunnelProvider {
         engine?.shutdown()
         engine = nil
         updatingRoutes = false
+        appliedNetworkConfig = nil
     }
 
     private func reply(error: Error?) -> Data? {
