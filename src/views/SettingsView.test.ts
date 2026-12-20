@@ -1270,11 +1270,13 @@ describe('SettingsView & panes (T7)', () => {
       expect(wrapper.find('[data-testid="tile-apps"]').exists()).toBe(false)
       // Android App Access Control appears strictly once in the connection settings group.
       expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
-      // Root rows are single-line entries in the selected palette.
+      // Category icons stay neutral until the user selects a destination.
       expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
       const legacyBareTones = ['blue', 'amber', 'violet', 'green', 'teal', 'indigo', 'orange', 'slate', 'gray']
       for (const icon of wrapper.findAll('.settings-root .cat-icon')) {
-        expect(icon.classes()).toContain('tone-accent')
+        expect(icon.classes()).not.toContain('tone-accent')
+        expect(icon.get('svg').attributes('stroke')).toBe('currentColor')
+        expect(icon.find('defs').exists()).toBe(false)
         for (const tone of legacyBareTones) expect(icon.classes()).not.toContain(tone)
       }
 

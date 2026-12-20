@@ -140,8 +140,7 @@
   font-weight: 620;
 }
 
-/* Settings and diagnostics share the selected palette, including custom themes. */
-.cat-icon.tone-accent {
+.cat-icon {
   display: inline-grid;
   place-items: center;
   flex: none;
@@ -149,8 +148,8 @@
   height: 32px;
   border-radius: 10px;
   border: 0;
-  color: color-mix(in srgb, var(--text) 55%, var(--accent-ink));
-  background: var(--accent-soft);
+  color: var(--text-2);
+  background: var(--control-track);
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 

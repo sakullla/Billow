@@ -398,7 +398,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 :data-testid="`open-${category.id}`"
                 @click="openCategory(category.id)"
               >
-                <span class="cat-icon tone-accent"><Icon navigation :name="category.icon" :size="20" /></span>
+                <span class="cat-icon"><Icon navigation :name="category.icon" :size="20" /></span>
                 <div class="srow-main">
                   <span class="srow-title">{{ category.label() }}</span>
                 </div>
@@ -413,7 +413,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 data-testid="open-apps"
                 @click="openApps()"
               >
-                <span class="cat-icon tone-accent"><Icon navigation name="apps" :size="20" /></span>
+                <span class="cat-icon"><Icon navigation name="apps" :size="20" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
                 <span class="srow-value">{{ appSummary }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
@@ -425,7 +425,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 data-testid="open-tools"
                 @click="openTools"
               >
-                <span class="cat-icon tone-accent"><Icon navigation name="activity" :size="20" /></span>
+                <span class="cat-icon"><Icon navigation name="activity" :size="20" /></span>
                 <div class="srow-main"><span class="srow-title">{{ tr('工具与诊断') }}</span></div>
                 <span class="srow-value">{{ toolsSummary }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />

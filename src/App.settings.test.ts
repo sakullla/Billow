@@ -65,15 +65,17 @@ describe('settings catalog', () => {
 })
 
 describe('settings page', () => {
-  it('uses two-layer icons for desktop navigation and power while retaining accessible labels', async () => {
+  it('uses single-color icons for desktop navigation and power while retaining accessible labels', async () => {
     const { wrapper } = await mountApp()
-    expect(wrapper.findAll('.sidebar .nav-item .nav-art')).toHaveLength(8)
+    expect(wrapper.findAll('.sidebar .nav-item .nav-icon')).toHaveLength(8)
     expect(wrapper.get('.sidebar [aria-current="page"]').text()).toContain('首页')
     expect(wrapper.get('[data-testid="side-power"]').attributes('aria-label')).toBe('连接')
     for (const action of ['side-power', 'power']) {
       const icon = wrapper.get(`[data-testid="${action}"] .icon`)
       expect(icon.attributes('aria-hidden')).toBe('true')
-      expect(icon.findAll('.nav-art path')).toHaveLength(2)
+      expect(icon.attributes('stroke')).toBe('currentColor')
+      expect(icon.find('path[stroke]').exists()).toBe(false)
+      expect(icon.findAll('path')).toHaveLength(2)
     }
   })
 
@@ -211,8 +213,8 @@ describe('settings page', () => {
     expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
-    expect(wrapper.findAll('.settings-root .nav-art')).toHaveLength(8)
-    expect(wrapper.findAll('.tabbar .nav-art')).toHaveLength(4)
+    expect(wrapper.findAll('.settings-root .nav-icon')).toHaveLength(8)
+    expect(wrapper.findAll('.tabbar .nav-icon')).toHaveLength(4)
     expect(wrapper.find('[data-group="system"] [data-testid="open-tools"]').exists()).toBe(true)
     expect(wrapper.find('.settings-root').text().match(/工具与诊断/g)).toHaveLength(1)
     expect(wrapper.find('.settings-foot').exists()).toBe(false)

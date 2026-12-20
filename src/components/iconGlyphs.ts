@@ -1,5 +1,4 @@
-// 24 × 24 grid. Only closed faces get a translucent wash. Open strokes (especially
-// ticks, arrows and waves) would otherwise pick up an implicit closing edge.
+// Only closed outlines can be filled, for example a selected favorite star.
 interface Glyph {
   outline: string
   detail?: string
