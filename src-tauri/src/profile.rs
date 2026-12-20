@@ -21493,6 +21493,7 @@ rules:
                     policy: "DIRECT".into(),
                     no_resolve: false,
                     note: "global visual".into(),
+                    ..Default::default()
                 },
                 VisualRule {
                     id: String::new(),
@@ -21505,6 +21506,7 @@ rules:
                     policy: "NonExistentGroup".into(),
                     no_resolve: true,
                     note: "missing group".into(),
+                    ..Default::default()
                 },
             ],
             &mut kernel,
@@ -21701,6 +21703,7 @@ rules:
                 policy: "DIRECT".into(),
                 no_resolve: false,
                 note: String::new(),
+                ..Default::default()
             }],
             &mut kernel,
         )
@@ -21870,6 +21873,7 @@ rules:
                     policy: "DIRECT".into(),
                     no_resolve: false,
                     note: String::new(),
+                    ..Default::default()
                 },
                 VisualRule {
                     id: String::new(),
@@ -21880,6 +21884,7 @@ rules:
                     policy: "REJECT".into(),
                     no_resolve: true,
                     note: String::new(),
+                    ..Default::default()
                 },
             ],
             &mut kernel,
@@ -21934,6 +21939,7 @@ rules:
                 target: "api.corp.example".into(),
                 dst_port: None,
                 process: None,
+                ..Default::default()
             },
             Engine::Mihomo,
         )
@@ -21950,6 +21956,7 @@ rules:
                 target: "10.20.3.4".into(),
                 dst_port: None,
                 process: None,
+                ..Default::default()
             },
             Engine::Mihomo,
         )

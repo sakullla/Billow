@@ -448,6 +448,8 @@ struct RuleProviderMatcher<'a> {
     behavior: &'a str,
     target: &'a diagnostics::ParsedRuleTarget,
     modifiers: diagnostics::RuleModifiers,
+    ctx: Option<&'a diagnostics::RuleEvalContext<'a>>,
+    resolved_ip_candidates: Vec<std::net::IpAddr>,
     matched: Option<String>,
     uncertain: Option<(String, bool)>,
 }
@@ -457,11 +459,15 @@ impl<'a> RuleProviderMatcher<'a> {
         behavior: &'a str,
         target: &'a diagnostics::ParsedRuleTarget,
         modifiers: diagnostics::RuleModifiers,
+        ctx: Option<&'a diagnostics::RuleEvalContext<'a>>,
+        resolved_ip_candidates: Vec<std::net::IpAddr>,
     ) -> Self {
         Self {
             behavior,
             target,
             modifiers,
+            ctx,
+            resolved_ip_candidates,
             matched: None,
             uncertain: None,
         }
@@ -497,7 +503,14 @@ impl RuleSink for RuleProviderMatcher<'_> {
                     if let Some((kind, payload, sub_mods)) =
                         diagnostics::parse_classical_sub_rule(line, self.modifiers)
                     {
-                        match diagnostics::evaluate_explicit_rule(&kind, &payload, sub_mods, self.target) {
+                        match diagnostics::evaluate_explicit_rule_with_ctx(
+                            &kind,
+                            &payload,
+                            sub_mods,
+                            self.target,
+                            self.ctx,
+                            0,
+                        ) {
                             diagnostics::RuleEval::Matched(_) => self.matched = Some(line.to_string()),
                             diagnostics::RuleEval::Uncertain { reason, needs_dns, .. } => {
                                 if self.uncertain.is_none() {
@@ -514,17 +527,26 @@ impl RuleSink for RuleProviderMatcher<'_> {
                 }
             }
             "ipcidr" => {
-                if let Some(ip) = self.target.ip {
-                    if diagnostics::ip_in_cidr(ip, line) {
-                        self.matched = Some(line.to_string());
-                    }
+                if self
+                    .resolved_ip_candidates
+                    .iter()
+                    .any(|&ip| diagnostics::ip_in_cidr(ip, line))
+                {
+                    self.matched = Some(line.to_string());
                 }
             }
             _ => {
                 if let Some((kind, payload, sub_mods)) =
                     diagnostics::parse_classical_sub_rule(line, self.modifiers)
                 {
-                    match diagnostics::evaluate_explicit_rule(&kind, &payload, sub_mods, self.target) {
+                    match diagnostics::evaluate_explicit_rule_with_ctx(
+                        &kind,
+                        &payload,
+                        sub_mods,
+                        self.target,
+                        self.ctx,
+                        0,
+                    ) {
                         diagnostics::RuleEval::Matched(_) => self.matched = Some(line.to_string()),
                         diagnostics::RuleEval::Uncertain { reason, needs_dns, .. } => {
                             if self.uncertain.is_none() {
@@ -562,6 +584,57 @@ pub(crate) fn match_rule_provider_in_config(
     modifiers: diagnostics::RuleModifiers,
     engine: Engine,
 ) -> RuleProviderMatch {
+    match_rule_provider_in_config_with_ctx(config, name, home, target, modifiers, engine, None)
+}
+
+fn resolve_ipcidr_candidates(
+    name: &str,
+    target: &diagnostics::ParsedRuleTarget,
+    modifiers: diagnostics::RuleModifiers,
+    ctx: Option<&diagnostics::RuleEvalContext<'_>>,
+) -> Result<Vec<std::net::IpAddr>, RuleProviderMatch> {
+    if modifiers.src {
+        return match target.src_ip {
+            Some(ip) => Ok(vec![ip]),
+            None => Err(RuleProviderMatch::Uncertain {
+                reason: format!("规则集 {name} 带 src 修饰符，需结合实际来源 IP 判断"),
+                needs_dns: false,
+            }),
+        };
+    }
+    let uncertain_msg = format!(
+        "规则集 {name} 为 IP 规则集且未设置 no-resolve，域名需先解析 DNS 才能判定"
+    );
+    let resolved = if let Some(ctx) = ctx {
+        ctx.resolve_dest_ips(target, modifiers.no_resolve, &uncertain_msg)
+    } else if let Some(ip) = target.ip {
+        diagnostics::DestIps::Ips(vec![ip])
+    } else if modifiers.no_resolve {
+        diagnostics::DestIps::SkipNoResolve
+    } else {
+        diagnostics::DestIps::Uncertain {
+            reason: uncertain_msg,
+            needs_dns: true,
+        }
+    };
+    match resolved {
+        diagnostics::DestIps::Ips(ips) => Ok(ips),
+        diagnostics::DestIps::SkipNoResolve => Err(RuleProviderMatch::NotMatched),
+        diagnostics::DestIps::Uncertain { reason, needs_dns } => {
+            Err(RuleProviderMatch::Uncertain { reason, needs_dns })
+        }
+    }
+}
+
+pub(crate) fn match_rule_provider_in_config_with_ctx<'a>(
+    config: &'a Value,
+    name: &str,
+    home: Option<&'a Path>,
+    target: &'a diagnostics::ParsedRuleTarget,
+    modifiers: diagnostics::RuleModifiers,
+    engine: Engine,
+    ctx: Option<&'a diagnostics::RuleEvalContext<'a>>,
+) -> RuleProviderMatch {
     let Some(entry) = get(config, "rule-providers").and_then(|providers| get(providers, name)) else {
         return RuleProviderMatch::Uncertain {
             reason: format!("当前配置里没有找到规则集 {name} 的定义"),
@@ -577,26 +650,16 @@ pub(crate) fn match_rule_provider_in_config(
     if initial_behavior == "domain" && target.host.is_none() {
         return RuleProviderMatch::NotMatched;
     }
+    let mut ip_candidates = Vec::new();
     if initial_behavior == "ipcidr" {
-        if modifiers.src {
-            return RuleProviderMatch::Uncertain {
-                reason: format!("规则集 {name} 带 src 修饰符，需结合实际来源 IP 判断"),
-                needs_dns: false,
-            };
-        }
-        if target.ip.is_none() {
-            if modifiers.no_resolve {
-                return RuleProviderMatch::NotMatched;
-            }
-            return RuleProviderMatch::Uncertain {
-                reason: format!("规则集 {name} 为 IP 规则集且未设置 no-resolve，域名需先解析 DNS 才能判定"),
-                needs_dns: true,
-            };
+        match resolve_ipcidr_candidates(name, target, modifiers, ctx) {
+            Ok(ips) => ip_candidates = ips,
+            Err(early) => return early,
         }
     }
 
     if kind == "inline" {
-        let mut matcher = RuleProviderMatcher::new(initial_behavior, target, modifiers);
+        let mut matcher = RuleProviderMatcher::new(initial_behavior, target, modifiers, ctx, ip_candidates);
         if let Some(list) = get(entry, "payload").and_then(Value::as_sequence) {
             for line in list.iter().filter_map(Value::as_str) {
                 if matcher.done() {
@@ -644,16 +707,19 @@ pub(crate) fn match_rule_provider_in_config(
                 if effective_behavior == "domain" && target.host.is_none() {
                     return RuleProviderMatch::NotMatched;
                 }
-                if effective_behavior == "ipcidr" && target.ip.is_none() {
-                    if modifiers.no_resolve {
-                        return RuleProviderMatch::NotMatched;
+                if effective_behavior == "ipcidr" && ip_candidates.is_empty() {
+                    match resolve_ipcidr_candidates(name, target, modifiers, ctx) {
+                        Ok(ips) => ip_candidates = ips,
+                        Err(early) => return early,
                     }
-                    return RuleProviderMatch::Uncertain {
-                        reason: format!("规则集 {name} 为 IP 规则集且未设置 no-resolve，域名需先解析 DNS 才能判定"),
-                        needs_dns: true,
-                    };
                 }
-                let mut matcher = RuleProviderMatcher::new(effective_behavior, target, modifiers);
+                let mut matcher = RuleProviderMatcher::new(
+                    effective_behavior,
+                    target,
+                    modifiers,
+                    ctx,
+                    ip_candidates,
+                );
                 for line in text.lines() {
                     if matcher.done() {
                         break;
@@ -672,8 +738,8 @@ pub(crate) fn match_rule_provider_in_config(
         let matcher = scan_rules_into(
             &text,
             &format,
-            RuleProviderMatcher::new(initial_behavior, target, modifiers),
-            || RuleProviderMatcher::new(initial_behavior, target, modifiers),
+            RuleProviderMatcher::new(initial_behavior, target, modifiers, ctx, ip_candidates.clone()),
+            || RuleProviderMatcher::new(initial_behavior, target, modifiers, ctx, ip_candidates.clone()),
         );
         matcher.finish()
     }

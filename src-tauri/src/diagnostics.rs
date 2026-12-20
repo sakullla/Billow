@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,7 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::nodes::ControllerEndpoint;
 
+#[path = "geo_match.rs"]
+pub mod geo_match;
+
 pub const LOG_LIMIT: usize = 1000;
+pub const MAX_ACTIVE_CONNECTIONS: usize = 10_000;
+const MAX_CONNECTIONS_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SmartDecisionView {
@@ -415,6 +421,12 @@ pub struct RuleMatchInput {
     pub dst_port: Option<u16>,
     #[serde(default)]
     pub process: Option<String>,
+    #[serde(default)]
+    pub src_ip: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub resolve_dns: bool,
 }
 
 /// Confirmed rule hit aligned with `RulesView` row indexing.
@@ -459,9 +471,16 @@ pub struct RuleMatchResult {
     pub normalized_ip: Option<String>,
     pub effective_port: Option<u16>,
     pub effective_process: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_src_ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_network: Option<String>,
     pub matched: Option<RuleMatchHit>,
     pub skipped_disabled: Vec<RuleMatchCandidate>,
     pub preceding_uncertain: Vec<RuleMatchUncertain>,
+    pub dns_used: bool,
+    pub resolved_ips: Vec<String>,
+    pub fake_ip_detected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -470,6 +489,115 @@ pub(crate) struct ParsedRuleTarget {
     pub ip: Option<std::net::IpAddr>,
     pub port: Option<u16>,
     pub process: Option<String>,
+    pub src_ip: Option<std::net::IpAddr>,
+    pub src_port: Option<u16>,
+    pub network: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DnsResolveOutcome {
+    pub ips: Vec<IpAddr>,
+    pub fake_ip_detected: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct DnsResolveCache {
+    attempted: bool,
+    outcome: DnsResolveOutcome,
+}
+
+pub(crate) enum DestIps {
+    Ips(Vec<IpAddr>),
+    SkipNoResolve,
+    Uncertain { reason: String, needs_dns: bool },
+}
+
+pub(crate) struct RuleEvalContext<'a> {
+    pub config: &'a serde_yaml::Value,
+    pub provider_home: Option<&'a Path>,
+    pub geo_dir: Option<&'a Path>,
+    pub engine: crate::engine::Engine,
+    pub geodata_mode: bool,
+    pub dns_resolver: Option<&'a dyn Fn(&str) -> DnsResolveOutcome>,
+    dns_cache: std::cell::RefCell<DnsResolveCache>,
+}
+
+impl<'a> RuleEvalContext<'a> {
+    pub(crate) fn new(
+        config: &'a serde_yaml::Value,
+        provider_home: Option<&'a Path>,
+        geo_dir: Option<&'a Path>,
+        engine: crate::engine::Engine,
+        dns_resolver: Option<&'a dyn Fn(&str) -> DnsResolveOutcome>,
+    ) -> Self {
+        let geodata_mode = config
+            .as_mapping()
+            .and_then(|m| m.get(serde_yaml::Value::String("geodata-mode".to_string())))
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(false);
+        Self {
+            config,
+            provider_home,
+            geo_dir,
+            engine,
+            geodata_mode,
+            dns_resolver,
+            dns_cache: std::cell::RefCell::new(DnsResolveCache::default()),
+        }
+    }
+
+    pub(crate) fn resolve_dest_ips(
+        &self,
+        target: &ParsedRuleTarget,
+        no_resolve: bool,
+        uncertain_reason: &str,
+    ) -> DestIps {
+        if let Some(ip) = target.ip {
+            return DestIps::Ips(vec![ip]);
+        }
+        if no_resolve {
+            return DestIps::SkipNoResolve;
+        }
+        let (Some(host), Some(resolver)) = (target.host.as_deref(), self.dns_resolver) else {
+            return DestIps::Uncertain {
+                reason: uncertain_reason.to_string(),
+                needs_dns: true,
+            };
+        };
+        let mut cache = self.dns_cache.borrow_mut();
+        if !cache.attempted {
+            cache.attempted = true;
+            cache.outcome = resolver(host);
+        }
+        if !cache.outcome.ips.is_empty() {
+            DestIps::Ips(cache.outcome.ips.clone())
+        } else if cache.outcome.fake_ip_detected {
+            DestIps::Uncertain {
+                reason: "DNS 解析仅返回 FakeIP，已跳过 IP 判定以避免误命中".to_string(),
+                needs_dns: false,
+            }
+        } else {
+            let detail = cache
+                .outcome
+                .error
+                .as_deref()
+                .unwrap_or("DNS 未返回有效 IP 记录");
+            DestIps::Uncertain {
+                reason: format!("DNS 辅助解析未获得真实 IP（{detail}）"),
+                needs_dns: false,
+            }
+        }
+    }
+
+    fn dns_summary(&self) -> (bool, Vec<String>, bool) {
+        let cache = self.dns_cache.borrow();
+        (
+            cache.attempted,
+            cache.outcome.ips.iter().map(ToString::to_string).collect(),
+            cache.outcome.fake_ip_detected,
+        )
+    }
 }
 
 pub(crate) enum RuleEval {
@@ -601,12 +729,64 @@ pub(crate) fn parse_rule_target(input: &RuleMatchInput) -> Result<ParsedRuleTarg
         .filter(|value| !value.is_empty())
         .map(str::to_string);
 
+    let (src_ip, src_port) = parse_optional_src_endpoint(input.src_ip.as_deref())?;
+    let network = parse_optional_network(input.network.as_deref())?;
+
     Ok(ParsedRuleTarget {
         host,
         ip,
         port,
         process,
+        src_ip,
+        src_port,
+        network,
     })
+}
+
+fn parse_optional_src_endpoint(
+    raw: Option<&str>,
+) -> Result<(Option<IpAddr>, Option<u16>), String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, None));
+    };
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return Err("来源 IP 格式无效".to_string());
+        };
+        let v6 = ip_part
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "来源 IP 格式无效".to_string())?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            Some(parse_port_str(p).map_err(|_| "来源端口无效（应为 1-65535）".to_string())?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return Err("来源 IP 格式无效".to_string());
+        };
+        return Ok((Some(IpAddr::V6(v6)), port));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok((Some(ip), None));
+    }
+    if let Some((h, p)) = trimmed.split_once(':') {
+        let v4 = h
+            .parse::<Ipv4Addr>()
+            .map_err(|_| "来源 IP 格式无效".to_string())?;
+        let port = parse_port_str(p).map_err(|_| "来源端口无效（应为 1-65535）".to_string())?;
+        return Ok((Some(IpAddr::V4(v4)), Some(port)));
+    }
+    Err("来源 IP 格式无效".to_string())
+}
+
+fn parse_optional_network(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match trimmed.to_ascii_lowercase().as_str() {
+        "tcp" => Ok(Some("tcp".to_string())),
+        "udp" => Ok(Some("udp".to_string())),
+        _ => Err("网络协议无效（应为 tcp 或 udp）".to_string()),
+    }
 }
 
 /// Matches a lowercased host against a Mihomo domain pattern (`+.foo`, `.foo`, `*.foo`,
@@ -764,16 +944,229 @@ pub(crate) fn parse_classical_sub_rule(
     Some((kind, payload, modifiers))
 }
 
+pub(crate) fn ip_matches_suffix(ip: IpAddr, suffix: &str) -> bool {
+    let suffix = suffix.trim();
+    if suffix.is_empty() {
+        return false;
+    }
+    let (addr_str, prefix_opt) = match suffix.split_once('/') {
+        Some((a, p)) => (a.trim(), Some(p.trim())),
+        None => (suffix, None),
+    };
+    let Ok(net) = addr_str.parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, net) {
+        (IpAddr::V4(ip4), IpAddr::V4(net4)) => {
+            let bits = match prefix_opt {
+                Some(p) => match p.parse::<u32>() {
+                    Ok(v) if v <= 32 => v,
+                    _ => return false,
+                },
+                None => 32,
+            };
+            let mask = if bits == 0 {
+                0u32
+            } else if bits == 32 {
+                u32::MAX
+            } else {
+                (1u32 << bits) - 1
+            };
+            (u32::from(ip4) & mask) == (u32::from(net4) & mask)
+        }
+        (IpAddr::V6(ip6), IpAddr::V6(net6)) => {
+            let bits = match prefix_opt {
+                Some(p) => match p.parse::<u32>() {
+                    Ok(v) if v <= 128 => v,
+                    _ => return false,
+                },
+                None => 128,
+            };
+            let mask = if bits == 0 {
+                0u128
+            } else if bits == 128 {
+                u128::MAX
+            } else {
+                (1u128 << bits) - 1
+            };
+            (u128::from(ip6) & mask) == (u128::from(net6) & mask)
+        }
+        _ => false,
+    }
+}
+
 fn process_basename(value: &str) -> &str {
     value.rsplit(['/', '\\']).next().unwrap_or(value)
 }
 
+/// Splits a logical rule payload `((R1),(R2),...)` into inner operand strings
+/// without their enclosing parentheses.
+fn parse_logic_operands(payload: &str) -> Result<Vec<&str>, String> {
+    let trimmed = payload.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| "逻辑规则缺少外层括号".to_string())?
+        .trim();
+    if inner.is_empty() {
+        return Err("逻辑规则操作数为空".to_string());
+    }
+    let bytes = inner.as_bytes();
+    let mut operands = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] != b'(' {
+            return Err("逻辑规则子项缺少括号".to_string());
+        }
+        let start = i + 1;
+        let mut depth = 0usize;
+        let mut end = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(i);
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let Some(close) = end else {
+            return Err("逻辑规则括号未闭合".to_string());
+        };
+        let item = inner[start..close].trim();
+        if item.is_empty() {
+            return Err("逻辑规则包含空子项".to_string());
+        }
+        operands.push(item);
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] == b',' {
+                i += 1;
+            } else {
+                return Err("逻辑规则子项之间缺少逗号".to_string());
+            }
+        }
+    }
+    if operands.is_empty() {
+        return Err("逻辑规则操作数为空".to_string());
+    }
+    Ok(operands)
+}
+
+fn eval_single_rule_expr(
+    expr: &str,
+    outer_modifiers: RuleModifiers,
+    target: &ParsedRuleTarget,
+    ctx: Option<&RuleEvalContext<'_>>,
+    depth: usize,
+) -> RuleEval {
+    let trimmed = expr.trim();
+    let Some((kind, payload, mods)) = parse_classical_sub_rule(trimmed, outer_modifiers) else {
+        return RuleEval::Uncertain {
+            reason: format!("无法解析子规则：{trimmed}"),
+            provider_name: None,
+            needs_dns: false,
+        };
+    };
+    if normalize_rule_kind(&kind) == "ruleset" {
+        if let Some(ctx) = ctx {
+            return match crate::resources::match_rule_provider_in_config_with_ctx(
+                ctx.config,
+                &payload,
+                ctx.provider_home,
+                target,
+                mods,
+                ctx.engine,
+                Some(ctx),
+            ) {
+                crate::resources::RuleProviderMatch::Matched(sub) => RuleEval::Matched(Some(sub)),
+                crate::resources::RuleProviderMatch::NotMatched => RuleEval::NotMatched,
+                crate::resources::RuleProviderMatch::Uncertain { reason, needs_dns } => {
+                    RuleEval::Uncertain {
+                        reason,
+                        provider_name: Some(payload),
+                        needs_dns,
+                    }
+                }
+            };
+        }
+        return RuleEval::Uncertain {
+            reason: format!("RULE-SET,{payload} 缺少配置上下文"),
+            provider_name: Some(payload),
+            needs_dns: false,
+        };
+    }
+    evaluate_explicit_rule_with_ctx(&kind, &payload, mods, target, ctx, depth)
+}
+
+fn eval_geo_ips(
+    ips: &[IpAddr],
+    eval_one: impl Fn(IpAddr) -> geo_match::GeoLookup,
+) -> RuleEval {
+    let mut first_unavailable: Option<String> = None;
+    for &ip in ips {
+        match eval_one(ip) {
+            geo_match::GeoLookup::Matched(true) => return RuleEval::Matched(None),
+            geo_match::GeoLookup::Matched(false) => {}
+            geo_match::GeoLookup::Unavailable(reason) => {
+                if first_unavailable.is_none() {
+                    first_unavailable = Some(reason);
+                }
+            }
+        }
+    }
+    if let Some(reason) = first_unavailable {
+        RuleEval::Uncertain {
+            reason,
+            provider_name: None,
+            needs_dns: false,
+        }
+    } else {
+        RuleEval::NotMatched
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn evaluate_explicit_rule(
     kind: &str,
     payload: &str,
     modifiers: RuleModifiers,
     target: &ParsedRuleTarget,
 ) -> RuleEval {
+    evaluate_explicit_rule_with_ctx(kind, payload, modifiers, target, None, 0)
+}
+
+pub(crate) fn evaluate_explicit_rule_with_ctx(
+    kind: &str,
+    payload: &str,
+    modifiers: RuleModifiers,
+    target: &ParsedRuleTarget,
+    ctx: Option<&RuleEvalContext<'_>>,
+    depth: usize,
+) -> RuleEval {
+    const MAX_LOGIC_DEPTH: usize = 16;
+    if depth > MAX_LOGIC_DEPTH {
+        return RuleEval::Uncertain {
+            reason: "复合规则嵌套层数过深".to_string(),
+            provider_name: None,
+            needs_dns: false,
+        };
+    }
+
     let normalized = normalize_rule_kind(kind);
     let trimmed = payload.trim();
 
@@ -781,13 +1174,20 @@ pub(crate) fn evaluate_explicit_rule(
         return RuleEval::Matched(None);
     }
 
-    if normalized.starts_with("src") {
-        return RuleEval::Uncertain {
-            reason: format!("源属性规则（{kind}）需结合实际连接来源判断"),
-            provider_name: None,
-            needs_dns: false,
-        };
-    }
+    let resolve_ips = |uncertain_reason: &str| -> DestIps {
+        if let Some(ctx) = ctx {
+            ctx.resolve_dest_ips(target, modifiers.no_resolve, uncertain_reason)
+        } else if let Some(ip) = target.ip {
+            DestIps::Ips(vec![ip])
+        } else if modifiers.no_resolve {
+            DestIps::SkipNoResolve
+        } else {
+            DestIps::Uncertain {
+                reason: uncertain_reason.to_string(),
+                needs_dns: true,
+            }
+        }
+    };
 
     match normalized.as_str() {
         "domain" => {
@@ -843,60 +1243,155 @@ pub(crate) fn evaluate_explicit_rule(
             }
         }
         "domainregex" => {
-            if target.host.is_none() {
-                RuleEval::NotMatched
-            } else {
-                RuleEval::Uncertain {
-                    reason: format!("正则规则（{kind}）需内核运行时评估"),
+            let Some(host) = target.host.as_deref() else {
+                return RuleEval::NotMatched;
+            };
+            match regex::Regex::new(trimmed) {
+                Ok(re) => {
+                    if re.is_match(host) {
+                        RuleEval::Matched(None)
+                    } else {
+                        RuleEval::NotMatched
+                    }
+                }
+                Err(_) => RuleEval::Uncertain {
+                    reason: format!("正则表达式无效（{kind},{trimmed}）"),
                     provider_name: None,
                     needs_dns: false,
-                }
+                },
             }
         }
-        "ipcidr" | "ipcidr6" => {
-            if modifiers.src {
-                return RuleEval::Uncertain {
-                    reason: "源地址 IP 规则需结合实际来源 IP 判断".to_string(),
-                    provider_name: None,
-                    needs_dns: false,
-                };
-            }
-            if let Some(ip) = target.ip {
+        "srcipcidr" | "srcipcidr6" => match target.src_ip {
+            Some(ip) => {
                 if ip_in_cidr(ip, trimmed) {
                     RuleEval::Matched(None)
                 } else {
                     RuleEval::NotMatched
                 }
-            } else if modifiers.no_resolve {
-                RuleEval::NotMatched
-            } else {
-                RuleEval::Uncertain {
-                    reason: "IP 规则未设置 no-resolve，域名需先解析 DNS 才能判定".to_string(),
-                    provider_name: None,
-                    needs_dns: true,
+            }
+            None => RuleEval::Uncertain {
+                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "srcipsuffix" => match target.src_ip {
+            Some(ip) => {
+                if ip_matches_suffix(ip, trimmed) {
+                    RuleEval::Matched(None)
+                } else {
+                    RuleEval::NotMatched
                 }
+            }
+            None => RuleEval::Uncertain {
+                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "srcgeoip" => match target.src_ip {
+            Some(ip) => {
+                let geo_dir = ctx.and_then(|c| c.geo_dir);
+                let prefer_dat = ctx.is_some_and(|c| c.geodata_mode);
+                eval_geo_ips(&[ip], |addr| {
+                    geo_match::match_geoip(geo_dir, addr, trimmed, prefer_dat)
+                })
+            }
+            None => RuleEval::Uncertain {
+                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "srcipasn" => match target.src_ip {
+            Some(ip) => {
+                let geo_dir = ctx.and_then(|c| c.geo_dir);
+                eval_geo_ips(&[ip], |addr| geo_match::match_ip_asn(geo_dir, addr, trimmed))
+            }
+            None => RuleEval::Uncertain {
+                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "srcport" => match target.src_port {
+            Some(port) => {
+                if match_port_expr(port, trimmed) {
+                    RuleEval::Matched(None)
+                } else {
+                    RuleEval::NotMatched
+                }
+            }
+            None => RuleEval::Uncertain {
+                reason: "未提供来源端口，无法判定 SRC-PORT 规则".to_string(),
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "ipcidr" | "ipcidr6" => {
+            if modifiers.src {
+                return match target.src_ip {
+                    Some(ip) => {
+                        if ip_in_cidr(ip, trimmed) {
+                            RuleEval::Matched(None)
+                        } else {
+                            RuleEval::NotMatched
+                        }
+                    }
+                    None => RuleEval::Uncertain {
+                        reason: "源地址 IP 规则需提供来源 IP 才能判断".to_string(),
+                        provider_name: None,
+                        needs_dns: false,
+                    },
+                };
+            }
+            match resolve_ips("IP 规则未设置 no-resolve，域名需先解析 DNS 才能判定") {
+                DestIps::Ips(ips) => {
+                    if ips.iter().any(|&ip| ip_in_cidr(ip, trimmed)) {
+                        RuleEval::Matched(None)
+                    } else {
+                        RuleEval::NotMatched
+                    }
+                }
+                DestIps::SkipNoResolve => RuleEval::NotMatched,
+                DestIps::Uncertain { reason, needs_dns } => RuleEval::Uncertain {
+                    reason,
+                    provider_name: None,
+                    needs_dns,
+                },
             }
         }
         "ipsuffix" => {
             if modifiers.src {
-                return RuleEval::Uncertain {
-                    reason: "源地址 IP 规则需结合实际来源 IP 判断".to_string(),
-                    provider_name: None,
-                    needs_dns: false,
+                return match target.src_ip {
+                    Some(ip) => {
+                        if ip_matches_suffix(ip, trimmed) {
+                            RuleEval::Matched(None)
+                        } else {
+                            RuleEval::NotMatched
+                        }
+                    }
+                    None => RuleEval::Uncertain {
+                        reason: "源地址 IP-SUFFIX 规则需提供来源 IP 才能判断".to_string(),
+                        provider_name: None,
+                        needs_dns: false,
+                    },
                 };
             }
-            if target.ip.is_none() && modifiers.no_resolve {
-                RuleEval::NotMatched
-            } else {
-                RuleEval::Uncertain {
-                    reason: if target.ip.is_none() {
-                        "IP-SUFFIX 规则未设置 no-resolve，域名需先解析 DNS 才能判定".to_string()
+            match resolve_ips("IP-SUFFIX 规则未设置 no-resolve，域名需先解析 DNS 才能判定") {
+                DestIps::Ips(ips) => {
+                    if ips.iter().any(|&ip| ip_matches_suffix(ip, trimmed)) {
+                        RuleEval::Matched(None)
                     } else {
-                        format!("规则 {kind} 需内核运行时评估")
-                    },
-                    provider_name: None,
-                    needs_dns: target.ip.is_none(),
+                        RuleEval::NotMatched
+                    }
                 }
+                DestIps::SkipNoResolve => RuleEval::NotMatched,
+                DestIps::Uncertain { reason, needs_dns } => RuleEval::Uncertain {
+                    reason,
+                    provider_name: None,
+                    needs_dns,
+                },
             }
         }
         "dstport" => match target.port {
@@ -909,6 +1404,20 @@ pub(crate) fn evaluate_explicit_rule(
             }
             None => RuleEval::Uncertain {
                 reason: "未提供目标端口，无法排除前置端口规则".to_string(),
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "network" => match target.network.as_deref() {
+            Some(net) => {
+                if net.eq_ignore_ascii_case(trimmed) {
+                    RuleEval::Matched(None)
+                } else {
+                    RuleEval::NotMatched
+                }
+            }
+            None => RuleEval::Uncertain {
+                reason: "未提供网络协议（TCP/UDP），无法判定 NETWORK 规则".to_string(),
                 provider_name: None,
                 needs_dns: false,
             },
@@ -952,11 +1461,49 @@ pub(crate) fn evaluate_explicit_rule(
                 needs_dns: false,
             },
         },
-        "processnameregex" | "processpathregex" => match target.process.as_deref() {
-            Some(_) => RuleEval::Uncertain {
-                reason: format!("正则进程规则（{kind}）需内核运行时评估"),
+        "processnameregex" => match target.process.as_deref() {
+            Some(proc_val) => match regex::Regex::new(trimmed) {
+                Ok(re) => {
+                    let base = process_basename(proc_val);
+                    if re.is_match(base) || re.is_match(proc_val) {
+                        RuleEval::Matched(None)
+                    } else {
+                        RuleEval::NotMatched
+                    }
+                }
+                Err(_) => RuleEval::Uncertain {
+                    reason: format!("正则表达式无效（{kind},{trimmed}）"),
+                    provider_name: None,
+                    needs_dns: false,
+                },
+            },
+            None => RuleEval::Uncertain {
+                reason: "未提供进程信息，无法排除前置进程规则".to_string(),
                 provider_name: None,
                 needs_dns: false,
+            },
+        },
+        "processpathregex" => match target.process.as_deref() {
+            Some(proc_val) => match regex::Regex::new(trimmed) {
+                Ok(re) => {
+                    let norm_input = proc_val.replace('\\', "/");
+                    if re.is_match(proc_val) || re.is_match(&norm_input) {
+                        RuleEval::Matched(None)
+                    } else if !norm_input.contains('/') {
+                        RuleEval::Uncertain {
+                            reason: "仅提供了进程名，无法完全验证进程路径正则规则".to_string(),
+                            provider_name: None,
+                            needs_dns: false,
+                        }
+                    } else {
+                        RuleEval::NotMatched
+                    }
+                }
+                Err(_) => RuleEval::Uncertain {
+                    reason: format!("正则表达式无效（{kind},{trimmed}）"),
+                    provider_name: None,
+                    needs_dns: false,
+                },
             },
             None => RuleEval::Uncertain {
                 reason: "未提供进程信息，无法排除前置进程规则".to_string(),
@@ -965,56 +1512,166 @@ pub(crate) fn evaluate_explicit_rule(
             },
         },
         "geosite" => {
-            if target.host.is_none() {
-                RuleEval::NotMatched
-            } else {
-                RuleEval::Uncertain {
-                    reason: format!("GEOSITE,{trimmed} 需内核查询 GeoSite 数据库判定"),
+            let Some(host) = target.host.as_deref() else {
+                return RuleEval::NotMatched;
+            };
+            let geo_dir = ctx.and_then(|c| c.geo_dir);
+            match geo_match::match_geosite(geo_dir, host, trimmed) {
+                geo_match::GeoLookup::Matched(true) => RuleEval::Matched(None),
+                geo_match::GeoLookup::Matched(false) => RuleEval::NotMatched,
+                geo_match::GeoLookup::Unavailable(reason) => RuleEval::Uncertain {
+                    reason,
                     provider_name: None,
                     needs_dns: false,
-                }
+                },
             }
         }
         "geoip" => {
+            let geo_dir = ctx.and_then(|c| c.geo_dir);
+            let prefer_dat = ctx.is_some_and(|c| c.geodata_mode);
             if modifiers.src {
-                RuleEval::Uncertain {
-                    reason: "源地址 GEOIP 规则需结合实际来源 IP 判断".to_string(),
+                return match target.src_ip {
+                    Some(ip) => eval_geo_ips(&[ip], |addr| {
+                        geo_match::match_geoip(geo_dir, addr, trimmed, prefer_dat)
+                    }),
+                    None => RuleEval::Uncertain {
+                        reason: "源地址 GEOIP 规则需提供来源 IP 才能判断".to_string(),
+                        provider_name: None,
+                        needs_dns: false,
+                    },
+                };
+            }
+            let uncertain_msg = format!(
+                "GEOIP,{trimmed} 未设置 no-resolve，域名需先解析 DNS 并查询 GeoIP 数据库"
+            );
+            match resolve_ips(&uncertain_msg) {
+                DestIps::Ips(ips) => eval_geo_ips(&ips, |addr| {
+                    geo_match::match_geoip(geo_dir, addr, trimmed, prefer_dat)
+                }),
+                DestIps::SkipNoResolve => RuleEval::NotMatched,
+                DestIps::Uncertain { reason, needs_dns } => RuleEval::Uncertain {
+                    reason,
                     provider_name: None,
-                    needs_dns: false,
-                }
-            } else if target.ip.is_some() {
-                RuleEval::Uncertain {
-                    reason: format!("GEOIP,{trimmed} 需内核查询 GeoIP 数据库判定"),
-                    provider_name: None,
-                    needs_dns: false,
-                }
-            } else if modifiers.no_resolve {
-                RuleEval::NotMatched
-            } else {
-                RuleEval::Uncertain {
-                    reason: format!("GEOIP,{trimmed} 未设置 no-resolve，域名需先解析 DNS 并查询 GeoIP 数据库"),
-                    provider_name: None,
-                    needs_dns: true,
-                }
+                    needs_dns,
+                },
             }
         }
         "ipasn" => {
-            if target.ip.is_none() && modifiers.no_resolve {
-                RuleEval::NotMatched
-            } else {
-                RuleEval::Uncertain {
-                    reason: if target.ip.is_none() {
-                        format!("IP-ASN,{trimmed} 未设置 no-resolve，域名需先解析 DNS 并查询 ASN 数据库")
-                    } else {
-                        format!("IP-ASN,{trimmed} 需内核查询 ASN 数据库判定")
+            let geo_dir = ctx.and_then(|c| c.geo_dir);
+            if modifiers.src {
+                return match target.src_ip {
+                    Some(ip) => eval_geo_ips(&[ip], |addr| {
+                        geo_match::match_ip_asn(geo_dir, addr, trimmed)
+                    }),
+                    None => RuleEval::Uncertain {
+                        reason: "源地址 IP-ASN 规则需提供来源 IP 才能判断".to_string(),
+                        provider_name: None,
+                        needs_dns: false,
                     },
-                    provider_name: None,
-                    needs_dns: target.ip.is_none(),
+                };
+            }
+            let uncertain_msg = format!(
+                "IP-ASN,{trimmed} 未设置 no-resolve，域名需先解析 DNS 并查询 ASN 数据库"
+            );
+            match resolve_ips(&uncertain_msg) {
+                DestIps::Ips(ips) => {
+                    eval_geo_ips(&ips, |addr| geo_match::match_ip_asn(geo_dir, addr, trimmed))
                 }
+                DestIps::SkipNoResolve => RuleEval::NotMatched,
+                DestIps::Uncertain { reason, needs_dns } => RuleEval::Uncertain {
+                    reason,
+                    provider_name: None,
+                    needs_dns,
+                },
             }
         }
-        "and" | "or" | "not" | "subrule" => RuleEval::Uncertain {
-            reason: format!("复合规则（{kind}）需内核运行时评估"),
+        "and" => match parse_logic_operands(trimmed) {
+            Ok(operands) => {
+                let mut first_uncertain: Option<(String, Option<String>, bool)> = None;
+                for op in operands {
+                    match eval_single_rule_expr(op, modifiers, target, ctx, depth + 1) {
+                        RuleEval::NotMatched => return RuleEval::NotMatched,
+                        RuleEval::Matched(_) => {}
+                        RuleEval::Uncertain {
+                            reason,
+                            provider_name,
+                            needs_dns,
+                        } => {
+                            if first_uncertain.is_none() {
+                                first_uncertain = Some((reason, provider_name, needs_dns));
+                            }
+                        }
+                    }
+                }
+                match first_uncertain {
+                    Some((reason, provider_name, needs_dns)) => RuleEval::Uncertain {
+                        reason,
+                        provider_name,
+                        needs_dns,
+                    },
+                    None => RuleEval::Matched(None),
+                }
+            }
+            Err(reason) => RuleEval::Uncertain {
+                reason,
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "or" => match parse_logic_operands(trimmed) {
+            Ok(operands) => {
+                let mut first_uncertain: Option<(String, Option<String>, bool)> = None;
+                for op in operands {
+                    match eval_single_rule_expr(op, modifiers, target, ctx, depth + 1) {
+                        RuleEval::Matched(sub) => return RuleEval::Matched(sub),
+                        RuleEval::NotMatched => {}
+                        RuleEval::Uncertain {
+                            reason,
+                            provider_name,
+                            needs_dns,
+                        } => {
+                            if first_uncertain.is_none() {
+                                first_uncertain = Some((reason, provider_name, needs_dns));
+                            }
+                        }
+                    }
+                }
+                match first_uncertain {
+                    Some((reason, provider_name, needs_dns)) => RuleEval::Uncertain {
+                        reason,
+                        provider_name,
+                        needs_dns,
+                    },
+                    None => RuleEval::NotMatched,
+                }
+            }
+            Err(reason) => RuleEval::Uncertain {
+                reason,
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        "not" => match parse_logic_operands(trimmed) {
+            Ok(operands) if operands.len() == 1 => {
+                match eval_single_rule_expr(operands[0], modifiers, target, ctx, depth + 1) {
+                    RuleEval::Matched(_) => RuleEval::NotMatched,
+                    RuleEval::NotMatched => RuleEval::Matched(None),
+                    other => other,
+                }
+            }
+            Ok(_) => RuleEval::Uncertain {
+                reason: "NOT 规则仅支持单个子条件".to_string(),
+                provider_name: None,
+                needs_dns: false,
+            },
+            Err(reason) => RuleEval::Uncertain {
+                reason,
+                provider_name: None,
+                needs_dns: false,
+            },
+        },
+        _ if normalized.starts_with("src") => RuleEval::Uncertain {
+            reason: format!("源属性规则（{kind}）需结合实际连接来源判断"),
             provider_name: None,
             needs_dns: false,
         },
@@ -1026,8 +1683,161 @@ pub(crate) fn evaluate_explicit_rule(
     }
 }
 
+enum SubRuleOutcome {
+    Matched { proxy: String, sub_rule: String },
+    NotMatched,
+    Uncertain {
+        reason: String,
+        provider_name: Option<String>,
+        needs_dns: bool,
+    },
+}
+
+fn evaluate_sub_rule_row(
+    payload: &str,
+    sub_rule_name: &str,
+    modifiers: RuleModifiers,
+    target: &ParsedRuleTarget,
+    ctx: &RuleEvalContext<'_>,
+    depth: usize,
+) -> SubRuleOutcome {
+    if depth > 8 {
+        return SubRuleOutcome::Uncertain {
+            reason: "SUB-RULE 嵌套层数过深".to_string(),
+            provider_name: None,
+            needs_dns: false,
+        };
+    }
+    let cond_expr = payload
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(payload.trim());
+    match eval_single_rule_expr(cond_expr, modifiers, target, Some(ctx), depth + 1) {
+        RuleEval::NotMatched => return SubRuleOutcome::NotMatched,
+        RuleEval::Uncertain {
+            reason,
+            provider_name,
+            needs_dns,
+        } => {
+            return SubRuleOutcome::Uncertain {
+                reason,
+                provider_name,
+                needs_dns,
+            };
+        }
+        RuleEval::Matched(_) => {}
+    }
+
+    let Some(sub_seq) = ctx
+        .config
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("sub-rules".to_string())))
+        .and_then(serde_yaml::Value::as_mapping)
+        .and_then(|m| m.get(serde_yaml::Value::String(sub_rule_name.to_string())))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        return SubRuleOutcome::Uncertain {
+            reason: format!("配置中未找到子规则集 {sub_rule_name}"),
+            provider_name: None,
+            needs_dns: false,
+        };
+    };
+
+    let mut first_uncertain: Option<(String, Option<String>, bool)> = None;
+    for item in sub_seq {
+        let Some(line) = item.as_str() else {
+            continue;
+        };
+        let Some((sub_kind, sub_payload, sub_proxy, sub_mods)) =
+            config_rule_parts_with_modifiers(line)
+        else {
+            continue;
+        };
+        let norm_sub = normalize_rule_kind(&sub_kind);
+        if norm_sub == "subrule" {
+            match evaluate_sub_rule_row(
+                &sub_payload,
+                &sub_proxy,
+                sub_mods,
+                target,
+                ctx,
+                depth + 1,
+            ) {
+                SubRuleOutcome::Matched { proxy, sub_rule } => {
+                    return SubRuleOutcome::Matched { proxy, sub_rule };
+                }
+                SubRuleOutcome::NotMatched => {}
+                SubRuleOutcome::Uncertain {
+                    reason,
+                    provider_name,
+                    needs_dns,
+                } => {
+                    if first_uncertain.is_none() {
+                        first_uncertain = Some((reason, provider_name, needs_dns));
+                    }
+                }
+            }
+            continue;
+        }
+        let eval = if norm_sub == "ruleset" {
+            match crate::resources::match_rule_provider_in_config_with_ctx(
+                ctx.config,
+                &sub_payload,
+                ctx.provider_home,
+                target,
+                sub_mods,
+                ctx.engine,
+                Some(ctx),
+            ) {
+                crate::resources::RuleProviderMatch::Matched(inner) => {
+                    RuleEval::Matched(Some(inner))
+                }
+                crate::resources::RuleProviderMatch::NotMatched => RuleEval::NotMatched,
+                crate::resources::RuleProviderMatch::Uncertain { reason, needs_dns } => {
+                    RuleEval::Uncertain {
+                        reason,
+                        provider_name: Some(sub_payload.clone()),
+                        needs_dns,
+                    }
+                }
+            }
+        } else {
+            evaluate_explicit_rule_with_ctx(&sub_kind, &sub_payload, sub_mods, target, Some(ctx), depth + 1)
+        };
+        match eval {
+            RuleEval::Matched(_) => {
+                return SubRuleOutcome::Matched {
+                    proxy: sub_proxy,
+                    sub_rule: line.trim().to_string(),
+                };
+            }
+            RuleEval::NotMatched => {}
+            RuleEval::Uncertain {
+                reason,
+                provider_name,
+                needs_dns,
+            } => {
+                if first_uncertain.is_none() {
+                    first_uncertain = Some((reason, provider_name, needs_dns));
+                }
+            }
+        }
+    }
+
+    match first_uncertain {
+        Some((reason, provider_name, needs_dns)) => SubRuleOutcome::Uncertain {
+            reason,
+            provider_name,
+            needs_dns,
+        },
+        None => SubRuleOutcome::NotMatched,
+    }
+}
+
 /// Evaluates `input` top-down against `rows` (aligned with `RulesView`), penetrating
 /// locally cached `RULE-SET` providers from `config_yaml` + `home`.
+/// Preserves the legacy signature for existing callers.
 pub fn match_rules(
     rows: &[RuleRowView],
     config_yaml: &str,
@@ -1035,11 +1845,54 @@ pub fn match_rules(
     input: &RuleMatchInput,
     engine: crate::engine::Engine,
 ) -> Result<RuleMatchResult, String> {
+    match_rules_with_options(rows, config_yaml, home, home, None, input, engine)
+}
+
+/// Full-featured rule matcher supporting separate `provider_home` / `geo_dir`
+/// and optional direct DNS resolution (with FakeIP protection) when
+/// `input.resolve_dns` is enabled.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn match_rules_with_options(
+    rows: &[RuleRowView],
+    config_yaml: &str,
+    provider_home: Option<&Path>,
+    geo_dir: Option<&Path>,
+    endpoint: Option<&ControllerEndpoint>,
+    input: &RuleMatchInput,
+    engine: crate::engine::Engine,
+) -> Result<RuleMatchResult, String> {
+    let default_resolver = |host: &str| resolve_host_for_rule_match(host, endpoint);
+    let resolver_ref: Option<&dyn Fn(&str) -> DnsResolveOutcome> = if input.resolve_dns {
+        Some(&default_resolver)
+    } else {
+        None
+    };
+    match_rules_with_resolver(
+        rows,
+        config_yaml,
+        provider_home,
+        geo_dir,
+        input,
+        engine,
+        resolver_ref,
+    )
+}
+
+pub(crate) fn match_rules_with_resolver(
+    rows: &[RuleRowView],
+    config_yaml: &str,
+    provider_home: Option<&Path>,
+    geo_dir: Option<&Path>,
+    input: &RuleMatchInput,
+    engine: crate::engine::Engine,
+    dns_resolver: Option<&dyn Fn(&str) -> DnsResolveOutcome>,
+) -> Result<RuleMatchResult, String> {
     let target = parse_rule_target(input)?;
     let mut config: serde_yaml::Value =
         serde_yaml::from_str(config_yaml).unwrap_or(serde_yaml::Value::Null);
     let _ = config.apply_merge();
     let modifiers_by_key = config_rule_modifiers(&config);
+    let ctx = RuleEvalContext::new(&config, provider_home, geo_dir, engine, dns_resolver);
 
     let mut matched: Option<RuleMatchHit> = None;
     let mut skipped_disabled: Vec<RuleMatchCandidate> = Vec::new();
@@ -1053,14 +1906,18 @@ pub fn match_rules(
             .copied()
             .unwrap_or_default();
 
-        let eval = if normalize_rule_kind(&row.kind) == "ruleset" {
-            match crate::resources::match_rule_provider_in_config(
+        let norm_kind = normalize_rule_kind(&row.kind);
+        let mut effective_proxy = row.proxy.clone();
+
+        let eval = if norm_kind == "ruleset" {
+            match crate::resources::match_rule_provider_in_config_with_ctx(
                 &config,
                 &row.payload,
-                home,
+                provider_home,
                 &target,
                 modifiers,
                 engine,
+                Some(&ctx),
             ) {
                 crate::resources::RuleProviderMatch::Matched(sub_rule) => {
                     RuleEval::Matched(Some(sub_rule))
@@ -1074,8 +1931,32 @@ pub fn match_rules(
                     }
                 }
             }
+        } else if norm_kind == "subrule" {
+            match evaluate_sub_rule_row(&row.payload, &row.proxy, modifiers, &target, &ctx, 0) {
+                SubRuleOutcome::Matched { proxy, sub_rule } => {
+                    effective_proxy = proxy;
+                    RuleEval::Matched(Some(sub_rule))
+                }
+                SubRuleOutcome::NotMatched => RuleEval::NotMatched,
+                SubRuleOutcome::Uncertain {
+                    reason,
+                    provider_name,
+                    needs_dns,
+                } => RuleEval::Uncertain {
+                    reason,
+                    provider_name,
+                    needs_dns,
+                },
+            }
         } else {
-            evaluate_explicit_rule(&row.kind, &row.payload, modifiers, &target)
+            evaluate_explicit_rule_with_ctx(
+                &row.kind,
+                &row.payload,
+                modifiers,
+                &target,
+                Some(&ctx),
+                0,
+            )
         };
 
         if row.disabled {
@@ -1085,7 +1966,7 @@ pub fn match_rules(
                     rule_key: row.key.clone(),
                     kind: row.kind.clone(),
                     payload: row.payload.clone(),
-                    proxy: row.proxy.clone(),
+                    proxy: effective_proxy,
                     sub_rule,
                 });
             }
@@ -1099,7 +1980,7 @@ pub fn match_rules(
                     rule_key: row.key.clone(),
                     kind: row.kind.clone(),
                     payload: row.payload.clone(),
-                    proxy: row.proxy.clone(),
+                    proxy: effective_proxy,
                     sub_rule,
                 });
                 break;
@@ -1124,15 +2005,72 @@ pub fn match_rules(
         }
     }
 
+    let (dns_used, resolved_ips, fake_ip_detected) = ctx.dns_summary();
+
     Ok(RuleMatchResult {
         normalized_host: target.host,
         normalized_ip: target.ip.map(|ip| ip.to_string()),
         effective_port: target.port,
         effective_process: target.process,
+        effective_src_ip: target.src_ip.map(|ip| ip.to_string()),
+        effective_network: target.network,
         matched,
         skipped_disabled,
         preceding_uncertain,
+        dns_used,
+        resolved_ips,
+        fake_ip_detected,
     })
+}
+
+fn resolve_host_for_rule_match(
+    host: &str,
+    endpoint: Option<&ControllerEndpoint>,
+) -> DnsResolveOutcome {
+    let mut ips = Vec::new();
+    let mut fake_ip_detected = false;
+    let mut last_error: Option<String> = None;
+
+    let collect = |res: &DnsQueryResult, ips: &mut Vec<IpAddr>, fake: &mut bool| {
+        for ans in &res.answers {
+            if let Ok(ip) = ans.value.trim().parse::<IpAddr>() {
+                if is_fake_ip(ip) {
+                    *fake = true;
+                } else if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+    };
+
+    // 1. Prefer direct real DNS (bypasses proxy / FakeIP) for A and AAAA.
+    let direct_timeout = Duration::from_secs(3);
+    for qtype in ["A", "AAAA"] {
+        let res = dns_query_direct(host, qtype, None, direct_timeout);
+        collect(&res, &mut ips, &mut fake_ip_detected);
+        if res.error.is_some() && last_error.is_none() {
+            last_error = res.error;
+        }
+    }
+
+    // 2. If direct DNS yielded no real IPs, try kernel DNS as a fallback
+    // while still filtering out FakeIP addresses so they never cause false hits.
+    if ips.is_empty() && endpoint.is_some() {
+        let kernel_timeout = Duration::from_secs(3);
+        for qtype in ["A", "AAAA"] {
+            let res = dns_query(endpoint, host, qtype, kernel_timeout);
+            collect(&res, &mut ips, &mut fake_ip_detected);
+            if res.error.is_some() && last_error.is_none() {
+                last_error = res.error;
+            }
+        }
+    }
+
+    DnsResolveOutcome {
+        ips,
+        fake_ip_detected,
+        error: last_error,
+    }
 }
 
 /// Drops disabled rules from the `rules:` list while keeping the occurrence
@@ -1330,7 +2268,7 @@ pub fn accept_connections(rows: Vec<ConnectionView>) -> Vec<ConnectionView> {
             clean.start = clean_token(&row.start, 60);
             Some(clean)
         })
-        .take(500)
+        .take(MAX_ACTIVE_CONNECTIONS)
         .collect()
 }
 
@@ -1364,7 +2302,7 @@ pub struct ConnectionsReading {
     pub smart_events: Vec<SmartEventView>,
     pub rows: Vec<ConnectionView>,
     pub totals: Option<TrafficTotals>,
-    /// Open connections the kernel reported before the view keeps at most 500 rows.
+    /// Open connections the kernel reported before the view keeps at most `MAX_ACTIVE_CONNECTIONS` rows.
     pub total: usize,
     /// Set only when the controller could not be read.
     pub error: Option<String>,
@@ -1413,7 +2351,7 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
         };
     };
     let total = list.len();
-    let mut rows = Vec::with_capacity(total.min(500));
+    let mut rows = Vec::with_capacity(total.min(MAX_ACTIVE_CONNECTIONS));
     for item in list {
         let metadata = item.get("metadata");
         let host = text_field(metadata, "host")
@@ -1479,7 +2417,7 @@ pub fn read_connections(text: &str) -> ConnectionsReading {
         row.download = json_u64(item.get("download")).unwrap_or(0);
         row.start = clean_token(item.get("start").and_then(serde_json::Value::as_str).unwrap_or(""), 60);
         rows.push(row);
-        if rows.len() == 500 {
+        if rows.len() == MAX_ACTIVE_CONNECTIONS {
             break;
         }
     }
@@ -2418,6 +3356,548 @@ pub fn dns_query(endpoint: Option<&ControllerEndpoint>, name: &str, qtype: &str,
     result
 }
 
+static DNS_TX_ID: AtomicU16 = AtomicU16::new(1);
+
+/// Returns `true` for standard Clash/Mihomo FakeIP ranges (`198.18.0.0/15`,
+/// `fc00::/18`, and `fdfe:dcba:9876::/64`).
+pub fn is_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            // fc00::/18 (0xfc00..=0xfc00, second segment top 2 bits == 0)
+            (segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0)
+                // Clash/Mihomo default IPv6 fake-ip-range6: fdfe:dcba:9876::/64
+                || (segs[0] == 0xfdfe && segs[1] == 0xdcba && segs[2] == 0x9876 && segs[3] == 0)
+        }
+    }
+}
+
+fn dns_type_code(qtype: &str) -> Option<u16> {
+    match qtype.trim().to_ascii_uppercase().as_str() {
+        "A" => Some(1),
+        "NS" => Some(2),
+        "CNAME" => Some(5),
+        "SOA" => Some(6),
+        "PTR" => Some(12),
+        "MX" => Some(15),
+        "TXT" => Some(16),
+        "AAAA" => Some(28),
+        "SRV" => Some(33),
+        "SVCB" => Some(64),
+        "HTTPS" => Some(65),
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_dns_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(&id.to_be_bytes());
+    buf.extend_from_slice(&0x0100u16.to_be_bytes()); // Standard query, RD=1
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    for label in name.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(DNS_INVALID_NAME.to_string());
+        }
+        buf.push(bytes.len() as u8);
+        buf.extend_from_slice(bytes);
+    }
+    buf.push(0);
+    buf.extend_from_slice(&qtype.to_be_bytes());
+    buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Ok(buf)
+}
+
+fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), String> {
+    let mut labels = Vec::new();
+    let mut offset = start;
+    let mut jumped = false;
+    let mut next_offset = start;
+    let mut hops = 0usize;
+
+    loop {
+        if offset >= packet.len() {
+            return Err("DNS 响应报文截断".to_string());
+        }
+        let len = packet[offset];
+        if len == 0 {
+            if !jumped {
+                next_offset = offset + 1;
+            }
+            break;
+        }
+        if (len & 0xc0) == 0xc0 {
+            if offset + 1 >= packet.len() {
+                return Err("DNS 响应指针截断".to_string());
+            }
+            let ptr = (((len & 0x3f) as usize) << 8) | (packet[offset + 1] as usize);
+            if !jumped {
+                next_offset = offset + 2;
+                jumped = true;
+            }
+            hops += 1;
+            if hops > 32 || ptr >= packet.len() {
+                return Err("DNS 响应指针无效".to_string());
+            }
+            offset = ptr;
+            continue;
+        }
+        if (len & 0xc0) != 0 {
+            return Err("DNS 响应标签无效".to_string());
+        }
+        let end = offset + 1 + (len as usize);
+        if end > packet.len() {
+            return Err("DNS 响应标签截断".to_string());
+        }
+        labels.push(String::from_utf8_lossy(&packet[offset + 1..end]).into_owned());
+        offset = end;
+        if !jumped {
+            next_offset = offset;
+        }
+    }
+
+    Ok((labels.join("."), next_offset))
+}
+
+pub(crate) fn decode_dns_response(
+    packet: &[u8],
+    expected_id: Option<u16>,
+) -> Result<(u64, Vec<DnsAnswer>), String> {
+    if packet.len() < 12 {
+        return Err("DNS 响应过短".to_string());
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    if let Some(expected) = expected_id {
+        if id != expected {
+            return Err("DNS 响应事务 ID 不匹配".to_string());
+        }
+    }
+    if (packet[2] & 0x80) == 0 {
+        return Err("DNS 报文不是响应".to_string());
+    }
+    let rcode = u64::from(packet[3] & 0x0f);
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]);
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = read_dns_name(packet, pos)?;
+        if next + 4 > packet.len() {
+            return Err("DNS 问题段截断".to_string());
+        }
+        pos = next + 4;
+    }
+
+    let mut answers = Vec::with_capacity(usize::from(ancount).min(64));
+    for _ in 0..ancount {
+        let (_, next) = read_dns_name(packet, pos)?;
+        if next + 10 > packet.len() {
+            return Err("DNS 应答段截断".to_string());
+        }
+        let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+        let ttl = u32::from_be_bytes([
+            packet[next + 4],
+            packet[next + 5],
+            packet[next + 6],
+            packet[next + 7],
+        ]);
+        let rdlen = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > packet.len() {
+            return Err("DNS 记录数据截断".to_string());
+        }
+        let rdata = &packet[rdata_start..rdata_end];
+        let value = match rtype {
+            1 if rdlen == 4 => Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]).to_string(),
+            28 if rdlen == 16 => {
+                let raw: [u8; 16] = rdata.try_into().unwrap();
+                Ipv6Addr::from(raw).to_string()
+            }
+            2 | 5 | 12 => read_dns_name(packet, rdata_start)
+                .map(|(name, _)| name)
+                .unwrap_or_default(),
+            15 if rdlen >= 3 => {
+                let pref = u16::from_be_bytes([rdata[0], rdata[1]]);
+                let exchange = read_dns_name(packet, rdata_start + 2)
+                    .map(|(name, _)| name)
+                    .unwrap_or_default();
+                format!("{pref} {exchange}")
+            }
+            16 => {
+                let mut parts = Vec::new();
+                let mut i = 0;
+                while i < rdata.len() {
+                    let slen = usize::from(rdata[i]);
+                    i += 1;
+                    let end = (i + slen).min(rdata.len());
+                    parts.push(String::from_utf8_lossy(&rdata[i..end]).into_owned());
+                    i = end;
+                }
+                parts.join("")
+            }
+            33 if rdlen >= 7 => {
+                let prio = u16::from_be_bytes([rdata[0], rdata[1]]);
+                let weight = u16::from_be_bytes([rdata[2], rdata[3]]);
+                let port = u16::from_be_bytes([rdata[4], rdata[5]]);
+                let target = read_dns_name(packet, rdata_start + 6)
+                    .map(|(name, _)| name)
+                    .unwrap_or_default();
+                format!("{prio} {weight} {port} {target}")
+            }
+            _ => rdata
+                .iter()
+                .take(64)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        };
+        if !value.is_empty() {
+            answers.push(DnsAnswer {
+                kind: dns_type_name(u64::from(rtype)),
+                value: clean_token(&value, 1000),
+                ttl: u64::from(ttl),
+            });
+        }
+        pos = rdata_end;
+    }
+
+    Ok((rcode, answers))
+}
+
+fn dns_query_udp_raw(
+    server: SocketAddr,
+    clean_name: &str,
+    clean_type: &str,
+    timeout: Duration,
+) -> DnsQueryResult {
+    let mut result = DnsQueryResult {
+        name: clean_name.to_string(),
+        qtype: clean_type.to_string(),
+        ..Default::default()
+    };
+    let Some(qtype_code) = dns_type_code(clean_type) else {
+        result.error = Some("不支持的记录类型".to_string());
+        return result;
+    };
+    let id = DNS_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let packet = match encode_dns_query(id, clean_name, qtype_code) {
+        Ok(p) => p,
+        Err(err) => {
+            result.error = Some(err);
+            return result;
+        }
+    };
+    let bind_addr = if server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+    let started = Instant::now();
+    let socket = match UdpSocket::bind(bind_addr) {
+        Ok(s) => s,
+        Err(_) => {
+            result.error = Some("直连 DNS 套接字创建失败".to_string());
+            return result;
+        }
+    };
+    let _ = socket.set_read_timeout(Some(timeout));
+    let _ = socket.set_write_timeout(Some(timeout));
+    if socket.send_to(&packet, server).is_err() {
+        result.elapsed_ms = started.elapsed().as_millis() as u64;
+        result.error = Some("直连 DNS 发送失败".to_string());
+        return result;
+    }
+    let mut buf = [0u8; 4096];
+    let recv_len = match socket.recv_from(&mut buf) {
+        Ok((len, _)) => len,
+        Err(err) => {
+            result.elapsed_ms = started.elapsed().as_millis() as u64;
+            result.error = Some(
+                if matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                    "直连 DNS 查询超时".to_string()
+                } else {
+                    "直连 DNS 无响应".to_string()
+                },
+            );
+            return result;
+        }
+    };
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+    match decode_dns_response(&buf[..recv_len], Some(id)) {
+        Ok((status, answers)) => {
+            result.status = Some(status);
+            if status != 0 {
+                result.error = Some(format!("没有找到记录（{}）", dns_rcode_name(status)));
+            } else if answers.is_empty() {
+                result.error = Some(format!("没有找到 {clean_type} 记录"));
+            }
+            result.answers = answers;
+        }
+        Err(err) => result.error = Some(err),
+    }
+    result
+}
+
+fn dns_query_doh_raw(
+    doh_url: &str,
+    clean_name: &str,
+    clean_type: &str,
+    timeout: Duration,
+) -> DnsQueryResult {
+    let mut result = DnsQueryResult {
+        name: clean_name.to_string(),
+        qtype: clean_type.to_string(),
+        ..Default::default()
+    };
+    let Some(qtype_code) = dns_type_code(clean_type) else {
+        result.error = Some("不支持的记录类型".to_string());
+        return result;
+    };
+    let packet = match encode_dns_query(0, clean_name, qtype_code) {
+        Ok(p) => p,
+        Err(err) => {
+            result.error = Some(err);
+            return result;
+        }
+    };
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_millis(1500).min(timeout))
+        .timeout(timeout)
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .build();
+    let started = Instant::now();
+    let response = agent
+        .post(doh_url)
+        .set("Content-Type", "application/dns-message")
+        .set("Accept", "application/dns-message")
+        .send_bytes(&packet);
+    let body = match response {
+        Ok(resp) => {
+            let mut bytes = Vec::new();
+            match resp.into_reader().take(65_536).read_to_end(&mut bytes) {
+                Ok(_) => Ok(bytes),
+                Err(_) => Err("直连 DoH 响应读取失败".to_string()),
+            }
+        }
+        Err(err) => Err(dns_query_error(err)),
+    };
+    result.elapsed_ms = started.elapsed().as_millis() as u64;
+    match body.and_then(|bytes| decode_dns_response(&bytes, None)) {
+        Ok((status, answers)) => {
+            result.status = Some(status);
+            if status != 0 {
+                result.error = Some(format!("没有找到记录（{}）", dns_rcode_name(status)));
+            } else if answers.is_empty() {
+                result.error = Some(format!("没有找到 {clean_type} 记录"));
+            }
+            result.answers = answers;
+        }
+        Err(err) => result.error = Some(err),
+    }
+    result
+}
+
+fn parse_direct_udp_server(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, 53));
+    }
+    None
+}
+
+fn system_direct_dns_servers() -> Vec<SocketAddr> {
+    let mut servers = Vec::new();
+    #[cfg(unix)]
+    if let Ok(text) = fs::read_to_string("/etc/resolv.conf") {
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if let Some(rest) = line.strip_prefix("nameserver") {
+                if let Some(ip) = rest.split_whitespace().next().and_then(|s| s.parse::<IpAddr>().ok()) {
+                    if !ip.is_loopback() && !ip.is_unspecified() && !is_fake_ip(ip) {
+                        let sa = SocketAddr::new(ip, 53);
+                        if !servers.contains(&sa) {
+                            servers.push(sa);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for fallback in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+    ] {
+        if !servers.contains(&fallback) {
+            servers.push(fallback);
+        }
+    }
+    servers
+}
+
+/// Resolves `name` directly via UDP or DoH (explicitly bypassing any system/app proxy).
+/// Accepts an optional `server` (`ip`, `ip:port`, or `https://.../dns-query`).
+pub fn dns_query_direct(
+    name: &str,
+    qtype: &str,
+    server: Option<&str>,
+    timeout: Duration,
+) -> DnsQueryResult {
+    dns_query_direct_with_label(name, qtype, server, timeout).0
+}
+
+fn dns_query_direct_with_label(
+    name: &str,
+    qtype: &str,
+    server: Option<&str>,
+    timeout: Duration,
+) -> (DnsQueryResult, String) {
+    let mut result = DnsQueryResult {
+        name: name.trim().to_string(),
+        qtype: qtype.trim().to_string(),
+        ..Default::default()
+    };
+    let Some(clean_name) = normalize_dns_name(name) else {
+        result.error = Some(DNS_INVALID_NAME.to_string());
+        return (result, String::new());
+    };
+    result.name = clean_name.clone();
+    let Some(clean_type) = normalize_dns_type(qtype) else {
+        result.error = Some("不支持的记录类型".to_string());
+        return (result, String::new());
+    };
+    result.qtype = clean_type.to_string();
+
+    if let Some(custom) = server.map(str::trim).filter(|s| !s.is_empty()) {
+        if custom.starts_with("https://") || custom.starts_with("http://") {
+            return (
+                dns_query_doh_raw(custom, &clean_name, clean_type, timeout),
+                custom.to_string(),
+            );
+        }
+        if let Some(sa) = parse_direct_udp_server(custom) {
+            return (
+                dns_query_udp_raw(sa, &clean_name, clean_type, timeout),
+                sa.to_string(),
+            );
+        }
+        result.error = Some("直连 DNS 服务器地址无效".to_string());
+        return (result, custom.to_string());
+    }
+
+    let servers = system_direct_dns_servers();
+    let per_try = (timeout / 2).max(Duration::from_millis(800)).min(timeout);
+    let mut last_result = result;
+    let mut last_label = String::new();
+    for sa in servers.into_iter().take(3) {
+        let label = sa.to_string();
+        let attempt = dns_query_udp_raw(sa, &clean_name, clean_type, per_try);
+        if attempt.status.is_some() {
+            return (attempt, label);
+        }
+        last_result = attempt;
+        last_label = label;
+    }
+    (last_result, last_label)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+pub struct DnsCompareResult {
+    pub name: String,
+    pub qtype: String,
+    pub direct: DnsQueryResult,
+    pub proxy: DnsQueryResult,
+    pub direct_server: String,
+    pub differs: bool,
+    pub fake_ip_detected: bool,
+}
+
+/// Runs direct (proxy-bypassing) and proxy/kernel DNS queries in parallel and
+/// computes comparison flags (`differs`, `fake_ip_detected`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn dns_compare_query(
+    endpoint: Option<&ControllerEndpoint>,
+    name: &str,
+    qtype: &str,
+    direct_server: Option<&str>,
+    timeout: Duration,
+) -> DnsCompareResult {
+    let ((direct, direct_server_label), proxy) = std::thread::scope(|scope| {
+        let direct_handle =
+            scope.spawn(|| dns_query_direct_with_label(name, qtype, direct_server, timeout));
+        let proxy_res = dns_query(endpoint, name, qtype, timeout);
+        let direct_res = direct_handle.join().unwrap_or_else(|_| {
+            (
+                DnsQueryResult {
+                    name: name.trim().to_string(),
+                    qtype: qtype.trim().to_string(),
+                    error: Some("直连 DNS 查询失败".to_string()),
+                    ..Default::default()
+                },
+                String::new(),
+            )
+        });
+        (direct_res, proxy_res)
+    });
+    dns_compare_query_with(direct, proxy, direct_server_label)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn dns_compare_query_with(
+    direct: DnsQueryResult,
+    proxy: DnsQueryResult,
+    direct_server: String,
+) -> DnsCompareResult {
+    let fake_ip_detected = proxy
+        .answers
+        .iter()
+        .filter_map(|ans| ans.value.trim().parse::<IpAddr>().ok())
+        .any(is_fake_ip);
+
+    let direct_set: BTreeSet<String> = direct
+        .answers
+        .iter()
+        .map(|a| format!("{}|{}", a.kind.to_ascii_uppercase(), a.value.trim().to_ascii_lowercase()))
+        .collect();
+    let proxy_set: BTreeSet<String> = proxy
+        .answers
+        .iter()
+        .map(|a| format!("{}|{}", a.kind.to_ascii_uppercase(), a.value.trim().to_ascii_lowercase()))
+        .collect();
+    let differs = fake_ip_detected
+        || direct.error.is_some() != proxy.error.is_some()
+        || direct_set != proxy_set;
+
+    let name = if !proxy.name.is_empty() {
+        proxy.name.clone()
+    } else {
+        direct.name.clone()
+    };
+    let qtype = if !proxy.qtype.is_empty() {
+        proxy.qtype.clone()
+    } else {
+        direct.qtype.clone()
+    };
+
+    DnsCompareResult {
+        name,
+        qtype,
+        direct,
+        proxy,
+        direct_server,
+        differs,
+        fake_ip_detected,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct ProviderView {
     pub name: String,
@@ -3005,7 +4485,7 @@ fn fetch_connections(endpoint: &ControllerEndpoint, summary: bool) -> Connection
     let Ok(response) = authorize(agent.get(&url), endpoint).call() else {
         return failure();
     };
-    let mut reader = response.into_reader().take(4_000_000);
+    let mut reader = response.into_reader().take(MAX_CONNECTIONS_BODY_BYTES);
     if summary {
         read_connection_summary(BufReader::new(reader)).unwrap_or_else(failure)
     } else {
@@ -4215,6 +5695,7 @@ mod tests {
 
     #[test]
     fn connection_limit_keeps_first_valid_rows_and_full_totals() {
+        // Above the old 500 cap: all 2000 valid rows are retained intact.
         let mut connections = vec![serde_json::json!({"metadata": {}}); 10];
         connections.extend((0..2000).map(|i| serde_json::json!({
             "id": format!("connection-{i}"),
@@ -4228,10 +5709,23 @@ mod tests {
         }).to_string();
         let reading = read_connections(&body);
         assert_eq!(reading.total, 2010);
-        assert_eq!(reading.rows.len(), 500);
+        assert_eq!(reading.rows.len(), 2000);
         assert_eq!(reading.rows[0].id, "connection-0");
-        assert_eq!(reading.rows[499].id, "connection-499");
+        assert_eq!(reading.rows[1999].id, "connection-1999");
         assert_eq!(reading.totals, Some(TrafficTotals { upload: 1234, download: 5678 }));
+
+        // Above MAX_ACTIVE_CONNECTIONS (10_000): bounded to 10_000 while total keeps real count.
+        let overflow: Vec<ConnectionView> = (0..(MAX_ACTIVE_CONNECTIONS + 50))
+            .map(|i| ConnectionView {
+                id: format!("c-{i}"),
+                host: format!("{i}.example.com"),
+                outbound: "PROXY".into(),
+                ..Default::default()
+            })
+            .collect();
+        let accepted = accept_connections(overflow);
+        assert_eq!(accepted.len(), MAX_ACTIVE_CONNECTIONS);
+        assert_eq!(accepted.last().unwrap().id, format!("c-{}", MAX_ACTIVE_CONNECTIONS - 1));
     }
 
     #[test]
@@ -5230,6 +6724,7 @@ rules:
                 target: "https://Example.COM:8443/a/b?x=1#top".to_string(),
                 dst_port: None,
                 process: Some("  curl  ".to_string()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5247,6 +6742,7 @@ rules:
                 target: "1.1.1.1:53".to_string(),
                 dst_port: Some(443),
                 process: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5263,6 +6759,7 @@ rules:
                 target: "2001:db8::1".to_string(),
                 dst_port: None,
                 process: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5277,6 +6774,7 @@ rules:
                 target: "[2001:db8::1]:8080".to_string(),
                 dst_port: None,
                 process: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5285,14 +6783,16 @@ rules:
 
         // Invalid inputs must return Err.
         for bad in [
-            RuleMatchInput { target: "".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "   ".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "bad host".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "999.999.999.999".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "example.com:0".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "example.com:99999".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "[2001:db8::1".into(), dst_port: None, process: None },
-            RuleMatchInput { target: "example.com".into(), dst_port: Some(0), process: None },
+            RuleMatchInput { target: "".into(), ..Default::default() },
+            RuleMatchInput { target: "   ".into(), ..Default::default() },
+            RuleMatchInput { target: "bad host".into(), ..Default::default() },
+            RuleMatchInput { target: "999.999.999.999".into(), ..Default::default() },
+            RuleMatchInput { target: "example.com:0".into(), ..Default::default() },
+            RuleMatchInput { target: "example.com:99999".into(), ..Default::default() },
+            RuleMatchInput { target: "[2001:db8::1".into(), ..Default::default() },
+            RuleMatchInput { target: "example.com".into(), dst_port: Some(0), ..Default::default() },
+            RuleMatchInput { target: "example.com".into(), src_ip: Some("not-an-ip".into()), ..Default::default() },
+            RuleMatchInput { target: "example.com".into(), network: Some("icmp".into()), ..Default::default() },
         ] {
             assert!(match_rules(&rows, yaml, None, &bad).is_err(), "expected error for {bad:?}");
         }
@@ -5330,7 +6830,7 @@ rules:
         // Domain wildcard single label vs multi label
         let r = match_rules(&rows, yaml, None, &RuleMatchInput { target: "sub.wild.io".into(), ..Default::default() }).unwrap();
         assert_eq!(r.matched.as_ref().map(|m| (m.row_index, m.proxy.as_str())), Some((3, "ProxyW")));
-        let r_multi = match_rules(&rows, yaml, None, &RuleMatchInput { target: "a.b.wild.io".into(), dst_port: Some(22), process: Some("ssh".into()) }).unwrap();
+        let r_multi = match_rules(&rows, yaml, None, &RuleMatchInput { target: "a.b.wild.io".into(), dst_port: Some(22), process: Some("ssh".into()), ..Default::default() }).unwrap();
         assert_eq!(r_multi.matched.as_ref().map(|m| (m.row_index, m.proxy.as_str())), Some((8, "Fallback")));
         assert!(r_multi.preceding_uncertain.is_empty());
 
@@ -5346,7 +6846,7 @@ rules:
         assert!(r.preceding_uncertain.is_empty());
 
         // PROCESS-NAME with full path input
-        let r = match_rules(&rows, yaml, None, &RuleMatchInput { target: "unmatched.test:22".into(), dst_port: None, process: Some("/usr/bin/curl".into()) }).unwrap();
+        let r = match_rules(&rows, yaml, None, &RuleMatchInput { target: "unmatched.test:22".into(), dst_port: None, process: Some("/usr/bin/curl".into()), ..Default::default() }).unwrap();
         assert_eq!(r.matched.as_ref().map(|m| (m.row_index, m.proxy.as_str())), Some((7, "ProcProxy")));
         assert!(r.preceding_uncertain.is_empty());
     }
@@ -5377,6 +6877,7 @@ rules:
                 target: "app.example.com".to_string(),
                 dst_port: None,
                 process: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -5579,5 +7080,336 @@ rules:
         assert_eq!(rows[2].meta, None);
         assert_eq!(rows.iter().map(|row| (row.upload, row.download)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1)), (30, 60));
         assert!(traffic_history_sample(body).unwrap().connections.iter().all(|row| row.meta.is_none()));
+    }
+
+    #[test]
+    fn match_rules_evaluates_geo_regex_src_network_logic_subrule_and_optional_dns() {
+        use geo_match::test_fixtures::*;
+        let dir = std::env::temp_dir().join(format!("billow-match-geo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("GeoSite.dat"),
+            build_geosite_dat(&[("cn", &[(2, "baidu.com", &[])])]),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Country.mmdb"),
+            build_simple_mmdb(
+                "GeoLite2-Country",
+                &build_country_mmdb_entry("US"),
+                &build_country_mmdb_entry("CN"),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ASN.mmdb"),
+            build_simple_mmdb(
+                "GeoLite2-ASN",
+                &build_asn_mmdb_entry(13335, "Cloudflare"),
+                &build_asn_mmdb_entry(4134, "ChinaNet"),
+            ),
+        )
+        .unwrap();
+
+        let yaml = r#"
+sub-rules:
+  media:
+    - AND,((DOMAIN-REGEX,^stream\d+\.tv$),(NETWORK,udp)),UdpMedia
+    - DOMAIN-SUFFIX,tv,TcpMedia
+rules:
+  - SUB-RULE,(DOMAIN-SUFFIX,tv),media
+  - NOT,((OR,((PROCESS-NAME,curl),(PROCESS-NAME,wget)))),OtherProcDirect
+  - PROCESS-NAME-REGEX,^ch(rome|romium)$,BrowserRegex
+  - PROCESS-PATH-REGEX,/opt/apps/.*,OptAppRegex
+  - SRC-IP-CIDR,192.168.10.0/24,LanSrc
+  - NETWORK,udp,UdpOnly
+  - IP-SUFFIX,0.0.0.7/8,TailSeven,no-resolve
+  - GEOSITE,cn,CnSite
+  - GEOIP,CN,CnIp
+  - IP-ASN,13335,CloudflareAsn
+  - MATCH,Fallback
+"#;
+        let rows = test_match_rows(yaml, &[]);
+
+        // 1. SUB-RULE + AND + DOMAIN-REGEX + NETWORK
+        let r_sub = match_rules_with_options(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            None,
+            &RuleMatchInput {
+                target: "stream7.tv".into(),
+                network: Some("udp".into()),
+                process: Some("curl".into()),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        let hit = r_sub.matched.as_ref().expect("sub-rule match");
+        assert_eq!(hit.row_index, 0);
+        assert_eq!(hit.proxy, "UdpMedia");
+        assert!(hit.sub_rule.as_deref().unwrap().contains("DOMAIN-REGEX"));
+
+        // 2. NOT(OR(PROCESS-NAME)) matches when process is neither curl nor wget
+        let r_not = match_rules_with_options(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            None,
+            &RuleMatchInput {
+                target: "example.org".into(),
+                process: Some("safari".into()),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        assert_eq!(r_not.matched.as_ref().map(|m| m.proxy.as_str()), Some("OtherProcDirect"));
+
+        // 3. SRC-IP-CIDR, NETWORK, IP-SUFFIX, GEOSITE, GEOIP, IP-ASN
+        let r_src = match_rules_with_options(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            None,
+            &RuleMatchInput {
+                target: "example.org".into(),
+                process: Some("curl".into()),
+                src_ip: Some("192.168.10.42".into()),
+                network: Some("tcp".into()),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        assert_eq!(r_src.matched.as_ref().map(|m| m.proxy.as_str()), Some("LanSrc"));
+
+        let r_suffix = match_rules_with_options(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            None,
+            &RuleMatchInput {
+                target: "10.20.30.7".into(),
+                process: Some("curl".into()),
+                src_ip: Some("10.0.0.1".into()),
+                network: Some("tcp".into()),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        assert_eq!(r_suffix.matched.as_ref().map(|m| m.proxy.as_str()), Some("TailSeven"));
+
+        let r_geosite = match_rules_with_options(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            None,
+            &RuleMatchInput {
+                target: "www.baidu.com".into(),
+                process: Some("curl".into()),
+                src_ip: Some("10.0.0.1".into()),
+                network: Some("tcp".into()),
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+        )
+        .unwrap();
+        assert_eq!(r_geosite.matched.as_ref().map(|m| m.proxy.as_str()), Some("CnSite"));
+        assert!(!r_geosite.dns_used);
+
+        // 4. Optional DNS resolution hits GEOIP/IP-ASN and reports resolved_ips
+        let resolver_cn = |_host: &str| DnsResolveOutcome {
+            ips: vec!["200.1.2.3".parse().unwrap()],
+            fake_ip_detected: false,
+            error: None,
+        };
+        let r_dns_cn = match_rules_with_resolver(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            &RuleMatchInput {
+                target: "cn-domain.test".into(),
+                process: Some("curl".into()),
+                src_ip: Some("10.0.0.1".into()),
+                network: Some("tcp".into()),
+                resolve_dns: true,
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+            Some(&resolver_cn),
+        )
+        .unwrap();
+        assert_eq!(r_dns_cn.matched.as_ref().map(|m| m.proxy.as_str()), Some("CnIp"));
+        assert!(r_dns_cn.dns_used);
+        assert_eq!(r_dns_cn.resolved_ips, vec!["200.1.2.3"]);
+        assert!(!r_dns_cn.fake_ip_detected);
+
+        let resolver_cf = |_host: &str| DnsResolveOutcome {
+            ips: vec!["1.1.1.1".parse().unwrap()],
+            fake_ip_detected: false,
+            error: None,
+        };
+        let r_dns_asn = match_rules_with_resolver(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            &RuleMatchInput {
+                target: "cf.test".into(),
+                process: Some("curl".into()),
+                src_ip: Some("10.0.0.1".into()),
+                network: Some("tcp".into()),
+                resolve_dns: true,
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+            Some(&resolver_cf),
+        )
+        .unwrap();
+        assert_eq!(r_dns_asn.matched.as_ref().map(|m| m.proxy.as_str()), Some("CloudflareAsn"));
+
+        // 5. FakeIP protection: when resolver only sees FakeIP, GEOIP/IP-ASN stay Uncertain (no false match)
+        let resolver_fake = |_host: &str| DnsResolveOutcome {
+            ips: Vec::new(),
+            fake_ip_detected: true,
+            error: None,
+        };
+        let r_fake = match_rules_with_resolver(
+            &rows,
+            yaml,
+            Some(&dir),
+            Some(&dir),
+            &RuleMatchInput {
+                target: "fake.test".into(),
+                process: Some("curl".into()),
+                src_ip: Some("10.0.0.1".into()),
+                network: Some("tcp".into()),
+                resolve_dns: true,
+                ..Default::default()
+            },
+            crate::engine::Engine::Mihomo,
+            Some(&resolver_fake),
+        )
+        .unwrap();
+        assert!(r_fake.dns_used);
+        assert!(r_fake.fake_ip_detected);
+        assert!(r_fake.resolved_ips.is_empty());
+        assert_eq!(r_fake.matched.as_ref().map(|m| m.proxy.as_str()), Some("Fallback"));
+        assert!(r_fake.preceding_uncertain.iter().any(|u| u.reason.contains("FakeIP")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_dns_udp_doh_and_compare_query_work_offline() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        assert!(is_fake_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.254".parse().unwrap()));
+        assert!(is_fake_ip("fdfe:dcba:9876::1".parse().unwrap()));
+        assert!(!is_fake_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_fake_ip("fd00::1".parse().unwrap()));
+
+        // Helper to craft a minimal DNS A-record response echoing the request's ID and question.
+        let build_a_response = |req: &[u8], ip: [u8; 4]| -> Vec<u8> {
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&req[0..2]); // ID
+            resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1, RD=1, RA=1, NOERROR
+            resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&req[12..]); // Question
+            // Answer: pointer to offset 12 (0xc00c), A (1), IN (1), TTL 300, RDLEN 4, IP
+            resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4]);
+            resp.extend_from_slice(&ip);
+            resp
+        };
+
+        // 1. Loopback UDP mock DNS server
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let udp_addr = udp_sock.local_addr().unwrap();
+        let udp_server = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            if let Ok((len, peer)) = udp_sock.recv_from(&mut buf) {
+                let resp = build_a_response(&buf[..len], [93, 184, 216, 34]);
+                let _ = udp_sock.send_to(&resp, peer);
+            }
+        });
+        let udp_res = dns_query_direct(
+            "example.com",
+            "A",
+            Some(&udp_addr.to_string()),
+            Duration::from_secs(2),
+        );
+        udp_server.join().unwrap();
+        assert_eq!(udp_res.status, Some(0));
+        assert!(udp_res.error.is_none());
+        assert_eq!(udp_res.answers.len(), 1);
+        assert_eq!(udp_res.answers[0].value, "93.184.216.34");
+        assert_eq!(udp_res.answers[0].ttl, 300);
+
+        // 2. Loopback DoH (RFC 8484 POST) mock server
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let doh_addr = listener.local_addr().unwrap();
+        let doh_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut raw = vec![0u8; 2048];
+                let n = stream.read(&mut raw).unwrap_or(0);
+                let data = &raw[..n];
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body = &data[pos + 4..];
+                    let dns_resp = build_a_response(body, [1, 1, 1, 1]);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        dns_resp.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&dns_resp);
+                }
+            }
+        });
+        let doh_res = dns_query_direct(
+            "cloudflare.com",
+            "A",
+            Some(&format!("http://{doh_addr}/dns-query")),
+            Duration::from_secs(2),
+        );
+        doh_server.join().unwrap();
+        assert_eq!(doh_res.status, Some(0));
+        assert_eq!(doh_res.answers[0].value, "1.1.1.1");
+
+        // 3. Compare detects FakeIP & divergence
+        let proxy_fake = DnsQueryResult {
+            name: "example.com".into(),
+            qtype: "A".into(),
+            status: Some(0),
+            answers: vec![DnsAnswer {
+                kind: "A".into(),
+                value: "198.18.0.42".into(),
+                ttl: 1,
+            }],
+            elapsed_ms: 2,
+            error: None,
+        };
+        let cmp = dns_compare_query_with(udp_res.clone(), proxy_fake, udp_addr.to_string());
+        assert!(cmp.fake_ip_detected);
+        assert!(cmp.differs);
+
+        let cmp_same = dns_compare_query_with(udp_res.clone(), udp_res, udp_addr.to_string());
+        assert!(!cmp_same.fake_ip_detected);
+        assert!(!cmp_same.differs);
     }
 }

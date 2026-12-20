@@ -1,8 +1,9 @@
-//! Visual routing rules editor engine (R2).
+//! Visual routing rules editor engine (R2 / R4).
 //!
-//! Validates and normalizes 10 standard Mihomo/Billow rule types, prepends
-//! enabled rules ahead of the profile's `rules:` list during pipeline step 5,
-//! and skips any rule whose target policy does not exist in the current config
+//! Validates and normalizes 16 standard Mihomo/Billow rule types, injects
+//! enabled rules either ahead of the profile's `rules:` list (`Prepend`) or
+//! right before the last `MATCH`/`FINAL` fallback rule (`BeforeMatch`), and
+//! skips any rule whose target policy does not exist in the current config
 //! (recording a `VisualRuleWarning`) so switching subscriptions never breaks
 //! connection startup.
 
@@ -37,6 +38,14 @@ pub enum VisualRuleScope {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VisualRulePosition {
+    #[default]
+    Prepend,
+    BeforeMatch,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VisualRuleType {
     #[serde(rename = "DOMAIN")]
@@ -45,20 +54,32 @@ pub enum VisualRuleType {
     DomainSuffix,
     #[serde(rename = "DOMAIN-KEYWORD")]
     DomainKeyword,
+    #[serde(rename = "DOMAIN-REGEX")]
+    DomainRegex,
+    #[serde(rename = "DOMAIN-WILDCARD")]
+    DomainWildcard,
     #[serde(rename = "IP-CIDR")]
     IpCidr,
     #[serde(rename = "IP-CIDR6")]
     IpCidr6,
+    #[serde(rename = "SRC-IP-CIDR")]
+    SrcIpCidr,
     #[serde(rename = "GEOIP")]
     Geoip,
     #[serde(rename = "GEOSITE")]
     Geosite,
+    #[serde(rename = "IP-ASN")]
+    IpAsn,
     #[serde(rename = "RULE-SET")]
     RuleSet,
     #[serde(rename = "PROCESS-NAME")]
     ProcessName,
+    #[serde(rename = "PROCESS-PATH")]
+    ProcessPath,
     #[serde(rename = "DST-PORT")]
     DstPort,
+    #[serde(rename = "NETWORK")]
+    Network,
 }
 
 impl VisualRuleType {
@@ -67,18 +88,27 @@ impl VisualRuleType {
             Self::Domain => "DOMAIN",
             Self::DomainSuffix => "DOMAIN-SUFFIX",
             Self::DomainKeyword => "DOMAIN-KEYWORD",
+            Self::DomainRegex => "DOMAIN-REGEX",
+            Self::DomainWildcard => "DOMAIN-WILDCARD",
             Self::IpCidr => "IP-CIDR",
             Self::IpCidr6 => "IP-CIDR6",
+            Self::SrcIpCidr => "SRC-IP-CIDR",
             Self::Geoip => "GEOIP",
             Self::Geosite => "GEOSITE",
+            Self::IpAsn => "IP-ASN",
             Self::RuleSet => "RULE-SET",
             Self::ProcessName => "PROCESS-NAME",
+            Self::ProcessPath => "PROCESS-PATH",
             Self::DstPort => "DST-PORT",
+            Self::Network => "NETWORK",
         }
     }
 
     pub fn supports_no_resolve(self) -> bool {
-        matches!(self, Self::IpCidr | Self::IpCidr6 | Self::Geoip)
+        matches!(
+            self,
+            Self::IpCidr | Self::IpCidr6 | Self::Geoip | Self::RuleSet | Self::IpAsn
+        )
     }
 }
 
@@ -93,6 +123,8 @@ pub struct VisualRule {
     pub policy: String,
     pub no_resolve: bool,
     pub note: String,
+    #[serde(default)]
+    pub position: VisualRulePosition,
 }
 
 impl Default for VisualRule {
@@ -106,6 +138,7 @@ impl Default for VisualRule {
             policy: "DIRECT".to_string(),
             no_resolve: false,
             note: String::new(),
+            position: VisualRulePosition::Prepend,
         }
     }
 }
@@ -210,12 +243,16 @@ pub struct VisualRuleWarning {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VisualRuleInjectionResult {
     pub injected_lines: Vec<String>,
+    pub prepended_lines: Vec<String>,
+    pub before_match_lines: Vec<String>,
     pub warnings: Vec<VisualRuleWarning>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualRulesPreview {
     pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before_match_lines: Vec<String>,
     pub warnings: Vec<VisualRuleWarning>,
 }
 
@@ -247,7 +284,7 @@ pub fn validate_and_normalize_rules(
 
         if rule.no_resolve && !rule.rule_type.supports_no_resolve() {
             return Err(format!(
-                "第 {row} 条规则：{} 不支持 no-resolve 选项（仅 IP-CIDR / IP-CIDR6 / GEOIP 支持）",
+                "第 {row} 条规则：{} 不支持 no-resolve 选项（仅 IP-CIDR / IP-CIDR6 / GEOIP / IP-ASN / RULE-SET 支持）",
                 rule.rule_type.as_str()
             ));
         }
@@ -343,8 +380,18 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
             }
             Ok(trimmed.to_ascii_lowercase())
         }
+        VisualRuleType::DomainRegex => {
+            if trimmed.chars().count() > 512 {
+                return Err(format!("正则表达式过长：「{trimmed}」"));
+            }
+            regex::Regex::new(trimmed)
+                .map_err(|_| format!("DOMAIN-REGEX 正则表达式无效：「{trimmed}」"))?;
+            Ok(trimmed.to_string())
+        }
+        VisualRuleType::DomainWildcard => normalize_domain_wildcard(trimmed),
         VisualRuleType::IpCidr => normalize_ipv4_cidr(trimmed),
         VisualRuleType::IpCidr6 => normalize_ipv6_cidr(trimmed),
+        VisualRuleType::SrcIpCidr => normalize_any_ip_cidr(trimmed),
         VisualRuleType::Geoip => {
             if trimmed.len() > 64
                 || !trimmed
@@ -365,6 +412,7 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
             }
             Ok(trimmed.to_ascii_lowercase())
         }
+        VisualRuleType::IpAsn => normalize_ip_asn(trimmed),
         VisualRuleType::RuleSet => {
             if trimmed.chars().any(char::is_whitespace) || trimmed.len() > 128 {
                 return Err(format!("RULE-SET 名称无效：「{trimmed}」"));
@@ -377,8 +425,70 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
             }
             Ok(trimmed.to_string())
         }
+        VisualRuleType::ProcessPath => {
+            if trimmed.chars().count() > 512 {
+                return Err(format!("进程路径过长：「{trimmed}」"));
+            }
+            Ok(trimmed.to_string())
+        }
         VisualRuleType::DstPort => normalize_port_expr(trimmed),
+        VisualRuleType::Network => match trimmed.to_ascii_lowercase().as_str() {
+            "tcp" => Ok("tcp".to_string()),
+            "udp" => Ok("udp".to_string()),
+            _ => Err(format!("NETWORK 仅支持 tcp 或 udp：「{trimmed}」")),
+        },
     }
+}
+
+fn normalize_domain_wildcard(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_whitespace) {
+        return Err(format!("域名通配符不能包含空格：「{raw}」"));
+    }
+    let cleaned = raw.trim_end_matches('.').to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 253 {
+        return Err(format!("DOMAIN-WILDCARD 格式无效：「{raw}」"));
+    }
+    if !cleaned
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '*' | '+' | '?'))
+    {
+        return Err(format!("DOMAIN-WILDCARD 包含非法字符：「{raw}」"));
+    }
+    let body = cleaned
+        .strip_prefix("+.")
+        .or_else(|| cleaned.strip_prefix('.'))
+        .unwrap_or(&cleaned);
+    if body.is_empty() || body.split('.').any(|label| label.is_empty()) {
+        return Err(format!("DOMAIN-WILDCARD 格式无效：「{raw}」，例如 *.openai.com 或 +.google.com"));
+    }
+    Ok(cleaned)
+}
+
+fn normalize_any_ip_cidr(raw: &str) -> Result<String, String> {
+    if raw.contains(':') {
+        normalize_ipv6_cidr(raw).map_err(|_| format!("SRC-IP-CIDR 需要有效的 IPv4/IPv6 地址或网段：「{raw}」"))
+    } else {
+        normalize_ipv4_cidr(raw).map_err(|_| format!("SRC-IP-CIDR 需要有效的 IPv4/IPv6 地址或网段：「{raw}」"))
+    }
+}
+
+fn normalize_ip_asn(raw: &str) -> Result<String, String> {
+    let digits = raw
+        .strip_prefix("AS")
+        .or_else(|| raw.strip_prefix("as"))
+        .or_else(|| raw.strip_prefix("As"))
+        .or_else(|| raw.strip_prefix("aS"))
+        .unwrap_or(raw)
+        .trim();
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("IP-ASN 需要有效的正整数自治系统号（例如 13335）：「{raw}」"));
+    }
+    let asn = digits
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("IP-ASN 需要有效的正整数自治系统号（例如 13335）：「{raw}」"))?;
+    Ok(asn.to_string())
 }
 
 fn normalize_domain_suffix(raw: &str) -> Result<String, String> {
@@ -515,13 +625,19 @@ fn dedup_value_key(kind: VisualRuleType, value: &str) -> String {
         VisualRuleType::Domain
         | VisualRuleType::DomainSuffix
         | VisualRuleType::DomainKeyword
+        | VisualRuleType::DomainWildcard
         | VisualRuleType::Geoip
         | VisualRuleType::Geosite
         | VisualRuleType::RuleSet
-        | VisualRuleType::ProcessName => value.to_ascii_lowercase(),
-        VisualRuleType::IpCidr | VisualRuleType::IpCidr6 | VisualRuleType::DstPort => {
-            value.to_string()
-        }
+        | VisualRuleType::ProcessName
+        | VisualRuleType::Network => value.to_ascii_lowercase(),
+        VisualRuleType::ProcessPath => value.replace('\\', "/").to_ascii_lowercase(),
+        VisualRuleType::DomainRegex
+        | VisualRuleType::IpCidr
+        | VisualRuleType::IpCidr6
+        | VisualRuleType::SrcIpCidr
+        | VisualRuleType::IpAsn
+        | VisualRuleType::DstPort => value.to_string(),
     }
 }
 
@@ -617,6 +733,10 @@ pub fn evaluate_applicable_rules(
         }
         let line = rule.format_rule_line();
         if emitted_lines.insert(line.clone()) {
+            match rule.position {
+                VisualRulePosition::Prepend => result.prepended_lines.push(line.clone()),
+                VisualRulePosition::BeforeMatch => result.before_match_lines.push(line.clone()),
+            }
             result.injected_lines.push(line);
         }
     }
@@ -624,7 +744,17 @@ pub fn evaluate_applicable_rules(
     result
 }
 
-/// Pipeline step 5: prepends valid enabled visual rules to `doc["rules"]`.
+fn is_match_or_final_rule(line: &str) -> bool {
+    let Some((kind, _, _)) = diagnostics::config_rule_parts(line) else {
+        return false;
+    };
+    matches!(diagnostics::normalize_rule_kind(&kind).as_str(), "match" | "final")
+}
+
+/// Pipeline step 5: injects valid enabled visual rules into `doc["rules"]`.
+/// `Prepend` rules are inserted at the front; `BeforeMatch` rules are inserted
+/// right before the last `MATCH`/`FINAL` fallback rule (or appended at the end
+/// if no fallback rule exists).
 pub fn inject_visual_rules(
     doc: &mut Value,
     state: &VisualRulesState,
@@ -646,13 +776,31 @@ pub fn inject_visual_rules(
             *entry = Value::Sequence(Vec::new());
         }
         if let Some(seq) = entry.as_sequence_mut() {
-            let prepended: Vec<Value> = outcome
-                .injected_lines
-                .iter()
-                .cloned()
-                .map(Value::String)
-                .collect();
-            seq.splice(0..0, prepended);
+            if !outcome.prepended_lines.is_empty() {
+                let prepended: Vec<Value> = outcome
+                    .prepended_lines
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect();
+                seq.splice(0..0, prepended);
+            }
+            if !outcome.before_match_lines.is_empty() {
+                let before_match: Vec<Value> = outcome
+                    .before_match_lines
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect();
+                if let Some(match_idx) = seq
+                    .iter()
+                    .rposition(|item| item.as_str().is_some_and(is_match_or_final_rule))
+                {
+                    seq.splice(match_idx..match_idx, before_match);
+                } else {
+                    seq.extend(before_match);
+                }
+            }
         }
     }
 
@@ -671,6 +819,7 @@ pub fn preview_visual_rules(
     let outcome = evaluate_applicable_rules(&normalized, profile_id, &valid_targets);
     Ok(VisualRulesPreview {
         lines: outcome.injected_lines,
+        before_match_lines: outcome.before_match_lines,
         warnings: outcome.warnings,
     })
 }
@@ -695,6 +844,7 @@ mod tests {
             policy: policy.into(),
             no_resolve,
             note: String::new(),
+            position: VisualRulePosition::Prepend,
         }
     }
 
@@ -858,5 +1008,108 @@ mod tests {
                 "MATCH,Proxy",
             ]
         );
+    }
+
+    #[test]
+    fn supports_rule_set_no_resolve_new_rule_types_and_before_match_position() {
+        let mut state = VisualRulesState::default();
+        let mut r_before = rule(
+            VisualRuleType::DomainRegex,
+            r"^api\d+\.example\.com$",
+            "DIRECT",
+            false,
+            VisualRuleScope::Global,
+        );
+        r_before.position = VisualRulePosition::BeforeMatch;
+        let mut r_asn_before = rule(
+            VisualRuleType::IpAsn,
+            "AS13335",
+            "PROXY",
+            true,
+            VisualRuleScope::Profile {
+                profile_id: "p1".into(),
+            },
+        );
+        r_asn_before.position = VisualRulePosition::BeforeMatch;
+
+        let input = vec![
+            rule(VisualRuleType::RuleSet, "private_ip", "DIRECT", true, VisualRuleScope::Global),
+            rule(VisualRuleType::DomainWildcard, "*.OpenAI.com", "PROXY", false, VisualRuleScope::Global),
+            rule(VisualRuleType::ProcessPath, "/usr/bin/curl", "DIRECT", false, VisualRuleScope::Global),
+            rule(VisualRuleType::SrcIpCidr, "192.168.1.99/24", "DIRECT", false, VisualRuleScope::Global),
+            rule(VisualRuleType::Network, "UDP", "REJECT", false, VisualRuleScope::Global),
+            r_before,
+            r_asn_before,
+        ];
+        let normalized = validate_and_normalize_rules(input, &mut state).unwrap();
+        assert_eq!(normalized[0].format_rule_line(), "RULE-SET,private_ip,DIRECT,no-resolve");
+        assert_eq!(normalized[1].format_rule_line(), "DOMAIN-WILDCARD,*.openai.com,PROXY");
+        assert_eq!(normalized[2].format_rule_line(), "PROCESS-PATH,/usr/bin/curl,DIRECT");
+        assert_eq!(normalized[3].format_rule_line(), "SRC-IP-CIDR,192.168.1.0/24,DIRECT");
+        assert_eq!(normalized[4].format_rule_line(), "NETWORK,udp,REJECT");
+        assert_eq!(normalized[5].format_rule_line(), r"DOMAIN-REGEX,^api\d+\.example\.com$,DIRECT");
+        assert_eq!(normalized[6].format_rule_line(), "IP-ASN,13335,PROXY,no-resolve");
+
+        // Reject invalid new types
+        assert!(validate_and_normalize_rules(
+            vec![rule(VisualRuleType::DomainRegex, "[unclosed", "DIRECT", false, VisualRuleScope::Global)],
+            &mut state
+        ).is_err());
+        assert!(validate_and_normalize_rules(
+            vec![rule(VisualRuleType::Network, "icmp", "DIRECT", false, VisualRuleScope::Global)],
+            &mut state
+        ).is_err());
+        assert!(validate_and_normalize_rules(
+            vec![rule(VisualRuleType::IpAsn, "0", "DIRECT", false, VisualRuleScope::Global)],
+            &mut state
+        ).is_err());
+        assert!(validate_and_normalize_rules(
+            vec![rule(VisualRuleType::SrcIpCidr, "not-an-ip", "DIRECT", false, VisualRuleScope::Global)],
+            &mut state
+        ).is_err());
+        assert!(validate_and_normalize_rules(
+            vec![rule(VisualRuleType::DomainWildcard, "a..b.com", "DIRECT", false, VisualRuleScope::Global)],
+            &mut state
+        ).is_err());
+        assert!(validate_and_normalize_rules(
+            vec![rule(VisualRuleType::Network, "tcp", "DIRECT", true, VisualRuleScope::Global)],
+            &mut state
+        ).is_err());
+
+        // Inject into doc with MATCH/FINAL
+        let mut doc: Value = serde_yaml::from_str(
+            "proxy-groups:\n  - { name: PROXY, type: select, proxies: [DIRECT] }\nrules:\n  - DOMAIN,sub.example,PROXY\n  - FINAL,PROXY\n",
+        )
+        .unwrap();
+        state.rules = normalized;
+        let outcome = inject_visual_rules(&mut doc, &state, Some("p1"), &[]);
+        assert!(outcome.warnings.is_empty());
+        let rules_after: Vec<&str> = doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            rules_after,
+            [
+                "RULE-SET,private_ip,DIRECT,no-resolve",
+                "DOMAIN-WILDCARD,*.openai.com,PROXY",
+                "PROCESS-PATH,/usr/bin/curl,DIRECT",
+                "SRC-IP-CIDR,192.168.1.0/24,DIRECT",
+                "NETWORK,udp,REJECT",
+                "DOMAIN,sub.example,PROXY",
+                "IP-ASN,13335,PROXY,no-resolve",
+                r"DOMAIN-REGEX,^api\d+\.example\.com$,DIRECT",
+                "FINAL,PROXY",
+            ]
+        );
+
+        // Old serialized JSON without `position` defaults cleanly to Prepend
+        let legacy: VisualRule = serde_json::from_str(
+            r#"{"id":"vr1","enabled":true,"scope":{"kind":"global"},"rule_type":"DOMAIN","value":"a.com","policy":"DIRECT","no_resolve":false,"note":""}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.position, VisualRulePosition::Prepend);
     }
 }

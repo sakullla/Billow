@@ -46,34 +46,283 @@ pub struct Applied {
     pub logs: Vec<String>,
 }
 
-/// A script is recognised by a top-level `main` definition at the start of a line.
-/// Inside YAML such text could only appear in an indented block scalar.
+/// A script is recognised by a top-level `main` / `export` / CommonJS export
+/// definition (including after UTF-8 BOM, comments, or leading indentation),
+/// while text inside YAML block scalars (`|` / `>`) is strictly ignored so
+/// YAML documents carrying embedded scripts stay `OverrideKind::Yaml`.
 pub fn kind_of(text: &str) -> OverrideKind {
-    for line in text.lines() {
-        let line = line.trim_end();
-        let is_main = |rest: &str| {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut yaml_block_indent: Option<usize> = None;
+    let mut in_js_block_comment = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        let indent = leading_indent(line);
+        let trimmed = &line[indent..];
+
+        if let Some(parent_indent) = yaml_block_indent {
+            if trimmed.is_empty() || indent > parent_indent {
+                continue;
+            }
+            yaml_block_indent = None;
+        }
+
+        if !in_js_block_comment && opens_yaml_block_scalar(trimmed) {
+            yaml_block_indent = Some(indent);
+            continue;
+        }
+
+        let cleaned = strip_js_comments_on_line(trimmed, &mut in_js_block_comment);
+        let cleaned = cleaned.trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if is_js_entry_line(cleaned) {
+            return OverrideKind::Script;
+        }
+    }
+    OverrideKind::Yaml
+}
+
+fn leading_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ' || b == b'\t').count()
+}
+
+/// Detects a YAML mapping value or sequence item whose value starts a block
+/// scalar (`|`, `>`, `|-`, `|+`, `>-`, `>+`, `|2`, etc.).
+fn opens_yaml_block_scalar(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+    {
+        return false;
+    }
+    if let Some(after_dash) = trimmed.strip_prefix('-') {
+        if after_dash.is_empty() || after_dash.starts_with([' ', '\t']) {
+            if is_yaml_block_header(after_dash.trim_start()) {
+                return true;
+            }
+        }
+    }
+    // Look for `key: <block_header>` (ignore `:` inside quotes).
+    let bytes = trimmed.as_bytes();
+    let mut quote: Option<u8> = None;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' {
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b':' => {
+                let next = bytes.get(i + 1).copied();
+                if matches!(next, None | Some(b' ') | Some(b'\t')) {
+                    let rest = trimmed[i + 1..].trim_start();
+                    if is_yaml_block_header(rest) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_yaml_block_header(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != '|' && first != '>' {
+        return false;
+    }
+    let mut seen_chomp = false;
+    let mut seen_digit = false;
+    let mut idx = first.len_utf8();
+    for ch in chars {
+        match ch {
+            '-' | '+' if !seen_chomp => {
+                seen_chomp = true;
+                idx += ch.len_utf8();
+            }
+            '1'..='9' if !seen_digit => {
+                seen_digit = true;
+                idx += ch.len_utf8();
+            }
+            ' ' | '\t' => {
+                let tail = rest[idx..].trim_start();
+                return tail.is_empty() || tail.starts_with('#');
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Removes `/* ... */` and trailing `// ...` comments from a single line,
+/// updating `in_block_comment` across lines. Does not strip inside quotes.
+fn strip_js_comments_on_line(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+                out.push(' ');
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let b = bytes[i];
+        if let Some(q) = quote {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && b == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+        }
+        // Copy UTF-8 char cleanly.
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_keyword<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(kw)?;
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn is_main_decl(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    if let Some(after) = rest.strip_prefix("main") {
+        let after = after.trim_start();
+        after.starts_with(['(', '='])
+    } else {
+        false
+    }
+}
+
+fn is_js_entry_line(line: &str) -> bool {
+    let body = if let Some(after_export) = strip_keyword(line, "export") {
+        if let Some(after_default) = strip_keyword(after_export, "default") {
+            // Avoid matching YAML keys like `export default: value`.
+            if after_default.starts_with(':') {
+                return false;
+            }
+            if after_default.starts_with(['(', '{', '['])
+                || strip_keyword(after_default, "function").is_some()
+                || after_default.starts_with("function(")
+                || strip_keyword(after_default, "async").is_some()
+            {
+                return true;
+            }
+            // `export default main` / `export default config => ...`
+            let ident_end = after_default
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+                .count();
+            if ident_end > 0 {
+                let tail = after_default[ident_end..].trim_start();
+                return !tail.starts_with(':');
+            }
+            return false;
+        }
+        after_export
+    } else {
+        line
+    };
+
+    if let Some(rest) = strip_keyword(body, "function") {
+        if is_main_decl(rest) {
+            return true;
+        }
+    }
+    if let Some(after_async) = strip_keyword(body, "async") {
+        if let Some(rest) = strip_keyword(after_async, "function") {
+            if is_main_decl(rest) {
+                return true;
+            }
+        }
+    }
+    for decl in ["const", "let", "var"] {
+        if let Some(rest) = strip_keyword(body, decl) {
+            if is_main_decl(rest) {
+                return true;
+            }
+        }
+    }
+
+    // CommonJS: `module.exports = ...`, `module.exports.main = ...`, `exports.main = ...`, `exports.default = ...`
+    if let Some(rest) = body.strip_prefix("module") {
+        let rest = rest.trim_start();
+        if let Some(rest) = rest.strip_prefix('.') {
             let rest = rest.trim_start();
-            rest.starts_with("main") && rest[4..].trim_start().starts_with(['(', '='])
-        };
-        if let Some(rest) = line.strip_prefix("function") {
-            if rest.starts_with(char::is_whitespace) && is_main(rest) {
-                return OverrideKind::Script;
-            }
-        }
-        if let Some(rest) = line.strip_prefix("async function") {
-            if is_main(rest) {
-                return OverrideKind::Script;
-            }
-        }
-        for decl in ["const ", "let ", "var "] {
-            if let Some(rest) = line.strip_prefix(decl) {
-                if is_main(rest) {
-                    return OverrideKind::Script;
+            if let Some(rest) = rest.strip_prefix("exports") {
+                let rest = rest.trim_start();
+                if rest.starts_with('=') && !rest.starts_with("==") {
+                    return true;
+                }
+                if let Some(rest) = rest.strip_prefix('.') {
+                    let rest = rest.trim_start();
+                    if let Some(after) = rest.strip_prefix("main").or_else(|| rest.strip_prefix("default")) {
+                        let after = after.trim_start();
+                        if after.starts_with('=') && !after.starts_with("==") {
+                            return true;
+                        }
+                    }
                 }
             }
         }
     }
-    OverrideKind::Yaml
+    if let Some(rest) = body.strip_prefix("exports") {
+        let rest = rest.trim_start();
+        if let Some(rest) = rest.strip_prefix('.') {
+            let rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix("main").or_else(|| rest.strip_prefix("default")) {
+                let after = after.trim_start();
+                if after.starts_with('=') && !after.starts_with("==") {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Apply `text` onto `base`. Errors are user-facing Chinese messages.
@@ -237,11 +486,194 @@ const PRELUDE: &str = r#"
   };
   globalThis.console = { log: push(''), info: push(''), debug: push(''), warn: push('[warn]'), error: push('[error]') };
   globalThis.__billowLogs = logs;
+  globalThis.__billowDefaultExport = undefined;
+  globalThis.exports = {};
+  globalThis.module = { exports: globalThis.exports };
 })();
 "#;
 
+const RESOLVE_MAIN: &str = r#"
+(() => {
+  if (typeof main === 'function') return main;
+  const pick = (v) => {
+    if (typeof v === 'function') return v;
+    if (v && typeof v === 'object') {
+      if (typeof v.main === 'function') return v.main;
+      if (typeof v.default === 'function') return v.default;
+    }
+    return undefined;
+  };
+  return pick(globalThis.__billowDefaultExport)
+    || pick(globalThis.module && globalThis.module.exports)
+    || pick(globalThis.exports);
+})()
+"#;
+
+/// Safely transpiles top-level ESM `export` statements into classic script
+/// syntax while preserving line numbers and leaving strings/comments/nested
+/// blocks untouched.
+fn prepare_js_source(source: &str) -> String {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut i = 0;
+    let mut brace_depth: usize = 0;
+    let mut at_stmt_start = true;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+
+        // Single-line comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // Block comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+            } else {
+                i = bytes.len();
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        // String or template literal
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            at_stmt_start = false;
+            continue;
+        }
+
+        if b == b'{' {
+            brace_depth += 1;
+            out.push('{');
+            i += 1;
+            at_stmt_start = true;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            out.push('}');
+            i += 1;
+            at_stmt_start = true;
+            continue;
+        }
+        if matches!(b, b';' | b'\n' | b'\r') {
+            out.push(b as char);
+            i += 1;
+            at_stmt_start = true;
+            continue;
+        }
+        if matches!(b, b' ' | b'\t') {
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        // Top-level `export` statement
+        if brace_depth == 0
+            && at_stmt_start
+            && source[i..].starts_with("export")
+            && source[i + 6..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_whitespace() || ch == '{')
+        {
+            let after_export = &source[i + 6..];
+            let ws_len = after_export
+                .bytes()
+                .take_while(|&c| c == b' ' || c == b'\t')
+                .count();
+            let rest = &after_export[ws_len..];
+
+            if let Some(after_default) = rest.strip_prefix("default") {
+                if after_default
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | '{' | '['))
+                {
+                    out.push_str("globalThis.__billowDefaultExport =");
+                    i += 6 + ws_len + "default".len();
+                    at_stmt_start = false;
+                    continue;
+                }
+            }
+            if rest.starts_with('{') {
+                // Rewrite single-line `export { main }` or `export { fn as default }`
+                if let Some(close_rel) = rest.find('}') {
+                    let inside = &rest[1..close_rel];
+                    if !inside.contains('\n') {
+                        let mut default_expr = None;
+                        for part in inside.split(',') {
+                            let part = part.trim();
+                            if let Some((orig, alias)) = part.split_once(" as ") {
+                                if alias.trim() == "default" {
+                                    default_expr = Some(orig.trim());
+                                }
+                            }
+                        }
+                        if let Some(expr) = default_expr {
+                            out.push_str("globalThis.__billowDefaultExport = ");
+                            out.push_str(expr);
+                        } else {
+                            out.push_str("/* export */");
+                        }
+                        i += 6 + ws_len + close_rel + 1;
+                        at_stmt_start = false;
+                        continue;
+                    }
+                }
+            }
+            // `export function ...` / `export async function ...` / `export const|let|var ...`
+            if rest.starts_with("function")
+                || rest.starts_with("async")
+                || rest.starts_with("const")
+                || rest.starts_with("let")
+                || rest.starts_with("var")
+            {
+                i += 6 + ws_len;
+                at_stmt_start = false;
+                continue;
+            }
+        }
+
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        at_stmt_start = false;
+    }
+
+    out
+}
+
 fn run_script(base: &mut Value, source: &str, profile_name: &str) -> Result<Applied, String> {
     let input = serde_json::to_string(&*base).map_err(|_| "配置包含脚本无法读取的值（例如非字符串键）".to_string())?;
+    let prepared = prepare_js_source(source);
     let runtime = Runtime::new().map_err(|error| format!("脚本引擎启动失败：{error}"))?;
     runtime.set_memory_limit(SCRIPT_MEMORY);
     runtime.set_max_stack_size(SCRIPT_STACK);
@@ -258,10 +690,9 @@ fn run_script(base: &mut Value, source: &str, profile_name: &str) -> Result<Appl
             describe_error(error)
         };
         ctx.eval::<(), _>(PRELUDE).catch(&ctx).map_err(describe)?;
-        ctx.eval::<(), _>(source).catch(&ctx).map_err(|error| format!("脚本有误：{}", describe(error)))?;
+        ctx.eval::<(), _>(prepared).catch(&ctx).map_err(|error| format!("脚本有误：{}", describe(error)))?;
         let main: Function = ctx
-            .globals()
-            .get::<_, JsValue>("main")
+            .eval::<JsValue, _>(RESOLVE_MAIN)
             .ok()
             .and_then(|value| value.into_function())
             .ok_or_else(|| "脚本需要定义 function main(config) 并返回修改后的配置".to_string())?;
@@ -455,5 +886,72 @@ mod tests {
     fn runaway_scripts_are_stopped() {
         let error = run(BASE, "function main(config) { while (true) {} }").unwrap_err();
         assert!(error.contains("已中止"), "{error}");
+    }
+
+    #[test]
+    fn kind_of_recognizes_bom_comments_indented_esm_and_commonjs_while_preserving_yaml_block_scalars() {
+        // BOM + comments + indented declarations
+        assert_eq!(kind_of("\u{feff}function main(c) { return c }"), OverrideKind::Script);
+        assert_eq!(kind_of("/* header\n * comment\n */\n  function main(c) { return c }"), OverrideKind::Script);
+        assert_eq!(kind_of("  // indented\n  const main = (c) => c\n"), OverrideKind::Script);
+        // ESM exports
+        assert_eq!(kind_of("export default function main(c) { return c }"), OverrideKind::Script);
+        assert_eq!(kind_of("export default async function(c) { return c }"), OverrideKind::Script);
+        assert_eq!(kind_of("export default (c) => c"), OverrideKind::Script);
+        assert_eq!(kind_of("export function main(c) { return c }"), OverrideKind::Script);
+        assert_eq!(kind_of("export const main = (c) => c"), OverrideKind::Script);
+        // CommonJS exports
+        assert_eq!(kind_of("module.exports = function(c) { return c }"), OverrideKind::Script);
+        assert_eq!(kind_of("module.exports.main = (c) => c"), OverrideKind::Script);
+        assert_eq!(kind_of("exports.main = function(c) { return c }"), OverrideKind::Script);
+
+        // YAML block scalars must NEVER be misclassified as Script
+        assert_eq!(
+            kind_of("script:\n  code: |\n    function main(c) { return c }\n"),
+            OverrideKind::Yaml
+        );
+        assert_eq!(
+            kind_of("notes: |-\n  export default function main(c) { return c }\n"),
+            OverrideKind::Yaml
+        );
+        assert_eq!(
+            kind_of("items:\n  - >+\n    module.exports = function(c) { return c }\n"),
+            OverrideKind::Yaml
+        );
+        assert_eq!(
+            kind_of("export default: true\nrules:\n  - MATCH,DIRECT\n"),
+            OverrideKind::Yaml
+        );
+    }
+
+    #[test]
+    fn executes_esm_commonjs_const_and_bom_scripts_in_quickjs() {
+        let esm_default = run(BASE, "\u{feff}export default function main(config) {\n  config['mixed-port'] = 7901\n  return config\n}\n").unwrap();
+        assert_eq!(esm_default["mixed-port"], 7901);
+
+        let esm_arrow = run(BASE, "export default (config) => ({ ...config, 'mixed-port': 7902 })\n").unwrap();
+        assert_eq!(esm_arrow["mixed-port"], 7902);
+
+        let esm_named = run(BASE, "export function main(config) { config['mixed-port'] = 7903; return config }\n").unwrap();
+        assert_eq!(esm_named["mixed-port"], 7903);
+
+        let esm_const = run(BASE, "export const main = (config) => { config['mixed-port'] = 7904; return config }\n").unwrap();
+        assert_eq!(esm_const["mixed-port"], 7904);
+
+        let plain_const = run(BASE, "const main = (config) => { config['mixed-port'] = 7905; return config }\n").unwrap();
+        assert_eq!(plain_const["mixed-port"], 7905);
+
+        let cjs_fn = run(BASE, "module.exports = function(config) { config['mixed-port'] = 7906; return config }\n").unwrap();
+        assert_eq!(cjs_fn["mixed-port"], 7906);
+
+        let cjs_obj = run(BASE, "exports.main = (config) => { config['mixed-port'] = 7907; return config }\n").unwrap();
+        assert_eq!(cjs_obj["mixed-port"], 7907);
+
+        // String containing "export default" inside body must not be corrupted, and line numbers stay intact
+        let str_safe = run(BASE, "export default function main(config) {\n  config.note = 'export default inside string'\n  return config\n}\n").unwrap();
+        assert_eq!(str_safe["note"], "export default inside string");
+
+        let err_line = run(BASE, "export default function main(config) {\n  return config.nope.x\n}\n").unwrap_err();
+        assert!(err_line.contains("第 2 行"), "line number should be preserved: {err_line}");
     }
 }

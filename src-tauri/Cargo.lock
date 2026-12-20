@@ -397,6 +397,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "quick-xml",
+ "regex",
  "rquickjs",
  "ruzstd",
  "semver",

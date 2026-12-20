@@ -35,6 +35,13 @@ pub enum SnapshotTrigger {
     VisualRulesSave,
     AutoSyncPull,
     ManualRollback,
+    ManualCheckpoint,
+}
+
+impl SnapshotTrigger {
+    pub fn is_manual_checkpoint(self) -> bool {
+        matches!(self, Self::ManualCheckpoint)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,14 +214,18 @@ impl SnapshotStore {
                 .then_with(|| b.id.cmp(&a.id))
         });
 
-        // Deduplicate against the newest snapshot in the same scope.
-        if let Some(latest) = index
-            .entries
-            .iter()
-            .find(|entry| entry.scope.key() == scope_key)
-        {
-            if latest.content_sha256 == digest {
-                return Ok(None);
+        // Deduplicate against the newest snapshot in the same scope, except for
+        // explicit manual checkpoints which users can create with custom notes
+        // even when the underlying content has not changed yet.
+        if !trigger.is_manual_checkpoint() {
+            if let Some(latest) = index
+                .entries
+                .iter()
+                .find(|entry| entry.scope.key() == scope_key)
+            {
+                if latest.content_sha256 == digest {
+                    return Ok(None);
+                }
             }
         }
 
@@ -236,9 +247,10 @@ impl SnapshotStore {
             rule_count,
             summary,
         };
+        let new_id = meta.id.clone();
         index.entries.insert(0, meta.clone());
 
-        let evicted = self.enforce_limits(&mut index.entries);
+        let evicted = self.enforce_limits(&mut index.entries, Some(&new_id));
         if let Err(err) = self.write_index(&index) {
             let _ = fs::remove_file(&payload_path);
             return Err(err);
@@ -300,36 +312,65 @@ impl SnapshotStore {
         Ok(removed_ids.len())
     }
 
-    fn enforce_limits(&self, entries: &mut Vec<SnapshotMeta>) -> Vec<String> {
+    fn enforce_limits(&self, entries: &mut Vec<SnapshotMeta>, protected_id: Option<&str>) -> Vec<String> {
         // Keep newest first.
         entries.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then_with(|| b.id.cmp(&a.id)));
         let mut evicted = Vec::new();
+        let is_protected = |entry: &SnapshotMeta| protected_id == Some(entry.id.as_str());
 
         // 1. Per-scope count limits: 15 per profile, 10 for workspace.
-        let mut scope_counts: HashMap<String, usize> = HashMap::new();
-        entries.retain(|entry| {
-            let key = entry.scope.key();
+        // Prefer evicting the oldest non-manual snapshot in each over-limit scope
+        // before touching manual checkpoints.
+        let mut scopes: HashMap<String, usize> = HashMap::new();
+        for entry in entries.iter() {
             let limit = match entry.scope {
                 SnapshotScope::Profile { .. } => self.max_per_profile,
                 SnapshotScope::Workspace => self.max_workspace,
             };
-            let count = scope_counts.entry(key).or_insert(0);
-            if *count < limit {
-                *count += 1;
-                true
-            } else {
-                evicted.push(entry.id.clone());
-                false
+            scopes.entry(entry.scope.key()).or_insert(limit);
+        }
+        for (scope_key, limit) in scopes {
+            loop {
+                let count = entries
+                    .iter()
+                    .filter(|entry| entry.scope.key() == scope_key)
+                    .count();
+                if count <= limit {
+                    break;
+                }
+                let victim = entries
+                    .iter()
+                    .rposition(|entry| {
+                        entry.scope.key() == scope_key
+                            && !is_protected(entry)
+                            && !entry.trigger.is_manual_checkpoint()
+                    })
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .rposition(|entry| entry.scope.key() == scope_key && !is_protected(entry))
+                    })
+                    .or_else(|| entries.iter().rposition(|entry| entry.scope.key() == scope_key));
+                let Some(idx) = victim else {
+                    break;
+                };
+                let removed = entries.remove(idx);
+                evicted.push(removed.id);
             }
-        });
+        }
 
-        // 2. Global byte cap (32 MiB): evict globally oldest entries first.
+        // 2. Global byte cap (32 MiB): evict globally oldest automatic entries first,
+        // falling back to oldest manual checkpoints only when needed to honor the cap.
         let mut total_bytes: u64 = entries.iter().map(|entry| entry.byte_size).sum();
         while total_bytes > self.max_total_bytes && entries.len() > 1 {
-            if let Some(oldest) = entries.pop() {
-                total_bytes = total_bytes.saturating_sub(oldest.byte_size);
-                evicted.push(oldest.id);
-            }
+            let victim = entries
+                .iter()
+                .rposition(|entry| !is_protected(entry) && !entry.trigger.is_manual_checkpoint())
+                .or_else(|| entries.iter().rposition(|entry| !is_protected(entry)))
+                .unwrap_or(entries.len() - 1);
+            let removed = entries.remove(victim);
+            total_bytes = total_bytes.saturating_sub(removed.byte_size);
+            evicted.push(removed.id);
         }
 
         evicted
@@ -674,5 +715,131 @@ mod tests {
         assert!(store.list(None).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_checkpoint_allows_same_content_and_survives_automatic_eviction() {
+        let dir = temp_snapshots_dir("manual-checkpoint");
+        let store = SnapshotStore::with_limits(&dir, 4, 3, MAX_TOTAL_BYTES);
+        let scope = SnapshotScope::Profile {
+            profile_id: "p1".into(),
+            profile_name: "Demo".into(),
+        };
+        let payload = profile_payload("p1", "mixed-port: 7890\n");
+
+        // Automatic snapshot first, then manual checkpoint with identical content & note.
+        let auto0 = store
+            .capture(
+                SnapshotTrigger::YamlEdit,
+                scope.clone(),
+                &payload,
+                1,
+                1,
+                "auto0".into(),
+            )
+            .unwrap()
+            .expect("initial auto saved");
+        let cp1 = store
+            .capture(
+                SnapshotTrigger::ManualCheckpoint,
+                scope.clone(),
+                &payload,
+                1,
+                1,
+                "before editing rules".into(),
+            )
+            .unwrap()
+            .expect("manual checkpoint allowed for identical content");
+        assert_eq!(cp1.trigger, SnapshotTrigger::ManualCheckpoint);
+        assert_eq!(cp1.summary, "before editing rules");
+
+        // Second manual checkpoint with identical content is also allowed.
+        let cp2 = store
+            .capture(
+                SnapshotTrigger::ManualCheckpoint,
+                scope.clone(),
+                &payload,
+                1,
+                1,
+                "second checkpoint".into(),
+            )
+            .unwrap()
+            .expect("second manual checkpoint allowed");
+        assert_ne!(cp1.id, cp2.id);
+
+        // Push 4 more automatic snapshots -> cap of 4 must evict older auto snapshots first
+        // while keeping both manual checkpoints.
+        for i in 1..=4 {
+            let changed = profile_payload("p1", &format!("mixed-port: {}\n", 7890 + i));
+            store
+                .capture(
+                    SnapshotTrigger::SubscriptionUpdate,
+                    scope.clone(),
+                    &changed,
+                    1,
+                    1,
+                    format!("auto{i}"),
+                )
+                .unwrap();
+        }
+
+        let listed = store.list(Some("p1"));
+        assert_eq!(listed.len(), 4);
+        assert!(listed.iter().any(|m| m.id == cp1.id), "cp1 must survive automatic eviction");
+        assert!(listed.iter().any(|m| m.id == cp2.id), "cp2 must survive automatic eviction");
+        assert!(!listed.iter().any(|m| m.id == auto0.id), "oldest auto must be evicted");
+
+        // Adding manual checkpoints past the cap still enforces the cap (evicts oldest manual).
+        for i in 0..4 {
+            let changed = profile_payload("p1", &format!("mixed-port: {}\n", 8100 + i));
+            store
+                .capture(
+                    SnapshotTrigger::ManualCheckpoint,
+                    scope.clone(),
+                    &changed,
+                    1,
+                    1,
+                    format!("cp-extra-{i}"),
+                )
+                .unwrap();
+        }
+        assert_eq!(store.list(Some("p1")).len(), 4);
+
+        // Byte-budget eviction also evicts automatic snapshots before manual checkpoints.
+        let dir2 = temp_snapshots_dir("manual-bytes");
+        let tight = SnapshotStore::with_limits(&dir2, 15, 10, 3200);
+        let big_cp = tight
+            .capture(
+                SnapshotTrigger::ManualCheckpoint,
+                scope.clone(),
+                &profile_payload("p1", &format!("# cp\n{}", "m".repeat(1000))),
+                1,
+                1,
+                "keep me".into(),
+            )
+            .unwrap()
+            .unwrap();
+        for i in 0..4 {
+            tight
+                .capture(
+                    SnapshotTrigger::YamlEdit,
+                    scope.clone(),
+                    &profile_payload("p1", &format!("# auto-{i}\n{}", "a".repeat(1000))),
+                    1,
+                    1,
+                    format!("auto-{i}"),
+                )
+                .unwrap();
+        }
+        let remaining = tight.list(None);
+        let total: u64 = remaining.iter().map(|m| m.byte_size).sum();
+        assert!(total <= 3200, "byte cap must hold: {total}");
+        assert!(
+            remaining.iter().any(|m| m.id == big_cp.id),
+            "manual checkpoint must be preserved over automatic snapshots under byte pressure"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
