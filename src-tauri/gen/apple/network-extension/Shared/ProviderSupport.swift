@@ -233,21 +233,31 @@ enum ProviderSupport {
         return specific.isEmpty ? [ProviderSupport.tunnelIPv4] : specific
     }
 
+    enum TuningKey {
+        static let routeExcludeAddress = "routeExcludeAddress"
+        static let mtu = "mtu"
+        static let dnsHijack = "dnsHijack"
+        static let allRouteExcludeKeys = ["routeExcludeAddress", "route-exclude-address", "route_exclude_address"]
+        static let allDnsHijackKeys = ["dnsHijack", "dns-hijack", "dns_hijack"]
+        static let allKeys = allRouteExcludeKeys + [mtu] + allDnsHijackKeys
+    }
+
     static func tuningOverrides(from dictionary: [String: Any]?) -> TunnelTuningOverrides {
         guard let dictionary else { return TunnelTuningOverrides() }
         var overrides = TunnelTuningOverrides()
-        if let rawRoutes = valueForKeys(dictionary, ["routeExcludeAddress", "route-exclude-address", "route_exclude_address"]) {
+        if let rawRoutes = valueForKeys(dictionary, TuningKey.allRouteExcludeKeys) {
             if let list = stringArray(from: rawRoutes) {
                 overrides.routeExcludeAddress = TunnelNetworkTuning.normalizeRouteExcludes(list)
             }
         }
-        if let rawMTU = valueForKeys(dictionary, ["mtu"]), !(rawMTU is NSNull) {
-            if let parsed = parseInt(rawMTU) {
+        if let rawMTU = valueForKeys(dictionary, [TuningKey.mtu]), !(rawMTU is NSNull) {
+            if let parsed = parseInt(rawMTU),
+               parsed == 0 || (ProviderSupport.minMTU...ProviderSupport.maxMTU).contains(parsed) {
                 overrides.hasMTU = true
                 overrides.mtu = TunnelNetworkTuning.normalizeMTU(parsed)
             }
         }
-        if let rawDns = valueForKeys(dictionary, ["dnsHijack", "dns-hijack", "dns_hijack"]) {
+        if let rawDns = valueForKeys(dictionary, TuningKey.allDnsHijackKeys) {
             if let list = stringArray(from: rawDns) {
                 overrides.hasDnsHijack = true
                 overrides.dnsHijack = TunnelNetworkTuning.normalizeDnsHijack(list)
@@ -263,8 +273,15 @@ enum ProviderSupport {
             merged.routeExcludeAddress = routes
         }
         if override.hasMTU {
-            merged.hasMTU = true
-            merged.mtu = override.mtu
+            if let rawMTU = override.mtu {
+                if let valid = TunnelNetworkTuning.normalizeMTU(rawMTU) {
+                    merged.hasMTU = true
+                    merged.mtu = valid
+                }
+            } else {
+                merged.hasMTU = true
+                merged.mtu = nil
+            }
         }
         if override.hasDnsHijack {
             merged.hasDnsHijack = true
@@ -273,20 +290,21 @@ enum ProviderSupport {
         return merged
     }
 
-    static func loadTunnelTuning(configURL: URL?,
-                                 overrides: TunnelTuningOverrides = TunnelTuningOverrides()) -> TunnelNetworkTuning {
-        var tuning: TunnelNetworkTuning
-        if let configURL,
-           let text = try? String(contentsOf: configURL, encoding: .utf8) {
-            tuning = parseTunnelTuning(configText: text)
-        } else {
-            tuning = TunnelNetworkTuning()
-        }
+    static func applyTuningOverrides(_ overrides: TunnelTuningOverrides,
+                                     to base: TunnelNetworkTuning) -> TunnelNetworkTuning {
+        var tuning = base
         if let routes = overrides.routeExcludeAddress {
             tuning.routeExcludeAddress = TunnelNetworkTuning.normalizeRouteExcludes(routes)
         }
         if overrides.hasMTU {
-            tuning.mtu = TunnelNetworkTuning.normalizeMTU(overrides.mtu)
+            if let rawMTU = overrides.mtu {
+                if let valid = TunnelNetworkTuning.normalizeMTU(rawMTU) {
+                    tuning.mtu = valid
+                }
+            } else {
+                // Explicit mtu: 0 reset clears any config.yaml MTU so effectiveMTU is 9000.
+                tuning.mtu = nil
+            }
         }
         if overrides.hasDnsHijack {
             tuning.dnsHijack = overrides.dnsHijack.map(TunnelNetworkTuning.normalizeDnsHijack)
@@ -294,11 +312,40 @@ enum ProviderSupport {
         return tuning
     }
 
-    static func parseTunnelTuning(configText: String) -> TunnelNetworkTuning {
-        if let compact = parseCompactJSONTuning(configText) {
-            return compact
+    static func loadTunnelTuning(configURL: URL?,
+                                 overrides: TunnelTuningOverrides = TunnelTuningOverrides()) -> TunnelNetworkTuning {
+        let baseTuning: TunnelNetworkTuning = autoreleasepool {
+            guard let configURL,
+                  let data = try? Data(contentsOf: configURL, options: .mappedIfSafe) else {
+                return TunnelNetworkTuning()
+            }
+            return parseTunnelTuning(configData: data)
         }
-        return parseYAMLTuning(configText)
+        return applyTuningOverrides(overrides, to: baseTuning)
+    }
+
+    static func parseTunnelTuning(configText: String) -> TunnelNetworkTuning {
+        autoreleasepool {
+            parseTunnelTuning(configData: Data(configText.utf8))
+        }
+    }
+
+    static func parseTunnelTuning(configData: Data) -> TunnelNetworkTuning {
+        configData.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            guard !bytes.isEmpty else { return TunnelNetworkTuning() }
+
+            var startIndex = 0
+            if bytes.count >= 3, bytes[0] == 0xEF, bytes[1] == 0xBB, bytes[2] == 0xBF {
+                startIndex = 3
+            }
+
+            if let jsonStart = findCompactJSONStart(in: bytes, from: startIndex),
+               let parsed = parseCompactJSONTuning(bytes: bytes, startIndex: jsonStart) {
+                return parsed
+            }
+            return parseYAMLTuning(bytes: bytes, startIndex: startIndex)
+        }
     }
 
     private struct DnsHijackTarget {
@@ -406,29 +453,194 @@ enum ProviderSupport {
         return nil
     }
 
-    private static func parseCompactJSONTuning(_ text: String) -> TunnelNetworkTuning? {
-        var jsonStart: String.Index?
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            let lineEnd = text[idx...].firstIndex(of: "\n") ?? text.endIndex
-            let trimmed = text[idx..<lineEnd].trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") {
-                idx = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
+    }
+
+    private static func findCompactJSONStart(in bytes: UnsafeBufferPointer<UInt8>,
+                                             from startIndex: Int) -> Int? {
+        var idx = startIndex
+        let count = bytes.count
+        while idx < count {
+            var lineEnd = idx
+            while lineEnd < count && bytes[lineEnd] != 0x0A {
+                lineEnd += 1
+            }
+            var contentStart = idx
+            while contentStart < lineEnd && isASCIIWhitespace(bytes[contentStart]) {
+                contentStart += 1
+            }
+            if contentStart == lineEnd || bytes[contentStart] == 0x23 { // empty or '#'
+                idx = lineEnd < count ? lineEnd + 1 : count
                 continue
             }
-            if trimmed.hasPrefix("{") {
-                jsonStart = idx
-            }
-            break
+            return bytes[contentStart] == 0x7B ? contentStart : nil // '{'
         }
-        guard let jsonStart,
-              let data = String(text[jsonStart...]).data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return nil
+    }
+
+    private enum JSONTunSliceResult {
+        case found(Range<Int>)
+        case notFound
+        case malformed
+    }
+
+    private struct JSONByteScanner {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var index: Int
+
+        mutating func extractTopLevelTunObject() -> JSONTunSliceResult {
+            skipWhitespace()
+            guard index < bytes.count, bytes[index] == 0x7B else { return .malformed }
+            index += 1
+            skipWhitespace()
+            if index < bytes.count && bytes[index] == 0x7D {
+                index += 1
+                return .notFound
+            }
+            while index < bytes.count {
+                skipWhitespace()
+                guard let isTun = readKeyIsTun() else { return .malformed }
+                skipWhitespace()
+                guard index < bytes.count, bytes[index] == 0x3A else { return .malformed } // ':'
+                index += 1
+                skipWhitespace()
+                guard index < bytes.count else { return .malformed }
+                if isTun {
+                    if bytes[index] == 0x7B { // '{'
+                        let valueStart = index
+                        guard skipValue() else { return .malformed }
+                        return .found(valueStart..<index)
+                    } else {
+                        guard skipValue() else { return .malformed }
+                        return .notFound
+                    }
+                } else {
+                    guard skipValue() else { return .malformed }
+                }
+                skipWhitespace()
+                guard index < bytes.count else { return .malformed }
+                if bytes[index] == 0x2C { // ','
+                    index += 1
+                    continue
+                }
+                if bytes[index] == 0x7D { // '}'
+                    index += 1
+                    return .notFound
+                }
+                return .malformed
+            }
+            return .malformed
+        }
+
+        private mutating func skipWhitespace() {
+            while index < bytes.count && ProviderSupport.isASCIIWhitespace(bytes[index]) {
+                index += 1
+            }
+        }
+
+        private mutating func readKeyIsTun() -> Bool? {
+            guard index < bytes.count, bytes[index] == 0x22 else { return nil } // '"'
+            index += 1
+            let contentStart = index
+            var hasEscape = false
+            while index < bytes.count {
+                let b = bytes[index]
+                if b == 0x22 { // '"'
+                    let contentEnd = index
+                    index += 1
+                    if !hasEscape {
+                        return (contentEnd - contentStart) == 3
+                            && bytes[contentStart] == 0x74 // 't'
+                            && bytes[contentStart + 1] == 0x75 // 'u'
+                            && bytes[contentStart + 2] == 0x6E // 'n'
+                    }
+                    // Escaped key (e.g. "\u0074un") is short; avoid allocating for long keys.
+                    guard (contentEnd - contentStart) <= 24, let base = bytes.baseAddress else {
+                        return false
+                    }
+                    let rawStart = contentStart - 1
+                    let rawCount = (contentEnd + 1) - rawStart
+                    return autoreleasepool {
+                        let slice = Data(
+                            bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: rawStart)),
+                            count: rawCount,
+                            deallocator: .none
+                        )
+                        guard let decoded = try? JSONSerialization.jsonObject(
+                            with: slice,
+                            options: .fragmentsAllowed
+                        ) as? String else {
+                            return false
+                        }
+                        return decoded == "tun"
+                    }
+                } else if b == 0x5C { // '\'
+                    hasEscape = true
+                    index += 1
+                    guard index < bytes.count else { return nil }
+                    index += 1
+                } else {
+                    index += 1
+                }
+            }
             return nil
         }
-        guard let tun = root["tun"] as? [String: Any] else {
-            return TunnelNetworkTuning()
+
+        private mutating func skipString() -> Bool {
+            guard index < bytes.count, bytes[index] == 0x22 else { return false }
+            index += 1
+            while index < bytes.count {
+                let b = bytes[index]
+                index += 1
+                if b == 0x22 { return true }
+                if b == 0x5C {
+                    guard index < bytes.count else { return false }
+                    index += 1
+                }
+            }
+            return false
         }
+
+        private mutating func skipValue() -> Bool {
+            skipWhitespace()
+            guard index < bytes.count else { return false }
+            let first = bytes[index]
+            if first == 0x22 {
+                return skipString()
+            }
+            if first == 0x7B || first == 0x5B { // '{' or '['
+                var depth = 0
+                while index < bytes.count {
+                    let b = bytes[index]
+                    if b == 0x22 {
+                        guard skipString() else { return false }
+                    } else if b == 0x7B || b == 0x5B {
+                        depth += 1
+                        index += 1
+                    } else if b == 0x7D || b == 0x5D {
+                        depth -= 1
+                        index += 1
+                        if depth == 0 { return true }
+                    } else {
+                        index += 1
+                    }
+                }
+                return false
+            }
+            let start = index
+            while index < bytes.count {
+                let b = bytes[index]
+                if b == 0x2C || b == 0x7D || b == 0x5D || ProviderSupport.isASCIIWhitespace(b) {
+                    break
+                }
+                index += 1
+            }
+            return index > start
+        }
+    }
+
+    private static func tuning(fromJSONObject tun: [String: Any]) -> TunnelNetworkTuning {
         var routes: [String] = []
         for key in ["route-exclude-address", "inet4-route-exclude-address", "inet6-route-exclude-address"] {
             if let raw = tun[key], let items = stringArray(from: raw) {
@@ -436,12 +648,48 @@ enum ProviderSupport {
             }
         }
         let mtu = tun["mtu"].flatMap(parseInt)
-        let dnsHijack: [String]? = tun["dns-hijack"].flatMap(stringArray)
+        let dnsHijack: [String]?
+        if let rawDns = tun["dns-hijack"], !(rawDns is NSNull) {
+            dnsHijack = stringArray(from: rawDns)
+        } else {
+            dnsHijack = nil
+        }
         return TunnelNetworkTuning(routeExcludeAddress: routes, mtu: mtu, dnsHijack: dnsHijack)
     }
 
-    private static func parseYAMLTuning(_ text: String) -> TunnelNetworkTuning {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+    private static func decodeTunJSONObject(_ bytes: UnsafeBufferPointer<UInt8>,
+                                            range: Range<Int>) -> TunnelNetworkTuning? {
+        guard let base = bytes.baseAddress, range.lowerBound <= range.upperBound else {
+            return nil
+        }
+        return autoreleasepool {
+            let sliceData = Data(
+                bytesNoCopy: UnsafeMutableRawPointer(mutating: base.advanced(by: range.lowerBound)),
+                count: range.count,
+                deallocator: .none
+            )
+            guard let tun = try? JSONSerialization.jsonObject(with: sliceData) as? [String: Any] else {
+                return nil
+            }
+            return tuning(fromJSONObject: tun)
+        }
+    }
+
+    private static func parseCompactJSONTuning(bytes: UnsafeBufferPointer<UInt8>,
+                                               startIndex: Int) -> TunnelNetworkTuning? {
+        var scanner = JSONByteScanner(bytes: bytes, index: startIndex)
+        switch scanner.extractTopLevelTunObject() {
+        case .found(let range):
+            return decodeTunJSONObject(bytes, range: range)
+        case .notFound:
+            return TunnelNetworkTuning()
+        case .malformed:
+            return nil
+        }
+    }
+
+    private static func parseYAMLTuning(bytes: UnsafeBufferPointer<UInt8>,
+                                        startIndex: Int) -> TunnelNetworkTuning {
         var inTun = false
         var tunIndent: Int?
         var activeListKey: String?
@@ -450,28 +698,71 @@ enum ProviderSupport {
         var mtu: Int?
         var dnsHijack: [String]?
 
-        for rawLine in lines {
-            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : String(rawLine)
-            let indent = line.prefix { $0 == " " }.count
-            let trimmed = String(line.dropFirst(indent)).trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+        var lineStart = startIndex
+        let count = bytes.count
+        while lineStart < count {
+            var lineEnd = lineStart
+            while lineEnd < count && bytes[lineEnd] != 0x0A {
+                lineEnd += 1
+            }
+            let nextLineStart = lineEnd < count ? lineEnd + 1 : count
+            var contentEnd = lineEnd
+            if contentEnd > lineStart && bytes[contentEnd - 1] == 0x0D {
+                contentEnd -= 1
+            }
 
             if !inTun {
-                if indent == 0, let colon = trimmed.firstIndex(of: ":") {
-                    let key = unquoteYAMLScalar(String(trimmed[..<colon]))
-                    if key == "tun" {
-                        let rest = stripYAMLComment(String(trimmed[trimmed.index(after: colon)...]))
-                            .trimmingCharacters(in: .whitespaces)
-                        if rest.isEmpty {
-                            inTun = true
-                            tunIndent = nil
-                            activeListKey = nil
+                // Skip blank, comment, and indented lines without allocating Strings.
+                if contentEnd > lineStart {
+                    let first = bytes[lineStart]
+                    if first == 0x74 || first == 0x22 || first == 0x27 { // 't', '"', '\''
+                        let line = String(decoding: bytes[lineStart..<contentEnd], as: UTF8.self)
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if let colon = trimmed.firstIndex(of: ":") {
+                            let key = unquoteYAMLScalar(String(trimmed[..<colon]))
+                            if key == "tun" {
+                                let rest = stripYAMLComment(String(trimmed[trimmed.index(after: colon)...]))
+                                    .trimmingCharacters(in: .whitespaces)
+                                if rest.isEmpty {
+                                    inTun = true
+                                    tunIndent = nil
+                                    activeListKey = nil
+                                } else if rest.hasPrefix("{") && rest.hasSuffix("}") {
+                                    let inlineData = Data(rest.utf8)
+                                    let parsed: TunnelNetworkTuning? = autoreleasepool {
+                                        guard let obj = try? JSONSerialization.jsonObject(with: inlineData) as? [String: Any] else {
+                                            return nil
+                                        }
+                                        return tuning(fromJSONObject: obj)
+                                    }
+                                    if let parsed {
+                                        return parsed
+                                    }
+                                }
+                            }
                         }
                     }
                 }
+                lineStart = nextLineStart
                 continue
             }
 
+            // Inside `tun:`: count leading spaces and skip empty/comment lines in bytes first.
+            var indentEnd = lineStart
+            while indentEnd < contentEnd && bytes[indentEnd] == 0x20 {
+                indentEnd += 1
+            }
+            let indent = indentEnd - lineStart
+            var firstNonSpace = indentEnd
+            while firstNonSpace < contentEnd && (bytes[firstNonSpace] == 0x20 || bytes[firstNonSpace] == 0x09) {
+                firstNonSpace += 1
+            }
+            if firstNonSpace == contentEnd || bytes[firstNonSpace] == 0x23 { // empty or '#'
+                lineStart = nextLineStart
+                continue
+            }
+
+            // Stop immediately as soon as the next top-level section begins.
             if indent == 0 {
                 break
             }
@@ -479,6 +770,9 @@ enum ProviderSupport {
                 tunIndent = indent
             }
             let baseIndent = tunIndent ?? indent
+
+            let trimmed = String(decoding: bytes[firstNonSpace..<contentEnd], as: UTF8.self)
+                .trimmingCharacters(in: .whitespaces)
 
             if let listKey = activeListKey {
                 if (trimmed == "-" || trimmed.hasPrefix("- ")) && indent >= activeListKeyIndent {
@@ -491,15 +785,18 @@ enum ProviderSupport {
                             routeExcludes.append(item)
                         }
                     }
+                    lineStart = nextLineStart
                     continue
                 } else if indent <= activeListKeyIndent {
                     activeListKey = nil
                 } else {
+                    lineStart = nextLineStart
                     continue
                 }
             }
 
             guard indent == baseIndent, let colon = trimmed.firstIndex(of: ":") else {
+                lineStart = nextLineStart
                 continue
             }
             let key = unquoteYAMLScalar(String(trimmed[..<colon]))
@@ -534,6 +831,7 @@ enum ProviderSupport {
             default:
                 break
             }
+            lineStart = nextLineStart
         }
         return TunnelNetworkTuning(routeExcludeAddress: routeExcludes, mtu: mtu, dnsHijack: dnsHijack)
     }

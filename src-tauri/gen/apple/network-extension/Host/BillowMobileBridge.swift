@@ -894,10 +894,10 @@ public func billowReadScopedFile(_ urlString: UnsafePointer<CChar>?) -> UnsafeMu
 ///   { "command": "engines" }
 ///   { "command": "prepare", "version": "v1", "engine": "rust"?, "stagedDir": "/…" }
 ///   { "command": "select", "engine": "mihomo" | "rust" }
-///   { "command": "connect", "engine": "rust", "version": "v1" }
+///   { "command": "connect", "engine": "rust", "version": "v1", "routeExcludeAddress"?: ["10.0.0.0/8"], "mtu"?: 1400, "dnsHijack"?: ["any:53"] }
 ///   { "command": "disconnect" }
 ///   { "command": "status", "engine": "rust" }
-///   { "command": "reload", "engine": "rust" }
+///   { "command": "reload", "engine": "rust", "routeExcludeAddress"?: ["10.0.0.0/8"], "mtu"?: 1400, "dnsHijack"?: ["any:53"] }
 ///   { "command": "prune", "keeping": ["v1", "v2"] }
 ///   { "command": "selected" }
 ///   { "command": "setOnDemand", "enabled": true, "trustedSsids": ["HomeWiFi"], "engine"?: "rust" }
@@ -1124,8 +1124,9 @@ enum BillowMobileHost {
             case "connect":
                 let engine = try engine(object)
                 let version = try string(object, "version")
+                let tuning = ProviderSupport.tuningOverrides(from: object)
                 let manager = BillowVPNManager.shared
-                try await manager.connect(engine: engine, requestedVersion: version)
+                try await manager.connect(engine: engine, requestedVersion: version, tuning: tuning)
                 return success(["engine": engine.rawValue, "version": version, "connected": true])
 
             case "disconnect":
@@ -1138,7 +1139,8 @@ enum BillowMobileHost {
                 return success(status.map(statusDictionary) ?? NSNull())
 
             case "reload":
-                try await BillowVPNManager.shared.reload(engine: try engine(object))
+                let tuning = ProviderSupport.tuningOverrides(from: object)
+                try await BillowVPNManager.shared.reload(engine: try engine(object), tuning: tuning)
                 return success([:])
 
             case "prune":

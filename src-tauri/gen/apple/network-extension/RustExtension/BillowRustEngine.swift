@@ -40,14 +40,32 @@ enum RustKernel {
 /// settings; the Rust kernel (libapp.a) owns routing, DNS and egress. Each
 /// readPackets batch is borrowed by the Rust tunnel for one synchronous call.
 final class BillowRustEngine {
+    private static let envLock = NSLock()
+
+    struct KernelEnvironmentPlan: Equatable {
+        var mtu: String?
+        var dnsHijack: String?
+
+        var isEmpty: Bool { mtu == nil && dnsHijack == nil }
+    }
+
+    struct KernelEnvironmentRollback: Equatable {
+        let previousPlan: KernelEnvironmentPlan
+        let changedMTU: Bool
+        let priorMTUValue: String?
+        let changedDnsHijack: Bool
+        let priorDnsHijackValue: String?
+
+        var mutated: Bool { changedMTU || changedDnsHijack }
+    }
+
     private weak var provider: NEPacketTunnelProvider?
     private var pump: PacketPump?
     private var resourceLease: AppGroupResourceLease?
     private var stateLock = NSLock()
     private var failed = false
     private var stopping = false
-    private var envOverridesMTU = false
-    private var envOverridesDnsHijack = false
+    private var activeEnvPlan = KernelEnvironmentPlan()
     private(set) var version: String?
     private(set) var resourceDir: URL?
     private(set) var appliedTuning = TunnelNetworkTuning()
@@ -93,8 +111,10 @@ final class BillowRustEngine {
             throw BillowVPNError.make(.hostNotReady, "app state not loaded; start Billow once")
         }
         let configURL = dir.appendingPathComponent(AppGroupLayout.configFile)
-        let tuning = ProviderSupport.loadTunnelTuning(configURL: configURL, overrides: tuningOverrides)
-        syncKernelEnvironment(overrides: tuningOverrides)
+        let fileTuning = ProviderSupport.loadTunnelTuning(configURL: configURL)
+        let tuning = ProviderSupport.applyTuningOverrides(tuningOverrides, to: fileTuning)
+        let desiredEnv = Self.desiredKernelEnvironment(fileTuning: fileTuning, overrides: tuningOverrides)
+        let envRollback = applyKernelEnvironment(desiredEnv)
         embeddedVersion = Self.rustEngineVersion()
         let ctx = Unmanaged.passUnretained(provider).toOpaque()
         let home = strdup(dir.path)!
@@ -102,7 +122,7 @@ final class BillowRustEngine {
         let rc = billow_rust_kernel_start(ctx, home, writePacketBatch, &error)
         free(home)
         guard rc == 0 else {
-            clearKernelEnvironmentOverrides()
+            restoreKernelEnvironment(envRollback)
             let text = error.map { String(cString: $0) } ?? "billow_ios_vpn_start failed (\(rc))"
             if let error {
                 free(error)
@@ -148,13 +168,16 @@ final class BillowRustEngine {
             throw BillowVPNError.make(.engineNotAvailable, "libapp.a not linked into BillowRust")
         }
         let configURL = resourceDir?.appendingPathComponent(AppGroupLayout.configFile)
-        let nextTuning = ProviderSupport.loadTunnelTuning(configURL: configURL, overrides: tuningOverrides)
-        let previousEnv = snapshotKernelEnvironment()
-        syncKernelEnvironment(overrides: tuningOverrides)
+        let fileTuning = ProviderSupport.loadTunnelTuning(configURL: configURL)
+        let nextTuning = ProviderSupport.applyTuningOverrides(tuningOverrides, to: fileTuning)
+        let desiredEnv = Self.desiredKernelEnvironment(fileTuning: fileTuning, overrides: tuningOverrides)
+        // Avoid mutating process-global environ while Tokio worker threads are running
+        // whenever config.yaml already carries the target tuning and no env override changed.
+        let envRollback = applyKernelEnvironment(desiredEnv)
         var error: UnsafeMutablePointer<CChar>?
         let rc = billow_rust_kernel_reload(&error)
         guard rc == 0 else {
-            restoreKernelEnvironment(previousEnv)
+            restoreKernelEnvironment(envRollback)
             let text = error.map { String(cString: $0) } ?? "billow_ios_vpn_reload failed (\(rc))"
             if let error {
                 free(error)
@@ -165,80 +188,136 @@ final class BillowRustEngine {
         log.info("rust engine configuration reloaded")
     }
 
-    private struct KernelEnvironmentSnapshot {
-        let mtuValue: String?
-        let dnsHijackValue: String?
-        let overridesMTU: Bool
-        let overridesDnsHijack: Bool
+    static func desiredKernelEnvironment(fileTuning: TunnelNetworkTuning,
+                                         overrides: TunnelTuningOverrides) -> KernelEnvironmentPlan {
+        var plan = KernelEnvironmentPlan()
+        if overrides.hasMTU {
+            if let rawMTU = overrides.mtu {
+                if let valid = TunnelNetworkTuning.normalizeMTU(rawMTU), fileTuning.mtu != valid {
+                    plan.mtu = "\(valid)"
+                }
+            } else if let fileMTU = fileTuning.mtu, fileMTU != ProviderSupport.mtu {
+                // Explicit mtu: 0 reset overrides a custom config.yaml MTU with
+                // ProviderSupport.mtu (9000) so OS and Rust kernel agree.
+                plan.mtu = "\(ProviderSupport.mtu)"
+            }
+        }
+        if overrides.hasDnsHijack {
+            let target = overrides.dnsHijack.map(TunnelNetworkTuning.normalizeDnsHijack)
+            if fileTuning.dnsHijack != target, let entries = target {
+                if entries.isEmpty {
+                    plan.dnsHijack = "[]"
+                } else {
+                    plan.dnsHijack = autoreleasepool {
+                        guard let data = try? JSONSerialization.data(withJSONObject: entries) else {
+                            return nil
+                        }
+                        return String(data: data, encoding: .utf8)
+                    }
+                }
+            }
+        }
+        return plan
     }
 
-    private func snapshotKernelEnvironment() -> KernelEnvironmentSnapshot {
-        KernelEnvironmentSnapshot(
-            mtuValue: getenv("BILLOW_TUNNEL_MTU").map { String(cString: $0) },
-            dnsHijackValue: getenv("BILLOW_TUNNEL_DNS_HIJACK").map { String(cString: $0) },
-            overridesMTU: envOverridesMTU,
-            overridesDnsHijack: envOverridesDnsHijack
+    static func applyKernelEnvironment(
+        current: inout KernelEnvironmentPlan,
+        desired: KernelEnvironmentPlan,
+        getEnv: (String) -> String?,
+        setEnv: (String, String) -> Void,
+        unsetEnv: (String) -> Void
+    ) -> KernelEnvironmentRollback {
+        let previousPlan = current
+        let changedMTU = desired.mtu != current.mtu
+        let changedDns = desired.dnsHijack != current.dnsHijack
+        guard changedMTU || changedDns else {
+            return KernelEnvironmentRollback(
+                previousPlan: previousPlan,
+                changedMTU: false,
+                priorMTUValue: nil,
+                changedDnsHijack: false,
+                priorDnsHijackValue: nil
+            )
+        }
+        var priorMTU: String? = nil
+        var priorDns: String? = nil
+        if changedMTU {
+            priorMTU = getEnv("BILLOW_TUNNEL_MTU")
+            if let value = desired.mtu {
+                setEnv("BILLOW_TUNNEL_MTU", value)
+            } else {
+                unsetEnv("BILLOW_TUNNEL_MTU")
+            }
+            current.mtu = desired.mtu
+        }
+        if changedDns {
+            priorDns = getEnv("BILLOW_TUNNEL_DNS_HIJACK")
+            if let value = desired.dnsHijack {
+                setEnv("BILLOW_TUNNEL_DNS_HIJACK", value)
+            } else {
+                unsetEnv("BILLOW_TUNNEL_DNS_HIJACK")
+            }
+            current.dnsHijack = desired.dnsHijack
+        }
+        return KernelEnvironmentRollback(
+            previousPlan: previousPlan,
+            changedMTU: changedMTU,
+            priorMTUValue: priorMTU,
+            changedDnsHijack: changedDns,
+            priorDnsHijackValue: priorDns
         )
     }
 
-    private func restoreKernelEnvironment(_ snapshot: KernelEnvironmentSnapshot) {
-        if let mtu = snapshot.mtuValue {
-            setenv("BILLOW_TUNNEL_MTU", mtu, 1)
-        } else {
-            unsetenv("BILLOW_TUNNEL_MTU")
+    static func restoreKernelEnvironment(
+        current: inout KernelEnvironmentPlan,
+        rollback: KernelEnvironmentRollback,
+        setEnv: (String, String) -> Void,
+        unsetEnv: (String) -> Void
+    ) {
+        guard rollback.mutated else { return }
+        if rollback.changedMTU {
+            if let value = rollback.priorMTUValue {
+                setEnv("BILLOW_TUNNEL_MTU", value)
+            } else {
+                unsetEnv("BILLOW_TUNNEL_MTU")
+            }
         }
-        if let dns = snapshot.dnsHijackValue {
-            setenv("BILLOW_TUNNEL_DNS_HIJACK", dns, 1)
-        } else {
-            unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
+        if rollback.changedDnsHijack {
+            if let value = rollback.priorDnsHijackValue {
+                setEnv("BILLOW_TUNNEL_DNS_HIJACK", value)
+            } else {
+                unsetEnv("BILLOW_TUNNEL_DNS_HIJACK")
+            }
         }
-        envOverridesMTU = snapshot.overridesMTU
-        envOverridesDnsHijack = snapshot.overridesDnsHijack
+        current = rollback.previousPlan
     }
 
-    private func syncKernelEnvironment(overrides: TunnelTuningOverrides) {
-        if overrides.hasMTU {
-            if let mtu = overrides.mtu {
-                setenv("BILLOW_TUNNEL_MTU", "\(mtu)", 1)
-                envOverridesMTU = true
-            } else {
-                unsetenv("BILLOW_TUNNEL_MTU")
-                envOverridesMTU = false
-            }
-        } else if envOverridesMTU {
-            unsetenv("BILLOW_TUNNEL_MTU")
-            envOverridesMTU = false
-        }
+    private func applyKernelEnvironment(_ desired: KernelEnvironmentPlan) -> KernelEnvironmentRollback {
+        Self.envLock.lock()
+        defer { Self.envLock.unlock() }
+        return Self.applyKernelEnvironment(
+            current: &activeEnvPlan,
+            desired: desired,
+            getEnv: { key in getenv(key).map { String(cString: $0) } },
+            setEnv: { key, value in setenv(key, value, 1) },
+            unsetEnv: { key in unsetenv(key) }
+        )
+    }
 
-        if overrides.hasDnsHijack {
-            if let entries = overrides.dnsHijack {
-                if entries.isEmpty {
-                    setenv("BILLOW_TUNNEL_DNS_HIJACK", "[]", 1)
-                    envOverridesDnsHijack = true
-                } else if let data = try? JSONSerialization.data(withJSONObject: entries),
-                          let json = String(data: data, encoding: .utf8) {
-                    setenv("BILLOW_TUNNEL_DNS_HIJACK", json, 1)
-                    envOverridesDnsHijack = true
-                }
-            } else {
-                unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
-                envOverridesDnsHijack = false
-            }
-        } else if envOverridesDnsHijack {
-            unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
-            envOverridesDnsHijack = false
-        }
+    private func restoreKernelEnvironment(_ rollback: KernelEnvironmentRollback) {
+        guard rollback.mutated else { return }
+        Self.envLock.lock()
+        defer { Self.envLock.unlock() }
+        Self.restoreKernelEnvironment(
+            current: &activeEnvPlan,
+            rollback: rollback,
+            setEnv: { key, value in setenv(key, value, 1) },
+            unsetEnv: { key in unsetenv(key) }
+        )
     }
 
     private func clearKernelEnvironmentOverrides() {
-        if envOverridesMTU {
-            unsetenv("BILLOW_TUNNEL_MTU")
-            envOverridesMTU = false
-        }
-        if envOverridesDnsHijack {
-            unsetenv("BILLOW_TUNNEL_DNS_HIJACK")
-            envOverridesDnsHijack = false
-        }
+        _ = applyKernelEnvironment(KernelEnvironmentPlan())
     }
 
     /// Packet counters and memory metrics for this extension process, published

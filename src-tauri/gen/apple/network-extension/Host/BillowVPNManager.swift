@@ -136,10 +136,90 @@ final class BillowVPNManager {
         return manager
     }
 
+    /// Writes canonical tuning override keys into `NETunnelProviderProtocol.providerConfiguration`
+    /// and clears stale keys whenever a field is omitted.
+    static func applyTuning(_ tuning: TunnelTuningOverrides, to configuration: inout [String: Any]) {
+        for key in ProviderSupport.TuningKey.allKeys {
+            configuration.removeValue(forKey: key)
+        }
+        if let routes = tuning.routeExcludeAddress {
+            configuration[ProviderSupport.TuningKey.routeExcludeAddress] =
+                TunnelNetworkTuning.normalizeRouteExcludes(routes)
+        }
+        if tuning.hasMTU {
+            if let rawMTU = tuning.mtu {
+                if let valid = TunnelNetworkTuning.normalizeMTU(rawMTU) {
+                    configuration[ProviderSupport.TuningKey.mtu] = valid
+                }
+            } else {
+                // Preserve explicit mtu: 0 reset to platform default (9000).
+                configuration[ProviderSupport.TuningKey.mtu] = 0
+            }
+        }
+        if tuning.hasDnsHijack, let entries = tuning.dnsHijack {
+            configuration[ProviderSupport.TuningKey.dnsHijack] =
+                TunnelNetworkTuning.normalizeDnsHijack(entries)
+        }
+    }
+
+    /// Builds `startTunnel(options:)` / `startVPNTunnel(options:)` dictionary
+    /// carrying an optional resource version and any explicit tuning overrides.
+    static func startTunnelOptions(requestedVersion: String?,
+                                   tuning: TunnelTuningOverrides) -> [String: NSObject]? {
+        var options: [String: NSObject] = [:]
+        if let requestedVersion {
+            options[AppGroupLayout.versionKey] = requestedVersion as NSString
+        }
+        if let routes = tuning.routeExcludeAddress {
+            options[ProviderSupport.TuningKey.routeExcludeAddress] =
+                TunnelNetworkTuning.normalizeRouteExcludes(routes) as NSArray
+        }
+        if tuning.hasMTU {
+            if let rawMTU = tuning.mtu {
+                if let valid = TunnelNetworkTuning.normalizeMTU(rawMTU) {
+                    options[ProviderSupport.TuningKey.mtu] = NSNumber(value: valid)
+                }
+            } else {
+                options[ProviderSupport.TuningKey.mtu] = NSNumber(value: 0)
+            }
+        }
+        if tuning.hasDnsHijack, let entries = tuning.dnsHijack {
+            options[ProviderSupport.TuningKey.dnsHijack] =
+                TunnelNetworkTuning.normalizeDnsHijack(entries) as NSArray
+        }
+        return options.isEmpty ? nil : options
+    }
+
+    /// Builds the JSON payload sent via `NETunnelProviderSession.sendProviderMessage`.
+    static func providerMessagePayload(_ command: ProviderCommand,
+                                       tuning: TunnelTuningOverrides = TunnelTuningOverrides()) -> [String: Any] {
+        var payload: [String: Any] = [ProviderMessageKey.command: command.rawValue]
+        if let routes = tuning.routeExcludeAddress {
+            payload[ProviderSupport.TuningKey.routeExcludeAddress] =
+                TunnelNetworkTuning.normalizeRouteExcludes(routes)
+        }
+        if tuning.hasMTU {
+            if let rawMTU = tuning.mtu {
+                if let valid = TunnelNetworkTuning.normalizeMTU(rawMTU) {
+                    payload[ProviderSupport.TuningKey.mtu] = valid
+                }
+            } else {
+                payload[ProviderSupport.TuningKey.mtu] = 0
+            }
+        }
+        if tuning.hasDnsHijack, let entries = tuning.dnsHijack {
+            payload[ProviderSupport.TuningKey.dnsHijack] =
+                TunnelNetworkTuning.normalizeDnsHijack(entries)
+        }
+        return payload
+    }
+
     /// Creates/updates the stored resources and starts the selected extension.
     /// `requestedVersion` names the App Group version prepared by
     /// ResourcesInstaller; the extension validates it again.
-    func connect(engine: Engine, requestedVersion: String) async throws {
+    func connect(engine: Engine,
+                 requestedVersion: String,
+                 tuning: TunnelTuningOverrides = TunnelTuningOverrides()) async throws {
         let manager = try await manager(for: engine)
         guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else {
             throw BillowVPNError.make(.configurationMissing, "protocol lost")
@@ -148,6 +228,7 @@ final class BillowVPNManager {
         config[AppGroupLayout.groupKey] = groupId
         config[AppGroupLayout.versionKey] = requestedVersion
         config[AppGroupLayout.extensionKey] = engine.bundleId
+        Self.applyTuning(tuning, to: &config)
         proto.providerConfiguration = config
         // A manager saved before the Kill Switch changed must follow it on the
         // next start; the flags only take effect when a tunnel starts.
@@ -165,9 +246,13 @@ final class BillowVPNManager {
         }
         // Only a host-initiated start pins a specific candidate. System
         // starts use the last active resources, even if preferences are older.
-        try session.startTunnel(options: [AppGroupLayout.versionKey: requestedVersion as NSString])
+        try session.startTunnel(options: Self.startTunnelOptions(requestedVersion: requestedVersion, tuning: tuning))
         #else
-        try connection.startVPNTunnel()
+        if let options = Self.startTunnelOptions(requestedVersion: nil, tuning: tuning) {
+            try connection.startVPNTunnel(options: options)
+        } else {
+            try connection.startVPNTunnel()
+        }
         #endif
         do {
             let deadline = DispatchTime.now() + 30
@@ -531,12 +616,12 @@ final class BillowVPNManager {
         return live
     }
 
-    func reload(engine: Engine) async throws {
+    func reload(engine: Engine, tuning: TunnelTuningOverrides = TunnelTuningOverrides()) async throws {
         guard let manager = try await existingManager(for: engine), manager.connection.status == .connected,
               let session = manager.connection as? NETunnelProviderSession else {
             throw BillowVPNError.make(.configurationMissing, "no session for \(engine.bundleId)")
         }
-        try ProviderCommandReply.check(try await send(.reload, to: session))
+        try ProviderCommandReply.check(try await send(.reload, tuning: tuning, to: session))
     }
 
     private func stop(_ connection: NEVPNConnection) async throws {
@@ -616,8 +701,12 @@ final class BillowVPNManager {
 
     // MARK: - Sessions
 
-    private func send(_ command: ProviderCommand, to session: NETunnelProviderSession) async throws -> Data? {
-        let message = try JSONSerialization.data(withJSONObject: [ProviderMessageKey.command: command.rawValue])
+    private func send(_ command: ProviderCommand,
+                      tuning: TunnelTuningOverrides = TunnelTuningOverrides(),
+                      to session: NETunnelProviderSession) async throws -> Data? {
+        let message = try JSONSerialization.data(
+            withJSONObject: Self.providerMessagePayload(command, tuning: tuning)
+        )
         let timeout: DispatchTimeInterval = command == .status ? .seconds(5) : .seconds(30)
         return try await Self.awaitResponse("Provider \(command.rawValue)", timeout: timeout) { reply in
             do {
