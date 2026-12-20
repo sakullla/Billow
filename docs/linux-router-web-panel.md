@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install
 
 ```bash
 sudo BILLOW_WEB_SECRET="your-strong-password" \
-  sh deploy/install-linux.sh --tarball ./billow-server_0.1.84_linux_x86_64.tar.gz
+  sh deploy/install-linux.sh --tarball ./billow-server_0.1.85_linux_x86_64.tar.gz
 ```
 
 常用服务管理命令（systemd）：
@@ -155,6 +155,14 @@ cargo build --release --manifest-path native-kernel/Cargo.toml --target x86_64-u
 ```
 
 ---
+
+## 与 Tailscale 共存
+
+1. 在运行 Billow 的主机上连接 Tailscale。Docker 部署时，请先确认容器所在的网络命名空间能访问目标设备。浏览器登录 Tailscale 不会为服务器建立路由。
+2. 在「设置 → 网络与 DNS → Tailscale」中选择「单台设备」，输入对端的 Tailscale IPv4。点击「应用规则」后，Billow 会在运行时给 TUN 增加一条 /32 排除路由。操作不会启用 TUN、修改防火墙或开放管理端口。
+3. 需要访问多台设备时，可选择「整个网段」。这会排除 `100.64.0.0/10` 和 `fd7a:115c:a1e0::/48`，范围包括其他使用共享 IPv4 地址的网络，排除流量可能绕过 Kill Switch。遇到地址冲突时请选择单台设备。详见 [Tailscale 地址说明](https://tailscale.com/docs/concepts/ip-and-dns-addresses)。
+4. 在服务器上运行引导中复制的 `tailscale ping` 命令，再用目标 IP 访问实际服务。若只有域名访问失败，请检查 [MagicDNS](https://tailscale.com/docs/features/magicdns)、系统 DNS 和 DNS 劫持设置。此功能不修改上游 DNS、自定义 PAC 或内核显式代理规则。
+5. 点击「移除共存规则」可撤销。原有路由和订阅继承关系保持不变。要从远端管理面板，仍需单独配置监听地址、访问权限和身份验证。
 
 ## 局域网安全建议
 
