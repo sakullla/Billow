@@ -53,6 +53,8 @@ const SENSITIVE_QUERY_KEYS = new Set([
   'private_key',
   'preshared-key',
   'preshared_key',
+  'pre-shared-key',
+  'pre_shared_key',
   'psk',
   'uuid',
   'pass',
@@ -72,6 +74,8 @@ const SENSITIVE_YAML_KEYS = new Set([
   'private_key',
   'preshared-key',
   'preshared_key',
+  'pre-shared-key',
+  'pre_shared_key',
   'psk',
   'secret',
   'secret-key',
@@ -96,6 +100,24 @@ function safeDecodeQueryKey(raw: string): string {
   } catch {
     return raw
   }
+}
+
+function maskPluginParamValue(rawVal: string): string {
+  const decoded = safeDecodeQueryKey(rawVal)
+  let changed = false
+  const maskedParts = decoded.split(';').map((segment) => {
+    const eqIdx = segment.indexOf('=')
+    if (eqIdx < 0) return segment
+    const subKey = segment.slice(0, eqIdx)
+    const subKeyLower = subKey.trim().toLowerCase()
+    if (SENSITIVE_QUERY_KEYS.has(subKeyLower) || SENSITIVE_YAML_KEYS.has(subKeyLower)) {
+      changed = true
+      return `${subKey}=••••••••`
+    }
+    return segment
+  })
+  if (!changed) return rawVal
+  return encodeURIComponent(maskedParts.join(';'))
 }
 
 function maskShareUri(uri: string): string {
@@ -132,9 +154,13 @@ function maskShareUri(uri: string): string {
         const eqIdx = part.indexOf('=')
         if (eqIdx < 0) return part
         const rawKey = part.slice(0, eqIdx)
+        const rawVal = part.slice(eqIdx + 1)
         const keyLower = safeDecodeQueryKey(rawKey).trim().toLowerCase()
         if (SENSITIVE_QUERY_KEYS.has(keyLower)) {
           return `${rawKey}=••••••••`
+        }
+        if (keyLower === 'plugin' && rawVal) {
+          return `${rawKey}=${maskPluginParamValue(rawVal)}`
         }
         return part
       })
@@ -317,6 +343,12 @@ const displayedUri = computed(() => {
     return maskShareUri(uri)
   }
   return uri
+})
+
+const hasMaskedYaml = computed(() => {
+  const yaml = share.value?.yaml ?? ''
+  if (!yaml || !isDetailMode.value) return false
+  return maskYamlSecrets(yaml, detail.value?.fields ?? []) !== yaml
 })
 
 const displayedYaml = computed(() => {
@@ -570,7 +602,7 @@ async function copyYaml() {
       </div>
 
       <div
-        v-if="detail && (detail.has_sensitive_fields || detail.share_uri || displayedYaml !== (share.yaml ?? ''))"
+        v-if="detail && (detail.has_sensitive_fields || detail.share_uri || hasMaskedYaml)"
         class="banner info small node-share-secret-bar"
         role="status"
         data-testid="node-share-secret-banner"

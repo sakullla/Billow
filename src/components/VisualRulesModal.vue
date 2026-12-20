@@ -335,17 +335,14 @@ function validateRuleInput(
     try {
       new RegExp(val)
     } catch {
-      const msg = `无效的正则表达式：${val}`
-      return { message: tr(msg), field: 'value' }
+      return { message: tr('无效的正则表达式：{0}', { 0: val }), field: 'value' }
     }
   }
   if (candidate.rule_type === 'NETWORK' && !/^(tcp|udp)$/i.test(val)) {
-    const msg = `无效的网络协议：${val}`
-    return { message: tr(msg), field: 'value' }
+    return { message: tr('无效的网络协议：{0}', { 0: val }), field: 'value' }
   }
   if (candidate.rule_type === 'IP-ASN' && !/^\d+$/.test(val)) {
-    const msg = `无效的 ASN 编号：${val}`
-    return { message: tr(msg), field: 'value' }
+    return { message: tr('无效的 ASN 编号：{0}', { 0: val }), field: 'value' }
   }
   if (candidate.rule_type === 'GEOIP' && !/^[A-Za-z0-9_-]{2,64}$/.test(val)) {
     return { message: tr('GEOIP 需为国家/地区代码，例如 CN、US、PRIVATE'), field: 'value' }

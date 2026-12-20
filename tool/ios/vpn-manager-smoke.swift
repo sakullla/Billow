@@ -45,6 +45,46 @@ enum VPNManagerSmoke {
         precondition(!guarded.includeAllNetworks && !guarded.excludeLocalNetworks)
         print("ok: kill switch sets and restores includeAllNetworks/excludeLocalNetworks")
 
+        let tunedProto = NETunnelProviderProtocol()
+        tunedProto.providerConfiguration = [
+            AppGroupLayout.groupKey: "group.app.billow.client",
+            ProviderSupport.TuningKey.mtu: 1400,
+            ProviderSupport.TuningKey.routeExcludeAddress: ["10.0.0.0/8"],
+        ]
+        // Plain reload without tuning arguments must preserve previously persisted tuning keys.
+        precondition(!BillowVPNManager.updateTuning(TunnelTuningOverrides(), on: tunedProto))
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.mtu] as? Int == 1400)
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.routeExcludeAddress] as? [String] == ["10.0.0.0/8"])
+
+        // Reload with new tuning updates providerConfiguration and stays idempotent on repeat.
+        let updatedTuning = TunnelTuningOverrides(
+            routeExcludeAddress: ["192.168.0.0/16"],
+            hasMTU: true,
+            mtu: 1500,
+            hasDnsHijack: true,
+            dnsHijack: ["any:53"]
+        )
+        precondition(BillowVPNManager.updateTuning(updatedTuning, on: tunedProto))
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.mtu] as? Int == 1500)
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.routeExcludeAddress] as? [String] == ["192.168.0.0/16"])
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.dnsHijack] as? [String] == ["any:53"])
+        precondition(tunedProto.providerConfiguration?[AppGroupLayout.groupKey] as? String == "group.app.billow.client")
+        precondition(!BillowVPNManager.updateTuning(updatedTuning, on: tunedProto))
+
+        // Explicit reset (mtu: 0, empty excludes/hijack) persists so OS restarts do not revert.
+        let resetTuning = TunnelTuningOverrides(
+            routeExcludeAddress: [],
+            hasMTU: true,
+            mtu: nil,
+            hasDnsHijack: true,
+            dnsHijack: []
+        )
+        precondition(BillowVPNManager.updateTuning(resetTuning, on: tunedProto))
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.mtu] as? Int == 0)
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.routeExcludeAddress] as? [String] == [])
+        precondition(tunedProto.providerConfiguration?[ProviderSupport.TuningKey.dnsHijack] as? [String] == [])
+        print("ok: reload tuning overrides persist to providerConfiguration without clobbering plain reloads")
+
         #if os(macOS)
         let recovery = NETunnelProviderManager()
         precondition(!BillowVPNManager.updateRecovery(false, on: recovery))

@@ -2476,13 +2476,16 @@ function backupTitle(item: RemoteBackup): string {
         >{{ tr('按项选择恢复') }}</button>
       </div>
 
-      <div v-if="pendingDiffLoading || pendingDiff || restoreMode === 'selective'" class="backup-diff-box" data-testid="backup-restore-diff">
+      <div v-if="pendingDiffLoading || pendingDiff || pendingDiffError || restoreMode === 'selective'" class="backup-diff-box" data-testid="backup-restore-diff">
         <div v-if="pendingDiffLoading" class="muted small backup-loading">
           <span class="spinner xs" aria-hidden="true" />
           <span>{{ tr('正在读取…') }}</span>
         </div>
         <template v-else>
-          <ul class="backup-diff-list">
+          <p v-if="pendingDiffError" class="field-error small" role="alert" data-testid="backup-restore-diff-error">
+            <Icon name="alert" :size="13" /><span>{{ pendingDiffError }}</span>
+          </p>
+          <ul v-if="pendingDiff || restoreMode === 'selective'" class="backup-diff-list">
             <li
               v-for="cat in BACKUP_CATEGORIES"
               :key="cat"

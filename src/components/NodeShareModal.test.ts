@@ -621,4 +621,112 @@ describe('NodeShareModal (R7, R10)', () => {
     await flushPromises()
     expect(find('[data-testid="node-share-uri"]').textContent).toBe(legacyUri)
   })
+
+  it('masks SIP002 plugin= nested passwords, canonical pre-shared-key YAML, and keeps hide toggle on YAML-only secret nodes', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    await store.start()
+
+    const open = ref(false)
+    const nodeName = ref<string | null>(null)
+
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () =>
+          h(NodeShareModal, {
+            open: open.value,
+            nodeName: nodeName.value,
+            onClose: () => {
+              open.value = false
+            },
+          })
+      },
+    })
+
+    const wrapper = mount(Harness, { attachTo: document.body })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await flushPromises()
+
+    // 1. SIP002 ss:// plugin= nested password must be masked
+    const sip002Uri =
+      'ss://YWVzLTEyOC1nY206cGFzcw==@ss.example.com:443/?plugin=shadow-tls%3Bhost%3Dcdn.example.com%3Bpassword%3Dstls-secret-pw%3Bversion%3D3#SS-Plugin'
+    vi.spyOn(backend, 'nodeDetail').mockResolvedValueOnce({
+      name: 'SS-Plugin',
+      protocol: 'ss',
+      source: 'profile',
+      provider: null,
+      server: 'ss.example.com',
+      port: 443,
+      transport: null,
+      tls: null,
+      sni: null,
+      udp: true,
+      dialer_proxy: null,
+      tags: ['UDP'],
+      insecure: [],
+      fields: [{ key: 'plugin-opts.password', value: 'stls-secret-pw', sensitive: true }],
+      share_uri: sip002Uri,
+      share_unsupported_reason: null,
+      has_sensitive_fields: true,
+      stripped_keys: [],
+      raw_yaml: 'name: SS-Plugin\ntype: ss\nplugin: shadow-tls\nplugin-opts:\n  password: stls-secret-pw',
+    })
+
+    nodeName.value = 'SS-Plugin'
+    open.value = true
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="node-share-uri"]')).not.toBeNull()
+    })
+    const maskedUri = find('[data-testid="node-share-uri"]').textContent ?? ''
+    expect(maskedUri).not.toContain('stls-secret-pw')
+    expect(decodeURIComponent(maskedUri)).toContain('password=••••••••')
+    expect(decodeURIComponent(maskedUri)).toContain('host=cdn.example.com')
+
+    // 2. WireGuard canonical pre-shared-key YAML masking + banner stays visible after reveal even when has_sensitive_fields is false
+    open.value = false
+    await flushPromises()
+    vi.spyOn(backend, 'nodeDetail').mockResolvedValueOnce({
+      name: 'WG-Canonical',
+      protocol: 'wireguard',
+      source: 'profile',
+      provider: null,
+      server: '198.51.100.3',
+      port: 51820,
+      transport: null,
+      tls: null,
+      sni: null,
+      udp: true,
+      dialer_proxy: null,
+      tags: ['UDP'],
+      insecure: [],
+      fields: [],
+      share_uri: null,
+      share_unsupported_reason: '当前协议暂不支持分享 URI',
+      has_sensitive_fields: false,
+      stripped_keys: [],
+      raw_yaml: 'name: WG-Canonical\ntype: wireguard\npre-shared-key: WG_CANONICAL_PSK\nport: 51820',
+    })
+
+    nodeName.value = 'WG-Canonical'
+    open.value = true
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="node-share-yaml"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="node-share-yaml"]').textContent).not.toContain('WG_CANONICAL_PSK')
+    expect(find('[data-testid="node-share-yaml"]').textContent).toContain('pre-shared-key: ••••••••')
+    expect(document.querySelector('[data-testid="node-share-secret-banner"]')).not.toBeNull()
+
+    // Clicking Reveal exposes PSK and keeps the banner + Hide toggle mounted
+    find<HTMLButtonElement>('[data-testid="node-share-toggle-secrets"]').click()
+    await flushPromises()
+    expect(find('[data-testid="node-share-yaml"]').textContent).toContain('WG_CANONICAL_PSK')
+    expect(document.querySelector('[data-testid="node-share-secret-banner"]')).not.toBeNull()
+    find<HTMLButtonElement>('[data-testid="node-share-toggle-secrets"]').click()
+    await flushPromises()
+    expect(find('[data-testid="node-share-yaml"]').textContent).not.toContain('WG_CANONICAL_PSK')
+  })
 })

@@ -162,6 +162,28 @@ final class BillowVPNManager {
         }
     }
 
+    /// Persists non-empty tuning overrides onto `proto.providerConfiguration`
+    /// and returns whether any tuning key changed. Empty overrides (e.g. a
+    /// plain reload without tuning arguments) preserve existing preferences.
+    static func updateTuning(_ tuning: TunnelTuningOverrides,
+                             on proto: NETunnelProviderProtocol) -> Bool {
+        guard !tuning.isEmpty else { return false }
+        let previous = proto.providerConfiguration ?? [:]
+        var next = previous
+        applyTuning(tuning, to: &next)
+        var prevSubset: [String: Any] = [:]
+        var nextSubset: [String: Any] = [:]
+        for key in ProviderSupport.TuningKey.allKeys {
+            if let value = previous[key] { prevSubset[key] = value }
+            if let value = next[key] { nextSubset[key] = value }
+        }
+        guard !NSDictionary(dictionary: prevSubset).isEqual(to: nextSubset) else {
+            return false
+        }
+        proto.providerConfiguration = next
+        return true
+    }
+
     /// Builds `startTunnel(options:)` / `startVPNTunnel(options:)` dictionary
     /// carrying an optional resource version and any explicit tuning overrides.
     static func startTunnelOptions(requestedVersion: String?,
@@ -622,6 +644,11 @@ final class BillowVPNManager {
             throw BillowVPNError.make(.configurationMissing, "no session for \(engine.bundleId)")
         }
         try ProviderCommandReply.check(try await send(.reload, tuning: tuning, to: session))
+        if let proto = manager.protocolConfiguration as? NETunnelProviderProtocol,
+           Self.updateTuning(tuning, on: proto) {
+            manager.protocolConfiguration = proto
+            try await manager.saveToPreferences()
+        }
     }
 
     private func stop(_ connection: NEVPNConnection) async throws {

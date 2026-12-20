@@ -120,11 +120,15 @@ function validateCustomUrl(raw: string): string | null {
   if (parsed.protocol !== 'https:') {
     return bi('仅允许使用公开 HTTPS 测速地址', 'Only public HTTPS test URLs are allowed')
   }
-  const host = parsed.hostname.toLowerCase()
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
   if (
     !host ||
     host === 'localhost' ||
     host === '::1' ||
+    host === '::' ||
+    host.startsWith('::ffff:') ||
+    /^fe[89ab][0-9a-f]:/.test(host) ||
+    /^f[cd][0-9a-f]{2}:/.test(host) ||
     /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(host)
   ) {
     return bi('仅允许使用公开 HTTPS 测速地址', 'Only public HTTPS test URLs are allowed')

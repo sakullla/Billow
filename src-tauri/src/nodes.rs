@@ -1616,14 +1616,22 @@ pub fn is_sensitive_node_key(key: &str) -> bool {
             | "auth-str"
             | "auth_str"
             | "obfs-password"
+            | "obfs_password"
             | "private-key"
+            | "private_key"
             | "preshared-key"
+            | "preshared_key"
+            | "pre-shared-key"
+            | "pre_shared_key"
             | "psk"
             | "secret"
             | "secret-key"
+            | "secret_key"
             | "authorization"
             | "short-id"
+            | "short_id"
             | "public-key"
+            | "public_key"
     )
 }
 
@@ -3083,6 +3091,23 @@ proxies:
         let reason = detail.share_unsupported_reason.as_deref().unwrap();
         assert!(reason.contains("wireguard"), "{reason}");
         assert!(detail.raw_yaml.is_some());
+        assert!(is_sensitive_node_key("pre-shared-key"));
+        assert!(is_sensitive_node_key("pre_shared_key"));
+
+        let wg_hyphen_yaml = r#"
+proxies:
+  - name: WG-PSK
+    type: wireguard
+    server: 198.51.100.2
+    port: 51820
+    pre-shared-key: WG_HYPHEN_PSK_SECRET
+"#;
+        let wg_hyphen = resolve_node_detail("WG-PSK", Some(wg_hyphen_yaml), None, None).unwrap();
+        assert!(wg_hyphen.has_sensitive_fields);
+        assert!(wg_hyphen
+            .fields
+            .iter()
+            .any(|f| f.key == "pre-shared-key" && f.sensitive));
     }
 
     #[test]

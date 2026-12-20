@@ -1070,4 +1070,16 @@ describe('BackupSection', () => {
       expect(store.syncStatus.value.phase).toBe('synced')
     })
   })
+
+  it('renders pendingDiffError in the restore confirmation modal when diff preview fails', async () => {
+    const { backend } = await setup()
+    vi.spyOn(backend, 'diffBackupText').mockRejectedValueOnce(new Error('差异预览读取失败'))
+
+    await chooseFile(backupText({ names: ['损坏差异'] }))
+
+    await vi.waitFor(() => {
+      expect(document.querySelector('[data-testid="backup-restore-diff-error"]')).not.toBeNull()
+    })
+    expect(find('[data-testid="backup-restore-diff-error"]').textContent).toContain('差异预览读取失败')
+  })
 })

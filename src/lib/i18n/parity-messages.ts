@@ -123,6 +123,9 @@ const parityMessages: Record<string, string> = {
   '无变更': 'No changes',
   '脚本日志': 'Script logs',
   '阶段出错': 'Stage error',
+  '无效的正则表达式：{0}': 'Invalid regular expression: {0}',
+  '无效的网络协议：{0}': 'Invalid network protocol: {0}',
+  '无效的 ASN 编号：{0}': 'Invalid ASN number: {0}',
 
   // R6: Desktop app split, Apple tunnel tuning, Linux WM guidance
   '启用分应用 / 分进程分流': 'Enable per-app / per-process split routing',

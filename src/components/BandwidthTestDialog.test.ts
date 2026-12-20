@@ -126,6 +126,16 @@ describe('BandwidthTestDialog (R8)', () => {
     expect(document.body.querySelector('[data-testid="bandwidth-url-error"]')?.textContent).toContain('HTTPS')
     expect(testSpy).not.toHaveBeenCalled()
 
+    // IPv6 loopback URL with bracketed hostname is rejected client-side before calling backend
+    input.value = 'https://[::1]/test.bin'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await settle(20)
+    document.body.querySelector<HTMLButtonElement>('[data-testid="bandwidth-start"]')!.click()
+    await settle(20)
+
+    expect(document.body.querySelector('[data-testid="bandwidth-url-error"]')?.textContent).toContain('HTTPS')
+    expect(testSpy).not.toHaveBeenCalled()
+
     // Valid public HTTPS URL succeeds (for node probe, enable node_probe first)
     void store.saveSettings({ node_probe: true })
     await settle(400)
