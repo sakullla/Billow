@@ -186,23 +186,28 @@ fn selected_at(home: &Path) -> i32 {
 
 /// Device source addresses are the job of the OS; the tunnel only needs the
 /// configuration and the App Group directory.
-fn tunnel_options(home: &Path) -> TunnelOptions {
-    // The extension may tune the MTU through the environment (the iOS
-    // provider cannot pass a providerConfiguration key into libapp.a without
-    // another ABI entry, so this is the smallest honest knob).
+fn tunnel_options_with(
+    home: &Path,
+    yaml: Option<&str>,
+    env_mtu: Option<&str>,
+    env_dns_hijack: Option<&str>,
+) -> TunnelOptions {
+    // The extension may tune MTU / dns_hijack through the environment or
+    // through `tun:` in the shared `config.yaml` (before staging removes
+    // `tun.enable: true`), without changing the C ABI.
     let mut options = TunnelOptions {
         cache_dir: container_of(home).map(|container| container.join("cache").join("rust")),
         tcp_buffer_limit: if cfg!(target_os = "ios") { Some(32 * 1024) } else { None },
         ..TunnelOptions::default()
     };
-    if let Ok(value) = std::env::var("BILLOW_TUNNEL_MTU") {
-        if let Ok(mtu) = value.parse::<usize>() {
-            if (576..=9000).contains(&mtu) {
-                options.mtu = mtu;
-            }
-        }
-    }
+    options.apply_config_and_env(yaml, env_mtu, env_dns_hijack);
     options
+}
+
+fn tunnel_options(home: &Path, yaml: Option<&str>) -> TunnelOptions {
+    let env_mtu = std::env::var("BILLOW_TUNNEL_MTU").ok();
+    let env_dns_hijack = std::env::var("BILLOW_TUNNEL_DNS_HIJACK").ok();
+    tunnel_options_with(home, yaml, env_mtu.as_deref(), env_dns_hijack.as_deref())
 }
 
 fn stage_apple_config(home: &Path, yaml: &str) -> Result<Staged, String> {
@@ -318,6 +323,7 @@ unsafe fn start_with_sink(
             return 1;
         }
     };
+    let mut options = tunnel_options(&home, Some(&yaml));
     let staged = match stage_apple_config(&home, &yaml) {
         Ok(staged) => staged,
         Err(message) => {
@@ -326,7 +332,6 @@ unsafe fn start_with_sink(
         }
     };
     drop(yaml);
-    let mut options = tunnel_options(&home);
     options.geodata_dir = match runtime_geodata(&home) {
         Ok(path) => Some(path),
         Err(message) => {
@@ -545,9 +550,11 @@ pub unsafe extern "C" fn billow_ios_vpn_reload(error: *mut *mut c_char) -> i32 {
     // The host may have switched versions or edited the shared config while
     // this session stayed alive: restage `config.yaml` before re-reading the
     // Rust-specific file the tunnel actually runs.
+    let mut reloaded_options = None;
     if let Some(home) = home {
         match std::fs::read_to_string(home.join("config.yaml")) {
             Ok(yaml) => {
+                reloaded_options = Some(tunnel_options(&home, Some(&yaml)));
                 if let Err(message) = stage_apple_config(&home, &yaml) {
                     set_error(error, &format!("billow_ios_vpn_reload: {message}"));
                     return 1;
@@ -567,6 +574,9 @@ pub unsafe extern "C" fn billow_ios_vpn_reload(error: *mut *mut c_char) -> i32 {
     }
     match tunnel.reload() {
         Ok(warnings) => {
+            if let Some(options) = reloaded_options {
+                tunnel.update_tuning(options.mtu, options.dns_hijack);
+            }
             for warning in &warnings {
                 tracing::warn!(warning, "reload warning");
             }
@@ -913,7 +923,7 @@ mod tests {
             let staged = stage_apple_config(&home, &format!("{yaml}{profile}")).unwrap();
             let value: serde_yaml::Value = serde_yaml::from_str(&staged.yaml).unwrap();
             assert_eq!(value["profile"]["store-fake-ip"].as_bool(), Some(expected));
-            assert_eq!(tunnel_options(&home).cache_dir, Some(root.join("cache/rust")));
+            assert_eq!(tunnel_options(&home, None).cache_dir, Some(root.join("cache/rust")));
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1076,5 +1086,69 @@ mod tests {
         let error = stage_apple_config(&home, "- just\n- a\n- list\n").unwrap_err();
         assert!(error.contains("top level must be a mapping"), "{error}");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn apple_tunnel_options_read_custom_mtu_and_dns_hijack_from_config_and_env() {
+        use std::net::SocketAddr;
+
+        let root = stage_dir("apple-tuning");
+        let home = root.join("versions").join("v1");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Default behavior when neither config nor env specifies overrides.
+        let defaults = tunnel_options_with(&home, Some("mixed-port: 0\nrules:\n  - MATCH,DIRECT\n"), None, None);
+        assert_eq!(defaults.mtu, crate::tunnel::DEFAULT_MTU);
+        assert_eq!(defaults.dns_hijack, vec![SocketAddr::from(([0, 0, 0, 0], 53))]);
+
+        // Config YAML overrides defaults even when tun.enable is true (stripped during staging).
+        let yaml = "mixed-port: 0\ntun:\n  enable: true\n  mtu: 1440\n  dns-hijack:\n    - 198.18.0.1:53\n    - tcp://198.18.0.1:53\n    - udp://1.1.1.1:53\nrules:\n  - MATCH,DIRECT\n";
+        let from_config = tunnel_options_with(&home, Some(yaml), None, None);
+        assert_eq!(from_config.mtu, 1440);
+        assert_eq!(
+            from_config.dns_hijack,
+            vec![
+                SocketAddr::from(([198, 18, 0, 1], 53)),
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+            ]
+        );
+        // Staging removes tun.enable: true while the extracted TunnelOptions keep custom tuning.
+        let staged = stage_apple_config(&home, yaml).unwrap();
+        let tunnel = Tunnel::start_at(&staged.yaml, staged.path, home.clone(), from_config, None).unwrap();
+        assert_eq!(tunnel.current_mtu(), 1440);
+        assert_eq!(
+            tunnel.current_dns_hijack(),
+            vec![
+                SocketAddr::from(([198, 18, 0, 1], 53)),
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+            ]
+        );
+
+        // Reload with updated config applies new tuning.
+        let next_yaml = "mixed-port: 0\ntun:\n  enable: false\n  mtu: 9000\n  dns-hijack:\n    - any:53\nrules:\n  - MATCH,DIRECT\n";
+        let next_opts = tunnel_options_with(&home, Some(next_yaml), None, None);
+        let _ = stage_apple_config(&home, next_yaml).unwrap();
+        tunnel.reload().unwrap();
+        tunnel.update_tuning(next_opts.mtu, next_opts.dns_hijack);
+        assert_eq!(tunnel.current_mtu(), 9000);
+        assert_eq!(tunnel.current_dns_hijack(), vec![SocketAddr::from(([0, 0, 0, 0], 53))]);
+        tunnel.stop();
+
+        // Environment overrides config; invalid env values fall back to config/defaults.
+        let env_opts = tunnel_options_with(&home, Some(yaml), Some("576"), Some("none"));
+        assert_eq!(env_opts.mtu, 576);
+        assert!(env_opts.dns_hijack.is_empty());
+
+        let fallback_opts = tunnel_options_with(&home, Some(yaml), Some("500"), Some("not-a-socket"));
+        assert_eq!(fallback_opts.mtu, 1440);
+        assert_eq!(
+            fallback_opts.dns_hijack,
+            vec![
+                SocketAddr::from(([198, 18, 0, 1], 53)),
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

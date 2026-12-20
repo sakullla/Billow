@@ -8,7 +8,9 @@
 
 use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{
     Action, Config, ConfigError, InType, Matcher, NetworkKind, PortKind, PortRange, ProcessKind,
@@ -341,10 +343,25 @@ impl CompiledRuleSet {
     }
 }
 
+/// Lock-free hit counters paired 1:1 with top-level compiled rules (16 bytes/rule).
+#[derive(Debug, Default)]
+struct RuleHitStat {
+    hits: AtomicU64,
+    last_hit_ms: AtomicU64,
+}
+
+/// Point-in-time snapshot of one top-level rule's hit statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuleHitSnapshot {
+    pub hit_count: u64,
+    pub last_hit_ms: u64,
+}
+
 /// Compiled top-level rules plus the provider registry and sub-rule lists.
 #[derive(Debug)]
 pub struct RuleSet {
     rules: Vec<CompiledRule>,
+    hit_stats: Vec<RuleHitStat>,
     domains: Option<DomainRuleIndex>,
     sub_rules: BTreeMap<String, Vec<CompiledRule>>,
     pub providers: Arc<RuleProviders>,
@@ -442,9 +459,11 @@ impl RuleSet {
         for rule in source {
             rules.push(compile_rule(rule, geodata, &slots)?);
         }
+        let hit_stats = (0..rules.len()).map(|_| RuleHitStat::default()).collect();
         Ok(Arc::new(RuleSet {
             domains: DomainRuleIndex::build(&rules),
             rules,
+            hit_stats,
             sub_rules,
             providers,
             sniffer_filters,
@@ -490,6 +509,36 @@ impl RuleSet {
 
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Record one live hit for the top-level rule at `index`. Out-of-bounds
+    /// indices (including `usize::MAX` fallthrough) are ignored.
+    pub fn record_hit(&self, index: usize) {
+        let Some(stat) = self.hit_stats.get(index) else {
+            return;
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+        stat.last_hit_ms.store(now_ms, Ordering::Relaxed);
+        stat.hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Read the current lock-free hit count and last hit timestamp (epoch ms)
+    /// for the top-level rule at `index`.
+    pub fn hit_stat(&self, index: usize) -> RuleHitSnapshot {
+        let Some(stat) = self.hit_stats.get(index) else {
+            return RuleHitSnapshot::default();
+        };
+        let hit_count = stat.hits.load(Ordering::Relaxed);
+        if hit_count == 0 {
+            return RuleHitSnapshot::default();
+        }
+        let last_hit_ms = stat.last_hit_ms.load(Ordering::Relaxed);
+        RuleHitSnapshot {
+            hit_count,
+            last_hit_ms,
+        }
     }
 
     pub fn provider_count(&self) -> usize {
@@ -1179,5 +1228,86 @@ impl RuleProviderSlot {
         snapshot.generation = generation;
         *state = Arc::new(snapshot);
         generation
+    }
+}
+
+#[cfg(test)]
+mod hit_stat_tests {
+    use super::*;
+    use crate::config::load_config;
+
+    fn compile_sample(yaml: &str) -> Arc<RuleSet> {
+        let loaded = load_config(yaml, "hit-stat-test.yaml").unwrap();
+        let dir = std::env::temp_dir();
+        let tls = Arc::new(crate::outbound::tls::ClientTls::new(&[]));
+        let prepared = crate::provider::prepare(&loaded.config, &dir, &tls).unwrap();
+        let providers = crate::provider::finish(
+            &loaded.config,
+            prepared,
+            Arc::new(crate::geodata::Geodata::default()),
+            &dir,
+            tls,
+        )
+        .unwrap();
+        RuleSet::compile(&loaded.config, providers).unwrap()
+    }
+
+    #[test]
+    fn hit_stat_layout_is_compact_and_zero_initialized() {
+        assert_eq!(std::mem::size_of::<RuleHitStat>(), 16);
+        let rules = compile_sample(
+            "rules:\n  - DOMAIN,a.example,DIRECT\n  - DOMAIN,b.example,REJECT\n  - MATCH,DIRECT\n",
+        );
+        assert_eq!(rules.rule_count(), 3);
+        for index in 0..rules.rule_count() {
+            assert_eq!(rules.hit_stat(index), RuleHitSnapshot::default());
+        }
+        // Out-of-bounds and fallthrough sentinel must not panic or mutate valid rules.
+        rules.record_hit(usize::MAX);
+        rules.record_hit(99);
+        assert_eq!(rules.hit_stat(usize::MAX), RuleHitSnapshot::default());
+        assert_eq!(rules.hit_stat(0), RuleHitSnapshot::default());
+    }
+
+    #[test]
+    fn preview_evaluation_does_not_increment_hit_stats() {
+        let rules = compile_sample(
+            "rules:\n  - DOMAIN,a.example,DIRECT\n  - MATCH,DIRECT\n",
+        );
+        let target = Target::new("a.example", None);
+        let found = rules.evaluate(&target);
+        assert_eq!(found.index, 0);
+        let step = rules.evaluate_step(&target, MatchInput::default(), 0);
+        assert!(matches!(step, MatchStep::Matched(m) if m.index == 0));
+        assert_eq!(rules.hit_stat(0), RuleHitSnapshot::default());
+        assert_eq!(rules.hit_stat(1), RuleHitSnapshot::default());
+    }
+
+    #[test]
+    fn concurrent_record_hit_is_exact_and_sets_timestamp() {
+        let rules = compile_sample(
+            "rules:\n  - DOMAIN,a.example,DIRECT\n  - DOMAIN,b.example,REJECT\n",
+        );
+        let threads = 8usize;
+        let per_thread = 2_000u64;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let rules = Arc::clone(&rules);
+                scope.spawn(move || {
+                    for i in 0..per_thread {
+                        rules.record_hit(0);
+                        if (i as usize + t) % 2 == 0 {
+                            rules.record_hit(1);
+                        }
+                    }
+                });
+            }
+        });
+        let first = rules.hit_stat(0);
+        let second = rules.hit_stat(1);
+        assert_eq!(first.hit_count, threads as u64 * per_thread);
+        assert!(first.last_hit_ms > 0);
+        assert_eq!(second.hit_count, threads as u64 * per_thread / 2);
+        assert!(second.last_hit_ms > 0);
     }
 }

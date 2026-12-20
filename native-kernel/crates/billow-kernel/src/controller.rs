@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast;
 
-use crate::config::{Action, ControllerConfig, NetworkKind, ProviderVehicle};
+use crate::config::{Action, ControllerConfig, Matcher, NetworkKind, ProviderVehicle};
 use crate::engine::{
     rule_payload_text, rule_type_name, ControlCore, Kernel, OpenConnection, RuntimeSnapshot, VERSION,
 };
@@ -1232,17 +1232,7 @@ impl Route {
             Route::StorageDelete(key) => update_storage(state, key, None).await,
             Route::Rules => {
                 let runtime = core.runtime.snapshot();
-                let mut rules = Vec::new();
-                for (index, rule) in runtime.config.rules.iter().enumerate() {
-                    rules.push(json!({
-                        "index": index,
-                        "type": rule_type_name(&rule.matcher),
-                        "payload": rule_payload_text(&rule.matcher),
-                        "proxy": runtime.config.action_name(rule.action),
-                        "size": -1,
-                    }));
-                }
-                Response::json(200, "OK", json!({ "rules": rules }))
+                Response::json(200, "OK", rules_response(&runtime))
             }
             Route::Connections if request.query("summary") == Some("true") => {
                 Response::json(200, "OK", json!({
@@ -2371,6 +2361,37 @@ fn provider_node(
         .cloned()
 }
 
+fn rules_response(runtime: &RuntimeSnapshot) -> Value {
+    let mut rules = Vec::with_capacity(runtime.config.rules.len());
+    for (index, rule) in runtime.config.rules.iter().enumerate() {
+        let size: i64 = match &rule.matcher {
+            Matcher::RuleSet { name, .. } => runtime
+                .providers
+                .rule_provider(name)
+                .map_or(-1, |slot| i64::try_from(slot.snapshot().compiled.count).unwrap_or(i64::MAX)),
+            _ => -1,
+        };
+        let stat = runtime.rules.hit_stat(index);
+        let last_hit = if stat.hit_count == 0 || stat.last_hit_ms == 0 {
+            String::new()
+        } else {
+            system_time_rfc3339(UNIX_EPOCH + Duration::from_millis(stat.last_hit_ms))
+        };
+        rules.push(json!({
+            "index": index,
+            "type": rule_type_name(&rule.matcher),
+            "payload": rule_payload_text(&rule.matcher),
+            "proxy": runtime.config.action_name(rule.action),
+            "size": size,
+            "extra": {
+                "hitCount": stat.hit_count,
+                "lastHit": last_hit,
+            },
+        }));
+    }
+    json!({ "rules": rules })
+}
+
 // ---------------------------------------------------------------------------
 // /providers/rules
 // ---------------------------------------------------------------------------
@@ -3359,5 +3380,77 @@ pub(crate) fn rss_bytes() -> u64 {
     #[cfg(not(any(unix, windows)))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod rules_api_tests {
+    use super::*;
+    use crate::engine::{rule_dial_plan, Limits};
+
+    #[tokio::test]
+    async fn rules_endpoint_reports_rule_set_size_hit_counts_and_reload_reset() {
+        let yaml = r#"
+mixed-port: 0
+rule-providers:
+  inline-domains:
+    type: inline
+    behavior: domain
+    payload:
+      - one.example
+      - two.example
+      - three.example
+rules:
+  - RULE-SET,inline-domains,DIRECT
+  - DOMAIN,direct.example,DIRECT
+  - MATCH,DIRECT
+"#;
+        let (mut kernel, _) = Kernel::start_from_yaml(yaml, None, Limits::default()).unwrap();
+        let core = kernel.control();
+
+        // Initial snapshot: RuleSet has real entry count 3, others -1; hits 0, lastHit empty.
+        let initial = rules_response(&core.runtime.snapshot());
+        let rows = initial["rules"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["type"], "RuleSet");
+        assert_eq!(rows[0]["size"], 3);
+        assert_eq!(rows[0]["extra"]["hitCount"], 0);
+        assert_eq!(rows[0]["extra"]["lastHit"], "");
+        assert_eq!(rows[1]["type"], "Domain");
+        assert_eq!(rows[1]["size"], -1);
+        assert_eq!(rows[1]["extra"]["hitCount"], 0);
+        assert_eq!(rows[1]["extra"]["lastHit"], "");
+        assert_eq!(rows[2]["size"], -1);
+
+        // Live evaluations through rule_dial_plan increment the winning rule's extra fields.
+        let session = core.test_session();
+        let mut t1 = Target::new("two.example", None);
+        let _ = rule_dial_plan(&session, &mut t1, None).await;
+        let mut t2 = Target::new("direct.example", None);
+        let _ = rule_dial_plan(&session, &mut t2, None).await;
+        let mut t3 = Target::new("direct.example", None);
+        let _ = rule_dial_plan(&session, &mut t3, None).await;
+
+        let after_hits = rules_response(&core.runtime.snapshot());
+        let rows = after_hits["rules"].as_array().unwrap();
+        assert_eq!(rows[0]["extra"]["hitCount"], 1);
+        let last0 = rows[0]["extra"]["lastHit"].as_str().unwrap();
+        assert!(last0.ends_with('Z') && last0.contains('T'), "expected RFC3339, got {last0:?}");
+        assert_eq!(rows[1]["extra"]["hitCount"], 2);
+        let last1 = rows[1]["extra"]["lastHit"].as_str().unwrap();
+        assert!(last1.ends_with('Z') && last1.contains('T'), "expected RFC3339, got {last1:?}");
+        assert_eq!(rows[2]["extra"]["hitCount"], 0);
+        assert_eq!(rows[2]["extra"]["lastHit"], "");
+
+        // Reloading resets all hit counters and timestamps on the new RuntimeSnapshot.
+        let loaded = crate::config::load_profile_config(yaml, "<reload>").unwrap();
+        core.reload_loaded(loaded).unwrap();
+        let after_reload = rules_response(&core.runtime.snapshot());
+        for row in after_reload["rules"].as_array().unwrap() {
+            assert_eq!(row["extra"]["hitCount"], 0);
+            assert_eq!(row["extra"]["lastHit"], "");
+        }
+
+        let _ = kernel.stop();
     }
 }

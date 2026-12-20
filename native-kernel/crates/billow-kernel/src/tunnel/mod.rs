@@ -62,6 +62,10 @@ use crate::tunnel::udp::{direct_reader, AssocCommand, UdpFlowKey, UdpReply};
 /// stack, but this stack advertises a conservative Ethernet-sized MSS so the
 /// kernel never builds a segment larger than a normal network path.
 pub const DEFAULT_MTU: usize = 1500;
+/// Minimum accepted custom tunnel MTU (RFC 791 IPv4 minimum reassembly size).
+pub const MIN_TUNNEL_MTU: usize = 576;
+/// Maximum accepted custom tunnel MTU (jumbo/Apple Packet Tunnel cap).
+pub const MAX_TUNNEL_MTU: usize = 9000;
 /// Fixed hop limit of emitted packets (nothing routes them further).
 const HOP_LIMIT: u8 = 64;
 /// Upper bound for the explicit `Tunnel::stop` teardown wait.
@@ -153,12 +157,176 @@ impl Default for TunnelOptions {
 
 impl TunnelOptions {
     /// Pinned `ShouldHijackDns`: exact target match, or an unspecified entry
-    /// matching any target on port 53.
+    /// matching any target on its configured port (typically port 53).
     pub fn should_hijack_dns(&self, target: SocketAddr) -> bool {
-        self.dns_hijack
-            .iter()
-            .any(|entry| *entry == target || (entry.ip().is_unspecified() && target.port() == 53))
+        should_hijack_dns_in(&self.dns_hijack, target)
     }
+
+    /// Apply optional `tun.mtu` (576..=9000) and `tun.dns-hijack` overrides
+    /// from raw YAML / `#billow-json` config text, followed by environment
+    /// overrides (`BILLOW_TUNNEL_MTU`, `BILLOW_TUNNEL_DNS_HIJACK`). Unset or
+    /// invalid values keep existing defaults intact.
+    pub fn apply_config_and_env(
+        &mut self,
+        yaml: Option<&str>,
+        env_mtu: Option<&str>,
+        env_dns_hijack: Option<&str>,
+    ) {
+        if let Some(yaml) = yaml {
+            let (mtu, dns_hijack) = parse_tun_overrides_from_yaml(yaml);
+            if let Some(mtu) = mtu {
+                self.mtu = mtu;
+            }
+            if let Some(dns_hijack) = dns_hijack {
+                self.dns_hijack = dns_hijack;
+            }
+        }
+        if let Some(mtu) = env_mtu.and_then(parse_tunnel_mtu) {
+            self.mtu = mtu;
+        }
+        if let Some(dns_hijack) = env_dns_hijack.and_then(parse_dns_hijack_env) {
+            self.dns_hijack = dns_hijack;
+        }
+    }
+}
+
+pub(crate) fn should_hijack_dns_in(entries: &[SocketAddr], target: SocketAddr) -> bool {
+    entries
+        .iter()
+        .any(|entry| *entry == target || (entry.ip().is_unspecified() && target.port() == entry.port()))
+}
+
+/// Parse a custom tunnel MTU value within `576..=9000`.
+pub fn parse_tunnel_mtu(raw: &str) -> Option<usize> {
+    let mtu = raw.trim().parse::<usize>().ok()?;
+    (MIN_TUNNEL_MTU..=MAX_TUNNEL_MTU).contains(&mtu).then_some(mtu)
+}
+
+/// Parse one Mihomo/Clash `dns-hijack` entry (`any:53`, `udp://any:53`,
+/// `tcp://198.18.0.1:53`, `8.8.8.8:53`, `[::]:53`).
+pub fn parse_dns_hijack_entry(raw: &str) -> Option<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("udp") || scheme.eq_ignore_ascii_case("tcp") {
+            rest
+        } else {
+            return None;
+        }
+    } else {
+        trimmed
+    };
+    let normalized = if without_scheme.len() >= 4
+        && without_scheme[..4].eq_ignore_ascii_case("any:")
+    {
+        format!("0.0.0.0:{}", &without_scheme[4..])
+    } else if let Some(port) = without_scheme.strip_prefix("*:") {
+        format!("0.0.0.0:{port}")
+    } else {
+        without_scheme.to_string()
+    };
+    let addr: SocketAddr = normalized.parse().ok()?;
+    (addr.port() != 0).then_some(addr)
+}
+
+/// Parse a slice of `dns-hijack` entries into deduplicated socket addresses.
+/// An empty slice returns `Some(Vec::new())` (explicitly disabled); a non-empty
+/// slice with zero valid entries returns `None` so defaults remain intact.
+pub fn parse_dns_hijack_entries<S: AsRef<str>>(entries: &[S]) -> Option<Vec<SocketAddr>> {
+    if entries.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(addr) = parse_dns_hijack_entry(entry.as_ref()) {
+            if !parsed.contains(&addr) {
+                parsed.push(addr);
+            }
+        }
+    }
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+/// Parse `BILLOW_TUNNEL_DNS_HIJACK` environment variable value.
+/// Accepts JSON string arrays, comma/semicolon/newline-separated address lists,
+/// or `"none"` / `"off"` / `"[]"` to explicitly disable hijacking.
+pub fn parse_dns_hijack_env(raw: &str) -> Option<Vec<SocketAddr>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "[]"
+    {
+        return Some(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return parse_dns_hijack_entries(&items);
+        }
+    }
+    let parts: Vec<&str> = trimmed
+        .split(|ch| matches!(ch, ',' | ';' | '\n'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    parse_dns_hijack_entries(&parts)
+}
+
+/// Extract optional `tun.mtu` (`576..=9000`) and `tun.dns-hijack` entries from
+/// a raw YAML or compact `#billow-json` configuration document.
+pub fn parse_tun_overrides_from_yaml(yaml: &str) -> (Option<usize>, Option<Vec<SocketAddr>>) {
+    if !yaml.contains("tun") {
+        return (None, None);
+    }
+    let mapping = match crate::config::packet::PacketDocument::parse(yaml.as_bytes()) {
+        Ok(Some(doc)) => doc.fields,
+        Ok(None) => match crate::config::parse_config_document(yaml.as_bytes()) {
+            Ok(serde_yaml::Value::Mapping(fields)) => fields,
+            _ => return (None, None),
+        },
+        Err(_) => return (None, None),
+    };
+    let Some(tun) = mapping
+        .get(serde_yaml::Value::String("tun".into()))
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return (None, None);
+    };
+    let mtu = tun
+        .get(serde_yaml::Value::String("mtu".into()))
+        .and_then(|value| match value {
+            serde_yaml::Value::Number(number) => number.as_u64().and_then(|n| usize::try_from(n).ok()),
+            serde_yaml::Value::String(text) => parse_tunnel_mtu(text),
+            _ => None,
+        })
+        .filter(|mtu| (MIN_TUNNEL_MTU..=MAX_TUNNEL_MTU).contains(mtu));
+    let dns_hijack = tun
+        .get(serde_yaml::Value::String("dns-hijack".into()))
+        .and_then(|value| match value {
+            serde_yaml::Value::Sequence(items) => {
+                if items.is_empty() {
+                    return Some(Vec::new());
+                }
+                let strings: Vec<String> = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        serde_yaml::Value::String(text) => Some(text.clone()),
+                        serde_yaml::Value::Number(number) => Some(number.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                if strings.is_empty() {
+                    return None;
+                }
+                parse_dns_hijack_entries(&strings)
+            }
+            _ => None,
+        });
+    (mtu, dns_hijack)
 }
 
 /// Maximum number of already-ready packets in one callback.
@@ -349,6 +517,8 @@ pub(crate) struct Inner {
     core: std::sync::Weak<ControlCore>,
     config_path: PathBuf,
     options: TunnelOptions,
+    mtu: AtomicUsize,
+    dns_hijack: RwLock<Vec<SocketAddr>>,
     /// Egress callback. A TUN pump installs the device sink after the engine
     /// has started; polling hosts leave it unset and drain the queue.
     sink: RwLock<Option<Arc<dyn PacketSink>>>,
@@ -374,6 +544,14 @@ impl Inner {
 
     pub(crate) fn udp_idle(&self) -> Duration {
         self.options.udp_idle
+    }
+
+    pub(crate) fn should_hijack_dns(&self, target: SocketAddr) -> bool {
+        let entries = self
+            .dns_hijack
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        should_hijack_dns_in(&entries, target)
     }
 
     fn udp_epoch(&self) -> Option<UdpEpoch> {
@@ -561,12 +739,15 @@ impl Tunnel {
             .build()
             .map_err(|error| format!("tunnel runtime: {error}"))?;
         let mtu = options.mtu;
+        let dns_hijack = options.dns_hijack.clone();
         let datagram_queue = options.datagram_queue;
         let inner = Arc::new(Inner {
             kernel: Mutex::new(kernel),
             core,
             config_path,
             options,
+            mtu: AtomicUsize::new(mtu),
+            dns_hijack: RwLock::new(dns_hijack),
             sink: RwLock::new(sink),
             queue: Mutex::new(VecDeque::new()),
             tcp: Mutex::new(HashMap::new()),
@@ -802,7 +983,7 @@ impl Tunnel {
                 .fetch_add(1, Ordering::Relaxed);
             return Ingest::Dropped("UDP multicast");
         }
-        if self.inner.options.should_hijack_dns(dst) {
+        if self.inner.should_hijack_dns(dst) {
             if let Some(session) = self.inner.session() {
                 if let Some(dns) = session.runtime.dns.clone() {
                     let Ok(slot) = self.inner.dns_slots.clone().try_acquire_owned() else {
@@ -950,6 +1131,33 @@ impl Tunnel {
         self.inner.stats.generation.fetch_add(1, Ordering::Relaxed);
         self.reset_flows();
         Ok(warnings)
+    }
+
+    /// Update the runtime MTU (when within `576..=9000`) and DNS hijack target
+    /// list, e.g. after an Apple Packet Tunnel reload.
+    pub fn update_tuning(&self, mtu: usize, dns_hijack: Vec<SocketAddr>) {
+        if (MIN_TUNNEL_MTU..=MAX_TUNNEL_MTU).contains(&mtu) {
+            self.inner.mtu.store(mtu, Ordering::Relaxed);
+        }
+        *self
+            .inner
+            .dns_hijack
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dns_hijack;
+    }
+
+    /// Currently active tunnel MTU used for advertised TCP MSS.
+    pub fn current_mtu(&self) -> usize {
+        self.inner.mtu.load(Ordering::Relaxed)
+    }
+
+    /// Currently active DNS hijack targets.
+    pub fn current_dns_hijack(&self) -> Vec<SocketAddr> {
+        self.inner
+            .dns_hijack
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Close every flow and association (a reload, or a host request).
@@ -1183,7 +1391,10 @@ impl Inner {
         } else {
             ipstack::IPV6_TCP_OVERHEAD
         };
-        self.options.mtu.saturating_sub(overhead).clamp(536, 65_495) as u16
+        self.mtu
+            .load(Ordering::Relaxed)
+            .saturating_sub(overhead)
+            .clamp(536, 65_495) as u16
     }
 }
 
@@ -1361,7 +1572,7 @@ async fn tcp_flow(
             return;
         }
     };
-    if destination.is_ok() && inner.options.should_hijack_dns(key.dst) {
+    if destination.is_ok() && inner.should_hijack_dns(key.dst) {
         if let Some(dns) = session.runtime.dns.clone() {
             Box::pin(dns_tcp_flow(inner, tcp, rx, dns, idle_limit)).await;
             return;
@@ -2782,3 +2993,130 @@ fn emit_udp_reply(inner: &Inner, path: &udp::ReplyPath, payload: &[u8]) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    #[test]
+    fn parse_tunnel_mtu_respects_bounds() {
+        assert_eq!(parse_tunnel_mtu("576"), Some(576));
+        assert_eq!(parse_tunnel_mtu("1500"), Some(1500));
+        assert_eq!(parse_tunnel_mtu(" 9000 "), Some(9000));
+        assert_eq!(parse_tunnel_mtu("0"), None);
+        assert_eq!(parse_tunnel_mtu("575"), None);
+        assert_eq!(parse_tunnel_mtu("9001"), None);
+        assert_eq!(parse_tunnel_mtu("auto"), None);
+        assert_eq!(parse_tunnel_mtu(""), None);
+    }
+
+    #[test]
+    fn parse_dns_hijack_supports_clash_forms_and_deduplicates() {
+        assert_eq!(parse_dns_hijack_entry("any:53"), Some(SocketAddr::from(([0, 0, 0, 0], 53))));
+        assert_eq!(parse_dns_hijack_entry("udp://any:53"), Some(SocketAddr::from(([0, 0, 0, 0], 53))));
+        assert_eq!(parse_dns_hijack_entry("TCP://198.18.0.1:53"), Some(SocketAddr::from(([198, 18, 0, 1], 53))));
+        assert_eq!(parse_dns_hijack_entry("[::]:53"), Some("[::]:53".parse().unwrap()));
+        assert_eq!(parse_dns_hijack_entry("http://198.18.0.1:53"), None);
+        assert_eq!(parse_dns_hijack_entry("198.18.0.1:0"), None);
+        assert_eq!(parse_dns_hijack_entry("not-an-addr"), None);
+
+        let parsed = parse_dns_hijack_entries(&["any:53", "tcp://any:53", "8.8.8.8:53", "bad"]).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                SocketAddr::from(([0, 0, 0, 0], 53)),
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+            ]
+        );
+        assert_eq!(parse_dns_hijack_entries::<&str>(&[]), Some(Vec::new()));
+        assert_eq!(parse_dns_hijack_entries(&["bad", "also-bad"]), None);
+    }
+
+    #[test]
+    fn parse_dns_hijack_env_handles_csv_json_and_disable_tokens() {
+        assert_eq!(parse_dns_hijack_env(""), None);
+        assert_eq!(parse_dns_hijack_env("   "), None);
+        assert_eq!(parse_dns_hijack_env("none"), Some(Vec::new()));
+        assert_eq!(parse_dns_hijack_env("OFF"), Some(Vec::new()));
+        assert_eq!(parse_dns_hijack_env("[]"), Some(Vec::new()));
+        assert_eq!(
+            parse_dns_hijack_env("198.18.0.1:53, tcp://198.18.0.1:53; [::]:53"),
+            Some(vec![
+                SocketAddr::from(([198, 18, 0, 1], 53)),
+                "[::]:53".parse().unwrap(),
+            ])
+        );
+        assert_eq!(
+            parse_dns_hijack_env(r#"["udp://8.8.8.8:53","1.1.1.1:53"]"#),
+            Some(vec![
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+            ])
+        );
+        assert_eq!(parse_dns_hijack_env("invalid-only"), None);
+    }
+
+    #[test]
+    fn apply_config_and_env_preserves_defaults_and_applies_precedence() {
+        let mut defaults = TunnelOptions::default();
+        defaults.apply_config_and_env(None, None, None);
+        assert_eq!(defaults.mtu, DEFAULT_MTU);
+        assert_eq!(defaults.dns_hijack, vec![SocketAddr::from(([0, 0, 0, 0], 53))]);
+
+        // YAML config overrides defaults (including both standard YAML and compact JSON).
+        let yaml = "tun:\n  enable: true\n  mtu: 1420\n  dns-hijack:\n    - 198.18.0.1:53\n    - tcp://198.18.0.1:53\n";
+        let mut from_yaml = TunnelOptions::default();
+        from_yaml.apply_config_and_env(Some(yaml), None, None);
+        assert_eq!(from_yaml.mtu, 1420);
+        assert_eq!(from_yaml.dns_hijack, vec![SocketAddr::from(([198, 18, 0, 1], 53))]);
+        assert!(from_yaml.should_hijack_dns(SocketAddr::from(([198, 18, 0, 1], 53))));
+        assert!(!from_yaml.should_hijack_dns(SocketAddr::from(([8, 8, 8, 8], 53))));
+
+        let compact = format!(
+            "{}{}\n",
+            crate::config::PACKET_CONFIG_JSON,
+            r#"{"tun":{"enable":false,"mtu":4096,"dns-hijack":[]},"rules":["MATCH,DIRECT"]}"#
+        );
+        let mut from_compact = TunnelOptions::default();
+        from_compact.apply_config_and_env(Some(&compact), None, None);
+        assert_eq!(from_compact.mtu, 4096);
+        assert!(from_compact.dns_hijack.is_empty());
+        assert!(!from_compact.should_hijack_dns(SocketAddr::from(([8, 8, 8, 8], 53))));
+
+        // Valid env overrides config; invalid env leaves config intact.
+        let mut env_override = TunnelOptions::default();
+        env_override.apply_config_and_env(Some(yaml), Some("1280"), Some("8.8.8.8:53"));
+        assert_eq!(env_override.mtu, 1280);
+        assert_eq!(env_override.dns_hijack, vec![SocketAddr::from(([8, 8, 8, 8], 53))]);
+
+        let mut bad_env = TunnelOptions::default();
+        bad_env.apply_config_and_env(Some(yaml), Some("99999"), Some("not-valid"));
+        assert_eq!(bad_env.mtu, 1420);
+        assert_eq!(bad_env.dns_hijack, vec![SocketAddr::from(([198, 18, 0, 1], 53))]);
+    }
+
+    #[test]
+    fn tunnel_update_tuning_updates_runtime_mtu_and_dns_hijack() {
+        let dir = std::env::temp_dir().join(format!("billow-tunnel-tuning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = "mixed-port: 0\nrules:\n  - MATCH,DIRECT\n";
+        let tunnel = Tunnel::start(yaml, dir.clone(), TunnelOptions::default(), None).unwrap();
+        assert_eq!(tunnel.current_mtu(), DEFAULT_MTU);
+        assert!(tunnel.inner.should_hijack_dns(SocketAddr::from(([8, 8, 8, 8], 53))));
+
+        tunnel.update_tuning(1400, vec![SocketAddr::from(([198, 18, 0, 1], 53))]);
+        assert_eq!(tunnel.current_mtu(), 1400);
+        assert_eq!(tunnel.current_dns_hijack(), vec![SocketAddr::from(([198, 18, 0, 1], 53))]);
+        assert!(tunnel.inner.should_hijack_dns(SocketAddr::from(([198, 18, 0, 1], 53))));
+        assert!(!tunnel.inner.should_hijack_dns(SocketAddr::from(([8, 8, 8, 8], 53))));
+
+        // Out-of-range MTU is ignored while dns_hijack still updates.
+        tunnel.update_tuning(100, Vec::new());
+        assert_eq!(tunnel.current_mtu(), 1400);
+        assert!(tunnel.current_dns_hijack().is_empty());
+
+        tunnel.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

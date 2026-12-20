@@ -1022,6 +1022,11 @@ impl ControlCore {
         self.session_for(self.runtime.snapshot())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_session(&self) -> Arc<SessionContext> {
+        self.session_for(self.runtime.snapshot())
+    }
+
     pub(crate) fn tun_enabled(&self) -> bool {
         #[cfg(feature = "desktop-tun")]
         if let Some(tun) = self.desktop_tun.lock().unwrap_or_else(|error| error.into_inner()).as_ref() {
@@ -2766,6 +2771,11 @@ impl RuleDialPolicy<'_> {
         let mut rematched: Vec<Arc<Proxy>> = Vec::new();
         let udp = target.network == Some(NetworkKind::Udp);
         let mut skipped_smart = None;
+        let record_top_level_hit = |found: &RuleMatch, target: &Target| {
+            if target.special_rules.is_none() && found.matched_rule() {
+                self.rules.record_hit(found.index);
+            }
+        };
         loop {
             let find_process = process_available && process_mode == FindProcessMode::Strict && !target.process_checked;
             match self.rules.evaluate_with_process(target, input, start, find_process, Some(groups)) {
@@ -2792,14 +2802,21 @@ impl RuleDialPolicy<'_> {
                         Err(error @ crate::groups::GroupError::SmartUdpDisabled(_)) => {
                             skipped_smart = Some((found, Err(error)));
                         }
-                        result => return (found, result),
+                        result => {
+                            record_top_level_hit(&found, target);
+                            return (found, result);
+                        }
                     }
                 }
                 MatchStep::Fallthrough => {
-                    return skipped_smart.unwrap_or_else(|| (
+                    if let Some((found, result)) = skipped_smart {
+                        record_top_level_hit(&found, target);
+                        return (found, result);
+                    }
+                    return (
                         RuleSet::fallthrough_match(),
                         groups.resolve_dial_plan(Action::Direct, target, true, udp),
-                    ));
+                    );
                 }
                 MatchStep::NeedProcess => lookup_process(target, cached_owner).await,
                 MatchStep::NeedResolve => {
@@ -6342,4 +6359,160 @@ async fn half_closed_relay_tracks_partial_writes_until_the_peer_stalls() {
     assert!(started.elapsed().abs_diff(Duration::from_secs(3)) <= Duration::from_millis(1));
     assert_eq!(bytes.load(Ordering::Relaxed), 2);
     assert_eq!(total.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(test)]
+mod rule_hit_tests {
+    use super::*;
+
+    fn start_test_kernel(yaml: &str) -> Kernel {
+        Kernel::start_from_yaml(yaml, None, Limits::default())
+            .expect("test kernel must start")
+            .0
+    }
+
+    #[tokio::test]
+    async fn rule_dial_policy_counts_only_final_top_level_hits() {
+        let yaml = r#"
+mixed-port: 0
+proxy-groups:
+  - name: PassGrp
+    type: select
+    proxies: [PASS]
+sub-rules:
+  sub:
+    - DOMAIN,sub.example,DIRECT
+rules:
+  - DOMAIN,direct.example,DIRECT
+  - DOMAIN,pass-direct.example,PASS
+  - DOMAIN,pass-group.example,PassGrp
+  - DOMAIN-SUFFIX,example,DIRECT
+"#;
+        let mut kernel = start_test_kernel(yaml);
+        let runtime = kernel.control.runtime.snapshot();
+
+        // Preview calls must never increment hit counts.
+        assert_eq!(kernel.evaluate("direct.example", None).0, Action::Direct);
+        let preview_target = Target::new("pass-group.example", None);
+        assert_eq!(kernel.evaluate_target(&preview_target).0, Action::Direct);
+        for index in 0..4 {
+            assert_eq!(runtime.rules.hit_stat(index).hit_count, 0);
+        }
+
+        async fn eval(
+            runtime: &RuntimeSnapshot,
+            mode: RoutingMode,
+            target: &mut Target,
+        ) -> (RuleMatch, Result<DialPlan, GroupError>) {
+            RuleDialPolicy {
+                process_mode: FindProcessMode::Off,
+                mode,
+                groups: &runtime.groups,
+                rules: &runtime.rules,
+                hosts: &runtime.hosts,
+                dns: runtime.dns.as_ref(),
+            }
+            .evaluate(target, None)
+            .await
+        }
+
+        // Direct and Global forced modes must not increment any rule.
+        let mut forced_direct = Target::new("direct.example", None);
+        let _ = eval(&runtime, RoutingMode::Direct, &mut forced_direct).await;
+        let mut forced_global = Target::new("direct.example", None);
+        let _ = eval(&runtime, RoutingMode::Global, &mut forced_global).await;
+        for index in 0..4 {
+            assert_eq!(runtime.rules.hit_stat(index).hit_count, 0);
+        }
+
+        // Fallthrough (no MATCH rule) must not increment any rule.
+        let mut fallthrough = Target::new("unmatched.invalid", None);
+        let (matched, _) = eval(&runtime, RoutingMode::Rule, &mut fallthrough).await;
+        assert_eq!(matched.index, usize::MAX);
+        for index in 0..4 {
+            assert_eq!(runtime.rules.hit_stat(index).hit_count, 0);
+        }
+
+        // Sub-rules evaluation (`target.special_rules = Some(...)`) must not increment
+        // top-level rule 0 even though the sub-rule matched at sub-index 0.
+        let mut sub_target = Target::new("sub.example", None);
+        sub_target.special_rules = Some("sub".into());
+        let (matched, _) = eval(&runtime, RoutingMode::Rule, &mut sub_target).await;
+        assert_eq!(matched.index, 0);
+        for index in 0..4 {
+            assert_eq!(runtime.rules.hit_stat(index).hit_count, 0);
+        }
+
+        // Direct PASS action skips rule 1 and only increments final winning rule 3.
+        let mut pass_direct = Target::new("pass-direct.example", None);
+        let (matched, _) = eval(&runtime, RoutingMode::Rule, &mut pass_direct).await;
+        assert_eq!(matched.index, 3);
+        assert_eq!(runtime.rules.hit_stat(1).hit_count, 0);
+        assert_eq!(runtime.rules.hit_stat(3).hit_count, 1);
+
+        // Proxy group selecting Protocol::Pass skips rule 2 and only increments rule 3.
+        let mut pass_group = Target::new("pass-group.example", None);
+        let (matched, _) = eval(&runtime, RoutingMode::Rule, &mut pass_group).await;
+        assert_eq!(matched.index, 3);
+        assert_eq!(runtime.rules.hit_stat(2).hit_count, 0);
+        assert_eq!(runtime.rules.hit_stat(3).hit_count, 2);
+
+        // Normal top-level hit increments rule 0 and records a non-zero timestamp.
+        let mut normal = Target::new("direct.example", None);
+        let (matched, _) = eval(&runtime, RoutingMode::Rule, &mut normal).await;
+        assert_eq!(matched.index, 0);
+        let stat0 = runtime.rules.hit_stat(0);
+        assert_eq!(stat0.hit_count, 1);
+        assert!(stat0.last_hit_ms > 0);
+
+        let _ = kernel.stop();
+    }
+
+    #[tokio::test]
+    async fn rule_hit_stats_reset_on_reload_and_scale_concurrently() {
+        let yaml = r#"
+mixed-port: 0
+rules:
+  - DOMAIN,alpha.example,DIRECT
+  - DOMAIN,beta.example,DIRECT
+  - MATCH,DIRECT
+"#;
+        let mut kernel = start_test_kernel(yaml);
+        let session = kernel.control.test_session();
+
+        let mut tasks = Vec::new();
+        for i in 0..40usize {
+            let session = Arc::clone(&session);
+            tasks.push(tokio::spawn(async move {
+                let host = if i % 2 == 0 { "alpha.example" } else { "beta.example" };
+                let mut target = Target::new(host, None);
+                let _ = rule_dial_plan(&session, &mut target, None).await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let before = kernel.control.runtime.snapshot();
+        assert_eq!(before.rules.hit_stat(0).hit_count, 20);
+        assert_eq!(before.rules.hit_stat(1).hit_count, 20);
+        assert_eq!(before.rules.hit_stat(2).hit_count, 0);
+        assert!(before.rules.hit_stat(0).last_hit_ms > 0);
+
+        // Reload swaps RuntimeSnapshot -> new RuleSet starts at zero.
+        let reloaded_yaml = r#"
+mixed-port: 0
+rules:
+  - DOMAIN,beta.example,DIRECT
+  - DOMAIN,alpha.example,DIRECT
+  - MATCH,DIRECT
+"#;
+        let loaded = crate::config::load_profile_config(reloaded_yaml, "<reload>").unwrap();
+        kernel.control.reload_loaded(loaded).unwrap();
+        let after = kernel.control.runtime.snapshot();
+        for index in 0..3 {
+            assert_eq!(after.rules.hit_stat(index), crate::rules::RuleHitSnapshot::default());
+        }
+
+        let _ = kernel.stop();
+    }
 }
