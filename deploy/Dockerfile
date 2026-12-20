@@ -14,7 +14,7 @@ RUN npx vue-tsc --noEmit && npx vite build
 
 # ── Stage 2: Build billow-server (with embedded dist/) + Billow Rust kernel ──
 FROM rust:1.90-alpine AS rust-builder
-RUN apk add --no-cache musl-dev clang-dev pkgconfig
+RUN apk add --no-cache musl-dev linux-headers clang-dev pkgconfig
 WORKDIR /src
 COPY --from=web-builder /src/dist ./dist
 COPY src-tauri/src ./src-tauri/src

@@ -25,6 +25,10 @@ function releaseRequest({ eventName, ref, inputs = {}, version, rustVersion, sha
       if (inputs.source_sha !== sha) throw new Error('Release tag moved before the build')
     }
   } else throw new Error('Unsupported release event')
+  if (String(inputs.web_server_only) === 'true' &&
+      (eventName !== 'workflow_dispatch' || !inputs.source_sha || inputs.platforms !== 'linux')) {
+    throw new Error('Server-only recovery requires a pinned Linux release on main')
+  }
   const names = eventName === 'workflow_dispatch' && inputs.platforms && inputs.platforms !== 'all'
     ? [...new Set(inputs.platforms.split(',').map(value => value.trim()))]
     : targets.map(target => target.platform)

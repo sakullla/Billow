@@ -38,6 +38,17 @@ test('recovery selects only failed platforms without changing the target version
   assert.equal(result.matrix[1].appimageCompression, 'zstd')
 })
 
+test('server-only recovery requires a pinned Linux release on main', () => {
+  const sha = 'b'.repeat(40)
+  const options = { eventName: 'workflow_dispatch', ref: 'refs/heads/main', rustVersion: '0.1.45', sha }
+  const inputs = { tag: 'rust-v0.1.45', platforms: 'linux', source_sha: sha, web_server_only: 'true' }
+  assert.equal(releaseRequest({ ...options, inputs }).tag, inputs.tag)
+  for (const change of [{ platforms: 'all' }, { source_sha: '' }, { source_sha: 'c'.repeat(40) }]) {
+    assert.throws(() => releaseRequest({ ...options, inputs: { ...inputs, ...change } }))
+  }
+  assert.throws(() => releaseRequest({ ...options, ref: 'refs/heads/other', inputs }))
+})
+
 test('iOS capacity recovery switches only the build host and keeps the tagged ARM64 target', () => {
   const sha = 'c'.repeat(40)
   const inputs = { tag: 'rust-v0.1.43', platforms: 'ios', source_sha: sha }

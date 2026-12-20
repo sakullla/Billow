@@ -18,6 +18,10 @@ on:
         description: Platforms to rebuild (all or comma-separated windows,macos,linux,android,ios)
         default: all
         type: string
+      web_server_only:
+        description: Rebuild only the two router archives (requires platforms=linux and source_sha)
+        default: false
+        type: boolean
       appimage_compression:
         description: AppImage compression
         default: zstd
@@ -110,7 +114,7 @@ jobs:
                 throw new Error('Packaging recovery must select only its platform and run from main');
               }
             }
-            if ((recovery.length || inputs?.ios_runner === 'macos-26-intel') && process.env.WORKFLOW_SHA !== process.env.RELEASE_SHA) {
+            if ((recovery.length || inputs?.ios_runner === 'macos-26-intel' || String(inputs?.web_server_only) === 'true') && process.env.WORKFLOW_SHA !== process.env.RELEASE_SHA) {
               await waitForMainCi({ github, repo: context.repo, sha: process.env.WORKFLOW_SHA, log: core.info });
             }
 
@@ -204,7 +208,7 @@ jobs:
 
   build:
     needs: [gate, prepare]
-    if: needs.prepare.outputs.alreadyPublished != 'true'
+    if: needs.prepare.outputs.alreadyPublished != 'true' && !inputs.web_server_only
     permissions:
       contents: write
     strategy:
@@ -438,7 +442,19 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools linux-libc-dev pkg-config
+      - name: Expose the Linux socket UAPI to musl without adding glibc headers
+        if: needs.prepare.outputs.edition == 'rust'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uapi="$RUNNER_TEMP/musl-uapi"
+          mkdir -p "$uapi"
+          ln -s /usr/include/linux /usr/include/asm-generic "/usr/include/$(gcc -print-multiarch)/asm" "$uapi/"
+          musl-gcc -idirafter "$uapi" -fsyntax-only native-kernel/crates/billow-kernel/src/process/linux_sockets.c
+          echo "CFLAGS_${TARGET_TRIPLE//-/_}=-idirafter $uapi" >> "$GITHUB_ENV"
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -498,7 +514,11 @@ jobs:
 
   publish:
     needs: [prepare, build, build-web-server]
-    if: always() && needs.prepare.result == 'success' && (needs.build.result == 'success' || needs.prepare.outputs.alreadyPublished == 'true') && (needs.build-web-server.result == 'success' || needs.build-web-server.result == 'skipped')
+    if: >-
+      always() && needs.prepare.result == 'success' &&
+      ((inputs.web_server_only && needs.build.result == 'skipped' && needs.build-web-server.result == 'success') ||
+       (!inputs.web_server_only && (needs.build.result == 'success' || needs.prepare.outputs.alreadyPublished == 'true') &&
+        (needs.build-web-server.result == 'success' || needs.build-web-server.result == 'skipped')))
     concurrency:
       group: publish-billow-${{ needs.prepare.outputs.edition }}
       cancel-in-progress: false
