@@ -1990,23 +1990,47 @@ pub fn judge_ipv6(exit: &ExitSide, direct: &Ipv6Direct, platform: LeakPlatform) 
 fn is_public_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_documentation()
+                || v4.is_multicast()
+                || octets[0] == 0
+                || octets[0] >= 240
                 // 100.64.0.0/10 carrier-grade NAT and 198.18.0.0/15 (FakeIP / TUN).
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18))
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18))
         }
         std::net::IpAddr::V6(v6) => {
-            let first = v6.segments()[0];
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(&std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            // Deprecated IPv4-compatible (::w.x.y.z) and IPv4-translated (::ffff:0:w.x.y.z).
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] || segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_public_ip(&std::net::IpAddr::V4(v4));
+            }
+            let first = segs[0];
             !(v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (first & 0xfe00) == 0xfc00
                 || (first & 0xffc0) == 0xfe80
-                || first == 0x2001 && v6.segments()[1] == 0x0db8)
+                || (first == 0x2001 && segs[1] == 0x0db8)
+                // 100::/64 discard-only and 64:ff9b::/96, 64:ff9b:1::/48 NAT64 prefixes.
+                || segs[0..4] == [0x0100, 0, 0, 0]
+                || (segs[0] == 0x0064
+                    && segs[1] == 0xff9b
+                    && (segs[2] == 1 || segs[2..6] == [0, 0, 0, 0])))
         }
     }
 }
@@ -3144,9 +3168,27 @@ pub fn bandwidth_source(id: &str) -> Option<&'static BandwidthTestSource> {
         .find(|source| source.id.eq_ignore_ascii_case(id.trim()))
 }
 
+const MAX_BANDWIDTH_REDIRECTS: usize = 5;
+
+fn is_valid_public_tld(tld: &str) -> bool {
+    if tld.len() < 2 {
+        return false;
+    }
+    if tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return true;
+    }
+    tld.starts_with("xn--")
+        && tld.len() > 4
+        && !tld.ends_with('-')
+        && tld[4..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Validate a custom HTTPS URL for bandwidth testing. Rejects non-HTTPS schemes,
-/// embedded credentials, whitespace/control chars, localhost/local domains, and
-/// non-public IP literals (loopback, private, link-local, CGNAT, FakeIP, ULA).
+/// embedded credentials, whitespace/control chars, localhost/local domains,
+/// non-standard numeric/octal/hex IP shorthands, and non-public IP literals
+/// (loopback, private, link-local, CGNAT, FakeIP, ULA, IPv4-mapped IPv6, multicast).
 #[allow(dead_code)]
 pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -3156,8 +3198,11 @@ pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
     if trimmed.len() > 2048 {
         return Err("测速 URL 过长（上限 2048 字符）".to_string());
     }
-    if trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-        return Err("测速 URL 包含空白或控制字符".to_string());
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return Err("测速 URL 包含空白或非法字符".to_string());
     }
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return Err("测速 URL 必须以 https:// 开头".to_string());
@@ -3176,7 +3221,7 @@ pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
         return Err("测速 URL 不能包含认证凭据".to_string());
     }
 
-    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+    let (host, port_str, bracketed_ipv6) = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return Err("测速 URL 的 IPv6 地址格式无效".to_string());
         };
@@ -3187,14 +3232,14 @@ pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
         } else {
             return Err("测速 URL 的端口格式无效".to_string());
         };
-        (ipv6, port)
+        (ipv6, port, true)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         if h.contains(':') {
             return Err("测速 URL 的 IPv6 地址缺少方括号".to_string());
         }
-        (h, Some(p))
+        (h, Some(p), false)
     } else {
-        (authority, None)
+        (authority, None, false)
     };
 
     if let Some(port_text) = port_str {
@@ -3210,11 +3255,23 @@ pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
     if host.is_empty() {
         return Err("测速 URL 缺少主机名".to_string());
     }
+    if bracketed_ipv6 {
+        let ipv6 = host
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "测速 URL 的 IPv6 地址格式无效".to_string())?;
+        if !is_public_ip(&std::net::IpAddr::V6(ipv6)) {
+            return Err("测速 URL 不能指向本地或私网 IP 地址".to_string());
+        }
+        return Ok(format!("https://{rest}"));
+    }
+
     let lower_host = host.to_ascii_lowercase();
     if lower_host == "localhost"
         || lower_host.ends_with(".localhost")
         || lower_host.ends_with(".local")
         || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".localdomain")
+        || lower_host.ends_with(".home.arpa")
     {
         return Err("测速 URL 不能指向本地或内网域名".to_string());
     }
@@ -3223,23 +3280,109 @@ pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
             return Err("测速 URL 不能指向本地或私网 IP 地址".to_string());
         }
     } else {
-        // Basic public hostname check: at least one dot, valid LDH labels.
+        // Basic public hostname check: at least two valid LDH labels and a valid
+        // public TLD (rejects numeric/octal/hex IPv4 shorthands like 127.1, 0177.0.0.1, 0x7f.0.0.1).
         let labels: Vec<&str> = lower_host.split('.').collect();
         if labels.len() < 2
             || labels.iter().any(|label| {
                 label.is_empty()
+                    || label.len() > 63
                     || label.starts_with('-')
                     || label.ends_with('-')
                     || !label
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             })
+            || !labels.last().copied().is_some_and(is_valid_public_tld)
         {
             return Err("测速 URL 主机名格式无效".to_string());
         }
     }
 
     Ok(format!("https://{rest}"))
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = format!("/{}", segments.join("/"));
+    if trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+fn has_url_scheme(value: &str) -> bool {
+    let Some(colon) = value.find(':') else {
+        return false;
+    };
+    let delim = value.find(['/', '?', '#']).unwrap_or(value.len());
+    if colon == 0 || colon >= delim {
+        return false;
+    }
+    let bytes = value[..colon].as_bytes();
+    bytes[0].is_ascii_alphabetic()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return Err("重定向目标为空".to_string());
+    }
+    let base = current_url.split('#').next().unwrap_or(current_url);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err("当前测速 URL 格式无效".to_string());
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("当前测速 URL 缺少主机名".to_string());
+    }
+    let lower_scheme = scheme.to_ascii_lowercase();
+    let origin = format!("{lower_scheme}://{authority}");
+    let after_authority = &rest[authority_end..];
+    let current_path = after_authority.split('?').next().unwrap_or("");
+
+    let candidate = if loc.starts_with("//") {
+        format!("{lower_scheme}:{loc}")
+    } else if has_url_scheme(loc) {
+        loc.to_string()
+    } else if loc.starts_with('/') {
+        format!("{origin}{loc}")
+    } else if loc.starts_with('?') {
+        let base_path = if current_path.is_empty() { "/" } else { current_path };
+        format!("{origin}{base_path}{loc}")
+    } else if loc.starts_with('#') {
+        format!("{base}{loc}")
+    } else {
+        let dir = match current_path.rfind('/') {
+            Some(idx) => &current_path[..=idx],
+            None => "/",
+        };
+        let (rel_path, suffix) = match loc.find(['?', '#']) {
+            Some(idx) => (&loc[..idx], &loc[idx..]),
+            None => (loc, ""),
+        };
+        let normalized = normalize_url_path(&format!("{dir}{rel_path}"));
+        format!("{origin}{normalized}{suffix}")
+    };
+
+    validate_bandwidth_url(&candidate)
 }
 
 /// Resolve the effective download URL from an optional built-in `source_id`
@@ -3392,6 +3535,37 @@ fn calc_bps(bytes: u64, elapsed_ms: u64) -> u64 {
     ((bytes as u128) * 1000 / ms).min(u64::MAX as u128) as u64
 }
 
+fn cancelled_bandwidth_result(
+    config: &BandwidthTestConfig,
+    on_progress: &mut dyn FnMut(&BandwidthTestProgress),
+) -> BandwidthTestResult {
+    let (max_duration, max_bytes) = config.clamped_limits();
+    let final_progress = BandwidthTestProgress {
+        run_id: config.run_id,
+        node: config.node.clone(),
+        url: config.url.clone(),
+        bytes_received: 0,
+        max_bytes,
+        elapsed_ms: 0,
+        max_duration_ms: max_duration.as_millis() as u64,
+        current_bps: 0,
+        avg_bps: 0,
+        peak_bps: 0,
+        done: true,
+        stop_reason: Some(BandwidthStopReason::Cancelled),
+    };
+    on_progress(&final_progress);
+    BandwidthTestResult {
+        url: config.url.clone(),
+        node: config.node.clone(),
+        bytes_received: 0,
+        elapsed_ms: 0,
+        avg_bps: 0,
+        peak_bps: 0,
+        stop_reason: BandwidthStopReason::Cancelled,
+    }
+}
+
 /// Run an on-demand bounded download bandwidth test through `proxy_url`.
 /// Validates `config.url` as a public HTTPS URL before making any network request.
 #[allow(dead_code)]
@@ -3425,19 +3599,25 @@ pub fn run_node_bandwidth_test(
     if checked.node.is_none() {
         checked.node = Some(node.to_string());
     }
-    let lease = pool.acquire(available_slots, cancel)?;
     if cancel.load(Ordering::SeqCst) {
-        return Ok(BandwidthTestResult {
-            url: checked.url,
-            node: checked.node,
-            bytes_received: 0,
-            elapsed_ms: 0,
-            avg_bps: 0,
-            peak_bps: 0,
-            stop_reason: BandwidthStopReason::Cancelled,
-        });
+        return Ok(cancelled_bandwidth_result(&checked, on_progress));
     }
-    crate::nodes::put_selection(endpoint, &lease.slot().group, node)?;
+    let lease = match pool.acquire(available_slots, cancel) {
+        Ok(lease) => lease,
+        Err(err) if err == REASON_CANCELLED => {
+            return Ok(cancelled_bandwidth_result(&checked, on_progress));
+        }
+        Err(err) => return Err(err),
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(cancelled_bandwidth_result(&checked, on_progress));
+    }
+    if let Err(err) = crate::nodes::put_selection(endpoint, &lease.slot().group, node) {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(cancelled_bandwidth_result(&checked, on_progress));
+        }
+        return Err(err);
+    }
     run_bandwidth_test_inner(
         &format!("http://127.0.0.1:{}", lease.slot().port),
         &checked,
@@ -3457,6 +3637,7 @@ fn run_bandwidth_test_inner(
     let progress_interval = config
         .progress_interval
         .clamp(Duration::from_millis(20), Duration::from_secs(1));
+    let progress_interval_ms = progress_interval.as_millis() as u64;
 
     let make_progress = |bytes_received: u64,
                          elapsed_ms: u64,
@@ -3482,55 +3663,62 @@ fn run_bandwidth_test_inner(
     };
 
     if cancel.load(Ordering::SeqCst) {
-        let final_progress = make_progress(0, 0, 0, 0, 0, true, Some(BandwidthStopReason::Cancelled));
-        on_progress(&final_progress);
-        return Ok(BandwidthTestResult {
-            url: config.url.clone(),
-            node: config.node.clone(),
-            bytes_received: 0,
-            elapsed_ms: 0,
-            avg_bps: 0,
-            peak_bps: 0,
-            stop_reason: BandwidthStopReason::Cancelled,
-        });
+        return Ok(cancelled_bandwidth_result(config, on_progress));
     }
 
     let connect_timeout = config.connect_timeout.min(max_duration).max(Duration::from_millis(200));
     let read_timeout = Duration::from_secs(3).min(max_duration).max(Duration::from_millis(200));
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
+        .timeout_write(connect_timeout)
         .timeout_read(read_timeout)
-        .redirects(5)
+        .redirects(0)
         .try_proxy_from_env(false)
         .proxy(ureq::Proxy::new(proxy_url).map_err(|err| err.to_string())?)
         .build();
 
-    let response = match agent
-        .get(&config.url)
-        .set("User-Agent", PROBE_USER_AGENT)
-        .set("Cache-Control", "no-cache")
-        .set("Accept-Encoding", "identity")
-        .call()
-    {
-        Ok(resp) => resp,
-        Err(ureq::Error::Status(status, _)) => return Err(format!("http_{status}")),
-        Err(ureq::Error::Transport(transport)) => {
-            if cancel.load(Ordering::SeqCst) {
-                let final_progress =
-                    make_progress(0, 0, 0, 0, 0, true, Some(BandwidthStopReason::Cancelled));
-                on_progress(&final_progress);
-                return Ok(BandwidthTestResult {
-                    url: config.url.clone(),
-                    node: config.node.clone(),
-                    bytes_received: 0,
-                    elapsed_ms: 0,
-                    avg_bps: 0,
-                    peak_bps: 0,
-                    stop_reason: BandwidthStopReason::Cancelled,
-                });
-            }
-            return Err(transport_message(&transport));
+    let request_started = Instant::now();
+    let mut current_url = config.url.clone();
+    let mut redirect_count = 0usize;
+    let response = loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(cancelled_bandwidth_result(config, on_progress));
         }
+        if redirect_count > 0 && request_started.elapsed() >= max_duration {
+            return Err(REASON_TIMEOUT.to_string());
+        }
+        let resp = match agent
+            .get(&current_url)
+            .set("User-Agent", PROBE_USER_AGENT)
+            .set("Cache-Control", "no-cache")
+            .set("Accept-Encoding", "identity")
+            .call()
+        {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(status, _)) => return Err(format!("http_{status}")),
+            Err(ureq::Error::Transport(transport)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Ok(cancelled_bandwidth_result(config, on_progress));
+                }
+                return Err(transport_message(&transport));
+            }
+        };
+
+        let status = resp.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if redirect_count >= MAX_BANDWIDTH_REDIRECTS {
+                return Err("重定向次数过多".to_string());
+            }
+            let Some(location) = resp.header("location") else {
+                return Err(format!("http_{status}"));
+            };
+            let next_url = resolve_redirect_url(&current_url, location)?;
+            drop(resp);
+            current_url = next_url;
+            redirect_count += 1;
+            continue;
+        }
+        break resp;
     };
 
     let status = response.status();
@@ -3545,30 +3733,25 @@ fn run_bandwidth_test_inner(
     let mut bytes_received = 0u64;
     let mut current_bps = 0u64;
     let mut peak_bps = 0u64;
-    let mut stop_reason = BandwidthStopReason::Completed;
 
     let mut reader = response.into_reader();
     let mut buffer = [0u8; 32 * 1024];
 
-    loop {
+    let stop_reason = loop {
         if cancel.load(Ordering::SeqCst) {
-            stop_reason = BandwidthStopReason::Cancelled;
-            break;
+            break BandwidthStopReason::Cancelled;
         }
         if started.elapsed() >= max_duration {
-            stop_reason = BandwidthStopReason::MaxDuration;
-            break;
+            break BandwidthStopReason::MaxDuration;
         }
         let remaining = max_bytes.saturating_sub(bytes_received);
         if remaining == 0 {
-            stop_reason = BandwidthStopReason::MaxBytes;
-            break;
+            break BandwidthStopReason::MaxBytes;
         }
         let to_read = buffer.len().min(remaining as usize);
         match reader.read(&mut buffer[..to_read]) {
             Ok(0) => {
-                stop_reason = BandwidthStopReason::Completed;
-                break;
+                break BandwidthStopReason::Completed;
             }
             Ok(n) => {
                 let now = Instant::now();
@@ -3577,26 +3760,21 @@ fn run_bandwidth_test_inner(
                 let elapsed_ms = now.duration_since(started).as_millis() as u64;
                 let avg_bps = calc_bps(bytes_received, elapsed_ms);
                 let window_ms = now.duration_since(window_start).as_millis() as u64;
-                if window_ms >= progress_interval.as_millis() as u64 {
+                if window_ms >= progress_interval_ms {
                     current_bps = calc_bps(window_bytes, window_ms);
                     peak_bps = peak_bps.max(current_bps).max(avg_bps);
                     window_start = now;
                     window_bytes = 0;
-                } else {
-                    peak_bps = peak_bps.max(avg_bps);
                 }
 
                 if cancel.load(Ordering::SeqCst) {
-                    stop_reason = BandwidthStopReason::Cancelled;
-                    break;
+                    break BandwidthStopReason::Cancelled;
                 }
                 if bytes_received >= max_bytes {
-                    stop_reason = BandwidthStopReason::MaxBytes;
-                    break;
+                    break BandwidthStopReason::MaxBytes;
                 }
                 if now.duration_since(started) >= max_duration {
-                    stop_reason = BandwidthStopReason::MaxDuration;
-                    break;
+                    break BandwidthStopReason::MaxDuration;
                 }
                 if now.duration_since(last_emit) >= progress_interval {
                     last_emit = now;
@@ -3606,7 +3784,7 @@ fn run_bandwidth_test_inner(
                         elapsed_ms,
                         emit_current,
                         avg_bps,
-                        peak_bps,
+                        peak_bps.max(avg_bps),
                         false,
                         None,
                     );
@@ -3615,12 +3793,10 @@ fn run_bandwidth_test_inner(
             }
             Err(err) => {
                 if cancel.load(Ordering::SeqCst) {
-                    stop_reason = BandwidthStopReason::Cancelled;
-                    break;
+                    break BandwidthStopReason::Cancelled;
                 }
                 if started.elapsed() >= max_duration {
-                    stop_reason = BandwidthStopReason::MaxDuration;
-                    break;
+                    break BandwidthStopReason::MaxDuration;
                 }
                 if matches!(
                     err.kind(),
@@ -3638,26 +3814,26 @@ fn run_bandwidth_test_inner(
                 return Err(err.to_string());
             }
         }
-    }
+    };
 
     // Drop the HTTP reader immediately to close the TCP connection and stop transfer.
     drop(reader);
 
-    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let now = Instant::now();
+    let elapsed_ms = now.duration_since(started).as_millis() as u64;
     let avg_bps = calc_bps(bytes_received, elapsed_ms);
     if window_bytes > 0 {
-        let tail_ms = started.elapsed().as_millis() as u64;
-        let window_ms = Instant::now().duration_since(window_start).as_millis() as u64;
-        let tail_bps = if window_ms >= 20 {
-            calc_bps(window_bytes, window_ms)
-        } else {
-            calc_bps(bytes_received, tail_ms)
-        };
-        current_bps = tail_bps;
+        let window_ms = now.duration_since(window_start).as_millis() as u64;
+        if window_ms >= progress_interval_ms {
+            current_bps = calc_bps(window_bytes, window_ms);
+            peak_bps = peak_bps.max(current_bps);
+        } else if current_bps == 0 {
+            current_bps = avg_bps;
+        }
     } else if current_bps == 0 {
         current_bps = avg_bps;
     }
-    peak_bps = peak_bps.max(avg_bps).max(current_bps);
+    peak_bps = peak_bps.max(avg_bps);
 
     let final_progress = make_progress(
         bytes_received,
@@ -5189,6 +5365,8 @@ mod tests {
             "HTTPS://example.com:8443/path/file.bin",
             "https://1.1.1.1/test.bin",
             "https://[2606:4700:4700::1111]/test.bin",
+            "https://[::ffff:1.1.1.1]/test.bin",
+            "https://speed.xn--fiqs8s/test.bin",
         ] {
             assert!(validate_bandwidth_url(valid).is_ok(), "should accept {valid}");
         }
@@ -5203,12 +5381,35 @@ mod tests {
             "https://localhost/file.bin",
             "https://sub.localhost/file.bin",
             "https://printer.local/file.bin",
+            "https://host.localdomain/file.bin",
+            "https://router.home.arpa/file.bin",
             "https://127.0.0.1/file.bin",
+            "https://127.1/file.bin",
+            "https://127.0.1/file.bin",
+            "https://0177.0.0.1/file.bin",
+            "https://0x7f.0.0.1/file.bin",
+            "https://0x7f.0x0.0x0.0x1/file.bin",
+            "https://127.0.0.0x1/file.bin",
+            "https://0.0.0.1/file.bin",
+            "https://224.0.0.1/file.bin",
+            "https://240.0.0.1/file.bin",
             "https://10.0.0.1/file.bin",
             "https://192.168.1.1/file.bin",
             "https://198.18.0.1/file.bin",
             "https://[::1]/file.bin",
             "https://[fc00::1]/file.bin",
+            "https://[ff02::1]/file.bin",
+            "https://[::ffff:127.0.0.1]/file.bin",
+            "https://[::ffff:7f00:1]/file.bin",
+            "https://[::ffff:169.254.169.254]/file.bin",
+            "https://[::ffff:10.0.0.1]/file.bin",
+            "https://[::ffff:192.168.1.1]/file.bin",
+            "https://[::ffff:198.18.0.1]/file.bin",
+            "https://[::127.0.0.1]/file.bin",
+            "https://[::ffff:0:127.0.0.1]/file.bin",
+            "https://[64:ff9b::127.0.0.1]/file.bin",
+            "https://[example.com]/file.bin",
+            "https://127.0.0.1\\@example.com/file.bin",
             "https://intranet/file.bin",
             "https://example.com:0/file.bin",
             "https://example.com/has space",
@@ -5219,6 +5420,45 @@ mod tests {
             );
         }
 
+        // Redirect Location resolution & safety re-validation.
+        let base = "https://speed.example.com:8443/a/b/file.bin?x=1";
+        assert_eq!(
+            resolve_redirect_url(base, "/cdn/big.bin?k=2").unwrap(),
+            "https://speed.example.com:8443/cdn/big.bin?k=2"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "../c/big.bin").unwrap(),
+            "https://speed.example.com:8443/a/c/big.bin"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "?bytes=1024").unwrap(),
+            "https://speed.example.com:8443/a/b/file.bin?bytes=1024"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "//cdn.example.com/big.bin").unwrap(),
+            "https://cdn.example.com/big.bin"
+        );
+        assert_eq!(
+            resolve_redirect_url(base, "https://cdn.example.com/big.bin").unwrap(),
+            "https://cdn.example.com/big.bin"
+        );
+        for unsafe_loc in [
+            "",
+            "http://127.0.0.1:17690/proxies",
+            "http://cdn.example.com/big.bin",
+            "https://192.168.1.1/big.bin",
+            "//127.0.0.1/big.bin",
+            "https://[::ffff:127.0.0.1]/big.bin",
+            "https://0x7f.0.0.1/big.bin",
+            "https://127.1/big.bin",
+            "https://user:pass@cdn.example.com/big.bin",
+        ] {
+            assert!(
+                resolve_redirect_url(base, unsafe_loc).is_err(),
+                "should reject redirect location {unsafe_loc}"
+            );
+        }
+
         // Public entrypoint rejects invalid URL before touching proxy.
         let cfg = BandwidthTestConfig {
             url: "http://127.0.0.1/secret".into(),
@@ -5226,6 +5466,194 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         assert!(run_bandwidth_test("http://127.0.0.1:1", &cfg, &cancel, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn bandwidth_test_blocks_unsafe_http_redirects_without_following() {
+        for location in [
+            "http://127.0.0.1:17690/proxies",
+            "https://192.168.1.1/internal.bin",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://0x7f.0.0.1/secret",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let req_bg = Arc::clone(&requests);
+            let loc_owned = location.to_string();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let count = req_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = read_request_line(&mut stream);
+                    let response = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc_owned}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                    if count >= 1 {
+                        break;
+                    }
+                }
+            });
+
+            let proxy = format!("http://127.0.0.1:{port}");
+            let cfg = BandwidthTestConfig {
+                url: "http://speed.invalid/start.bin".into(),
+                max_duration: Duration::from_secs(3),
+                max_bytes: 64 * 1024,
+                connect_timeout: Duration::from_secs(2),
+                progress_interval: Duration::from_millis(50),
+                run_id: None,
+                node: None,
+            };
+            let cancel = AtomicBool::new(false);
+            let err = run_bandwidth_test_inner(&proxy, &cfg, &cancel, &mut |_| {}).unwrap_err();
+            assert!(!err.is_empty());
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                1,
+                "unsafe redirect {location} must not trigger a second request"
+            );
+        }
+    }
+
+    #[test]
+    fn bandwidth_test_peak_bps_is_not_inflated_by_initial_header_coupled_burst() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let initial_burst = 16 * 1024usize;
+        let steady_chunk = 4 * 1024usize;
+        let steady_count = 8usize;
+        let steady_delay = Duration::from_millis(50);
+        let total = initial_burst + steady_chunk * steady_count;
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request_line(&mut stream);
+                // Write HTTP headers and the first 16 KiB body bytes together so ureq
+                // pre-buffers body data while reading response headers.
+                let mut head_and_burst = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+                head_and_burst.extend(std::iter::repeat(b'A').take(initial_burst));
+                if stream.write_all(&head_and_burst).is_err() {
+                    return;
+                }
+                let _ = stream.flush();
+                let chunk = vec![b'B'; steady_chunk];
+                for _ in 0..steady_count {
+                    std::thread::sleep(steady_delay);
+                    if stream.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let proxy = format!("http://127.0.0.1:{port}");
+        let cfg = BandwidthTestConfig {
+            url: "http://speed.invalid/burst.bin".into(),
+            max_duration: Duration::from_secs(5),
+            max_bytes: 2 * 1024 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(100),
+            run_id: Some(42),
+            node: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let res = run_bandwidth_test_inner(&proxy, &cfg, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(res.stop_reason, BandwidthStopReason::Completed);
+        assert_eq!(res.bytes_received, total as u64);
+        assert!(res.peak_bps >= res.avg_bps);
+        // Without waiting for a full sampling window, the 16 KiB pre-buffered read at
+        // elapsed_ms == 0 would report >= 16 MB/s. With window gating it stays well
+        // below 1 MB/s (steady link is ~80 KB/s, first 100 ms window ~240 KB/s).
+        assert!(
+            res.peak_bps < 1_000_000,
+            "peak_bps should not be inflated by sub-ms header prefetch: peak={} avg={}",
+            res.peak_bps,
+            res.avg_bps
+        );
+    }
+
+    #[test]
+    fn node_bandwidth_test_cancel_while_waiting_for_slot_emits_terminal_progress() {
+        let (endpoint, controller_seen) = spawn_controller_server();
+        let slots = vec![ProbeSlot {
+            group: "BILLOW-PROBE".into(),
+            port: 29999,
+        }];
+        let pool = ProbeSlotPool::new();
+        let hold_cancel = AtomicBool::new(false);
+        let held_lease = pool.acquire(&slots, &hold_cancel).unwrap();
+
+        let cfg = BandwidthTestConfig {
+            url: "https://speed.cloudflare.com/__down?bytes=1048576".into(),
+            max_duration: Duration::from_secs(5),
+            max_bytes: 64 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(50),
+            run_id: Some(77),
+            node: None,
+        };
+
+        // 1. Cancel while blocked waiting for a busy probe slot.
+        let wait_cancel = Arc::new(AtomicBool::new(false));
+        let wait_cancel_bg = Arc::clone(&wait_cancel);
+        let updates = Arc::new(Mutex::new(Vec::<BandwidthTestProgress>::new()));
+        let updates_bg = Arc::clone(&updates);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run_node_bandwidth_test(
+                    &pool,
+                    &endpoint,
+                    &slots,
+                    "JP-01",
+                    &cfg,
+                    &wait_cancel,
+                    &mut |progress| updates_bg.lock().unwrap().push(progress.clone()),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            wait_cancel_bg.store(true, Ordering::SeqCst);
+            let res = handle
+                .join()
+                .unwrap()
+                .expect("cancelling while waiting on slot must return Ok(Cancelled)");
+            assert_eq!(res.stop_reason, BandwidthStopReason::Cancelled);
+            assert_eq!(res.node.as_deref(), Some("JP-01"));
+            assert_eq!(res.bytes_received, 0);
+        });
+        let seen_updates = updates.lock().unwrap();
+        assert_eq!(seen_updates.len(), 1);
+        assert!(seen_updates[0].done);
+        assert_eq!(seen_updates[0].stop_reason, Some(BandwidthStopReason::Cancelled));
+        assert_eq!(seen_updates[0].run_id, Some(77));
+        assert_eq!(seen_updates[0].node.as_deref(), Some("JP-01"));
+        assert!(controller_seen.lock().unwrap().is_empty());
+
+        drop(held_lease);
+
+        // 2. Pre-cancelled call also emits done: true terminal progress and returns Ok(Cancelled).
+        let pre_cancel = AtomicBool::new(true);
+        let mut pre_updates = Vec::new();
+        let pre_res = run_node_bandwidth_test(
+            &pool,
+            &endpoint,
+            &slots,
+            "SG-01",
+            &cfg,
+            &pre_cancel,
+            &mut |p| pre_updates.push(p.clone()),
+        )
+        .expect("pre-cancelled node bandwidth test must return Ok(Cancelled)");
+        assert_eq!(pre_res.stop_reason, BandwidthStopReason::Cancelled);
+        assert_eq!(pre_updates.len(), 1);
+        assert!(pre_updates[0].done);
+        assert_eq!(pre_updates[0].stop_reason, Some(BandwidthStopReason::Cancelled));
+        assert!(controller_seen.lock().unwrap().is_empty());
     }
 
     /// Spawn a streaming HTTP proxy that sends `chunk_count` chunks of `chunk_size`
