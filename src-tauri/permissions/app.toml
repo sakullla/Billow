@@ -257,3 +257,23 @@ commands.allow = ["restart_win_service"]
 identifier = "allow-uninstall-win-service"
 description = "Enables the uninstall_win_service command without any pre-configured scope."
 commands.allow = ["uninstall_win_service"]
+
+[[permission]]
+identifier = "allow-export-connections"
+description = "Enables the export_connections command without any pre-configured scope."
+commands.allow = ["export_connections"]
+
+[[permission]]
+identifier = "allow-dns-compare-query"
+description = "Enables the dns_compare_query command without any pre-configured scope."
+commands.allow = ["dns_compare_query"]
+
+[[permission]]
+identifier = "allow-list-desktop-processes"
+description = "Enables the list_desktop_processes command without any pre-configured scope."
+commands.allow = ["list_desktop_processes"]
+
+[[permission]]
+identifier = "allow-set-desktop-app-split"
+description = "Enables the set_desktop_app_split command without any pre-configured scope."
+commands.allow = ["set_desktop_app_split"]

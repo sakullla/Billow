@@ -96,6 +96,7 @@ fn persist_error() -> String {
 pub enum ProfileKind {
     Subscription,
     Local,
+    Composite,
 }
 
 impl ProfileKind {
@@ -103,7 +104,173 @@ impl ProfileKind {
         match self {
             Self::Subscription => "subscription",
             Self::Local => "local",
+            Self::Composite => "composite",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompositeDedupStrategy {
+    #[default]
+    PrefixSource,
+    AppendIndex,
+    KeepFirst,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CompositeConfig {
+    pub member_ids: Vec<String>,
+    pub include_custom_nodes: bool,
+    pub include_keywords: Vec<String>,
+    pub exclude_keywords: Vec<String>,
+    pub dedup: CompositeDedupStrategy,
+    pub auto_resync: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_members: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveCompositeProfileInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub config: CompositeConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopAppSplitMode {
+    #[default]
+    Exclude,
+    Include,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DesktopAppSplit {
+    pub enabled: bool,
+    pub mode: DesktopAppSplitMode,
+    pub processes: Vec<String>,
+}
+
+impl DesktopAppSplit {
+    pub fn normalized(mut self) -> Self {
+        let mut seen = BTreeSet::new();
+        let mut cleaned = Vec::new();
+        for raw in self.processes {
+            let entry: String = raw
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(260)
+                .collect();
+            if entry.is_empty() {
+                continue;
+            }
+            if takeover::desktop_process::is_protected_process(&entry, Some(&entry), &[]) {
+                continue;
+            }
+            let key = entry.to_ascii_lowercase();
+            if seen.insert(key) {
+                cleaned.push(entry);
+            }
+            if cleaned.len() >= 200 {
+                break;
+            }
+        }
+        self.processes = cleaned;
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for raw in &self.processes {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains([',', '(', ')', '\r', '\n']) {
+                return Err(format!(
+                    "进程名称或路径「{trimmed}」不能包含逗号或括号"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FallbackFilterSettings {
+    pub geoip: bool,
+    pub geoip_code: String,
+    pub ipcidr: Vec<String>,
+    pub domain: Vec<String>,
+    pub geosite: Vec<String>,
+}
+
+impl Default for FallbackFilterSettings {
+    fn default() -> Self {
+        Self {
+            geoip: true,
+            geoip_code: "CN".to_string(),
+            ipcidr: Vec::new(),
+            domain: Vec::new(),
+            geosite: Vec::new(),
+        }
+    }
+}
+
+impl FallbackFilterSettings {
+    fn normalized(mut self) -> Self {
+        let code: String = self
+            .geoip_code
+            .trim()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(16)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        self.geoip_code = if code.is_empty() {
+            "CN".to_string()
+        } else {
+            code
+        };
+        self.ipcidr = clean_list(self.ipcidr, 200);
+        self.domain = clean_list(self.domain, 500);
+        self.geosite = clean_list(self.geosite, 200);
+        self
+    }
+
+    fn is_customized(&self) -> bool {
+        !self.geoip
+            || !self.geoip_code.eq_ignore_ascii_case("CN")
+            || !self.ipcidr.is_empty()
+            || !self.domain.is_empty()
+            || !self.geosite.is_empty()
+    }
+
+    fn to_value(&self) -> Value {
+        let key = |name: &str| Value::String(name.to_string());
+        let strings = |items: &[String]| {
+            Value::Sequence(items.iter().map(|item| Value::String(item.clone())).collect())
+        };
+        let mut map = serde_yaml::Mapping::new();
+        map.insert(key("geoip"), Value::Bool(self.geoip));
+        if !self.geoip_code.is_empty() {
+            map.insert(key("geoip-code"), Value::String(self.geoip_code.clone()));
+        }
+        if !self.ipcidr.is_empty() {
+            map.insert(key("ipcidr"), strings(&self.ipcidr));
+        }
+        if !self.domain.is_empty() {
+            map.insert(key("domain"), strings(&self.domain));
+        }
+        if !self.geosite.is_empty() {
+            map.insert(key("geosite"), strings(&self.geosite));
+        }
+        Value::Mapping(map)
     }
 }
 
@@ -151,6 +318,8 @@ struct Profile {
     hide_threshold: u8,
     /// Consecutive automatic-test timeouts per node; only automatic tests write it.
     timeout_streaks: BTreeMap<String, u8>,
+    /// Local multi-subscription composite synthesis configuration (R8).
+    composite: Option<CompositeConfig>,
 }
 
 /// Default and bounds of the consecutive-timeout hide threshold (R6).
@@ -358,6 +527,9 @@ pub struct KernelSettings {
     pub dns: DnsSettings,
     #[serde(default)]
     pub tun: TunSettings,
+    /// Desktop per-app / per-process split routing rules (R6, ADR-1).
+    #[serde(default)]
+    pub desktop_app_split: DesktopAppSplit,
     /// GEO databases: `None` follows the profile (`false` = MMDB `db`, `true` = GeoIP `dat`).
     #[serde(default)]
     pub geodata_mode: Option<bool>,
@@ -446,6 +618,7 @@ pub struct DnsSettings {
     pub listen: String,
     pub enhanced_mode: String,
     pub fake_ip_range: String,
+    pub fake_ip_range6: String,
     pub fake_ip_filter_mode: String,
     pub fake_ip_filter: Vec<String>,
     pub ipv6: bool,
@@ -458,7 +631,9 @@ pub struct DnsSettings {
     pub default_nameserver: Vec<String>,
     pub nameserver: Vec<String>,
     pub fallback: Vec<String>,
+    pub fallback_filter: FallbackFilterSettings,
     pub proxy_server_nameserver: Vec<String>,
+    pub proxy_server_nameserver_policy: BTreeMap<String, Vec<String>>,
     pub direct_nameserver: Vec<String>,
     pub nameserver_policy: BTreeMap<String, Vec<String>>,
     pub hosts: BTreeMap<String, Vec<String>>,
@@ -471,6 +646,7 @@ impl Default for DnsSettings {
             listen: String::new(),
             enhanced_mode: "fake-ip".to_string(),
             fake_ip_range: "198.18.0.1/16".to_string(),
+            fake_ip_range6: String::new(),
             fake_ip_filter_mode: "blacklist".to_string(),
             fake_ip_filter: list(&[
                 "*.lan",
@@ -495,7 +671,9 @@ impl Default for DnsSettings {
             default_nameserver: list(&["223.5.5.5", "119.29.29.29"]),
             nameserver: list(&["https://doh.pub/dns-query", "https://dns.alidns.com/dns-query"]),
             fallback: Vec::new(),
+            fallback_filter: FallbackFilterSettings::default(),
             proxy_server_nameserver: list(&["https://doh.pub/dns-query"]),
+            proxy_server_nameserver_policy: BTreeMap::new(),
             direct_nameserver: Vec::new(),
             nameserver_policy: BTreeMap::new(),
             hosts: BTreeMap::new(),
@@ -573,6 +751,13 @@ impl DnsSettings {
         if self.fake_ip_range.is_empty() || !self.fake_ip_range.contains('/') {
             self.fake_ip_range = fallback.fake_ip_range;
         }
+        self.fake_ip_range6 = self
+            .fake_ip_range6
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+            .take(64)
+            .collect();
         self.fake_ip_filter_mode = match self.fake_ip_filter_mode.trim().to_ascii_lowercase().as_str() {
             "whitelist" => "whitelist".to_string(),
             "rule" => "rule".to_string(),
@@ -586,6 +771,7 @@ impl DnsSettings {
         self.default_nameserver = clean_list(self.default_nameserver, 20);
         self.nameserver = clean_list(self.nameserver, 20);
         self.fallback = clean_list(self.fallback, 20);
+        self.fallback_filter = self.fallback_filter.normalized();
         self.proxy_server_nameserver = clean_list(self.proxy_server_nameserver, 20);
         self.direct_nameserver = clean_list(self.direct_nameserver, 20);
         if self.nameserver.is_empty() {
@@ -593,9 +779,6 @@ impl DnsSettings {
         }
         if self.default_nameserver.is_empty() {
             self.default_nameserver = fallback.default_nameserver;
-        }
-        if self.respect_rules && self.proxy_server_nameserver.is_empty() {
-            self.proxy_server_nameserver = fallback.proxy_server_nameserver;
         }
         let mut policy = BTreeMap::new();
         for (pattern, servers) in self.nameserver_policy {
@@ -612,6 +795,26 @@ impl DnsSettings {
         }
         self.nameserver_policy = policy;
 
+        let mut proxy_policy = BTreeMap::new();
+        for (pattern, servers) in self.proxy_server_nameserver_policy {
+            let pattern: String = pattern
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(300)
+                .collect();
+            let servers = clean_list(servers, 20);
+            if !pattern.is_empty() && !servers.is_empty() && proxy_policy.len() < 300 {
+                proxy_policy.insert(pattern, servers);
+            }
+        }
+        self.proxy_server_nameserver_policy = proxy_policy;
+        if (self.respect_rules || !self.proxy_server_nameserver_policy.is_empty())
+            && self.proxy_server_nameserver.is_empty()
+        {
+            self.proxy_server_nameserver = fallback.proxy_server_nameserver;
+        }
+
         let mut hosts = BTreeMap::new();
         for (domain, targets) in self.hosts {
             let domain: String = domain
@@ -627,6 +830,36 @@ impl DnsSettings {
         }
         self.hosts = hosts;
         self
+    }
+
+    fn validate(&self, dns_override: bool) -> Result<(), String> {
+        let range6 = self.fake_ip_range6.trim();
+        if !range6.is_empty() && !DnsImpact::valid_prefix(range6, Some(false)) {
+            return Err(format!(
+                "IPv6 FakeIP 网段「{range6}」无效，请填写合法的 IPv6 CIDR（例如 fdfe:dcba:9876::/64）"
+            ));
+        }
+        for cidr in &self.fallback_filter.ipcidr {
+            let trimmed = cidr.trim();
+            if !trimmed.is_empty() && !DnsImpact::valid_prefix(trimmed, None) {
+                return Err(format!(
+                    "fallback-filter.ipcidr 中的「{trimmed}」不是有效的 IP/CIDR 网段"
+                ));
+            }
+        }
+        let has_proxy_policy = self.proxy_server_nameserver_policy.iter().any(|(pattern, servers)| {
+            !pattern.trim().is_empty() && servers.iter().any(|s| !s.trim().is_empty())
+        });
+        if dns_override
+            && has_proxy_policy
+            && clean_list(self.proxy_server_nameserver.clone(), 20).is_empty()
+        {
+            return Err(
+                "配置了 proxy-server-nameserver-policy 时，请同时填写至少一个 proxy-server-nameserver"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     fn to_value(&self) -> Value {
@@ -651,6 +884,9 @@ impl DnsSettings {
         map.insert(key("enhanced-mode"), Value::String(self.enhanced_mode.clone()));
         if self.enhanced_mode == "fake-ip" {
             map.insert(key("fake-ip-range"), Value::String(self.fake_ip_range.clone()));
+            if !self.fake_ip_range6.is_empty() {
+                map.insert(key("fake-ip-range6"), Value::String(self.fake_ip_range6.clone()));
+            }
             map.insert(
                 key("fake-ip-filter-mode"),
                 Value::String(self.fake_ip_filter_mode.clone()),
@@ -662,8 +898,23 @@ impl DnsSettings {
         if !self.fallback.is_empty() {
             map.insert(key("fallback"), strings(&self.fallback));
         }
+        if !self.fallback.is_empty() || self.fallback_filter.is_customized() {
+            map.insert(key("fallback-filter"), self.fallback_filter.to_value());
+        }
         if !self.proxy_server_nameserver.is_empty() {
             map.insert(key("proxy-server-nameserver"), strings(&self.proxy_server_nameserver));
+        }
+        if !self.proxy_server_nameserver_policy.is_empty() {
+            let mut policy = serde_yaml::Mapping::new();
+            for (pattern, servers) in &self.proxy_server_nameserver_policy {
+                let value = if servers.len() == 1 {
+                    Value::String(servers[0].clone())
+                } else {
+                    strings(servers)
+                };
+                policy.insert(Value::String(pattern.clone()), value);
+            }
+            map.insert(key("proxy-server-nameserver-policy"), Value::Mapping(policy));
         }
         if !self.direct_nameserver.is_empty() {
             map.insert(key("direct-nameserver"), strings(&self.direct_nameserver));
@@ -1174,6 +1425,8 @@ pub struct ProfileView {
     pub auto_test: bool,
     pub auto_hide_timeouts: bool,
     pub hide_threshold: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite: Option<CompositeConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1264,6 +1517,9 @@ pub struct ProfileSnapshot {
     /// omitted while false so the payload is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kill_switch_blocking: bool,
+    /// Structured Linux system proxy environment capability & WM guidance (R6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_system_proxy: Option<takeover::LinuxSystemProxyStatus>,
 }
 
 impl ProfileSnapshot {
@@ -2775,19 +3031,27 @@ impl ProcessRuntime {
 
     #[cfg(target_os = "macos")]
     fn apply_mac_tunnel(&mut self, yaml: &str, intent: PacketIntent) -> Result<(), String> {
-        use crate::ios_vpn::{apply_rust_tunnel, PlatformTransport};
+        use crate::ios_vpn::{apply_rust_tunnel_with_tuning, PlatformTransport};
         let staging = self.packet_staging.as_ref().ok_or("Packet Tunnel 资源目录不可用")?
             .as_ref().map_err(ToString::to_string)?;
         let live = crate::ios_vpn::engine_states().map_err(|e| e.to_string())?
             .into_iter().find(|row| row.engine == "rust" && row.connected);
         let active_version = live.as_ref().map(|row| row.version.as_deref().unwrap_or(""));
         let prepare_only = intent == PacketIntent::SelectProfile && active_version.is_none();
+        let tuning = ios_tunnel_tuning_from_yaml(yaml);
         let applied = staging.with_staged_rust_resources(yaml, |version, directory| {
             if prepare_only {
                 // System Settings may start this extension independently on its next launch.
                 crate::ios_vpn::prepare_rust_resources(&PlatformTransport, version, directory)
             } else {
-                apply_rust_tunnel(&PlatformTransport, version, directory, active_version, intent == PacketIntent::Restart)
+                apply_rust_tunnel_with_tuning(
+                    &PlatformTransport,
+                    version,
+                    directory,
+                    active_version,
+                    intent == PacketIntent::Restart,
+                    Some(&tuning),
+                )
             }
         });
         if !prepare_only && self.mac_packet_recovery {
@@ -3807,6 +4071,8 @@ struct DiskProfile<'a> {
     hide_threshold: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     timeout_streaks: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    composite: Option<CompositeConfig>,
 }
 
 /// The profile state a backup file carries (R38). Runtime and session fields
@@ -3871,6 +4137,8 @@ pub struct ProfileBackupEntry {
     pub hide_threshold: u8,
     #[serde(default)]
     pub timeout_streaks: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite: Option<CompositeConfig>,
 }
 
 pub struct ProfileBook {
@@ -3958,6 +4226,9 @@ pub struct ProfileBook {
     /// The kernel failed to start with the probe listener: launch without it
     /// until per-node checks are toggled again (R1).
     node_probe_suppressed: bool,
+    /// Multi-slot probe failed to start: degrade to a single `BILLOW-PROBE` slot
+    /// before suppressing per-node probing completely (R8, ADR-3).
+    node_probe_single_slot: bool,
     /// Profiles whose successful update asked for a background test run (R6).
     auto_test_pending: BTreeSet<String>,
     /// Apple Packet Tunnel was last seen up and no user disconnect followed:
@@ -4097,6 +4368,7 @@ impl ProfileBook {
             insecure_marks: false,
             kill_switch_block: None,
             node_probe_suppressed: false,
+            node_probe_single_slot: false,
             auto_test_pending: BTreeSet::new(),
             packet_expect_up: false,
             packet_session_errors: Vec::new(),
@@ -4156,9 +4428,19 @@ impl ProfileBook {
                 auto_test: profile.auto_test,
                 auto_hide_timeouts: profile.auto_hide_timeouts,
                 hide_threshold: profile.hide_threshold,
+                composite: profile.composite.clone(),
             })
             .collect();
         let (node_catalog, nodes_notice, nodes_profile_id) = self.node_views();
+        let linux_system_proxy = {
+            let host = self.settings.system_proxy.effective_host();
+            let port = self
+                .mixed_port
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .unwrap_or(FALLBACK_MIXED_PORT as u16);
+            takeover::current_linux_system_proxy_status(&host, port)
+        };
         ProfileSnapshot {
             profiles,
             active_id: self.active_id.clone(),
@@ -4237,6 +4519,7 @@ impl ProfileBook {
             visual_rules: self.visual_rules.clone(),
             visual_rule_warnings: self.visual_rule_warnings(),
             kill_switch_blocking: self.kill_switch_block.is_some(),
+            linux_system_proxy,
         }
     }
 
@@ -4881,6 +5164,53 @@ impl ProfileBook {
         } else {
             Cow::Borrowed(&self.settings)
         }
+    }
+
+    fn is_apple_packet_tunnel(&self) -> bool {
+        matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel)
+    }
+
+    fn active_probe_slot_count(&self) -> usize {
+        if !self.settings.node_probe || self.node_probe_suppressed {
+            0
+        } else if self.node_probe_single_slot {
+            1
+        } else {
+            nodes::PROBE_SLOTS
+        }
+    }
+
+    fn apply_launch_settings(&self, yaml: &str) -> Result<(String, Option<i64>), String> {
+        apply_settings_for_platform(
+            yaml,
+            &self.launch_settings(),
+            self.platform == ClientPlatform::Desktop,
+            self.is_apple_packet_tunnel(),
+            self.active_probe_slot_count(),
+        )
+    }
+
+    /// Apple Packet Tunnel network tuning parameters derived from current TUN settings (R6).
+    pub fn ios_tunnel_tuning(&self) -> crate::ios_vpn::IosTunnelTuning {
+        crate::ios_vpn::IosTunnelTuning::from_tun_settings(
+            self.settings.tun.route_exclude_address.as_deref(),
+            self.settings.tun.mtu,
+            Some(&self.settings.tun.dns_hijack),
+        )
+    }
+
+    /// Active hidden `BILLOW-PROBE*` slots in the running config (R8, ADR-3).
+    pub fn node_probe_slots(&self) -> Vec<crate::probe::ProbeSlot> {
+        if !self.settings.node_probe || !self.kernel_running {
+            return Vec::new();
+        }
+        let Some(base) = self.runtime_base.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(value) = serde_yaml::from_str::<Value>(base) else {
+            return Vec::new();
+        };
+        probe_listener_slots(&value)
     }
 
     pub fn kill_switch_blocking(&self) -> bool {
@@ -5799,7 +6129,8 @@ impl ProfileBook {
         };
         let selected = self.profiles[index].selected.clone();
         let desktop = self.platform == ClientPlatform::Desktop;
-        let (settled, settled_port) = match apply_settings(&overlaid.yaml, &self.launch_settings(), desktop)
+        let (settled, settled_port) = match self
+            .apply_launch_settings(&overlaid.yaml)
             .and_then(|(yaml, port)| {
                 // Subscription TUN settings must not replace the authorized session.
                 // In particular, an omitted enable flag disables Mihomo's TUN on reload.
@@ -5826,11 +6157,24 @@ impl ProfileBook {
         self.auto_now.clear();
         kernel.set_engine(self.engine);
         let mut launch = self.apply_selected_profile(kernel, &yaml);
-        // The probe listener must never cost the activation (R1): retry once
-        // without it; per-node checks then report "unavailable".
-        if launch.is_err() && self.settings.node_probe && !self.node_probe_suppressed && yaml.contains(nodes::PROBE_LISTENER) {
-            self.node_probe_suppressed = true;
-            let retry = apply_settings(&overlaid.yaml, &self.launch_settings(), desktop)
+        // The probe listeners must never cost the activation (R1, R8): degrade
+        // multi-slot (3) -> single-slot (1) -> disabled (0) cleanly.
+        while launch.is_err()
+            && self.settings.node_probe
+            && !self.node_probe_suppressed
+            && yaml.contains(nodes::PROBE_LISTENER)
+        {
+            let slots_before = serde_yaml::from_str::<Value>(&yaml)
+                .ok()
+                .map(|v| probe_listener_slots(&v).len())
+                .unwrap_or(0);
+            if !self.node_probe_single_slot && slots_before > 1 {
+                self.node_probe_single_slot = true;
+            } else {
+                self.node_probe_suppressed = true;
+            }
+            let retry = self
+                .apply_launch_settings(&overlaid.yaml)
                 .and_then(|(retry, _)| {
                     if self.engine == Engine::Rust || desktop {
                         self.stage_tun(self.engine, &retry, self.takeover.tun, None, id)
@@ -5839,10 +6183,13 @@ impl ProfileBook {
                     }
                 })
                 .and_then(|retry| ensure_tun_dns(&retry, &self.settings));
-            if let Ok(retry) = retry {
-                let retry = self.finish_yaml(&retry, &selected);
-                launch = self.apply_selected_profile(kernel, &retry);
-                yaml = retry;
+            match retry {
+                Ok(retry) => {
+                    let retry = self.finish_yaml(&retry, &selected);
+                    launch = self.apply_selected_profile(kernel, &retry);
+                    yaml = retry;
+                }
+                Err(_) => break,
             }
         }
         if let Err(message) = launch {
@@ -5878,7 +6225,7 @@ impl ProfileBook {
         {
             let profile = &mut self.profiles[index];
             // Running a cached subscription (including a restored backup) is not a download.
-            if profile.kind == ProfileKind::Local || fetched.is_some() {
+            if profile.kind != ProfileKind::Subscription || fetched.is_some() {
                 profile.last_success_ms = Some(now);
             }
             if let Some(fetched) = fetched {
@@ -5937,11 +6284,11 @@ impl ProfileBook {
                 return self.publish(kernel);
             }
         };
-        let desktop = self.platform == ClientPlatform::Desktop;
         let (tun_enable, fd) =
             self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
         let (settled, settled_port) =
-            match apply_settings(&standalone_yaml, &self.launch_settings(), desktop)
+            match self
+                .apply_launch_settings(&standalone_yaml)
                 .and_then(|(yaml, port)| {
                     self.stage_tun(self.engine, &yaml, tun_enable, fd, CUSTOM_PROFILE_ID).map(|yaml| (yaml, port))
                 })
@@ -6158,15 +6505,22 @@ impl ProfileBook {
             force = true;
         }
         if let Err(message) = kernel.start_or_reload_with(yaml, force) {
-            // The probe listener must never cost the connection (R1): retry once
-            // without it and leave per-node checks unavailable.
-            if self.settings.node_probe
-                && !self.node_probe_suppressed
-                && probe_listener_port(&serde_yaml::from_str::<Value>(&base).unwrap_or(Value::Null)).is_some()
-            {
-                self.node_probe_suppressed = true;
-                self.force_launch = force;
-                return self.reload(kernel, tun_enable, fd);
+            // The probe listeners must never cost the connection (R1, R8):
+            // degrade multi-slot (3) -> single-slot (1) -> disabled (0).
+            if self.settings.node_probe && !self.node_probe_suppressed {
+                let slots_before = serde_yaml::from_str::<Value>(&base)
+                    .ok()
+                    .map(|v| probe_listener_slots(&v).len())
+                    .unwrap_or(0);
+                if slots_before > 0 {
+                    if !self.node_probe_single_slot && slots_before > 1 {
+                        self.node_probe_single_slot = true;
+                    } else {
+                        self.node_probe_suppressed = true;
+                    }
+                    self.force_launch = force;
+                    return self.reload(kernel, tun_enable, fd);
+                }
             }
             // The launch path knows whether the port or TUN caused the failure;
             // keep it structured instead of matching the translated message (T8).
@@ -6281,12 +6635,9 @@ impl ProfileBook {
             let (standalone_yaml, _) = self
                 .prepare_standalone_with_visual_rules()
                 .map_err(StartError::Failed)?;
-            let (settled, settled_port) = apply_settings(
-                &standalone_yaml,
-                &self.launch_settings(),
-                self.platform == ClientPlatform::Desktop,
-            )
-            .map_err(StartError::Failed)?;
+            let (settled, settled_port) = self
+                .apply_launch_settings(&standalone_yaml)
+                .map_err(StartError::Failed)?;
             let standalone_port = serde_yaml::from_str::<Value>(&standalone_yaml)
                 .ok()
                 .and_then(|value| read_i64(&value, "mixed-port"));
@@ -6323,9 +6674,9 @@ impl ProfileBook {
         };
         let overlaid = custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes)
             .map_err(StartError::Failed)?;
-        let (settled, settled_port) =
-            apply_settings(&overlaid.yaml, &self.launch_settings(), self.platform == ClientPlatform::Desktop)
-                .map_err(StartError::Failed)?;
+        let (settled, settled_port) = self
+            .apply_launch_settings(&overlaid.yaml)
+            .map_err(StartError::Failed)?;
         let prepared = Prepared {
             mixed_port: settled_port.or(prepared.mixed_port),
             mode: prepared.mode,
@@ -6355,13 +6706,19 @@ impl ProfileBook {
     }
 
     fn stage_tun(&self, engine: Engine, yaml: &str, enabled: bool, fd: Option<i32>, profile_id: &str) -> Result<String, String> {
-        let staged = if engine == Engine::Rust && self.platform != ClientPlatform::Desktop {
+        let staged = if engine == Engine::Rust && self.platform == ClientPlatform::Android {
             strip_tun(yaml)?
+        } else if engine == Engine::Rust && self.is_apple_packet_tunnel() {
+            sanitize_apple_tunnel_tun(yaml)?
         } else {
             force_tun(yaml, enabled, fd)?
         };
         let supports_process_lookup = match self.platform {
-            ClientPlatform::Desktop => cfg!(any(windows, target_os = "macos")),
+            ClientPlatform::Desktop => cfg!(any(
+                windows,
+                target_os = "macos",
+                all(target_os = "linux", not(target_os = "android"))
+            )),
             // The sandboxed macOS Packet Tunnel extension cannot list other
             // processes, so defaulting to `always` would only add a futile scan.
             ClientPlatform::Android => true,
@@ -6485,10 +6842,11 @@ impl ProfileBook {
             auto_hide_timeouts: false,
             hide_threshold: DEFAULT_HIDE_THRESHOLD,
             timeout_streaks: BTreeMap::new(),
+            composite: None,
         });
         if let Some(profile) = self.profiles.last_mut() {
             profile.proxy_count = count_proxies(&profile.content);
-            if profile.kind == ProfileKind::Local {
+            if profile.kind != ProfileKind::Subscription {
                 profile.updated_ms = Some(now_ms());
             }
         }
@@ -6526,7 +6884,7 @@ impl ProfileBook {
                     refresh_failure: profile.refresh_failure,
                     // Older clients stamped a cached activation as a successful download.
                     last_success_ms: profile.last_success_ms.filter(|time| {
-                        profile.kind == ProfileKind::Local || Some(*time) <= profile.updated_ms
+                        profile.kind != ProfileKind::Subscription || Some(*time) <= profile.updated_ms
                     }),
                     usage,
                     proxy_count,
@@ -6541,6 +6899,7 @@ impl ProfileBook {
                     auto_hide_timeouts: profile.auto_hide_timeouts,
                     hide_threshold: clamp_hide_threshold(profile.hide_threshold),
                     timeout_streaks: clean_timeout_streaks(profile.timeout_streaks),
+                    composite: profile.composite,
                 }
             })
             .collect();
@@ -6610,14 +6969,11 @@ impl ProfileBook {
         };
         if active == CUSTOM_PROFILE_ID {
             if let Ok(standalone) = custom_nodes::generate_standalone_yaml(&self.custom_nodes) {
-                let configured = apply_settings(
-                    &standalone.yaml,
-                    &self.launch_settings(),
-                    self.platform == ClientPlatform::Desktop,
-                )
-                .ok()
-                .and_then(|(_, port)| port)
-                .or(Some(7890));
+                let configured = self
+                    .apply_launch_settings(&standalone.yaml)
+                    .ok()
+                    .and_then(|(_, port)| port)
+                    .or(Some(7890));
                 let running = self
                     .runtime_base
                     .as_deref()
@@ -6640,7 +6996,8 @@ impl ProfileBook {
             &profile.applied_override,
             ChainApplyOptions::default(),
         ) {
-            let configured = apply_settings(&prepared.yaml, &self.launch_settings(), self.platform == ClientPlatform::Desktop)
+            let configured = self
+                .apply_launch_settings(&prepared.yaml)
                 .ok().and_then(|(_, port)| port);
             // Proxy-only edits must not replace the live port with the subscription's
             // original value. A successful reload publishes its new port separately.
@@ -6735,6 +7092,7 @@ impl ProfileBook {
                     auto_hide_timeouts: profile.auto_hide_timeouts,
                     hide_threshold: profile.hide_threshold,
                     timeout_streaks: profile.timeout_streaks.clone(),
+                    composite: profile.composite.clone(),
                 })
                 .collect(),
         }
@@ -6769,6 +7127,7 @@ impl ProfileBook {
                     auto_hide_timeouts: profile.auto_hide_timeouts,
                     hide_threshold: profile.hide_threshold,
                     timeout_streaks: profile.timeout_streaks.clone(),
+                    composite: profile.composite.clone(),
                 })
                 .collect(),
             // Probe listener and kill switch are device-local (R1, R5).
@@ -6955,6 +7314,7 @@ impl ProfileBook {
                     auto_hide_timeouts: entry.auto_hide_timeouts,
                     hide_threshold: clamp_hide_threshold(entry.hide_threshold),
                     timeout_streaks: clean_timeout_streaks(entry.timeout_streaks),
+                    composite: entry.composite,
                 }
             })
             .collect();
@@ -7916,6 +8276,7 @@ impl KernelSettings {
         self.system_proxy = self.system_proxy.normalized();
         self.dns = self.dns.normalized();
         self.tun = self.tun.normalized();
+        self.desktop_app_split = self.desktop_app_split.normalized();
         self.geodata_loader = self
             .geodata_loader
             .map(|loader| loader.trim().to_ascii_lowercase())
@@ -7965,6 +8326,8 @@ impl KernelSettings {
     /// `mixed` is the mixed port the kernel would actually bind.
     fn validate(&self, mixed: Option<i64>) -> Result<(), String> {
         self.tun.validate()?;
+        self.dns.validate(self.dns_override)?;
+        self.desktop_app_split.validate()?;
         for (label, items) in [
             ("HTTP 嗅探端口", &self.sniff_ports.http),
             ("TLS 嗅探端口", &self.sniff_ports.tls),
@@ -8115,6 +8478,17 @@ fn apply_settings(
     settings: &KernelSettings,
     desktop: bool,
 ) -> Result<(String, Option<i64>), String> {
+    let slots = if settings.node_probe { nodes::PROBE_SLOTS } else { 0 };
+    apply_settings_for_platform(yaml, settings, desktop, false, slots)
+}
+
+fn apply_settings_for_platform(
+    yaml: &str,
+    settings: &KernelSettings,
+    desktop: bool,
+    packet_tunnel: bool,
+    probe_slots: usize,
+) -> Result<(String, Option<i64>), String> {
     let mut value: Value = serde_yaml::from_str(yaml).map_err(|_| content_error())?;
     let Some(map) = value.as_mapping_mut() else {
         return Err(content_error());
@@ -8201,7 +8575,34 @@ fn apply_settings(
         tun.insert(key("enable"), Value::Bool(false));
         tun.insert(key("auto-route"), Value::Bool(false));
         tun.insert(key("auto-detect-interface"), Value::Bool(false));
-        tun.insert(key("dns-hijack"), Value::Sequence(vec![Value::String("any:53".to_string())]));
+        if packet_tunnel {
+            let tun_settings = &settings.tun;
+            tun.insert(
+                key("dns-hijack"),
+                Value::Sequence(
+                    tun_settings
+                        .dns_hijack
+                        .iter()
+                        .map(|item| Value::String(item.clone()))
+                        .collect(),
+                ),
+            );
+            if tun_settings.mtu > 0 {
+                tun.insert(key("mtu"), Value::Number(u64::from(tun_settings.mtu).into()));
+            } else {
+                tun.remove(key("mtu"));
+            }
+            if let Some(items) = &tun_settings.route_exclude_address {
+                tun.remove(key("inet4-route-exclude-address"));
+                tun.remove(key("inet6-route-exclude-address"));
+                tun.insert(
+                    key("route-exclude-address"),
+                    Value::Sequence(items.iter().map(|item| Value::String(item.clone())).collect()),
+                );
+            }
+        } else {
+            tun.insert(key("dns-hijack"), Value::Sequence(vec![Value::String("any:53".to_string())]));
+        }
         map.insert(key("tun"), Value::Mapping(tun));
     }
     if let Some(flag) = settings.allow_lan {
@@ -8372,17 +8773,156 @@ fn apply_settings(
             }
         }
         map.insert(key("tun"), Value::Mapping(tun));
+        inject_desktop_app_split(map, &settings.desktop_app_split);
     }
-    // A probe port that cannot be reserved never blocks connecting: the listener
-    // is skipped and per-node checks report "unavailable" (R1, R9).
-    if settings.node_probe {
-        if let Ok(port) = probe_port() {
-            inject_node_probe(map, port);
+    // Probe ports that cannot be reserved never block connecting: listeners
+    // are skipped and per-node checks report "unavailable" (R1, R8, R9).
+    if settings.node_probe && probe_slots > 0 {
+        if let Ok(ports) = probe_ports(probe_slots) {
+            if !ports.is_empty() {
+                inject_node_probe_slots(map, &ports);
+            }
         }
     }
     let port = map.get(key("mixed-port")).and_then(Value::as_i64);
     let text = serde_yaml::to_string(&value).map_err(|_| content_error())?;
     Ok((text, port))
+}
+
+/// Generates Clash-compatible process rules for desktop per-app split routing
+/// (R6, ADR-1) while automatically protecting Billow and managed kernel processes
+/// from proxy loops.
+fn desktop_app_split_rules(split: &DesktopAppSplit) -> Vec<String> {
+    if !split.enabled {
+        return Vec::new();
+    }
+    let normalized = split.clone().normalized();
+    if normalized.processes.is_empty() {
+        return Vec::new();
+    }
+    let expr = |proc_entry: &str| -> String {
+        if proc_entry.contains(['/', '\\']) {
+            format!("PROCESS-PATH,{proc_entry}")
+        } else {
+            format!("PROCESS-NAME,{proc_entry}")
+        }
+    };
+    match normalized.mode {
+        DesktopAppSplitMode::Exclude => normalized
+            .processes
+            .iter()
+            .map(|entry| format!("{},DIRECT", expr(entry)))
+            .collect(),
+        DesktopAppSplitMode::Include => {
+            if normalized.processes.len() == 1 {
+                vec![format!("NOT,(({})),DIRECT", expr(&normalized.processes[0]))]
+            } else {
+                let inner = normalized
+                    .processes
+                    .iter()
+                    .map(|entry| format!("({})", expr(entry)))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                vec![format!("NOT,((OR,({inner}))),DIRECT")]
+            }
+        }
+    }
+}
+
+fn inject_desktop_app_split(map: &mut serde_yaml::Mapping, split: &DesktopAppSplit) {
+    let injected = desktop_app_split_rules(split);
+    if injected.is_empty() {
+        return;
+    }
+    let key = |name: &str| Value::String(name.to_string());
+    // Ensure process lookup is always enabled whenever desktop split routing is active.
+    map.insert(key("find-process-mode"), Value::String("always".to_string()));
+    let entry = map
+        .entry(key("rules"))
+        .or_insert_with(|| Value::Sequence(Vec::new()));
+    if !entry.is_sequence() {
+        *entry = Value::Sequence(Vec::new());
+    }
+    if let Some(seq) = entry.as_sequence_mut() {
+        let prepended: Vec<Value> = injected.into_iter().map(Value::String).collect();
+        seq.splice(0..0, prepended);
+    }
+}
+
+/// Preserves Apple Packet Tunnel tuning fields (`mtu`, `dns-hijack`,
+/// `route-exclude-address`) in `config.yaml` with `tun.enable: false` so both
+/// `ProviderSupport.swift` and `native-kernel` `TunnelOptions` read them even
+/// on system-initiated cold tunnel starts (R6).
+fn sanitize_apple_tunnel_tun(yaml: &str) -> Result<String, String> {
+    let mut value: Value = serde_yaml::from_str(yaml).map_err(|_| content_error())?;
+    let Some(map) = value.as_mapping_mut() else {
+        return Err(content_error());
+    };
+    let key = |name: &str| Value::String(name.to_string());
+    if let Some(existing) = map.get(key("tun")).and_then(Value::as_mapping).cloned() {
+        let mut clean = serde_yaml::Mapping::new();
+        clean.insert(key("enable"), Value::Bool(false));
+        clean.insert(key("auto-route"), Value::Bool(false));
+        clean.insert(key("auto-detect-interface"), Value::Bool(false));
+        for allowed in [
+            "mtu",
+            "dns-hijack",
+            "route-exclude-address",
+            "inet4-route-exclude-address",
+            "inet6-route-exclude-address",
+        ] {
+            if let Some(item) = existing.get(key(allowed)) {
+                clean.insert(key(allowed), item.clone());
+            }
+        }
+        map.insert(key("tun"), Value::Mapping(clean));
+    }
+    serde_yaml::to_string(&value).map_err(|_| content_error())
+}
+
+/// Extracts sanitized [`crate::ios_vpn::IosTunnelTuning`] from the `tun:` section
+/// of a staged config YAML for Apple Packet Tunnel `connect` / `reload` calls.
+#[allow(dead_code)]
+fn ios_tunnel_tuning_from_yaml(yaml: &str) -> crate::ios_vpn::IosTunnelTuning {
+    let Ok(value) = serde_yaml::from_str::<Value>(yaml) else {
+        return crate::ios_vpn::IosTunnelTuning::default();
+    };
+    let Some(tun) = mapping_get(&value, "tun").and_then(Value::as_mapping) else {
+        return crate::ios_vpn::IosTunnelTuning::default();
+    };
+    let read_list = |field: &str| -> Option<Vec<String>> {
+        let seq = tun.get(Value::String(field.to_string()))?.as_sequence()?;
+        Some(
+            seq.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        )
+    };
+    let mut routes: Option<Vec<String>> = read_list("route-exclude-address");
+    if routes.is_none() {
+        let mut combined = Vec::new();
+        if let Some(v4) = read_list("inet4-route-exclude-address") {
+            combined.extend(v4);
+        }
+        if let Some(v6) = read_list("inet6-route-exclude-address") {
+            combined.extend(v6);
+        }
+        if !combined.is_empty() {
+            routes = Some(combined);
+        }
+    }
+    let mtu = tun
+        .get(Value::String("mtu".to_string()))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let dns_hijack = read_list("dns-hijack");
+    crate::ios_vpn::IosTunnelTuning::from_tun_settings(
+        routes.as_deref(),
+        mtu,
+        dns_hijack.as_deref(),
+    )
 }
 
 /// Linux Rust builds enforce the Kill Switch inside the kernel (`tun.kill-switch`).
@@ -8440,29 +8980,53 @@ fn apply_kernel_kill_switch(yaml: &str, kill_switch: bool, allow_lan: bool) -> R
     serde_yaml::to_string(&value).map_err(|_| content_error())
 }
 
-/// Loopback port for the probe listener, chosen once per process so every
-/// generated config (and a live reload) keeps the same one (R1).
-fn probe_port() -> Result<u16, String> {
-    static PROBE: OnceLock<u16> = OnceLock::new();
-    if let Some(port) = PROBE.get() {
-        return Ok(*port);
+/// Loopback ports for the hidden probe slot pool (`BILLOW-PROBE`, `BILLOW-PROBE-2`,
+/// `BILLOW-PROBE-3`), chosen once per process so every generated config and live
+/// reload keeps stable ports (R1, R8, ADR-3).
+fn probe_ports(count: usize) -> Result<Vec<u16>, String> {
+    static PROBE: OnceLock<Vec<u16>> = OnceLock::new();
+    let count = count.min(nodes::PROBE_SLOTS);
+    if count == 0 {
+        return Ok(Vec::new());
     }
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
-    let port = listener.local_addr().map_err(|error| error.to_string())?.port();
-    Ok(*PROBE.get_or_init(|| port))
+    if let Some(ports) = PROBE.get() {
+        return Ok(ports.iter().copied().take(count).collect());
+    }
+    // Hold all listeners concurrently while reserving so the OS assigns distinct ports.
+    let mut bound = Vec::with_capacity(nodes::PROBE_SLOTS);
+    let mut ports = Vec::with_capacity(nodes::PROBE_SLOTS);
+    for _ in 0..nodes::PROBE_SLOTS {
+        match std::net::TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(listener) => {
+                if let Ok(addr) = listener.local_addr() {
+                    ports.push(addr.port());
+                    bound.push(listener);
+                }
+            }
+            Err(error) if ports.is_empty() => return Err(error.to_string()),
+            Err(_) => break,
+        }
+    }
+    drop(bound);
+    let saved = PROBE.get_or_init(|| ports);
+    Ok(saved.iter().copied().take(count).collect())
 }
 
-/// Append the hidden `BILLOW-PROBE` select group (every proxy, provider node
-/// and group) and the loopback `billow-probe` mixed listener routed through it
-/// (R1). User groups and their selections are left exactly as they were.
-fn inject_node_probe(map: &mut serde_yaml::Mapping, port: u16) {
+/// Append 1..=3 hidden `BILLOW-PROBE*` select groups (every proxy, provider node
+/// and group) and corresponding loopback `billow-probe*` mixed listeners routed
+/// through them (R1, R8, ADR-3). User groups and their selections stay untouched.
+fn inject_node_probe_slots(map: &mut serde_yaml::Mapping, ports: &[u16]) {
     let key = |name: &str| Value::String(name.to_string());
     let mut groups = map
         .get(key("proxy-groups"))
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-    groups.retain(|group| read_string(group, "name").as_deref() != Some(nodes::PROBE_GROUP));
+    groups.retain(|group| {
+        read_string(group, "name")
+            .as_deref()
+            .is_none_or(|name| !nodes::is_probe_group(name))
+    });
     let mut members: Vec<Value> = groups
         .iter()
         .filter_map(|group| read_string(group, "name"))
@@ -8470,40 +9034,83 @@ fn inject_node_probe(map: &mut serde_yaml::Mapping, port: u16) {
         .map(Value::String)
         .collect();
     members.push(key("DIRECT"));
-    let mut probe = serde_yaml::Mapping::new();
-    probe.insert(key("name"), key(nodes::PROBE_GROUP));
-    probe.insert(key("type"), key("select"));
-    probe.insert(key("hidden"), Value::Bool(true));
-    probe.insert(key("include-all"), Value::Bool(true));
-    probe.insert(key("proxies"), Value::Sequence(members));
-    groups.push(Value::Mapping(probe));
-    map.insert(key("proxy-groups"), Value::Sequence(groups));
 
     let mut listeners = map
         .get(key("listeners"))
         .and_then(Value::as_sequence)
         .cloned()
         .unwrap_or_default();
-    listeners.retain(|listener| read_string(listener, "name").as_deref() != Some(nodes::PROBE_LISTENER));
-    let mut listener = serde_yaml::Mapping::new();
-    listener.insert(key("name"), key(nodes::PROBE_LISTENER));
-    listener.insert(key("type"), key("mixed"));
-    listener.insert(key("listen"), key("127.0.0.1"));
-    listener.insert(key("port"), Value::Number(u64::from(port).into()));
-    listener.insert(key("proxy"), key(nodes::PROBE_GROUP));
-    listeners.push(Value::Mapping(listener));
+    listeners.retain(|listener| {
+        read_string(listener, "name")
+            .as_deref()
+            .is_none_or(|name| !nodes::is_probe_listener(name))
+    });
+
+    for (slot, &port) in ports.iter().enumerate().take(nodes::PROBE_SLOTS) {
+        if port == 0 {
+            continue;
+        }
+        let group_name = nodes::probe_group_name(slot);
+        let listener_name = nodes::probe_listener_name(slot);
+
+        let mut probe = serde_yaml::Mapping::new();
+        probe.insert(key("name"), Value::String(group_name.clone()));
+        probe.insert(key("type"), key("select"));
+        probe.insert(key("hidden"), Value::Bool(true));
+        probe.insert(key("include-all"), Value::Bool(true));
+        probe.insert(key("proxies"), Value::Sequence(members.clone()));
+        groups.push(Value::Mapping(probe));
+
+        let mut listener = serde_yaml::Mapping::new();
+        listener.insert(key("name"), Value::String(listener_name));
+        listener.insert(key("type"), key("mixed"));
+        listener.insert(key("listen"), key("127.0.0.1"));
+        listener.insert(key("port"), Value::Number(u64::from(port).into()));
+        listener.insert(key("proxy"), Value::String(group_name));
+        listeners.push(Value::Mapping(listener));
+    }
+
+    map.insert(key("proxy-groups"), Value::Sequence(groups));
     map.insert(key("listeners"), Value::Sequence(listeners));
 }
 
-/// Port of the `billow-probe` listener in a generated config (R1).
+/// Active hidden `BILLOW-PROBE*` slots present in a generated config (R8, ADR-3).
+fn probe_listener_slots(config: &Value) -> Vec<crate::probe::ProbeSlot> {
+    let Some(listeners) = mapping_get(config, "listeners").and_then(Value::as_sequence) else {
+        return Vec::new();
+    };
+    let mut slots: Vec<(usize, crate::probe::ProbeSlot)> = Vec::new();
+    for listener in listeners {
+        let Some(name) = read_string(listener, "name") else {
+            continue;
+        };
+        if !nodes::is_probe_listener(&name) {
+            continue;
+        }
+        let Some(port) = read_i64(listener, "port")
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+        else {
+            continue;
+        };
+        let group = read_string(listener, "proxy").unwrap_or_else(|| nodes::PROBE_GROUP.to_string());
+        let order = if name == nodes::PROBE_LISTENER {
+            0
+        } else {
+            name.strip_prefix(nodes::PROBE_LISTENER)
+                .and_then(|s| s.strip_prefix('-'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(99)
+        };
+        slots.push((order, crate::probe::ProbeSlot { group, port }));
+    }
+    slots.sort_by_key(|(order, _)| *order);
+    slots.into_iter().map(|(_, slot)| slot).collect()
+}
+
+/// Port of the primary `billow-probe` listener in a generated config (R1).
 fn probe_listener_port(config: &Value) -> Option<u16> {
-    mapping_get(config, "listeners")?
-        .as_sequence()?
-        .iter()
-        .find(|listener| read_string(listener, "name").as_deref() == Some(nodes::PROBE_LISTENER))
-        .and_then(|listener| read_i64(listener, "port"))
-        .and_then(|port| u16::try_from(port).ok())
-        .filter(|port| *port > 0)
+    probe_listener_slots(config).into_iter().next().map(|slot| slot.port)
 }
 
 fn overlay_sniffer(sniffer: &mut serde_yaml::Mapping, settings: &KernelSettings) {
@@ -8854,9 +9461,28 @@ impl ProfileBook {
             self.notice = Some("请先断开连接再删除当前配置".to_string());
             return self.snapshot();
         }
+        let removed_name = self.profiles[index].name.clone();
         self.profiles.remove(index);
         self.delays.remove(id);
         self.visual_rules.remove_profile_rules(id);
+        // Protect composite profiles referencing the deleted member: keep their
+        // last working YAML intact and record the missing member notice (R8).
+        for composite in &mut self.profiles {
+            if composite.kind == ProfileKind::Composite {
+                if let Some(cfg) = composite.composite.as_mut() {
+                    if cfg.member_ids.iter().any(|mid| mid == id) {
+                        let label = if removed_name.trim().is_empty() {
+                            id.to_string()
+                        } else {
+                            removed_name.clone()
+                        };
+                        if !cfg.missing_members.contains(&label) {
+                            cfg.missing_members.push(label);
+                        }
+                    }
+                }
+            }
+        }
         if active {
             self.active_id = None;
             self.disabled_rules.clear();
@@ -8866,6 +9492,667 @@ impl ProfileBook {
         self.notice = None;
         self.persist();
         self.snapshot()
+    }
+
+    /// Deep-copies an existing profile into an independent `Local` copy (R3).
+    /// Copies content, inline override, bound override IDs, and profile-scoped
+    /// visual rules without changing `active_id`.
+    pub fn duplicate_profile(&mut self, id: &str) -> Result<ProfileSnapshot, String> {
+        let Some(index) = self.index_of(id) else {
+            return Err(missing_profile());
+        };
+        let source = self.profiles[index].clone();
+        let existing_names: BTreeSet<String> = self
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let copy_name = unique_profile_copy_name(&source.name, &existing_names);
+        let new_id = format!("p{}", self.next_id);
+        self.next_id += 1;
+
+        let now = now_ms();
+        let cloned = Profile {
+            id: new_id.clone(),
+            name: copy_name,
+            kind: ProfileKind::Local,
+            source: String::new(),
+            user_agent: String::new(),
+            content: source.content,
+            override_text: source.override_text,
+            applied_override: source.applied_override,
+            override_ids: source.override_ids,
+            override_error: None,
+            failure: None,
+            refresh_failure: None,
+            last_success_ms: Some(now),
+            usage: None,
+            selected: source.selected,
+            fixed: source.fixed,
+            interval_hours: 0,
+            age_key: String::new(),
+            updated_ms: Some(now),
+            proxy_count: source.proxy_count,
+            refresh_revision: 0,
+            node_metadata: OnceLock::new(),
+            auto_test: false,
+            auto_hide_timeouts: false,
+            hide_threshold: source.hide_threshold,
+            timeout_streaks: BTreeMap::new(),
+            composite: None,
+        };
+        self.profiles.push(cloned);
+
+        // Deep-copy profile-scoped visual rules for the new profile copy.
+        self.visual_rules.normalize();
+        let source_rules: Vec<VisualRule> = self
+            .visual_rules
+            .rules
+            .iter()
+            .filter(|rule| {
+                matches!(
+                    &rule.scope,
+                    visual_rules::VisualRuleScope::Profile { profile_id } if profile_id == id
+                )
+            })
+            .cloned()
+            .collect();
+        for mut rule in source_rules {
+            rule.id = self.visual_rules.alloc_id();
+            rule.scope = visual_rules::VisualRuleScope::Profile {
+                profile_id: new_id.clone(),
+            };
+            self.visual_rules.rules.push(rule);
+        }
+
+        self.input_error = None;
+        self.persist_checked()?;
+        Ok(self.snapshot())
+    }
+
+    /// Returns `(name, raw_content)` for a saved profile (used by YAML export, R3).
+    pub fn profile_name_and_content(&self, id: &str) -> Option<(String, String)> {
+        self.profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| (profile.name.clone(), profile.content.clone()))
+    }
+
+    /// Resolves read-only details and shareable URI for any node (subscription,
+    /// provider cache, or custom node) with runtime metadata fallback (R2).
+    pub fn node_detail(
+        &self,
+        name: &str,
+        provider_home: Option<&std::path::Path>,
+    ) -> Result<nodes::NodeDetailView, String> {
+        let effective = self.effective_config().ok();
+        let runtime = self.runtime_catalog.as_ref();
+        nodes::resolve_node_detail(name, effective.as_deref(), provider_home, Some(runtime))
+    }
+
+    /// Updates desktop per-app / per-process split routing settings (R6, ADR-1).
+    pub fn set_desktop_app_split(
+        &mut self,
+        split: DesktopAppSplit,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> Result<ProfileSnapshot, String> {
+        if split.enabled {
+            match self.platform {
+                ClientPlatform::MacPacketTunnel => {
+                    return Err(crate::i18n::tr_args(
+                        crate::i18n::Key::DesktopAppSplitUnsupported,
+                        &[("reason", "macOS Packet Tunnel App Sandbox")],
+                    ));
+                }
+                ClientPlatform::Android | ClientPlatform::Ios => {
+                    return Err(crate::i18n::tr_args(
+                        crate::i18n::Key::DesktopAppSplitUnsupported,
+                        &[("reason", self.platform.as_str())],
+                    ));
+                }
+                ClientPlatform::Desktop => {}
+            }
+        }
+        split.validate()?;
+        let mut next = self.settings.clone();
+        next.desktop_app_split = split.normalized();
+        let snap = self.save_device_settings(next, kernel, proxy, tun, vpn);
+        if let Some(err) = snap.input_error.clone() {
+            return Err(err);
+        }
+        Ok(snap)
+    }
+
+    /// Creates or updates a local multi-subscription composite profile (R8).
+    pub fn save_composite_profile(
+        &mut self,
+        input: SaveCompositeProfileInput,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let target_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let existing_index = match &target_id {
+            Some(id) => {
+                let Some(idx) = self.index_of(id) else {
+                    return Err(missing_profile());
+                };
+                if self.profiles[idx].kind != ProfileKind::Composite {
+                    return Err("仅组合配置支持编辑成员来源".to_string());
+                }
+                Some(idx)
+            }
+            None => None,
+        };
+        let mut config = normalize_composite_config(input.config, target_id.as_deref());
+        let synthesized = self.synthesize_composite_yaml(&config)?;
+        config.missing_members = synthesized.missing_members.clone();
+        let name = clean_name(&input.name, "组合配置");
+        let now = now_ms();
+
+        match existing_index {
+            Some(index) => {
+                if !self.profiles[index].content.trim().is_empty()
+                    && self.profiles[index].content != synthesized.yaml
+                {
+                    self.capture_profile_snapshot(index, SnapshotTrigger::YamlEdit);
+                }
+                let profile_id = self.profiles[index].id.clone();
+                let profile = &mut self.profiles[index];
+                profile.name = name;
+                profile.content = synthesized.yaml;
+                profile.proxy_count = synthesized.proxy_count;
+                profile.updated_ms = Some(now);
+                profile.last_success_ms = Some(now);
+                profile.refresh_revision += 1;
+                profile.failure = None;
+                profile.refresh_failure = None;
+                profile.node_metadata.take();
+                profile.composite = Some(config.clone());
+                self.input_error = None;
+                self.persist_checked()?;
+                if self.active_id.as_deref() == Some(profile_id.as_str()) {
+                    self.disabled_rules.clear();
+                    self.recompute_effective();
+                    if kernel.running()
+                        && matches!(
+                            self.platform,
+                            ClientPlatform::Desktop | ClientPlatform::MacPacketTunnel
+                        )
+                    {
+                        let tun = self.takeover.tun;
+                        if let Err(StartError::Failed(msg) | StartError::Idle(msg)) =
+                            self.reload(kernel, tun, None)
+                        {
+                            self.notice = Some(msg);
+                        }
+                    }
+                }
+            }
+            None => {
+                let id = format!("p{}", self.next_id);
+                self.next_id += 1;
+                self.profiles.push(Profile {
+                    id,
+                    name,
+                    kind: ProfileKind::Composite,
+                    source: String::new(),
+                    user_agent: String::new(),
+                    content: synthesized.yaml,
+                    override_text: String::new(),
+                    applied_override: String::new(),
+                    override_ids: Vec::new(),
+                    override_error: None,
+                    failure: None,
+                    refresh_failure: None,
+                    last_success_ms: Some(now),
+                    usage: None,
+                    selected: BTreeMap::new(),
+                    fixed: BTreeMap::new(),
+                    interval_hours: 0,
+                    age_key: String::new(),
+                    updated_ms: Some(now),
+                    proxy_count: synthesized.proxy_count,
+                    refresh_revision: 0,
+                    node_metadata: OnceLock::new(),
+                    auto_test: false,
+                    auto_hide_timeouts: false,
+                    hide_threshold: DEFAULT_HIDE_THRESHOLD,
+                    timeout_streaks: BTreeMap::new(),
+                    composite: Some(config.clone()),
+                });
+                self.input_error = None;
+                self.persist_checked()?;
+            }
+        }
+        if !config.missing_members.is_empty() {
+            self.notice = Some(crate::i18n::tr_args(
+                crate::i18n::Key::CompositeMissingMembers,
+                &[("names", &config.missing_members.join("、"))],
+            ));
+        }
+        Ok(self.publish(kernel))
+    }
+
+    /// Re-synthesizes a composite profile from its current member profiles while
+    /// preserving its bound overrides, inline override, visual rules, and last
+    /// working YAML on failure (R8).
+    pub fn resync_composite_profile(
+        &mut self,
+        id: &str,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<ProfileSnapshot, String> {
+        let Some(index) = self.index_of(id) else {
+            return Err(missing_profile());
+        };
+        if self.profiles[index].kind != ProfileKind::Composite {
+            return Err("仅组合配置支持重新合成".to_string());
+        }
+        let Some(mut config) = self.profiles[index].composite.clone() else {
+            return Err(crate::i18n::tr(crate::i18n::Key::CompositeNeedMembers).to_string());
+        };
+        match self.synthesize_composite_yaml(&config) {
+            Ok(synthesized) => {
+                config.missing_members = synthesized.missing_members.clone();
+                if !self.profiles[index].content.trim().is_empty()
+                    && self.profiles[index].content != synthesized.yaml
+                {
+                    self.capture_profile_snapshot(index, SnapshotTrigger::SubscriptionUpdate);
+                }
+                let now = now_ms();
+                let profile = &mut self.profiles[index];
+                profile.content = synthesized.yaml;
+                profile.proxy_count = synthesized.proxy_count;
+                profile.updated_ms = Some(now);
+                profile.last_success_ms = Some(now);
+                profile.refresh_revision += 1;
+                profile.failure = None;
+                profile.refresh_failure = None;
+                profile.node_metadata.take();
+                profile.composite = Some(config.clone());
+                self.persist_checked()?;
+
+                let active = self.active_id.as_deref() == Some(id);
+                if active {
+                    self.disabled_rules.clear();
+                    self.recompute_effective();
+                    if kernel.running() {
+                        let result = if self.platform == ClientPlatform::Android {
+                            self.reload_android_config(kernel)
+                        } else {
+                            self.reload(kernel, self.takeover.tun, None)
+                        };
+                        if let Err(StartError::Failed(msg) | StartError::Idle(msg)) = result {
+                            self.notice = Some(msg);
+                        } else {
+                            self.sync_runtime(kernel);
+                        }
+                    }
+                }
+                if !config.missing_members.is_empty() {
+                    self.notice = Some(crate::i18n::tr_args(
+                        crate::i18n::Key::CompositeMissingMembers,
+                        &[("names", &config.missing_members.join("、"))],
+                    ));
+                }
+                Ok(self.publish(kernel))
+            }
+            Err(reason) => {
+                // Keep previous working composite YAML intact.
+                let missing = self.collect_missing_composite_members(&config);
+                if let Some(cfg) = self.profiles[index].composite.as_mut() {
+                    cfg.missing_members = missing;
+                }
+                self.profiles[index].refresh_failure = Some(reason.clone());
+                self.persist();
+                Err(reason)
+            }
+        }
+    }
+
+    fn collect_missing_composite_members(&self, config: &CompositeConfig) -> Vec<String> {
+        let mut missing = Vec::new();
+        for member_id in &config.member_ids {
+            match self.profiles.iter().find(|p| &p.id == member_id) {
+                None => missing.push(member_id.clone()),
+                Some(member)
+                    if member.kind == ProfileKind::Composite
+                        || member.content.trim().is_empty() =>
+                {
+                    missing.push(member.name.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        missing
+    }
+
+    fn synthesize_composite_yaml(
+        &self,
+        config: &CompositeConfig,
+    ) -> Result<CompositeSynthesis, String> {
+        if config.member_ids.is_empty() && !config.include_custom_nodes {
+            return Err(crate::i18n::tr(crate::i18n::Key::CompositeNeedMembers).to_string());
+        }
+        let include_kw: Vec<String> = config
+            .include_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let exclude_kw: Vec<String> = config
+            .exclude_keywords
+            .iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let name_allowed = |name: &str| -> bool {
+            let lower = name.to_ascii_lowercase();
+            if !include_kw.is_empty() && !include_kw.iter().any(|kw| lower.contains(kw)) {
+                return false;
+            }
+            if exclude_kw.iter().any(|kw| lower.contains(kw)) {
+                return false;
+            }
+            true
+        };
+
+        let mut missing_members = Vec::new();
+        // (source_label, Vec<proxy_mapping>)
+        let mut collected_sources: Vec<(String, Vec<serde_yaml::Mapping>)> = Vec::new();
+
+        for member_id in &config.member_ids {
+            let Some(member) = self.profiles.iter().find(|p| &p.id == member_id) else {
+                missing_members.push(member_id.clone());
+                continue;
+            };
+            if member.kind == ProfileKind::Composite || member.content.trim().is_empty() {
+                missing_members.push(member.name.clone());
+                continue;
+            }
+            let Ok(doc) = parse_config(&member.content) else {
+                missing_members.push(member.name.clone());
+                continue;
+            };
+            let proxies: Vec<serde_yaml::Mapping> = mapping_get(&doc, "proxies")
+                .and_then(Value::as_sequence)
+                .map(|seq| {
+                    seq.iter()
+                        .filter_map(Value::as_mapping)
+                        .filter(|map| {
+                            map.get(Value::String("name".to_string()))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .is_some_and(|name| !name.is_empty() && name_allowed(name))
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !proxies.is_empty() {
+                collected_sources.push((member.name.clone(), proxies));
+            }
+        }
+
+        if config.include_custom_nodes {
+            if let Ok(standalone) = custom_nodes::generate_standalone_yaml(&self.custom_nodes) {
+                if let Ok(doc) = parse_config(&standalone.yaml) {
+                    let proxies: Vec<serde_yaml::Mapping> = mapping_get(&doc, "proxies")
+                        .and_then(Value::as_sequence)
+                        .map(|seq| {
+                            seq.iter()
+                                .filter_map(Value::as_mapping)
+                                .filter(|map| {
+                                    map.get(Value::String("name".to_string()))
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .is_some_and(|name| !name.is_empty() && name_allowed(name))
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !proxies.is_empty() {
+                        collected_sources.push((CUSTOM_PROFILE_NAME.to_string(), proxies));
+                    }
+                }
+            }
+        }
+
+        let mut used_names: BTreeSet<String> = ["PROXY", "AUTO", "DIRECT", "REJECT", "REJECT-DROP", "PASS"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut merged_proxies: Vec<Value> = Vec::new();
+        let mut all_proxy_names: Vec<String> = Vec::new();
+        let mut per_source_groups: Vec<(String, Vec<String>)> = Vec::new();
+
+        for (source_label, source_proxies) in collected_sources {
+            let mut renamed_in_source: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let mut staged: Vec<(String, serde_yaml::Mapping)> = Vec::new();
+
+            for mut proxy in source_proxies {
+                let raw_name = proxy
+                    .get(Value::String("name".to_string()))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                if raw_name.is_empty() {
+                    continue;
+                }
+                let final_name = if !used_names.contains(&raw_name) {
+                    raw_name.clone()
+                } else {
+                    match config.dedup {
+                        CompositeDedupStrategy::KeepFirst => continue,
+                        CompositeDedupStrategy::PrefixSource => {
+                            let base = format!("[{source_label}] {raw_name}");
+                            if !used_names.contains(&base) {
+                                base
+                            } else {
+                                let mut idx = 2usize;
+                                loop {
+                                    let cand = format!("{base} #{idx}");
+                                    if !used_names.contains(&cand) {
+                                        break cand;
+                                    }
+                                    idx += 1;
+                                }
+                            }
+                        }
+                        CompositeDedupStrategy::AppendIndex => {
+                            let mut idx = 2usize;
+                            loop {
+                                let cand = format!("{raw_name} #{idx}");
+                                if !used_names.contains(&cand) {
+                                    break cand;
+                                }
+                                idx += 1;
+                            }
+                        }
+                    }
+                };
+                used_names.insert(final_name.clone());
+                if final_name != raw_name {
+                    renamed_in_source.insert(raw_name.clone(), final_name.clone());
+                    proxy.insert(
+                        Value::String("name".to_string()),
+                        Value::String(final_name.clone()),
+                    );
+                }
+                staged.push((final_name, proxy));
+            }
+
+            let mut source_node_names = Vec::with_capacity(staged.len());
+            for (final_name, mut proxy) in staged {
+                // Keep intra-source dialer-proxy links intact when a hop was renamed.
+                if let Some(dialer) = proxy
+                    .get(Value::String("dialer-proxy".to_string()))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_string)
+                {
+                    if let Some(mapped) = renamed_in_source.get(&dialer) {
+                        proxy.insert(
+                            Value::String("dialer-proxy".to_string()),
+                            Value::String(mapped.clone()),
+                        );
+                    }
+                }
+                source_node_names.push(final_name.clone());
+                all_proxy_names.push(final_name);
+                merged_proxies.push(Value::Mapping(proxy));
+            }
+            if !source_node_names.is_empty() {
+                per_source_groups.push((source_label, source_node_names));
+            }
+        }
+
+        if merged_proxies.is_empty() {
+            return Err(crate::i18n::tr(crate::i18n::Key::CompositeNoNodes).to_string());
+        }
+
+        let key = |s: &str| Value::String(s.to_string());
+        let str_seq = |items: &[&str]| {
+            Value::Sequence(items.iter().map(|s| Value::String((*s).to_string())).collect())
+        };
+
+        let mut proxy_groups = Vec::new();
+        let mut select_members: Vec<Value> = vec![key("AUTO")];
+
+        let mut source_group_entries: Vec<(String, Vec<String>)> = Vec::new();
+        if per_source_groups.len() >= 2 {
+            let mut group_names = used_names.clone();
+            for (label, nodes) in per_source_groups {
+                let mut gname = label.clone();
+                if group_names.contains(&gname) {
+                    let mut idx = 2usize;
+                    loop {
+                        let cand = format!("{label} #{idx}");
+                        if !group_names.contains(&cand) {
+                            gname = cand;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                group_names.insert(gname.clone());
+                select_members.push(Value::String(gname.clone()));
+                source_group_entries.push((gname, nodes));
+            }
+        }
+        select_members.extend(all_proxy_names.iter().cloned().map(Value::String));
+        select_members.push(key("DIRECT"));
+
+        let mut select_group = serde_yaml::Mapping::new();
+        select_group.insert(key("name"), key("PROXY"));
+        select_group.insert(key("type"), key("select"));
+        select_group.insert(key("proxies"), Value::Sequence(select_members));
+        proxy_groups.push(Value::Mapping(select_group));
+
+        let mut auto_group = serde_yaml::Mapping::new();
+        auto_group.insert(key("name"), key("AUTO"));
+        auto_group.insert(key("type"), key("url-test"));
+        auto_group.insert(
+            key("proxies"),
+            Value::Sequence(all_proxy_names.iter().cloned().map(Value::String).collect()),
+        );
+        auto_group.insert(key("url"), key("http://www.gstatic.com/generate_204"));
+        auto_group.insert(key("interval"), Value::Number(300u64.into()));
+        auto_group.insert(key("tolerance"), Value::Number(50u64.into()));
+        proxy_groups.push(Value::Mapping(auto_group));
+
+        for (gname, nodes) in source_group_entries {
+            let mut sg = serde_yaml::Mapping::new();
+            sg.insert(key("name"), Value::String(gname));
+            sg.insert(key("type"), key("select"));
+            sg.insert(
+                key("proxies"),
+                Value::Sequence(nodes.into_iter().map(Value::String).collect()),
+            );
+            proxy_groups.push(Value::Mapping(sg));
+        }
+
+        let mut dns = serde_yaml::Mapping::new();
+        dns.insert(key("enable"), Value::Bool(true));
+        dns.insert(key("ipv6"), Value::Bool(true));
+        dns.insert(key("enhanced-mode"), key("fake-ip"));
+        dns.insert(key("fake-ip-range"), key("198.18.0.1/16"));
+        dns.insert(key("default-nameserver"), str_seq(&["223.5.5.5", "119.29.29.29"]));
+        dns.insert(
+            key("nameserver"),
+            str_seq(&["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"]),
+        );
+        dns.insert(
+            key("fallback"),
+            str_seq(&["https://1.1.1.1/dns-query", "https://dns.google/dns-query"]),
+        );
+        let mut fallback_filter = serde_yaml::Mapping::new();
+        fallback_filter.insert(key("geoip"), Value::Bool(true));
+        fallback_filter.insert(key("geoip-code"), key("CN"));
+        fallback_filter.insert(key("ipcidr"), str_seq(&["240.0.0.0/4"]));
+        dns.insert(key("fallback-filter"), Value::Mapping(fallback_filter));
+
+        let rules = str_seq(&[
+            "GEOIP,private,DIRECT,no-resolve",
+            "GEOSITE,cn,DIRECT",
+            "GEOIP,cn,DIRECT,no-resolve",
+            "MATCH,PROXY",
+        ]);
+
+        let mut root = serde_yaml::Mapping::new();
+        root.insert(key("mixed-port"), Value::Number(7890u64.into()));
+        root.insert(key("allow-lan"), Value::Bool(false));
+        root.insert(key("mode"), key("rule"));
+        root.insert(key("log-level"), key("info"));
+        root.insert(key("ipv6"), Value::Bool(true));
+        root.insert(key("unified-delay"), Value::Bool(true));
+        root.insert(key("tcp-concurrent"), Value::Bool(true));
+        root.insert(key("dns"), Value::Mapping(dns));
+        root.insert(key("proxies"), Value::Sequence(merged_proxies));
+        root.insert(key("proxy-groups"), Value::Sequence(proxy_groups));
+        root.insert(key("rules"), rules);
+
+        let yaml = serde_yaml::to_string(&Value::Mapping(root)).map_err(|_| content_error())?;
+        Ok(CompositeSynthesis {
+            yaml,
+            proxy_count: all_proxy_names.len(),
+            missing_members,
+        })
+    }
+
+    fn auto_resync_dependent_composites(
+        &mut self,
+        member_id: &str,
+        kernel: &mut dyn KernelLaunch,
+    ) -> bool {
+        let targets: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|p| {
+                p.kind == ProfileKind::Composite
+                    && p.composite.as_ref().is_some_and(|cfg| {
+                        cfg.auto_resync && cfg.member_ids.iter().any(|mid| mid == member_id)
+                    })
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        let mut reloaded_active = false;
+        for cid in targets {
+            let active = self.active_id.as_deref() == Some(cid.as_str());
+            if self.resync_composite_profile(&cid, kernel).is_ok() && active && kernel.running() {
+                reloaded_active = true;
+            }
+        }
+        reloaded_active
     }
 
     pub fn rename_profile(&mut self, id: &str, name: &str) -> ProfileSnapshot {
@@ -9148,7 +10435,8 @@ impl ProfileBook {
         }
         self.prune_timeout_streaks(index, live);
         self.persist();
-        live
+        let composite_reloaded = self.auto_resync_dependent_composites(&request.id, kernel);
+        live || composite_reloaded
     }
 
     /// Drop streaks of nodes the refreshed profile no longer has, so the map
@@ -9596,6 +10884,7 @@ impl ProfileBook {
         settings.kill_switch_allow_lan = self.settings.kill_switch_allow_lan;
         if settings.node_probe != self.settings.node_probe {
             self.node_probe_suppressed = false;
+            self.node_probe_single_slot = false;
         }
         self.save_device_settings(settings, kernel, proxy, tun, vpn)
     }
@@ -11856,17 +13145,36 @@ impl ProfileBook {
     /// Captures a full workspace snapshot before applying an `AutoSyncPull` backup (R3 / R6).
     #[allow(dead_code)]
     pub fn capture_auto_sync_snapshot(&self) -> Option<SnapshotMeta> {
+        self.capture_workspace_backup_snapshot(SnapshotTrigger::AutoSyncPull, None)
+    }
+
+    /// Captures an automatic local protection snapshot before restoring a local
+    /// or remote backup (R7).
+    pub fn capture_pre_restore_snapshot(&self) -> Option<SnapshotMeta> {
+        self.capture_workspace_backup_snapshot(
+            SnapshotTrigger::AutoSyncPull,
+            Some(crate::i18n::tr(crate::i18n::Key::BackupPreRestoreSnapshot).to_string()),
+        )
+    }
+
+    fn capture_workspace_backup_snapshot(
+        &self,
+        trigger: SnapshotTrigger,
+        custom_note: Option<String>,
+    ) -> Option<SnapshotMeta> {
         let backup = self.backup_state();
         let proxy_count: usize = self.profiles.iter().map(|p| p.proxy_count).sum();
-        let summary = format!(
-            "{} 份配置 · {} 条覆写 · {} 条规则",
-            backup.profiles.len(),
-            backup.override_library.items.len(),
-            backup.visual_rules.rules.len()
-        );
+        let summary = custom_note.unwrap_or_else(|| {
+            format!(
+                "{} 份配置 · {} 条覆写 · {} 条规则",
+                backup.profiles.len(),
+                backup.override_library.items.len(),
+                backup.visual_rules.rules.len()
+            )
+        });
         let payload = SnapshotPayload::WorkspaceBackup { backup };
         match self.snapshots.capture(
-            SnapshotTrigger::AutoSyncPull,
+            trigger,
             SnapshotScope::Workspace,
             &payload,
             proxy_count,
@@ -11875,10 +13183,426 @@ impl ProfileBook {
         ) {
             Ok(meta) => meta,
             Err(err) => {
-                eprintln!("[billow] auto-sync snapshot capture warning: {err}");
+                eprintln!("[billow] workspace backup snapshot warning: {err}");
                 None
             }
         }
+    }
+
+    /// Creates an explicit manual snapshot checkpoint with a custom user note (R3).
+    pub fn create_manual_snapshot(
+        &self,
+        scope: &str,
+        profile_id: Option<&str>,
+        note: Option<&str>,
+    ) -> Result<SnapshotMeta, String> {
+        let cleaned_note: String = note
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect();
+        let summary = if cleaned_note.is_empty() {
+            crate::i18n::tr(crate::i18n::Key::ManualCheckpointDefaultNote).to_string()
+        } else {
+            cleaned_note
+        };
+        let normalized_scope = scope.trim().to_ascii_lowercase();
+        let captured = match normalized_scope.as_str() {
+            "profile" => {
+                let target_id = profile_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        self.active_id
+                            .as_deref()
+                            .filter(|id| *id != CUSTOM_PROFILE_ID)
+                    })
+                    .ok_or_else(missing_profile)?;
+                let Some(index) = self.index_of(target_id) else {
+                    return Err(missing_profile());
+                };
+                let profile = &self.profiles[index];
+                let profile_visual_rules: Vec<VisualRule> = self
+                    .visual_rules
+                    .rules
+                    .iter()
+                    .filter(|rule| {
+                        matches!(
+                            &rule.scope,
+                            visual_rules::VisualRuleScope::Profile { profile_id }
+                                if profile_id == &profile.id
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                let rule_count = count_rules(&profile.content);
+                let payload = SnapshotPayload::Profile {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    content: profile.content.clone(),
+                    override_text: profile.override_text.clone(),
+                    applied_override: profile.applied_override.clone(),
+                    override_ids: profile.override_ids.clone(),
+                    profile_visual_rules,
+                };
+                self.snapshots.capture(
+                    SnapshotTrigger::ManualCheckpoint,
+                    SnapshotScope::Profile {
+                        profile_id: profile.id.clone(),
+                        profile_name: profile.name.clone(),
+                    },
+                    &payload,
+                    profile.proxy_count,
+                    rule_count,
+                    summary,
+                )?
+            }
+            "rules_and_overrides" => {
+                let profile_override_ids: BTreeMap<String, Vec<String>> = self
+                    .profiles
+                    .iter()
+                    .filter(|p| !p.override_ids.is_empty())
+                    .map(|p| (p.id.clone(), p.override_ids.clone()))
+                    .collect();
+                let payload = SnapshotPayload::RulesAndOverrides {
+                    override_library: self.override_library.clone(),
+                    visual_rules: self.visual_rules.clone(),
+                    profile_override_ids,
+                };
+                self.snapshots.capture(
+                    SnapshotTrigger::ManualCheckpoint,
+                    SnapshotScope::Workspace,
+                    &payload,
+                    self.profiles.len(),
+                    self.visual_rules.rules.len(),
+                    summary,
+                )?
+            }
+            _ => {
+                let backup = self.backup_state();
+                let proxy_count: usize = self.profiles.iter().map(|p| p.proxy_count).sum();
+                let payload = SnapshotPayload::WorkspaceBackup { backup };
+                self.snapshots.capture(
+                    SnapshotTrigger::ManualCheckpoint,
+                    SnapshotScope::Workspace,
+                    &payload,
+                    proxy_count,
+                    self.visual_rules.rules.len(),
+                    summary,
+                )?
+            }
+        };
+        captured.ok_or_else(|| "快照未能保存".to_string())
+    }
+
+    /// Read-only full override pipeline preview (R4):
+    /// `raw` -> `global_overrides` -> `profile_overrides` -> `inline_override` -> `visual_rules`.
+    /// Returns per-stage summaries, line diff deltas, script logs, error stage
+    /// pinpointing, and bounded YAML truncation so massive configs never freeze the UI.
+    pub fn preview_full_override_pipeline(
+        &self,
+        id: &str,
+        inline_draft: Option<&str>,
+    ) -> Result<FullOverridePreview, String> {
+        let Some(profile) = self.profiles.iter().find(|profile| profile.id == id) else {
+            return Err(missing_profile());
+        };
+        let inline_text = inline_draft.unwrap_or(&profile.override_text);
+        let mut doc = parse_config(&profile.content).map_err(|_| content_error())?;
+        let mut stages: Vec<PipelineStageSummary> = Vec::with_capacity(5);
+        let mut all_logs: Vec<String> = Vec::new();
+        let mut visual_rule_warnings: Vec<VisualRuleWarning> = Vec::new();
+        let mut error_stage: Option<String> = None;
+        let mut error_message: Option<String> = None;
+
+        // Stage 1: Raw subscription
+        let mut prev_doc = doc.clone();
+        let mut prev_yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+        let (raw_preview, raw_truncated, raw_lines) = truncate_yaml_preview(&prev_yaml);
+        stages.push(PipelineStageSummary {
+            stage: "raw".to_string(),
+            label: "原始订阅".to_string(),
+            steps: Vec::new(),
+            counts: pipeline_stage_counts(&doc, raw_lines),
+            changed_keys: Vec::new(),
+            added_lines: 0,
+            removed_lines: 0,
+            yaml_preview: raw_preview,
+            truncated: raw_truncated,
+            total_lines: raw_lines,
+            error: None,
+        });
+
+        // Stage 2: Global overrides
+        let global_lib = OverrideLibraryState {
+            next_id: self.override_library.next_id,
+            items: self
+                .override_library
+                .items
+                .iter()
+                .filter(|item| item.global)
+                .cloned()
+                .collect(),
+        };
+        let global_applied_ids: BTreeSet<String> = global_lib
+            .items
+            .iter()
+            .filter(|item| item.enabled)
+            .map(|item| item.id.clone())
+            .collect();
+        match override_library::apply_override_chain(
+            &mut doc,
+            &global_lib,
+            &[],
+            "",
+            &profile.name,
+            parse_yaml,
+            ChainApplyOptions::default(),
+        ) {
+            Ok(outcome) => {
+                all_logs.extend(outcome.logs.iter().cloned());
+                let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+                let (preview, truncated, total_lines) = truncate_yaml_preview(&yaml);
+                let (added_lines, removed_lines) = fast_line_diff_counts(&prev_yaml, &yaml);
+                let changed_keys = diff_top_level_keys(&prev_doc, &doc);
+                stages.push(PipelineStageSummary {
+                    stage: "global_overrides".to_string(),
+                    label: "全局覆写".to_string(),
+                    steps: outcome.steps,
+                    counts: pipeline_stage_counts(&doc, total_lines),
+                    changed_keys,
+                    added_lines,
+                    removed_lines,
+                    yaml_preview: preview,
+                    truncated,
+                    total_lines,
+                    error: None,
+                });
+                prev_doc = doc.clone();
+                prev_yaml = yaml;
+            }
+            Err(err) => {
+                let reason = err.display_reason();
+                for step in &err.steps {
+                    all_logs.extend(step.logs.iter().cloned());
+                }
+                let (preview, truncated, total_lines) = truncate_yaml_preview(&prev_yaml);
+                stages.push(PipelineStageSummary {
+                    stage: "global_overrides".to_string(),
+                    label: "全局覆写".to_string(),
+                    steps: err.steps,
+                    counts: pipeline_stage_counts(&prev_doc, total_lines),
+                    changed_keys: Vec::new(),
+                    added_lines: 0,
+                    removed_lines: 0,
+                    yaml_preview: preview,
+                    truncated,
+                    total_lines,
+                    error: Some(reason.clone()),
+                });
+                error_stage = Some("global_overrides".to_string());
+                error_message = Some(reason);
+            }
+        }
+
+        // Stage 3: Profile-bound overrides (excluding any already applied globally)
+        if error_stage.is_none() {
+            let profile_lib = OverrideLibraryState {
+                next_id: self.override_library.next_id,
+                items: self
+                    .override_library
+                    .items
+                    .iter()
+                    .filter(|item| !global_applied_ids.contains(&item.id))
+                    .map(|item| {
+                        let mut copy = item.clone();
+                        copy.global = false;
+                        copy
+                    })
+                    .collect(),
+            };
+            let filtered_ids: Vec<String> = profile
+                .override_ids
+                .iter()
+                .filter(|oid| !global_applied_ids.contains(*oid))
+                .cloned()
+                .collect();
+            match override_library::apply_override_chain(
+                &mut doc,
+                &profile_lib,
+                &filtered_ids,
+                "",
+                &profile.name,
+                parse_yaml,
+                ChainApplyOptions::default(),
+            ) {
+                Ok(outcome) => {
+                    all_logs.extend(outcome.logs.iter().cloned());
+                    let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+                    let (preview, truncated, total_lines) = truncate_yaml_preview(&yaml);
+                    let (added_lines, removed_lines) = fast_line_diff_counts(&prev_yaml, &yaml);
+                    let changed_keys = diff_top_level_keys(&prev_doc, &doc);
+                    stages.push(PipelineStageSummary {
+                        stage: "profile_overrides".to_string(),
+                        label: "配置覆写".to_string(),
+                        steps: outcome.steps,
+                        counts: pipeline_stage_counts(&doc, total_lines),
+                        changed_keys,
+                        added_lines,
+                        removed_lines,
+                        yaml_preview: preview,
+                        truncated,
+                        total_lines,
+                        error: None,
+                    });
+                    prev_doc = doc.clone();
+                    prev_yaml = yaml;
+                }
+                Err(err) => {
+                    let reason = err.display_reason();
+                    for step in &err.steps {
+                        all_logs.extend(step.logs.iter().cloned());
+                    }
+                    let (preview, truncated, total_lines) = truncate_yaml_preview(&prev_yaml);
+                    stages.push(PipelineStageSummary {
+                        stage: "profile_overrides".to_string(),
+                        label: "配置覆写".to_string(),
+                        steps: err.steps,
+                        counts: pipeline_stage_counts(&prev_doc, total_lines),
+                        changed_keys: Vec::new(),
+                        added_lines: 0,
+                        removed_lines: 0,
+                        yaml_preview: preview,
+                        truncated,
+                        total_lines,
+                        error: Some(reason.clone()),
+                    });
+                    error_stage = Some("profile_overrides".to_string());
+                    error_message = Some(reason);
+                }
+            }
+        }
+
+        // Stage 4: Inline per-profile override
+        if error_stage.is_none() {
+            let empty_lib = OverrideLibraryState::default();
+            match override_library::apply_override_chain(
+                &mut doc,
+                &empty_lib,
+                &[],
+                inline_text,
+                &profile.name,
+                parse_yaml,
+                ChainApplyOptions::default(),
+            ) {
+                Ok(outcome) => {
+                    all_logs.extend(outcome.logs.iter().cloned());
+                    let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+                    let (preview, truncated, total_lines) = truncate_yaml_preview(&yaml);
+                    let (added_lines, removed_lines) = fast_line_diff_counts(&prev_yaml, &yaml);
+                    let changed_keys = diff_top_level_keys(&prev_doc, &doc);
+                    stages.push(PipelineStageSummary {
+                        stage: "inline_override".to_string(),
+                        label: crate::i18n::tr(crate::i18n::Key::OverrideInlineName).to_string(),
+                        steps: outcome.steps,
+                        counts: pipeline_stage_counts(&doc, total_lines),
+                        changed_keys,
+                        added_lines,
+                        removed_lines,
+                        yaml_preview: preview,
+                        truncated,
+                        total_lines,
+                        error: None,
+                    });
+                    prev_doc = doc.clone();
+                    prev_yaml = yaml;
+                }
+                Err(err) => {
+                    let reason = err.display_reason();
+                    for step in &err.steps {
+                        all_logs.extend(step.logs.iter().cloned());
+                    }
+                    let (preview, truncated, total_lines) = truncate_yaml_preview(&prev_yaml);
+                    stages.push(PipelineStageSummary {
+                        stage: "inline_override".to_string(),
+                        label: crate::i18n::tr(crate::i18n::Key::OverrideInlineName).to_string(),
+                        steps: err.steps,
+                        counts: pipeline_stage_counts(&prev_doc, total_lines),
+                        changed_keys: Vec::new(),
+                        added_lines: 0,
+                        removed_lines: 0,
+                        yaml_preview: preview,
+                        truncated,
+                        total_lines,
+                        error: Some(reason.clone()),
+                    });
+                    error_stage = Some("inline_override".to_string());
+                    error_message = Some(reason);
+                }
+            }
+        }
+
+        // Stage 5: Visual routing rules
+        if error_stage.is_none() {
+            let extra_targets = self.custom_extra_targets();
+            let vr = visual_rules::inject_visual_rules(
+                &mut doc,
+                &self.visual_rules,
+                Some(&profile.id),
+                &extra_targets,
+            );
+            let mut steps = Vec::new();
+            if !vr.injected_lines.is_empty() || !vr.warnings.is_empty() {
+                let skipped_reason = if vr.warnings.is_empty() {
+                    None
+                } else {
+                    Some(format!("{} 条规则因策略组不存在已跳过", vr.warnings.len()))
+                };
+                steps.push(OverrideStepTrace {
+                    source_id: "visual_rules".to_string(),
+                    name: "可视化分流规则".to_string(),
+                    kind: "visual_rules".to_string(),
+                    logs: Vec::new(),
+                    error: None,
+                    skipped_reason,
+                });
+            }
+            visual_rule_warnings = vr.warnings;
+            let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+            let (preview, truncated, total_lines) = truncate_yaml_preview(&yaml);
+            let (added_lines, removed_lines) = fast_line_diff_counts(&prev_yaml, &yaml);
+            let changed_keys = diff_top_level_keys(&prev_doc, &doc);
+            stages.push(PipelineStageSummary {
+                stage: "visual_rules".to_string(),
+                label: "可视化分流规则".to_string(),
+                steps,
+                counts: pipeline_stage_counts(&doc, total_lines),
+                changed_keys,
+                added_lines,
+                removed_lines,
+                yaml_preview: preview,
+                truncated,
+                total_lines,
+                error: None,
+            });
+            prev_yaml = yaml;
+        }
+
+        let (final_yaml, final_truncated, final_total_lines) = truncate_yaml_preview(&prev_yaml);
+        Ok(FullOverridePreview {
+            profile_id: profile.id.clone(),
+            profile_name: profile.name.clone(),
+            stages,
+            final_yaml,
+            final_truncated,
+            final_total_lines,
+            logs: all_logs,
+            visual_rule_warnings,
+            error_stage,
+            error: error_message,
+        })
     }
 
     #[allow(dead_code)]
@@ -12139,6 +13863,174 @@ pub struct OverridePreview {
     pub logs: Vec<String>,
     #[serde(default)]
     pub steps: Vec<OverrideStepTrace>,
+}
+
+pub const MAX_PIPELINE_PREVIEW_YAML_BYTES: usize = 128 * 1024;
+pub const MAX_PIPELINE_PREVIEW_YAML_LINES: usize = 2_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelineStageCounts {
+    pub proxies: usize,
+    pub proxy_groups: usize,
+    pub rules: usize,
+    pub lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PipelineStageSummary {
+    pub stage: String,
+    pub label: String,
+    pub steps: Vec<OverrideStepTrace>,
+    pub counts: PipelineStageCounts,
+    pub changed_keys: Vec<String>,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub yaml_preview: String,
+    pub truncated: bool,
+    pub total_lines: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FullOverridePreview {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub stages: Vec<PipelineStageSummary>,
+    pub final_yaml: String,
+    pub final_truncated: bool,
+    pub final_total_lines: usize,
+    pub logs: Vec<String>,
+    pub visual_rule_warnings: Vec<VisualRuleWarning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+struct CompositeSynthesis {
+    yaml: String,
+    proxy_count: usize,
+    missing_members: Vec<String>,
+}
+
+fn normalize_composite_config(mut config: CompositeConfig, self_id: Option<&str>) -> CompositeConfig {
+    let mut seen = BTreeSet::new();
+    let mut member_ids = Vec::new();
+    for raw in config.member_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || self_id == Some(trimmed) {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            member_ids.push(trimmed.to_string());
+        }
+        if member_ids.len() >= 64 {
+            break;
+        }
+    }
+    config.member_ids = member_ids;
+    config.include_keywords = clean_list(config.include_keywords, 100);
+    config.exclude_keywords = clean_list(config.exclude_keywords, 100);
+    config.missing_members = clean_list(config.missing_members, 64);
+    config
+}
+
+fn unique_profile_copy_name(base: &str, existing: &BTreeSet<String>) -> String {
+    let root = base.trim();
+    let root = if root.is_empty() { "配置" } else { root };
+    let first = format!("{root} (副本)");
+    if !existing.contains(&first) {
+        return first;
+    }
+    let mut index = 2usize;
+    loop {
+        let candidate = format!("{root} (副本 {index})");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+fn truncate_yaml_preview(yaml: &str) -> (String, bool, usize) {
+    let total_lines = yaml.lines().count();
+    if total_lines <= MAX_PIPELINE_PREVIEW_YAML_LINES && yaml.len() <= MAX_PIPELINE_PREVIEW_YAML_BYTES {
+        return (yaml.to_string(), false, total_lines);
+    }
+    let mut out = String::with_capacity(MAX_PIPELINE_PREVIEW_YAML_BYTES.min(yaml.len()));
+    let mut kept_lines = 0usize;
+    for line in yaml.lines() {
+        if kept_lines >= MAX_PIPELINE_PREVIEW_YAML_LINES {
+            break;
+        }
+        let needed = line.len() + usize::from(kept_lines > 0);
+        if out.len() + needed > MAX_PIPELINE_PREVIEW_YAML_BYTES {
+            break;
+        }
+        if kept_lines > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        kept_lines += 1;
+    }
+    (out, true, total_lines)
+}
+
+fn pipeline_stage_counts(doc: &Value, lines: usize) -> PipelineStageCounts {
+    let seq_len = |key: &str| {
+        mapping_get(doc, key)
+            .and_then(Value::as_sequence)
+            .map(Vec::len)
+            .unwrap_or(0)
+    };
+    PipelineStageCounts {
+        proxies: seq_len("proxies"),
+        proxy_groups: seq_len("proxy-groups"),
+        rules: seq_len("rules"),
+        lines,
+    }
+}
+
+fn fast_line_diff_counts(before: &str, after: &str) -> (usize, usize) {
+    let mut counts: std::collections::HashMap<&str, isize> = std::collections::HashMap::new();
+    for line in before.lines() {
+        *counts.entry(line).or_insert(0) -= 1;
+    }
+    for line in after.lines() {
+        *counts.entry(line).or_insert(0) += 1;
+    }
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for delta in counts.into_values() {
+        if delta > 0 {
+            added += delta as usize;
+        } else if delta < 0 {
+            removed += (-delta) as usize;
+        }
+    }
+    (added, removed)
+}
+
+fn diff_top_level_keys(before: &Value, after: &Value) -> Vec<String> {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(map) = before.as_mapping() {
+        for k in map.keys().filter_map(Value::as_str) {
+            keys.insert(k.to_string());
+        }
+    }
+    if let Some(map) = after.as_mapping() {
+        for k in map.keys().filter_map(Value::as_str) {
+            keys.insert(k.to_string());
+        }
+    }
+    let mut changed = Vec::new();
+    for key in keys {
+        if mapping_get(before, &key) != mapping_get(after, &key) {
+            changed.push(key);
+        }
+    }
+    changed
 }
 
 enum PrepareError {
@@ -19815,7 +21707,11 @@ proxy-groups:
                     let default = engine == Engine::Rust
                         && match platform {
                             ClientPlatform::Android => true,
-                            ClientPlatform::Desktop => cfg!(any(windows, target_os = "macos")),
+                            ClientPlatform::Desktop => cfg!(any(
+                                windows,
+                                target_os = "macos",
+                                all(target_os = "linux", not(target_os = "android"))
+                            )),
                             _ => false,
                         };
                     assert_eq!(
@@ -22399,7 +24295,8 @@ rules:
         let groups = on_value["proxy-groups"].as_sequence().unwrap();
         let base_groups = base_value["proxy-groups"].as_sequence().unwrap();
         assert_eq!(&groups[..base_groups.len()], &base_groups[..], "user groups untouched");
-        let added = groups.last().unwrap();
+        assert_eq!(groups.len(), base_groups.len() + nodes::PROBE_SLOTS);
+        let added = &groups[base_groups.len()];
         assert_eq!(added["name"].as_str(), Some(nodes::PROBE_GROUP));
         assert_eq!(added["type"].as_str(), Some("select"));
         assert_eq!(added["hidden"].as_bool(), Some(true));
@@ -22408,13 +24305,17 @@ rules:
         assert_eq!(members, ["manual", "auto", "DIRECT"]);
         let listeners = on_value["listeners"].as_sequence().unwrap();
         assert_eq!(listeners[0]["name"].as_str(), Some("own"), "profile listeners stay");
+        assert_eq!(listeners.len(), 1 + nodes::PROBE_SLOTS);
         let listener = &listeners[1];
         assert_eq!(listener["name"].as_str(), Some(nodes::PROBE_LISTENER));
         assert_eq!(listener["type"].as_str(), Some("mixed"));
         assert_eq!(listener["listen"].as_str(), Some("127.0.0.1"));
         assert_eq!(listener["proxy"].as_str(), Some(nodes::PROBE_GROUP));
+        let slots = probe_listener_slots(&on_value);
+        assert_eq!(slots.len(), nodes::PROBE_SLOTS);
         let port = probe_listener_port(&on_value).unwrap();
         assert!(port > 0);
+        assert_eq!(slots[0].port, port);
 
         // Regenerating (a reload, mobile) keeps a single probe group / listener on the same port.
         let (again, _) = apply_settings(&on, &probe, false).unwrap();
@@ -23266,5 +25167,517 @@ rules:
         assert_eq!(book.tun_device().as_deref(), Some("wintun-sub"), "the running config");
         book.settings.tun.device = " Custom ".into();
         assert_eq!(book.tun_device().as_deref(), Some("Custom"), "the configured name wins");
+    }
+
+    #[test]
+    fn desktop_app_split_injects_exclude_and_include_rules_protects_self_and_blocks_sandbox() {
+        let base = "mixed-port: 7890\nmode: rule\nrules:\n  - MATCH,PROXY\n";
+        let (off_yaml, _) = apply_settings(base, &KernelSettings::default(), true).unwrap();
+        let off_doc: Value = serde_yaml::from_str(&off_yaml).unwrap();
+        assert_eq!(off_doc["rules"].as_sequence().unwrap().len(), 1);
+
+        // Exclude mode: prepends PROCESS-NAME / PROCESS-PATH -> DIRECT, strips protected Billow/kernel names,
+        // and forces find-process-mode: always.
+        let exclude = KernelSettings {
+            find_process_mode: Some("off".into()),
+            desktop_app_split: DesktopAppSplit {
+                enabled: true,
+                mode: DesktopAppSplitMode::Exclude,
+                processes: vec![
+                    "firefox".into(),
+                    "/usr/bin/curl".into(),
+                    "billow".into(),
+                    "mihomo".into(),
+                    "billow-kernel".into(),
+                ],
+            },
+            ..Default::default()
+        }
+        .normalized();
+        let (exc_yaml, _) = apply_settings(base, &exclude, true).unwrap();
+        let exc_doc: Value = serde_yaml::from_str(&exc_yaml).unwrap();
+        assert_eq!(exc_doc["find-process-mode"].as_str(), Some("always"));
+        let exc_rules: Vec<&str> = exc_doc["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            exc_rules,
+            vec![
+                "PROCESS-NAME,firefox,DIRECT",
+                "PROCESS-PATH,/usr/bin/curl,DIRECT",
+                "MATCH,PROXY",
+            ]
+        );
+
+        // Include mode (single process): simplifies to NOT,((PROCESS-NAME,...)),DIRECT.
+        let include_one = KernelSettings {
+            desktop_app_split: DesktopAppSplit {
+                enabled: true,
+                mode: DesktopAppSplitMode::Include,
+                processes: vec!["firefox".into(), "billow".into()],
+            },
+            ..Default::default()
+        }
+        .normalized();
+        let (inc1_yaml, _) = apply_settings(base, &include_one, true).unwrap();
+        let inc1_doc: Value = serde_yaml::from_str(&inc1_yaml).unwrap();
+        assert_eq!(
+            inc1_doc["rules"][0].as_str(),
+            Some("NOT,((PROCESS-NAME,firefox)),DIRECT")
+        );
+
+        // Include mode (multiple processes): uses NOT,((OR,(...))),DIRECT.
+        let include_multi = KernelSettings {
+            desktop_app_split: DesktopAppSplit {
+                enabled: true,
+                mode: DesktopAppSplitMode::Include,
+                processes: vec!["firefox".into(), "/usr/bin/curl".into()],
+            },
+            ..Default::default()
+        }
+        .normalized();
+        let (inc2_yaml, _) = apply_settings(base, &include_multi, true).unwrap();
+        let inc2_doc: Value = serde_yaml::from_str(&inc2_yaml).unwrap();
+        assert_eq!(
+            inc2_doc["rules"][0].as_str(),
+            Some("NOT,((OR,((PROCESS-NAME,firefox),(PROCESS-PATH,/usr/bin/curl)))),DIRECT")
+        );
+
+        // Only protected processes => normalized list is empty => zero rules injected.
+        let only_protected = KernelSettings {
+            desktop_app_split: DesktopAppSplit {
+                enabled: true,
+                mode: DesktopAppSplitMode::Include,
+                processes: vec!["billow".into(), "mihomo".into()],
+            },
+            ..Default::default()
+        }
+        .normalized();
+        let (prot_yaml, _) = apply_settings(base, &only_protected, true).unwrap();
+        let prot_doc: Value = serde_yaml::from_str(&prot_yaml).unwrap();
+        assert_eq!(prot_doc["rules"].as_sequence().unwrap().len(), 1);
+
+        // Comma/parens in process entry are rejected.
+        let bad = DesktopAppSplit {
+            enabled: true,
+            mode: DesktopAppSplitMode::Exclude,
+            processes: vec!["bad,name".into()],
+        };
+        assert!(bad.validate().is_err());
+
+        // macOS Packet Tunnel sandbox blocks enabling split routing, allows disabling.
+        let dir = temp_dir("split-sandbox");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::MacPacketTunnel);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        assert!(book
+            .set_desktop_app_split(
+                DesktopAppSplit {
+                    enabled: true,
+                    mode: DesktopAppSplitMode::Exclude,
+                    processes: vec!["firefox".into()],
+                },
+                &mut kernel,
+                &mut proxy,
+                &mut tun,
+                &mut vpn,
+            )
+            .is_err());
+        assert!(book
+            .set_desktop_app_split(
+                DesktopAppSplit::default(),
+                &mut kernel,
+                &mut proxy,
+                &mut tun,
+                &mut vpn,
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn dns_settings_advanced_fields_emit_yaml_and_reject_invalid_values() {
+        let mut policy = BTreeMap::new();
+        policy.insert("+.example.com".to_string(), vec!["https://1.1.1.1/dns-query".to_string()]);
+        let settings = KernelSettings {
+            dns_override: true,
+            dns: DnsSettings {
+                fake_ip_range6: "fdfe:dcba:9876::/64".to_string(),
+                fallback: vec!["https://1.1.1.1/dns-query".to_string()],
+                fallback_filter: FallbackFilterSettings {
+                    geoip: true,
+                    geoip_code: "cn".to_string(),
+                    ipcidr: vec!["240.0.0.0/4".to_string()],
+                    domain: vec!["+.google.com".to_string()],
+                    geosite: vec!["gfw".to_string()],
+                },
+                proxy_server_nameserver: vec!["https://doh.pub/dns-query".to_string()],
+                proxy_server_nameserver_policy: policy.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(settings.validate(None).is_ok());
+        let normalized = settings.normalized();
+        let (yaml, _) = apply_settings("mixed-port: 7890\n", &normalized, true).unwrap();
+        let doc: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert!(DnsImpact::valid_rust_sections(&doc), "must pass Rust DNS validation: {yaml}");
+        assert_eq!(doc["dns"]["fake-ip-range6"].as_str(), Some("fdfe:dcba:9876::/64"));
+        assert_eq!(doc["dns"]["fallback-filter"]["geoip"].as_bool(), Some(true));
+        assert_eq!(doc["dns"]["fallback-filter"]["geoip-code"].as_str(), Some("CN"));
+        assert_eq!(doc["dns"]["fallback-filter"]["ipcidr"][0].as_str(), Some("240.0.0.0/4"));
+        assert_eq!(doc["dns"]["fallback-filter"]["domain"][0].as_str(), Some("+.google.com"));
+        assert_eq!(doc["dns"]["fallback-filter"]["geosite"][0].as_str(), Some("gfw"));
+        assert_eq!(
+            doc["dns"]["proxy-server-nameserver-policy"]["+.example.com"].as_str(),
+            Some("https://1.1.1.1/dns-query")
+        );
+
+        // Invalid fake-ip-range6 (IPv4) rejected.
+        let bad_range6 = KernelSettings {
+            dns_override: true,
+            dns: DnsSettings {
+                fake_ip_range6: "198.18.0.0/16".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_range6.validate(None).is_err());
+
+        // Invalid fallback-filter.ipcidr rejected.
+        let bad_cidr = KernelSettings {
+            dns_override: true,
+            dns: DnsSettings {
+                fallback_filter: FallbackFilterSettings {
+                    ipcidr: vec!["999.0.0.0/8".to_string()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(bad_cidr.validate(None).is_err());
+
+        // proxy-server-nameserver-policy with empty proxy-server-nameserver rejected when dns_override is true.
+        let missing_psns = KernelSettings {
+            dns_override: true,
+            dns: DnsSettings {
+                proxy_server_nameserver: Vec::new(),
+                proxy_server_nameserver_policy: policy,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(missing_psns.validate(None).is_err());
+    }
+
+    #[test]
+    fn composite_profile_synthesizes_dedups_auto_resyncs_and_protects_on_member_delete() {
+        let dir = temp_dir("composite-profile");
+        let mut book = ProfileBook::open(&dir.0);
+        let sub_a = "mixed-port: 7890\nproxies:\n  - {name: 'HK 01', type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: a}\n  - {name: 'JP 01', type: ss, server: 1.1.1.2, port: 443, cipher: aes-128-gcm, password: a}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: ['HK 01', 'JP 01']}\nrules:\n  - MATCH,PROXY\n";
+        let sub_b = "mixed-port: 7890\nproxies:\n  - {name: 'HK 01', type: ss, server: 2.2.2.1, port: 443, cipher: aes-128-gcm, password: b}\n  - {name: 'US 01', type: ss, server: 2.2.2.2, port: 443, cipher: aes-128-gcm, password: b}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: ['HK 01', 'US 01']}\nrules:\n  - MATCH,PROXY\n";
+
+        book.add_subscription("https://example.com/a.yaml");
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let req_a = book.prepare_refresh("p1").unwrap();
+        book.finish_refresh(
+            &req_a,
+            Ok(DownloadedProfile {
+                content: sub_a.to_string(),
+                usage: None,
+                proxy_count: 2,
+            }),
+            &mut kernel,
+        );
+        book.add_local("SubB", sub_b);
+
+        // Save composite with PrefixSource dedup + exclude US.
+        let snap = book
+            .save_composite_profile(
+                SaveCompositeProfileInput {
+                    id: None,
+                    name: "My Combo".into(),
+                    config: CompositeConfig {
+                        member_ids: vec!["p1".into(), "p2".into()],
+                        include_custom_nodes: false,
+                        include_keywords: Vec::new(),
+                        exclude_keywords: vec!["US".into()],
+                        dedup: CompositeDedupStrategy::PrefixSource,
+                        auto_resync: true,
+                        missing_members: Vec::new(),
+                    },
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        let combo = snap.profiles.iter().find(|p| p.kind == "composite").unwrap();
+        assert_eq!(combo.name, "My Combo");
+        assert_eq!(combo.proxy_count, 3, "HK 01, JP 01, and prefixed HK 01 (US excluded)");
+        let combo_id = combo.id.clone();
+        let combo_yaml = book.profile_content(&combo_id).unwrap();
+        let combo_doc: Value = serde_yaml::from_str(&combo_yaml).unwrap();
+        let names: Vec<&str> = combo_doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["HK 01", "JP 01", "[SubB] HK 01"]);
+
+        // Attach inline override to composite and verify member refresh auto-resyncs while keeping override!
+        book.profiles.iter_mut().find(|p| p.id == combo_id).unwrap().override_text =
+            "log-level: debug\n".to_string();
+        let sub_a_v2 = "mixed-port: 7890\nproxies:\n  - {name: 'HK 01', type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: a}\n  - {name: 'SG 01', type: ss, server: 1.1.1.3, port: 443, cipher: aes-128-gcm, password: a}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: ['HK 01', 'SG 01']}\nrules:\n  - MATCH,PROXY\n";
+        let req_a2 = book.prepare_refresh("p1").unwrap();
+        book.finish_refresh(
+            &req_a2,
+            Ok(DownloadedProfile {
+                content: sub_a_v2.to_string(),
+                usage: None,
+                proxy_count: 2,
+            }),
+            &mut kernel,
+        );
+        let updated_combo = book.profiles.iter().find(|p| p.id == combo_id).unwrap();
+        assert!(updated_combo.content.contains("SG 01"), "auto_resync picked up SG 01");
+        assert_eq!(updated_combo.override_text, "log-level: debug\n", "overrides preserved");
+
+        // Deleting a member keeps last working YAML intact and marks missing_members.
+        let before_delete_yaml = updated_combo.content.clone();
+        book.delete_profile("p2");
+        let after_delete = book.profiles.iter().find(|p| p.id == combo_id).unwrap();
+        assert_eq!(after_delete.content, before_delete_yaml);
+        assert_eq!(
+            after_delete.composite.as_ref().unwrap().missing_members,
+            vec!["SubB".to_string()]
+        );
+
+        // Resync with impossible filter fails cleanly WITHOUT overwriting working YAML.
+        book.profiles
+            .iter_mut()
+            .find(|p| p.id == combo_id)
+            .unwrap()
+            .composite
+            .as_mut()
+            .unwrap()
+            .include_keywords = vec!["NON_EXISTENT_REGION".into()];
+        assert!(book.resync_composite_profile(&combo_id, &mut kernel).is_err());
+        assert_eq!(book.profile_content(&combo_id).unwrap(), before_delete_yaml);
+    }
+
+    #[test]
+    fn duplicate_profile_deep_copies_overrides_and_profile_visual_rules_without_switching_active() {
+        let dir = temp_dir("dup-profile");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Origin", &grouped_config());
+        book.active_id = Some("p1".into());
+        book.profiles[0].override_text = "log-level: debug\n".into();
+        book.profiles[0].applied_override = "log-level: debug\n".into();
+        book.profiles[0].override_ids = vec!["ov1".into()];
+        book.visual_rules.rules.push(VisualRule {
+            id: "vr1".into(),
+            enabled: true,
+            rule_type: visual_rules::VisualRuleType::DomainSuffix,
+            value: "example.com".into(),
+            policy: "DIRECT".into(),
+            no_resolve: false,
+            scope: visual_rules::VisualRuleScope::Profile {
+                profile_id: "p1".into(),
+            },
+            note: "orig".into(),
+            position: visual_rules::VisualRulePosition::Prepend,
+        });
+
+        let snap = book.duplicate_profile("p1").unwrap();
+        assert_eq!(snap.active_id.as_deref(), Some("p1"), "active profile unchanged");
+        assert_eq!(snap.profiles.len(), 2);
+        let copy = &snap.profiles[1];
+        assert_eq!(copy.kind, "local");
+        assert_eq!(copy.name, "Origin (副本)");
+        assert_eq!(copy.override_text, "log-level: debug\n");
+        assert_eq!(copy.override_ids, vec!["ov1".to_string()]);
+        let copy_rules: Vec<_> = snap
+            .visual_rules
+            .rules
+            .iter()
+            .filter(|r| {
+                matches!(
+                    &r.scope,
+                    visual_rules::VisualRuleScope::Profile { profile_id } if profile_id == &copy.id
+                )
+            })
+            .collect();
+        assert_eq!(copy_rules.len(), 1);
+        assert_ne!(copy_rules[0].id, "vr1", "fresh rule id allocated");
+    }
+
+    #[test]
+    fn preview_full_override_pipeline_reports_stages_truncates_large_yaml_and_pinpoints_errors() {
+        let dir = temp_dir("full-pipeline-preview");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Main", &grouped_config());
+        book.override_library.items.push(OverrideItem {
+            id: "ov1".into(),
+            name: "Global Script".into(),
+            enabled: true,
+            global: true,
+            source_kind: OverrideSourceKind::Local,
+            content: "function main(config) { console.log('global-ran'); config['log-level'] = 'debug'; return config; }".into(),
+            ..OverrideItem::default()
+        });
+        book.visual_rules.rules.push(VisualRule {
+            id: "vr1".into(),
+            enabled: true,
+            rule_type: visual_rules::VisualRuleType::DomainSuffix,
+            value: "example.org".into(),
+            policy: "DIRECT".into(),
+            no_resolve: false,
+            scope: visual_rules::VisualRuleScope::Global,
+            note: String::new(),
+            position: visual_rules::VisualRulePosition::Prepend,
+        });
+
+        let preview = book
+            .preview_full_override_pipeline("p1", Some("ipv6: true\n"))
+            .unwrap();
+        assert!(preview.error.is_none());
+        assert_eq!(preview.stages.len(), 5);
+        assert_eq!(preview.stages[0].stage, "raw");
+        assert_eq!(preview.stages[1].stage, "global_overrides");
+        assert!(preview.stages[1].changed_keys.contains(&"log-level".to_string()));
+        assert_eq!(preview.stages[3].stage, "inline_override");
+        assert!(preview.stages[3].changed_keys.contains(&"ipv6".to_string()));
+        assert_eq!(preview.stages[4].stage, "visual_rules");
+        assert!(preview.final_yaml.contains("DOMAIN-SUFFIX,example.org,DIRECT"));
+        assert!(preview.logs.iter().any(|l| l.contains("global-ran")));
+
+        // Failing inline override pinpoints error_stage while preserving earlier stages.
+        let failed = book
+            .preview_full_override_pipeline("p1", Some("function main(c) { throw new Error('boom'); }"))
+            .unwrap();
+        assert_eq!(failed.error_stage.as_deref(), Some("inline_override"));
+        assert!(failed.error.as_deref().is_some_and(|e| e.contains("boom")));
+        assert_eq!(failed.stages.len(), 4, "stopped at failing inline stage");
+
+        // Large YAML is bounded and marked truncated.
+        let mut huge = String::from("mixed-port: 7890\nproxies:\n  - {name: n1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: a}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [n1]}\nrules:\n");
+        for i in 0..2500 {
+            huge.push_str(&format!("  - DOMAIN,host-{i}.example.com,PROXY\n"));
+        }
+        huge.push_str("  - MATCH,PROXY\n");
+        book.profiles[0].content = huge;
+        let big = book.preview_full_override_pipeline("p1", Some("")).unwrap();
+        assert!(big.final_truncated);
+        assert!(big.final_total_lines > MAX_PIPELINE_PREVIEW_YAML_LINES);
+        assert!(big.final_yaml.lines().count() <= MAX_PIPELINE_PREVIEW_YAML_LINES);
+    }
+
+    #[test]
+    fn create_manual_snapshot_allows_same_content_with_note_and_pre_restore_captures_workspace() {
+        let dir = temp_dir("manual-snapshot");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Alpha", &grouped_config());
+        let first = book
+            .create_manual_snapshot("profile", Some("p1"), Some("Before edits"))
+            .unwrap();
+        let second = book
+            .create_manual_snapshot("profile", Some("p1"), Some("Second checkpoint"))
+            .unwrap();
+        assert_eq!(first.trigger, SnapshotTrigger::ManualCheckpoint);
+        assert_eq!(second.trigger, SnapshotTrigger::ManualCheckpoint);
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.summary, "Before edits");
+        assert_eq!(second.summary, "Second checkpoint");
+
+        let pre = book.capture_pre_restore_snapshot().expect("pre-restore snapshot");
+        assert_eq!(pre.scope, SnapshotScope::Workspace);
+    }
+
+    #[test]
+    fn apple_tunnel_preserves_tuning_and_probe_pool_degrades_from_3_to_1_to_0() {
+        let dir = temp_dir("apple-tuning-and-probe-degrade");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Ios);
+        book.settings.tun.mtu = 1420;
+        book.settings.tun.route_exclude_address = Some(vec!["10.0.0.0/8".into(), "fc00::/7".into()]);
+        book.settings.tun.dns_hijack = vec!["198.18.0.1:53".into()];
+        let (yaml, _) = book.apply_launch_settings(&grouped_config()).unwrap();
+        let staged = book.stage_tun(Engine::Rust, &yaml, false, None, "p1").unwrap();
+        let doc: Value = serde_yaml::from_str(&staged).unwrap();
+        assert_eq!(doc["tun"]["enable"].as_bool(), Some(false));
+        assert_eq!(doc["tun"]["mtu"].as_u64(), Some(1420));
+        assert_eq!(doc["tun"]["dns-hijack"][0].as_str(), Some("198.18.0.1:53"));
+        assert_eq!(doc["tun"]["route-exclude-address"][0].as_str(), Some("10.0.0.0/8"));
+        let tuning = ios_tunnel_tuning_from_yaml(&staged);
+        assert_eq!(tuning.mtu, Some(1420));
+        assert_eq!(
+            tuning.route_exclude_address,
+            Some(vec!["10.0.0.0/8".to_string(), "fc00::/7".to_string()])
+        );
+        assert_eq!(tuning.dns_hijack, Some(vec!["198.18.0.1:53".to_string()]));
+
+        // Multi-slot probe degrades 3 -> 1 -> 0 when kernel rejects multiple listeners.
+        struct RejectMultiSlotKernel {
+            seen_slot_counts: Vec<usize>,
+            max_allowed: usize,
+        }
+        impl KernelLaunch for RejectMultiSlotKernel {
+            fn start_or_reload(&mut self, config_yaml: &str) -> Result<(), String> {
+                let doc: Value = serde_yaml::from_str(config_yaml).unwrap();
+                let slots = probe_listener_slots(&doc).len();
+                self.seen_slot_counts.push(slots);
+                if slots > self.max_allowed {
+                    Err("too many listeners".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn stop_kernel(&mut self) {}
+            fn running(&mut self) -> bool { true }
+            fn engine(&self) -> Engine { Engine::Mihomo }
+            fn set_engine(&mut self, _: Engine) {}
+            fn select_proxy(&mut self, _: &str, _: &str) -> Result<(), String> { Ok(()) }
+        }
+
+        let dir2 = temp_dir("probe-degrade");
+        let mut book2 = ProfileBook::open(&dir2.0);
+        book2.set_platform(ClientPlatform::Desktop);
+        book2.settings.node_probe = true;
+        book2.add_local("p", &grouped_config());
+        let mut kernel = RejectMultiSlotKernel {
+            seen_slot_counts: Vec::new(),
+            max_allowed: 1,
+        };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        let _ = book2.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(kernel.seen_slot_counts, vec![3, 1], "enable degrades 3 -> 1");
+        assert!(book2.node_probe_single_slot);
+        assert!(!book2.node_probe_suppressed);
+        let snap = book2.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(snap.connected);
+        assert_eq!(book2.node_probe_slots().len(), 1);
+
+        // If even 1 slot fails, degrades further to 0 (node_probe_suppressed).
+        let dir3 = temp_dir("probe-degrade-zero");
+        let mut book3 = ProfileBook::open(&dir3.0);
+        book3.set_platform(ClientPlatform::Desktop);
+        book3.settings.node_probe = true;
+        book3.add_local("p", &grouped_config());
+        let mut kernel0 = RejectMultiSlotKernel {
+            seen_slot_counts: Vec::new(),
+            max_allowed: 0,
+        };
+        let _ = book3.enable("p1", &RejectSource, &mut kernel0);
+        assert_eq!(kernel0.seen_slot_counts, vec![3, 1, 0], "degrades 3 -> 1 -> 0");
+        assert!(book3.node_probe_suppressed);
+        assert!(book3.node_probe_slots().is_empty());
     }
 }

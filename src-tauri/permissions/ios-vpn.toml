@@ -56,3 +56,13 @@ commands.allow = ["ios_vpn_reload"]
 identifier = "allow-ios-vpn-prune"
 description = "Removes stale App Group resource versions."
 commands.allow = ["ios_vpn_prune"]
+
+[[permission]]
+identifier = "allow-ios-vpn-connect-with-tuning"
+description = "Starts the selected iOS packet-tunnel extension with tunnel network tuning parameters."
+commands.allow = ["ios_vpn_connect_with_tuning"]
+
+[[permission]]
+identifier = "allow-ios-vpn-reload-with-tuning"
+description = "Reloads the running iOS extension configuration with tunnel network tuning parameters."
+commands.allow = ["ios_vpn_reload_with_tuning"]

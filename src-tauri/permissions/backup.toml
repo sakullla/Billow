@@ -92,3 +92,13 @@ commands.allow = ["trigger_webdav_sync"]
 identifier = "allow-resolve-webdav-sync-conflict"
 description = "Enables the resolve_webdav_sync_conflict command without any pre-configured scope."
 commands.allow = ["resolve_webdav_sync_conflict"]
+
+[[permission]]
+identifier = "allow-diff-backup-text"
+description = "Enables the diff_backup_text command without any pre-configured scope."
+commands.allow = ["diff_backup_text"]
+
+[[permission]]
+identifier = "allow-diff-remote-backup"
+description = "Enables the diff_remote_backup command without any pre-configured scope."
+commands.allow = ["diff_remote_backup"]

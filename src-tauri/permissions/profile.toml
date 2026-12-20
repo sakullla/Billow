@@ -292,3 +292,53 @@ commands.allow = ["set_profile_auto_options"]
 identifier = "allow-restore-auto-hidden"
 description = "Enables the restore_auto_hidden command without any pre-configured scope."
 commands.allow = ["restore_auto_hidden"]
+
+[[permission]]
+identifier = "allow-preview-full-override-pipeline"
+description = "Enables the preview_full_override_pipeline command without any pre-configured scope."
+commands.allow = ["preview_full_override_pipeline"]
+
+[[permission]]
+identifier = "allow-create-manual-snapshot"
+description = "Enables the create_manual_snapshot command without any pre-configured scope."
+commands.allow = ["create_manual_snapshot"]
+
+[[permission]]
+identifier = "allow-duplicate-profile"
+description = "Enables the duplicate_profile command without any pre-configured scope."
+commands.allow = ["duplicate_profile"]
+
+[[permission]]
+identifier = "allow-export-profile-yaml"
+description = "Enables the export_profile_yaml command without any pre-configured scope."
+commands.allow = ["export_profile_yaml"]
+
+[[permission]]
+identifier = "allow-composite-profile-save"
+description = "Enables the composite_profile_save command without any pre-configured scope."
+commands.allow = ["composite_profile_save"]
+
+[[permission]]
+identifier = "allow-resync-composite-profile"
+description = "Enables the resync_composite_profile command without any pre-configured scope."
+commands.allow = ["resync_composite_profile"]
+
+[[permission]]
+identifier = "allow-node-detail"
+description = "Enables the node_detail command without any pre-configured scope."
+commands.allow = ["node_detail"]
+
+[[permission]]
+identifier = "allow-service-probe-group"
+description = "Enables the service_probe_group command without any pre-configured scope."
+commands.allow = ["service_probe_group"]
+
+[[permission]]
+identifier = "allow-bandwidth-test"
+description = "Enables the bandwidth_test command without any pre-configured scope."
+commands.allow = ["bandwidth_test"]
+
+[[permission]]
+identifier = "allow-cancel-bandwidth-test"
+description = "Enables the cancel_bandwidth_test command without any pre-configured scope."
+commands.allow = ["cancel_bandwidth_test"]

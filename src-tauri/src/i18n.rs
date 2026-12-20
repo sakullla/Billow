@@ -226,6 +226,19 @@ pub enum Key {
     SecretStoreUnavailable,
     SyncPassphraseMissing,
     SyncConflictPaused,
+    TrayTestGroupDone,
+    TraySelectFastestDone,
+    TraySelectFastestNone,
+    ExportConnectionsFailed,
+    ExportProfileFailed,
+    CompositeNeedMembers,
+    CompositeNoNodes,
+    CompositeMissingMembers,
+    DesktopAppSplitUnsupported,
+    BandwidthTestNotConnected,
+    BandwidthTestNoProbe,
+    ManualCheckpointDefaultNote,
+    BackupPreRestoreSnapshot,
 }
 
 impl Key {
@@ -573,6 +586,58 @@ impl Key {
                 "检测到本机与云端同时修改，已暂停自动同步，请手动选择保留版本",
                 Some("Both local and remote changed; auto-sync is paused until you choose a version"),
             ),
+            Self::TrayTestGroupDone => (
+                "「{group}」测速完成：{ok}/{total} 个节点可用",
+                Some("“{group}” delay test finished: {ok}/{total} nodes reachable"),
+            ),
+            Self::TraySelectFastestDone => (
+                "已为「{group}」切换至最快节点：{node}（{delay} ms）",
+                Some("Switched “{group}” to fastest node: {node} ({delay} ms)"),
+            ),
+            Self::TraySelectFastestNone => (
+                "「{group}」暂无可用节点，已保持当前选择",
+                Some("No reachable nodes in “{group}”; current selection kept"),
+            ),
+            Self::ExportConnectionsFailed => (
+                "连接列表没有导出",
+                Some("Connections could not be exported"),
+            ),
+            Self::ExportProfileFailed => (
+                "配置 YAML 没有导出",
+                Some("Profile YAML could not be exported"),
+            ),
+            Self::CompositeNeedMembers => (
+                "请至少选择一个有效的成员配置或开启自建节点",
+                Some("Select at least one valid member profile or include custom nodes"),
+            ),
+            Self::CompositeNoNodes => (
+                "按当前过滤条件未匹配到任何节点，已保留上次可用内容",
+                Some("No nodes matched the current filter; kept the previous content"),
+            ),
+            Self::CompositeMissingMembers => (
+                "部分成员配置缺失或暂无内容：{names}",
+                Some("Some member profiles are missing or empty: {names}"),
+            ),
+            Self::DesktopAppSplitUnsupported => (
+                "当前模式不支持按进程分流：{reason}",
+                Some("Per-process split routing is not supported here: {reason}"),
+            ),
+            Self::BandwidthTestNotConnected => (
+                "还没有连接，连接后才能进行带宽测速",
+                Some("Not connected yet; connect before running a bandwidth test"),
+            ),
+            Self::BandwidthTestNoProbe => (
+                "指定节点带宽测速不可用：请先在设置中开启「允许按节点检测」并重新连接",
+                Some("Per-node bandwidth test is unavailable: turn on per-node checks in Settings and reconnect"),
+            ),
+            Self::ManualCheckpointDefaultNote => (
+                "手动检查点",
+                Some("Manual checkpoint"),
+            ),
+            Self::BackupPreRestoreSnapshot => (
+                "恢复备份前自动保护快照",
+                Some("Automatic protection snapshot before restore"),
+            ),
         }
     }
 }
@@ -768,6 +833,19 @@ mod tests {
             Key::SecretStoreUnavailable,
             Key::SyncPassphraseMissing,
             Key::SyncConflictPaused,
+            Key::TrayTestGroupDone,
+            Key::TraySelectFastestDone,
+            Key::TraySelectFastestNone,
+            Key::ExportConnectionsFailed,
+            Key::ExportProfileFailed,
+            Key::CompositeNeedMembers,
+            Key::CompositeNoNodes,
+            Key::CompositeMissingMembers,
+            Key::DesktopAppSplitUnsupported,
+            Key::BandwidthTestNotConnected,
+            Key::BandwidthTestNoProbe,
+            Key::ManualCheckpointDefaultNote,
+            Key::BackupPreRestoreSnapshot,
         ] {
             assert!(!tr_at(Locale::ZhCn, key).trim().is_empty(), "{key:?} has no Chinese text");
             assert!(!tr_at(Locale::En, key).trim().is_empty(), "{key:?} has no English text");

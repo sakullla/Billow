@@ -2171,6 +2171,20 @@ fn list_snapshots(app: AppHandle, profile_id: Option<String>) -> Vec<snapshots::
 }
 
 #[tauri::command(async)]
+fn create_manual_snapshot(
+    app: AppHandle,
+    scope: String,
+    profile_id: Option<String>,
+    note: Option<String>,
+) -> Result<snapshots::SnapshotMeta, String> {
+    with_profile(&app, |session| {
+        session
+            .book
+            .create_manual_snapshot(&scope, profile_id.as_deref(), note.as_deref())
+    })
+}
+
+#[tauri::command(async)]
 fn snapshot_diff(app: AppHandle, id: String) -> Result<snapshots::SnapshotDiffView, String> {
     with_profile(&app, |session| session.book.snapshot_diff(&id))
 }
@@ -2632,6 +2646,148 @@ fn delete_profile(app: AppHandle, id: String) -> ProfileSnapshot {
 }
 
 #[tauri::command(async)]
+fn duplicate_profile(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_profile(&app, |session| session.book.duplicate_profile(&id))?;
+    refresh_tray(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+fn sanitize_export_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "profile".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn write_profile_yaml_export(
+    directory: &std::path::Path,
+    name: &str,
+    content: &str,
+    now_ms: u64,
+) -> Result<std::path::PathBuf, String> {
+    if content.trim().is_empty() {
+        return Err(i18n::tr(i18n::Key::ExportProfileFailed).to_string());
+    }
+    let stem = sanitize_export_stem(name);
+    let stamp = backup::utc_stamp(now_ms);
+    let file_name = format!("billow-profile-{stem}-{stamp}.yaml");
+    std::fs::create_dir_all(directory)
+        .map_err(|_| i18n::tr(i18n::Key::ExportProfileFailed).to_string())?;
+    let path = directory.join(file_name);
+    std::fs::write(&path, content)
+        .map_err(|_| i18n::tr(i18n::Key::ExportProfileFailed).to_string())?;
+    Ok(path)
+}
+
+#[tauri::command(async)]
+fn export_profile_yaml(app: AppHandle, id: String) -> Result<String, String> {
+    let (name, content) = with_profile(&app, |session| session.book.profile_name_and_content(&id))
+        .ok_or_else(|| i18n::tr(i18n::Key::MissingProfile).to_string())?;
+    let directory = export_directory(&app)
+        .map_err(|_| i18n::tr(i18n::Key::ExportProfileFailed).to_string())?;
+    write_profile_yaml_export(&directory, &name, &content, diagnostics::now_ms())
+        .map(|path| path.display().to_string())
+}
+
+#[tauri::command(async)]
+fn preview_full_override_pipeline(
+    app: AppHandle,
+    id: String,
+    inline_draft: Option<String>,
+) -> Result<profile::FullOverridePreview, String> {
+    with_profile(&app, |session| {
+        session
+            .book
+            .preview_full_override_pipeline(&id, inline_draft.as_deref())
+    })
+}
+
+#[tauri::command(async)]
+fn node_detail(app: AppHandle, name: String) -> Result<nodes::NodeDetailView, String> {
+    with_session_raw(&app, |session| {
+        let (_, provider_home) = session.runtime.rule_provider_home();
+        session.book.node_detail(&name, Some(&provider_home))
+    })
+}
+
+#[tauri::command(async)]
+fn list_desktop_processes(app: AppHandle) -> takeover::desktop_process::DesktopProcessList {
+    let (mihomo, rust) = engine_paths(&app);
+    let mut extras: Vec<&std::path::Path> = Vec::new();
+    if let Some(ref path) = mihomo {
+        extras.push(path.as_path());
+    }
+    if let Some(ref path) = rust {
+        extras.push(path.as_path());
+    }
+    takeover::desktop_process::list_desktop_processes(ios_vpn::mac_packet_tunnel(), &extras)
+}
+
+#[tauri::command(async)]
+fn set_desktop_app_split(
+    app: AppHandle,
+    split: profile::DesktopAppSplit,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        book.set_desktop_app_split(split, runtime, proxy, tun, vpn)
+    })?;
+    refresh_tray(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn composite_profile_save(
+    app: AppHandle,
+    input: profile::SaveCompositeProfileInput,
+) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.save_composite_profile(input, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
+fn resync_composite_profile(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession { book, runtime, .. } = session;
+        book.resync_composite_profile(&id, runtime)
+    })?;
+    refresh_tray(&app, &snapshot);
+    sync_ios_shortcuts_index(&snapshot);
+    notify_sync_local_change(&app);
+    Ok(snapshot)
+}
+
+#[tauri::command(async)]
 fn rename_profile(app: AppHandle, id: String, name: String) -> ProfileSnapshot {
     let snapshot = with_profile(&app, |session| session.book.rename_profile(&id, &name));
     notify_sync_local_change(&app);
@@ -2674,6 +2830,35 @@ fn profile_content(app: AppHandle, id: String) -> Option<String> {
 #[tauri::command(async)]
 fn effective_config(app: AppHandle) -> Result<String, String> {
     with_profile(&app, |session| session.book.effective_config())
+}
+
+#[tauri::command]
+async fn ios_vpn_connect_with_tuning(
+    app: AppHandle,
+    engine: String,
+    version: String,
+) -> Result<(), ios_vpn::IosVpnError> {
+    let tuning = with_profile(&app, |session| session.book.ios_tunnel_tuning());
+    tauri::async_runtime::spawn_blocking(move || {
+        ios_vpn::connect_with_tuning(
+            &ios_vpn::PlatformTransport,
+            &engine,
+            &version,
+            Some(&tuning),
+        )
+    })
+    .await
+    .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS VPN task failed: {error}")))?
+}
+
+#[tauri::command]
+async fn ios_vpn_reload_with_tuning(app: AppHandle, engine: String) -> Result<(), ios_vpn::IosVpnError> {
+    let tuning = with_profile(&app, |session| session.book.ios_tunnel_tuning());
+    tauri::async_runtime::spawn_blocking(move || {
+        ios_vpn::reload_with_tuning(&ios_vpn::PlatformTransport, &engine, Some(&tuning))
+    })
+    .await
+    .map_err(|error| ios_vpn::IosVpnError::host(format!("iOS VPN task failed: {error}")))?
 }
 
 /// Stages the active profile's effective configuration for the iOS host and
@@ -3205,6 +3390,79 @@ fn dns_query(app: AppHandle, name: String, qtype: String) -> diagnostics::DnsQue
     diagnostics::dns_query(endpoint.as_ref(), &name, &qtype, std::time::Duration::from_secs(8))
 }
 
+/// Side-by-side direct (proxy-bypassing) vs proxy/kernel DNS comparison query (R7).
+#[tauri::command]
+async fn dns_compare_query(
+    app: AppHandle,
+    name: String,
+    qtype: String,
+    direct_server: Option<String>,
+) -> Result<diagnostics::DnsCompareResult, String> {
+    let endpoint = with_session_raw(&app, |session| ProfileBook::controller_of(&mut session.runtime));
+    tauri::async_runtime::spawn_blocking(move || {
+        diagnostics::dns_compare_query(
+            endpoint.as_ref(),
+            &name,
+            &qtype,
+            direct_server.as_deref(),
+            std::time::Duration::from_secs(5),
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
+const MAX_CONNECTIONS_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+fn validate_connections_export_filename(filename: &str) -> Result<String, String> {
+    let name = filename.trim();
+    let valid_ext = name.ends_with(".csv") || name.ends_with(".json");
+    let valid_chars = !name.is_empty()
+        && name.len() <= 128
+        && name.starts_with("billow-connections-")
+        && !name.contains("..")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if valid_ext && valid_chars {
+        Ok(name.to_string())
+    } else {
+        Err(i18n::tr(i18n::Key::ExportConnectionsFailed).to_string())
+    }
+}
+
+fn write_connections_export(
+    directory: &std::path::Path,
+    filename: &str,
+    content: &str,
+) -> Result<std::path::PathBuf, String> {
+    let safe_name = validate_connections_export_filename(filename)?;
+    if content.len() > MAX_CONNECTIONS_EXPORT_BYTES {
+        return Err("导出内容过大".to_string());
+    }
+    std::fs::create_dir_all(directory)
+        .map_err(|_| i18n::tr(i18n::Key::ExportConnectionsFailed).to_string())?;
+    let path = directory.join(safe_name);
+    std::fs::write(&path, content)
+        .map_err(|_| i18n::tr(i18n::Key::ExportConnectionsFailed).to_string())?;
+    Ok(path)
+}
+
+/// Writes filtered active/closed connections CSV or JSON to Downloads/Documents (R1).
+#[tauri::command(async)]
+fn export_connections(
+    app: AppHandle,
+    filename: String,
+    content: String,
+) -> Result<String, String> {
+    let directory = export_directory(&app)
+        .map_err(|_| i18n::tr(i18n::Key::ExportConnectionsFailed).to_string())?;
+    write_connections_export(&directory, &filename, &content)
+        .map(|path| path.display().to_string())
+}
+
 /// Only explicit troubleshooting requests register a cancellation token. Automatic
 /// lookups and leak tests have separate lifetimes.
 #[derive(Default)]
@@ -3373,6 +3631,13 @@ fn service_probe_inner(
     run_id: Option<u64>,
 ) -> Result<Vec<probe::ServiceProbeResult>, String> {
     let services = probe::services_by_ids(&services.unwrap_or_default());
+    enum ProbeTarget {
+        Exit(u16),
+        Node {
+            endpoint: nodes::ControllerEndpoint,
+            slots: Vec<probe::ProbeSlot>,
+        },
+    }
     let target = with_profile(app, |session| {
         if !session.book.is_connected() {
             return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
@@ -3381,12 +3646,13 @@ fn service_probe_inner(
             None => session
                 .book
                 .connected_mixed_port()
-                .map(|port| (None, port))
+                .map(ProbeTarget::Exit)
                 .ok_or_else(|| i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string()),
             Some(_) => {
                 let endpoint = ProfileBook::controller_of(&mut session.runtime);
-                match (endpoint, session.book.node_probe_port()) {
-                    (Some(endpoint), Some(port)) => Ok((Some(endpoint), port)),
+                let slots = session.book.node_probe_slots();
+                match (endpoint, slots.is_empty()) {
+                    (Some(endpoint), false) => Ok(ProbeTarget::Node { endpoint, slots }),
                     _ => Err(i18n::tr(i18n::Key::NodeProbeUnavailable).to_string()),
                 }
             }
@@ -3405,24 +3671,31 @@ fn service_probe_inner(
         );
     };
     let result = match (target, node.as_deref()) {
-        ((Some(endpoint), port), Some(node)) => {
-            node_service_probe_streaming(&NODE_PROBE_LOCK, &endpoint, port, node, &services, &cancel, &on_item)
-        }
-        ((_, port), _) => probe::run_service_probe_streaming(
+        (ProbeTarget::Node { endpoint, slots }, Some(node)) => probe::probe_node_with_pool(
+            probe::shared_probe_pool(),
+            &endpoint,
+            &slots,
+            node,
+            &services,
+            &cancel,
+            probe::ProbeTimeouts::default(),
+            &on_item,
+        ),
+        (ProbeTarget::Exit(port), _) => probe::run_service_probe_streaming(
             &format!("http://127.0.0.1:{port}"),
             &services,
             &cancel,
             probe::ProbeTimeouts::default(),
             &on_item,
         ),
+        _ => Err(i18n::tr(i18n::Key::NodeProbeUnavailable).to_string()),
     };
     end_probe(&cancel);
     result
 }
 
-/// Service availability (R1): through the current exit, or through one node
-/// when `node` is given and per-node checks are on. A group check is the
-/// frontend calling this node by node, so it can be cancelled in between.
+/// Service availability (R1, R8): through the current exit, or through one node
+/// using the multi-slot `BILLOW-PROBE*` pool when `node` is given.
 #[tauri::command]
 async fn service_probe(
     app: AppHandle,
@@ -3435,6 +3708,57 @@ async fn service_probe(
         .map_err(|error| error.to_string())?
 }
 
+/// Concurrent multi-node service availability check using up to 3 `BILLOW-PROBE*`
+/// slots (gracefully degrading to 1 slot when needed) without touching user
+/// selections (R8, ADR-3).
+#[tauri::command]
+async fn service_probe_group(
+    app: AppHandle,
+    nodes: Vec<String>,
+    services: Option<Vec<String>>,
+    run_id: Option<u64>,
+) -> Result<Vec<probe::NodeServiceProbeResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let services = probe::services_by_ids(&services.unwrap_or_default());
+        let (endpoint, slots) = with_profile(&app, |session| {
+            if !session.book.is_connected() {
+                return Err(i18n::tr(i18n::Key::DiagnosticsNotConnected).to_string());
+            }
+            let endpoint = ProfileBook::controller_of(&mut session.runtime);
+            let slots = session.book.node_probe_slots();
+            match (endpoint, slots.is_empty()) {
+                (Some(endpoint), false) => Ok((endpoint, slots)),
+                _ => Err(i18n::tr(i18n::Key::NodeProbeUnavailable).to_string()),
+            }
+        })?;
+        let cancel = begin_probe();
+        let on_item = |node_name: &str, result: &probe::ServiceProbeResult| {
+            let _ = app.emit(
+                "service-probe-item",
+                probe::ServiceProbeItemEvent {
+                    run_id,
+                    node: Some(node_name.to_string()),
+                    result: result.clone(),
+                },
+            );
+        };
+        let outcome = probe::run_group_service_probe_streaming(
+            probe::shared_probe_pool(),
+            &endpoint,
+            &slots,
+            &nodes,
+            &services,
+            &cancel,
+            probe::ProbeTimeouts::default(),
+            &on_item,
+        );
+        end_probe(&cancel);
+        outcome
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 fn cancel_service_probe() -> bool {
     let slot = PROBE_CANCEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3445,6 +3769,109 @@ fn cancel_service_probe() -> bool {
         }
         None => false,
     }
+}
+
+/// On-demand bounded download bandwidth test (R8): runs strictly on explicit
+/// user action, enforces duration/byte caps, streams `bandwidth-test-progress`
+/// events, and never alters user selections.
+#[tauri::command]
+async fn bandwidth_test(
+    app: AppHandle,
+    node: Option<String>,
+    source_id: Option<String>,
+    custom_url: Option<String>,
+    max_duration_ms: Option<u64>,
+    max_bytes: Option<u64>,
+    run_id: Option<u64>,
+) -> Result<probe::BandwidthTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = probe::resolve_bandwidth_url(source_id.as_deref(), custom_url.as_deref())?;
+        let node = node.and_then(|n| {
+            let trimmed = n.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        enum Target {
+            Exit(u16),
+            Node {
+                endpoint: nodes::ControllerEndpoint,
+                slots: Vec<probe::ProbeSlot>,
+                node: String,
+            },
+        }
+        let target = with_profile(&app, |session| {
+            if !session.book.is_connected() {
+                return Err(i18n::tr(i18n::Key::BandwidthTestNotConnected).to_string());
+            }
+            match &node {
+                None => session
+                    .book
+                    .connected_mixed_port()
+                    .map(Target::Exit)
+                    .ok_or_else(|| i18n::tr(i18n::Key::BandwidthTestNotConnected).to_string()),
+                Some(node_name) => {
+                    let endpoint = ProfileBook::controller_of(&mut session.runtime);
+                    let slots = session.book.node_probe_slots();
+                    match (endpoint, slots.is_empty()) {
+                        (Some(endpoint), false) => Ok(Target::Node {
+                            endpoint,
+                            slots,
+                            node: node_name.clone(),
+                        }),
+                        _ => Err(i18n::tr(i18n::Key::BandwidthTestNoProbe).to_string()),
+                    }
+                }
+            }
+        })?;
+        let config = probe::BandwidthTestConfig {
+            url,
+            max_duration: std::time::Duration::from_millis(
+                max_duration_ms.unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_DURATION_MS),
+            ),
+            max_bytes: max_bytes.unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_BYTES),
+            run_id,
+            node,
+            ..probe::BandwidthTestConfig::default()
+        };
+        let cancel = probe::begin_bandwidth_test();
+        struct CancelGuard(std::sync::Arc<AtomicBool>);
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                probe::end_bandwidth_test(&self.0);
+            }
+        }
+        let _guard = CancelGuard(std::sync::Arc::clone(&cancel));
+        let mut on_progress = |progress: &probe::BandwidthTestProgress| {
+            let _ = app.emit("bandwidth-test-progress", progress);
+        };
+        match target {
+            Target::Exit(port) => probe::run_bandwidth_test(
+                &format!("http://127.0.0.1:{port}"),
+                &config,
+                &cancel,
+                &mut on_progress,
+            ),
+            Target::Node {
+                endpoint,
+                slots,
+                node,
+            } => probe::run_node_bandwidth_test(
+                probe::shared_probe_pool(),
+                &endpoint,
+                &slots,
+                &node,
+                &config,
+                &cancel,
+                &mut on_progress,
+            ),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_bandwidth_test() -> bool {
+    probe::cancel_bandwidth_test()
 }
 
 fn leak_test_with_runner<FExit, FRun, FEmit>(
@@ -3802,17 +4229,24 @@ fn set_rule_disabled(app: AppHandle, command: RuleToggle) -> Result<RulesSnapsho
     })
 }
 
-/// Read-only static rule match evaluation (explicit rules + cached local RULE-SET penetration).
+/// Read-only rule match evaluation (explicit rules + cached local RULE-SET +
+/// local GEO databases + optional direct DNS assist, R4).
 /// Captures runtime state under a short lock, then fetches live rules and evaluates off-lock.
 #[tauri::command]
 async fn match_rule(
     app: AppHandle,
     input: diagnostics::RuleMatchInput,
 ) -> Result<diagnostics::RuleMatchResult, String> {
-    let (mut ctx, (engine, home)) = with_session_raw(&app, |session| {
+    let default_geo_dir = kernel_home(&app);
+    let (mut ctx, (engine, home), geo_dir) = with_session_raw(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         let ctx = book.rule_match_context(runtime)?;
-        Ok::<_, String>((ctx, runtime.rule_provider_home()))
+        let provider = runtime.rule_provider_home();
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        let geo = runtime.packet_geodata_dir().or(default_geo_dir);
+        #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+        let geo = default_geo_dir;
+        Ok::<_, String>((ctx, provider, geo))
     })?;
     if let Some(active) = ios_provider_yaml(&home, engine) {
         ctx.config_yaml = active;
@@ -3822,7 +4256,15 @@ async fn match_rule(
     tauri::async_runtime::spawn_blocking(move || {
         let kernel_rules = diagnostics::fetch_rules(&ctx.endpoint)?;
         let rows = diagnostics::rule_rows(&ctx.config_rules, &kernel_rules, &ctx.disabled_rules);
-        diagnostics::match_rules(&rows, &ctx.config_yaml, Some(&home), &input, engine)
+        diagnostics::match_rules_with_options(
+            &rows,
+            &ctx.config_yaml,
+            Some(&home),
+            geo_dir.as_deref(),
+            Some(&ctx.endpoint),
+            &input,
+            engine,
+        )
     })
     .await
     .map_err(|err| err.to_string())?
@@ -4199,24 +4641,75 @@ fn inspect_backup_text(
     backup::describe_with_passphrase("local", &text, passphrase.as_deref())
 }
 
-/// Restore a whole backup. Validation happens first; a failure partway restores
-/// the state captured before the attempt, so nothing is half applied. After a
-/// success the restored shortcut bindings are registered and the recorder
-/// follows the restored switch (R38, R39, R43, R9).
+/// Computes a sanitized category-level diff between the current local state and
+/// a local backup file without modifying any state (R7).
+#[tauri::command(async)]
+fn diff_backup_text(
+    app: AppHandle,
+    text: String,
+    passphrase: Option<String>,
+) -> Result<backup::BackupDiffSummary, String> {
+    let incoming = backup::parse_with_passphrase(&text, passphrase.as_deref())?;
+    let local = current_backup(&app)?;
+    Ok(backup::diff_backups(&local, &incoming))
+}
+
+/// Downloads a remote WebDAV backup and computes a sanitized category-level
+/// diff against the current local state without modifying any state (R7).
+#[tauri::command(async)]
+fn diff_remote_backup(
+    app: AppHandle,
+    name: String,
+    passphrase: Option<String>,
+) -> Result<backup::BackupDiffSummary, String> {
+    let text = backup::download(&webdav_account(&app), &name)?;
+    diff_backup_text(app, text, passphrase)
+}
+
+/// Restore a whole backup or selected categories (R38, R39, R43, R7, R9).
+/// Always captures a local protection snapshot before applying changes.
 #[tauri::command(async)]
 fn restore_backup_text(
     app: AppHandle,
     text: String,
     passphrase: Option<String>,
+    categories: Option<Vec<backup::BackupCategory>>,
+    profile_conflict: Option<backup::ProfileNameConflictPolicy>,
 ) -> Result<ProfileSnapshot, String> {
-    let mut file = backup::parse_with_passphrase(&text, passphrase.as_deref())?;
+    let incoming = backup::parse_with_passphrase(&text, passphrase.as_deref())?;
     let shell_before = {
         let store = app.state::<Store>();
         lock(&store.state).clone()
     };
     let profiles_before = with_profile(&app, |session| session.book.backup_state());
-    backup::merge_platform(&mut file, &backup_platform(), &profiles_before, &shell_before);
+    let file = match categories {
+        Some(cats) => {
+            if cats.is_empty() {
+                return Err(i18n::tr_args(
+                    i18n::Key::BackupRestoreFailed,
+                    &[("reason", "请至少选择一个要恢复的分类")],
+                ));
+            }
+            let local_backup = current_backup(&app)?;
+            backup::apply_selected_categories(
+                &local_backup,
+                &incoming,
+                &cats,
+                profile_conflict.unwrap_or_default(),
+            )
+        }
+        None => {
+            let mut full = incoming;
+            backup::merge_platform(&mut full, &backup_platform(), &profiles_before, &shell_before);
+            full
+        }
+    };
     let shell_after = file.shell.apply(&shell_before);
+
+    // R7: always capture a local protection snapshot before applying any backup restore.
+    with_profile(&app, |session| {
+        let _ = session.book.capture_pre_restore_snapshot();
+    });
 
     let (mihomo, rust) = engine_paths(&app);
     let client = subscription_client(&app);
@@ -4495,9 +4988,11 @@ fn restore_remote_backup(
     app: AppHandle,
     name: String,
     passphrase: Option<String>,
+    categories: Option<Vec<backup::BackupCategory>>,
+    profile_conflict: Option<backup::ProfileNameConflictPolicy>,
 ) -> Result<ProfileSnapshot, String> {
     let text = backup::download(&webdav_account(&app), &name)?;
-    restore_backup_text(app, text, passphrase)
+    restore_backup_text(app, text, passphrase, categories, profile_conflict)
 }
 
 #[tauri::command(async)]
@@ -5741,7 +6236,11 @@ fn navigate_main(app: &AppHandle, target: &str) {
         // A released window restores the stored page while it boots, so the page
         // the tray asked for is written first; a fresh page cannot hear the
         // navigation event yet (R44).
-        let page = if target == "add-profile" { "profiles" } else { target };
+        let page = match target {
+            "add-profile" => "profiles",
+            "troubleshooting" => "logs",
+            other => other,
+        };
         let entry = resolve_entry(page);
         let store = app.state::<Store>();
         let mut state = lock(&store.state);
@@ -5771,6 +6270,8 @@ enum BackendAction {
     Profile(String),
     Node { group: String, node: String },
     UnfixGroup(String),
+    TestGroup(String),
+    SelectFastest(String),
     TestAll,
     RefreshAllProfiles,
     CopyProxyEnv,
@@ -5790,8 +6291,8 @@ impl BackendAction {
             TrayCommand::Profile(id) => Self::Profile(id),
             TrayCommand::Node { group, node } => Self::Node { group, node },
             TrayCommand::UnfixGroup(group) => Self::UnfixGroup(group),
-            // T6 wires full handling
-            TrayCommand::TestGroup(_) | TrayCommand::SelectFastest(_) => Self::TestAll,
+            TrayCommand::TestGroup(group) => Self::TestGroup(group),
+            TrayCommand::SelectFastest(group) => Self::SelectFastest(group),
             TrayCommand::TestAll => Self::TestAll,
             TrayCommand::RefreshAllProfiles => Self::RefreshAllProfiles,
             TrayCommand::CopyProxyEnv => Self::CopyProxyEnv,
@@ -5929,9 +6430,87 @@ fn write_system_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(any(desktop, test))]
+fn fastest_reachable_node_in_group(snapshot: &ProfileSnapshot, group: &str) -> Option<(String, u64)> {
+    let target_group = snapshot.node_catalog.iter().find(|g| g.name == group)?;
+    target_group
+        .nodes
+        .iter()
+        .filter(|node| !node.failed)
+        .filter_map(|node| node.delay_ms.map(|delay| (node.name.clone(), delay)))
+        .min_by_key(|(_, delay)| *delay)
+}
+
 #[cfg(desktop)]
 fn run_tray_quick_action(app: &AppHandle, action: BackendAction) {
     match action {
+        BackendAction::TestGroup(group) => {
+            if !with_profile(app, |session| session.book.is_connected()) {
+                notify_tray(app, i18n::tr(i18n::Key::TrayNeedConnect));
+                return;
+            }
+            let snapshot = test_profile_group(app.clone(), group.clone());
+            let (ok, total) = snapshot
+                .node_catalog
+                .iter()
+                .find(|g| g.name == group)
+                .map(|g| {
+                    let ok = g
+                        .nodes
+                        .iter()
+                        .filter(|n| n.delay_ms.is_some() && !n.failed)
+                        .count();
+                    (ok, g.nodes.len())
+                })
+                .unwrap_or((0, 0));
+            refresh_tray(app, &snapshot);
+            let _ = app.emit("profile-changed", snapshot);
+            notify_tray(
+                app,
+                &i18n::tr_args(
+                    i18n::Key::TrayTestGroupDone,
+                    &[
+                        ("group", &group),
+                        ("ok", &ok.to_string()),
+                        ("total", &total.to_string()),
+                    ],
+                ),
+            );
+        }
+        BackendAction::SelectFastest(group) => {
+            if !with_profile(app, |session| session.book.is_connected()) {
+                notify_tray(app, i18n::tr(i18n::Key::TrayNeedConnect));
+                return;
+            }
+            let tested = test_profile_group(app.clone(), group.clone());
+            let fastest = fastest_reachable_node_in_group(&tested, &group);
+            match fastest {
+                Some((node, delay)) => {
+                    let snapshot = select_profile_node(app.clone(), group.clone(), node.clone());
+                    refresh_tray(app, &snapshot);
+                    let _ = app.emit("profile-changed", snapshot);
+                    notify_tray(
+                        app,
+                        &i18n::tr_args(
+                            i18n::Key::TraySelectFastestDone,
+                            &[
+                                ("group", &group),
+                                ("node", &node),
+                                ("delay", &delay.to_string()),
+                            ],
+                        ),
+                    );
+                }
+                None => {
+                    refresh_tray(app, &tested);
+                    let _ = app.emit("profile-changed", tested);
+                    notify_tray(
+                        app,
+                        &i18n::tr_args(i18n::Key::TraySelectFastestNone, &[("group", &group)]),
+                    );
+                }
+            }
+        }
         BackendAction::TestAll => {
             if !with_profile(app, |session| session.book.is_connected()) {
                 notify_tray(app, i18n::tr(i18n::Key::TrayNeedConnect));
@@ -6031,6 +6610,8 @@ fn dispatch(app: &AppHandle, action: BackendAction, notify_failure: bool) {
             app.exit(0);
         }
         action @ (BackendAction::TestAll
+        | BackendAction::TestGroup(_)
+        | BackendAction::SelectFastest(_)
         | BackendAction::RefreshAllProfiles
         | BackendAction::CopyProxyEnv) => {
             let app = app.clone();
@@ -6104,6 +6685,8 @@ fn apply_action(app: &AppHandle, action: BackendAction) -> Result<ProfileSnapsho
         | BackendAction::Navigate(_)
         | BackendAction::ToggleWindow
         | BackendAction::TestAll
+        | BackendAction::TestGroup(_)
+        | BackendAction::SelectFastest(_)
         | BackendAction::RefreshAllProfiles
         | BackendAction::CopyProxyEnv
         | BackendAction::Quit => unreachable!("handled synchronously"),
@@ -8713,9 +9296,11 @@ pub fn run() {
             ios_vpn::ios_vpn_prepare,
             ios_vpn::ios_vpn_select,
             ios_vpn::ios_vpn_connect,
+            ios_vpn_connect_with_tuning,
             ios_vpn::ios_vpn_disconnect,
             ios_vpn::ios_vpn_status,
             ios_vpn::ios_vpn_reload,
+            ios_vpn_reload_with_tuning,
             ios_vpn::ios_vpn_prune,
             ios_vpn_prepare_active,
             shell_state,
@@ -8740,6 +9325,7 @@ pub fn run() {
             update_profile,
             save_profile_override,
             preview_profile_override,
+            preview_full_override_pipeline,
             reorder_profiles,
             reorder_custom_nodes,
             save_override_item,
@@ -8754,6 +9340,7 @@ pub fn run() {
             add_visual_rule,
             preview_visual_rules,
             list_snapshots,
+            create_manual_snapshot,
             snapshot_diff,
             rollback_snapshot,
             delete_snapshot,
@@ -8788,6 +9375,13 @@ pub fn run() {
             set_runtime_log_level,
             set_outbound_mode,
             delete_profile,
+            duplicate_profile,
+            export_profile_yaml,
+            composite_profile_save,
+            resync_composite_profile,
+            node_detail,
+            list_desktop_processes,
+            set_desktop_app_split,
             rename_profile,
             set_profile_source,
             set_profile_user_agent,
@@ -8805,7 +9399,9 @@ pub fn run() {
             test_node,
             close_connection,
             close_connections,
+            export_connections,
             dns_query,
+            dns_compare_query,
             exit_ip,
             kernel_rules,
             match_rule,
@@ -8814,6 +9410,8 @@ pub fn run() {
             export_logs,
             export_backup,
             inspect_backup_text,
+            diff_backup_text,
+            diff_remote_backup,
             restore_backup_text,
             webdav_settings,
             set_webdav_settings,
@@ -8856,7 +9454,10 @@ pub fn run() {
             set_traffic_insights,
             set_home_today_usage,
             service_probe,
+            service_probe_group,
             cancel_service_probe,
+            bandwidth_test,
+            cancel_bandwidth_test,
             leak_test,
             kill_switch_status,
             set_kill_switch,
@@ -10585,5 +11186,94 @@ rules:
         // Reject zero dimensions or truncated buffers.
         assert!(rgba_to_win_icon_buffers(&rgba, 0, 2).is_none());
         assert!(rgba_to_win_icon_buffers(&rgba[..8], 4, 2).is_none());
+    }
+
+    #[test]
+    fn export_connections_and_profile_yaml_validate_and_write_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "billow-t6-export-{}",
+            diagnostics::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let csv_path = write_connections_export(
+            &dir,
+            "billow-connections-20261220.csv",
+            "host,rule\nexample.com,DIRECT\n",
+        )
+        .expect("valid csv export");
+        assert!(csv_path.is_file());
+        assert!(validate_connections_export_filename("../evil.csv").is_err());
+        assert!(validate_connections_export_filename("other-2026.csv").is_err());
+        assert!(validate_connections_export_filename("billow-connections-1.txt").is_err());
+        let oversized = "x".repeat(MAX_CONNECTIONS_EXPORT_BYTES + 1);
+        assert!(write_connections_export(&dir, "billow-connections-big.json", &oversized).is_err());
+
+        let yaml_path = write_profile_yaml_export(
+            &dir,
+            "My Profile / #1",
+            "mixed-port: 7890\nrules:\n  - MATCH,DIRECT\n",
+            1_700_000_000_000,
+        )
+        .expect("valid profile yaml export");
+        assert!(yaml_path.is_file());
+        assert!(yaml_path.file_name().unwrap().to_str().unwrap().starts_with("billow-profile-My-Profile"));
+        assert!(write_profile_yaml_export(&dir, "Empty", "   ", 1_700_000_000_000).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_group_actions_map_distinctly_and_fastest_node_picks_lowest_reachable_delay() {
+        #[cfg(desktop)]
+        {
+            assert!(matches!(
+                BackendAction::from_tray(tray::TrayCommand::TestGroup("PROXY".into())),
+                BackendAction::TestGroup(ref g) if g == "PROXY"
+            ));
+            assert!(matches!(
+                BackendAction::from_tray(tray::TrayCommand::SelectFastest("PROXY".into())),
+                BackendAction::SelectFastest(ref g) if g == "PROXY"
+            ));
+        }
+
+        let snapshot = ProfileSnapshot {
+            node_catalog: vec![nodes::NodeGroupView {
+                name: "PROXY".into(),
+                nodes: vec![
+                    nodes::NodeItemView {
+                        name: "Failed".into(),
+                        delay_ms: Some(10),
+                        failed: true,
+                        ..Default::default()
+                    },
+                    nodes::NodeItemView {
+                        name: "Slow".into(),
+                        delay_ms: Some(180),
+                        failed: false,
+                        ..Default::default()
+                    },
+                    nodes::NodeItemView {
+                        name: "Fast".into(),
+                        delay_ms: Some(42),
+                        failed: false,
+                        ..Default::default()
+                    },
+                    nodes::NodeItemView {
+                        name: "Untested".into(),
+                        delay_ms: None,
+                        failed: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            fastest_reachable_node_in_group(&snapshot, "PROXY"),
+            Some(("Fast".to_string(), 42))
+        );
+        assert_eq!(fastest_reachable_node_in_group(&snapshot, "MISSING"), None);
     }
 }
