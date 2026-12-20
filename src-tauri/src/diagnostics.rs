@@ -7372,10 +7372,12 @@ rules:
 
         // 1. Loopback UDP mock DNS server
         let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = udp_sock.set_read_timeout(Some(Duration::from_secs(2)));
         let udp_addr = udp_sock.local_addr().unwrap();
         let udp_server = std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             if let Ok((len, peer)) = udp_sock.recv_from(&mut buf) {
+                assert!(len >= 12, "DNS UDP query too short: {len}");
                 let resp = build_a_response(&buf[..len], [93, 184, 216, 34]);
                 let _ = udp_sock.send_to(&resp, peer);
             }
@@ -7398,18 +7400,62 @@ rules:
         let doh_addr = listener.local_addr().unwrap();
         let doh_server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut raw = vec![0u8; 2048];
-                let n = stream.read(&mut raw).unwrap_or(0);
-                let data = &raw[..n];
-                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let body = &data[pos + 4..];
-                    let dns_resp = build_a_response(body, [1, 1, 1, 1]);
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        dns_resp.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(&dns_resp);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut data = Vec::new();
+                let mut buf = [0u8; 1024];
+                let mut header_end: Option<usize> = None;
+                let mut content_length: Option<usize> = None;
+                loop {
+                    if let (Some(end), Some(len)) = (header_end, content_length) {
+                        if data.len() >= end + len {
+                            break;
+                        }
+                    }
+                    if data.len() >= 65_536 {
+                        break;
+                    }
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            data.extend_from_slice(&buf[..n]);
+                            if header_end.is_none() {
+                                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let end = pos + 4;
+                                    let headers =
+                                        std::str::from_utf8(&data[..pos]).unwrap_or_default();
+                                    let parsed_len = headers
+                                        .lines()
+                                        .find_map(|line| {
+                                            let (k, v) = line.split_once(':')?;
+                                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    header_end = Some(end);
+                                    content_length = Some(parsed_len);
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if let (Some(end), Some(len)) = (header_end, content_length) {
+                    if len >= 12 && data.len() >= end + len {
+                        let body = &data[end..end + len];
+                        let dns_resp = build_a_response(body, [1, 1, 1, 1]);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            dns_resp.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&dns_resp);
+                        let _ = stream.flush();
+                    }
                 }
             }
         });
