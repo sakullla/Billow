@@ -320,7 +320,6 @@ mod platform {
 
     const IFF_TUN: libc::c_short = 0x0001;
     const IFF_NO_PI: libc::c_short = 0x1000;
-    const TUNSETIFF: libc::c_ulong = 0x400454ca;
 
     #[repr(C)]
     struct IfReq {
@@ -357,7 +356,7 @@ mod platform {
         for (slot, byte) in request.name.iter_mut().zip(name) {
             *slot = *byte as libc::c_char;
         }
-        if unsafe { libc::ioctl(fd, TUNSETIFF, &mut request) } < 0 {
+        if unsafe { libc::ioctl(fd, libc::TUNSETIFF, &mut request) } < 0 {
             let error = io::Error::last_os_error();
             unsafe { libc::close(fd) };
             return Err(match error.raw_os_error() {

@@ -455,6 +455,15 @@ jobs:
           echo "CFLAGS_${TARGET_TRIPLE//-/_}=-idirafter $uapi" >> "$GITHUB_ENV"
         env:
           TARGET_TRIPLE: ${{ matrix.target }}
+      - name: Backport the Linux ioctl type fix for the original Rust 0.1.45 router packages
+        if: inputs.web_server_only && needs.prepare.outputs.tag == 'rust-v0.1.45'
+        shell: bash
+        run: |
+          set -euo pipefail
+          device=native-kernel/crates/billow-kernel/src/desktop_tun/device.rs
+          echo "9aea7e8a5421008d1090a1eab76756ed20506be8d194e85bfdd03e698781b341  $device" | sha256sum -c -
+          sed -i -e '/const TUNSETIFF: libc::c_ulong = 0x400454ca;/d' -e 's/ioctl(fd, TUNSETIFF,/ioctl(fd, libc::TUNSETIFF,/' "$device"
+          echo "84bdc71add5cd57e9f9bb2f2aeffd54e59a8ede38be247a6a06e2f4f83dbb3e6  $device" | sha256sum -c -
       - uses: actions/setup-node@v7
         with:
           node-version: 22

@@ -60,6 +60,17 @@ jobs:
           npx vue-tsc --noEmit
           npx vite build
           cargo test --manifest-path billow-server/Cargo.toml --locked
+      - name: Check the router kernel with musl and TUN
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y musl-tools linux-libc-dev
+          rustup target add x86_64-unknown-linux-musl
+          uapi="$RUNNER_TEMP/musl-uapi"
+          mkdir -p "$uapi"
+          ln -s /usr/include/linux /usr/include/asm-generic "/usr/include/$(gcc -print-multiarch)/asm" "$uapi/"
+          export CC_x86_64_unknown_linux_musl=musl-gcc
+          export CFLAGS_x86_64_unknown_linux_musl="-idirafter $uapi"
+          cargo check --locked --manifest-path native-kernel/Cargo.toml --target x86_64-unknown-linux-musl -p billow-kernel-cli --features desktop-tun
       - name: Smoke test Windows DHCP and system hosts
         if: runner.os == 'Windows'
         run: cargo test --manifest-path native-kernel/Cargo.toml --locked -p billow-kernel --lib windows_dns_ -- --include-ignored --test-threads=1 --nocapture
