@@ -26,7 +26,7 @@ const one = (doc: string, values: readonly string[]): SchemaNode => ({ doc, valu
 const list = (doc: string, item: SchemaNode = {}): SchemaNode => ({ doc, item })
 
 export const PROXY_TYPES = [
-  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard', 'snell',
+  'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'wireguard', 'tailscale', 'snell',
   'socks5', 'http', 'ssh', 'anytls', 'mieru', 'direct', 'dns',
 ] as const
 
@@ -47,6 +47,10 @@ const PROXY: SchemaNode = {
   keys: {
     name: text('节点名称'),
     type: one('协议类型', PROXY_TYPES),
+    hostname: text('Tailscale 设备名称'),
+    'auth-key': text('Tailscale 入网密钥，请勿分享'),
+    'control-url': text('Tailscale 控制服务器'),
+    'exit-node': text('Tailscale 出口节点'),
     server: text('服务器地址'),
     port: text('端口'),
     password: text('密码'),

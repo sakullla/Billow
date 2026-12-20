@@ -54,7 +54,7 @@ describe('settings catalog (7-category consolidation)', () => {
       'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
     ])
     expect(SETTINGS_PANES).toHaveLength(11)
-    expect(SETTINGS_INDEX).toHaveLength(98)
+    expect(SETTINGS_INDEX).toHaveLength(99)
     const desktop = groupedCategories(CONTEXTS.mac!)
     expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
       ['connection', ['proxy', 'network', 'nodes']],

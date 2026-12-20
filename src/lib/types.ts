@@ -195,6 +195,7 @@ export interface SystemProxySettings {
   mode: SystemProxyMode
   pac_script: string
   bypass: string[]
+  tailscale_bypass?: string
   /** Periodically verify and restore OS system proxy when externally modified (R4). */
   guard?: boolean
 }
@@ -2562,6 +2563,7 @@ function normalizeSystemProxy(raw: unknown): SystemProxySettings {
     mode: mode === 'pac' ? 'pac' : 'manual',
     pac_script: pacScript || base.pac_script,
     bypass: Array.isArray(value.bypass) ? strings(value.bypass) : base.bypass,
+    ...(str(value.tailscale_bypass) ? { tailscale_bypass: str(value.tailscale_bypass) } : {}),
     ...(typeof value.guard === 'boolean' ? { guard: value.guard } : {}),
   }
 }
@@ -2871,8 +2873,9 @@ export function normalizeParseNodesResult(raw: unknown): ParseNodesResult {
       const name = str(entry.name).trim()
       const protocol = str(entry.protocol).trim()
       const server = str(entry.server).trim()
-      const port = optPort(entry.port)
-      if (!name || !protocol || !server || port === null) return null
+      const tailscale = protocol === 'tailscale'
+      const port = tailscale ? 0 : optPort(entry.port)
+      if (!name || !protocol || (!tailscale && !server) || port === null) return null
       return {
         name,
         protocol,

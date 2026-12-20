@@ -31,6 +31,7 @@ export function looksLikeCustomNodeInput(raw: string): boolean {
     .filter(Boolean)
   if (lines.some((line) => NODE_SCHEME_RE.test(line))) return true
   if (lines.length === 1 && HTTP_PROXY_CRED_RE.test(lines[0]!)) return true
+  if (/\btype\s*:\s*['"]?tailscale\b/i.test(trimmed)) return true
   if (/^proxies\s*:/im.test(trimmed) || (/\btype\s*:/i.test(trimmed) && /\bserver\s*:/i.test(trimmed))) {
     return true
   }

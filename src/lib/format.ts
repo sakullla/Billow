@@ -149,6 +149,7 @@ const PROTOCOL_LABELS: Record<string, string> = {
   hysteria2: 'Hy2',
   tuic: 'TUIC',
   wireguard: 'WG',
+  tailscale: 'Tailscale',
   http: 'HTTP',
   socks5: 'SOCKS5',
   snell: 'Snell',

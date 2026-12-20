@@ -461,6 +461,10 @@ pub fn validate_raw_node_yaml(
 // Multi-Protocol URI / Base64 / YAML Parser
 // ============================================================================
 
+fn looks_like_tailscale_yaml(raw: &str) -> bool {
+    raw.contains("type:") && raw.to_ascii_lowercase().contains("tailscale")
+}
+
 pub fn looks_like_nodes_input(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -485,7 +489,7 @@ pub fn looks_like_nodes_input(raw: &str) -> bool {
             return true;
         }
     }
-    if (trimmed.contains("proxies:") || (trimmed.contains("type:") && trimmed.contains("server:")))
+    if (trimmed.contains("proxies:") || (trimmed.contains("type:") && trimmed.contains("server:")) || looks_like_tailscale_yaml(trimmed))
         && !lower.starts_with("http://")
         && !lower.starts_with("https://")
     {
@@ -583,7 +587,8 @@ fn parse_nodes_input_inner(trimmed: &str) -> ParseNodesResult {
 }
 
 fn looks_like_yaml_nodes(trimmed: &str) -> bool {
-    if trimmed.starts_with("proxies:")
+    if looks_like_tailscale_yaml(trimmed)
+        || trimmed.starts_with("proxies:")
         || trimmed.contains("\nproxies:")
         || trimmed.starts_with("- name:")
         || trimmed.starts_with("- type:")
@@ -684,6 +689,23 @@ fn finalize_proxy_mapping(mut map: Mapping, note: String) -> Result<ParsedCustom
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "节点缺少必填字段：type".to_string())?
         .to_string();
+    // Tailscale registers with its control plane and has no fixed server:port.
+    if protocol.eq_ignore_ascii_case("tailscale") {
+        let name = map_str(&map, "name").map(str::trim).filter(|s| !s.is_empty())
+            .unwrap_or("Tailscale").to_string();
+        set_str(&mut map, "name", &name);
+        set_str(&mut map, "type", "tailscale");
+        let raw_yaml = serde_yaml::to_string(&Value::Mapping(map))
+            .map_err(|err| format!("节点序列化失败：{err}"))?;
+        return Ok(ParsedCustomNode {
+            name,
+            protocol: "tailscale".into(),
+            server: String::new(),
+            port: 0,
+            raw_yaml: raw_yaml.trim().to_string(),
+            note,
+        });
+    }
     let server = map_str(&map, "server")
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1823,6 +1845,9 @@ fn map_u16(map: &Mapping, key: &str) -> Option<u16> {
 }
 
 fn truncate_source(s: &str) -> String {
+    if s.contains("tskey-") || s.contains("auth-key") || s.contains("auth_key") {
+        return "••••".into();
+    }
     let mut chars = s.chars();
     let prefix: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() {
@@ -2098,6 +2123,23 @@ socks5://u:p@b.example.com:1080#DupNode
         assert_eq!(res.parsed[0].name, "DupNode (2)");
         assert_eq!(res.parsed[1].name, "DupNode (3)");
         assert!(res.parsed[0].raw_yaml.contains("DupNode (2)"));
+    }
+
+    #[test]
+    fn tailscale_import_preserves_control_settings_without_inventing_an_endpoint() {
+        let raw = "type: tailscale\ncontrol-url: https://control.example.org\nauth-key: tskey-auth-demo\nexit-node: 100.64.0.8";
+        assert!(looks_like_nodes_input(raw));
+        let preview = parse_nodes_input(raw, &[]);
+        assert!(preview.errors.is_empty());
+        let node = &preview.parsed[0];
+        assert_eq!(node.name, "Tailscale");
+        assert_eq!(node.port, 0);
+        assert!(!node.raw_yaml.contains("server:"));
+        assert!(!node.raw_yaml.contains("port:"));
+        assert!(node.raw_yaml.contains("exit-node: 100.64.0.8"));
+        assert_eq!(validate_raw_node_yaml(&node.raw_yaml, None).unwrap(), *node);
+        assert!(validate_raw_node_yaml("type: socks5", None).is_err());
+        assert!(!truncate_source(raw).contains("tskey-"));
     }
 
     #[test]

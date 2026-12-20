@@ -1259,7 +1259,7 @@ const OVERVIEW_LISTS: &[&str] = &[
 ];
 
 /// Keys whose values are credentials at any depth.
-const OVERVIEW_SECRETS: &[&str] = &["secret", "password", "private-key", "passphrase", "token"];
+const OVERVIEW_SECRETS: &[&str] = &["secret", "password", "private-key", "passphrase", "token", "auth-key", "auth_key"];
 
 fn overview_json(value: &Value, depth: usize) -> serde_json::Value {
     use serde_json::Value as Json;
@@ -8350,6 +8350,9 @@ impl KernelSettings {
     /// Entries Billow cannot write faithfully are refused with the offending item named.
     /// `mixed` is the mixed port the kernel would actually bind.
     fn validate(&self, mixed: Option<i64>) -> Result<(), String> {
+        if !self.system_proxy.tailscale_bypass.is_empty() && self.system_proxy.tailscale_routes().is_empty() {
+            return Err("Tailscale 设备地址必须在 100.64.0.0/10 范围内".into());
+        }
         self.tun.validate()?;
         self.dns.validate(self.dns_override)?;
         self.desktop_app_split.validate()?;
@@ -8414,7 +8417,11 @@ impl KernelSettings {
         copy.subscription_user_agent.clear();
         copy.test_url.clear();
         copy.test_timeout_ms = 0;
-        copy.system_proxy = Default::default();
+        // This one preference also changes the desktop TUN exclusion set.
+        copy.system_proxy = takeover::SystemProxySettings {
+            tailscale_bypass: self.system_proxy.tailscale_bypass.clone(),
+            ..Default::default()
+        };
         // Elsewhere the kill switch is armed by the takeover layer, not the
         // kernel YAML; Linux Rust enforces it with `tun.kill-switch` (R5).
         if !KILL_SWITCH_IN_KERNEL_CONFIG {
@@ -8796,6 +8803,24 @@ fn apply_settings_for_platform(
                 tun.remove(key(&format!("inet6-{field}")));
                 tun.insert(key(field), strings(items));
             }
+        }
+        let routes = settings.system_proxy.tailscale_routes();
+        if !routes.is_empty() {
+            // Rebuild from the active profile on each reload, including legacy per-family lists.
+            let mut merged = Vec::new();
+            for name in ["route-exclude-address", "inet4-route-exclude-address", "inet6-route-exclude-address"] {
+                match tun.remove(key(name)) {
+                    Some(Value::Sequence(items)) => merged.extend(items),
+                    None | Some(Value::Null) => {}
+                    Some(item) => merged.push(item),
+                }
+            }
+            for item in routes.into_iter().map(Value::String) {
+                if !merged.contains(&item) {
+                    merged.push(item);
+                }
+            }
+            tun.insert(key("route-exclude-address"), Value::Sequence(merged));
         }
         map.insert(key("tun"), Value::Mapping(tun));
         inject_desktop_app_split(map, &settings.desktop_app_split);
@@ -12098,6 +12123,8 @@ impl ProfileBook {
         Ok(self.publish(kernel))
     }
 
+    const TAILSCALE_UNSUPPORTED: &str = "Billow Rust 未支持 Tailscale 出站，请使用 Mihomo 或在网络设置中配置 Tailscale 共存";
+
     pub fn preview_custom_nodes_import(&self, raw: &str) -> ParseNodesResult {
         let existing: Vec<String> = self
             .custom_nodes
@@ -12105,7 +12132,23 @@ impl ProfileBook {
             .iter()
             .map(|node| node.name.clone())
             .collect();
-        custom_nodes::parse_nodes_input(raw, &existing)
+        let mut preview = custom_nodes::parse_nodes_input(raw, &existing);
+        if self.engine == Engine::Rust {
+            let mut index = 0;
+            preview.parsed.retain(|item| {
+                index += 1;
+                if item.protocol != "tailscale" {
+                    return true;
+                }
+                preview.errors.push(ParseItemError {
+                    index,
+                    source: item.name.clone(),
+                    reason: Self::TAILSCALE_UNSUPPORTED.into(),
+                });
+                false
+            });
+        }
+        preview
     }
 
     pub fn import_custom_nodes(
@@ -12191,6 +12234,9 @@ impl ProfileBook {
             return Err("请提供节点配置或表单信息".to_string());
         };
 
+        if self.engine == Engine::Rust && parsed.protocol == "tailscale" {
+            return Err(Self::TAILSCALE_UNSUPPORTED.into());
+        }
         let enabled = input.enabled;
         let note = input.note.trim().to_string();
         let dialer = input.dialer;
@@ -16594,6 +16640,46 @@ proxy-groups:
 
     fn yaml_list(value: Option<&Value>) -> Vec<String> {
         yaml_strings(value).unwrap_or_default()
+    }
+
+    #[test]
+    fn tailscale_outbound_is_engine_specific_and_masks_registration_keys() {
+        let dir = temp_dir("tailscale-import");
+        let mut book = ProfileBook::open(&dir.0);
+        let raw = "type: tailscale\nauth-key: tskey-auth-demo";
+        book.engine = Engine::Mihomo;
+        assert_eq!(book.preview_custom_nodes_import(raw).parsed.len(), 1);
+        book.engine = Engine::Rust;
+        let blocked = book.preview_custom_nodes_import(raw);
+        assert!(blocked.parsed.is_empty());
+        assert!(blocked.errors[0].reason.contains("Mihomo"));
+        assert!(nodes::is_sensitive_node_key("proxy.auth-key"));
+        let overview = overview_json(&serde_yaml::from_str(raw).unwrap(), 0);
+        assert!(!overview.to_string().contains("tskey-"));
+    }
+
+    #[test]
+    fn tailscale_follows_profiles_and_preserves_explicit_route_overrides() {
+        let yaml = "mixed-port: 7890\ntun:\n  inet4-route-exclude-address: [10.0.0.0/8, 100.64.0.0/10]\n  inet6-route-exclude-address: ['fe80::/10']\n";
+        let routes = |settings: &KernelSettings, desktop| {
+            let (output, _) = apply_settings(yaml, settings, desktop).unwrap();
+            tun_config_prefixes(&serde_yaml::from_str(&output).unwrap(), "route-exclude-address").unwrap()
+        };
+        let mut settings = KernelSettings::default();
+        let original = routes(&settings, true);
+        let before = settings.kernel_part();
+        settings.system_proxy.tailscale_bypass = "network".into();
+        assert_ne!(settings.kernel_part(), before);
+        assert_eq!(routes(&settings, true), ["10.0.0.0/8", "100.64.0.0/10", "fe80::/10", "fd7a:115c:a1e0::/48"]);
+        assert_eq!(routes(&settings, false), original);
+        assert!(settings.tun.route_exclude_address.is_none());
+        settings.system_proxy.tailscale_bypass.clear();
+        assert_eq!(routes(&settings, true), original);
+        settings.tun.route_exclude_address = Some(vec!["172.16.0.0/12".into()]);
+        settings.system_proxy.tailscale_bypass = "100.127.255.254".into();
+        assert_eq!(routes(&settings, true), ["172.16.0.0/12", "100.127.255.254/32"]);
+        settings.system_proxy.tailscale_bypass = "0.0.0.0/0".into();
+        assert!(settings.validate(None).is_err());
     }
 
     #[test]

@@ -1613,6 +1613,8 @@ pub fn is_sensitive_node_key(key: &str) -> bool {
             | "uuid"
             | "token"
             | "auth"
+            | "auth-key"
+            | "auth_key"
             | "auth-str"
             | "auth_str"
             | "obfs-password"

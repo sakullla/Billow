@@ -8,6 +8,7 @@ import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
+import TailscaleGuide from './TailscaleGuide.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
@@ -567,6 +568,10 @@ void props
         @open="openLan"
       />
     </template>
+  </SettingsSection>
+
+  <SettingsSection>
+    <TailscaleGuide />
   </SettingsSection>
 
   <SettingsSection

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { t, tr } from '../lib/i18n'
+import { locale, t, tr } from '../lib/i18n'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { encodeQrMatrix } from '../lib/qrEncode'
 import { useStore } from '../lib/store'
@@ -35,6 +35,8 @@ let requestSeq = 0
 const SENSITIVE_QUERY_KEYS = new Set([
   'password',
   'auth',
+  'auth-key',
+  'auth_key',
   'auth-str',
   'auth_str',
   'obfs-password',
@@ -66,6 +68,8 @@ const SENSITIVE_YAML_KEYS = new Set([
   'uuid',
   'token',
   'auth',
+  'auth-key',
+  'auth_key',
   'auth-str',
   'auth_str',
   'obfs-password',
@@ -345,20 +349,14 @@ const displayedUri = computed(() => {
   return uri
 })
 
-const hasMaskedYaml = computed(() => {
+const hasRegistrationKey = computed(() => /\bauth[-_]key['"]?\s*:/i.test(share.value?.yaml ?? ''))
+const maskedYaml = computed(() => {
   const yaml = share.value?.yaml ?? ''
-  if (!yaml || !isDetailMode.value) return false
-  return maskYamlSecrets(yaml, detail.value?.fields ?? []) !== yaml
+  if (!yaml || (!isDetailMode.value && !hasRegistrationKey.value)) return yaml
+  return maskYamlSecrets(yaml, detail.value?.fields ?? [])
 })
-
-const displayedYaml = computed(() => {
-  const yaml = share.value?.yaml ?? ''
-  if (!yaml) return ''
-  if (isDetailMode.value && !secretsRevealed.value) {
-    return maskYamlSecrets(yaml, detail.value?.fields ?? [])
-  }
-  return yaml
-})
+const hasMaskedYaml = computed(() => maskedYaml.value !== (share.value?.yaml ?? ''))
+const displayedYaml = computed(() => secretsRevealed.value ? share.value?.yaml ?? '' : maskedYaml.value)
 
 async function buildQr(uri: string, seq: number) {
   try {
@@ -562,7 +560,7 @@ async function copyUri() {
 }
 
 async function copyYaml() {
-  if (!share.value?.yaml) return
+  if (!share.value?.yaml || (hasRegistrationKey.value && !secretsRevealed.value)) return
   await store.copyText(share.value.yaml, t('customNodes.share.yamlCopied'))
 }
 </script>
@@ -602,13 +600,14 @@ async function copyYaml() {
       </div>
 
       <div
-        v-if="detail && (detail.has_sensitive_fields || detail.share_uri || hasMaskedYaml)"
+        v-if="detail?.has_sensitive_fields || detail?.share_uri || hasMaskedYaml || hasRegistrationKey"
         class="banner info small node-share-secret-bar"
         role="status"
         data-testid="node-share-secret-banner"
       >
         <Icon name="shield" :size="15" />
-        <span class="grow">{{ tr('凭据与密钥默认已遮罩，分享前请确认接收方可信') }}</span>
+        <span v-if="hasRegistrationKey" class="grow">{{ locale === 'en' ? 'This YAML contains a device registration key. Reveal it before copying.' : '配置含入网密钥。请确认接收方可信，显示密钥后才能复制。' }}</span>
+        <span v-else class="grow">{{ tr('凭据与密钥默认已遮罩，分享前请确认接收方可信') }}</span>
         <button
           type="button"
           class="btn ghost sm"
@@ -753,6 +752,7 @@ async function copyYaml() {
         class="btn"
         :class="share.uri ? 'ghost' : 'primary'"
         data-testid="node-share-copy-yaml"
+        :disabled="hasRegistrationKey && !secretsRevealed"
         @click="copyYaml"
       >
         <Icon name="copy" :size="14" />

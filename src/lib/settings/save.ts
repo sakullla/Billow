@@ -52,7 +52,9 @@ export function classifySettingsEffect(
   const keys = Object.keys(patch) as (keyof KernelSettings)[]
   if (!keys.length) return 'immediate'
 
-  const touchesKernel = keys.some((key) => !NON_KERNEL_RELOAD_KEYS.has(key))
+  const tailscaleChanged = patch.system_proxy &&
+    (patch.system_proxy.tailscale_bypass || '') !== (state.settings.system_proxy.tailscale_bypass || '')
+  const touchesKernel = tailscaleChanged || keys.some((key) => !NON_KERNEL_RELOAD_KEYS.has(key))
   if (!touchesKernel) {
     if (keys.includes('system_proxy') && !state.system_proxy) {
       return 'next-connect'

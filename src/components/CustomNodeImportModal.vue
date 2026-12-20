@@ -546,7 +546,7 @@ onBeforeUnmount(() => {
           <li v-for="{ item, index } in previewRows" :key="`${item.name}-${index}`" class="custom-preview-item">
             <span class="custom-proto-chip mono" :class="protocolTone(item.protocol)">{{ item.protocol.toUpperCase() }}</span>
             <span class="custom-preview-name ellipsis grow">{{ item.name }}</span>
-            <span class="muted small mono ellipsis">{{ item.server }}:{{ item.port }}</span>
+            <span class="muted small mono ellipsis">{{ item.protocol === 'tailscale' ? 'Tailscale' : item.server + ':' + item.port }}</span>
           </li>
           <li v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
         </ul>

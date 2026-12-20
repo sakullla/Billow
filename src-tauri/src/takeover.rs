@@ -73,6 +73,9 @@ pub struct SystemProxySettings {
     pub pac_script: String,
     /// Domains/IP ranges that bypass system proxy in manual mode.
     pub bypass: Vec<String>,
+    /// Empty, "network", or one tailnet IPv4. Applied to manual proxy and desktop TUN at runtime only.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tailscale_bypass: String,
     /// Periodically verify and restore OS system proxy when externally modified (R4).
     pub guard: bool,
 }
@@ -84,12 +87,59 @@ impl Default for SystemProxySettings {
             mode: "manual".to_string(),
             pac_script: DEFAULT_PAC_SCRIPT.to_string(),
             bypass: default_proxy_bypass(),
+            tailscale_bypass: String::new(),
             guard: false,
         }
     }
 }
 
 impl SystemProxySettings {
+    fn tailscale_peer(&self) -> Option<std::net::Ipv4Addr> {
+        let ip = self.tailscale_bypass.parse::<std::net::Ipv4Addr>().ok()?;
+        let [a, b, _, _] = ip.octets();
+        (a == 100 && (64..=127).contains(&b)).then_some(ip)
+    }
+
+    pub fn tailscale_routes(&self) -> Vec<String> {
+        if self.tailscale_bypass == "network" {
+            vec!["100.64.0.0/10".into(), "fd7a:115c:a1e0::/48".into()]
+        } else if let Some(ip) = self.tailscale_peer() {
+            vec![format!("{ip}/32")]
+        } else {
+            Vec::new()
+        }
+    }
+
+    // Expand after normalizing the user's list so the 256-entry cap cannot drop a user rule.
+    fn with_tailscale(mut self, windows: bool) -> Self {
+        if self.mode == "pac" || self.tailscale_bypass.is_empty() {
+            return self;
+        }
+        let peer = self.tailscale_peer();
+        let routes = self.tailscale_routes();
+        let mut add = |item: String| {
+            if !self.bypass.iter().any(|old| old.eq_ignore_ascii_case(&item)) {
+                self.bypass.push(item);
+            }
+        };
+        if let Some(ip) = peer {
+            add(ip.to_string());
+        } else if self.tailscale_bypass == "network" {
+            add("*.ts.net".into());
+            if windows {
+                // WinINet ProxyOverride uses host patterns instead of CIDR.
+                for second in 64..=127 {
+                    add(format!("100.{second}.*"));
+                }
+            } else {
+                for route in routes {
+                    add(route);
+                }
+            }
+        }
+        self
+    }
+
     pub fn normalized(mut self) -> Self {
         let host: String = self
             .host
@@ -126,6 +176,9 @@ impl SystemProxySettings {
             }
         }
         self.bypass = bypass;
+        if self.tailscale_bypass != "network" && self.tailscale_peer().is_none() {
+            self.tailscale_bypass.clear();
+        }
         self
     }
 
@@ -2535,7 +2588,7 @@ pub struct HostSystemProxy {
 
 impl SystemProxy for HostSystemProxy {
     fn configure(&mut self, settings: &SystemProxySettings) {
-        self.settings = settings.clone().normalized();
+        self.settings = settings.clone().normalized().with_tailscale(cfg!(windows));
     }
 
     fn set_http_https(&mut self, endpoint: &ProxyEndpoint) -> Result<(), String> {
@@ -2551,7 +2604,7 @@ impl SystemProxy for HostSystemProxy {
         endpoint: &ProxyEndpoint,
         settings: &SystemProxySettings,
     ) -> Result<bool, String> {
-        host_proxy::matches(endpoint, settings)
+        host_proxy::matches(endpoint, &settings.clone().normalized().with_tailscale(cfg!(windows)))
     }
 }
 
@@ -6545,6 +6598,31 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_proxy_is_bounded_reversible_and_leaves_pac_alone() {
+        let mut settings = SystemProxySettings {
+            bypass: vec!["*.TS.NET".into(), "localhost".into()],
+            tailscale_bypass: "network".into(),
+            ..Default::default()
+        };
+        let expanded = settings.clone().with_tailscale(false);
+        assert_eq!(expanded.bypass, ["*.TS.NET", "localhost", "100.64.0.0/10", "fd7a:115c:a1e0::/48"]);
+        let win = settings.clone().with_tailscale(true);
+        assert_eq!(win.bypass.len(), 66);
+        assert_eq!(win.bypass[2], "100.64.*");
+        assert_eq!(win.bypass[65], "100.127.*");
+        settings.mode = "pac".into();
+        assert_eq!(settings.clone().with_tailscale(false), settings);
+        settings.mode = "manual".into();
+        settings.tailscale_bypass = "100.80.0.1".into();
+        assert_eq!(settings.clone().with_tailscale(true).bypass, ["*.TS.NET", "localhost", "100.80.0.1"]);
+        for bad in ["*", "100.63.0.1", "100.128.0.1", "100.64.0.1/8", "100.64.0.1;*"] {
+            settings.tailscale_bypass = bad.into();
+            assert_eq!(settings.clone().with_tailscale(false), settings);
+            assert!(settings.clone().normalized().tailscale_bypass.is_empty());
+        }
+    }
+
+    #[test]
     fn pac_server_and_system_proxy_settings_render_and_normalize_cleanly() {
         let settings = SystemProxySettings {
             host: " 127.0.0.1 ".to_string(),
@@ -6552,6 +6630,7 @@ mod tests {
             pac_script: String::new(),
             bypass: vec![" localhost ".to_string(), "127.*".to_string(), "localhost".to_string(), "bad;item".to_string()],
             guard: true,
+            tailscale_bypass: String::new(),
         }
         .normalized();
         assert_eq!(settings.host, "");

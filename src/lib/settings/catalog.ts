@@ -304,6 +304,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     when: (ctx) => !desktopTakeover(ctx),
   },
   // 端口与局域网
+  { id: 'tailscale', tab: 'network', title: () => 'Tailscale', keywords: 'tailnet magicdns ts.net 100.64.0.0/10 vpn 共存 组网 旁路 软路由' },
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
   { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网' },

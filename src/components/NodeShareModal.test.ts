@@ -54,6 +54,24 @@ function find<T extends Element = HTMLElement>(selector: string): T {
 }
 
 describe('NodeShareModal (R7, R10)', () => {
+  it('masks the Tailscale registration key in the YAML preview', async () => {
+    const { store, open, node } = await setupShareModal()
+    await store.importCustomNodes('name: office\ntype: tailscale\nauth-key: tskey-auth-example', { kind: 'direct' })
+    node.value = store.customNodes.value.nodes[0]!
+    open.value = true
+    await vi.waitFor(() => {
+      const yaml = find('[data-testid="node-share-yaml"]')
+      expect(yaml.textContent).toContain('auth-key: ••••••••')
+      expect(yaml.textContent).not.toContain('tskey-auth-example')
+    })
+    const copy = find<HTMLButtonElement>('[data-testid="node-share-copy-yaml"]')
+    expect(copy.disabled).toBe(true)
+    find('[data-testid="node-share-toggle-secrets"]').click()
+    await flushPromises()
+    expect(copy.disabled).toBe(false)
+    expect(find('[data-testid="node-share-yaml"]').textContent).toContain('tskey-auth-example')
+  })
+
   it('lazily renders a QR SVG and copies URI or YAML for supported protocols', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {

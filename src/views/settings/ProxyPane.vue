@@ -219,7 +219,9 @@ const confirmReset = ref(false)
 async function resetProxy() {
   confirmReset.value = false
   host.value = defaultSystemProxy().host
-  await save({ system_proxy: defaultSystemProxy() }, tr('已恢复默认设置'))
+  const defaults = defaultSystemProxy()
+  if (proxy.value.tailscale_bypass) defaults.tailscale_bypass = proxy.value.tailscale_bypass
+  await save({ system_proxy: defaults }, tr('已恢复默认设置'))
 }
 
 const uwpOpen = ref(false)
