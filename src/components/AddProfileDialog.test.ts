@@ -54,9 +54,12 @@ async function typeLink(value: string) {
 }
 
 describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', () => {
-  it('offers link, file, scan and composite sections in one segmented control, starting on the link form', async () => {
+  it('offers link, file, scan and composite sections in one scrollable segmented control, starting on the link form', async () => {
     await mountDialog()
     expect(q('[role="dialog"]')?.dataset.detent).toBe('auto')
+    const kindControl = q('[data-testid="add-profile-kind"]')!
+    expect(kindControl.classList.contains('block')).toBe(true)
+    expect(kindControl.classList.contains('scrollable')).toBe(true)
     const segments = [...document.body.querySelectorAll<HTMLElement>('[data-testid="add-profile-kind"] [role="radio"]')]
     expect(segments.map((item) => item.dataset.value)).toEqual(['url', 'file', 'qr', 'composite'])
     expect(segments[0]!.getAttribute('aria-checked')).toBe('true')
@@ -147,10 +150,11 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     expect(q('[data-testid="add-qr-error"]')).toBeNull()
   })
 
-  it('adopts the unified flagship overlay card surfaces and reduced-motion opt-out', () => {
+  it('adopts the unified flagship overlay card surfaces, scrollable segment width reset, and reduced-motion opt-out', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/components/AddProfileDialog.vue'), 'utf8')
     expect(source).toMatch(/\.add-card\s*\{[^}]*var\(--card-highlight\)/)
     expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-border\)/)
+    expect(source).toMatch(/\.add-profile\s+:deep\(\.segmented\.scrollable\.block\s+\.segment\)\s*\{[^}]*width:\s*auto/)
     expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
   })
 })
@@ -276,5 +280,68 @@ describe('AddProfileDialog clipboard prompt and composite profile tab (R3, R8)',
     expect(created?.kind).toBe('composite')
     expect(created?.composite?.member_ids).toEqual(['p1', 'p2'])
     expect(store.adding.value).toBe(false)
+  })
+
+  it('prunes stale deleted profile IDs from compositeMemberIds on reopen and before validating/submitting', async () => {
+    const { store, backend } = await mountDialog()
+    const saveSpy = vi.spyOn(backend, 'compositeProfileSave')
+
+    await chooseKind('composite')
+    q<HTMLInputElement>('[data-testid="composite-member-p1"]')!.click()
+    await flushPromises()
+
+    // Close without submitting, then delete p1 before reopening
+    store.adding.value = false
+    await flushPromises()
+    const removeP1 = store.remove('p1')
+    await settle(600)
+    await removeP1
+    expect(store.snapshot.value.profiles.some((p) => p.id === 'p1')).toBe(false)
+
+    // Reopen: stale p1 is pruned, so submitting with no remaining selected member fails client validation
+    store.adding.value = true
+    await flushPromises()
+    expect(q('[data-testid="composite-member-p1"]')).toBeNull()
+
+    const nameInput = q<HTMLInputElement>('[data-testid="composite-name-input"]')!
+    nameInput.value = '清理后组合'
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    q<HTMLFormElement>('[data-testid="add-composite"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(q('[data-testid="composite-error"]')).not.toBeNull()
+    expect(saveSpy).not.toHaveBeenCalled()
+
+    // Even if a member is deleted while the dialog stays open, submitComposite prunes it before submitting
+    const addExtra = store.addLocal('extra-member', 'proxies: []\n')
+    await settle(600)
+    await addExtra
+    const remaining = store.snapshot.value.profiles.filter((p) => p.kind !== 'composite')
+    expect(remaining.length).toBeGreaterThanOrEqual(2)
+    const [firstRemaining, secondRemaining] = remaining
+    q<HTMLInputElement>(`[data-testid="composite-member-${firstRemaining!.id}"]`)!.click()
+    q<HTMLInputElement>(`[data-testid="composite-member-${secondRemaining!.id}"]`)!.click()
+    await flushPromises()
+
+    const removeFirst = store.remove(firstRemaining!.id)
+    await settle(600)
+    await removeFirst
+
+    q<HTMLFormElement>('[data-testid="add-composite"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await settle(400)
+
+    expect(saveSpy).toHaveBeenCalledTimes(1)
+    expect(saveSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: '清理后组合',
+        config: expect.objectContaining({
+          member_ids: [secondRemaining!.id],
+        }),
+      }),
+    )
+    const created = store.snapshot.value.profiles.find((p) => p.name === '清理后组合')
+    expect(created?.composite?.member_ids).toEqual([secondRemaining!.id])
+    expect(created?.composite?.missing_members ?? []).toEqual([])
   })
 })

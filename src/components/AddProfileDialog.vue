@@ -222,6 +222,15 @@ function resetCompositeForm() {
   compositeError.value = null
 }
 
+function pruneCompositeMemberIds(): string[] {
+  const validIds = new Set(compositeMemberCandidates.value.map((item) => item.id))
+  const next = compositeMemberIds.value.filter((id) => validIds.has(id))
+  if (next.length !== compositeMemberIds.value.length) {
+    compositeMemberIds.value = next
+  }
+  return next
+}
+
 function toggleCompositeMember(id: string) {
   compositeError.value = null
   const idx = compositeMemberIds.value.indexOf(id)
@@ -234,18 +243,19 @@ function toggleCompositeMember(id: string) {
 
 async function submitComposite() {
   if (store.busy['composite:save']) return
+  const validMemberIds = pruneCompositeMemberIds()
   const cleanName = compositeName.value.trim()
   if (!cleanName) {
     compositeError.value = tr('请填写配置名称')
     return
   }
-  if (compositeMemberIds.value.length === 0 && !compositeIncludeCustom.value) {
+  if (validMemberIds.length === 0 && !compositeIncludeCustom.value) {
     compositeError.value = tr('选择成员配置')
     return
   }
   compositeError.value = null
   const config: CompositeConfig = {
-    member_ids: [...compositeMemberIds.value],
+    member_ids: [...validMemberIds],
     include_custom_nodes: compositeIncludeCustom.value,
     include_keywords: parseCompositeKeywords(compositeIncludeKeywords.value),
     exclude_keywords: parseCompositeKeywords(compositeExcludeKeywords.value),
@@ -274,6 +284,7 @@ watch(
       addErrorCleared.value = true
       qrError.value = null
       compositeError.value = null
+      pruneCompositeMemberIds()
       dragging.value = false
       void checkClipboardOnce()
     } else {
@@ -534,6 +545,7 @@ function onDragLeave(event: DragEvent) {
         v-model="addTab"
         :options="KINDS"
         block
+        scrollable
         :label="tr('添加方式')"
         data-testid="add-profile-kind"
       />
@@ -848,6 +860,11 @@ function onDragLeave(event: DragEvent) {
   gap: 14px;
   border-radius: var(--radius-card, 16px);
   transition: box-shadow var(--dur-fast) var(--ease);
+}
+
+/* Prevent .segmented.block .segment { width: 100% } from forcing each segment to full track width in flex scrollable mode. */
+.add-profile :deep(.segmented.scrollable.block .segment) {
+  width: auto;
 }
 
 .add-profile.drop-over {
