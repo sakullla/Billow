@@ -218,8 +218,10 @@ pub fn parse_dns_hijack_entry(raw: &str) -> Option<SocketAddr> {
     } else {
         trimmed
     };
-    let normalized = if without_scheme.len() >= 4
-        && without_scheme[..4].eq_ignore_ascii_case("any:")
+    let normalized = if without_scheme
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"any:"))
     {
         format!("0.0.0.0:{}", &without_scheme[4..])
     } else if let Some(port) = without_scheme.strip_prefix("*:") {
@@ -277,56 +279,280 @@ pub fn parse_dns_hijack_env(raw: &str) -> Option<Vec<SocketAddr>> {
 }
 
 /// Extract optional `tun.mtu` (`576..=9000`) and `tun.dns-hijack` entries from
-/// a raw YAML or compact `#billow-json` configuration document.
+/// a raw YAML or compact `#billow-json` configuration document without
+/// materializing the full configuration DOM (preserving iOS 40 MB memory budget).
 pub fn parse_tun_overrides_from_yaml(yaml: &str) -> (Option<usize>, Option<Vec<SocketAddr>>) {
     if !yaml.contains("tun") {
         return (None, None);
     }
-    let mapping = match crate::config::packet::PacketDocument::parse(yaml.as_bytes()) {
-        Ok(Some(doc)) => doc.fields,
-        Ok(None) => match crate::config::parse_config_document(yaml.as_bytes()) {
-            Ok(serde_yaml::Value::Mapping(fields)) => fields,
-            _ => return (None, None),
-        },
-        Err(_) => return (None, None),
+    if let Some(json_body) = yaml.strip_prefix(crate::config::PACKET_CONFIG_JSON) {
+        return parse_tun_overrides_from_json(json_body);
+    }
+    parse_tun_overrides_from_streaming_yaml(yaml)
+}
+
+#[derive(serde::Deserialize)]
+struct CompactTunEnvelope {
+    #[serde(default)]
+    tun: Option<serde_json::Value>,
+}
+
+fn parse_tun_overrides_from_json(json_body: &str) -> (Option<usize>, Option<Vec<SocketAddr>>) {
+    let Ok(envelope) = serde_json::from_str::<CompactTunEnvelope>(json_body) else {
+        return (None, None);
     };
-    let Some(tun) = mapping
-        .get(serde_yaml::Value::String("tun".into()))
-        .and_then(serde_yaml::Value::as_mapping)
-    else {
+    let Some(tun) = envelope.tun.as_ref().and_then(serde_json::Value::as_object) else {
         return (None, None);
     };
     let mtu = tun
-        .get(serde_yaml::Value::String("mtu".into()))
+        .get("mtu")
         .and_then(|value| match value {
-            serde_yaml::Value::Number(number) => number.as_u64().and_then(|n| usize::try_from(n).ok()),
-            serde_yaml::Value::String(text) => parse_tunnel_mtu(text),
+            serde_json::Value::Number(number) => number.as_u64().and_then(|n| usize::try_from(n).ok()),
+            serde_json::Value::String(text) => parse_tunnel_mtu(text),
             _ => None,
         })
         .filter(|mtu| (MIN_TUNNEL_MTU..=MAX_TUNNEL_MTU).contains(mtu));
-    let dns_hijack = tun
-        .get(serde_yaml::Value::String("dns-hijack".into()))
-        .and_then(|value| match value {
-            serde_yaml::Value::Sequence(items) => {
-                if items.is_empty() {
-                    return Some(Vec::new());
-                }
-                let strings: Vec<String> = items
-                    .iter()
-                    .filter_map(|item| match item {
-                        serde_yaml::Value::String(text) => Some(text.clone()),
-                        serde_yaml::Value::Number(number) => Some(number.to_string()),
-                        _ => None,
-                    })
-                    .collect();
-                if strings.is_empty() {
+    let dns_hijack = tun.get("dns-hijack").and_then(|value| {
+        let items = value.as_array()?;
+        if items.is_empty() {
+            return Some(Vec::new());
+        }
+        let strings: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+            .collect();
+        if strings.is_empty() {
+            return None;
+        }
+        parse_dns_hijack_entries(&strings)
+    });
+    (mtu, dns_hijack)
+}
+
+fn parse_tun_overrides_from_streaming_yaml(source: &str) -> (Option<usize>, Option<Vec<SocketAddr>>) {
+    use std::mem::MaybeUninit;
+    use unsafe_libyaml as y;
+
+    enum Event {
+        StreamStart,
+        StreamEnd,
+        DocumentStart,
+        DocumentEnd,
+        MappingStart,
+        MappingEnd,
+        SequenceStart,
+        SequenceEnd,
+        Scalar(Option<String>),
+        Alias,
+    }
+
+    struct StreamParser<'a> {
+        raw: Box<MaybeUninit<y::yaml_parser_t>>,
+        _source: &'a str,
+    }
+
+    impl<'a> StreamParser<'a> {
+        fn new(source: &'a str) -> Option<Self> {
+            let mut raw = Box::<MaybeUninit<y::yaml_parser_t>>::new(MaybeUninit::uninit());
+            let ptr = raw.as_mut_ptr();
+            // libyaml retains pointers to the parser and source buffer until delete.
+            unsafe {
+                if y::yaml_parser_initialize(ptr).fail {
                     return None;
                 }
-                parse_dns_hijack_entries(&strings)
+                y::yaml_parser_set_encoding(ptr, y::YAML_UTF8_ENCODING);
+                y::yaml_parser_set_input_string(ptr, source.as_ptr(), source.len() as u64);
             }
-            _ => None,
-        });
-    (mtu, dns_hijack)
+            Some(Self { raw, _source: source })
+        }
+
+        fn next(&mut self, want_scalar: bool) -> Option<Event> {
+            let mut raw = MaybeUninit::uninit();
+            unsafe {
+                if y::yaml_parser_parse(self.raw.as_mut_ptr(), raw.as_mut_ptr()).fail {
+                    return None;
+                }
+                let mut raw = raw.assume_init();
+                let event = match raw.type_ {
+                    y::YAML_STREAM_START_EVENT => Some(Event::StreamStart),
+                    y::YAML_STREAM_END_EVENT => Some(Event::StreamEnd),
+                    y::YAML_DOCUMENT_START_EVENT => Some(Event::DocumentStart),
+                    y::YAML_DOCUMENT_END_EVENT => Some(Event::DocumentEnd),
+                    y::YAML_MAPPING_START_EVENT => Some(Event::MappingStart),
+                    y::YAML_MAPPING_END_EVENT => Some(Event::MappingEnd),
+                    y::YAML_SEQUENCE_START_EVENT => Some(Event::SequenceStart),
+                    y::YAML_SEQUENCE_END_EVENT => Some(Event::SequenceEnd),
+                    y::YAML_ALIAS_EVENT => Some(Event::Alias),
+                    y::YAML_SCALAR_EVENT => {
+                        let text = if want_scalar {
+                            let data = raw.data.scalar;
+                            let bytes = if data.value.is_null() {
+                                &[]
+                            } else {
+                                std::slice::from_raw_parts(data.value, data.length as usize)
+                            };
+                            std::str::from_utf8(bytes).ok().map(str::to_owned)
+                        } else {
+                            None
+                        };
+                        Some(Event::Scalar(text))
+                    }
+                    _ => None,
+                };
+                y::yaml_event_delete(&mut raw);
+                event
+            }
+        }
+
+        fn skip_container(&mut self) -> Option<()> {
+            let mut depth = 1usize;
+            while depth > 0 {
+                match self.next(false)? {
+                    Event::MappingStart | Event::SequenceStart => depth += 1,
+                    Event::MappingEnd | Event::SequenceEnd => depth -= 1,
+                    Event::Scalar(_) | Event::Alias => {}
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+
+        fn skip_node(&mut self, first: Event) -> Option<()> {
+            match first {
+                Event::MappingStart | Event::SequenceStart => self.skip_container(),
+                Event::Scalar(_) | Event::Alias => Some(()),
+                _ => None,
+            }
+        }
+    }
+
+    impl Drop for StreamParser<'_> {
+        fn drop(&mut self) {
+            unsafe { y::yaml_parser_delete(self.raw.as_mut_ptr()) };
+        }
+    }
+
+    let Some(mut parser) = StreamParser::new(source) else {
+        return (None, None);
+    };
+    if !matches!(parser.next(false), Some(Event::StreamStart)) {
+        return (None, None);
+    }
+    if !matches!(parser.next(false), Some(Event::DocumentStart)) {
+        return (None, None);
+    }
+    if !matches!(parser.next(false), Some(Event::MappingStart)) {
+        return (None, None);
+    }
+    loop {
+        let Some(key_event) = parser.next(true) else {
+            return (None, None);
+        };
+        match key_event {
+            Event::MappingEnd | Event::DocumentEnd | Event::StreamEnd => return (None, None),
+            Event::Scalar(Some(ref key)) if key == "tun" => {
+                let Some(val_event) = parser.next(false) else {
+                    return (None, None);
+                };
+                if !matches!(val_event, Event::MappingStart) {
+                    let _ = parser.skip_node(val_event);
+                    return (None, None);
+                }
+                let mut mtu = None;
+                let mut dns_hijack = None;
+                loop {
+                    let Some(tun_key) = parser.next(true) else {
+                        return (mtu, dns_hijack);
+                    };
+                    match tun_key {
+                        Event::MappingEnd => return (mtu, dns_hijack),
+                        Event::Scalar(Some(ref field)) if field == "mtu" => {
+                            let Some(val) = parser.next(true) else {
+                                return (mtu, dns_hijack);
+                            };
+                            match val {
+                                Event::Scalar(Some(text)) => {
+                                    mtu = parse_tunnel_mtu(&text);
+                                }
+                                other => {
+                                    if parser.skip_node(other).is_none() {
+                                        return (mtu, dns_hijack);
+                                    }
+                                }
+                            }
+                        }
+                        Event::Scalar(Some(ref field)) if field == "dns-hijack" => {
+                            let Some(val) = parser.next(false) else {
+                                return (mtu, dns_hijack);
+                            };
+                            match val {
+                                Event::SequenceStart => {
+                                    let mut saw_any = false;
+                                    let mut strings = Vec::new();
+                                    loop {
+                                        let Some(item) = parser.next(true) else {
+                                            return (mtu, dns_hijack);
+                                        };
+                                        match item {
+                                            Event::SequenceEnd => break,
+                                            Event::Scalar(Some(text)) => {
+                                                saw_any = true;
+                                                strings.push(text);
+                                            }
+                                            other => {
+                                                saw_any = true;
+                                                if parser.skip_node(other).is_none() {
+                                                    return (mtu, dns_hijack);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    dns_hijack = if !saw_any {
+                                        Some(Vec::new())
+                                    } else if strings.is_empty() {
+                                        None
+                                    } else {
+                                        parse_dns_hijack_entries(&strings)
+                                    };
+                                }
+                                other => {
+                                    if parser.skip_node(other).is_none() {
+                                        return (mtu, dns_hijack);
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            if parser.skip_node(other).is_none() {
+                                return (mtu, dns_hijack);
+                            }
+                            let Some(val) = parser.next(false) else {
+                                return (mtu, dns_hijack);
+                            };
+                            if parser.skip_node(val).is_none() {
+                                return (mtu, dns_hijack);
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                if parser.skip_node(other).is_none() {
+                    return (None, None);
+                }
+                let Some(val) = parser.next(false) else {
+                    return (None, None);
+                };
+                if parser.skip_node(val).is_none() {
+                    return (None, None);
+                }
+            }
+        }
+    }
 }
 
 /// Maximum number of already-ready packets in one callback.
@@ -3019,6 +3245,10 @@ mod tuning_tests {
         assert_eq!(parse_dns_hijack_entry("http://198.18.0.1:53"), None);
         assert_eq!(parse_dns_hijack_entry("198.18.0.1:0"), None);
         assert_eq!(parse_dns_hijack_entry("not-an-addr"), None);
+        // Multi-byte UTF-8 inputs must never panic on ASCII prefix slicing.
+        for bad in ["默认:53", "a🌊", "ab中", "udp://默认:53", "any:🌊", "*:🌊"] {
+            assert_eq!(parse_dns_hijack_entry(bad), None, "input {bad:?}");
+        }
 
         let parsed = parse_dns_hijack_entries(&["any:53", "tcp://any:53", "8.8.8.8:53", "bad"]).unwrap();
         assert_eq!(
@@ -3118,5 +3348,61 @@ mod tuning_tests {
 
         tunnel.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_and_compact_tun_override_extraction_handles_large_configs() {
+        use std::fmt::Write as _;
+
+        // Large legacy YAML with anchors/aliases and 2,000 proxies before `tun:`.
+        let mut large_yaml = String::from("base: &node {type: direct}\nproxies:\n");
+        for i in 0..2_000usize {
+            let _ = writeln!(large_yaml, "  - {{name: 'node-{i}', <<: *node}}");
+        }
+        large_yaml.push_str(
+            "tun:\n  enable: true\n  mtu: '1380'\n  dns-hijack:\n    - udp://198.18.0.2:53\n    - tcp://198.18.0.2:53\n    - '[::]:53'\nrules:\n  - MATCH,DIRECT\n",
+        );
+        let (mtu, dns_hijack) = parse_tun_overrides_from_yaml(&large_yaml);
+        assert_eq!(mtu, Some(1380));
+        assert_eq!(
+            dns_hijack,
+            Some(vec![
+                SocketAddr::from(([198, 18, 0, 2], 53)),
+                "[::]:53".parse().unwrap(),
+            ])
+        );
+
+        // Flow-style YAML and explicit empty dns-hijack list.
+        let flow = "{proxies: [{name: p, type: direct}], tun: {mtu: 9000, dns-hijack: []}, rules: ['MATCH,DIRECT']}\n";
+        assert_eq!(parse_tun_overrides_from_yaml(flow), (Some(9000), Some(Vec::new())));
+
+        // Non-mapping `tun` values (null / bool) are ignored safely.
+        assert_eq!(parse_tun_overrides_from_yaml("tun: false\nrules: []\n"), (None, None));
+        assert_eq!(parse_tun_overrides_from_yaml("tun: null\nrules: []\n"), (None, None));
+
+        // Large compact `#billow-json` document skips non-tun keys without full DOM.
+        let mut compact = format!("{}{{\"proxies\":[", crate::config::PACKET_CONFIG_JSON);
+        for i in 0..1_000usize {
+            if i > 0 {
+                compact.push(',');
+            }
+            let _ = write!(compact, r#"{{"name":"n{i}","type":"direct"}}"#);
+        }
+        compact.push_str(
+            r#"],"tun":{"enable":true,"mtu":1450,"dns-hijack":["198.18.0.1:53","any:53"]},"rules":["MATCH,DIRECT"]}"#,
+        );
+        let (mtu, dns_hijack) = parse_tun_overrides_from_yaml(&compact);
+        assert_eq!(mtu, Some(1450));
+        assert_eq!(
+            dns_hijack,
+            Some(vec![
+                SocketAddr::from(([198, 18, 0, 1], 53)),
+                SocketAddr::from(([0, 0, 0, 0], 53)),
+            ])
+        );
+
+        // Compact JSON with non-object `tun: false` does not fail.
+        let compact_off = format!("{}{{\"tun\":false,\"rules\":[]}}\n", crate::config::PACKET_CONFIG_JSON);
+        assert_eq!(parse_tun_overrides_from_yaml(&compact_off), (None, None));
     }
 }

@@ -521,7 +521,7 @@ impl RuleSet {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
         stat.last_hit_ms.store(now_ms, Ordering::Relaxed);
-        stat.hits.fetch_add(1, Ordering::Relaxed);
+        stat.hits.fetch_add(1, Ordering::Release);
     }
 
     /// Read the current lock-free hit count and last hit timestamp (epoch ms)
@@ -530,7 +530,7 @@ impl RuleSet {
         let Some(stat) = self.hit_stats.get(index) else {
             return RuleHitSnapshot::default();
         };
-        let hit_count = stat.hits.load(Ordering::Relaxed);
+        let hit_count = stat.hits.load(Ordering::Acquire);
         if hit_count == 0 {
             return RuleHitSnapshot::default();
         }
