@@ -1,3 +1,100 @@
+<script lang="ts">
+import { redactSecretUrl } from '../lib/format'
+import { classifyQrContent } from '../lib/qrImport'
+
+export interface ClipboardImportCandidate {
+  kind: 'subscription' | 'install-link' | 'nodes'
+  raw: string
+  url: string
+  preview: string
+}
+
+const dismissedClipboardByStore = new WeakMap<object, Set<string>>()
+
+function dismissedSetFor(store: object): Set<string> {
+  let set = dismissedClipboardByStore.get(store)
+  if (!set) {
+    set = new Set<string>()
+    dismissedClipboardByStore.set(store, set)
+  }
+  return set
+}
+
+export function dismissClipboardImport(store: object, raw: string): void {
+  const key = raw.trim()
+  if (key) dismissedSetFor(store).add(key)
+}
+
+export function isClipboardImportDismissed(store: object, raw: string): boolean {
+  const key = raw.trim()
+  return Boolean(key && dismissedSetFor(store).has(key))
+}
+
+function formatNodesClipboardPreview(raw: string): string {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const first = lines[0] ?? ''
+  if (first.includes('://')) {
+    const redacted = redactSecretUrl(first)
+    return lines.length > 1 ? `${redacted} (+${lines.length - 1})` : redacted
+  }
+  return '•••'
+}
+
+export async function detectClipboardImport(
+  store: object,
+  existingSubscriptionUrls: readonly string[] = [],
+): Promise<ClipboardImportCandidate | null> {
+  if (typeof navigator === 'undefined' || typeof navigator.clipboard?.readText !== 'function') {
+    return null
+  }
+  let raw: string
+  try {
+    raw = await navigator.clipboard.readText()
+  } catch {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (!trimmed || isClipboardImportDismissed(store, trimmed)) return null
+  const route = classifyQrContent(trimmed)
+  if (route.kind === 'unsupported') return null
+  if (route.kind === 'subscription') {
+    if (existingSubscriptionUrls.some((existing) => existing.trim() === route.url)) {
+      return null
+    }
+    return {
+      kind: 'subscription',
+      raw: trimmed,
+      url: route.url,
+      preview: redactSecretUrl(route.url),
+    }
+  }
+  if (route.kind === 'install-link') {
+    return {
+      kind: 'install-link',
+      raw: trimmed,
+      url: route.url,
+      preview: redactSecretUrl(route.url),
+    }
+  }
+  return {
+    kind: 'nodes',
+    raw: trimmed,
+    url: '',
+    preview: formatNodesClipboardPreview(trimmed),
+  }
+}
+
+export function parseCompositeKeywords(raw: string): string[] {
+  return raw
+    .split(/[\n,，]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+</script>
+
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { tr } from '../lib/i18n'
@@ -12,9 +109,12 @@ import {
   type QrImportOutcome,
 } from '../lib/qrImport'
 import { useStore } from '../lib/store'
+import type { CompositeConfig, CompositeDedupStrategy } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
+import SelectField from './SelectField.vue'
+import Toggle from './Toggle.vue'
 
 /**
  * The one way in for new configurations: a link (subscription, billow:// /
@@ -25,11 +125,12 @@ defineProps<{ compact?: boolean }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 
-type AddKind = 'url' | 'file' | 'qr'
+type AddKind = 'url' | 'file' | 'qr' | 'composite'
 const KINDS = computed<{ id: AddKind; label: string; icon: string }[]>(() => [
   { id: 'url', label: tr('链接'), icon: 'link' },
   { id: 'file', label: tr('文件'), icon: 'file' },
   { id: 'qr', label: tr('扫码'), icon: 'locate' },
+  { id: 'composite', label: tr('组合配置'), icon: 'layers' },
 ])
 
 const addTab = ref<AddKind>('url')
@@ -43,6 +144,128 @@ const showCameraScan = computed(() => nativeQrAvailable.value || store.isAndroid
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
 const subtitle = computed(() => tr('订阅链接、节点分享链接、YAML 文件或二维码'))
 
+const clipboardCandidate = ref<ClipboardImportCandidate | null>(null)
+let clipboardSeq = 0
+
+const clipboardLabel = computed(() => {
+  const kind = clipboardCandidate.value?.kind
+  if (kind === 'install-link') return tr('检测到剪贴板中的安装链接')
+  if (kind === 'nodes') return tr('检测到剪贴板中的节点链接')
+  return tr('检测到剪贴板中的订阅链接')
+})
+
+async function checkClipboardOnce() {
+  const seq = ++clipboardSeq
+  const existingUrls = snap.value.profiles
+    .filter((item) => item.kind === 'subscription')
+    .map((item) => item.source)
+  const detected = await detectClipboardImport(store, existingUrls)
+  if (seq !== clipboardSeq || !store.adding.value) return
+  clipboardCandidate.value = detected
+}
+
+function dismissClipboardBanner() {
+  if (clipboardCandidate.value) {
+    dismissClipboardImport(store, clipboardCandidate.value.raw)
+  }
+  clipboardCandidate.value = null
+}
+
+async function importFromClipboardCandidate() {
+  const candidate = clipboardCandidate.value
+  if (!candidate) return
+  dismissClipboardImport(store, candidate.raw)
+  clipboardCandidate.value = null
+  if (candidate.kind === 'nodes') {
+    if (store.customNodesVisible.value) {
+      handoffCustomNodeImport(candidate.raw)
+    } else {
+      url.value = candidate.raw
+      addTab.value = 'url'
+      addErrorCleared.value = true
+    }
+    return
+  }
+  addTab.value = 'url'
+  url.value = candidate.kind === 'install-link' ? candidate.raw : candidate.url
+  await submitUrl()
+}
+
+// Composite profile creation state (R8)
+const compositeName = ref('')
+const compositeMemberIds = ref<string[]>([])
+const compositeIncludeCustom = ref(false)
+const compositeIncludeKeywords = ref('')
+const compositeExcludeKeywords = ref('')
+const compositeDedup = ref<CompositeDedupStrategy>('prefix_source')
+const compositeAutoResync = ref(true)
+const compositeError = ref<string | null>(null)
+
+const compositeMemberCandidates = computed(() =>
+  snap.value.profiles.filter((item) => item.kind !== 'composite'),
+)
+
+const DEDUP_OPTIONS = computed(() => [
+  { value: 'prefix_source', label: tr('添加来源前缀') },
+  { value: 'append_index', label: tr('追加序号') },
+  { value: 'keep_first', label: tr('仅保留首个') },
+])
+
+function resetCompositeForm() {
+  compositeName.value = ''
+  compositeMemberIds.value = []
+  compositeIncludeCustom.value = false
+  compositeIncludeKeywords.value = ''
+  compositeExcludeKeywords.value = ''
+  compositeDedup.value = 'prefix_source'
+  compositeAutoResync.value = true
+  compositeError.value = null
+}
+
+function toggleCompositeMember(id: string) {
+  compositeError.value = null
+  const idx = compositeMemberIds.value.indexOf(id)
+  if (idx >= 0) {
+    compositeMemberIds.value = compositeMemberIds.value.filter((item) => item !== id)
+  } else {
+    compositeMemberIds.value = [...compositeMemberIds.value, id]
+  }
+}
+
+async function submitComposite() {
+  if (store.busy['composite:save']) return
+  const cleanName = compositeName.value.trim()
+  if (!cleanName) {
+    compositeError.value = tr('请填写配置名称')
+    return
+  }
+  if (compositeMemberIds.value.length === 0 && !compositeIncludeCustom.value) {
+    compositeError.value = tr('选择成员配置')
+    return
+  }
+  compositeError.value = null
+  const config: CompositeConfig = {
+    member_ids: [...compositeMemberIds.value],
+    include_custom_nodes: compositeIncludeCustom.value,
+    include_keywords: parseCompositeKeywords(compositeIncludeKeywords.value),
+    exclude_keywords: parseCompositeKeywords(compositeExcludeKeywords.value),
+    dedup: compositeDedup.value,
+    auto_resync: compositeAutoResync.value,
+  }
+  const before = snap.value.profiles.length
+  const res = await store.saveCompositeProfile({ name: cleanName, config })
+  if (!res) {
+    compositeError.value = store.lastRunError.value ?? tr('操作没有完成')
+    return
+  }
+  resetCompositeForm()
+  close()
+  const added = snap.value.profiles[snap.value.profiles.length - 1]
+  if (snap.value.profiles.length > before && !snap.value.active_id && added) {
+    void store.enable(added.id)
+  }
+}
+
 watch(
   () => store.adding.value,
   (open) => {
@@ -50,14 +273,21 @@ watch(
       nativeQrAvailable.value = canScanNativeQr()
       addErrorCleared.value = true
       qrError.value = null
+      compositeError.value = null
       dragging.value = false
+      void checkClipboardOnce()
+    } else {
+      clipboardSeq += 1
+      clipboardCandidate.value = null
     }
   },
+  { immediate: true },
 )
 
 watch(addTab, () => {
   addErrorCleared.value = true
   qrError.value = null
+  compositeError.value = null
   dragging.value = false
 })
 
@@ -308,6 +538,40 @@ function onDragLeave(event: DragEvent) {
         data-testid="add-profile-kind"
       />
 
+      <div
+        v-if="clipboardCandidate"
+        class="clipboard-banner"
+        role="status"
+        data-testid="add-clipboard-banner"
+      >
+        <div class="clipboard-banner-main min0">
+          <Icon name="clipboard" :size="15" />
+          <div class="clipboard-banner-text min0">
+            <strong class="small">{{ clipboardLabel }}</strong>
+            <span class="muted small mono ellipsis" data-testid="add-clipboard-preview">{{ clipboardCandidate.preview }}</span>
+          </div>
+        </div>
+        <div class="clipboard-banner-actions">
+          <button
+            type="button"
+            class="btn primary sm"
+            :disabled="store.busy.add"
+            data-testid="add-clipboard-import"
+            @click="importFromClipboardCandidate"
+          >
+            {{ tr('一键导入') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            data-testid="add-clipboard-dismiss"
+            @click="dismissClipboardBanner"
+          >
+            {{ tr('忽略') }}
+          </button>
+        </div>
+      </div>
+
       <form v-if="addTab === 'url'" class="add-section" data-testid="add-url" novalidate @submit.prevent="submitUrl">
         <div class="add-card">
           <label class="add-field">
@@ -404,7 +668,7 @@ function onDragLeave(event: DragEvent) {
         </p>
       </div>
 
-      <div v-else class="add-section" data-testid="add-qr-actions">
+      <div v-else-if="addTab === 'qr'" class="add-section" data-testid="add-qr-actions">
         <div class="add-card add-qr-list">
           <button
             v-if="showCameraScan"
@@ -450,6 +714,124 @@ function onDragLeave(event: DragEvent) {
         </p>
         <p v-else class="add-help">{{ tr('订阅二维码会先确认再添加；节点二维码转入自建节点导入。') }}</p>
       </div>
+
+      <form v-else class="add-section" data-testid="add-composite" novalidate @submit.prevent="submitComposite">
+        <div class="add-card">
+          <label class="add-field">
+            <span class="add-label">{{ tr('名称') }}</span>
+            <span class="add-input-row">
+              <input
+                v-model="compositeName"
+                type="text"
+                maxlength="80"
+                :placeholder="tr('组合配置')"
+                autocomplete="off"
+                data-testid="composite-name-input"
+                @input="compositeError = null"
+              />
+            </span>
+          </label>
+        </div>
+
+        <div class="add-card add-composite-card">
+          <div class="add-field">
+            <span class="add-label">{{ tr('选择成员配置') }}</span>
+            <div v-if="compositeMemberCandidates.length" class="composite-member-list" data-testid="composite-members">
+              <label
+                v-for="item in compositeMemberCandidates"
+                :key="item.id"
+                class="composite-member-row"
+              >
+                <input
+                  type="checkbox"
+                  :checked="compositeMemberIds.includes(item.id)"
+                  :data-testid="`composite-member-${item.id}`"
+                  @change="toggleCompositeMember(item.id)"
+                />
+                <span class="grow min0 ellipsis">{{ item.name }}</span>
+                <span class="muted small mono">{{ item.proxy_count }} {{ tr('节点') }}</span>
+              </label>
+            </div>
+            <p v-else class="muted small">{{ tr('还没有配置') }}</p>
+          </div>
+          <div class="add-composite-row">
+            <span class="add-composite-row-label">
+              <span>{{ tr('纳入启用的自建节点') }}</span>
+              <span v-if="store.enabledCustomNodes.value.length" class="muted small mono">({{ store.enabledCustomNodes.value.length }})</span>
+            </span>
+            <Toggle
+              :model-value="compositeIncludeCustom"
+              :label="tr('纳入启用的自建节点')"
+              data-testid="composite-include-custom"
+              @update:model-value="(on) => { compositeIncludeCustom = on; compositeError = null }"
+            />
+          </div>
+        </div>
+
+        <div class="add-card add-composite-card">
+          <label class="add-field">
+            <span class="add-label">{{ tr('包含关键词（逗号或换行分隔）') }}</span>
+            <input
+              v-model="compositeIncludeKeywords"
+              type="text"
+              class="add-composite-input"
+              placeholder="HK, JP, SG"
+              spellcheck="false"
+              data-testid="composite-include-keywords"
+              @input="compositeError = null"
+            />
+          </label>
+          <label class="add-field add-composite-divider">
+            <span class="add-label">{{ tr('排除关键词（逗号或换行分隔）') }}</span>
+            <input
+              v-model="compositeExcludeKeywords"
+              type="text"
+              class="add-composite-input"
+              placeholder="expire, traffic"
+              spellcheck="false"
+              data-testid="composite-exclude-keywords"
+              @input="compositeError = null"
+            />
+          </label>
+          <div class="add-composite-row">
+            <span class="add-composite-row-label">{{ tr('重名节点去重策略') }}</span>
+            <SelectField
+              :model-value="compositeDedup"
+              :options="DEDUP_OPTIONS"
+              :sheet="compact"
+              size="sm"
+              :label="tr('重名节点去重策略')"
+              class="add-composite-select"
+              data-testid="composite-dedup"
+              @update:model-value="(value) => { compositeDedup = value as CompositeDedupStrategy }"
+            />
+          </div>
+          <div class="add-composite-row">
+            <span class="add-composite-row-label">{{ tr('成员订阅刷新后自动重新合成') }}</span>
+            <Toggle
+              :model-value="compositeAutoResync"
+              :label="tr('成员订阅刷新后自动重新合成')"
+              data-testid="composite-auto-resync"
+              @update:model-value="(on) => { compositeAutoResync = on }"
+            />
+          </div>
+        </div>
+
+        <p v-if="compositeError" class="field-error add-error" role="alert" data-testid="composite-error">
+          <Icon name="alert" :size="13" />
+          <span>{{ tr(compositeError) }}</span>
+        </p>
+
+        <button
+          type="submit"
+          class="btn primary block"
+          :disabled="store.busy['composite:save']"
+          data-testid="composite-submit"
+        >
+          <span v-if="store.busy['composite:save']" class="spinner sm" aria-hidden="true" />
+          {{ tr('创建组合配置') }}
+        </button>
+      </form>
 
       <p v-if="qrError" class="field-error add-error" role="alert" data-testid="add-qr-error">
         <Icon name="alert" :size="13" />
@@ -645,6 +1027,104 @@ function onDragLeave(event: DragEvent) {
 .add-qr-chevron {
   flex: none;
   color: var(--text-3);
+}
+
+.clipboard-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-card, 16px);
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 58%, var(--surface));
+  box-shadow: var(--card-highlight);
+}
+
+.clipboard-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 180px;
+  color: var(--accent-ink, var(--accent));
+}
+
+.clipboard-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text);
+}
+
+.clipboard-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.add-composite-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.add-composite-divider,
+.add-composite-row {
+  border-top: 0.5px solid var(--separator, var(--border));
+}
+
+.add-composite-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 12px 8px 16px;
+}
+
+.add-composite-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-footnote, 13px);
+  color: var(--text);
+}
+
+.add-composite-input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--type-body, 14px);
+}
+
+.add-composite-select {
+  min-width: 132px;
+  max-width: 55%;
+}
+
+.composite-member-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding-top: 2px;
+}
+
+.composite-member-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: var(--type-footnote, 13px);
+  cursor: pointer;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -45,6 +45,12 @@ const clearConfirmOpen = ref(false)
 const clearing = ref(false)
 const moreOpen = ref(false)
 
+const checkpointOpen = ref(false)
+const checkpointTarget = ref<string>('workspace')
+const checkpointNote = ref('')
+const checkpointBusy = ref(false)
+const checkpointError = ref<string | null>(null)
+
 const moreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = [
     {
@@ -83,11 +89,73 @@ const scopeOptions = computed<SelectOption[]>(() => {
     options.push({
       value: p.id,
       label: p.current ? `${p.name}（${tr('使用中')}）` : p.name,
-      icon: p.kind === 'local' ? 'file' : 'link',
+      icon: p.kind === 'composite' ? 'layers' : p.kind === 'local' ? 'file' : 'link',
     })
   }
   return options
 })
+
+const checkpointTargetOptions = computed<SelectOption[]>(() => {
+  const options: SelectOption[] = []
+  for (const p of profiles.value) {
+    options.push({
+      value: p.id,
+      label: p.current ? `${p.name}（${tr('使用中')}）` : p.name,
+      icon: p.kind === 'composite' ? 'layers' : p.kind === 'local' ? 'file' : 'link',
+    })
+  }
+  options.push({
+    value: 'workspace',
+    label: tr('工作区（覆写库与分流规则）'),
+    icon: 'layers',
+  })
+  return options
+})
+
+function defaultCheckpointTarget(): string {
+  if (scopeFilter.value === 'workspace') return 'workspace'
+  if (scopeFilter.value !== 'all' && profiles.value.some((p) => p.id === scopeFilter.value)) {
+    return scopeFilter.value
+  }
+  return store.current.value?.id ?? profiles.value[0]?.id ?? 'workspace'
+}
+
+function toggleCheckpointForm() {
+  checkpointError.value = null
+  if (!checkpointOpen.value) {
+    checkpointTarget.value = defaultCheckpointTarget()
+    checkpointOpen.value = true
+  } else {
+    checkpointOpen.value = false
+  }
+}
+
+async function submitCheckpoint() {
+  if (checkpointBusy.value) return
+  checkpointBusy.value = true
+  checkpointError.value = null
+  try {
+    const target = checkpointTarget.value
+    const isWorkspace = target === 'workspace'
+    await store.createManualSnapshot(
+      isWorkspace ? 'workspace' : 'profile',
+      isWorkspace ? null : target,
+      checkpointNote.value.trim() || null,
+    )
+    checkpointNote.value = ''
+    checkpointOpen.value = false
+    if (scopeFilter.value !== 'all' && scopeFilter.value !== target) {
+      scopeFilter.value = target
+    }
+    store.toast(tr('已创建手动检查点'), 'success')
+    await loadList()
+  } catch (error) {
+    checkpointError.value = error instanceof Error ? error.message : String(error)
+    store.toast(tr('创建检查点失败'), 'error')
+  } finally {
+    checkpointBusy.value = false
+  }
+}
 
 const DIFF_TABS = computed((): readonly { id: 'diff' | 'snapshot'; label: string }[] => [
   { id: 'diff', label: tr('与当前状态差异') },
@@ -114,6 +182,7 @@ function triggerLabel(trigger: SnapshotTrigger): string {
 }
 
 function triggerTone(trigger: SnapshotTrigger): string {
+  if (trigger === 'manual_checkpoint') return 'ok'
   if (trigger === 'manual_rollback') return 'accent'
   if (trigger === 'auto_sync_pull') return 'warn'
   return ''
@@ -161,6 +230,9 @@ watch(
       ++listSeq
       ++diffSeq
       moreOpen.value = false
+      checkpointOpen.value = false
+      checkpointNote.value = ''
+      checkpointError.value = null
       rollbackTarget.value = null
       deleteTarget.value = null
       clearConfirmOpen.value = false
@@ -168,6 +240,9 @@ watch(
     }
     ++diffSeq
     moreOpen.value = false
+    checkpointOpen.value = false
+    checkpointNote.value = ''
+    checkpointError.value = null
     scopeFilter.value = pid && profiles.value.some((p) => p.id === pid) ? pid : 'all'
     diffTarget.value = null
     diffView.value = null
@@ -295,6 +370,15 @@ async function confirmClear() {
           @update:model-value="onScopeFilterChange"
         />
         <span class="grow" />
+        <button
+          type="button"
+          class="btn tonal sm"
+          :aria-expanded="checkpointOpen"
+          data-testid="snapshots-create-checkpoint-toggle"
+          @click="toggleCheckpointForm"
+        >
+          <Icon name="plus" :size="14" />{{ tr('创建检查点') }}
+        </button>
         <div class="menu-anchor">
           <button
             type="button"
@@ -311,6 +395,64 @@ async function confirmClear() {
           <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" @select="onMore" @close="moreOpen = false" />
         </div>
       </div>
+
+      <form
+        v-if="checkpointOpen"
+        class="snap-checkpoint-form"
+        data-testid="snapshot-checkpoint-form"
+        @submit.prevent="submitCheckpoint"
+      >
+        <div class="snap-checkpoint-head">
+          <strong class="small">{{ tr('手动检查点') }}</strong>
+          <button
+            type="button"
+            class="icon-btn sm"
+            :aria-label="tr('关闭')"
+            @click="checkpointOpen = false"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </div>
+        <div class="snap-checkpoint-fields">
+          <SelectField
+            :model-value="checkpointTarget"
+            :options="checkpointTargetOptions"
+            :sheet="compact"
+            size="sm"
+            :label="tr('筛选范围')"
+            class="snap-checkpoint-target"
+            data-testid="snapshot-checkpoint-target"
+            @update:model-value="(value) => { checkpointTarget = String(value); checkpointError = null }"
+          />
+          <input
+            v-model="checkpointNote"
+            type="text"
+            class="snap-checkpoint-input"
+            maxlength="120"
+            :aria-label="tr('检查点备注（可选）')"
+            :placeholder="tr('例如：修改分流规则前')"
+            data-testid="snapshot-checkpoint-note"
+            @input="checkpointError = null"
+          />
+        </div>
+        <p v-if="checkpointError" class="field-error small" role="alert" data-testid="snapshot-checkpoint-error">
+          <Icon name="alert" :size="13" /> {{ tr(checkpointError) }}
+        </p>
+        <div class="snap-checkpoint-actions">
+          <button type="button" class="btn ghost sm" :disabled="checkpointBusy" @click="checkpointOpen = false">
+            {{ tr('取消') }}
+          </button>
+          <button
+            type="submit"
+            class="btn primary sm"
+            :disabled="checkpointBusy"
+            data-testid="snapshot-checkpoint-submit"
+          >
+            <span v-if="checkpointBusy" class="spinner xs" aria-hidden="true" />
+            {{ checkpointBusy ? tr('正在创建…') : tr('创建检查点') }}
+          </button>
+        </div>
+      </form>
 
       <p v-if="loadError" class="field-error small" role="alert" data-testid="snapshots-error">
         <Icon name="alert" :size="13" /> {{ loadError }}
@@ -565,6 +707,59 @@ async function confirmClear() {
 .snap-scope-select {
   min-width: 180px;
   max-width: 300px;
+}
+
+.snap-checkpoint-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 35%, var(--surface));
+}
+
+.snap-checkpoint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.snap-checkpoint-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.snap-checkpoint-target {
+  flex: 1 1 180px;
+  min-width: 160px;
+}
+
+.snap-checkpoint-input {
+  flex: 2 1 220px;
+  min-width: 180px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--type-footnote, 13px);
+}
+
+.snap-checkpoint-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.snap-checkpoint-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .snap-empty {

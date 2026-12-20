@@ -5,6 +5,12 @@ const refreshResultWindow = new WeakMap<object, number>()
 <script setup lang="ts">import { t, tr } from '../lib/i18n'
 
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import {
+  detectClipboardImport,
+  dismissClipboardImport,
+  parseCompositeKeywords,
+  type ClipboardImportCandidate,
+} from '../components/AddProfileDialog.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import CustomNodeEditModal from '../components/CustomNodeEditModal.vue'
 import CustomNodeImportModal from '../components/CustomNodeImportModal.vue'
@@ -18,9 +24,10 @@ import Segmented from '../components/Segmented.vue'
 import SelectField from '../components/SelectField.vue'
 import Toggle from '../components/Toggle.vue'
 import YamlEditor from '../components/YamlEditor.vue'
-import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, usagePercent } from '../lib/format'
+import { daysLeft, formatBytes, formatDate, formatRelative, hostOf, redactSecretUrl, usagePercent } from '../lib/format'
 import { computeLineDiff } from '../lib/lineDiff'
 import { takeProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
+import { encodeQrMatrix } from '../lib/qrEncode'
 import {
   canScanNativeQr,
   extractImageFromClipboardData,
@@ -31,9 +38,16 @@ import {
   type QrImportOutcome,
 } from '../lib/qrImport'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
-import { useStore } from '../lib/store'
+import { useStore, type ProfilesActionRequest } from '../lib/store'
 import { subscriptionUserAgent } from '../lib/subscription'
-import type { CustomNode, OverridePreview, ProfileItem } from '../lib/types'
+import type {
+  CompositeConfig,
+  CompositeDedupStrategy,
+  CustomNode,
+  FullOverridePreview,
+  OverridePreview,
+  ProfileItem,
+} from '../lib/types'
 import { shortcutKeyLabel } from '../lib/ui/shortcuts'
 import { mergeOverrideAppend } from '../lib/yaml/mergeOverride'
 import { overrideLanguage, scriptTemplate, yamlTemplate, type OverrideLanguage } from '../lib/yaml/script'
@@ -237,6 +251,12 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
       icon: 'clock',
       testId: 'open-snapshots',
     },
+    {
+      id: 'create-composite',
+      label: tr('创建组合配置'),
+      icon: 'layers',
+      testId: 'open-create-composite',
+    },
   )
   const hasCamera = canScanNativeQr() || store.isAndroid.value || store.isIos.value
   if (hasCamera) {
@@ -309,6 +329,7 @@ const overlayActiveCount = computed(() =>
 )
 
 function profileSubtitle(profile: ProfileItem): string {
+  if (profile.kind === 'composite') return tr('组合配置')
   if (profile.kind === 'local') return tr('本地文件')
   const host = hostOf(profile.source)
   if (host && host.toLowerCase() !== profile.name.trim().toLowerCase()) return host
@@ -504,10 +525,301 @@ function onProfilesMoreSelect(item: MenuItem) {
   else if (item.id === 'override-library') openOverrideLibrary()
   else if (item.id === 'visual-rules') openVisualRules()
   else if (item.id === 'snapshots') openSnapshots()
+  else if (item.id === 'create-composite') openCompositeEditor(null)
   else if (item.id === 'camera') void scanQrCamera()
   else if (item.id === 'image') qrFileInput.value?.click()
   else if (item.id === 'clipboard') void scanQrClipboard()
 }
+
+// One-shot clipboard import detection (R3): runs once on mount, zero polling, silent on error.
+const clipboardCandidate = ref<ClipboardImportCandidate | null>(null)
+const clipboardImporting = ref(false)
+let clipboardSeq = 0
+
+const clipboardBannerLabel = computed(() => {
+  const kind = clipboardCandidate.value?.kind
+  if (kind === 'install-link') return tr('检测到剪贴板中的安装链接')
+  if (kind === 'nodes') return tr('检测到剪贴板中的节点链接')
+  return tr('检测到剪贴板中的订阅链接')
+})
+
+async function checkClipboardOnce() {
+  if (hasOpenModal()) return
+  const seq = ++clipboardSeq
+  const existingUrls = snap.value.profiles
+    .filter((item) => item.kind === 'subscription')
+    .map((item) => item.source)
+  const detected = await detectClipboardImport(store, existingUrls)
+  if (seq !== clipboardSeq) return
+  clipboardCandidate.value = detected
+}
+
+function dismissClipboardBanner() {
+  if (clipboardCandidate.value) {
+    dismissClipboardImport(store, clipboardCandidate.value.raw)
+  }
+  clipboardCandidate.value = null
+}
+
+async function importClipboardCandidate() {
+  const candidate = clipboardCandidate.value
+  if (!candidate || clipboardImporting.value) return
+  dismissClipboardImport(store, candidate.raw)
+  clipboardCandidate.value = null
+  if (candidate.kind === 'nodes') {
+    if (store.customNodesVisible.value) openCustomImport(candidate.raw)
+    else store.openSettings('general', 'custom-nodes')
+    return
+  }
+  clipboardImporting.value = true
+  try {
+    if (candidate.kind === 'install-link') {
+      await store.stageInstallLink(candidate.raw)
+      return
+    }
+    const before = snap.value.profiles.length
+    const res = await store.addSubscription(candidate.url)
+    if (snap.value.profiles.length > before) {
+      store.toast(tr('已添加订阅，点击即可启用'), 'success')
+      const added = snap.value.profiles[snap.value.profiles.length - 1]
+      if (!snap.value.active_id && added) void store.enable(added.id)
+    } else if (res?.input_error) {
+      store.toast(tr(res.input_error), 'error')
+    }
+  } finally {
+    clipboardImporting.value = false
+  }
+}
+
+// Remote subscription QR share modal (R3)
+const qrShareProfile = ref<ProfileItem | null>(null)
+const qrShareConfirmed = ref(false)
+const qrShareRevealUrl = ref(false)
+const qrShareSize = ref(0)
+const qrSharePath = ref('')
+const qrShareLoading = ref(false)
+const qrShareError = ref<string | null>(null)
+let qrShareSeq = 0
+
+function matrixToSvgPath(matrix: boolean[][]): string {
+  const parts: string[] = []
+  for (let y = 0; y < matrix.length; y += 1) {
+    const row = matrix[y]!
+    let x = 0
+    while (x < row.length) {
+      if (!row[x]) {
+        x += 1
+        continue
+      }
+      const start = x
+      while (x < row.length && row[x]) x += 1
+      parts.push(`M${start} ${y}h${x - start}v1h-${x - start}z`)
+    }
+  }
+  return parts.join('')
+}
+
+function openSubQrShare(profile: ProfileItem) {
+  menuFor.value = null
+  qrShareSeq += 1
+  qrShareProfile.value = profile
+  qrShareConfirmed.value = false
+  qrShareRevealUrl.value = false
+  qrShareSize.value = 0
+  qrSharePath.value = ''
+  qrShareLoading.value = false
+  qrShareError.value = null
+}
+
+function closeSubQrShare() {
+  qrShareSeq += 1
+  qrShareProfile.value = null
+  qrShareConfirmed.value = false
+  qrShareRevealUrl.value = false
+  qrShareSize.value = 0
+  qrSharePath.value = ''
+  qrShareLoading.value = false
+  qrShareError.value = null
+}
+
+async function confirmShowSubQr() {
+  const profile = qrShareProfile.value
+  if (!profile || !profile.source.trim() || qrShareLoading.value) return
+  const seq = ++qrShareSeq
+  qrShareConfirmed.value = true
+  qrShareLoading.value = true
+  qrShareError.value = null
+  try {
+    const matrix = await encodeQrMatrix(profile.source, { border: 2 })
+    if (seq !== qrShareSeq) return
+    qrShareSize.value = matrix.size
+    qrSharePath.value = matrixToSvgPath(matrix.data)
+  } catch (error) {
+    if (seq !== qrShareSeq) return
+    qrShareError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (seq === qrShareSeq) qrShareLoading.value = false
+  }
+}
+
+// Export profile YAML (R3)
+async function exportProfileYaml(profile: ProfileItem) {
+  menuFor.value = null
+  const savedPath = await store.exportProfileYaml(profile.id)
+  if (savedPath) {
+    store.toast(tr('配置 YAML 已导出'), 'success')
+  } else if (!store.lastRunError.value) {
+    store.toast(tr('导出配置 YAML 失败'), 'error')
+  }
+}
+
+// Composite profile create/edit modal (R8)
+const compositeModalOpen = ref(false)
+const compositeEditingId = ref<string | null>(null)
+const compositeMissingMembers = ref<string[]>([])
+const compositeForm = reactive<{
+  name: string
+  memberIds: string[]
+  includeCustomNodes: boolean
+  includeKeywords: string
+  excludeKeywords: string
+  dedup: CompositeDedupStrategy
+  autoResync: boolean
+}>({
+  name: '',
+  memberIds: [],
+  includeCustomNodes: false,
+  includeKeywords: '',
+  excludeKeywords: '',
+  dedup: 'prefix_source',
+  autoResync: true,
+})
+const compositeModalError = ref<string | null>(null)
+
+const compositeMemberCandidates = computed(() =>
+  snap.value.profiles.filter((item) => item.kind !== 'composite' && item.id !== compositeEditingId.value),
+)
+
+const COMPOSITE_DEDUP_OPTIONS = computed(() => [
+  { value: 'prefix_source', label: tr('添加来源前缀') },
+  { value: 'append_index', label: tr('追加序号') },
+  { value: 'keep_first', label: tr('仅保留首个') },
+])
+
+function openCompositeEditor(profile: ProfileItem | null) {
+  menuFor.value = null
+  compositeModalError.value = null
+  if (profile && profile.kind === 'composite') {
+    const cfg = profile.composite
+    const validIds = new Set(snap.value.profiles.filter((p) => p.kind !== 'composite').map((p) => p.id))
+    compositeEditingId.value = profile.id
+    compositeForm.name = profile.name
+    compositeForm.memberIds = (cfg?.member_ids ?? []).filter((id) => validIds.has(id))
+    compositeForm.includeCustomNodes = Boolean(cfg?.include_custom_nodes)
+    compositeForm.includeKeywords = (cfg?.include_keywords ?? []).join(', ')
+    compositeForm.excludeKeywords = (cfg?.exclude_keywords ?? []).join(', ')
+    compositeForm.dedup = cfg?.dedup ?? 'prefix_source'
+    compositeForm.autoResync = cfg?.auto_resync !== false
+    compositeMissingMembers.value = [...(cfg?.missing_members ?? [])]
+  } else {
+    compositeEditingId.value = null
+    compositeForm.name = ''
+    compositeForm.memberIds = []
+    compositeForm.includeCustomNodes = false
+    compositeForm.includeKeywords = ''
+    compositeForm.excludeKeywords = ''
+    compositeForm.dedup = 'prefix_source'
+    compositeForm.autoResync = true
+    compositeMissingMembers.value = []
+  }
+  compositeModalOpen.value = true
+}
+
+function closeCompositeEditor() {
+  if (store.busy['composite:save']) return
+  compositeModalOpen.value = false
+  compositeModalError.value = null
+}
+
+function toggleCompositeFormMember(id: string) {
+  compositeModalError.value = null
+  if (compositeForm.memberIds.includes(id)) {
+    compositeForm.memberIds = compositeForm.memberIds.filter((item) => item !== id)
+  } else {
+    compositeForm.memberIds = [...compositeForm.memberIds, id]
+  }
+}
+
+async function saveCompositeModal() {
+  if (store.busy['composite:save']) return
+  const cleanName = compositeForm.name.trim()
+  if (!cleanName) {
+    compositeModalError.value = tr('请填写配置名称')
+    return
+  }
+  if (compositeForm.memberIds.length === 0 && !compositeForm.includeCustomNodes) {
+    compositeModalError.value = tr('选择成员配置')
+    return
+  }
+  compositeModalError.value = null
+  const config: CompositeConfig = {
+    member_ids: [...compositeForm.memberIds],
+    include_custom_nodes: compositeForm.includeCustomNodes,
+    include_keywords: parseCompositeKeywords(compositeForm.includeKeywords),
+    exclude_keywords: parseCompositeKeywords(compositeForm.excludeKeywords),
+    dedup: compositeForm.dedup,
+    auto_resync: compositeForm.autoResync,
+  }
+  const result = await store.saveCompositeProfile({
+    id: compositeEditingId.value,
+    name: cleanName,
+    config,
+  })
+  if (!result) {
+    compositeModalError.value = store.lastRunError.value ?? tr('操作没有完成')
+    return
+  }
+  compositeModalOpen.value = false
+  compositeModalError.value = null
+}
+
+// Consume cross-page command palette actions (R3, R8)
+function consumeProfilesAction(request: ProfilesActionRequest | null) {
+  if (!request) return
+  store.clearProfilesAction()
+  if (request.action === 'visual-rules') {
+    activeTab.value = 'profiles'
+    openVisualRules(request.profileId ?? null)
+  } else if (request.action === 'override-library') {
+    activeTab.value = 'profiles'
+    openOverrideLibrary(request.profileId ?? null)
+  } else if (request.action === 'snapshots') {
+    activeTab.value = 'profiles'
+    openSnapshots(request.profileId ?? null)
+  } else if (request.action === 'custom-nodes') {
+    if (!store.customNodesVisible.value) {
+      store.openSettings('general', 'custom-nodes')
+    } else if (store.hasCustomNodes.value || store.customProfileActive.value) {
+      activeTab.value = 'custom'
+    } else {
+      openCustomImport()
+    }
+  } else if (request.action === 'composite') {
+    activeTab.value = 'profiles'
+    const existing = request.profileId
+      ? snap.value.profiles.find((p) => p.id === request.profileId && p.kind === 'composite')
+      : null
+    openCompositeEditor(existing ?? null)
+  }
+}
+
+watch(
+  () => store.profilesActionRequest.value,
+  (request) => {
+    if (request) consumeProfilesAction(request)
+  },
+  { immediate: true },
+)
 
 function hasOpenModal(): boolean {
   if (
@@ -515,6 +827,8 @@ function hasOpenModal(): boolean {
     Boolean(editing.value) ||
     Boolean(yaml.value) ||
     Boolean(removing.value) ||
+    Boolean(qrShareProfile.value) ||
+    compositeModalOpen.value ||
     customImportOpen.value ||
     customEditOpen.value ||
     landingRulesOpen.value ||
@@ -560,6 +874,23 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   const items: MenuItem[] = []
   // Card clicks are pointer-only; the menu gives keyboard and screen-reader users the same switch.
   if (!profile.current) items.push({ id: 'enable', get label() { return tr('启用此配置') }, icon: 'check' })
+  if (profile.kind === 'composite') {
+    items.push(
+      {
+        id: 'edit-composite',
+        get label() { return tr('编辑组合源') },
+        icon: 'layers',
+        testId: `edit-composite-${profile.id}`,
+      },
+      {
+        id: 'resync-composite',
+        get label() { return tr('重新合成') },
+        icon: 'refresh',
+        disabled: Boolean(store.busy[`composite:resync:${profile.id}`]),
+        testId: `menu-resync-composite-${profile.id}`,
+      },
+    )
+  }
   items.push(
     { id: 'edit', get label() { return tr('编辑信息') }, icon: 'edit' },
     { id: 'content', get label() { return tr('编辑配置文件') }, icon: 'code' },
@@ -570,7 +901,34 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   )
   // Quiet entry: only the profile that runs has a final config worth reading.
   if (profile.current) items.push({ id: 'effective', get label() { return tr('查看生效配置') }, icon: 'file' })
-  if (profile.kind === 'subscription') items.push({ id: 'copy', get label() { return tr('复制链接') }, icon: 'copy' })
+  items.push(
+    {
+      id: 'duplicate',
+      get label() { return tr('复制配置副本') },
+      icon: 'copy',
+      disabled: Boolean(store.busy[`duplicate:${profile.id}`]),
+      divider: true,
+      testId: `duplicate-profile-${profile.id}`,
+    },
+    {
+      id: 'export-yaml',
+      get label() { return tr('导出 YAML') },
+      icon: 'download',
+      disabled: Boolean(store.busy[`exportProfile:${profile.id}`]),
+      testId: `export-yaml-${profile.id}`,
+    },
+  )
+  if (profile.kind === 'subscription') {
+    items.push(
+      { id: 'copy', get label() { return tr('复制链接') }, icon: 'copy' },
+      {
+        id: 'share-qr',
+        get label() { return tr('分享订阅二维码') },
+        icon: 'grid',
+        testId: `share-profile-qr-${profile.id}`,
+      },
+    )
+  }
   // Only profiles that hide timed-out nodes offer the way back (R6).
   if (profile.auto_hide_timeouts) {
     items.push({
@@ -610,6 +968,8 @@ function menuItems(profile: ProfileItem): MenuItem[] {
 function selectMenuItem(profile: ProfileItem, item: MenuItem) {
   menuFor.value = null
   if (item.id === 'enable') activate(profile)
+  else if (item.id === 'edit-composite') openCompositeEditor(profile)
+  else if (item.id === 'resync-composite') void store.resyncCompositeProfile(profile.id)
   else if (item.id === 'edit') openEdit(profile)
   else if (item.id === 'content') void openYaml(profile, 'content')
   else if (item.id === 'override') void openYaml(profile, 'override')
@@ -617,7 +977,10 @@ function selectMenuItem(profile: ProfileItem, item: MenuItem) {
   else if (item.id === 'visual-rules') openVisualRules(profile.id)
   else if (item.id === 'snapshots') openSnapshots(profile.id)
   else if (item.id === 'effective') openEffective()
+  else if (item.id === 'duplicate') void store.duplicateProfile(profile.id)
+  else if (item.id === 'export-yaml') void exportProfileYaml(profile)
   else if (item.id === 'copy') void copyLink(profile)
+  else if (item.id === 'share-qr') openSubQrShare(profile)
   else if (item.id === 'restore-hidden') void restoreHidden(profile)
   else if (item.id === 'move-up') {
     const idx = snap.value.profiles.findIndex((p) => p.id === profile.id)
@@ -1099,6 +1462,13 @@ const previewBaseYaml = ref<string | null>(null)
 const previewForText = ref<string | null>(null)
 const previewMode = ref<'diff' | 'full'>('diff')
 const previewing = ref(false)
+// Full override pipeline preview (R4): raw -> global -> profile -> inline -> visual rules
+const fullPipelinePreview = ref<FullOverridePreview | null>(null)
+const fullPipelineError = ref<string | null>(null)
+const fullPipelineLoading = ref(false)
+const fullPipelineForText = ref<string | null>(null)
+const fullPipelineStage = ref<string>('')
+const fullPipelineViewMode = ref<'diff' | 'full'>('full')
 const savingYaml = ref(false)
 const yamlError = ref<string | null>(null)
 const editorErrorRef = ref<HTMLElement | null>(null)
@@ -1114,6 +1484,48 @@ const previewStale = computed(() =>
   Boolean(preview.value && yaml.value && previewForText.value !== null && previewForText.value !== yaml.value.text),
 )
 
+const fullPipelineStale = computed(() =>
+  Boolean(
+    (fullPipelinePreview.value || fullPipelineError.value) &&
+      yaml.value &&
+      fullPipelineForText.value !== null &&
+      fullPipelineForText.value !== yaml.value.text,
+  ),
+)
+
+const activePipelineStageIndex = computed(() => {
+  const stages = fullPipelinePreview.value?.stages ?? []
+  if (!stages.length) return -1
+  const found = stages.findIndex((s) => s.stage === fullPipelineStage.value)
+  return found >= 0 ? found : stages.length - 1
+})
+
+const activePipelineStage = computed(() => {
+  const stages = fullPipelinePreview.value?.stages ?? []
+  const idx = activePipelineStageIndex.value
+  return idx >= 0 ? stages[idx] ?? null : null
+})
+
+const previousPipelineStage = computed(() => {
+  const stages = fullPipelinePreview.value?.stages ?? []
+  const idx = activePipelineStageIndex.value
+  return idx > 0 ? stages[idx - 1] ?? null : null
+})
+
+const canDiffPipelineStage = computed(() =>
+  Boolean(
+    activePipelineStage.value &&
+      previousPipelineStage.value &&
+      !activePipelineStage.value.truncated &&
+      !previousPipelineStage.value.truncated,
+  ),
+)
+
+const activePipelineDiff = computed(() => {
+  if (!canDiffPipelineStage.value || !activePipelineStage.value || !previousPipelineStage.value) return null
+  return computeLineDiff(previousPipelineStage.value.yaml_preview, activePipelineStage.value.yaml_preview)
+})
+
 const previewDiff = computed(() => {
   if (!preview.value || preview.value.error || previewBaseYaml.value == null) return null
   return computeLineDiff(previewBaseYaml.value, preview.value.yaml)
@@ -1128,6 +1540,11 @@ async function openYaml(profile: ProfileItem, mode: 'content' | 'override') {
   previewBaseYaml.value = null
   previewForText.value = null
   previewMode.value = 'diff'
+  fullPipelinePreview.value = null
+  fullPipelineError.value = null
+  fullPipelineForText.value = null
+  fullPipelineStage.value = ''
+  fullPipelineViewMode.value = 'full'
   syntaxOpen.value = false
   yaml.value = { profile, mode, text, dirty: false, language: overrideLanguage(text) }
 }
@@ -1183,6 +1600,8 @@ function applyLanguage(next: OverrideLanguage) {
   draft.text = TEMPLATES.value[next]
   draft.dirty = true
   preview.value = null
+  fullPipelinePreview.value = null
+  fullPipelineError.value = null
   void nextTick(() => editorRef.value?.focus())
 }
 
@@ -1199,6 +1618,8 @@ async function runPreview() {
   const draft = yaml.value
   if (!draft || previewing.value) return
   const submittedText = draft.text
+  fullPipelinePreview.value = null
+  fullPipelineError.value = null
   previewing.value = true
   try {
     const [result, baseContent] = await Promise.all([
@@ -1222,6 +1643,44 @@ async function runPreview() {
   } finally {
     previewing.value = false
   }
+}
+
+/** Run read-only full override pipeline preview across all layers (R4). */
+async function runFullPipelinePreview() {
+  const draft = yaml.value
+  if (!draft || fullPipelineLoading.value) return
+  const submittedText = draft.text
+  preview.value = null
+  fullPipelineLoading.value = true
+  fullPipelineError.value = null
+  try {
+    const result = await store.previewFullOverridePipeline(draft.profile.id, submittedText)
+    if (yaml.value === draft) {
+      fullPipelinePreview.value = result
+      fullPipelineForText.value = submittedText
+      const preferred =
+        result.error_stage ||
+        result.stages[result.stages.length - 1]?.stage ||
+        ''
+      fullPipelineStage.value = preferred
+      fullPipelineViewMode.value = 'full'
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (yaml.value === draft) {
+      fullPipelinePreview.value = null
+      fullPipelineForText.value = submittedText
+      fullPipelineError.value = message
+    }
+  } finally {
+    fullPipelineLoading.value = false
+  }
+}
+
+async function copyFullPipelineYaml() {
+  const text = activePipelineStage.value?.yaml_preview || fullPipelinePreview.value?.final_yaml
+  if (!text) return
+  await store.copyText(text, tr('已复制预览结果'))
 }
 
 async function copyPreviewYaml() {
@@ -1452,10 +1911,14 @@ onMounted(() => {
   if (request) {
     const profile = snap.value.profiles.find((item) => item.id === request.id)
     if (profile) openEdit(profile, request.focusAge)
+  } else {
+    void checkClipboardOnce()
   }
 })
 
 onBeforeUnmount(() => {
+  clipboardSeq += 1
+  qrShareSeq += 1
   window.removeEventListener('paste', onPagePaste)
   clearRefreshResetTimer()
 })
@@ -1665,6 +2128,40 @@ const showRefreshBanner = computed(() => {
     <template v-if="activeTab === 'profiles'">
 
     <div
+      v-if="clipboardCandidate"
+      class="profiles-clipboard-banner"
+      role="status"
+      data-testid="profiles-clipboard-banner"
+    >
+      <div class="profiles-clipboard-main min0">
+        <Icon name="clipboard" :size="15" />
+        <div class="profiles-clipboard-text min0">
+          <strong class="small">{{ clipboardBannerLabel }}</strong>
+          <span class="muted small mono ellipsis" data-testid="profiles-clipboard-preview">{{ clipboardCandidate.preview }}</span>
+        </div>
+      </div>
+      <div class="profiles-clipboard-actions">
+        <button
+          type="button"
+          class="btn primary sm"
+          :disabled="clipboardImporting || store.busy.add"
+          data-testid="profiles-clipboard-import"
+          @click="importClipboardCandidate"
+        >
+          {{ tr('一键导入') }}
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-testid="profiles-clipboard-dismiss"
+          @click="dismissClipboardBanner"
+        >
+          {{ tr('忽略') }}
+        </button>
+      </div>
+    </div>
+
+    <div
       v-if="store.visualRuleWarnings.value.length > 0"
       class="banner warn small profiles-vr-warning"
       role="status"
@@ -1827,7 +2324,7 @@ const showRefreshBanner = computed(() => {
         @dragend="onProfileDragEnd"
       >
         <header class="profile-head">
-          <span class="sub-icon"><Icon :name="profile.kind === 'local' ? 'file' : 'link'" /></span>
+          <span class="sub-icon"><Icon :name="profile.kind === 'composite' ? 'layers' : profile.kind === 'local' ? 'file' : 'link'" /></span>
           <div class="grow min0">
             <div class="profile-name">
               <strong :title="profile.name">{{ profile.name }}</strong>
@@ -1858,6 +2355,20 @@ const showRefreshBanner = computed(() => {
             @click.stop="store.update(profile.id)"
           >
             <span v-if="store.busy[`update:${profile.id}`]" class="spinner sm" aria-hidden="true" />
+            <Icon v-else name="refresh" />
+          </button>
+          <button
+            v-else-if="profile.kind === 'composite'"
+            type="button"
+            class="icon-btn"
+            :title="store.busy[`composite:resync:${profile.id}`] ? tr('更新中') : tr('重新合成')"
+            :aria-label="tr('重新合成')"
+            :aria-busy="store.busy[`composite:resync:${profile.id}`] || undefined"
+            :disabled="store.busy[`composite:resync:${profile.id}`]"
+            :data-testid="`resync-composite-${profile.id}`"
+            @click.stop="store.resyncCompositeProfile(profile.id)"
+          >
+            <span v-if="store.busy[`composite:resync:${profile.id}`]" class="spinner sm" aria-hidden="true" />
             <Icon v-else name="refresh" />
           </button>
           <div class="menu-anchor" @click.stop @keydown.esc.stop.prevent="closeProfileMenu(true)">
@@ -1920,11 +2431,12 @@ const showRefreshBanner = computed(() => {
         <footer class="profile-foot small muted">
           <span>
             <Icon name="clock" :size="13" />
-            {{ profile.kind === 'local' ? formatRelative(profile.updated_ms ?? profile.last_success_ms) : recovery[profile.id]!.success }}
+            {{ profile.kind === 'subscription' ? recovery[profile.id]!.success : formatRelative(profile.updated_ms ?? profile.last_success_ms) }}
           </span>
           <span v-if="profile.kind === 'subscription' && recovery[profile.id]?.reason">{{ recovery[profile.id]!.attempt }}</span>
           <span v-if="profile.proxy_count"><Icon name="globe" :size="13" />{{ profile.proxy_count }} {{ tr('节点') }}</span>
           <span v-if="profile.interval_hours"><Icon name="refresh" :size="13" />{{ profile.interval_hours >= 24 && profile.interval_hours % 24 === 0 ? tr('{0} 天', { 0: profile.interval_hours / 24 }) : tr('{0} 时', { 0: profile.interval_hours }) }}</span>
+          <span v-if="profile.kind === 'composite'" class="tag accent sm" data-testid="profile-composite-tag">{{ tr('组合配置') }}</span>
           <button
             v-if="profile.override_text.trim()"
             type="button"
@@ -1953,6 +2465,21 @@ const showRefreshBanner = computed(() => {
             <Icon name="layers" :size="11" />+{{ overlayActiveCount }} {{ tr('自建') }}
           </span>
         </footer>
+        <p
+          v-if="profile.kind === 'composite' && profile.composite?.missing_members?.length"
+          class="banner warn small profile-composite-warning"
+          role="status"
+          data-testid="composite-missing-members"
+        >
+          <Icon name="alert" :size="13" />
+          <span class="grow min0">{{ tr('部分成员配置已删除或缺失：{0}', { 0: profile.composite.missing_members.join('、') }) }}</span>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :data-testid="`edit-composite-missing-${profile.id}`"
+            @click.stop="openCompositeEditor(profile)"
+          >{{ tr('编辑组合源') }}</button>
+        </p>
         <p
           v-if="recovery[profile.id]?.reason && store.profileUpdates[profile.id]?.state !== 'updating'"
           class="field-error small profile-inline-error"
@@ -2395,6 +2922,15 @@ const showRefreshBanner = computed(() => {
         <span class="grow" />
         <button
           type="button"
+          class="btn ghost sm"
+          :disabled="fullPipelineLoading"
+          data-testid="override-full-pipeline-preview"
+          @click="runFullPipelinePreview"
+        >
+          <span v-if="fullPipelineLoading" class="spinner xs" /><Icon v-else name="layers" :size="14" />{{ tr('全链路预览') }}
+        </button>
+        <button
+          type="button"
           class="btn sm"
           :disabled="previewing || !yaml.text.trim()"
           data-testid="override-preview"
@@ -2425,7 +2961,7 @@ const showRefreshBanner = computed(() => {
       <YamlEditor
         ref="editorRef"
         class="editor"
-        :class="{ 'with-preview': preview }"
+        :class="{ 'with-preview': preview || fullPipelinePreview || fullPipelineError }"
         :model-value="yaml.text"
         :names="knownNames"
         :override="yaml.mode === 'override'"
@@ -2516,6 +3052,140 @@ const showRefreshBanner = computed(() => {
           <YamlEditor v-else class="editor preview-editor readonly" :model-value="preview.yaml" readonly :label="tr('合并结果')" />
         </template>
       </section>
+      <section
+        v-if="fullPipelinePreview || fullPipelineError"
+        class="override-preview full-pipeline-preview"
+        data-testid="full-pipeline-preview-panel"
+        aria-live="polite"
+      >
+        <header>
+          <strong class="small">{{ tr('完整生效链路预览') }}</strong>
+          <span v-if="fullPipelineStale" class="tag warn sm" data-testid="full-pipeline-stale">{{ tr('预览已过期') }}</span>
+          <span class="grow" />
+          <button
+            v-if="fullPipelineStale"
+            type="button"
+            class="btn ghost xs"
+            :disabled="fullPipelineLoading"
+            data-testid="full-pipeline-refresh"
+            @click="runFullPipelinePreview"
+          >
+            <Icon name="refresh" :size="13" />{{ tr('刷新') }}
+          </button>
+          <Segmented
+            v-if="canDiffPipelineStage"
+            v-model="fullPipelineViewMode"
+            :options="PREVIEW_MODES"
+            size="sm"
+            :label="tr('预览视图')"
+            data-testid="full-pipeline-mode"
+          />
+          <button
+            v-if="fullPipelinePreview"
+            type="button"
+            class="btn ghost xs"
+            data-testid="full-pipeline-copy"
+            @click="copyFullPipelineYaml"
+          >
+            <Icon name="copy" :size="13" />{{ tr('复制') }}
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            :title="tr('关闭预览')"
+            :aria-label="tr('关闭预览')"
+            @click="fullPipelinePreview = null; fullPipelineError = null"
+          >
+            <Icon name="x" :size="14" />
+          </button>
+        </header>
+        <p v-if="fullPipelineError" class="field-error small" role="alert" data-testid="full-pipeline-error">
+          <Icon name="alert" :size="13" /> {{ tr(fullPipelineError) }}
+        </p>
+        <template v-else-if="fullPipelinePreview">
+          <div class="pipeline-stage-tabs" role="tablist" data-testid="pipeline-stage-tabs">
+            <button
+              v-for="stage in fullPipelinePreview.stages"
+              :key="stage.stage"
+              type="button"
+              role="tab"
+              class="pipeline-stage-tab"
+              :class="{
+                active: activePipelineStage?.stage === stage.stage,
+                error: Boolean(stage.error),
+              }"
+              :aria-selected="activePipelineStage?.stage === stage.stage"
+              :data-testid="`pipeline-stage-${stage.stage}`"
+              @click="fullPipelineStage = stage.stage"
+            >
+              <span>{{ tr(stage.label) }}</span>
+              <span v-if="stage.error" class="tag danger sm">{{ tr('阶段出错') }}</span>
+              <span v-else-if="stage.added_lines || stage.removed_lines" class="mono pipeline-stage-delta">
+                <template v-if="stage.added_lines">+{{ stage.added_lines }}</template>
+                <template v-if="stage.removed_lines"> -{{ stage.removed_lines }}</template>
+              </span>
+            </button>
+          </div>
+
+          <div v-if="activePipelineStage" class="pipeline-stage-detail" data-testid="pipeline-stage-detail">
+            <div class="pipeline-stage-meta small muted">
+              <span class="mono">{{ activePipelineStage.counts.proxies }} {{ tr('节点') }}</span>
+              <span class="mono">{{ activePipelineStage.counts.proxy_groups }} {{ tr('代理组') }}</span>
+              <span class="mono">{{ activePipelineStage.counts.rules }} {{ tr('规则') }}</span>
+              <span class="mono">{{ activePipelineStage.counts.lines }} {{ tr('行') }}</span>
+              <span class="pipeline-keys">
+                {{ tr('变更键') }}:
+                <template v-if="activePipelineStage.changed_keys.length">
+                  <span v-for="key in activePipelineStage.changed_keys" :key="key" class="tag sm mono">{{ key }}</span>
+                </template>
+                <span v-else>{{ tr('无变更') }}</span>
+              </span>
+            </div>
+
+            <p v-if="activePipelineStage.error" class="field-error small" role="alert">
+              <Icon name="alert" :size="13" /> {{ tr(activePipelineStage.error) }}
+            </p>
+
+            <ul v-if="activePipelineStage.steps.length" class="preview-steps-list">
+              <li v-for="(step, idx) in activePipelineStage.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
+                <div class="preview-step-head">
+                  <strong>{{ step.name }}</strong>
+                  <span class="tag sm mono">{{ step.kind }}</span>
+                  <span v-if="step.skipped_reason" class="tag warn sm">{{ step.skipped_reason }}</span>
+                  <span v-if="step.error" class="tag danger sm">{{ step.error }}</span>
+                </div>
+                <ol v-if="step.logs.length" class="override-logs mono small" :aria-label="tr('脚本日志')">
+                  <li v-for="(line, lIdx) in step.logs" :key="lIdx">{{ line }}</li>
+                </ol>
+              </li>
+            </ul>
+
+            <p v-if="activePipelineStage.truncated" class="banner warn small" role="status" data-testid="pipeline-truncated-banner">
+              <Icon name="alert" :size="13" />
+              <span>{{ tr('当前预览已按上限截断（共 {0} 行）', { 0: activePipelineStage.total_lines }) }}</span>
+            </p>
+
+            <div v-if="fullPipelineViewMode === 'diff' && activePipelineDiff" class="override-diff" data-testid="pipeline-stage-diff">
+              <div v-if="!activePipelineDiff.lines.length" class="override-diff-empty muted small">
+                {{ tr('无变更') }}
+              </div>
+              <template v-else>
+                <div class="override-diff-stats small mono">
+                  <span class="diff-stat-add">+{{ activePipelineDiff.added }}</span>
+                  <span class="diff-stat-del">-{{ activePipelineDiff.removed }}</span>
+                </div>
+                <pre class="override-diff-lines mono small"><div
+                  v-for="(line, idx) in activePipelineDiff.lines"
+                  :key="idx"
+                  class="diff-line"
+                  :class="line.kind"
+                ><span class="diff-sign" aria-hidden="true">{{ line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'hunk' ? '⋮' : ' ' }}</span><span class="diff-text">{{ line.text }}</span></div></pre>
+              </template>
+            </div>
+            <pre v-else class="pipeline-yaml-code mono small" data-testid="pipeline-stage-yaml">{{ activePipelineStage.yaml_preview }}</pre>
+          </div>
+        </template>
+      </section>
         <p v-if="yamlError" ref="editorErrorRef" class="field-error editor-error" role="alert">{{ tr(yamlError) }}</p>
       </template>
       <template #footer>
@@ -2597,6 +3267,234 @@ const showRefreshBanner = computed(() => {
       <template #footer>
         <button type="button" class="btn ghost" @click="removing = null">{{ tr('取消') }}</button>
         <button type="button" class="btn danger" data-testid="confirm-remove-profile" @click="confirmRemove">{{ tr('删除') }}</button>
+      </template>
+    </Modal>
+
+    <!-- Subscription QR share modal with credential risk confirmation & masking (R3) -->
+    <Modal
+      :open="Boolean(qrShareProfile)"
+      :title="tr('分享订阅二维码')"
+      :subtitle="qrShareProfile?.name ?? ''"
+      @close="closeSubQrShare"
+    >
+      <div v-if="qrShareProfile" class="stack sub-qr-modal" data-testid="sub-qr-modal">
+        <div class="banner warn small" role="alert" data-testid="sub-qr-warning">
+          <Icon name="alert" :size="15" />
+          <span>{{ tr('订阅链接包含个人凭据或令牌，请勿向他人公开或截图外传') }}</span>
+        </div>
+
+        <div class="sub-qr-url-card">
+          <div class="sub-qr-url-head">
+            <span class="pf-label">{{ tr('订阅链接') }}</span>
+            <button
+              type="button"
+              class="link-btn small"
+              data-testid="sub-qr-toggle-secret"
+              @click="qrShareRevealUrl = !qrShareRevealUrl"
+            >
+              <Icon :name="qrShareRevealUrl ? 'eye-off' : 'eye'" :size="13" />
+              {{ qrShareRevealUrl ? tr('隐藏敏感字段') : tr('显示敏感字段') }}
+            </button>
+          </div>
+          <p class="url-box mono small sub-qr-url-text" data-testid="sub-qr-url">
+            {{ qrShareRevealUrl ? qrShareProfile.source : redactSecretUrl(qrShareProfile.source) }}
+          </p>
+        </div>
+
+        <div v-if="!qrShareConfirmed" class="sub-qr-confirm-box">
+          <button
+            type="button"
+            class="btn primary"
+            data-testid="confirm-show-sub-qr"
+            @click="confirmShowSubQr"
+          >
+            <Icon name="grid" :size="14" />{{ tr('确认显示二维码') }}
+          </button>
+        </div>
+
+        <div v-else class="sub-qr-canvas-wrap" data-testid="sub-qr-result">
+          <div v-if="qrShareLoading" class="muted small">
+            <span class="spinner xs" aria-hidden="true" /> {{ tr('正在加载') }}
+          </div>
+          <p v-else-if="qrShareError" class="field-error small" role="alert">
+            <Icon name="alert" :size="14" /> {{ qrShareError }}
+          </p>
+          <div v-else-if="qrSharePath && qrShareSize > 0" class="sub-qr-frame">
+            <svg
+              class="sub-qr-svg"
+              :viewBox="`0 0 ${qrShareSize} ${qrShareSize}`"
+              role="img"
+              :aria-label="qrShareProfile.name"
+              shape-rendering="crispEdges"
+              data-testid="sub-share-qr-svg"
+            >
+              <rect width="100%" height="100%" fill="#ffffff" />
+              <path :d="qrSharePath" fill="#000000" />
+            </svg>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="btn ghost" @click="closeSubQrShare">{{ tr('关闭') }}</button>
+        <button
+          v-if="qrShareProfile"
+          type="button"
+          class="btn primary"
+          data-testid="sub-qr-copy-link"
+          @click="copyLink(qrShareProfile)"
+        >
+          <Icon name="copy" :size="14" />{{ tr('复制链接') }}
+        </button>
+      </template>
+    </Modal>
+
+    <!-- Composite profile create/edit modal (R8) -->
+    <Modal
+      :open="compositeModalOpen"
+      :title="compositeEditingId ? tr('编辑组合源') : tr('创建组合配置')"
+      detent="medium"
+      @close="closeCompositeEditor"
+    >
+      <form id="composite-profile-form" class="pf-form" data-testid="composite-modal-form" novalidate @submit.prevent="saveCompositeModal">
+        <div
+          v-if="compositeMissingMembers.length"
+          class="banner warn small"
+          role="status"
+          data-testid="composite-modal-missing"
+        >
+          <Icon name="alert" :size="15" />
+          <span>{{ tr('部分成员配置已删除或缺失：{0}', { 0: compositeMissingMembers.join('、') }) }}</span>
+        </div>
+
+        <section class="pf-group">
+          <div class="pf-card">
+            <label class="pf-field">
+              <span class="pf-label">{{ tr('名称') }}</span>
+              <input
+                v-model="compositeForm.name"
+                type="text"
+                class="pf-input"
+                maxlength="80"
+                :placeholder="tr('组合配置')"
+                data-testid="composite-modal-name"
+                @input="compositeModalError = null"
+              />
+            </label>
+          </div>
+        </section>
+
+        <section class="pf-group">
+          <h3 class="pf-group-title">{{ tr('选择成员配置') }}</h3>
+          <div class="pf-card">
+            <div class="pf-field">
+              <div v-if="compositeMemberCandidates.length" class="composite-modal-members" data-testid="composite-modal-members">
+                <label
+                  v-for="item in compositeMemberCandidates"
+                  :key="item.id"
+                  class="composite-modal-member"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="compositeForm.memberIds.includes(item.id)"
+                    :data-testid="`composite-modal-member-${item.id}`"
+                    @change="toggleCompositeFormMember(item.id)"
+                  />
+                  <span class="grow min0 ellipsis">{{ item.name }}</span>
+                  <span class="muted small mono">{{ item.proxy_count }} {{ tr('节点') }}</span>
+                </label>
+              </div>
+              <p v-else class="pf-help">{{ tr('还没有配置') }}</p>
+            </div>
+            <div class="pf-row">
+              <span class="pf-row-text">
+                <span class="pf-row-title">{{ tr('纳入启用的自建节点') }}</span>
+              </span>
+              <Toggle
+                :model-value="compositeForm.includeCustomNodes"
+                :label="tr('纳入启用的自建节点')"
+                data-testid="composite-modal-custom"
+                @update:model-value="(on) => { compositeForm.includeCustomNodes = on; compositeModalError = null }"
+              />
+            </div>
+          </div>
+        </section>
+
+        <section class="pf-group">
+          <div class="pf-card">
+            <label class="pf-field">
+              <span class="pf-label">{{ tr('包含关键词（逗号或换行分隔）') }}</span>
+              <input
+                v-model="compositeForm.includeKeywords"
+                type="text"
+                class="pf-input"
+                placeholder="HK, JP, SG"
+                spellcheck="false"
+                data-testid="composite-modal-include"
+                @input="compositeModalError = null"
+              />
+            </label>
+            <label class="pf-field">
+              <span class="pf-label">{{ tr('排除关键词（逗号或换行分隔）') }}</span>
+              <input
+                v-model="compositeForm.excludeKeywords"
+                type="text"
+                class="pf-input"
+                placeholder="expire, traffic"
+                spellcheck="false"
+                data-testid="composite-modal-exclude"
+                @input="compositeModalError = null"
+              />
+            </label>
+            <div class="pf-row">
+              <span class="pf-row-text">
+                <span class="pf-row-title">{{ tr('重名节点去重策略') }}</span>
+              </span>
+              <SelectField
+                :model-value="compositeForm.dedup"
+                :options="COMPOSITE_DEDUP_OPTIONS"
+                :sheet="compact"
+                size="sm"
+                :label="tr('重名节点去重策略')"
+                class="field-select pf-select"
+                data-testid="composite-modal-dedup"
+                @update:model-value="(value) => { compositeForm.dedup = value as CompositeDedupStrategy }"
+              />
+            </div>
+            <div class="pf-row">
+              <span class="pf-row-text">
+                <span class="pf-row-title">{{ tr('成员订阅刷新后自动重新合成') }}</span>
+              </span>
+              <Toggle
+                :model-value="compositeForm.autoResync"
+                :label="tr('成员订阅刷新后自动重新合成')"
+                data-testid="composite-modal-auto-resync"
+                @update:model-value="(on) => { compositeForm.autoResync = on }"
+              />
+            </div>
+          </div>
+        </section>
+
+        <p v-if="compositeModalError" class="field-error pf-error" role="alert" data-testid="composite-modal-error">
+          <Icon name="alert" :size="13" />
+          <span>{{ tr(compositeModalError) }}</span>
+        </p>
+        <button type="submit" hidden aria-hidden="true" tabindex="-1" />
+      </form>
+      <template #footer>
+        <button type="button" class="btn ghost" :disabled="store.busy['composite:save']" @click="closeCompositeEditor">
+          {{ tr('取消') }}
+        </button>
+        <button
+          type="submit"
+          form="composite-profile-form"
+          class="btn primary"
+          :disabled="store.busy['composite:save']"
+          data-testid="composite-modal-save"
+          @click.prevent="saveCompositeModal"
+        >
+          <span v-if="store.busy['composite:save']" class="spinner xs" aria-hidden="true" />
+          {{ compositeEditingId ? tr('保存') : tr('创建组合配置') }}
+        </button>
       </template>
     </Modal>
 
@@ -3369,5 +4267,187 @@ textarea.pf-input {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.profiles-clipboard-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+  box-shadow: var(--card-shadow), var(--card-highlight);
+}
+
+.profiles-clipboard-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 220px;
+  color: var(--accent-ink, var(--accent));
+}
+
+.profiles-clipboard-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text);
+}
+
+.profiles-clipboard-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.profile-composite-warning {
+  margin: 0;
+  align-items: center;
+}
+
+.sub-qr-modal {
+  gap: 12px;
+}
+
+.sub-qr-url-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sub-qr-url-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sub-qr-url-text {
+  margin: 0;
+  word-break: break-all;
+}
+
+.sub-qr-confirm-box {
+  display: flex;
+  justify-content: center;
+  padding: 14px 10px;
+  border-radius: var(--radius-card);
+  border: 1px dashed var(--border-input);
+  background: var(--sunken);
+}
+
+.sub-qr-canvas-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: var(--sunken);
+  border: 1px solid var(--border);
+}
+
+.sub-qr-frame {
+  padding: 10px;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+  line-height: 0;
+}
+
+.sub-qr-svg {
+  width: 196px;
+  height: 196px;
+  display: block;
+}
+
+.composite-modal-members {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.composite-modal-member {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px;
+  font-size: var(--type-footnote, 13px);
+  cursor: pointer;
+}
+
+.pipeline-stage-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pipeline-stage-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--type-caption, 12px);
+  cursor: pointer;
+}
+
+.pipeline-stage-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink, var(--accent));
+  font-weight: 600;
+}
+
+.pipeline-stage-tab.error {
+  border-color: var(--poor);
+}
+
+.pipeline-stage-delta {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.pipeline-stage-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pipeline-stage-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pipeline-keys {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.pipeline-yaml-code {
+  margin: 0;
+  padding: 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+  max-height: min(36vh, 300px);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 </style>

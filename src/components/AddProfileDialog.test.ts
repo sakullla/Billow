@@ -41,7 +41,7 @@ function q<T extends HTMLElement = HTMLElement>(selector: string): T | null {
   return document.body.querySelector<T>(selector)
 }
 
-async function chooseKind(kind: 'url' | 'file' | 'qr') {
+async function chooseKind(kind: 'url' | 'file' | 'qr' | 'composite') {
   q(`[data-testid="add-profile-kind"] [data-value="${kind}"]`)!.click()
   await flushPromises()
 }
@@ -54,11 +54,11 @@ async function typeLink(value: string) {
 }
 
 describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', () => {
-  it('offers link, file and scan sections in one segmented control, starting on the link form', async () => {
+  it('offers link, file, scan and composite sections in one segmented control, starting on the link form', async () => {
     await mountDialog()
     expect(q('[role="dialog"]')?.dataset.detent).toBe('auto')
     const segments = [...document.body.querySelectorAll<HTMLElement>('[data-testid="add-profile-kind"] [role="radio"]')]
-    expect(segments.map((item) => item.dataset.value)).toEqual(['url', 'file', 'qr'])
+    expect(segments.map((item) => item.dataset.value)).toEqual(['url', 'file', 'qr', 'composite'])
     expect(segments[0]!.getAttribute('aria-checked')).toBe('true')
     expect(q('[data-testid="add-url"]')).not.toBeNull()
     expect(q('[data-testid="add-url-kind"]')!.dataset.linkKind).toBe('empty')
@@ -72,6 +72,10 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     expect(q('[data-testid="add-qr-clipboard"]')).not.toBeNull()
     // Browsers without a native scanner do not offer the camera.
     expect(q('[data-testid="add-qr-camera"]')).toBeNull()
+
+    await chooseKind('composite')
+    expect(q('[data-testid="add-composite"]')).not.toBeNull()
+    expect(q('[data-testid="composite-name-input"]')).not.toBeNull()
   })
 
   it('recognises subscription, install and node links in the same field', async () => {
@@ -148,5 +152,129 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
     expect(source).toMatch(/\.add-card\s*\{[^}]*var\(--card-highlight\)/)
     expect(source).toMatch(/\.add-node-notice\s*\{[^}]*var\(--accent-border\)/)
     expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\)/)
+  })
+})
+
+describe('AddProfileDialog clipboard prompt and composite profile tab (R3, R8)', () => {
+  it('checks clipboard once on open with redacted preview, supports one-click import and session dismiss, and stays silent on permission denial', async () => {
+    vi.useFakeTimers()
+    const readText = vi.fn().mockResolvedValue('https://clip.example.com/sub?token=topsecret999')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText },
+    })
+
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(AddProfileDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+
+    // Dialog closed -> zero clipboard reads
+    expect(readText).not.toHaveBeenCalled()
+
+    store.adding.value = true
+    await flushPromises()
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    const banner = q('[data-testid="add-clipboard-banner"]')
+    expect(banner).not.toBeNull()
+    const preview = q('[data-testid="add-clipboard-preview"]')!.textContent ?? ''
+    expect(preview).toContain('clip.example.com')
+    expect(preview).not.toContain('topsecret999')
+
+    // Zero polling over time
+    await settle(30_000)
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    // Dismissing suppresses the same URL when reopened in the same session
+    q('[data-testid="add-clipboard-dismiss"]')!.click()
+    await flushPromises()
+    expect(q('[data-testid="add-clipboard-banner"]')).toBeNull()
+
+    store.adding.value = false
+    await flushPromises()
+    store.adding.value = true
+    await flushPromises()
+    expect(readText).toHaveBeenCalledTimes(2)
+    expect(q('[data-testid="add-clipboard-banner"]')).toBeNull()
+
+    // New URL in clipboard triggers banner again and supports one-click import
+    readText.mockResolvedValue('https://fresh.example.org/feed?key=mysecretkey')
+    store.adding.value = false
+    await flushPromises()
+    store.adding.value = true
+    await flushPromises()
+    expect(q('[data-testid="add-clipboard-banner"]')).not.toBeNull()
+    expect(q('[data-testid="add-clipboard-preview"]')!.textContent).not.toContain('mysecretkey')
+
+    q('[data-testid="add-clipboard-import"]')!.click()
+    await settle(600)
+    expect(store.snapshot.value.profiles.some((p) => p.source === 'https://fresh.example.org/feed?key=mysecretkey')).toBe(true)
+    expect(store.adding.value).toBe(false)
+
+    // Permission denial silently skips with zero banner and zero error toast
+    const toastsBefore = store.toasts.value.length
+    readText.mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'))
+    store.adding.value = true
+    await flushPromises()
+    expect(q('[data-testid="add-clipboard-banner"]')).toBeNull()
+    expect(store.toasts.value.length).toBe(toastsBefore)
+  })
+
+  it('creates a composite profile with member selection, keyword filters, dedup and auto-resync', async () => {
+    const { store, backend } = await mountDialog()
+    const saveSpy = vi.spyOn(backend, 'compositeProfileSave')
+
+    await chooseKind('composite')
+    expect(q('[data-testid="add-composite"]')).not.toBeNull()
+
+    // Validation catches empty name
+    q<HTMLFormElement>('[data-testid="add-composite"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(q('[data-testid="composite-error"]')).not.toBeNull()
+    expect(saveSpy).not.toHaveBeenCalled()
+
+    // Fill name, select two member profiles, add include/exclude keywords
+    const nameInput = q<HTMLInputElement>('[data-testid="composite-name-input"]')!
+    nameInput.value = '亚洲组合'
+    nameInput.dispatchEvent(new Event('input', { bubbles: true }))
+
+    const member1 = q<HTMLInputElement>('[data-testid="composite-member-p1"]')!
+    const member2 = q<HTMLInputElement>('[data-testid="composite-member-p2"]')!
+    member1.click()
+    member2.click()
+
+    const inc = q<HTMLInputElement>('[data-testid="composite-include-keywords"]')!
+    inc.value = '香港, 日本'
+    inc.dispatchEvent(new Event('input', { bubbles: true }))
+
+    const exc = q<HTMLInputElement>('[data-testid="composite-exclude-keywords"]')!
+    exc.value = '德国'
+    exc.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    q<HTMLFormElement>('[data-testid="add-composite"]')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await settle(400)
+
+    expect(saveSpy).toHaveBeenCalledWith({
+      name: '亚洲组合',
+      config: {
+        member_ids: ['p1', 'p2'],
+        include_custom_nodes: false,
+        include_keywords: ['香港', '日本'],
+        exclude_keywords: ['德国'],
+        dedup: 'prefix_source',
+        auto_resync: true,
+      },
+    })
+    const created = store.snapshot.value.profiles.find((p) => p.name === '亚洲组合')
+    expect(created?.kind).toBe('composite')
+    expect(created?.composite?.member_ids).toEqual(['p1', 'p2'])
+    expect(store.adding.value).toBe(false)
   })
 })

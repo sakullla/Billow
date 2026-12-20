@@ -319,3 +319,282 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(source).toMatch(/:global\(\.compact \.profile-head \.icon-btn::after\)\s*\{[^}]*inset:\s*-5px;/)
   })
 })
+
+describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions, full pipeline preview, composite profiles and manual snapshots', () => {
+  it('detects a clipboard node link once on mount with redacted preview and ignores permission errors', async () => {
+    vi.useFakeTimers()
+    const readText = vi.fn().mockResolvedValue('vless://secret-uuid-42@edge.example.com:443?security=tls#HK-01')
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText },
+    })
+
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+
+    expect(readText).toHaveBeenCalledTimes(1)
+    const banner = wrapper.find('[data-testid="profiles-clipboard-banner"]')
+    expect(banner.exists()).toBe(true)
+    const preview = wrapper.get('[data-testid="profiles-clipboard-preview"]').text()
+    expect(preview).toContain('edge.example.com')
+    expect(preview).not.toContain('secret-uuid-42')
+
+    // Zero polling
+    await settle(30_000)
+    expect(readText).toHaveBeenCalledTimes(1)
+
+    // One-click import opens CustomNodeImportModal and clears banner
+    await wrapper.get('[data-testid="profiles-clipboard-import"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(false)
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull()
+
+    // Remounting with same store & same clipboard content does not re-show dismissed banner
+    wrapper.unmount()
+    const wrapper2 = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => wrapper2.unmount())
+    await flushPromises()
+    expect(wrapper2.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(false)
+
+    // Permission denied silently skips
+    readText.mockRejectedValue(new DOMException('Denied', 'NotAllowedError'))
+    const wrapper3 = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => wrapper3.unmount())
+    await flushPromises()
+    expect(wrapper3.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(false)
+  })
+
+  it('duplicates a profile without switching active state, exports YAML, and shares remote subscription QR with risk confirmation and masking', async () => {
+    const { store, backend, profile } = await mountProfiles()
+    const activeBefore = store.snapshot.value.active_id
+    const countBefore = store.snapshot.value.profiles.length
+    const dupSpy = vi.spyOn(backend, 'duplicateProfile')
+    const exportSpy = vi.spyOn(backend, 'exportProfileYaml')
+
+    // Duplicate profile
+    await openMenu(profile.id)
+    expect(menuItem('duplicate')).not.toBeNull()
+    expect(menuItem('export-yaml')).not.toBeNull()
+    expect(menuItem('share-qr')).not.toBeNull()
+    menuItem('duplicate')!.click()
+    await settle(300)
+    expect(dupSpy).toHaveBeenCalledWith(profile.id)
+    expect(store.snapshot.value.profiles.length).toBe(countBefore + 1)
+    expect(store.snapshot.value.active_id).toBe(activeBefore)
+
+    // Export YAML
+    await openMenu(profile.id)
+    menuItem('export-yaml')!.click()
+    await settle(300)
+    expect(exportSpy).toHaveBeenCalledWith(profile.id)
+
+    // Local profile does NOT offer subscription QR share
+    const local = store.snapshot.value.profiles.find((p) => p.kind === 'local')!
+    await openMenu(local.id)
+    expect(menuItem('share-qr')).toBeNull()
+    expect(menuItem('duplicate')).not.toBeNull()
+    expect(menuItem('export-yaml')).not.toBeNull()
+    // Close local menu
+    document.querySelector<HTMLElement>(`[data-menu-trigger="${local.id}"]`)!.click()
+    await flushPromises()
+
+    // Remote subscription QR share requires explicit risk confirmation & masks token by default
+    await openMenu(profile.id)
+    menuItem('share-qr')!.click()
+    await flushPromises()
+
+    expect(document.querySelector('[data-testid="sub-qr-warning"]')).not.toBeNull()
+    const maskedUrl = document.querySelector('[data-testid="sub-qr-url"]')!.textContent ?? ''
+    expect(maskedUrl).not.toContain('token=demo')
+    expect(document.querySelector('[data-testid="sub-share-qr-svg"]')).toBeNull()
+
+    // Toggle secret visibility
+    document.querySelector<HTMLButtonElement>('[data-testid="sub-qr-toggle-secret"]')!.click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="sub-qr-url"]')!.textContent).toContain('token=demo')
+
+    // Confirm showing QR renders the SVG
+    document.querySelector<HTMLButtonElement>('[data-testid="confirm-show-sub-qr"]')!.click()
+    await settle(200)
+    expect(document.querySelector('[data-testid="sub-share-qr-svg"]')).not.toBeNull()
+  })
+
+  it('consumes store.profilesActionRequest to open modals and composite editor directly', async () => {
+    const { store } = await mountProfiles()
+
+    store.openProfilesAction('snapshots')
+    await vi.dynamicImportSettled()
+    await settle(200)
+    expect(store.profilesActionRequest.value).toBeNull()
+    expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
+    document.querySelector<HTMLButtonElement>('[role="dialog"] .modal-head .icon-btn')!.click()
+    await flushPromises()
+
+    store.openProfilesAction('composite')
+    await flushPromises()
+    expect(store.profilesActionRequest.value).toBeNull()
+    expect(document.querySelector('[data-testid="composite-modal-form"]')).not.toBeNull()
+  })
+
+  it('runs full override pipeline preview inside the inline override editor with stage switching and truncation notice', async () => {
+    const { backend, profile } = await mountProfiles()
+    const pipelineSpy = vi.spyOn(backend, 'previewFullOverridePipeline')
+
+    await openMenu(profile.id)
+    menuItem('override')!.click()
+    await settle(150)
+
+    const btn = document.querySelector<HTMLButtonElement>('[data-testid="override-full-pipeline-preview"]')!
+    expect(btn).not.toBeNull()
+    btn.click()
+    await settle(300)
+
+    expect(pipelineSpy).toHaveBeenCalledWith(profile.id, '')
+    expect(document.querySelector('[data-testid="full-pipeline-preview-panel"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="pipeline-stage-raw"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="pipeline-stage-global_overrides"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="pipeline-stage-visual_rules"]')).not.toBeNull()
+
+    // Switch stage tab
+    document.querySelector<HTMLButtonElement>('[data-testid="pipeline-stage-raw"]')!.click()
+    await flushPromises()
+    expect(document.querySelector('[data-testid="pipeline-stage-yaml"]')!.textContent).toContain('mixed-port')
+
+    // Verify truncation banner displays when backend reports truncated stage
+    pipelineSpy.mockResolvedValueOnce({
+      profile_id: profile.id,
+      profile_name: profile.name,
+      stages: [
+        {
+          stage: 'raw',
+          label: '原始订阅',
+          steps: [],
+          counts: { proxies: 100, proxy_groups: 5, rules: 20000, lines: 25000 },
+          changed_keys: [],
+          added_lines: 0,
+          removed_lines: 0,
+          yaml_preview: 'mixed-port: 7890\n# truncated',
+          truncated: true,
+          total_lines: 25000,
+          error: null,
+        },
+      ],
+      final_yaml: 'mixed-port: 7890\n# truncated',
+      final_truncated: true,
+      final_total_lines: 25000,
+      logs: [],
+      visual_rule_warnings: [],
+      error_stage: null,
+      error: null,
+    })
+    btn.click()
+    await settle(200)
+    const truncBanner = document.querySelector('[data-testid="pipeline-truncated-banner"]')
+    expect(truncBanner).not.toBeNull()
+    expect(truncBanner!.textContent).toContain('25000')
+  })
+
+  it('supports editing composite profile sources, resynthesizing, and showing missing member warnings', async () => {
+    const { wrapper, store, backend } = await mountProfiles()
+    const createTask = store.saveCompositeProfile({
+      name: '主力组合',
+      config: {
+        member_ids: ['p1', 'p2'],
+        include_custom_nodes: false,
+        include_keywords: [],
+        exclude_keywords: [],
+        dedup: 'prefix_source',
+        auto_resync: true,
+      },
+    })
+    await settle(200)
+    await createTask
+
+    const composite = store.snapshot.value.profiles.find((p) => p.kind === 'composite')!
+    expect(composite).toBeDefined()
+    const card = () => wrapper.get(`[data-profile="${composite.id}"]`)
+    expect(card().find('[data-testid="profile-composite-tag"]').exists()).toBe(true)
+
+    // Resync button on card
+    const resyncSpy = vi.spyOn(backend, 'resyncCompositeProfile')
+    await card().get(`[data-testid="resync-composite-${composite.id}"]`).trigger('click')
+    await settle(200)
+    expect(resyncSpy).toHaveBeenCalledWith(composite.id)
+
+    // Removing a member surfaces missing-members warning without destroying composite
+    const removeTask = store.remove('p2')
+    await settle(200)
+    await removeTask
+    expect(card().find('[data-testid="composite-missing-members"]').exists()).toBe(true)
+    expect(card().get('[data-testid="composite-missing-members"]').text()).toContain('p2')
+
+    // Edit composite sources cleans up missing member & updates keywords
+    await card().get(`[data-testid="edit-composite-missing-${composite.id}"]`).trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="composite-modal-missing"]')).not.toBeNull()
+
+    const incInput = document.querySelector<HTMLInputElement>('[data-testid="composite-modal-include"]')!
+    incInput.value = '香港'
+    incInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    document.querySelector<HTMLButtonElement>('[data-testid="composite-modal-save"]')!.click()
+    await settle(300)
+    const updated = store.snapshot.value.profiles.find((p) => p.id === composite.id)!
+    expect(updated.composite?.member_ids).toEqual(['p1'])
+    expect(updated.composite?.include_keywords).toEqual(['香港'])
+    expect(updated.composite?.missing_members ?? []).toEqual([])
+  })
+
+  it('creates a manual snapshot checkpoint with custom note in SnapshotsModal and supports diff & rollback', async () => {
+    const { wrapper, store, backend, profile } = await mountProfiles()
+    const originalContent = await backend.content(profile.id)
+    const createSpy = vi.spyOn(backend, 'createManualSnapshot')
+
+    await wrapper.get('[data-testid="profiles-tool-snapshots"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(200)
+
+    // Open checkpoint composer & submit custom note
+    document.querySelector<HTMLButtonElement>('[data-testid="snapshots-create-checkpoint-toggle"]')!.click()
+    await flushPromises()
+    const noteInput = document.querySelector<HTMLInputElement>('[data-testid="snapshot-checkpoint-note"]')!
+    noteInput.value = '修改分流规则前'
+    noteInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+
+    document.querySelector<HTMLButtonElement>('[data-testid="snapshot-checkpoint-submit"]')!.click()
+    await settle(250)
+
+    expect(createSpy).toHaveBeenCalledWith('profile', profile.id, '修改分流规则前')
+    const snapEl = document.querySelector<HTMLElement>('[data-snapshot-id]')!
+    expect(snapEl).not.toBeNull()
+    expect(snapEl.textContent).toContain('手动检查点')
+    expect(snapEl.textContent).toContain('修改分流规则前')
+
+    const snapId = snapEl.dataset.snapshotId!
+
+    // Modify profile content, then inspect diff and rollback to manual checkpoint
+    const saveTask = store.saveContent(profile.id, `${originalContent}\n# edited-after-checkpoint\n`)
+    await settle(250)
+    await saveTask
+
+    document.querySelector<HTMLButtonElement>(`[data-testid="snapshot-diff-${snapId}"]`)!.click()
+    await settle(150)
+    expect(document.querySelector('[data-testid="snapshot-diff-view"]')!.textContent).toContain('# edited-after-checkpoint')
+
+    document.querySelector<HTMLButtonElement>(`[data-testid="snapshot-rollback-${snapId}"]`)!.click()
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="confirm-rollback-snapshot"]')!.click()
+    await settle(300)
+
+    expect(await backend.content(profile.id)).toBe(originalContent)
+  })
+})
