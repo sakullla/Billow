@@ -1,7 +1,18 @@
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use md5::{Digest as _, Md5};
+
+#[path = "../../native-kernel/crates/billow-kernel/src/provider_cache.rs"]
+#[allow(dead_code)]
+mod provider_cache;
+
+#[path = "../../native-kernel/crates/billow-kernel/src/share_links.rs"]
+#[allow(dead_code)]
+mod share_links;
 
 /// Machine tag for a `dialer-proxy` hop. The UI translates it; config values stay English-free (T8).
 const CHAINED_TAG: &str = "chained";
@@ -15,6 +26,42 @@ pub const GLOBAL_GROUP: &str = "GLOBAL";
 pub const PROBE_GROUP: &str = "BILLOW-PROBE";
 /// Loopback mixed listener routed through [`PROBE_GROUP`] (R1).
 pub const PROBE_LISTENER: &str = "billow-probe";
+/// Maximum concurrent probe channels injected when `node_probe` is enabled (R8, ADR-3).
+#[allow(dead_code)]
+pub const PROBE_SLOTS: usize = 3;
+
+/// Name of the hidden select group for probe slot `slot` (0-indexed).
+/// Slot 0 is `BILLOW-PROBE`, slot 1 is `BILLOW-PROBE-2`, slot 2 is `BILLOW-PROBE-3`.
+#[allow(dead_code)]
+pub fn probe_group_name(slot: usize) -> String {
+    if slot == 0 {
+        PROBE_GROUP.to_string()
+    } else {
+        format!("{PROBE_GROUP}-{}", slot + 1)
+    }
+}
+
+/// Name of the loopback listener for probe slot `slot` (0-indexed).
+/// Slot 0 is `billow-probe`, slot 1 is `billow-probe-2`, slot 2 is `billow-probe-3`.
+#[allow(dead_code)]
+pub fn probe_listener_name(slot: usize) -> String {
+    if slot == 0 {
+        PROBE_LISTENER.to_string()
+    } else {
+        format!("{PROBE_LISTENER}-{}", slot + 1)
+    }
+}
+
+/// Whether `name` is any Billow internal probe group (`BILLOW-PROBE*`).
+pub fn is_probe_group(name: &str) -> bool {
+    name.starts_with(PROBE_GROUP)
+}
+
+/// Whether `name` is any Billow internal probe listener (`billow-probe*`).
+#[allow(dead_code)]
+pub fn is_probe_listener(name: &str) -> bool {
+    name.starts_with(PROBE_LISTENER)
+}
 pub const NEED_PROFILE: &str = "需要先添加或更新配置";
 pub const NO_NODES: &str = "还没有可显示的节点。";
 pub const NO_MATCH: &str = "没有匹配的节点";
@@ -208,13 +255,13 @@ fn catalog_from_reader(reader: impl Read) -> Result<RuntimeCatalog, String> {
         .map_err(|_| "节点列表没有读取".to_string())?;
     let mut catalog = RuntimeCatalog::default();
     for (name, mut item) in response.proxies {
-        // The probe group is Billow's own plumbing: it never reaches a node
-        // view, the tray or the GLOBAL member list (R1).
-        if name == PROBE_GROUP {
+        // Probe groups (`BILLOW-PROBE*`) are Billow's own plumbing: they never
+        // reach a node view, the tray or the GLOBAL member list (R1, R8).
+        if is_probe_group(&name) {
             continue;
         }
         if let Some(all) = item.all.as_mut() {
-            all.retain(|member| member != PROBE_GROUP);
+            all.retain(|member| !is_probe_group(member));
         }
         let RuntimeProxy { kind, tags, dialer } = item.take_metadata();
         if let Some(kind) = kind {
@@ -257,12 +304,12 @@ pub fn synthesize_global_group(value: &Value, groups: &[ParsedGroup]) -> Option<
     }
     let mut proxies = Vec::new();
     for group in groups {
-        if !proxies.iter().any(|item| item == &group.name) {
+        if !is_probe_group(&group.name) && !proxies.iter().any(|item| item == &group.name) {
             proxies.push(group.name.clone());
         }
     }
     for name in proxy_names(value) {
-        if !proxies.iter().any(|item| item == &name) {
+        if !is_probe_group(&name) && !proxies.iter().any(|item| item == &name) {
             proxies.push(name);
         }
     }
@@ -453,7 +500,9 @@ pub fn proxy_types(value: &Value) -> BTreeMap<String, String> {
     if let Some(list) = mapping_get(value, "proxy-groups").and_then(Value::as_sequence) {
         for item in list {
             if let (Some(name), Some(kind)) = (read_string(item, "name"), read_string(item, "type")) {
-                out.entry(name).or_insert(kind);
+                if !is_probe_group(&name) {
+                    out.entry(name).or_insert(kind);
+                }
             }
         }
     }
@@ -638,12 +687,15 @@ pub fn parse_proxy_groups(value: &Value) -> Vec<ParsedGroup> {
             continue;
         };
         if name.is_empty()
-            || name == PROBE_GROUP
+            || is_probe_group(&name)
             || parsed.iter().any(|item: &ParsedGroup| item.name == name)
         {
             continue;
         }
-        let mut proxies = read_string_list(group, "proxies");
+        let mut proxies: Vec<String> = read_string_list(group, "proxies")
+            .into_iter()
+            .filter(|member| !is_probe_group(member))
+            .collect();
         if mapping_get(group, "include-all").and_then(Value::as_bool) == Some(true) {
             for proxy in proxy_names(value) {
                 if !proxies.iter().any(|item| item == &proxy) {
@@ -1464,6 +1516,579 @@ fn mapping_get_mut<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value>
         .iter_mut()
         .find(|(candidate, _)| candidate.as_str() == Some(key))
         .map(|(_, item)| item)
+}
+
+// ---------------------------------------------------------------------------
+// Read-only node details & share URI extraction (R2)
+// ---------------------------------------------------------------------------
+
+/// Maximum provider cache file size read when looking up a node detail (8 MiB).
+const MAX_PROVIDER_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Clash / Mihomo extension keys that have no standard URI representation and
+/// are safely stripped from a temporary copy before calling
+/// `share_links::serialize_node_to_uri`.
+const CLASH_NON_URI_KEYS: &[&str] = &[
+    "tfo",
+    "mptcp",
+    "smux",
+    "interface-name",
+    "routing-mark",
+    "ip-version",
+    "dialer-proxy",
+    "dialer-proxy-group",
+    "benchmark-url",
+    "benchmark-timeout",
+    "ecn",
+    "underlying-proxy",
+];
+
+/// One key-value parameter shown in the read-only node detail sheet (R2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDetailField {
+    pub key: String,
+    pub value: String,
+    /// True for credentials/secrets so the UI masks them until explicitly revealed.
+    pub sensitive: bool,
+}
+
+/// Where the node's detail was resolved from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeDetailSource {
+    /// Active effective YAML `proxies:` list (subscription or custom node overlay).
+    Profile,
+    /// Downloaded `proxy-providers` local cache or inline payload.
+    ProviderCache,
+    /// Only runtime controller metadata was available.
+    RuntimeOnly,
+}
+
+/// Read-only details and shareable URI for any subscription, provider, or custom node (R2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDetailView {
+    pub name: String,
+    pub protocol: String,
+    pub source: NodeDetailSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dialer_proxy: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub insecure: Vec<String>,
+    #[serde(default)]
+    pub fields: Vec<NodeDetailField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_unsupported_reason: Option<String>,
+    pub has_sensitive_fields: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stripped_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_yaml: Option<String>,
+}
+
+/// Whether a flattened node parameter key holds credentials or secret material.
+pub fn is_sensitive_node_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let leaf = lower.rsplit('.').next().unwrap_or(&lower);
+    matches!(
+        leaf,
+        "password"
+            | "uuid"
+            | "token"
+            | "auth"
+            | "auth-str"
+            | "auth_str"
+            | "obfs-password"
+            | "private-key"
+            | "preshared-key"
+            | "psk"
+            | "secret"
+            | "secret-key"
+            | "authorization"
+            | "short-id"
+            | "public-key"
+    )
+}
+
+fn format_scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(num) => Some(num.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn flatten_mapping_fields(
+    map: &serde_yaml::Mapping,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<NodeDetailField>,
+) {
+    if depth > 6 {
+        return;
+    }
+    for (k, v) in map {
+        if v.is_null() {
+            continue;
+        }
+        let Some(raw_key) = k.as_str() else {
+            continue;
+        };
+        let full_key = if prefix.is_empty() {
+            raw_key.to_string()
+        } else {
+            format!("{prefix}.{raw_key}")
+        };
+        match v {
+            Value::Mapping(inner) => flatten_mapping_fields(inner, &full_key, depth + 1, out),
+            Value::Sequence(items) => {
+                let scalars: Vec<String> = items.iter().filter_map(format_scalar).collect();
+                if scalars.len() == items.len() && !scalars.is_empty() {
+                    out.push(NodeDetailField {
+                        sensitive: is_sensitive_node_key(&full_key),
+                        key: full_key,
+                        value: scalars.join(", "),
+                    });
+                } else if let Ok(serialized) = serde_json::to_string(v) {
+                    out.push(NodeDetailField {
+                        sensitive: is_sensitive_node_key(&full_key),
+                        key: full_key,
+                        value: serialized,
+                    });
+                }
+            }
+            _ => {
+                if let Some(formatted) = format_scalar(v) {
+                    out.push(NodeDetailField {
+                        sensitive: is_sensitive_node_key(&full_key),
+                        key: full_key,
+                        value: formatted,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn read_port(value: &Value) -> Option<u16> {
+    let raw = mapping_get(value, "port")?;
+    if let Some(num) = raw.as_u64() {
+        u16::try_from(num).ok().filter(|&p| p > 0)
+    } else if let Some(text) = raw.as_str() {
+        text.trim().parse::<u16>().ok().filter(|&p| p > 0)
+    } else {
+        None
+    }
+}
+
+/// Strip non-URI Clash extension keys from a temporary copy of `proxy` and build
+/// a standard share URI via `share_links::serialize_node_to_uri`.
+/// Returns `(uri, unsupported_reason, stripped_keys)`.
+#[allow(dead_code)]
+pub fn build_node_share_uri(
+    proxy: &serde_yaml::Mapping,
+) -> (Option<String>, Option<String>, Vec<String>) {
+    let mut clean = proxy.clone();
+    let mut stripped = Vec::new();
+    for &key in CLASH_NON_URI_KEYS {
+        if clean.remove(Value::String(key.to_string())).is_some() {
+            stripped.push(key.to_string());
+        }
+    }
+    let protocol = clean
+        .get(Value::String("type".to_string()))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if protocol == "shadowsocks" {
+        clean.insert(
+            Value::String("type".to_string()),
+            Value::String("ss".to_string()),
+        );
+    }
+    if matches!(protocol.as_str(), "hysteria" | "hysteria2" | "hy2" | "tuic") {
+        if clean.get(Value::String("udp".to_string())).and_then(Value::as_bool) == Some(true) {
+            clean.remove(Value::String("udp".to_string()));
+            stripped.push("udp".to_string());
+        }
+        if clean.get(Value::String("tls".to_string())).and_then(Value::as_bool) == Some(true) {
+            clean.remove(Value::String("tls".to_string()));
+            stripped.push("tls".to_string());
+        }
+    }
+    if protocol == "vless" {
+        if let Some(xudp) = clean.remove(Value::String("xudp".to_string())) {
+            if xudp.as_bool() == Some(true)
+                && !clean.contains_key(Value::String("packet-encoding".to_string()))
+            {
+                clean.insert(
+                    Value::String("packet-encoding".to_string()),
+                    Value::String("xudp".to_string()),
+                );
+            } else {
+                stripped.push("xudp".to_string());
+            }
+        }
+    }
+    stripped.sort();
+    stripped.dedup();
+    match share_links::serialize_node_to_uri(&clean) {
+        Ok(uri) => (Some(uri), None, stripped),
+        Err(reason) => (None, Some(reason), stripped),
+    }
+}
+
+/// Build a [`NodeDetailView`] from a Clash proxy YAML mapping.
+#[allow(dead_code)]
+pub fn node_detail_from_mapping(
+    proxy: &serde_yaml::Mapping,
+    source: NodeDetailSource,
+    provider: Option<String>,
+) -> NodeDetailView {
+    let val = Value::Mapping(proxy.clone());
+    let name = read_string(&val, "name").unwrap_or_default();
+    let protocol = read_string(&val, "type").unwrap_or_default();
+    let proto_lower = protocol.to_ascii_lowercase();
+    let server = read_string(&val, "server");
+    let port = read_port(&val);
+    let transport = read_string(&val, "network");
+    let reality = mapping_get(&val, "reality-opts").is_some_and(Value::is_mapping);
+    let tls_native = matches!(
+        proto_lower.as_str(),
+        "trojan" | "hysteria" | "hysteria2" | "hy2" | "tuic" | "anytls"
+    );
+    let tls = read_bool(&val, "tls").or_else(|| (reality || tls_native).then_some(true));
+    let sni = read_string(&val, "servername")
+        .or_else(|| read_string(&val, "sni"))
+        .or_else(|| read_string(&val, "peer"));
+    let udp_native = matches!(
+        proto_lower.as_str(),
+        "hysteria" | "hysteria2" | "hy2" | "tuic" | "wireguard"
+    );
+    let udp = read_bool(&val, "udp").or_else(|| udp_native.then_some(true));
+    let dialer_proxy = read_string(&val, "dialer-proxy");
+    let tags = proxy_tags(&val);
+    let insecure = insecure_reasons(&val);
+
+    let mut fields = Vec::new();
+    flatten_mapping_fields(proxy, "", 0, &mut fields);
+    let has_sensitive_fields = fields.iter().any(|field| field.sensitive);
+    let (share_uri, share_unsupported_reason, stripped_keys) = build_node_share_uri(proxy);
+    let raw_yaml = serde_yaml::to_string(&val).ok();
+
+    NodeDetailView {
+        name,
+        protocol,
+        source,
+        provider,
+        server,
+        port,
+        transport,
+        tls,
+        sni,
+        udp,
+        dialer_proxy,
+        tags,
+        insecure,
+        fields,
+        share_uri,
+        share_unsupported_reason,
+        has_sensitive_fields,
+        stripped_keys,
+        raw_yaml,
+    }
+}
+
+/// Find a proxy mapping by exact `name` in a parsed Clash YAML document's `proxies:` list.
+#[allow(dead_code)]
+pub fn find_proxy_in_yaml<'a>(doc: &'a Value, name: &str) -> Option<&'a serde_yaml::Mapping> {
+    let list = mapping_get(doc, "proxies")?.as_sequence()?;
+    list.iter()
+        .filter_map(Value::as_mapping)
+        .find(|map| {
+            map.get(Value::String("name".to_string()))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(name)
+        })
+}
+
+fn md5_hex(text: &str) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(text.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn match_provider_mapping(
+    map: &serde_yaml::Mapping,
+    target_name: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Option<serde_yaml::Mapping> {
+    let raw_name = map
+        .get(Value::String("name".to_string()))
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if raw_name == target_name {
+        return Some(map.clone());
+    }
+    if (!prefix.is_empty() || !suffix.is_empty())
+        && format!("{prefix}{raw_name}{suffix}") == target_name
+    {
+        let mut adjusted = map.clone();
+        adjusted.insert(
+            Value::String("name".to_string()),
+            Value::String(target_name.to_string()),
+        );
+        return Some(adjusted);
+    }
+    None
+}
+
+fn find_proxy_in_provider_text(
+    text: &str,
+    target_name: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Option<serde_yaml::Mapping> {
+    if let Ok(mut value) = serde_yaml::from_str::<Value>(text) {
+        let _ = value.apply_merge();
+        let list = mapping_get(&value, "proxies")
+            .and_then(Value::as_sequence)
+            .or_else(|| value.as_sequence());
+        if let Some(items) = list {
+            for item in items {
+                if let Some(map) = item.as_mapping() {
+                    if let Some(found) = match_provider_mapping(map, target_name, prefix, suffix) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    let decoded = share_links::try_decode_base64_text(text);
+    let source = decoded.as_deref().unwrap_or(text);
+    for line in source.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || !line.contains("://") {
+            continue;
+        }
+        if let Ok(map) = share_links::parse_uri(line) {
+            if let Some(found) = match_provider_mapping(&map, target_name, prefix, suffix) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn provider_cache_candidates(entry: &Value, home: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(path_str) = read_string(entry, "path") {
+        let path = PathBuf::from(path_str);
+        paths.push(if path.is_absolute() { path } else { home.join(path) });
+    }
+    if let Some(url) = read_string(entry, "url") {
+        // Mihomo default cache location for proxy-providers without explicit path.
+        paths.push(home.join("proxies").join(md5_hex(&url)));
+        // Billow Rust kernel default cache location.
+        if let Ok(headers) = provider_cache::header_pairs(mapping_get(entry, "header")) {
+            paths.push(provider_cache::default_http_cache(home, &url, headers));
+        }
+    }
+    paths
+}
+
+fn read_bounded_text(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(MAX_PROVIDER_CACHE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+/// Search `proxy-providers` (inline `payload:` and optional local cache files under
+/// `provider_home`) for a node matching `name`.
+#[allow(dead_code)]
+pub fn find_proxy_in_provider_cache(
+    doc: &Value,
+    provider_home: Option<&Path>,
+    name: &str,
+    provider_hint: Option<&str>,
+) -> Option<(String, serde_yaml::Mapping)> {
+    let providers = mapping_get(doc, "proxy-providers")?.as_mapping()?;
+    let mut ordered: Vec<(&str, &Value)> = Vec::with_capacity(providers.len());
+    if let Some(hint) = provider_hint {
+        if let Some(entry) = providers.get(Value::String(hint.to_string())) {
+            ordered.push((hint, entry));
+        }
+    }
+    for (k, v) in providers {
+        let Some(provider_name) = k.as_str() else { continue };
+        if Some(provider_name) == provider_hint {
+            continue;
+        }
+        ordered.push((provider_name, v));
+    }
+
+    for (provider_name, entry) in ordered {
+        let override_map = mapping_get(entry, "override");
+        let prefix = override_map
+            .and_then(|ov| mapping_get(ov, "additional-prefix"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let suffix = override_map
+            .and_then(|ov| mapping_get(ov, "additional-suffix"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if let Some(payload) = mapping_get(entry, "payload").and_then(Value::as_sequence) {
+            for item in payload {
+                if let Some(map) = item.as_mapping() {
+                    if let Some(found) = match_provider_mapping(map, name, prefix, suffix) {
+                        return Some((provider_name.to_string(), found));
+                    }
+                }
+            }
+        }
+        if let Some(home) = provider_home {
+            for candidate in provider_cache_candidates(entry, home) {
+                if let Some(text) = read_bounded_text(&candidate) {
+                    if let Some(found) = find_proxy_in_provider_text(&text, name, prefix, suffix) {
+                        return Some((provider_name.to_string(), found));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve read-only details and shareable URI for any node (subscription, provider,
+/// or custom) in order:
+/// 1. Active effective YAML `proxies:` list
+/// 2. `proxy-providers` inline payload or local cache files under `provider_home`
+/// 3. Runtime controller metadata fallback (`RuntimeOnly`)
+#[allow(dead_code)]
+pub fn resolve_node_detail(
+    name: &str,
+    effective_yaml: Option<&str>,
+    provider_home: Option<&Path>,
+    runtime: Option<&RuntimeCatalog>,
+) -> Result<NodeDetailView, String> {
+    let name = name.trim();
+    if name.is_empty() || is_probe_group(name) {
+        return Err("节点不存在".to_string());
+    }
+    let runtime_provider = runtime.and_then(|catalog| catalog.provider_for(name));
+
+    if let Some(yaml) = effective_yaml {
+        if let Ok(mut doc) = serde_yaml::from_str::<Value>(yaml) {
+            let _ = doc.apply_merge();
+            if let Some(proxy) = find_proxy_in_yaml(&doc, name) {
+                return Ok(node_detail_from_mapping(proxy, NodeDetailSource::Profile, None));
+            }
+            if let Some((provider_name, proxy)) =
+                find_proxy_in_provider_cache(&doc, provider_home, name, runtime_provider)
+            {
+                return Ok(node_detail_from_mapping(
+                    &proxy,
+                    NodeDetailSource::ProviderCache,
+                    Some(provider_name),
+                ));
+            }
+        }
+    }
+
+    if let Some(catalog) = runtime {
+        let proxy = catalog.proxy(name);
+        if proxy.kind.is_some()
+            || !proxy.tags.is_empty()
+            || proxy.dialer.is_some()
+            || runtime_provider.is_some()
+        {
+            let protocol = proxy.kind.unwrap_or_default().to_string();
+            let mut fields = Vec::new();
+            fields.push(NodeDetailField {
+                key: "name".to_string(),
+                value: name.to_string(),
+                sensitive: false,
+            });
+            if !protocol.is_empty() {
+                fields.push(NodeDetailField {
+                    key: "type".to_string(),
+                    value: protocol.clone(),
+                    sensitive: false,
+                });
+            }
+            if let Some(provider) = runtime_provider {
+                fields.push(NodeDetailField {
+                    key: "provider".to_string(),
+                    value: provider.to_string(),
+                    sensitive: false,
+                });
+            }
+            if let Some(dialer) = proxy.dialer {
+                fields.push(NodeDetailField {
+                    key: "dialer-proxy".to_string(),
+                    value: dialer.to_string(),
+                    sensitive: false,
+                });
+            }
+            let udp = proxy.tags.contains(&"UDP").then_some(true);
+            return Ok(NodeDetailView {
+                name: name.to_string(),
+                protocol,
+                source: NodeDetailSource::RuntimeOnly,
+                provider: runtime_provider.map(str::to_string),
+                server: None,
+                port: None,
+                transport: None,
+                tls: None,
+                sni: None,
+                udp,
+                dialer_proxy: proxy.dialer.map(str::to_string),
+                tags: proxy.tags.iter().map(|s| (*s).to_string()).collect(),
+                insecure: Vec::new(),
+                fields,
+                share_uri: None,
+                share_unsupported_reason: Some(
+                    "仅获取到运行时元数据（节点配置未在本地 YAML 或缓存中），无法生成分享 URI"
+                        .to_string(),
+                ),
+                has_sensitive_fields: false,
+                stripped_keys: Vec::new(),
+                raw_yaml: None,
+            });
+        }
+    }
+
+    Err(format!("未找到节点：{name}"))
 }
 
 #[cfg(test)]
@@ -2318,5 +2943,245 @@ proxy-groups:
         assert_eq!(runtime.members["GLOBAL"], ["Proxy", "HK", "DIRECT"]);
         let online = resolved_groups_with_global(&doc, &runtime);
         assert!(online.iter().all(|group| group.name != PROBE_GROUP));
+    }
+
+    #[test]
+    fn all_billow_probe_prefix_groups_are_hidden_everywhere() {
+        assert_eq!(probe_group_name(0), "BILLOW-PROBE");
+        assert_eq!(probe_group_name(1), "BILLOW-PROBE-2");
+        assert_eq!(probe_group_name(2), "BILLOW-PROBE-3");
+        assert_eq!(probe_listener_name(0), "billow-probe");
+        assert_eq!(probe_listener_name(1), "billow-probe-2");
+        assert_eq!(probe_listener_name(2), "billow-probe-3");
+        assert!(is_probe_group("BILLOW-PROBE"));
+        assert!(is_probe_group("BILLOW-PROBE-2"));
+        assert!(is_probe_group("BILLOW-PROBE-3"));
+        assert!(is_probe_group("BILLOW-PROBE-extra"));
+        assert!(!is_probe_group("Proxy"));
+        assert!(is_probe_listener("billow-probe"));
+        assert!(is_probe_listener("billow-probe-3"));
+        assert!(!is_probe_listener("mixed-in"));
+
+        let doc: Value = serde_yaml::from_str(
+            r#"
+proxies:
+  - {name: HK, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [HK, BILLOW-PROBE-2]}
+  - {name: BILLOW-PROBE, type: select, hidden: true, proxies: [HK]}
+  - {name: BILLOW-PROBE-2, type: select, hidden: true, proxies: [HK]}
+  - {name: BILLOW-PROBE-3, type: select, hidden: true, proxies: [HK]}
+"#,
+        )
+        .unwrap();
+        let groups = parse_proxy_groups(&doc);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Proxy");
+        assert_eq!(groups[0].proxies, ["HK"]);
+        let types = proxy_types(&doc);
+        assert!(!types.contains_key("BILLOW-PROBE"));
+        assert!(!types.contains_key("BILLOW-PROBE-2"));
+        assert!(!types.contains_key("BILLOW-PROBE-3"));
+        let global = synthesize_global_group(&doc, &groups).unwrap();
+        assert!(global.proxies.iter().all(|name| !is_probe_group(name)));
+
+        let runtime = runtime_catalog(&serde_json::json!({
+            "proxies": {
+                "GLOBAL": {"type": "Selector", "all": ["Proxy", "BILLOW-PROBE", "BILLOW-PROBE-2", "BILLOW-PROBE-3", "HK"], "now": "Proxy"},
+                "Proxy": {"type": "Selector", "all": ["HK", "BILLOW-PROBE-2"], "now": "HK"},
+                "BILLOW-PROBE": {"type": "Selector", "all": ["HK"], "now": "HK"},
+                "BILLOW-PROBE-2": {"type": "Selector", "all": ["HK"], "now": "HK"},
+                "BILLOW-PROBE-3": {"type": "Selector", "all": ["HK"], "now": "HK"},
+                "HK": {"type": "Shadowsocks"}
+            }
+        }))
+        .unwrap();
+        assert!(runtime.members.keys().all(|k| !is_probe_group(k)));
+        assert!(runtime.now.keys().all(|k| !is_probe_group(k)));
+        assert_eq!(runtime.members["GLOBAL"], ["Proxy", "HK"]);
+        assert_eq!(runtime.members["Proxy"], ["HK"]);
+    }
+
+    #[test]
+    fn node_detail_strips_clash_extensions_marks_secrets_and_builds_share_uri() {
+        let yaml = r#"
+proxies:
+  - name: "Tokyo Reality"
+    type: vless
+    server: jp.example.com
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    skip-cert-verify: true
+    network: tcp
+    tfo: true
+    mptcp: true
+    smux:
+      enabled: true
+    interface-name: eth0
+    routing-mark: 123
+    ip-version: dual
+    dialer-proxy: Transit
+    reality-opts:
+      public-key: pubkey-secret-value
+      short-id: 0123abcd
+"#;
+        let detail = resolve_node_detail("Tokyo Reality", Some(yaml), None, None).unwrap();
+        assert_eq!(detail.source, NodeDetailSource::Profile);
+        assert_eq!(detail.protocol, "vless");
+        assert_eq!(detail.server.as_deref(), Some("jp.example.com"));
+        assert_eq!(detail.port, Some(443));
+        assert_eq!(detail.transport.as_deref(), Some("tcp"));
+        assert_eq!(detail.tls, Some(true));
+        assert_eq!(detail.sni.as_deref(), Some("www.microsoft.com"));
+        assert_eq!(detail.udp, Some(true));
+        assert_eq!(detail.dialer_proxy.as_deref(), Some("Transit"));
+        assert_eq!(detail.insecure, [INSECURE_CERT]);
+        assert!(detail.has_sensitive_fields);
+        assert!(detail.fields.iter().any(|f| f.key == "uuid" && f.sensitive));
+        assert!(detail.fields.iter().any(|f| f.key == "reality-opts.public-key" && f.sensitive));
+        assert!(detail.fields.iter().any(|f| f.key == "reality-opts.short-id" && f.sensitive));
+        assert!(detail.fields.iter().any(|f| f.key == "server" && !f.sensitive));
+        assert!(detail.share_unsupported_reason.is_none());
+        let uri = detail.share_uri.as_deref().expect("share URI must be generated");
+        assert!(uri.starts_with("vless://11111111-2222-3333-4444-555555555555@jp.example.com:443?"), "{uri}");
+        assert!(uri.contains("security=reality"), "{uri}");
+        assert!(uri.contains("pbk=pubkey-secret-value"), "{uri}");
+        assert!(detail.stripped_keys.contains(&"tfo".to_string()));
+        assert!(detail.stripped_keys.contains(&"dialer-proxy".to_string()));
+        assert!(detail.stripped_keys.contains(&"smux".to_string()));
+        assert!(detail.raw_yaml.as_deref().is_some_and(|raw| raw.contains("jp.example.com")));
+    }
+
+    #[test]
+    fn node_detail_reports_explicit_reason_for_unsupported_protocol_and_keeps_fields() {
+        let yaml = r#"
+proxies:
+  - name: WG Office
+    type: wireguard
+    server: 198.51.100.20
+    port: 51820
+    ip: 10.0.0.2/32
+    private-key: super-secret-private-key
+    public-key: peer-public-key
+    preshared-key: peer-psk
+"#;
+        let detail = resolve_node_detail("WG Office", Some(yaml), None, None).unwrap();
+        assert_eq!(detail.source, NodeDetailSource::Profile);
+        assert_eq!(detail.protocol, "wireguard");
+        assert_eq!(detail.server.as_deref(), Some("198.51.100.20"));
+        assert_eq!(detail.port, Some(51820));
+        assert_eq!(detail.udp, Some(true));
+        assert!(detail.has_sensitive_fields);
+        assert!(detail.fields.iter().any(|f| f.key == "private-key" && f.sensitive));
+        assert!(detail.fields.iter().any(|f| f.key == "preshared-key" && f.sensitive));
+        assert!(detail.share_uri.is_none());
+        let reason = detail.share_unsupported_reason.as_deref().unwrap();
+        assert!(reason.contains("wireguard"), "{reason}");
+        assert!(detail.raw_yaml.is_some());
+    }
+
+    #[test]
+    fn node_detail_reads_provider_cache_and_falls_back_to_runtime_metadata() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "billow-node-detail-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("providers")).unwrap();
+        std::fs::write(
+            dir.join("providers/sub.yaml"),
+            r#"
+proxies:
+  - name: "HK 01"
+    type: trojan
+    server: hk.example.com
+    port: 443
+    password: secret-pass
+    sni: hk.example.com
+    tfo: true
+"#,
+        )
+        .unwrap();
+        let uri_sub = "ss://YWVzLTEyOC1nY206cGFzczEyMw==@sg.example.com:8388#SG%2001\n";
+        let mihomo_url = "https://example.com/provider-uri";
+        std::fs::create_dir_all(dir.join("proxies")).unwrap();
+        std::fs::write(dir.join("proxies").join(md5_hex(mihomo_url)), uri_sub).unwrap();
+
+        let effective = format!(
+            r#"
+proxies: []
+proxy-providers:
+  AirportA:
+    type: http
+    path: providers/sub.yaml
+    override:
+      additional-prefix: "[A] "
+  AirportB:
+    type: http
+    url: "{mihomo_url}"
+  InlineSet:
+    type: inline
+    payload:
+      - name: InlineHY2
+        type: hysteria2
+        server: hy2.example.com
+        port: 8443
+        password: hy2-password
+        udp: true
+        tls: true
+"#
+        );
+
+        let from_yaml_cache =
+            resolve_node_detail("[A] HK 01", Some(&effective), Some(&dir), None).unwrap();
+        assert_eq!(from_yaml_cache.source, NodeDetailSource::ProviderCache);
+        assert_eq!(from_yaml_cache.provider.as_deref(), Some("AirportA"));
+        assert_eq!(from_yaml_cache.name, "[A] HK 01");
+        assert!(from_yaml_cache.share_uri.as_deref().is_some_and(|u| u.starts_with("trojan://secret-pass@hk.example.com:443")));
+
+        let from_md5_cache =
+            resolve_node_detail("SG 01", Some(&effective), Some(&dir), None).unwrap();
+        assert_eq!(from_md5_cache.source, NodeDetailSource::ProviderCache);
+        assert_eq!(from_md5_cache.provider.as_deref(), Some("AirportB"));
+        assert!(from_md5_cache.share_uri.as_deref().is_some_and(|u| u.starts_with("ss://")));
+
+        let from_inline =
+            resolve_node_detail("InlineHY2", Some(&effective), Some(&dir), None).unwrap();
+        assert_eq!(from_inline.source, NodeDetailSource::ProviderCache);
+        assert_eq!(from_inline.provider.as_deref(), Some("InlineSet"));
+        assert!(from_inline.share_uri.as_deref().is_some_and(|u| u.starts_with("hysteria2://")));
+
+        // Runtime-only fallback when cache is missing.
+        let providers = providers_from_reader(
+            br#"{"providers":{"RemoteOnly":{"proxies":[{"name":"Uncached 01","type":"VLESS","udp":true,"dialer-proxy":"Transit"}]}}}"#
+                .as_slice(),
+        )
+        .unwrap();
+        let mut runtime = RuntimeCatalog::default();
+        runtime.set_provider_catalog(&providers);
+        let fallback =
+            resolve_node_detail("Uncached 01", Some(&effective), Some(&dir), Some(&runtime))
+                .unwrap();
+        assert_eq!(fallback.source, NodeDetailSource::RuntimeOnly);
+        assert_eq!(fallback.protocol, "VLESS");
+        assert_eq!(fallback.provider.as_deref(), Some("RemoteOnly"));
+        assert_eq!(fallback.dialer_proxy.as_deref(), Some("Transit"));
+        assert_eq!(fallback.udp, Some(true));
+        assert!(fallback.share_uri.is_none());
+        assert!(fallback.share_unsupported_reason.is_some());
+
+        // Missing or probe group names are rejected.
+        assert!(resolve_node_detail("NoSuchNode", Some(&effective), Some(&dir), Some(&runtime)).is_err());
+        assert!(resolve_node_detail("BILLOW-PROBE-2", Some(&effective), Some(&dir), Some(&runtime)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

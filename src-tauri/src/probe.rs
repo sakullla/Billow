@@ -6,9 +6,10 @@
 //! functions only fetch through the supplied proxy URL, never touch the
 //! kernel or the user's group selection, and honour a shared cancel flag.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -1323,10 +1324,28 @@ pub fn run_service_probe_streaming(
     timeouts: ProbeTimeouts,
     on_item: &(dyn Fn(&ServiceProbeResult) + Sync),
 ) -> Result<Vec<ServiceProbeResult>, String> {
+    run_service_probe_streaming_bounded(
+        proxy_url,
+        services,
+        cancel,
+        timeouts,
+        PROBE_CONCURRENCY,
+        on_item,
+    )
+}
+
+fn run_service_probe_streaming_bounded(
+    proxy_url: &str,
+    services: &[ServiceProbe],
+    cancel: &AtomicBool,
+    timeouts: ProbeTimeouts,
+    max_concurrency: usize,
+    on_item: &(dyn Fn(&ServiceProbeResult) + Sync),
+) -> Result<Vec<ServiceProbeResult>, String> {
     let agent = probe_agent(Some(proxy_url), timeouts)?;
     let next = AtomicUsize::new(0);
     let slots: Mutex<Vec<Option<ServiceProbeResult>>> = Mutex::new(vec![None; services.len()]);
-    let workers = services.len().min(PROBE_CONCURRENCY);
+    let workers = services.len().min(max_concurrency.max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
@@ -1359,6 +1378,269 @@ pub fn run_service_probe_streaming(
                 name: service.name.to_string(),
                 verdict: ProbeVerdict::failed("no_response"),
                 elapsed_ms: 0,
+            })
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Multi-slot concurrent per-node probe pool (R8, ADR-3)
+// ---------------------------------------------------------------------------
+
+/// Maximum concurrent per-node probe slots (`BILLOW-PROBE`, `BILLOW-PROBE-2`, `BILLOW-PROBE-3`).
+#[allow(dead_code)]
+pub const MAX_PROBE_SLOTS: usize = crate::nodes::PROBE_SLOTS;
+
+/// One hidden `(group_name, loopback_port)` channel for per-node probing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeSlot {
+    pub group: String,
+    pub port: u16,
+}
+
+/// Bounded concurrency pool managing 1..=3 hidden `BILLOW-PROBE*` slots.
+/// Supports graceful single-slot fallback and cancellable waiting without ever
+/// changing the user's selected proxy groups.
+pub struct ProbeSlotPool {
+    in_use: Mutex<BTreeSet<String>>,
+    ready: Condvar,
+}
+
+impl ProbeSlotPool {
+    pub fn new() -> Self {
+        Self {
+            in_use: Mutex::new(BTreeSet::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Wait until one of `available` (at most [`MAX_PROBE_SLOTS`]) is free or
+    /// `cancel` is signalled. Returns an RAII lease that releases the slot on drop.
+    pub fn acquire<'a>(
+        &'a self,
+        available: &[ProbeSlot],
+        cancel: &AtomicBool,
+    ) -> Result<ProbeSlotLease<'a>, String> {
+        let candidates: Vec<&ProbeSlot> = available
+            .iter()
+            .filter(|slot| !slot.group.is_empty() && slot.port > 0)
+            .take(MAX_PROBE_SLOTS)
+            .collect();
+        if candidates.is_empty() {
+            return Err("no_probe_slots".to_string());
+        }
+        let mut guard = self
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(REASON_CANCELLED.to_string());
+            }
+            if let Some(slot) = candidates
+                .iter()
+                .find(|slot| !guard.contains(&slot.group))
+            {
+                guard.insert(slot.group.clone());
+                return Ok(ProbeSlotLease {
+                    pool: self,
+                    slot: (*slot).clone(),
+                });
+            }
+            let (next, _) = self
+                .ready
+                .wait_timeout(guard, Duration::from_millis(25))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+        }
+    }
+
+    /// Non-blocking acquire: returns `None` immediately when every slot is busy.
+    #[allow(dead_code)]
+    pub fn try_acquire<'a>(&'a self, available: &[ProbeSlot]) -> Option<ProbeSlotLease<'a>> {
+        let candidates: Vec<&ProbeSlot> = available
+            .iter()
+            .filter(|slot| !slot.group.is_empty() && slot.port > 0)
+            .take(MAX_PROBE_SLOTS)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut guard = self
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = candidates
+            .iter()
+            .find(|slot| !guard.contains(&slot.group))?;
+        guard.insert(slot.group.clone());
+        Some(ProbeSlotLease {
+            pool: self,
+            slot: (*slot).clone(),
+        })
+    }
+}
+
+impl Default for ProbeSlotPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Exclusive lease of one `BILLOW-PROBE*` slot; automatically freed on drop.
+pub struct ProbeSlotLease<'a> {
+    pool: &'a ProbeSlotPool,
+    slot: ProbeSlot,
+}
+
+impl ProbeSlotLease<'_> {
+    pub fn slot(&self) -> &ProbeSlot {
+        &self.slot
+    }
+}
+
+impl Drop for ProbeSlotLease<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .pool
+            .in_use
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.slot.group);
+        self.pool.ready.notify_one();
+    }
+}
+
+/// Shared process-wide probe slot pool for Tauri IPC commands.
+#[allow(dead_code)]
+pub fn shared_probe_pool() -> &'static ProbeSlotPool {
+    static POOL: OnceLock<ProbeSlotPool> = OnceLock::new();
+    POOL.get_or_init(ProbeSlotPool::new)
+}
+
+/// Probe one node by leasing an available hidden `BILLOW-PROBE*` slot from `pool`.
+/// Only the hidden probe group is written, so user selections stay untouched.
+#[allow(dead_code)]
+pub fn probe_node_with_pool(
+    pool: &ProbeSlotPool,
+    endpoint: &crate::nodes::ControllerEndpoint,
+    available_slots: &[ProbeSlot],
+    node: &str,
+    services: &[ServiceProbe],
+    cancel: &AtomicBool,
+    timeouts: ProbeTimeouts,
+    on_item: &(dyn Fn(&ServiceProbeResult) + Sync),
+) -> Result<Vec<ServiceProbeResult>, String> {
+    let lease = pool.acquire(available_slots, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Err(REASON_CANCELLED.to_string());
+    }
+    crate::nodes::put_selection(endpoint, &lease.slot().group, node)?;
+    let inner_concurrency = if available_slots.len() > 1 {
+        PROBE_CONCURRENCY.min(4)
+    } else {
+        PROBE_CONCURRENCY
+    };
+    run_service_probe_streaming_bounded(
+        &format!("http://127.0.0.1:{}", lease.slot().port),
+        services,
+        cancel,
+        timeouts,
+        inner_concurrency,
+        on_item,
+    )
+}
+
+/// Aggregated result for one node inside a concurrent group probe run (R8).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodeServiceProbeResult {
+    pub node: String,
+    pub results: Vec<ServiceProbeResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Run service availability checks across multiple nodes concurrently using up to
+/// [`MAX_PROBE_SLOTS`] hidden `BILLOW-PROBE*` slots (gracefully degrading to 1 slot
+/// when only one slot is available). Results preserve the order of `nodes`.
+#[allow(dead_code)]
+pub fn run_group_service_probe_streaming(
+    pool: &ProbeSlotPool,
+    endpoint: &crate::nodes::ControllerEndpoint,
+    available_slots: &[ProbeSlot],
+    nodes: &[String],
+    services: &[ServiceProbe],
+    cancel: &AtomicBool,
+    timeouts: ProbeTimeouts,
+    on_item: &(dyn Fn(&str, &ServiceProbeResult) + Sync),
+) -> Result<Vec<NodeServiceProbeResult>, String> {
+    let slot_count = available_slots
+        .iter()
+        .filter(|slot| !slot.group.is_empty() && slot.port > 0)
+        .take(MAX_PROBE_SLOTS)
+        .count();
+    if slot_count == 0 {
+        return Err("no_probe_slots".to_string());
+    }
+    if nodes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<NodeServiceProbeResult>>> =
+        Mutex::new(vec![None; nodes.len()]);
+    let workers = nodes.len().min(slot_count);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                let Some(node) = nodes.get(index) else { break };
+                let outcome = if cancel.load(Ordering::SeqCst) {
+                    NodeServiceProbeResult {
+                        node: node.clone(),
+                        results: Vec::new(),
+                        error: Some(REASON_CANCELLED.to_string()),
+                    }
+                } else {
+                    match probe_node_with_pool(
+                        pool,
+                        endpoint,
+                        available_slots,
+                        node,
+                        services,
+                        cancel,
+                        timeouts,
+                        &|item| on_item(node, item),
+                    ) {
+                        Ok(items) => NodeServiceProbeResult {
+                            node: node.clone(),
+                            results: items,
+                            error: None,
+                        },
+                        Err(err) => NodeServiceProbeResult {
+                            node: node.clone(),
+                            results: Vec::new(),
+                            error: Some(err),
+                        },
+                    }
+                };
+                if let Ok(mut guard) = results.lock() {
+                    guard[index] = Some(outcome);
+                }
+            });
+        }
+    });
+    let results = results
+        .into_inner()
+        .map_err(|_| "group probe worker panicked".to_string())?;
+    Ok(results
+        .into_iter()
+        .zip(nodes)
+        .map(|(item, node)| {
+            item.unwrap_or_else(|| NodeServiceProbeResult {
+                node: node.clone(),
+                results: Vec::new(),
+                error: Some(REASON_CANCELLED.to_string()),
             })
         })
         .collect())
@@ -2806,6 +3088,599 @@ pub fn leak_test_streaming(
     LeakReport { dns, ipv6, webrtc }
 }
 
+// ---------------------------------------------------------------------------
+// On-demand bounded download bandwidth speed test (R8)
+// ---------------------------------------------------------------------------
+
+/// Default per-run duration cap (10 seconds).
+#[allow(dead_code)]
+pub const DEFAULT_BANDWIDTH_MAX_DURATION_MS: u64 = 10_000;
+#[allow(dead_code)]
+pub const MIN_BANDWIDTH_MAX_DURATION_MS: u64 = 200;
+#[allow(dead_code)]
+pub const MAX_BANDWIDTH_MAX_DURATION_MS: u64 = 30_000;
+
+/// Default per-run download cap (25 MiB).
+#[allow(dead_code)]
+pub const DEFAULT_BANDWIDTH_MAX_BYTES: u64 = 25 * 1024 * 1024;
+#[allow(dead_code)]
+pub const MIN_BANDWIDTH_MAX_BYTES: u64 = 16 * 1024;
+#[allow(dead_code)]
+pub const MAX_BANDWIDTH_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+/// One built-in public download endpoint for manual bandwidth testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BandwidthTestSource {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub url: &'static str,
+}
+
+/// Curated public HTTPS download endpoints. Only used when explicitly triggered by the user.
+#[allow(dead_code)]
+pub const BANDWIDTH_SOURCES: &[BandwidthTestSource] = &[
+    BandwidthTestSource {
+        id: "cloudflare",
+        name: "Cloudflare",
+        url: "https://speed.cloudflare.com/__down?bytes=26214400",
+    },
+    BandwidthTestSource {
+        id: "hetzner",
+        name: "Hetzner",
+        url: "https://fsn1-speed.hetzner.com/100MB.bin",
+    },
+    BandwidthTestSource {
+        id: "cachefly",
+        name: "CacheFly",
+        url: "https://cachefly.cachefly.net/100mb.test",
+    },
+];
+
+/// Look up a built-in bandwidth test source by id.
+#[allow(dead_code)]
+pub fn bandwidth_source(id: &str) -> Option<&'static BandwidthTestSource> {
+    BANDWIDTH_SOURCES
+        .iter()
+        .find(|source| source.id.eq_ignore_ascii_case(id.trim()))
+}
+
+/// Validate a custom HTTPS URL for bandwidth testing. Rejects non-HTTPS schemes,
+/// embedded credentials, whitespace/control chars, localhost/local domains, and
+/// non-public IP literals (loopback, private, link-local, CGNAT, FakeIP, ULA).
+#[allow(dead_code)]
+pub fn validate_bandwidth_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("测速 URL 不能为空".to_string());
+    }
+    if trimmed.len() > 2048 {
+        return Err("测速 URL 过长（上限 2048 字符）".to_string());
+    }
+    if trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("测速 URL 包含空白或控制字符".to_string());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("测速 URL 必须以 https:// 开头".to_string());
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("仅支持 HTTPS 测速 URL".to_string());
+    }
+    let authority_end = rest
+        .find(['/', '?', '#'])
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("测速 URL 缺少主机名".to_string());
+    }
+    if authority.contains('@') {
+        return Err("测速 URL 不能包含认证凭据".to_string());
+    }
+
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("测速 URL 的 IPv6 地址格式无效".to_string());
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("测速 URL 的端口格式无效".to_string());
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return Err("测速 URL 的 IPv6 地址缺少方括号".to_string());
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+
+    if let Some(port_text) = port_str {
+        let port = port_text
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "测速 URL 端口无效（需为 1~65535）".to_string())?;
+        let _ = port;
+    }
+
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("测速 URL 缺少主机名".to_string());
+    }
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+    {
+        return Err("测速 URL 不能指向本地或内网域名".to_string());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !is_public_ip(&ip) {
+            return Err("测速 URL 不能指向本地或私网 IP 地址".to_string());
+        }
+    } else {
+        // Basic public hostname check: at least one dot, valid LDH labels.
+        let labels: Vec<&str> = lower_host.split('.').collect();
+        if labels.len() < 2
+            || labels.iter().any(|label| {
+                label.is_empty()
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("测速 URL 主机名格式无效".to_string());
+        }
+    }
+
+    Ok(format!("https://{rest}"))
+}
+
+/// Resolve the effective download URL from an optional built-in `source_id`
+/// and/or `custom_url`.
+#[allow(dead_code)]
+pub fn resolve_bandwidth_url(
+    source_id: Option<&str>,
+    custom_url: Option<&str>,
+) -> Result<String, String> {
+    if let Some(custom) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return validate_bandwidth_url(custom);
+    }
+    if let Some(id) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let source = bandwidth_source(id)
+            .ok_or_else(|| format!("未知测速源：{id}"))?;
+        return Ok(source.url.to_string());
+    }
+    Ok(BANDWIDTH_SOURCES[0].url.to_string())
+}
+
+/// Configuration for a single manual download bandwidth test run (R8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BandwidthTestConfig {
+    pub url: String,
+    pub max_duration: Duration,
+    pub max_bytes: u64,
+    pub connect_timeout: Duration,
+    pub progress_interval: Duration,
+    pub run_id: Option<u64>,
+    pub node: Option<String>,
+}
+
+impl Default for BandwidthTestConfig {
+    fn default() -> Self {
+        Self {
+            url: BANDWIDTH_SOURCES[0].url.to_string(),
+            max_duration: Duration::from_millis(DEFAULT_BANDWIDTH_MAX_DURATION_MS),
+            max_bytes: DEFAULT_BANDWIDTH_MAX_BYTES,
+            connect_timeout: Duration::from_secs(5),
+            progress_interval: Duration::from_millis(150),
+            run_id: None,
+            node: None,
+        }
+    }
+}
+
+impl BandwidthTestConfig {
+    /// Enforce hard safety bounds on duration and byte caps.
+    pub fn clamped_limits(&self) -> (Duration, u64) {
+        let max_duration_ms = (self.max_duration.as_millis() as u64)
+            .clamp(MIN_BANDWIDTH_MAX_DURATION_MS, MAX_BANDWIDTH_MAX_DURATION_MS);
+        let max_bytes = self
+            .max_bytes
+            .clamp(MIN_BANDWIDTH_MAX_BYTES, MAX_BANDWIDTH_MAX_BYTES);
+        (Duration::from_millis(max_duration_ms), max_bytes)
+    }
+}
+
+/// Why a bandwidth test transfer stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandwidthStopReason {
+    Completed,
+    MaxBytes,
+    MaxDuration,
+    Cancelled,
+}
+
+/// Incremental progress event emitted during a bandwidth test (R8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BandwidthTestProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    pub url: String,
+    pub bytes_received: u64,
+    pub max_bytes: u64,
+    pub elapsed_ms: u64,
+    pub max_duration_ms: u64,
+    pub current_bps: u64,
+    pub avg_bps: u64,
+    pub peak_bps: u64,
+    pub done: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<BandwidthStopReason>,
+}
+
+/// Final summary of a completed or stopped bandwidth test run (R8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BandwidthTestResult {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    pub bytes_received: u64,
+    pub elapsed_ms: u64,
+    pub avg_bps: u64,
+    pub peak_bps: u64,
+    pub stop_reason: BandwidthStopReason,
+}
+
+/// Independent cancel token registry for bandwidth tests so cancelling a speed
+/// test never cancels an unrelated service/leak probe (and vice versa).
+static BANDWIDTH_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// Start a new bandwidth test cancellation token, cancelling any superseded one.
+#[allow(dead_code)]
+pub fn begin_bandwidth_test() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let mut slot = BANDWIDTH_CANCEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = slot.replace(Arc::clone(&flag)) {
+        previous.store(true, Ordering::SeqCst);
+    }
+    flag
+}
+
+/// Clear the active bandwidth test cancellation token if it still matches `flag`.
+#[allow(dead_code)]
+pub fn end_bandwidth_test(flag: &Arc<AtomicBool>) {
+    let mut slot = BANDWIDTH_CANCEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, flag)) {
+        *slot = None;
+    }
+}
+
+/// Signal cancellation to any currently running bandwidth test.
+#[allow(dead_code)]
+pub fn cancel_bandwidth_test() -> bool {
+    let slot = BANDWIDTH_CANCEL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match slot.as_ref() {
+        Some(flag) => {
+            flag.store(true, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+fn calc_bps(bytes: u64, elapsed_ms: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    let ms = elapsed_ms.max(1) as u128;
+    ((bytes as u128) * 1000 / ms).min(u64::MAX as u128) as u64
+}
+
+/// Run an on-demand bounded download bandwidth test through `proxy_url`.
+/// Validates `config.url` as a public HTTPS URL before making any network request.
+#[allow(dead_code)]
+pub fn run_bandwidth_test(
+    proxy_url: &str,
+    config: &BandwidthTestConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&BandwidthTestProgress),
+) -> Result<BandwidthTestResult, String> {
+    let validated = validate_bandwidth_url(&config.url)?;
+    let mut checked = config.clone();
+    checked.url = validated;
+    run_bandwidth_test_inner(proxy_url, &checked, cancel, on_progress)
+}
+
+/// Run an on-demand bounded download bandwidth test through a specific node using
+/// an available `BILLOW-PROBE*` slot from `pool`. Never alters user group selections.
+#[allow(dead_code)]
+pub fn run_node_bandwidth_test(
+    pool: &ProbeSlotPool,
+    endpoint: &crate::nodes::ControllerEndpoint,
+    available_slots: &[ProbeSlot],
+    node: &str,
+    config: &BandwidthTestConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&BandwidthTestProgress),
+) -> Result<BandwidthTestResult, String> {
+    let validated = validate_bandwidth_url(&config.url)?;
+    let mut checked = config.clone();
+    checked.url = validated;
+    if checked.node.is_none() {
+        checked.node = Some(node.to_string());
+    }
+    let lease = pool.acquire(available_slots, cancel)?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(BandwidthTestResult {
+            url: checked.url,
+            node: checked.node,
+            bytes_received: 0,
+            elapsed_ms: 0,
+            avg_bps: 0,
+            peak_bps: 0,
+            stop_reason: BandwidthStopReason::Cancelled,
+        });
+    }
+    crate::nodes::put_selection(endpoint, &lease.slot().group, node)?;
+    run_bandwidth_test_inner(
+        &format!("http://127.0.0.1:{}", lease.slot().port),
+        &checked,
+        cancel,
+        on_progress,
+    )
+}
+
+fn run_bandwidth_test_inner(
+    proxy_url: &str,
+    config: &BandwidthTestConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&BandwidthTestProgress),
+) -> Result<BandwidthTestResult, String> {
+    let (max_duration, max_bytes) = config.clamped_limits();
+    let max_duration_ms = max_duration.as_millis() as u64;
+    let progress_interval = config
+        .progress_interval
+        .clamp(Duration::from_millis(20), Duration::from_secs(1));
+
+    let make_progress = |bytes_received: u64,
+                         elapsed_ms: u64,
+                         current_bps: u64,
+                         avg_bps: u64,
+                         peak_bps: u64,
+                         done: bool,
+                         stop_reason: Option<BandwidthStopReason>| {
+        BandwidthTestProgress {
+            run_id: config.run_id,
+            node: config.node.clone(),
+            url: config.url.clone(),
+            bytes_received,
+            max_bytes,
+            elapsed_ms,
+            max_duration_ms,
+            current_bps,
+            avg_bps,
+            peak_bps,
+            done,
+            stop_reason,
+        }
+    };
+
+    if cancel.load(Ordering::SeqCst) {
+        let final_progress = make_progress(0, 0, 0, 0, 0, true, Some(BandwidthStopReason::Cancelled));
+        on_progress(&final_progress);
+        return Ok(BandwidthTestResult {
+            url: config.url.clone(),
+            node: config.node.clone(),
+            bytes_received: 0,
+            elapsed_ms: 0,
+            avg_bps: 0,
+            peak_bps: 0,
+            stop_reason: BandwidthStopReason::Cancelled,
+        });
+    }
+
+    let connect_timeout = config.connect_timeout.min(max_duration).max(Duration::from_millis(200));
+    let read_timeout = Duration::from_secs(3).min(max_duration).max(Duration::from_millis(200));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
+        .redirects(5)
+        .try_proxy_from_env(false)
+        .proxy(ureq::Proxy::new(proxy_url).map_err(|err| err.to_string())?)
+        .build();
+
+    let response = match agent
+        .get(&config.url)
+        .set("User-Agent", PROBE_USER_AGENT)
+        .set("Cache-Control", "no-cache")
+        .set("Accept-Encoding", "identity")
+        .call()
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(status, _)) => return Err(format!("http_{status}")),
+        Err(ureq::Error::Transport(transport)) => {
+            if cancel.load(Ordering::SeqCst) {
+                let final_progress =
+                    make_progress(0, 0, 0, 0, 0, true, Some(BandwidthStopReason::Cancelled));
+                on_progress(&final_progress);
+                return Ok(BandwidthTestResult {
+                    url: config.url.clone(),
+                    node: config.node.clone(),
+                    bytes_received: 0,
+                    elapsed_ms: 0,
+                    avg_bps: 0,
+                    peak_bps: 0,
+                    stop_reason: BandwidthStopReason::Cancelled,
+                });
+            }
+            return Err(transport_message(&transport));
+        }
+    };
+
+    let status = response.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("http_{status}"));
+    }
+
+    let started = Instant::now();
+    let mut last_emit = started;
+    let mut window_start = started;
+    let mut window_bytes = 0u64;
+    let mut bytes_received = 0u64;
+    let mut current_bps = 0u64;
+    let mut peak_bps = 0u64;
+    let mut stop_reason = BandwidthStopReason::Completed;
+
+    let mut reader = response.into_reader();
+    let mut buffer = [0u8; 32 * 1024];
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            stop_reason = BandwidthStopReason::Cancelled;
+            break;
+        }
+        if started.elapsed() >= max_duration {
+            stop_reason = BandwidthStopReason::MaxDuration;
+            break;
+        }
+        let remaining = max_bytes.saturating_sub(bytes_received);
+        if remaining == 0 {
+            stop_reason = BandwidthStopReason::MaxBytes;
+            break;
+        }
+        let to_read = buffer.len().min(remaining as usize);
+        match reader.read(&mut buffer[..to_read]) {
+            Ok(0) => {
+                stop_reason = BandwidthStopReason::Completed;
+                break;
+            }
+            Ok(n) => {
+                let now = Instant::now();
+                bytes_received = bytes_received.saturating_add(n as u64);
+                window_bytes = window_bytes.saturating_add(n as u64);
+                let elapsed_ms = now.duration_since(started).as_millis() as u64;
+                let avg_bps = calc_bps(bytes_received, elapsed_ms);
+                let window_ms = now.duration_since(window_start).as_millis() as u64;
+                if window_ms >= progress_interval.as_millis() as u64 {
+                    current_bps = calc_bps(window_bytes, window_ms);
+                    peak_bps = peak_bps.max(current_bps).max(avg_bps);
+                    window_start = now;
+                    window_bytes = 0;
+                } else {
+                    peak_bps = peak_bps.max(avg_bps);
+                }
+
+                if cancel.load(Ordering::SeqCst) {
+                    stop_reason = BandwidthStopReason::Cancelled;
+                    break;
+                }
+                if bytes_received >= max_bytes {
+                    stop_reason = BandwidthStopReason::MaxBytes;
+                    break;
+                }
+                if now.duration_since(started) >= max_duration {
+                    stop_reason = BandwidthStopReason::MaxDuration;
+                    break;
+                }
+                if now.duration_since(last_emit) >= progress_interval {
+                    last_emit = now;
+                    let emit_current = if current_bps > 0 { current_bps } else { avg_bps };
+                    let progress = make_progress(
+                        bytes_received,
+                        elapsed_ms,
+                        emit_current,
+                        avg_bps,
+                        peak_bps,
+                        false,
+                        None,
+                    );
+                    on_progress(&progress);
+                }
+            }
+            Err(err) => {
+                if cancel.load(Ordering::SeqCst) {
+                    stop_reason = BandwidthStopReason::Cancelled;
+                    break;
+                }
+                if started.elapsed() >= max_duration {
+                    stop_reason = BandwidthStopReason::MaxDuration;
+                    break;
+                }
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    if bytes_received == 0 {
+                        drop(reader);
+                        return Err(REASON_TIMEOUT.to_string());
+                    }
+                    // Stalled mid-stream: abort cleanly rather than hanging past cap.
+                    drop(reader);
+                    return Err(REASON_TIMEOUT.to_string());
+                }
+                drop(reader);
+                return Err(err.to_string());
+            }
+        }
+    }
+
+    // Drop the HTTP reader immediately to close the TCP connection and stop transfer.
+    drop(reader);
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let avg_bps = calc_bps(bytes_received, elapsed_ms);
+    if window_bytes > 0 {
+        let tail_ms = started.elapsed().as_millis() as u64;
+        let window_ms = Instant::now().duration_since(window_start).as_millis() as u64;
+        let tail_bps = if window_ms >= 20 {
+            calc_bps(window_bytes, window_ms)
+        } else {
+            calc_bps(bytes_received, tail_ms)
+        };
+        current_bps = tail_bps;
+    } else if current_bps == 0 {
+        current_bps = avg_bps;
+    }
+    peak_bps = peak_bps.max(avg_bps).max(current_bps);
+
+    let final_progress = make_progress(
+        bytes_received,
+        elapsed_ms,
+        current_bps,
+        avg_bps,
+        peak_bps,
+        true,
+        Some(stop_reason),
+    );
+    on_progress(&final_progress);
+
+    Ok(BandwidthTestResult {
+        url: config.url.clone(),
+        node: config.node.clone(),
+        bytes_received,
+        elapsed_ms,
+        avg_bps,
+        peak_bps,
+        stop_reason,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4100,5 +4975,380 @@ mod tests {
         assert_eq!((report.dns.status, report.dns.reason), (LeakStatus::Safe, "dns_exit_side"), "{:?}", report.dns);
         let seen = seen.lock().unwrap();
         assert!(seen.iter().any(|line| line.contains("bash.invalid/id")), "should fall back to bash.ws: {seen:?}");
+    }
+
+    // --- multi-slot probe pool & group concurrency -------------------------
+
+    #[test]
+    fn probe_slot_pool_supports_three_slots_single_slot_fallback_and_cancel() {
+        let pool = ProbeSlotPool::new();
+        let slots = vec![
+            ProbeSlot { group: "BILLOW-PROBE".into(), port: 20001 },
+            ProbeSlot { group: "BILLOW-PROBE-2".into(), port: 20002 },
+            ProbeSlot { group: "BILLOW-PROBE-3".into(), port: 20003 },
+        ];
+        let cancel = AtomicBool::new(false);
+        assert!(pool.acquire(&[], &cancel).is_err());
+
+        let l1 = pool.acquire(&slots, &cancel).unwrap();
+        let l2 = pool.acquire(&slots, &cancel).unwrap();
+        let l3 = pool.acquire(&slots, &cancel).unwrap();
+        assert_eq!(l1.slot().group, "BILLOW-PROBE");
+        assert_eq!(l2.slot().group, "BILLOW-PROBE-2");
+        assert_eq!(l3.slot().group, "BILLOW-PROBE-3");
+        assert!(pool.try_acquire(&slots).is_none());
+
+        // Waiting thread unblocks as soon as cancel is set.
+        let wait_cancel = Arc::new(AtomicBool::new(false));
+        let wait_cancel_bg = Arc::clone(&wait_cancel);
+        std::thread::scope(|scope| {
+            let h = scope.spawn(|| pool.acquire(&slots, &wait_cancel));
+            std::thread::sleep(Duration::from_millis(40));
+            wait_cancel_bg.store(true, Ordering::SeqCst);
+            let err = h.join().unwrap().err().unwrap();
+            assert_eq!(err, REASON_CANCELLED);
+        });
+
+        // Dropping one lease frees that exact slot for immediate re-acquire.
+        drop(l2);
+        let reacquired = pool.try_acquire(&slots).expect("slot 2 should be free");
+        assert_eq!(reacquired.slot().group, "BILLOW-PROBE-2");
+        drop(l1);
+        drop(l3);
+        drop(reacquired);
+
+        // Single-slot degradation works cleanly.
+        let single = vec![ProbeSlot { group: "BILLOW-PROBE".into(), port: 20001 }];
+        let s1 = pool.acquire(&single, &cancel).unwrap();
+        assert!(pool.try_acquire(&single).is_none());
+        drop(s1);
+        let s2 = pool.acquire(&single, &cancel).unwrap();
+        assert_eq!(s2.slot().group, "BILLOW-PROBE");
+    }
+
+    fn spawn_controller_server() -> (crate::nodes::ControllerEndpoint, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let seen = Arc::clone(&seen_bg);
+                std::thread::spawn(move || {
+                    let line = read_request_line(&mut stream);
+                    seen.lock().unwrap().push(line);
+                    respond(&mut stream, "204 No Content", "");
+                });
+            }
+        });
+        (
+            crate::nodes::ControllerEndpoint {
+                host: "127.0.0.1".into(),
+                port,
+                secret: "test".into(),
+            },
+            seen,
+        )
+    }
+
+    #[test]
+    fn group_service_probe_runs_concurrently_across_three_slots_without_touching_user_groups() {
+        let (endpoint, controller_seen) = spawn_controller_server();
+        let active_total = Arc::new(AtomicUsize::new(0));
+        let peak_total = Arc::new(AtomicUsize::new(0));
+        let mut slots = Vec::new();
+        for idx in 0..3 {
+            let active = Arc::clone(&active_total);
+            let peak = Arc::clone(&peak_total);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let active = Arc::clone(&active);
+                    let peak = Arc::clone(&peak);
+                    std::thread::spawn(move || {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        let _ = read_request_line(&mut stream);
+                        std::thread::sleep(Duration::from_millis(80));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        respond(&mut stream, "200 OK", "ok:JP");
+                    });
+                }
+            });
+            slots.push(ProbeSlot {
+                group: crate::nodes::probe_group_name(idx),
+                port,
+            });
+        }
+
+        static URLS: &[&str] = &["http://ok.invalid/check"];
+        let services = vec![fake_service("svc1", URLS)];
+        let nodes: Vec<String> = (1..=6).map(|i| format!("Node-{i}")).collect();
+        let pool = ProbeSlotPool::new();
+        let cancel = AtomicBool::new(false);
+        let streamed: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        let results = run_group_service_probe_streaming(
+            &pool,
+            &endpoint,
+            &slots,
+            &nodes,
+            &services,
+            &cancel,
+            ProbeTimeouts::default(),
+            &|node, _| streamed.lock().unwrap().push(node.to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(results.len(), 6);
+        assert_eq!(
+            results.iter().map(|r| r.node.clone()).collect::<Vec<_>>(),
+            nodes
+        );
+        for item in &results {
+            assert!(item.error.is_none(), "{:?}", item.error);
+            assert_eq!(item.results.len(), 1);
+            assert_eq!(item.results[0].verdict, ProbeVerdict::available(Some("JP".into())));
+        }
+        assert_eq!(streamed.lock().unwrap().len(), 6);
+        assert!(
+            peak_total.load(Ordering::SeqCst) >= 2,
+            "3-slot group probe should overlap multiple nodes concurrently"
+        );
+
+        {
+            let puts = controller_seen.lock().unwrap();
+            assert_eq!(puts.len(), 6);
+            assert!(
+                puts.iter().all(|line| line.starts_with("PUT /proxies/BILLOW-PROBE")),
+                "must only ever write BILLOW-PROBE* groups: {puts:?}"
+            );
+        }
+
+        // Single-slot degradation completes all nodes cleanly.
+        let single_results = run_group_service_probe_streaming(
+            &pool,
+            &endpoint,
+            &slots[..1],
+            &nodes[..2],
+            &services,
+            &cancel,
+            ProbeTimeouts::default(),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert_eq!(single_results.len(), 2);
+        assert!(single_results.iter().all(|r| r.error.is_none()));
+
+        // Pre-cancelled run marks nodes cancelled without touching controller.
+        let before_puts = controller_seen.lock().unwrap().len();
+        let cancelled = AtomicBool::new(true);
+        let cancel_results = run_group_service_probe_streaming(
+            &pool,
+            &endpoint,
+            &slots,
+            &nodes[..3],
+            &services,
+            &cancelled,
+            ProbeTimeouts::default(),
+            &|_, _| {},
+        )
+        .unwrap();
+        assert!(cancel_results
+            .iter()
+            .all(|r| r.error.as_deref() == Some(REASON_CANCELLED)));
+        assert_eq!(controller_seen.lock().unwrap().len(), before_puts);
+    }
+
+    // --- bandwidth speed test ----------------------------------------------
+
+    #[test]
+    fn bandwidth_url_validation_accepts_public_https_and_rejects_unsafe_targets() {
+        for source in BANDWIDTH_SOURCES {
+            assert!(
+                validate_bandwidth_url(source.url).is_ok(),
+                "built-in source {} must validate",
+                source.id
+            );
+            assert_eq!(
+                resolve_bandwidth_url(Some(source.id), None).unwrap(),
+                source.url
+            );
+        }
+        assert_eq!(
+            resolve_bandwidth_url(None, None).unwrap(),
+            BANDWIDTH_SOURCES[0].url
+        );
+        assert!(resolve_bandwidth_url(Some("unknown-source"), None).is_err());
+
+        for valid in [
+            "https://speed.cloudflare.com/__down?bytes=1048576",
+            "HTTPS://example.com:8443/path/file.bin",
+            "https://1.1.1.1/test.bin",
+            "https://[2606:4700:4700::1111]/test.bin",
+        ] {
+            assert!(validate_bandwidth_url(valid).is_ok(), "should accept {valid}");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "http://speed.cloudflare.com/file.bin",
+            "ftp://example.com/file.bin",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/file.bin",
+            "https://localhost/file.bin",
+            "https://sub.localhost/file.bin",
+            "https://printer.local/file.bin",
+            "https://127.0.0.1/file.bin",
+            "https://10.0.0.1/file.bin",
+            "https://192.168.1.1/file.bin",
+            "https://198.18.0.1/file.bin",
+            "https://[::1]/file.bin",
+            "https://[fc00::1]/file.bin",
+            "https://intranet/file.bin",
+            "https://example.com:0/file.bin",
+            "https://example.com/has space",
+        ] {
+            assert!(
+                validate_bandwidth_url(invalid).is_err(),
+                "should reject {invalid}"
+            );
+        }
+
+        // Public entrypoint rejects invalid URL before touching proxy.
+        let cfg = BandwidthTestConfig {
+            url: "http://127.0.0.1/secret".into(),
+            ..BandwidthTestConfig::default()
+        };
+        let cancel = AtomicBool::new(false);
+        assert!(run_bandwidth_test("http://127.0.0.1:1", &cfg, &cancel, &mut |_| {}).is_err());
+    }
+
+    /// Spawn a streaming HTTP proxy that sends `chunk_count` chunks of `chunk_size`
+    /// bytes separated by `chunk_delay`.
+    fn spawn_streaming_proxy(
+        status: &'static str,
+        chunk_size: usize,
+        chunk_count: usize,
+        chunk_delay: Duration,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                std::thread::spawn(move || {
+                    let _ = read_request_line(&mut stream);
+                    let total = chunk_size * chunk_count;
+                    let header = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(header.as_bytes()).is_err() {
+                        return;
+                    }
+                    let chunk = vec![b'B'; chunk_size];
+                    for _ in 0..chunk_count {
+                        if !chunk_delay.is_zero() {
+                            std::thread::sleep(chunk_delay);
+                        }
+                        if stream.write_all(&chunk).is_err() {
+                            break;
+                        }
+                        let _ = stream.flush();
+                    }
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn bandwidth_test_enforces_byte_cap_duration_cap_completion_and_cancel() {
+        // 1. Byte cap stops transfer at max_bytes even when server offers more.
+        let proxy_big = spawn_streaming_proxy("200 OK", 16 * 1024, 32, Duration::from_millis(5));
+        let cfg = BandwidthTestConfig {
+            url: "http://speed.invalid/big.bin".into(),
+            max_duration: Duration::from_secs(5),
+            max_bytes: 64 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(20),
+            run_id: Some(11),
+            node: Some("HK-01".into()),
+        };
+        let cancel = AtomicBool::new(false);
+        let mut updates = Vec::new();
+        let res = run_bandwidth_test_inner(&proxy_big, &cfg, &cancel, &mut |p| updates.push(p.clone())).unwrap();
+        assert_eq!(res.stop_reason, BandwidthStopReason::MaxBytes);
+        assert_eq!(res.bytes_received, 64 * 1024);
+        assert!(res.avg_bps > 0);
+        assert!(res.peak_bps >= res.avg_bps);
+        assert_eq!(res.node.as_deref(), Some("HK-01"));
+        assert!(!updates.is_empty());
+        let last = updates.last().unwrap();
+        assert!(last.done);
+        assert_eq!(last.stop_reason, Some(BandwidthStopReason::MaxBytes));
+        assert_eq!(last.run_id, Some(11));
+
+        // 2. Duration cap stops throttled download cleanly.
+        let proxy_slow = spawn_streaming_proxy("200 OK", 4 * 1024, 200, Duration::from_millis(40));
+        let slow_cfg = BandwidthTestConfig {
+            url: "http://speed.invalid/slow.bin".into(),
+            max_duration: Duration::from_millis(220),
+            max_bytes: 2 * 1024 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(50),
+            run_id: None,
+            node: None,
+        };
+        let slow_res = run_bandwidth_test_inner(&proxy_slow, &slow_cfg, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(slow_res.stop_reason, BandwidthStopReason::MaxDuration);
+        assert!(slow_res.bytes_received > 0 && slow_res.bytes_received < slow_cfg.max_bytes);
+
+        // 3. Independent cancel token aborts transfer mid-stream.
+        let proxy_cancel = spawn_streaming_proxy("200 OK", 4 * 1024, 500, Duration::from_millis(30));
+        let cancel_cfg = BandwidthTestConfig {
+            url: "http://speed.invalid/cancel.bin".into(),
+            max_duration: Duration::from_secs(5),
+            max_bytes: 5 * 1024 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(20),
+            run_id: Some(99),
+            node: None,
+        };
+        let bw_flag = begin_bandwidth_test();
+        let trigger = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(90));
+            assert!(cancel_bandwidth_test());
+        });
+        let cancel_res = run_bandwidth_test_inner(&proxy_cancel, &cancel_cfg, &bw_flag, &mut |_| {}).unwrap();
+        trigger.join().unwrap();
+        end_bandwidth_test(&bw_flag);
+        assert!(!cancel_bandwidth_test());
+        assert_eq!(cancel_res.stop_reason, BandwidthStopReason::Cancelled);
+        assert!(cancel_res.bytes_received < cancel_cfg.max_bytes);
+
+        // 4. Small file finishes with Completed before limits.
+        let proxy_small = spawn_streaming_proxy("200 OK", 8 * 1024, 3, Duration::ZERO);
+        let small_cfg = BandwidthTestConfig {
+            url: "http://speed.invalid/small.bin".into(),
+            max_duration: Duration::from_secs(5),
+            max_bytes: 256 * 1024,
+            connect_timeout: Duration::from_secs(2),
+            progress_interval: Duration::from_millis(20),
+            run_id: None,
+            node: None,
+        };
+        let small_res = run_bandwidth_test_inner(&proxy_small, &small_cfg, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(small_res.stop_reason, BandwidthStopReason::Completed);
+        assert_eq!(small_res.bytes_received, 24 * 1024);
+
+        // 5. Non-2xx status reports HTTP error.
+        let proxy_err = spawn_streaming_proxy("404 Not Found", 0, 0, Duration::ZERO);
+        let err = run_bandwidth_test_inner(&proxy_err, &small_cfg, &cancel, &mut |_| {}).unwrap_err();
+        assert_eq!(err, "http_404");
     }
 }

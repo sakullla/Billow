@@ -21,10 +21,13 @@ use crate::traffic_insights::{InsightsView, TrafficInsights};
 
 /// Records older than this many days (including today) are removed.
 pub const RETENTION_DAYS: i64 = 90;
+/// Hourly buckets are kept for the most recent 7 local days (up to 168 buckets).
+pub const HOURLY_RETENTION_DAYS: i64 = 7;
+const MAX_HOURLY_BUCKETS: usize = (HOURLY_RETENTION_DAYS as usize) * 24;
 /// Checkpoint on the existing sample loop, independent of its foreground or background cadence.
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Built-in policies have no profile group or exit server of their own, so their
 /// traffic is shown as one "Direct" row (R43).
 const DIRECT_POLICIES: [&str; 6] = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE"];
@@ -58,12 +61,35 @@ pub struct DatedTrafficEntry {
     pub entry: TrafficEntry,
 }
 
+/// One hourly slot (`0..=23`) for a single local date (R8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HourlyTrafficPoint {
+    pub hour: u8,
+    pub upload: u64,
+    pub download: u64,
+}
+
+/// Full stats view including today's 24 hourly slots (R8).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrafficHistoryView {
+    pub enabled: bool,
+    pub retention_days: i64,
+    pub today: String,
+    pub from: String,
+    pub to: String,
+    pub entries: Vec<DatedTrafficEntry>,
+    pub hourly_today: Vec<HourlyTrafficPoint>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct HistoryFile {
     #[serde(default = "default_version")]
     version: u32,
     #[serde(default)]
     days: BTreeMap<String, Vec<TrafficEntry>>,
+    #[serde(default)]
+    hourly: BTreeMap<String, TrafficTotals>,
 }
 
 #[derive(Serialize)]
@@ -71,6 +97,8 @@ struct HistoryOutput<'a> {
     version: u32,
     #[serde(serialize_with = "serialize_days")]
     days: &'a BTreeMap<String, DayBuckets>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    hourly: &'a BTreeMap<String, TrafficTotals>,
 }
 
 fn serialize_days<S: serde::Serializer>(
@@ -251,6 +279,8 @@ pub struct TrafficHistory {
     sample_revision: u64,
     session: Option<(String, Option<crate::profile::KernelSession>)>,
     days: BTreeMap<String, DayBuckets>,
+    /// Local hourly totals (`YYYY-MM-DD HH`) kept for the most recent 7 days (up to 168 buckets).
+    hourly: BTreeMap<String, TrafficTotals>,
     /// Last upload/download counter per connection id. Never persisted: a new
     /// process cannot see the counters of connections the old one sampled.
     baselines: HashMap<String, Baseline>,
@@ -289,6 +319,7 @@ impl TrafficHistory {
             sample_revision: 0,
             session: None,
             days: BTreeMap::new(),
+            hourly: BTreeMap::new(),
             baselines: HashMap::new(),
             by_chain: None,
             aggregate: None,
@@ -309,7 +340,7 @@ impl TrafficHistory {
             return;
         };
         let file = match serde_json::from_reader::<_, HistoryFile>(BufReader::new(file)) {
-            Ok(file) if file.version == VERSION => file,
+            Ok(file) if file.version == 1 || file.version == VERSION => file,
             Err(error) if error.is_io() => return,
             _ => {
                 // Keep damaged or newer files before a save can overwrite them.
@@ -333,6 +364,14 @@ impl TrafficHistory {
                 );
                 entry.upload = entry.upload.saturating_add(row.upload);
                 entry.download = entry.download.saturating_add(row.download);
+            }
+        }
+        for (key, totals) in file.hourly {
+            if let Some((days, hour)) = parse_hour_key(&key) {
+                let normalized = format_hour_key(&date_from_days(days), hour);
+                let bucket = self.hourly.entry(normalized).or_default();
+                bucket.upload = bucket.upload.saturating_add(totals.upload);
+                bucket.download = bucket.download.saturating_add(totals.download);
             }
         }
         self.dirty = false;
@@ -386,6 +425,7 @@ impl TrafficHistory {
     pub fn release_if_idle(&mut self) {
         if !self.enabled && !self.dirty {
             self.days.clear();
+            self.hourly.clear();
             self.loaded = false;
         }
         if !self.enabled {
@@ -462,13 +502,25 @@ impl TrafficHistory {
         profile: &str,
         sample: &crate::diagnostics::TrafficHistorySample,
     ) {
+        self.record_reserved_sample_at_hour(revision, date, current_local_hour(), profile, sample);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn record_reserved_sample_at_hour(
+        &mut self,
+        revision: u64,
+        date: &str,
+        hour: u8,
+        profile: &str,
+        sample: &crate::diagnostics::TrafficHistorySample,
+    ) {
         if self.is_reserved_sample(revision) {
             if self.by_chain != Some(sample.by_chain) {
                 self.baselines.clear();
                 self.by_chain = Some(sample.by_chain);
             }
-            self.record_sample_with_unattributed(
-                date, profile, &sample.connections, sample.totals, sample.unattributed,
+            self.record_sample_with_unattributed_at_hour(
+                date, hour, profile, &sample.connections, sample.totals, sample.unattributed,
             );
         }
     }
@@ -521,6 +573,11 @@ impl TrafficHistory {
     }
 
     #[cfg(test)]
+    fn record_at_hour(&mut self, date: &str, hour: u8, profile: &str, connections: &[ConnectionTraffic]) -> bool {
+        self.record_sample_with_unattributed_at_hour(date, hour, profile, connections, None, None)
+    }
+
+    #[cfg(test)]
     fn record_sample(
         &mut self,
         date: &str,
@@ -531,6 +588,7 @@ impl TrafficHistory {
         self.record_sample_with_unattributed(date, profile, connections, totals, None)
     }
 
+    #[cfg(test)]
     fn record_sample_with_unattributed(
         &mut self,
         date: &str,
@@ -539,9 +597,29 @@ impl TrafficHistory {
         totals: Option<TrafficTotals>,
         unattributed: Option<TrafficTotals>,
     ) -> bool {
+        self.record_sample_with_unattributed_at_hour(
+            date,
+            current_local_hour(),
+            profile,
+            connections,
+            totals,
+            unattributed,
+        )
+    }
+
+    fn record_sample_with_unattributed_at_hour(
+        &mut self,
+        date: &str,
+        hour: u8,
+        profile: &str,
+        connections: &[ConnectionTraffic],
+        totals: Option<TrafficTotals>,
+        unattributed: Option<TrafficTotals>,
+    ) -> bool {
         if !self.enabled || parse_date(date).is_none() {
             return false;
         }
+        let hour = hour.min(23);
         let by_chain = *self.by_chain.get_or_insert(false);
         // The first successful sample after the switch went on only adopts the
         // open connections (a closer included), so pre-enable bytes add nothing.
@@ -575,9 +653,11 @@ impl TrafficHistory {
         self.sample_mark = !self.sample_mark;
         let mark = self.sample_mark;
         let mut changed = false;
+        let mut hour_upload = 0u64;
+        let mut hour_download = 0u64;
         for connection in connections {
-            // Billow's own per-node checks are not the user's traffic (R1).
-            if connection.chains.iter().any(|name| name == crate::nodes::PROBE_GROUP) {
+            // Billow's own per-node checks (`BILLOW-PROBE*`) are not the user's traffic (R1, R8).
+            if connection.chains.iter().any(|name| crate::nodes::is_probe_group(name)) {
                 continue;
             }
             let Some((group, node, direct)) = attribution(&connection.chains) else {
@@ -627,6 +707,8 @@ impl TrafficHistory {
             let entry = traffic_bucket(day, route_id, route_profile, group, node, direct);
             entry.upload = entry.upload.saturating_add(upload);
             entry.download = entry.download.saturating_add(download);
+            hour_upload = hour_upload.saturating_add(upload);
+            hour_download = hour_download.saturating_add(download);
             if self.insights.enabled() {
                 let meta = connection.meta.as_ref();
                 self.insights.record(
@@ -651,7 +733,15 @@ impl TrafficHistory {
             let entry = traffic_bucket(day, active_id, profile, "", "", false);
             entry.upload = entry.upload.saturating_add(bytes.upload);
             entry.download = entry.download.saturating_add(bytes.download);
+            hour_upload = hour_upload.saturating_add(bytes.upload);
+            hour_download = hour_download.saturating_add(bytes.download);
             changed = true;
+        }
+        if hour_upload > 0 || hour_download > 0 {
+            let hour_key = format_hour_key(date, hour);
+            let bucket = self.hourly.entry(hour_key).or_default();
+            bucket.upload = bucket.upload.saturating_add(hour_upload);
+            bucket.download = bucket.download.saturating_add(hour_download);
         }
         // Only live connection IDs expire. Cumulative chain IDs remain
         // stable until a kernel restart resets the entire baseline.
@@ -677,7 +767,7 @@ impl TrafficHistory {
         }
     }
 
-    /// Delete days outside the retention window.
+    /// Delete days and hourly buckets outside their retention windows.
     pub fn prune(&mut self, today: &str) {
         let Some(today_days) = parse_date(today) else {
             return;
@@ -688,7 +778,20 @@ impl TrafficHistory {
             Some(days) => days >= oldest,
             None => false,
         });
-        if self.days.len() != before {
+        let oldest_hourly = today_days - (HOURLY_RETENTION_DAYS - 1);
+        let before_hourly = self.hourly.len();
+        self.hourly.retain(|key, _| match parse_hour_key(key) {
+            Some((days, _)) => days >= oldest_hourly,
+            None => false,
+        });
+        while self.hourly.len() > MAX_HOURLY_BUCKETS {
+            if let Some(oldest_key) = self.hourly.keys().next().cloned() {
+                self.hourly.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        if self.days.len() != before || self.hourly.len() != before_hourly {
             self.dirty = true;
         }
     }
@@ -698,12 +801,64 @@ impl TrafficHistory {
     pub fn clear(&mut self) {
         self.load_if_needed();
         self.days.clear();
+        self.hourly.clear();
         self.reset_baselines();
         self.seed_since = self.enabled.then(Instant::now);
         self.dirty = true;
         self.last_checkpoint = Instant::now();
         self.save_if_dirty();
         self.release_if_idle();
+    }
+
+    /// Always returns 24 local-hour slots (`0..24`) for `date` (`YYYY-MM-DD`).
+    #[allow(dead_code)]
+    pub fn hourly_for_date(&self, date: &str) -> Vec<HourlyTrafficPoint> {
+        let normalized = parse_date(date).map(date_from_days);
+        (0u8..24)
+            .map(|hour| {
+                let totals = normalized
+                    .as_deref()
+                    .and_then(|d| self.hourly.get(&format_hour_key(d, hour)))
+                    .copied()
+                    .unwrap_or_default();
+                HourlyTrafficPoint {
+                    hour,
+                    upload: totals.upload,
+                    download: totals.download,
+                }
+            })
+            .collect()
+    }
+
+    /// Build a complete [`TrafficHistoryView`] for the requested range, including
+    /// today's 24 hourly buckets (`hourly_today`).
+    #[allow(dead_code)]
+    pub fn view(
+        &mut self,
+        range: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        today: &str,
+    ) -> TrafficHistoryView {
+        let (start, end) = range_bounds(range, from, to, today);
+        self.load_if_needed();
+        self.prune(today);
+        let enabled = self.enabled;
+        let entries = self.entries(&start, &end);
+        let hourly_today = self.hourly_for_date(today);
+        if !enabled {
+            self.save_if_dirty();
+            self.release_if_idle();
+        }
+        TrafficHistoryView {
+            enabled,
+            retention_days: RETENTION_DAYS,
+            today: today.to_string(),
+            from: start,
+            to: end,
+            entries,
+            hourly_today,
+        }
     }
 
     /// Rows inside `[from, to]`, newest date first, larger totals first.
@@ -786,6 +941,7 @@ impl TrafficHistory {
         let file = HistoryOutput {
             version: VERSION,
             days: &self.days,
+            hourly: &self.hourly,
         };
         let temporary = self.path.with_extension("json.tmp");
         let mut writer = BufWriter::new(File::create(&temporary).map_err(|err| err.to_string())?);
@@ -887,17 +1043,45 @@ pub fn parse_date(text: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day))
 }
 
+pub fn parse_hour_key(text: &str) -> Option<(i64, u8)> {
+    let (date, hour) = text.trim().split_once(' ')?;
+    let days = parse_date(date)?;
+    if hour.len() != 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hour: u8 = hour.parse().ok()?;
+    if hour >= 24 {
+        return None;
+    }
+    Some((days, hour))
+}
+
+pub fn format_hour_key(date: &str, hour: u8) -> String {
+    format!("{date} {:02}", hour.min(23))
+}
+
 pub fn date_from_days(days: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The user's local calendar date and hour (`0..=23`) read atomically.
+#[allow(dead_code)]
+pub fn today_and_hour() -> (String, u8) {
+    match local_date_hour_parts() {
+        Some((year, month, day, hour)) => (format!("{year:04}-{month:02}-{day:02}"), hour),
+        None => (date_from_days(utc_days_now()), utc_hour_now()),
+    }
+}
+
 /// The user's local calendar date, which is what a traffic day means.
 pub fn today() -> String {
-    match local_date_parts() {
-        Some((year, month, day)) => format!("{year:04}-{month:02}-{day:02}"),
-        None => date_from_days(utc_days_now()),
-    }
+    today_and_hour().0
+}
+
+/// The user's current local hour (`0..=23`).
+pub fn current_local_hour() -> u8 {
+    today_and_hour().1
 }
 
 fn utc_days_now() -> i64 {
@@ -908,8 +1092,16 @@ fn utc_days_now() -> i64 {
     seconds.div_euclid(86_400)
 }
 
+fn utc_hour_now() -> u8 {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or(0);
+    ((seconds % 86_400) / 3600) as u8
+}
+
 #[cfg(windows)]
-fn local_date_parts() -> Option<(i64, u32, u32)> {
+fn local_date_hour_parts() -> Option<(i64, u32, u32, u8)> {
     // `std` has no local time; one Win32 call is cheaper than a dependency.
     #[repr(C)]
     struct SystemTime {
@@ -931,11 +1123,16 @@ fn local_date_parts() -> Option<(i64, u32, u32)> {
     unsafe { GetLocalTime(value.as_mut_ptr()) };
     // SAFETY: the call above initialized every field.
     let value = unsafe { value.assume_init() };
-    Some((value.year as i64, value.month as u32, value.day as u32))
+    Some((
+        value.year as i64,
+        value.month as u32,
+        value.day as u32,
+        (value.hour as u8).min(23),
+    ))
 }
 
 #[cfg(unix)]
-fn local_date_parts() -> Option<(i64, u32, u32)> {
+fn local_date_hour_parts() -> Option<(i64, u32, u32, u8)> {
     use std::os::raw::{c_char, c_int, c_long};
     // `time_t` follows the pointer width on every platform Billow builds for;
     // matching it avoids handing `localtime_r` a wrong-sized value on 32-bit.
@@ -975,11 +1172,12 @@ fn local_date_parts() -> Option<(i64, u32, u32)> {
         value.tm_year as i64 + 1900,
         (value.tm_mon + 1) as u32,
         value.tm_mday as u32,
+        value.tm_hour.clamp(0, 23) as u8,
     ))
 }
 
 #[cfg(not(any(windows, unix)))]
-fn local_date_parts() -> Option<(i64, u32, u32)> {
+fn local_date_hour_parts() -> Option<(i64, u32, u32, u8)> {
     None
 }
 
@@ -1684,5 +1882,118 @@ mod tests {
             assert_eq!(fs::read_to_string(&preserved[0]).unwrap(), text);
             let _ = fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn v1_history_loads_cleanly_and_upgrades_to_v2_with_hourly_buckets() {
+        let history = temporary_history("v1-compat");
+        let path = history.path().to_path_buf();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let v1_json = r#"{"version":1,"days":{"2026-12-19":[{"profile":"Sub","group":"Proxy","node":"HK","upload":100,"download":250}]}}"#;
+        fs::write(&path, v1_json).unwrap();
+
+        let mut loaded = TrafficHistory::open(path.clone());
+        let view = loaded.view("7d", None, None, "2026-12-20");
+        assert_eq!(view.entries.len(), 1);
+        assert_eq!(view.entries[0].entry.upload, 100);
+        assert_eq!(view.entries[0].entry.download, 250);
+        assert_eq!(view.hourly_today.len(), 24);
+        assert!(view.hourly_today.iter().all(|slot| slot.upload == 0 && slot.download == 0));
+
+        loaded.set_enabled(true);
+        assert!(!loaded.record_at_hour("2026-12-20", 9, "Sub", &[connection("c1", &["HK", "Proxy"], 0, 0)]));
+        assert!(loaded.record_at_hour("2026-12-20", 9, "Sub", &[connection("c1", &["HK", "Proxy"], 40, 80)]));
+        assert!(loaded.record_at_hour("2026-12-20", 14, "Sub", &[connection("c1", &["HK", "Proxy"], 100, 300)]));
+        loaded.save().unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["version"], 2);
+        assert_eq!(json["hourly"]["2026-12-20 09"]["upload"], 40);
+        assert_eq!(json["hourly"]["2026-12-20 09"]["download"], 80);
+        assert_eq!(json["hourly"]["2026-12-20 14"]["upload"], 60);
+        assert_eq!(json["hourly"]["2026-12-20 14"]["download"], 220);
+
+        let mut reopened = TrafficHistory::open(path.clone());
+        assert_eq!(reopened.daily("2026-12-20", "2026-12-20"), vec![("2026-12-20".into(), 100, 300)]);
+        let view = reopened.view("today", None, None, "2026-12-20");
+        assert_eq!(view.hourly_today.len(), 24);
+        assert_eq!(view.hourly_today[9], HourlyTrafficPoint { hour: 9, upload: 40, download: 80 });
+        assert_eq!(view.hourly_today[14], HourlyTrafficPoint { hour: 14, upload: 60, download: 220 });
+        assert_eq!(view.hourly_today[0], HourlyTrafficPoint { hour: 0, upload: 0, download: 0 });
+        let hourly_up: u64 = view.hourly_today.iter().map(|p| p.upload).sum();
+        let hourly_down: u64 = view.hourly_today.iter().map(|p| p.download).sum();
+        assert_eq!((hourly_up, hourly_down), (100, 300));
+        // Disabled view releases in-memory days and hourly maps after reading.
+        assert!(!reopened.loaded && reopened.days.is_empty() && reopened.hourly.is_empty());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn hourly_buckets_retain_at_most_seven_days_and_168_slots() {
+        let mut history = temporary_history("hourly-prune");
+        history.set_enabled(true);
+        let today = "2026-12-20";
+        let today_days = parse_date(today).unwrap();
+        // Seed first so subsequent samples count.
+        history.record_at_hour(today, 0, "A", &[connection("seed", &["X"], 0, 0)]);
+
+        // Populate 9 full days of hourly buckets (216 buckets).
+        for offset in 0..9 {
+            let date = date_from_days(today_days - offset);
+            for hour in 0u8..24 {
+                let id = format!("c-{offset}-{hour}");
+                history.record_at_hour(&date, hour, "A", &[connection(&id, &["X"], 1, 2)]);
+            }
+        }
+        assert_eq!(history.hourly.len(), 216);
+
+        history.prune(today);
+        assert_eq!(history.hourly.len(), MAX_HOURLY_BUCKETS);
+        let oldest_kept = date_from_days(today_days - (HOURLY_RETENTION_DAYS - 1));
+        let pruned_day = date_from_days(today_days - HOURLY_RETENTION_DAYS);
+        assert!(history.hourly.contains_key(&format_hour_key(&oldest_kept, 0)));
+        assert!(history.hourly.contains_key(&format_hour_key(today, 23)));
+        assert!(!history.hourly.contains_key(&format_hour_key(&pruned_day, 23)));
+        // Daily retention (90d) keeps the 9-day daily buckets intact.
+        assert!(history.days.contains_key(&pruned_day));
+
+        // Clear empties hourly buckets too.
+        history.clear();
+        assert!(history.hourly.is_empty());
+        assert!(history.hourly_for_date(today).iter().all(|slot| slot.upload == 0 && slot.download == 0));
+    }
+
+    #[test]
+    fn all_billow_probe_prefix_chains_are_skipped_in_daily_and_hourly_buckets() {
+        let mut history = temporary_history("probe-prefix");
+        history.set_enabled(true);
+        let date = "2026-12-20";
+        assert!(!history.record_at_hour(date, 10, "A", &[connection("seed", &["HK", "Proxy"], 0, 0)]));
+        assert!(!history.record_at_hour(
+            date,
+            10,
+            "A",
+            &[
+                connection("p1", &["HK", "BILLOW-PROBE"], 100, 200),
+                connection("p2", &["JP", "BILLOW-PROBE-2"], 300, 400),
+                connection("p3", &["SG", "BILLOW-PROBE-3"], 500, 600),
+                connection("p4", &["US", "BILLOW-PROBE-custom"], 700, 800),
+            ],
+        ));
+        assert!(history.entries(date, date).is_empty());
+        assert!(history.hourly.is_empty());
+    }
+
+    #[test]
+    fn local_date_hour_helpers_return_valid_date_and_hour() {
+        let (date, hour) = today_and_hour();
+        assert!(parse_date(&date).is_some(), "invalid date {date}");
+        assert!(hour < 24, "invalid hour {hour}");
+        assert_eq!(parse_hour_key("2026-12-20 00"), Some((days_from_civil(2026, 12, 20), 0)));
+        assert_eq!(parse_hour_key("2026-12-20 23"), Some((days_from_civil(2026, 12, 20), 23)));
+        assert_eq!(parse_hour_key("2026-12-20 24"), None);
+        assert_eq!(parse_hour_key("2026-12-20 9"), None);
+        assert_eq!(parse_hour_key("not-a-date 10"), None);
     }
 }
