@@ -3057,8 +3057,24 @@ impl LinuxDesktop {
 pub struct LinuxProxyTools {
     pub kde: bool,
     pub gsettings: bool,
+    pub gnome_schema: bool,
     pub mate_schema: bool,
     pub xfconf: bool,
+}
+
+/// Parses `gsettings list-schemas` output and reports availability of
+/// `org.gnome.system.proxy` and `org.mate.system.proxy`.
+pub fn parse_gsettings_proxy_schemas(list_schemas_output: &str) -> (bool, bool) {
+    let mut has_gnome = false;
+    let mut has_mate = false;
+    for line in list_schemas_output.lines() {
+        match line.trim() {
+            "org.gnome.system.proxy" => has_gnome = true,
+            "org.mate.system.proxy" => has_mate = true,
+            _ => {}
+        }
+    }
+    (has_gnome, has_mate)
 }
 
 /// Resolved Linux system proxy backend choice.
@@ -3132,15 +3148,19 @@ pub fn resolve_linux_backend_with_tools(
             }
         }
         LinuxDesktop::Gnome => {
-            if tools.gsettings {
+            if tools.gsettings && tools.gnome_schema {
                 Ok(LinuxBackendKind::Gnome)
+            } else if tools.gsettings {
+                Err("当前 GNOME 桌面环境缺少 org.gnome.system.proxy schema（gsettings-desktop-schemas），无法设置系统代理".to_string())
             } else {
                 Err("当前 GNOME 桌面环境缺少 gsettings，无法设置系统代理".to_string())
             }
         }
         LinuxDesktop::Cinnamon => {
-            if tools.gsettings {
+            if tools.gsettings && tools.gnome_schema {
                 Ok(LinuxBackendKind::Cinnamon)
+            } else if tools.gsettings {
+                Err("当前 Cinnamon 桌面环境缺少 org.gnome.system.proxy schema（gsettings-desktop-schemas），无法设置系统代理".to_string())
             } else {
                 Err("当前 Cinnamon 桌面环境缺少 gsettings，无法设置系统代理".to_string())
             }
@@ -3148,17 +3168,21 @@ pub fn resolve_linux_backend_with_tools(
         LinuxDesktop::Mate => {
             if tools.gsettings && tools.mate_schema {
                 Ok(LinuxBackendKind::MateGsettings)
-            } else if tools.gsettings {
+            } else if tools.gsettings && tools.gnome_schema {
                 Ok(LinuxBackendKind::MateGnomeFallback)
+            } else if tools.gsettings {
+                Err("当前 MATE 桌面环境缺少 org.mate.system.proxy 与 org.gnome.system.proxy schema，无法设置系统代理".to_string())
             } else {
                 Err("当前 MATE 桌面环境缺少 gsettings，无法设置系统代理".to_string())
             }
         }
         LinuxDesktop::Xfce => {
-            if tools.gsettings {
+            if tools.gsettings && tools.gnome_schema {
                 Ok(LinuxBackendKind::XfceGsettings)
             } else if tools.xfconf {
                 Ok(LinuxBackendKind::XfceXfconf)
+            } else if tools.gsettings {
+                Err("当前 XFCE 桌面环境缺少 org.gnome.system.proxy schema 且未安装 xfconf-query，无法设置系统代理".to_string())
             } else {
                 Err("当前 XFCE 桌面环境缺少 gsettings 或 xfconf-query，无法设置系统代理".to_string())
             }
@@ -3190,6 +3214,7 @@ pub fn resolve_linux_backend_kind(
         LinuxProxyTools {
             kde: has_kde_tools,
             gsettings: has_gsettings,
+            gnome_schema: has_gsettings,
             mate_schema: false,
             xfconf: false,
         },
@@ -3573,10 +3598,99 @@ const XFCONF_PROXY_PROPS: [&str; 9] = [
 ];
 
 #[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxProxyOwnership {
+    /// OS proxy does not point at Billow at all.
+    None,
+    /// All non-empty configured protocols (or active PAC URL) point at Billow.
+    Full,
+    /// At least one protocol still points at Billow, while at least one other
+    /// protocol was externally overwritten to a different non-empty endpoint.
+    Partial,
+}
+
+#[allow(dead_code)]
+struct ProtocolOwnership {
+    http_ours: bool,
+    https_ours: bool,
+    socks_ours: bool,
+    any_other: bool,
+}
+
+#[allow(dead_code)]
+fn inspect_gsettings_manual(
+    driver: &dyn LinuxProxyDriver,
+    schema_prefix: &str,
+    endpoint: &ProxyEndpoint,
+) -> ProtocolOwnership {
+    let port_str = endpoint.port.to_string();
+    let inspect_proto = |proto: &str| -> (bool, bool) {
+        let schema = format!("{schema_prefix}.{proto}");
+        let host = driver
+            .gsettings_get(&schema, "host")
+            .map(|s| unquote_gsettings_string(&s))
+            .unwrap_or_default();
+        let port = driver
+            .gsettings_get(&schema, "port")
+            .map(|s| normalize_gsettings_port(&s))
+            .unwrap_or_default();
+        let is_ours = host == endpoint.host && port == port_str;
+        let is_other = !is_ours && !host.is_empty() && port != "0";
+        (is_ours, is_other)
+    };
+    let (http_ours, http_other) = inspect_proto("http");
+    let (https_ours, https_other) = inspect_proto("https");
+    let (socks_ours, socks_other) = inspect_proto("socks");
+    ProtocolOwnership {
+        http_ours,
+        https_ours,
+        socks_ours,
+        any_other: http_other || https_other || socks_other,
+    }
+}
+
+#[allow(dead_code)]
+fn gsettings_ownership(
+    driver: &dyn LinuxProxyDriver,
+    schema_prefix: &str,
+    endpoint: &ProxyEndpoint,
+) -> LinuxProxyOwnership {
+    let mode = driver
+        .gsettings_get(schema_prefix, "mode")
+        .map(|s| unquote_gsettings_string(&s));
+    if mode.as_deref() == Some("auto") {
+        return if driver
+            .gsettings_get(schema_prefix, "autoconfig-url")
+            .is_some_and(|url| is_billow_pac_url(&unquote_gsettings_string(&url)))
+        {
+            LinuxProxyOwnership::Full
+        } else {
+            LinuxProxyOwnership::None
+        };
+    }
+    if mode.as_deref() != Some("manual") {
+        return LinuxProxyOwnership::None;
+    }
+    let info = inspect_gsettings_manual(driver, schema_prefix, endpoint);
+    let any_ours = info.http_ours || info.https_ours || info.socks_ours;
+    if !any_ours {
+        LinuxProxyOwnership::None
+    } else if info.any_other {
+        LinuxProxyOwnership::Partial
+    } else {
+        LinuxProxyOwnership::Full
+    }
+}
+
+#[allow(dead_code)]
 fn capture_gsettings_snapshot(
     driver: &dyn LinuxProxyDriver,
     schema_prefix: &str,
+    endpoint: &ProxyEndpoint,
 ) -> Option<GsettingsProxySnapshot> {
+    if gsettings_points_at_billow(driver, schema_prefix, endpoint) {
+        return None;
+    }
     let mode = driver.gsettings_get(schema_prefix, "mode");
     let autoconfig_url = driver.gsettings_get(schema_prefix, "autoconfig-url");
     if autoconfig_url
@@ -3646,33 +3760,72 @@ fn gsettings_points_at_billow(
     schema_prefix: &str,
     endpoint: &ProxyEndpoint,
 ) -> bool {
-    let mode = driver
-        .gsettings_get(schema_prefix, "mode")
-        .map(|s| unquote_gsettings_string(&s));
-    if mode.as_deref() == Some("auto") {
-        return driver
-            .gsettings_get(schema_prefix, "autoconfig-url")
-            .is_some_and(|url| is_billow_pac_url(&unquote_gsettings_string(&url)));
-    }
-    if mode.as_deref() != Some("manual") {
-        return false;
-    }
-    let port_str = endpoint.port.to_string();
-    let matches_proto = |proto: &str| {
-        let schema = format!("{schema_prefix}.{proto}");
-        let host = driver
-            .gsettings_get(&schema, "host")
-            .map(|s| unquote_gsettings_string(&s));
-        let port = driver
-            .gsettings_get(&schema, "port")
-            .map(|s| normalize_gsettings_port(&s));
-        host.as_deref() == Some(endpoint.host.as_str()) && port.as_deref() == Some(port_str.as_str())
-    };
-    matches_proto("http") || matches_proto("https") || matches_proto("socks")
+    gsettings_ownership(driver, schema_prefix, endpoint) != LinuxProxyOwnership::None
 }
 
 #[allow(dead_code)]
-fn capture_kde_snapshot(driver: &dyn LinuxProxyDriver) -> Option<KdeProxySnapshot> {
+fn inspect_kde_manual(
+    driver: &dyn LinuxProxyDriver,
+    endpoint: &ProxyEndpoint,
+) -> ProtocolOwnership {
+    let inspect_key = |key: &str| -> (bool, bool) {
+        let raw = driver.kde_read(key);
+        let parsed = raw.as_deref().and_then(parse_kde_proxy_endpoint);
+        let is_ours = parsed.as_ref() == Some(endpoint);
+        let is_other =
+            !is_ours && (parsed.is_some() || raw.as_deref().is_some_and(|v| !v.trim().is_empty()));
+        (is_ours, is_other)
+    };
+    let (http_ours, http_other) = inspect_key("httpProxy");
+    let (https_ours, https_other) = inspect_key("httpsProxy");
+    let (socks_ours, socks_other) = inspect_key("socksProxy");
+    ProtocolOwnership {
+        http_ours,
+        https_ours,
+        socks_ours,
+        any_other: http_other || https_other || socks_other,
+    }
+}
+
+#[allow(dead_code)]
+fn kde_ownership(
+    driver: &dyn LinuxProxyDriver,
+    endpoint: &ProxyEndpoint,
+) -> LinuxProxyOwnership {
+    match driver.kde_read("ProxyType").as_deref().map(str::trim) {
+        Some("1") => {
+            let info = inspect_kde_manual(driver, endpoint);
+            let any_ours = info.http_ours || info.https_ours || info.socks_ours;
+            if !any_ours {
+                LinuxProxyOwnership::None
+            } else if info.any_other {
+                LinuxProxyOwnership::Partial
+            } else {
+                LinuxProxyOwnership::Full
+            }
+        }
+        Some("2") => {
+            if driver
+                .kde_read("Proxy Config Script")
+                .is_some_and(|url| is_billow_pac_url(&url))
+            {
+                LinuxProxyOwnership::Full
+            } else {
+                LinuxProxyOwnership::None
+            }
+        }
+        _ => LinuxProxyOwnership::None,
+    }
+}
+
+#[allow(dead_code)]
+fn capture_kde_snapshot(
+    driver: &dyn LinuxProxyDriver,
+    endpoint: &ProxyEndpoint,
+) -> Option<KdeProxySnapshot> {
+    if kde_points_at_billow(driver, endpoint) {
+        return None;
+    }
     let pac_script = driver.kde_read("Proxy Config Script");
     if pac_script.as_deref().is_some_and(is_billow_pac_url) {
         return None;
@@ -3718,27 +3871,77 @@ fn restore_kde_snapshot(
 
 #[allow(dead_code)]
 fn kde_points_at_billow(driver: &dyn LinuxProxyDriver, endpoint: &ProxyEndpoint) -> bool {
-    match driver.kde_read("ProxyType").as_deref().map(str::trim) {
-        Some("1") => {
-            let check = |key: &str| {
-                driver
-                    .kde_read(key)
-                    .as_deref()
-                    .and_then(parse_kde_proxy_endpoint)
-                    .as_ref()
-                    == Some(endpoint)
-            };
-            check("httpProxy") || check("httpsProxy") || check("socksProxy")
-        }
-        Some("2") => driver
-            .kde_read("Proxy Config Script")
-            .is_some_and(|url| is_billow_pac_url(&url)),
-        _ => false,
+    kde_ownership(driver, endpoint) != LinuxProxyOwnership::None
+}
+
+#[allow(dead_code)]
+fn inspect_xfconf_manual(
+    driver: &dyn LinuxProxyDriver,
+    endpoint: &ProxyEndpoint,
+) -> ProtocolOwnership {
+    let port_str = endpoint.port.to_string();
+    let inspect_proto = |host_key: &str, port_key: &str| -> (bool, bool) {
+        let host = driver
+            .xfconf_get(host_key)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let port = driver
+            .xfconf_get(port_key)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let is_ours = host == endpoint.host && port == port_str;
+        let is_other = !is_ours && !host.is_empty() && port != "0";
+        (is_ours, is_other)
+    };
+    let (http_ours, http_other) = inspect_proto("/proxy/http-host", "/proxy/http-port");
+    let (https_ours, https_other) = inspect_proto("/proxy/https-host", "/proxy/https-port");
+    let (socks_ours, socks_other) = inspect_proto("/proxy/socks-host", "/proxy/socks-port");
+    ProtocolOwnership {
+        http_ours,
+        https_ours,
+        socks_ours,
+        any_other: http_other || https_other || socks_other,
     }
 }
 
 #[allow(dead_code)]
-fn capture_xfconf_snapshot(driver: &dyn LinuxProxyDriver) -> Option<XfconfProxySnapshot> {
+fn xfconf_ownership(
+    driver: &dyn LinuxProxyDriver,
+    endpoint: &ProxyEndpoint,
+) -> LinuxProxyOwnership {
+    let mode = driver.xfconf_get("/proxy/mode");
+    if mode.as_deref().map(str::trim) == Some("auto") {
+        return if driver
+            .xfconf_get("/proxy/autoconfig-url")
+            .is_some_and(|url| is_billow_pac_url(&url))
+        {
+            LinuxProxyOwnership::Full
+        } else {
+            LinuxProxyOwnership::None
+        };
+    }
+    if mode.as_deref().map(str::trim) != Some("manual") {
+        return LinuxProxyOwnership::None;
+    }
+    let info = inspect_xfconf_manual(driver, endpoint);
+    let any_ours = info.http_ours || info.https_ours || info.socks_ours;
+    if !any_ours {
+        LinuxProxyOwnership::None
+    } else if info.any_other {
+        LinuxProxyOwnership::Partial
+    } else {
+        LinuxProxyOwnership::Full
+    }
+}
+
+#[allow(dead_code)]
+fn capture_xfconf_snapshot(
+    driver: &dyn LinuxProxyDriver,
+    endpoint: &ProxyEndpoint,
+) -> Option<XfconfProxySnapshot> {
+    if xfconf_points_at_billow(driver, endpoint) {
+        return None;
+    }
     let autoconfig_url = driver.xfconf_get("/proxy/autoconfig-url");
     if autoconfig_url.as_deref().is_some_and(is_billow_pac_url) {
         return None;
@@ -3795,28 +3998,7 @@ fn restore_xfconf_snapshot(
 
 #[allow(dead_code)]
 fn xfconf_points_at_billow(driver: &dyn LinuxProxyDriver, endpoint: &ProxyEndpoint) -> bool {
-    let mode = driver.xfconf_get("/proxy/mode");
-    if mode.as_deref().map(str::trim) == Some("auto") {
-        return driver
-            .xfconf_get("/proxy/autoconfig-url")
-            .is_some_and(|url| is_billow_pac_url(&url));
-    }
-    if mode.as_deref().map(str::trim) != Some("manual") {
-        return false;
-    }
-    let port_str = endpoint.port.to_string();
-    for (host_key, port_key) in [
-        ("/proxy/http-host", "/proxy/http-port"),
-        ("/proxy/https-host", "/proxy/https-port"),
-        ("/proxy/socks-host", "/proxy/socks-port"),
-    ] {
-        if driver.xfconf_get(host_key).as_deref().map(str::trim) == Some(endpoint.host.as_str())
-            && driver.xfconf_get(port_key).as_deref().map(str::trim) == Some(port_str.as_str())
-        {
-            return true;
-        }
-    }
-    false
+    xfconf_ownership(driver, endpoint) != LinuxProxyOwnership::None
 }
 
 /// Applies Linux system proxy settings using `kind` and `driver`, saving the
@@ -3833,7 +4015,7 @@ pub(crate) fn linux_set_with_driver(
 ) -> Result<(), String> {
     if let Some(schema_prefix) = kind.gsettings_schema_prefix() {
         let captured_now = if snapshot.is_none() {
-            if let Some(snap) = capture_gsettings_snapshot(driver, schema_prefix) {
+            if let Some(snap) = capture_gsettings_snapshot(driver, schema_prefix, endpoint) {
                 *snapshot = Some(LinuxProxySnapshot::Gsettings(snap));
                 true
             } else {
@@ -3850,24 +4032,27 @@ pub(crate) fn linux_set_with_driver(
                 .and_then(|_| driver.gsettings_set(schema_prefix, "mode", "auto"))
         } else {
             let port = endpoint.port.to_string();
-            let mut res = driver.gsettings_set(schema_prefix, "mode", "manual");
-            if res.is_ok() {
-                for proto in ["http", "https", "socks"] {
-                    let schema = format!("{schema_prefix}.{proto}");
-                    let _ = driver.gsettings_set(&schema, "host", &endpoint.host);
-                    let _ = driver.gsettings_set(&schema, "port", &port);
-                }
-                let bypass_items: Vec<String> = settings
-                    .bypass
-                    .iter()
-                    .filter(|item| item.as_str() != "<local>")
-                    .map(|item| format!("'{}'", item.replace('\'', "")))
-                    .collect();
-                let variant = format!("[{}]", bypass_items.join(", "));
-                let _ = driver.gsettings_set(schema_prefix, "ignore-hosts", &variant);
-            }
-            res = res.and(Ok(()));
-            res
+            let http_schema = format!("{schema_prefix}.http");
+            let https_schema = format!("{schema_prefix}.https");
+            let socks_schema = format!("{schema_prefix}.socks");
+            let bypass_items: Vec<String> = settings
+                .bypass
+                .iter()
+                .filter(|item| item.as_str() != "<local>")
+                .map(|item| format!("'{}'", item.replace('\'', "")))
+                .collect();
+            let variant = format!("[{}]", bypass_items.join(", "));
+            driver
+                .gsettings_set(schema_prefix, "mode", "manual")
+                .and_then(|_| driver.gsettings_set(&http_schema, "host", &endpoint.host))
+                .and_then(|_| driver.gsettings_set(&http_schema, "port", &port))
+                .and_then(|_| driver.gsettings_set(&https_schema, "host", &endpoint.host))
+                .and_then(|_| driver.gsettings_set(&https_schema, "port", &port))
+                .map(|_| {
+                    let _ = driver.gsettings_set(&socks_schema, "host", &endpoint.host);
+                    let _ = driver.gsettings_set(&socks_schema, "port", &port);
+                    let _ = driver.gsettings_set(schema_prefix, "ignore-hosts", &variant);
+                })
         };
 
         if result.is_err() && captured_now {
@@ -3881,7 +4066,7 @@ pub(crate) fn linux_set_with_driver(
     match kind {
         LinuxBackendKind::Kde => {
             let captured_now = if snapshot.is_none() {
-                if let Some(snap) = capture_kde_snapshot(driver) {
+                if let Some(snap) = capture_kde_snapshot(driver, endpoint) {
                     *snapshot = Some(LinuxProxySnapshot::Kde(snap));
                     true
                 } else {
@@ -3927,7 +4112,7 @@ pub(crate) fn linux_set_with_driver(
         }
         LinuxBackendKind::XfceXfconf => {
             let captured_now = if snapshot.is_none() {
-                if let Some(snap) = capture_xfconf_snapshot(driver) {
+                if let Some(snap) = capture_xfconf_snapshot(driver, endpoint) {
                     *snapshot = Some(LinuxProxySnapshot::Xfconf(snap));
                     true
                 } else {
@@ -3974,9 +4159,10 @@ pub(crate) fn linux_set_with_driver(
     }
 }
 
-/// Restores the saved pre-enable snapshot when the OS proxy still points at
-/// Billow; falls back to clearing Billow's keys when no snapshot was recorded;
-/// leaves externally-modified proxies untouched.
+/// Restores the saved pre-enable snapshot when all non-empty OS proxy protocols
+/// still point at Billow; clears only Billow's keys when external tools overwrote
+/// other protocols; falls back to resetting Billow's keys when no snapshot was
+/// recorded; leaves unrelated proxies untouched.
 #[allow(dead_code)]
 pub(crate) fn linux_clear_with_driver(
     kind: LinuxBackendKind,
@@ -3985,118 +4171,144 @@ pub(crate) fn linux_clear_with_driver(
     endpoint: &ProxyEndpoint,
 ) -> Result<(), String> {
     if let Some(schema_prefix) = kind.gsettings_schema_prefix() {
-        if !gsettings_points_at_billow(driver, schema_prefix, endpoint) {
-            *snapshot = None;
-            return Ok(());
-        }
-        if let Some(LinuxProxySnapshot::Gsettings(snap)) = snapshot.take() {
-            if snap.schema_prefix == schema_prefix {
-                return restore_gsettings_snapshot(driver, &snap);
+        match gsettings_ownership(driver, schema_prefix, endpoint) {
+            LinuxProxyOwnership::None => {
+                *snapshot = None;
+                return Ok(());
+            }
+            LinuxProxyOwnership::Full => {
+                if let Some(LinuxProxySnapshot::Gsettings(snap)) = snapshot.take() {
+                    if snap.schema_prefix == schema_prefix {
+                        return restore_gsettings_snapshot(driver, &snap);
+                    }
+                }
+                let mode = driver
+                    .gsettings_get(schema_prefix, "mode")
+                    .map(|s| unquote_gsettings_string(&s));
+                if mode.as_deref() == Some("auto") {
+                    let _ = driver.gsettings_set(schema_prefix, "autoconfig-url", "");
+                    driver.gsettings_set(schema_prefix, "mode", "none")?;
+                    return Ok(());
+                }
+                let info = inspect_gsettings_manual(driver, schema_prefix, endpoint);
+                if info.http_ours {
+                    driver.gsettings_set(&format!("{schema_prefix}.http"), "host", "")?;
+                }
+                if info.https_ours {
+                    driver.gsettings_set(&format!("{schema_prefix}.https"), "host", "")?;
+                }
+                if info.socks_ours {
+                    let _ = driver.gsettings_set(&format!("{schema_prefix}.socks"), "host", "");
+                }
+                driver.gsettings_set(schema_prefix, "mode", "none")?;
+                return Ok(());
+            }
+            LinuxProxyOwnership::Partial => {
+                *snapshot = None;
+                let info = inspect_gsettings_manual(driver, schema_prefix, endpoint);
+                if info.http_ours {
+                    driver.gsettings_set(&format!("{schema_prefix}.http"), "host", "")?;
+                }
+                if info.https_ours {
+                    driver.gsettings_set(&format!("{schema_prefix}.https"), "host", "")?;
+                }
+                if info.socks_ours {
+                    let _ = driver.gsettings_set(&format!("{schema_prefix}.socks"), "host", "");
+                }
+                return Ok(());
             }
         }
-        let port = endpoint.port.to_string();
-        let matches_proto = |proto: &str| {
-            let schema = format!("{schema_prefix}.{proto}");
-            let h = driver
-                .gsettings_get(&schema, "host")
-                .map(|s| unquote_gsettings_string(&s));
-            let p = driver
-                .gsettings_get(&schema, "port")
-                .map(|s| normalize_gsettings_port(&s));
-            h.as_deref() == Some(endpoint.host.as_str()) && p.as_deref() == Some(port.as_str())
-        };
-        if matches_proto("http") {
-            driver.gsettings_set(&format!("{schema_prefix}.http"), "host", "")?;
-        }
-        if matches_proto("https") {
-            driver.gsettings_set(&format!("{schema_prefix}.https"), "host", "")?;
-        }
-        if matches_proto("socks") {
-            let _ = driver.gsettings_set(&format!("{schema_prefix}.socks"), "host", "");
-        }
-        let mode = driver
-            .gsettings_get(schema_prefix, "mode")
-            .map(|s| unquote_gsettings_string(&s));
-        if mode.as_deref() == Some("manual") && !matches_proto("http") && !matches_proto("https") {
-            driver.gsettings_set(schema_prefix, "mode", "none")?;
-        } else if mode.as_deref() == Some("auto")
-            && driver
-                .gsettings_get(schema_prefix, "autoconfig-url")
-                .is_some_and(|url| is_billow_pac_url(&unquote_gsettings_string(&url)))
-        {
-            let _ = driver.gsettings_set(schema_prefix, "autoconfig-url", "");
-            driver.gsettings_set(schema_prefix, "mode", "none")?;
-        }
-        return Ok(());
     }
 
     match kind {
         LinuxBackendKind::Kde => {
-            if !kde_points_at_billow(driver, endpoint) {
-                *snapshot = None;
-                return Ok(());
-            }
-            if let Some(LinuxProxySnapshot::Kde(snap)) = snapshot.take() {
-                return restore_kde_snapshot(driver, &snap);
-            }
-            let proxy_type = driver.kde_read("ProxyType");
-            let mut changed = false;
-            if proxy_type.as_deref().map(str::trim) == Some("1") {
-                let http = driver.kde_read("httpProxy");
-                let https = driver.kde_read("httpsProxy");
-                let socks = driver.kde_read("socksProxy");
-                let http_ours = http.as_deref().and_then(parse_kde_proxy_endpoint).as_ref()
-                    == Some(endpoint);
-                let https_ours = https.as_deref().and_then(parse_kde_proxy_endpoint).as_ref()
-                    == Some(endpoint);
-                let socks_ours = socks.as_deref().and_then(parse_kde_proxy_endpoint).as_ref()
-                    == Some(endpoint);
-                if http_ours {
-                    driver.kde_write("httpProxy", "")?;
-                    changed = true;
+            match kde_ownership(driver, endpoint) {
+                LinuxProxyOwnership::None => {
+                    *snapshot = None;
+                    return Ok(());
                 }
-                if https_ours {
-                    driver.kde_write("httpsProxy", "")?;
-                    changed = true;
-                }
-                if socks_ours {
-                    let _ = driver.kde_write("socksProxy", "");
-                    changed = true;
-                }
-                let http_left_other = !http_ours
-                    && http.as_deref().and_then(parse_kde_proxy_endpoint).is_some();
-                let https_left_other = !https_ours
-                    && https.as_deref().and_then(parse_kde_proxy_endpoint).is_some();
-                if changed && !http_left_other && !https_left_other {
+                LinuxProxyOwnership::Full => {
+                    if let Some(LinuxProxySnapshot::Kde(snap)) = snapshot.take() {
+                        return restore_kde_snapshot(driver, &snap);
+                    }
+                    let proxy_type = driver.kde_read("ProxyType");
+                    if proxy_type.as_deref().map(str::trim) == Some("2") {
+                        let _ = driver.kde_write("Proxy Config Script", "");
+                        driver.kde_write("ProxyType", "0")?;
+                        driver.kde_notify();
+                        return Ok(());
+                    }
+                    let info = inspect_kde_manual(driver, endpoint);
+                    if info.http_ours {
+                        driver.kde_write("httpProxy", "")?;
+                    }
+                    if info.https_ours {
+                        driver.kde_write("httpsProxy", "")?;
+                    }
+                    if info.socks_ours {
+                        let _ = driver.kde_write("socksProxy", "");
+                    }
                     driver.kde_write("ProxyType", "0")?;
+                    driver.kde_notify();
+                    Ok(())
                 }
-            } else if proxy_type.as_deref().map(str::trim) == Some("2")
-                && driver
-                    .kde_read("Proxy Config Script")
-                    .is_some_and(|url| is_billow_pac_url(&url))
-            {
-                let _ = driver.kde_write("Proxy Config Script", "");
-                driver.kde_write("ProxyType", "0")?;
-                changed = true;
+                LinuxProxyOwnership::Partial => {
+                    *snapshot = None;
+                    let info = inspect_kde_manual(driver, endpoint);
+                    let mut changed = false;
+                    if info.http_ours {
+                        driver.kde_write("httpProxy", "")?;
+                        changed = true;
+                    }
+                    if info.https_ours {
+                        driver.kde_write("httpsProxy", "")?;
+                        changed = true;
+                    }
+                    if info.socks_ours {
+                        let _ = driver.kde_write("socksProxy", "");
+                        changed = true;
+                    }
+                    if changed {
+                        driver.kde_notify();
+                    }
+                    Ok(())
+                }
             }
-            if changed {
-                driver.kde_notify();
-            }
-            Ok(())
         }
         LinuxBackendKind::XfceXfconf => {
-            if !xfconf_points_at_billow(driver, endpoint) {
-                *snapshot = None;
-                return Ok(());
+            match xfconf_ownership(driver, endpoint) {
+                LinuxProxyOwnership::None => {
+                    *snapshot = None;
+                    Ok(())
+                }
+                LinuxProxyOwnership::Full => {
+                    if let Some(LinuxProxySnapshot::Xfconf(snap)) = snapshot.take() {
+                        return restore_xfconf_snapshot(driver, &snap);
+                    }
+                    for prop in XFCONF_PROXY_PROPS {
+                        let _ = driver.xfconf_reset(prop);
+                    }
+                    let _ = driver.xfconf_set_string("/proxy/mode", "none");
+                    Ok(())
+                }
+                LinuxProxyOwnership::Partial => {
+                    *snapshot = None;
+                    let info = inspect_xfconf_manual(driver, endpoint);
+                    if info.http_ours {
+                        let _ = driver.xfconf_reset("/proxy/http-host");
+                        let _ = driver.xfconf_reset("/proxy/http-port");
+                    }
+                    if info.https_ours {
+                        let _ = driver.xfconf_reset("/proxy/https-host");
+                        let _ = driver.xfconf_reset("/proxy/https-port");
+                    }
+                    if info.socks_ours {
+                        let _ = driver.xfconf_reset("/proxy/socks-host");
+                        let _ = driver.xfconf_reset("/proxy/socks-port");
+                    }
+                    Ok(())
+                }
             }
-            if let Some(LinuxProxySnapshot::Xfconf(snap)) = snapshot.take() {
-                return restore_xfconf_snapshot(driver, &snap);
-            }
-            for prop in XFCONF_PROXY_PROPS {
-                let _ = driver.xfconf_reset(prop);
-            }
-            let _ = driver.xfconf_set_string("/proxy/mode", "none");
-            Ok(())
         }
         _ => unreachable!("handled by gsettings_schema_prefix"),
     }
@@ -4645,7 +4857,7 @@ mod host_proxy {
             LinuxBackendKind, LinuxProxyDriver, LinuxProxySnapshot, LinuxProxyTools,
             ProxyEndpoint, SystemProxySettings, detect_linux_desktop_from, ensure_pac_server,
             find_executable, linux_clear_with_driver, linux_matches_with_driver,
-            linux_set_with_driver, resolve_linux_backend_with_tools,
+            linux_set_with_driver, parse_gsettings_proxy_schemas, resolve_linux_backend_with_tools,
         };
 
         const XFCONF_CHANNEL: &str = "xfce4-session";
@@ -4675,28 +4887,29 @@ mod host_proxy {
             None
         }
 
-        fn gsettings_has_schema(bin: &PathBuf, schema: &str) -> bool {
+        fn probe_gsettings_schemas(bin: &PathBuf) -> (bool, bool) {
             let Ok(output) = Command::new(bin).args(["list-schemas"]).output() else {
-                return false;
+                return (false, false);
             };
             if !output.status.success() {
-                return false;
+                return (false, false);
             }
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .any(|line| line.trim() == schema)
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_gsettings_proxy_schemas(&stdout)
         }
 
         pub(super) fn probe_tools() -> LinuxProxyTools {
             let kde = kde_tools().is_some();
             let gs = find_executable(&["gsettings"]);
-            let mate_schema = gs
+            let (gnome_schema, mate_schema) = gs
                 .as_ref()
-                .is_some_and(|bin| gsettings_has_schema(bin, "org.mate.system.proxy"));
+                .map(probe_gsettings_schemas)
+                .unwrap_or((false, false));
             let xfconf = find_executable(&["xfconf-query"]).is_some();
             LinuxProxyTools {
                 kde,
                 gsettings: gs.is_some(),
+                gnome_schema,
                 mate_schema,
                 xfconf,
             }
@@ -4710,13 +4923,15 @@ mod host_proxy {
             );
             let kde = kde_tools();
             let gs = find_executable(&["gsettings"]);
-            let mate_schema = gs
+            let (gnome_schema, mate_schema) = gs
                 .as_ref()
-                .is_some_and(|bin| gsettings_has_schema(bin, "org.mate.system.proxy"));
+                .map(probe_gsettings_schemas)
+                .unwrap_or((false, false));
             let xfconf = find_executable(&["xfconf-query"]);
             let tools = LinuxProxyTools {
                 kde: kde.is_some(),
                 gsettings: gs.is_some(),
+                gnome_schema,
                 mate_schema,
                 xfconf: xfconf.is_some(),
             };
@@ -6734,9 +6949,21 @@ mod tests {
         let all_tools = LinuxProxyTools {
             kde: true,
             gsettings: true,
+            gnome_schema: true,
             mate_schema: true,
             xfconf: true,
         };
+
+        assert_eq!(
+            parse_gsettings_proxy_schemas(
+                "org.freedesktop.something\norg.gnome.system.proxy\norg.mate.system.proxy\n"
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            parse_gsettings_proxy_schemas("org.freedesktop.something\n"),
+            (false, false)
+        );
 
         // Strict dispatch across every supported DE.
         assert_eq!(
@@ -6753,13 +6980,49 @@ mod tests {
         let gnome_missing =
             resolve_linux_backend_kind(LinuxDesktop::Gnome, true, false).unwrap_err();
         assert!(gnome_missing.contains("GNOME") && gnome_missing.contains("gsettings"));
+        let gnome_no_schema = resolve_linux_backend_with_tools(
+            &LinuxDesktop::Gnome,
+            LinuxProxyTools {
+                gsettings: true,
+                gnome_schema: false,
+                ..LinuxProxyTools::default()
+            },
+        )
+        .unwrap_err();
+        assert!(gnome_no_schema.contains("org.gnome.system.proxy"));
+        assert!(
+            !linux_system_proxy_status_from(
+                &LinuxDesktop::Gnome,
+                LinuxProxyTools {
+                    gsettings: true,
+                    gnome_schema: false,
+                    ..LinuxProxyTools::default()
+                },
+                "127.0.0.1",
+                7890
+            )
+            .supported
+        );
 
         assert_eq!(
             resolve_linux_backend_with_tools(&LinuxDesktop::Cinnamon, all_tools),
             Ok(LinuxBackendKind::Cinnamon)
         );
+        assert!(
+            resolve_linux_backend_with_tools(
+                &LinuxDesktop::Cinnamon,
+                LinuxProxyTools {
+                    gsettings: true,
+                    gnome_schema: false,
+                    ..LinuxProxyTools::default()
+                }
+            )
+            .unwrap_err()
+            .contains("org.gnome.system.proxy")
+        );
 
-        // MATE uses org.mate.system.proxy when present and falls back to org.gnome.system.proxy otherwise.
+        // MATE uses org.mate.system.proxy when present, falls back to org.gnome.system.proxy
+        // when installed, and errors explicitly if neither schema exists.
         assert_eq!(
             resolve_linux_backend_with_tools(&LinuxDesktop::Mate, all_tools),
             Ok(LinuxBackendKind::MateGsettings)
@@ -6782,8 +7045,22 @@ mod tests {
             LinuxBackendKind::MateGnomeFallback.gsettings_schema_prefix(),
             Some("org.gnome.system.proxy")
         );
+        assert!(
+            resolve_linux_backend_with_tools(
+                &LinuxDesktop::Mate,
+                LinuxProxyTools {
+                    gsettings: true,
+                    gnome_schema: false,
+                    mate_schema: false,
+                    ..LinuxProxyTools::default()
+                }
+            )
+            .unwrap_err()
+            .contains("org.mate.system.proxy")
+        );
 
-        // XFCE uses gsettings when available and falls back to xfconf-query otherwise.
+        // XFCE uses gsettings only when org.gnome.system.proxy schema is present;
+        // otherwise it falls back to xfconf-query even when the gsettings binary exists.
         assert_eq!(
             resolve_linux_backend_with_tools(&LinuxDesktop::Xfce, all_tools),
             Ok(LinuxBackendKind::XfceGsettings)
@@ -6792,12 +7069,38 @@ mod tests {
             resolve_linux_backend_with_tools(
                 &LinuxDesktop::Xfce,
                 LinuxProxyTools {
-                    gsettings: false,
+                    gsettings: true,
+                    gnome_schema: false,
                     xfconf: true,
                     ..LinuxProxyTools::default()
                 }
             ),
             Ok(LinuxBackendKind::XfceXfconf)
+        );
+        assert_eq!(
+            resolve_linux_backend_with_tools(
+                &LinuxDesktop::Xfce,
+                LinuxProxyTools {
+                    gsettings: false,
+                    gnome_schema: false,
+                    xfconf: true,
+                    ..LinuxProxyTools::default()
+                }
+            ),
+            Ok(LinuxBackendKind::XfceXfconf)
+        );
+        assert!(
+            resolve_linux_backend_with_tools(
+                &LinuxDesktop::Xfce,
+                LinuxProxyTools {
+                    gsettings: true,
+                    gnome_schema: false,
+                    xfconf: false,
+                    ..LinuxProxyTools::default()
+                }
+            )
+            .unwrap_err()
+            .contains("org.gnome.system.proxy")
         );
         assert!(
             resolve_linux_backend_with_tools(&LinuxDesktop::Xfce, LinuxProxyTools::default())
@@ -6824,6 +7127,7 @@ mod tests {
     #[derive(Default)]
     struct MockLinuxDriver {
         gsettings: Mutex<std::collections::BTreeMap<(String, String), String>>,
+        fail_gsettings_key: Mutex<Option<(String, String)>>,
         kde: Mutex<std::collections::BTreeMap<String, String>>,
         kde_notifies: Mutex<usize>,
         xfconf: Mutex<std::collections::BTreeMap<String, String>>,
@@ -6844,6 +7148,10 @@ mod tests {
                 .get(&(schema.to_string(), key.to_string()))
                 .cloned()
         }
+
+        fn fail_gs_once(&self, schema: &str, key: &str) {
+            *self.fail_gsettings_key.lock().unwrap() = Some((schema.to_string(), key.to_string()));
+        }
     }
 
     impl LinuxProxyDriver for MockLinuxDriver {
@@ -6852,6 +7160,21 @@ mod tests {
         }
 
         fn gsettings_set(&self, schema: &str, key: &str, value: &str) -> Result<(), String> {
+            let should_fail = {
+                let mut guard = self.fail_gsettings_key.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|(s, k)| s == schema && k == key)
+                {
+                    *guard = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                return Err(format!("locked key {schema}.{key}"));
+            }
             let formatted = if key == "port" || key == "ignore-hosts" {
                 value.to_string()
             } else {
@@ -7041,6 +7364,236 @@ mod tests {
             Some("http://10.9.9.9:3128")
         );
         assert!(kde_snap.is_none());
+    }
+
+    #[test]
+    fn linux_proxy_stale_manual_endpoint_on_restart_is_not_captured_and_clears_to_none() {
+        let ep = ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+        };
+        let settings = SystemProxySettings::default();
+
+        // 1) gsettings (GNOME/MATE): stale Billow manual proxy survives crash -> new process
+        //    starts with snap = None, re-enables, then disables -> must reset to mode = 'none'.
+        let gs = MockLinuxDriver::default();
+        let mut old_snap = None;
+        linux_set_with_driver(LinuxBackendKind::Gnome, &gs, &mut old_snap, &ep, &settings, None)
+            .unwrap();
+        // Simulate process crash/restart: in-memory snapshot lost.
+        let mut restarted_snap = None;
+        linux_set_with_driver(
+            LinuxBackendKind::Gnome,
+            &gs,
+            &mut restarted_snap,
+            &ep,
+            &settings,
+            None,
+        )
+        .unwrap();
+        assert!(
+            restarted_snap.is_none(),
+            "stale Billow manual proxy must not be captured as original snapshot"
+        );
+        linux_clear_with_driver(LinuxBackendKind::Gnome, &gs, &mut restarted_snap, &ep).unwrap();
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy", "mode").as_deref(),
+            Some("'none'")
+        );
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy.http", "host").as_deref(),
+            Some("''")
+        );
+
+        // 2) KDE: stale Billow manual proxy after restart clears cleanly to ProxyType = 0.
+        let kde = MockLinuxDriver::default();
+        let mut old_kde_snap = None;
+        linux_set_with_driver(LinuxBackendKind::Kde, &kde, &mut old_kde_snap, &ep, &settings, None)
+            .unwrap();
+        let mut restarted_kde_snap = None;
+        linux_set_with_driver(
+            LinuxBackendKind::Kde,
+            &kde,
+            &mut restarted_kde_snap,
+            &ep,
+            &settings,
+            None,
+        )
+        .unwrap();
+        assert!(restarted_kde_snap.is_none());
+        linux_clear_with_driver(LinuxBackendKind::Kde, &kde, &mut restarted_kde_snap, &ep).unwrap();
+        assert_eq!(kde.kde_read("ProxyType").as_deref(), Some("0"));
+        assert_eq!(kde.kde_read("httpProxy").as_deref(), Some(""));
+        assert_eq!(kde.kde_read("httpsProxy").as_deref(), Some(""));
+
+        // 3) XFCE xfconf: stale Billow manual proxy after restart clears cleanly to mode = none.
+        let xfce = MockLinuxDriver::default();
+        let mut old_xfce_snap = None;
+        linux_set_with_driver(
+            LinuxBackendKind::XfceXfconf,
+            &xfce,
+            &mut old_xfce_snap,
+            &ep,
+            &settings,
+            None,
+        )
+        .unwrap();
+        let mut restarted_xfce_snap = None;
+        linux_set_with_driver(
+            LinuxBackendKind::XfceXfconf,
+            &xfce,
+            &mut restarted_xfce_snap,
+            &ep,
+            &settings,
+            None,
+        )
+        .unwrap();
+        assert!(restarted_xfce_snap.is_none());
+        linux_clear_with_driver(
+            LinuxBackendKind::XfceXfconf,
+            &xfce,
+            &mut restarted_xfce_snap,
+            &ep,
+        )
+        .unwrap();
+        assert_eq!(xfce.xfconf_get("/proxy/mode").as_deref(), Some("none"));
+        assert!(xfce.xfconf_get("/proxy/http-host").is_none());
+    }
+
+    #[test]
+    fn linux_proxy_partial_external_overwrite_preserves_external_http_proxy_and_mode() {
+        let ep = ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+        };
+        let settings = SystemProxySettings::default();
+
+        // 1) gsettings: Billow enabled (with a pre-existing 'none' snapshot), then external tool
+        //    overwrites http & https while leaving socks pointing at Billow.
+        let gs = MockLinuxDriver::default();
+        gs.set_gs("org.gnome.system.proxy", "mode", "'none'");
+        let mut gs_snap = None;
+        linux_set_with_driver(LinuxBackendKind::Gnome, &gs, &mut gs_snap, &ep, &settings, None)
+            .unwrap();
+        assert!(gs_snap.is_some());
+        gs.set_gs("org.gnome.system.proxy.http", "host", "'10.9.9.9'");
+        gs.set_gs("org.gnome.system.proxy.http", "port", "3128");
+        gs.set_gs("org.gnome.system.proxy.https", "host", "'10.9.9.9'");
+        gs.set_gs("org.gnome.system.proxy.https", "port", "3128");
+
+        linux_clear_with_driver(LinuxBackendKind::Gnome, &gs, &mut gs_snap, &ep).unwrap();
+        assert!(gs_snap.is_none());
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy", "mode").as_deref(),
+            Some("'manual'"),
+            "external manual proxy mode must not be reset to none"
+        );
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy.http", "host").as_deref(),
+            Some("'10.9.9.9'")
+        );
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy.http", "port").as_deref(),
+            Some("3128")
+        );
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy.https", "host").as_deref(),
+            Some("'10.9.9.9'")
+        );
+        assert_eq!(
+            gs.get_gs("org.gnome.system.proxy.socks", "host").as_deref(),
+            Some("''"),
+            "Billow's own leftover socks key should still be cleared"
+        );
+
+        // 2) KDE: external tool overwrites httpProxy & httpsProxy while socksProxy remains Billow.
+        let kde = MockLinuxDriver::default();
+        kde.kde_write("ProxyType", "0").unwrap();
+        let mut kde_snap = None;
+        linux_set_with_driver(LinuxBackendKind::Kde, &kde, &mut kde_snap, &ep, &settings, None)
+            .unwrap();
+        assert!(kde_snap.is_some());
+        kde.kde_write("httpProxy", "http://10.9.9.9:3128").unwrap();
+        kde.kde_write("httpsProxy", "http://10.9.9.9:3128").unwrap();
+
+        linux_clear_with_driver(LinuxBackendKind::Kde, &kde, &mut kde_snap, &ep).unwrap();
+        assert!(kde_snap.is_none());
+        assert_eq!(kde.kde_read("ProxyType").as_deref(), Some("1"));
+        assert_eq!(
+            kde.kde_read("httpProxy").as_deref(),
+            Some("http://10.9.9.9:3128")
+        );
+        assert_eq!(
+            kde.kde_read("httpsProxy").as_deref(),
+            Some("http://10.9.9.9:3128")
+        );
+        assert_eq!(kde.kde_read("socksProxy").as_deref(), Some(""));
+
+        // 3) XFCE xfconf: external tool overwrites http & https while socks remains Billow.
+        let xfce = MockLinuxDriver::default();
+        let mut xfce_snap = None;
+        linux_set_with_driver(
+            LinuxBackendKind::XfceXfconf,
+            &xfce,
+            &mut xfce_snap,
+            &ep,
+            &settings,
+            None,
+        )
+        .unwrap();
+        assert!(xfce_snap.is_some());
+        xfce.xfconf_set_string("/proxy/http-host", "10.9.9.9").unwrap();
+        xfce.xfconf_set_int("/proxy/http-port", "3128").unwrap();
+        xfce.xfconf_set_string("/proxy/https-host", "10.9.9.9").unwrap();
+        xfce.xfconf_set_int("/proxy/https-port", "3128").unwrap();
+
+        linux_clear_with_driver(LinuxBackendKind::XfceXfconf, &xfce, &mut xfce_snap, &ep).unwrap();
+        assert!(xfce_snap.is_none());
+        assert_eq!(xfce.xfconf_get("/proxy/mode").as_deref(), Some("manual"));
+        assert_eq!(xfce.xfconf_get("/proxy/http-host").as_deref(), Some("10.9.9.9"));
+        assert_eq!(xfce.xfconf_get("/proxy/http-port").as_deref(), Some("3128"));
+        assert_eq!(xfce.xfconf_get("/proxy/https-host").as_deref(), Some("10.9.9.9"));
+        assert!(xfce.xfconf_get("/proxy/socks-host").is_none());
+        assert!(xfce.xfconf_get("/proxy/socks-port").is_none());
+    }
+
+    #[test]
+    fn linux_gsettings_manual_write_failure_propagates_error_and_rolls_back_snapshot() {
+        let ep = ProxyEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 7890,
+        };
+        let settings = SystemProxySettings::default();
+        let driver = MockLinuxDriver::default();
+        driver.set_gs("org.gnome.system.proxy", "mode", "'none'");
+        driver.set_gs("org.gnome.system.proxy.http", "host", "'10.0.0.2'");
+        driver.set_gs("org.gnome.system.proxy.http", "port", "8080");
+        driver.fail_gs_once("org.gnome.system.proxy.https", "port");
+
+        let mut snap = None;
+        let err = linux_set_with_driver(
+            LinuxBackendKind::Gnome,
+            &driver,
+            &mut snap,
+            &ep,
+            &settings,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("org.gnome.system.proxy.https.port"));
+        assert!(snap.is_none(), "rolled-back snapshot should be cleared");
+        assert_eq!(
+            driver.get_gs("org.gnome.system.proxy", "mode").as_deref(),
+            Some("'none'")
+        );
+        assert_eq!(
+            driver.get_gs("org.gnome.system.proxy.http", "host").as_deref(),
+            Some("'10.0.0.2'")
+        );
+        assert_eq!(
+            driver.get_gs("org.gnome.system.proxy.http", "port").as_deref(),
+            Some("8080")
+        );
     }
 
     struct FailingProxy(String);

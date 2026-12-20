@@ -1372,13 +1372,18 @@ pub fn apply_selected_categories(
                     .max(max_profile_numeric_id(&merged.profiles.profiles) + 1);
 
                 for inc in &aligned_incoming.profiles.profiles {
-                    // Skip exact semantic duplicate already present locally under the same name.
-                    if merged
+                    // Skip exact semantic duplicate already present locally under the same name,
+                    // while remapping inc.id -> existing.id so incoming profile-scoped visual
+                    // rules still bind to the deduplicated local profile.
+                    if let Some(existing) = merged
                         .profiles
                         .profiles
                         .iter()
-                        .any(|loc| profile_semantically_equal(loc, inc))
+                        .find(|loc| profile_semantically_equal(loc, inc))
                     {
+                        if existing.id != inc.id {
+                            remapped_profile_ids.insert(inc.id.clone(), existing.id.clone());
+                        }
                         continue;
                     }
                     let mut entry = inc.clone();
@@ -3087,5 +3092,93 @@ mod tests {
         assert_eq!(detail.override_count, 1);
         assert_eq!(detail.visual_rule_count, 1);
         assert_eq!(detail.custom_node_count, 0);
+    }
+
+    #[test]
+    fn keep_copy_remaps_visual_rules_for_cross_id_deduplicated_profiles() {
+        let mut local = sample_file();
+        local.profiles.profiles[0].id = "p1".into();
+        local.profiles.profiles[0].name = "Work VPN".into();
+        local.profiles.profiles[0].content = "mixed-port: 7890\n# work\n".into();
+        let mut shared_local = local.profiles.profiles[0].clone();
+        shared_local.id = "p2".into();
+        shared_local.name = "Shared Sub".into();
+        shared_local.source = "https://example.com/shared.yaml".into();
+        shared_local.content = "mixed-port: 7890\n# shared\n".into();
+        local.profiles.profiles.push(shared_local.clone());
+        local.profiles.active_id = None;
+        local.profiles.next_id = 3;
+
+        let mut remote = sample_file();
+        remote.profiles.profiles.clear();
+        // Remote stores the exact same semantic profile "Shared Sub" under id "p1".
+        let mut shared_remote = shared_local.clone();
+        shared_remote.id = "p1".into();
+        remote.profiles.profiles.push(shared_remote);
+        // Also add a second distinct remote profile whose id "p2" collides with local "p2".
+        let mut travel_remote = shared_local;
+        travel_remote.id = "p2".into();
+        travel_remote.name = "Travel Sub".into();
+        travel_remote.source = "https://example.com/travel.yaml".into();
+        travel_remote.content = "mixed-port: 7890\n# travel\n".into();
+        remote.profiles.profiles.push(travel_remote);
+        remote.profiles.active_id = Some("p1".into());
+        remote.profiles.next_id = 3;
+
+        remote.profiles.visual_rules.rules = vec![
+            crate::visual_rules::VisualRule {
+                id: "vr_shared".into(),
+                scope: crate::visual_rules::VisualRuleScope::Profile {
+                    profile_id: "p1".into(),
+                },
+                rule_type: crate::visual_rules::VisualRuleType::Domain,
+                value: "shared.example".into(),
+                policy: "DIRECT".into(),
+                ..Default::default()
+            },
+            crate::visual_rules::VisualRule {
+                id: "vr_travel".into(),
+                scope: crate::visual_rules::VisualRuleScope::Profile {
+                    profile_id: "p2".into(),
+                },
+                rule_type: crate::visual_rules::VisualRuleType::Domain,
+                value: "travel.example".into(),
+                policy: "PROXY".into(),
+                ..Default::default()
+            },
+        ];
+
+        let merged = apply_selected_categories(
+            &local,
+            &remote,
+            &[BackupCategory::Profiles, BackupCategory::VisualRules],
+            ProfileNameConflictPolicy::KeepCopy,
+        );
+
+        // Profiles: local p1 (Work VPN), local p2 (Shared Sub, deduplicated), new p3 (Travel Sub).
+        assert_eq!(merged.profiles.profiles.len(), 3);
+        assert_eq!(merged.profiles.profiles[0].id, "p1");
+        assert_eq!(merged.profiles.profiles[0].name, "Work VPN");
+        assert_eq!(merged.profiles.profiles[1].id, "p2");
+        assert_eq!(merged.profiles.profiles[1].name, "Shared Sub");
+        assert_eq!(merged.profiles.profiles[2].id, "p3");
+        assert_eq!(merged.profiles.profiles[2].name, "Travel Sub");
+        // Remote active_id ("p1") remaps cleanly to deduplicated local "p2".
+        assert_eq!(merged.profiles.active_id.as_deref(), Some("p2"));
+
+        // Remote rule bound to "p1" (Shared Sub) must remap to "p2", NOT bind to local "p1" (Work VPN).
+        // Remote rule bound to "p2" (Travel Sub) must remap to "p3" without double-remapping.
+        assert_eq!(
+            merged.profiles.visual_rules.rules[0].scope,
+            crate::visual_rules::VisualRuleScope::Profile {
+                profile_id: "p2".into()
+            }
+        );
+        assert_eq!(
+            merged.profiles.visual_rules.rules[1].scope,
+            crate::visual_rules::VisualRuleScope::Profile {
+                profile_id: "p3".into()
+            }
+        );
     }
 }
