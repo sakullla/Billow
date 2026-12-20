@@ -1,6 +1,9 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use flate2::{Compression, write::GzEncoder};
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -39,17 +42,28 @@ fn main() {
     }
 
     let mut code = String::new();
-    code.push_str("pub fn embedded_asset(path: &str) -> Option<&'static [u8]> {\n");
+    code.push_str("pub fn embedded_asset(path: &str) -> Option<(&'static [u8], bool)> {\n");
     code.push_str("    match path {\n");
-    for (web_path, abs_path) in &files {
-        let canonical = abs_path
-            .canonicalize()
-            .unwrap_or_else(|_| abs_path.clone());
-        let abs_str = canonical.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        let web_str = web_path.replace('\\', "\\\\").replace('"', "\\\"");
-        println!("cargo:rerun-if-changed={}", canonical.display());
+    for (index, (web_path, abs_path)) in files.iter().enumerate() {
+        println!("cargo:rerun-if-changed={}", abs_path.display());
+        // Store only one representation. Browsers can consume the compressed
+        // bytes straight from the executable, with no per-request compression.
+        let gzip = matches!(
+            abs_path.extension().and_then(|s| s.to_str()),
+            Some("js" | "css" | "svg" | "json")
+        ) && abs_path.metadata().unwrap().len() >= 1024;
+        let embedded = if gzip {
+            let path = out_dir.join(format!("asset-{index}.gz"));
+            let mut encoder =
+                GzEncoder::new(fs::File::create(&path).unwrap(), Compression::default());
+            encoder.write_all(&fs::read(abs_path).unwrap()).unwrap();
+            encoder.finish().unwrap();
+            path
+        } else {
+            abs_path.clone()
+        };
         code.push_str(&format!(
-            "        \"{web_str}\" => Some(include_bytes!(\"{abs_str}\")),\n"
+            "        {web_path:?} => Some((include_bytes!({embedded:?}), {gzip})),\n"
         ));
     }
     code.push_str("        _ => None,\n");

@@ -37,8 +37,11 @@
   flex: none;
   overflow: hidden;
   border-radius: 9px;
-  background: var(--surface-2);
-  color: var(--text-2);
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+}
+.group-row-icon .group-icon {
+  background: transparent;
 }
 .group-icon > * {
   grid-area: 1 / 1;
@@ -671,6 +674,14 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(308px, 1fr));
   gap: 12px;
+}
+.custom-node-grid.windowed .custom-node-card {
+  height: 128px;
+  justify-content: space-between;
+}
+.custom-preview-list.windowed .custom-preview-item {
+  flex: none;
+  height: 42px;
 }
 .custom-node-grid.overlay-paused {
   opacity: 0.62;

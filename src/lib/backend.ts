@@ -701,6 +701,7 @@ export async function probeWebServer(timeoutMs = 2500): Promise<WebServerStatus 
   try {
     const res = await fetch('/api/auth/status', {
       method: 'GET',
+      cache: 'no-store',
       credentials: 'same-origin',
       signal: controller?.signal,
     })
@@ -708,11 +709,13 @@ export async function probeWebServer(timeoutMs = 2500): Promise<WebServerStatus 
     const body = await parseResponseBody(res)
     if (!body || typeof body !== 'object') return null
     const record = body as Record<string, unknown>
-    if (record.mode !== 'server') return null
+    if (record.mode !== 'server'
+      || typeof record.auth_required !== 'boolean'
+      || typeof record.authenticated !== 'boolean') return null
     return {
       mode: 'server',
-      auth_required: Boolean(record.auth_required),
-      authenticated: Boolean(record.authenticated),
+      auth_required: record.auth_required,
+      authenticated: record.authenticated,
       version: typeof record.version === 'string' ? record.version : '',
       edition: typeof record.edition === 'string' ? record.edition : '',
       ...(typeof record.listen === 'string' ? { listen: record.listen } : {}),
@@ -737,8 +740,8 @@ export async function loginWebServer(secret: string): Promise<void> {
   if (!res.ok) {
     throw new WebAuthError(extractErrorMessage(body, res.status), res.status)
   }
-  if (body && typeof body === 'object' && (body as Record<string, unknown>).authenticated === false) {
-    throw new WebAuthError(extractErrorMessage(body, 401), 401)
+  if (!body || typeof body !== 'object' || (body as Record<string, unknown>).authenticated !== true) {
+    throw new WebAuthError('登录失败，请稍后重试', 502)
   }
 }
 

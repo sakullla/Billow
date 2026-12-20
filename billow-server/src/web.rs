@@ -1,7 +1,8 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderValue, Response, StatusCode, header};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
@@ -15,31 +16,63 @@ const FALLBACK_HTML: &[u8] = br#"<!doctype html>
 </body>
 </html>"#;
 
-pub fn serve_web_asset(web_dir: Option<&Path>, raw_path: &str) -> Response<Body> {
+pub fn serve_web_asset(
+    web_dir: Option<&Path>,
+    raw_path: &str,
+    accept_gzip: bool,
+) -> Response<Body> {
     let clean = sanitize_web_path(raw_path);
-    let candidate = if clean.is_empty() { "index.html" } else { &clean };
+    let candidate = if clean.is_empty() {
+        "index.html"
+    } else {
+        &clean
+    };
 
     if let Some(dir) = web_dir {
         if let Some((bytes, resolved_name)) = read_external_asset(dir, candidate) {
-            return asset_response(bytes, &resolved_name);
+            return asset_response(bytes.into(), &resolved_name);
         }
         if !candidate.contains('.') {
             if let Some((bytes, resolved_name)) = read_external_asset(dir, "index.html") {
-                return asset_response(bytes, &resolved_name);
+                return asset_response(bytes.into(), &resolved_name);
             }
         }
     }
 
-    if let Some(bytes) = embedded_asset(candidate) {
-        return asset_response(bytes.to_vec(), candidate);
+    if let Some((bytes, compressed)) = embedded_asset(candidate) {
+        if !compressed {
+            return asset_response(Bytes::from_static(bytes), candidate);
+        }
+        let mut response = if accept_gzip {
+            let mut response = asset_response(Bytes::from_static(bytes), candidate);
+            response
+                .headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            response
+        } else {
+            let mut decoded = Vec::new();
+            if flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut decoded)
+                .is_err()
+            {
+                return Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            asset_response(decoded.into(), candidate)
+        };
+        response
+            .headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        return response;
     }
 
-    // SPA fallback for client-side routes (only when path has no file extension).
-    if !candidate.contains('.') {
-        if let Some(bytes) = embedded_asset("index.html") {
-            return asset_response(bytes.to_vec(), "index.html");
-        }
-        return asset_response(FALLBACK_HTML.to_vec(), "index.html");
+    if candidate == "index.html" || !candidate.contains('.') {
+        let html = embedded_asset("index.html")
+            .map(|(bytes, _)| bytes)
+            .unwrap_or(FALLBACK_HTML);
+        return asset_response(Bytes::from_static(html), "index.html");
     }
 
     Response::builder()
@@ -61,15 +94,28 @@ fn sanitize_web_path(raw: &str) -> String {
 }
 
 fn read_external_asset(dir: &Path, rel: &str) -> Option<(Vec<u8>, String)> {
-    let target: PathBuf = dir.join(rel);
-    if !target.is_file() {
+    let root = dir.canonicalize().ok()?;
+    let target: PathBuf = root.join(rel).canonicalize().ok()?;
+    if !target.starts_with(&root) || !target.is_file() {
         return None;
     }
     let bytes = fs::read(&target).ok()?;
     Some((bytes, rel.to_string()))
 }
 
-fn asset_response(bytes: Vec<u8>, name: &str) -> Response<Body> {
+fn asset_response(mut bytes: Bytes, name: &str) -> Response<Body> {
+    // A failed API probe on a served panel must never silently open demo data.
+    if name == "index.html" {
+        if let Ok(html) = std::str::from_utf8(&bytes) {
+            bytes = html
+                .replacen(
+                    "<head>",
+                    r#"<head><meta name="billow-server" content="1">"#,
+                    1,
+                )
+                .into();
+        }
+    }
     let mime = mime_guess::from_path(name)
         .first_or_octet_stream()
         .essence_str()

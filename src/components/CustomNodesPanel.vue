@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useWindowedRows } from '../lib/ui/windowedRows'
 import { delayTone } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
@@ -22,6 +23,7 @@ const emit = defineEmits<{
 const store = useStore()
 const customNodes = computed(() => store.customNodes.value)
 const nodes = computed(() => customNodes.value.nodes)
+const nodesById = computed(() => new Map(nodes.value.map((node) => [node.id, node])))
 const enabledCount = computed(() => store.enabledCustomNodes.value.length)
 const disabledCount = computed(() => nodes.value.length - enabledCount.value)
 const chainedCount = computed(() => nodes.value.filter((n) => n.enabled && n.dialer.kind !== 'direct').length)
@@ -139,7 +141,7 @@ function nodeDelay(nodeId: string): CustomNodeDelayResult | null {
 
 function isTestingNode(nodeId: string): boolean {
   if (store.busy[`customNodes:test:${nodeId}`]) return true
-  return Boolean(store.busy['customNodes:testAll'] && nodes.value.find((item) => item.id === nodeId)?.enabled)
+  return Boolean(store.busy['customNodes:testAll'] && nodesById.value.get(nodeId)?.enabled)
 }
 
 function nodeDelayTone(result: CustomNodeDelayResult | null): string {
@@ -395,11 +397,20 @@ async function confirmBatchDelete() {
   }
 }
 
+const rulesByNode = computed(() => {
+  const byId = new Map<string, string[]>()
+  if (!customNodes.value.rules_enabled) return byId
+  for (const rule of customNodes.value.rules) {
+    if (!rule.enabled || rule.target.kind !== 'custom_node') continue
+    const labels = byId.get(rule.target.id) ?? []
+    labels.push(describeRule(rule))
+    byId.set(rule.target.id, labels)
+  }
+  return byId
+})
+
 function rulesForNode(nodeId: string): string[] {
-  if (!customNodes.value.rules_enabled) return []
-  return customNodes.value.rules
-    .filter((rule) => rule.enabled && rule.target.kind === 'custom_node' && rule.target.id === nodeId)
-    .map(describeRule)
+  return rulesByNode.value.get(nodeId) ?? []
 }
 
 function delaySortRank(nodeId: string): [number, number] {
@@ -430,6 +441,11 @@ const filteredNodes = computed(() => {
     const [rankB, msB] = delaySortRank(b.id)
     return rankA - rankB || msA - msB
   })
+})
+
+const nodeGrid = ref<HTMLElement | null>(null)
+const { rows: nodeRows, before, after, enabled: windowed, onTab } = useWindowedRows(filteredNodes, nodeGrid, {
+  height: 128, gap: 12, grid: true, parent: '.main, .modal-body',
 })
 
 function extractEndpoint(rawYaml: string): string | null {
@@ -513,7 +529,7 @@ function dialerMeta(dialer: DialerTarget): {
       icon: 'locate',
     }
   }
-  const target = nodes.value.find((item) => item.id === dialer.id)
+  const target = nodesById.value.get(dialer.id)
   if (!target) {
     const label = tr('经自建节点「{0}」中转（已删除）', { 0: dialer.id })
     return { kind: 'warn', hopLabel: tr('前置已删除'), fullLabel: label, icon: 'alert' }
@@ -816,11 +832,15 @@ async function confirmDelete() {
     <!-- Clean Node Cards -->
     <ul
       v-if="filteredNodes.length > 0"
+      ref="nodeGrid"
       class="custom-node-grid"
-      :class="{ 'overlay-paused': overlayPaused }"
+      :class="{ 'overlay-paused': overlayPaused, windowed }"
+      @keydown.tab="onTab"
     >
+      <li v-if="before" class="window-spacer" aria-hidden="true" :style="{ height: `${before}px` }" />
       <li
-        v-for="(node, index) in filteredNodes"
+        v-for="{ item: node, index } in nodeRows"
+        :data-window-index="index"
         :key="node.id"
         class="custom-node-card"
         :class="{
@@ -922,7 +942,8 @@ async function confirmDelete() {
                 <Icon name="more" :size="15" />
               </button>
               <Menu
-                :open="nodeMenuFor === node.id"
+                v-if="nodeMenuFor === node.id"
+                :open="true"
                 :items="nodeMenuItems(node, index)"
                 :label="tr('节点操作')"
                 @select="(item) => onNodeMenuSelect(node, index, item)"
@@ -976,6 +997,7 @@ async function confirmDelete() {
           </button>
         </div>
       </li>
+      <li v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
     </ul>
     <div v-else-if="nodes.length > 0" class="muted small custom-node-empty-filter">
       <span>{{ tr('没有匹配的自建节点') }}</span>

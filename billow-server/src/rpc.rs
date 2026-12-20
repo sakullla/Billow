@@ -17,7 +17,7 @@ use crate::kernel::{GithubReleaseClient, KernelManager, PlatformTarget, parse_ch
 use crate::override_library::SaveOverrideItemInput;
 use crate::probe;
 use crate::profile::{
-    DesktopAppSplit, HttpSubscriptionClient, KernelSettings, ProcessRuntime, ProfileBook,
+    DesktopAppSplit, HttpSubscriptionClient, KernelLaunch, KernelSettings, ProcessRuntime, ProfileBook,
     ProfileSnapshot, RuleToggle, SaveCompositeProfileInput, SaveCustomNodeInput,
 };
 use crate::resources;
@@ -29,7 +29,7 @@ use crate::shell::{
     resolve_entry, resolve_language, resolve_palette, resolve_theme, write_shell_state,
 };
 use crate::sync::{self, SyncContext, SyncTransport, WebDavSyncTransport};
-use crate::takeover::{self, HostSystemProxy, HostTun, HostVpn};
+use crate::takeover::{self, HostTun, HostVpn, MemoryProxy};
 use crate::traffic_history::TrafficHistory;
 use crate::visual_rules::VisualRule;
 
@@ -46,14 +46,14 @@ pub struct ServerInit {
     pub rust_kernel_path: Option<PathBuf>,
     pub geo_dir: Option<PathBuf>,
     pub auto_connect: bool,
-    pub enable_tun: bool,
-    pub allow_lan: bool,
+    pub enable_tun: Option<bool>,
+    pub allow_lan: Option<bool>,
 }
 
 struct Session {
     book: ProfileBook,
     runtime: ProcessRuntime,
-    proxy: HostSystemProxy,
+    proxy: MemoryProxy,
     tun: HostTun,
     vpn: HostVpn,
 }
@@ -163,9 +163,11 @@ impl ServerState {
         }
 
         let mut book = ProfileBook::open(&init.data_dir);
+        book.configure_server(init.allow_lan, init.enable_tun);
+        book.set_insecure_marks(shell.insecure_node_marks);
         book.set_snapshots_dir(init.data_dir.join("snapshots"));
 
-        let mut proxy = HostSystemProxy::default();
+        let mut proxy = MemoryProxy::default();
         let mut tun = HostTun::default();
         let mut vpn = HostVpn::host();
 
@@ -179,25 +181,15 @@ impl ServerState {
             let _ = book.switch_engine(Engine::Mihomo, &mut runtime, &mut proxy, &mut tun, &mut vpn);
         }
 
-        if init.allow_lan {
-            let mut settings = book.snapshot().settings;
-            if settings.allow_lan != Some(true) {
-                settings.allow_lan = Some(true);
-                book.save_settings(settings, &mut runtime, &mut proxy, &mut tun, &mut vpn);
-            }
-        }
-        if init.enable_tun {
-            book.set_tun(true, &mut runtime, &mut proxy, &mut tun, &mut vpn);
-        }
-        if init.auto_connect && book.active_profile().is_some() {
-            book.connect(&mut runtime, &mut proxy, &mut tun, &mut vpn);
-        }
-
         let traffic_path = init.data_dir.join("traffic-history.json");
         let mut traffic = TrafficHistory::new(traffic_path);
-        traffic.load_if_needed();
         traffic.set_enabled(shell.traffic_history);
         traffic.set_insights_enabled(shell.traffic_insights);
+
+        runtime.set_engine(book.engine());
+        if (init.auto_connect || init.enable_tun == Some(true)) && book.active_profile().is_some() {
+            book.connect(&mut runtime, &mut proxy, &mut tun, &mut vpn);
+        }
 
         let (events, _) = broadcast::channel(256);
 
@@ -243,25 +235,63 @@ impl ServerState {
     }
 
     fn emit_snapshot(&self, snap: &ProfileSnapshot) {
+        if self.events.receiver_count() == 0 {
+            return;
+        }
         if let Ok(val) = serde_json::to_value(snap) {
             self.emit("profile-changed", val);
         }
     }
 
+    fn monitor_kernel(&self, session: &mut Session) {
+        let Session { book, runtime, proxy, tun, vpn } = session;
+        let changed = if book.kill_switch_blocking() {
+            book.retry_kill_switch_restart(runtime, tun, vpn)
+        } else if book.is_connected() && !runtime.running() {
+            book.recover_crashed_kernel(runtime, proxy, tun, vpn)
+        } else {
+            None
+        };
+        book.rearm_kill_switch_if_due(tun);
+        if let Some(snapshot) = changed {
+            self.emit_snapshot(&snapshot);
+        }
+    }
+
     pub fn background_tick(&self) {
-        if self.events.receiver_count() == 0 {
+        // Browsers already poll profile_state. Reserve full SSE snapshots for changes.
+        let mut session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        self.monitor_kernel(&mut session);
+        let Session { book, runtime, .. } = &mut *session;
+        let mut history = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+        if !book.is_connected() {
+            history.end_session();
             return;
         }
-        let snap = {
-            let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-            let Session { book, runtime, .. } = &mut *s;
-            if !book.is_connected() {
-                return;
-            }
-            book.sync_runtime(runtime);
-            book.snapshot()
-        };
-        self.emit_snapshot(&snap);
+        if !history.enabled() {
+            return;
+        }
+        let Some((id, name)) = book.active_profile() else { return };
+        let Some(endpoint) = ProfileBook::controller_of(runtime) else { return };
+        let Some(revision) = history.begin_sample(id, runtime.kernel_session()) else { return };
+        let baseline = history.idle_baseline();
+        if baseline.is_some() && baseline == runtime.streamed_idle_traffic() {
+            history.checkpoint_if_due(&crate::traffic_history::today());
+            return;
+        }
+        drop(history);
+        drop(session);
+
+        // Keep controller I/O out of the session lock. Clearing history invalidates
+        // the reservation, and a failed read must leave the counters intact.
+        let Ok(sample) = diagnostics::fetch_connection_traffic(&endpoint, baseline) else { return };
+        let date = crate::traffic_history::today();
+        let mut history = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(sample) = sample {
+            history.record_reserved_sample(revision, &date, &name, &sample);
+        } else if history.is_reserved_sample(revision) {
+            history.checkpoint_if_due(&date);
+        }
     }
 
     pub fn shutdown(&self) {
@@ -277,6 +307,7 @@ impl ServerState {
             book.disconnect(runtime, proxy, tun, vpn);
         }
         runtime.shutdown();
+        self.traffic.lock().unwrap_or_else(|p| p.into_inner()).end_session();
     }
 
     fn secret_store(&self) -> FileSecretStore {
@@ -301,15 +332,9 @@ impl ServerState {
 
     fn app_info_payload(&self) -> Value {
         let state = self.shell.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let engine = self
-            .session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .book
-            .engine();
         json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "edition": engine,
+            "version": crate::SERVER_VERSION,
+            "edition": Value::Null,
             "platform": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "server_mode": true,
@@ -340,21 +365,11 @@ impl ServerState {
         let s = self.session.lock().unwrap_or_else(|p| p.into_inner());
         let active = s.book.engine();
         let running = s.book.is_connected();
-        let mihomo_installed = find_binary(&self.data_dir, &["mihomo", "billow-mihomo"]).is_some()
-            || self
-                .kernel
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .installed_path()
-                .is_some();
-        let rust_installed =
-            find_binary(&self.data_dir, &["billow-kernel", "billow-rust-kernel"]).is_some();
-        let mihomo_ver = self
-            .kernel
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .status()
-            .version;
+        let mihomo_installed = s.runtime.binary_for(Engine::Mihomo).is_some_and(|p| p.is_file());
+        let rust_installed = s.runtime.binary_for(Engine::Rust).is_some_and(|p| p.is_file());
+        // Kernel downloads acquire the kernel manager before updating the session.
+        drop(s);
+        let mihomo_ver = self.kernel.lock().unwrap_or_else(|p| p.into_inner()).status().version;
         EnginesState {
             selected: active.as_str().to_string(),
             running: running.then(|| active.as_str().to_string()),
@@ -387,7 +402,7 @@ impl ServerState {
         BackupFile {
             format: backup::FORMAT.to_string(),
             version: backup::VERSION,
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: crate::SERVER_VERSION.to_string(),
             platform: "linux".to_string(),
             device: backup::device_name(),
             created_ms: diagnostics::now_ms(),
@@ -566,11 +581,12 @@ impl ServerState {
 
             // ── Kernel & Engines ─────────────────────────────────────────
             "kernel_status" | "kernel_state" => {
-                let st = self.kernel.lock().unwrap_or_else(|p| p.into_inner()).status();
+                let mut st = self.kernel.lock().unwrap_or_else(|p| p.into_inner()).status();
+                st.ready |= self.session.lock().unwrap_or_else(|p| p.into_inner())
+                    .runtime.binary_for(Engine::Mihomo).is_some_and(|p| p.is_file());
                 to_json(st)
             }
-            "set_kernel_channel" => {
-                let raw = opt_str(&args, &["channel"]).unwrap_or("stable");
+            "set_kernel_channel" | "refresh_kernel" | "sync_kernel" | "download_kernel" => {
                 let running = self
                     .session
                     .lock()
@@ -579,14 +595,20 @@ impl ServerState {
                     .running_kernel_path();
                 let mut k = self.kernel.lock().unwrap_or_else(|p| p.into_inner());
                 k.protect_running_path(running);
-                let st = match parse_channel(raw) {
+                let channel = if cmd == "refresh_kernel" {
+                    Ok(k.channel())
+                } else {
+                    parse_channel(opt_str(&args, &["channel"]).unwrap_or("stable"))
+                };
+                let mut st = match channel {
                     Ok(channel) => k.sync(channel, &GithubReleaseClient::new()),
                     Err(message) => k.fail_without_change(message),
                 };
+                let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(path) = k.installed_path() {
-                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
                     s.runtime.set_kernel_path(Some(path));
                 }
+                st.ready |= s.runtime.binary_for(Engine::Mihomo).is_some_and(|p| p.is_file());
                 to_json(st)
             }
             "connect_kernel" => {
@@ -616,31 +638,13 @@ impl ServerState {
                         tun,
                         vpn,
                     } = &mut *s;
+                    if !runtime.binary_for(target).is_some_and(|p| p.is_file()) {
+                        return Err(format!("未找到 {} 内核", target.label()));
+                    }
                     book.switch_engine(target, runtime, proxy, tun, vpn)?
                 };
                 self.emit_snapshot(&snap);
                 to_json(snap)
-            }
-            "sync_kernel" | "download_kernel" => {
-                let channel = parse_channel(opt_str(&args, &["channel"]).unwrap_or("stable"))?;
-                let client = GithubReleaseClient::new();
-                let status = {
-                    let mut k = self.kernel.lock().unwrap_or_else(|p| p.into_inner());
-                    let running_path = self
-                        .session
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .runtime
-                        .running_kernel_path();
-                    k.protect_running_path(running_path);
-                    let st = k.sync(channel, &client);
-                    if let Some(path) = k.installed_path() {
-                        let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                        s.runtime.set_kernel_path(Some(path));
-                    }
-                    st
-                };
-                to_json(status)
             }
             "kernel_gc" => {
                 let snap = {
@@ -654,8 +658,10 @@ impl ServerState {
             // ── Profiles & Session Lifecycle ─────────────────────────────
             "profile_state" => {
                 let known_rev = opt_str(&args, &["nodeCatalogRevision", "node_catalog_revision"]);
+                let details = opt_bool(&args, &["connectionDetails", "connection_details"]).unwrap_or(true);
                 let snap = {
                     let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    self.monitor_kernel(&mut s);
                     let Session { book, runtime, .. } = &mut *s;
                     if let Some(q) = opt_str(&args, &["connectionQuery", "connection_query"]) {
                         book.set_connection_query(q, runtime);
@@ -663,7 +669,7 @@ impl ServerState {
                     if let Some(f) = opt_str(&args, &["logFilter", "log_filter"]) {
                         book.set_log_filter(f, runtime);
                     }
-                    book.sync_runtime(runtime);
+                    book.sync_runtime_view(runtime, details);
                     book.snapshot().with_node_catalog_revision(known_rev)
                 };
                 to_json(snap)
@@ -723,22 +729,7 @@ impl ServerState {
                 self.emit_snapshot(&snap);
                 to_json(snap)
             }
-            "set_system_proxy" => {
-                let enabled = req_bool(&args, &["enabled"])?;
-                let snap = {
-                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                    let Session {
-                        book,
-                        runtime,
-                        proxy,
-                        tun,
-                        vpn,
-                    } = &mut *s;
-                    book.set_system_proxy(enabled, runtime, proxy, tun, vpn)
-                };
-                self.emit_snapshot(&snap);
-                to_json(snap)
-            }
+            "set_system_proxy" => Err("Web 面板不控制主机系统代理，请使用局域网共享或 TUN".to_string()),
             "set_tun_enabled" => {
                 let enabled = req_bool(&args, &["enabled"])?;
                 let snap = {
@@ -815,17 +806,15 @@ impl ServerState {
                 to_json(snap)
             }
             "linux_tun_status" => {
-                let kernel_path = self
-                    .session
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .runtime
-                    .running_kernel_path()
-                    .or_else(|| find_binary(&self.data_dir, &["mihomo", "billow-kernel"]));
+                let kernel_path = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    s.runtime.running_kernel_path().or_else(|| s.runtime.executable_path())
+                };
                 to_json(takeover::linux_tun_status(kernel_path.as_deref()))
             }
             "authorize_linux_tun" => {
-                let kernel_path = find_binary(&self.data_dir, &["mihomo", "billow-kernel"])
+                let kernel_path = self.session.lock().unwrap_or_else(|p| p.into_inner())
+                    .runtime.executable_path()
                     .ok_or_else(|| "未找到内核二进制，无法授予 Linux TUN 权限".to_string())?;
                 to_json(takeover::authorize_linux_tun(&kernel_path)?)
             }
@@ -2092,11 +2081,8 @@ impl ServerState {
                 let range = opt_str(&args, &["range"]).unwrap_or("7d");
                 let from = opt_str(&args, &["from"]);
                 let to = opt_str(&args, &["to"]);
-                let view = self
-                    .traffic
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .view(range, from, to, &crate::traffic_history::today());
+                let mut history = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+                let view = history.view(range, from, to, &crate::traffic_history::today());
                 to_json(view)
             }
             "clear_traffic_history" => {

@@ -9,15 +9,21 @@ import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { formatKernelVersion } from '../../lib/format'
 import { useSettingsSave } from '../../lib/settings/save'
+import { useServerMode } from '../../lib/webSession'
 import { useStore } from '../../lib/store'
 import { emptySniffPorts, RUNTIME_LOG_LEVELS, type KernelChannel, type KernelEngine, type RuntimeLogLevel } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const serverMode = useServerMode()
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const kernel = computed(() => store.kernel.value)
-const edition = computed(() => store.app.value?.edition ?? null)
+const edition = computed(() => serverMode.value ? null : store.app.value?.edition ?? null)
+const serverEngines = [
+  { id: 'mihomo', label: 'Mihomo' },
+  { id: 'rust', label: 'Rust' },
+] as const
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
 const activeEngine = computed<KernelEngine>(() => edition.value ?? snap.value.engine)
 const iosAnyConnected = computed(() => store.iosEngines.value.some((row) => row.connected))
@@ -42,6 +48,9 @@ function bundledEngine(engine: KernelEngine) {
 }
 onMounted(() => {
   void store.refreshEngines()
+})
+watch(() => store.busy.kernel, (busy, wasBusy) => {
+  if (serverMode.value && wasBusy && !busy) void store.refreshEngines()
 })
 watch(store.isIos, (ios) => {
   if (ios) void store.refreshIosVpn()
@@ -244,6 +253,16 @@ function resetOverrides() {
         {{ bundledEngine(activeEngine) }}
         <template v-if="snap.running_engine === activeEngine"> · {{ tr('正在承载流量') }}</template>
       </template>
+      <Segmented
+        v-if="serverMode && engines?.mihomo.available && engines.rust.available"
+        :model-value="activeEngine"
+        :options="serverEngines"
+        :label="tr('内核引擎')"
+        :disabled="store.busy.engine || store.connecting.value"
+        size="sm"
+        data-testid="web-engine-select"
+        @update:model-value="store.setEngine"
+      />
     </SettingsRow>
     <template v-if="(!edition && snap.engine_identity) || snap.failure" #footnote>
       <span v-if="!edition && snap.engine_identity" class="mono" data-testid="engine-identity">{{ snap.engine_identity }}</span>

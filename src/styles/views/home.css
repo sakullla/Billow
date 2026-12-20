@@ -513,8 +513,8 @@
   height: 26px;
   border-radius: 7px;
   border: 1px solid var(--card-border-subtle);
-  background: var(--surface);
-  color: var(--text-3);
+  background: var(--accent-tint);
+  color: color-mix(in srgb, var(--text-3) 60%, var(--accent-ink));
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
@@ -547,6 +547,13 @@
   line-height: 1.3;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.web-lan-copy {
+  text-align: left;
+  color: var(--accent-ink);
+}
+.web-lan-copy:hover {
+  text-decoration: underline;
 }
 .home-takeover-actions {
   display: inline-flex;
@@ -1031,8 +1038,7 @@
   height: 32px;
   border-radius: 10px;
   border: 1px solid var(--card-border-subtle);
-  background: var(--surface-2);
-  color: var(--text-2);
+  background: var(--accent-tint);
 }
 .home-groups .group-row-icon.has-icon {
   background: var(--surface-solid);

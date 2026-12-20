@@ -2708,9 +2708,12 @@ impl ProcessRuntime {
         self.rust_path = path;
     }
 
-    /// The binary the selected engine launches.
     fn engine_path(&self) -> Option<PathBuf> {
-        match self.engine {
+        self.binary_for(self.engine)
+    }
+
+    pub(crate) fn binary_for(&self, engine: Engine) -> Option<PathBuf> {
+        match engine {
             Engine::Mihomo => self.kernel_path.clone(),
             Engine::Rust => self.rust_path.clone(),
         }
@@ -4142,6 +4145,7 @@ pub struct ProfileBackupEntry {
 }
 
 pub struct ProfileBook {
+    headless: bool,
     path: PathBuf,
     next_id: u64,
     active_id: Option<String>,
@@ -4300,6 +4304,7 @@ impl ProfileBook {
         };
         let path = directory.join("profiles.json");
         let mut book = Self {
+            headless: false,
             path,
             next_id: 1,
             active_id: None,
@@ -4391,6 +4396,20 @@ impl ProfileBook {
         book
     }
 
+    /// A server owns its listeners, never the host desktop's proxy settings.
+    /// Only seed LAN sharing for a new data directory. A saved "inherit" is intentional.
+    #[allow(dead_code)]
+    pub(crate) fn configure_server(&mut self, allow_lan: Option<bool>, tun: Option<bool>) {
+        self.headless = true;
+        self.our_endpoint = None;
+        if allow_lan.is_some() || !self.path.exists() {
+            self.settings.allow_lan = Some(allow_lan.unwrap_or(true));
+        }
+        if let Some(enabled) = tun {
+            self.tun_wanted = enabled;
+        }
+    }
+
     pub fn set_snapshots_dir(&mut self, dir: PathBuf) {
         self.snapshots = SnapshotStore::new(dir);
     }
@@ -4432,7 +4451,7 @@ impl ProfileBook {
             })
             .collect();
         let (node_catalog, nodes_notice, nodes_profile_id) = self.node_views();
-        let linux_system_proxy = {
+        let linux_system_proxy = if self.headless { None } else {
             let host = self.settings.system_proxy.effective_host();
             let port = self
                 .mixed_port
@@ -5857,15 +5876,17 @@ impl ProfileBook {
                 }
                 let _ = tun.set_enabled(tun_enable);
                 let mut model = self.link_model();
-                takeover::set_system_proxy_with_settings(
-                    &mut model,
-                    true,
-                    Some(port),
-                    &self.settings.system_proxy,
-                    proxy,
-                );
+                if !self.headless {
+                    takeover::set_system_proxy_with_settings(
+                        &mut model,
+                        true,
+                        Some(port),
+                        &self.settings.system_proxy,
+                        proxy,
+                    );
+                }
                 model.tun = tun_enable;
-                model.connected = model.system_proxy || model.tun;
+                model.connected = self.headless || model.system_proxy || model.tun;
                 let _ = vpn.close();
                 model.vpn = false;
                 self.apply_model(model);
@@ -7379,6 +7400,10 @@ impl ProfileBook {
     pub(crate) fn sync_runtime_view(&mut self, kernel: &mut dyn KernelLaunch, connection_details: bool) {
         let running = kernel.running();
         self.kernel_running = running;
+        if self.headless {
+            // Selecting a profile can start a listener even without TUN.
+            self.connected = running;
+        }
         if self.platform == ClientPlatform::MacPacketTunnel {
             self.connected = running;
             self.takeover.vpn = running;
@@ -19329,6 +19354,30 @@ proxy-groups:
         fn set_mode(&mut self, _mode: &str) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn headless_listeners_run_without_desktop_proxy_and_survive_leaving_tun() {
+        let dir = temp_dir("headless-listener");
+        let mut book = ProfileBook::open(&dir.0);
+        book.configure_server(None, None);
+        book.add_local("router.yaml", "mixed-port: 7890\nmode: rule\n");
+        let mut kernel = RestartKernel::default();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun { grant: true, ..MemoryTun::default() };
+        let mut vpn = MemoryVpn::default();
+        let active = book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(active.settings.allow_lan, Some(true));
+        assert!(active.connected && !active.system_proxy);
+        book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        let connected = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(connected.connected && !connected.system_proxy);
+        assert!(book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn).tun);
+        let serving = book.set_tun(false, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(serving.connected && !serving.tun && !serving.system_proxy);
+        assert_eq!(proxy.sets, 0);
+        let stopped = book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(!stopped.connected && !stopped.kernel_running);
     }
 
     #[test]

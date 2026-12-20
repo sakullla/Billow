@@ -467,7 +467,7 @@ jobs:
         run: |
           set -euo pipefail
           export "${{ matrix.cc_env }}=musl-gcc"
-          cargo build --release --manifest-path billow-server/Cargo.toml --locked --target "$TARGET_TRIPLE"
+          BILLOW_SERVER_VERSION="$RELEASE_VERSION" cargo build --release --manifest-path billow-server/Cargo.toml --locked --target "$TARGET_TRIPLE"
 
           STAGE="$RUNNER_TEMP/billow-server-pkg"
           rm -rf "$STAGE"
@@ -478,7 +478,7 @@ jobs:
           cp deploy/install-linux.sh "$STAGE/install-linux.sh"
 
           if [ "$RELEASE_EDITION" = "rust" ]; then
-            cargo build --release --manifest-path native-kernel/Cargo.toml --locked --target "$TARGET_TRIPLE" -p billow-kernel --bin billow-kernel
+            cargo build --release --manifest-path native-kernel/Cargo.toml --locked --target "$TARGET_TRIPLE" -p billow-kernel-cli --bin billow-kernel --features desktop-tun
             cp "native-kernel/target/$TARGET_TRIPLE/release/billow-kernel" "$STAGE/billow-kernel"
           else
             read -r MIHOMO_VER MIHOMO_ASSET MIHOMO_SHA < <(node -e '

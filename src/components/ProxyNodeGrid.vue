@@ -43,11 +43,11 @@ const parked = ref(props.nodes.length > PARK_MIN && typeof IntersectionObserver 
 const parkedHeight = ref(0)
 let parkObserver: IntersectionObserver | null = null
 const rows = computed(() => Math.ceil(props.nodes.length / columns.value))
-const range = computed(() => {
+const range = computed<{ start: number; end: number }>((previous) => {
   if (!virtual.value) return { start: 0, end: rows.value }
   const start = Math.min(Math.max(0, Math.floor(top.value / stride.value) - 3), Math.max(0, rows.value - 1))
   const end = Math.min(rows.value, Math.max(start + 1, Math.ceil((top.value + viewport.value) / stride.value) + 3))
-  return { start, end }
+  return previous && previous.start === start && previous.end === end ? previous : { start, end }
 })
 const visible = computed(() => virtual.value
   ? props.nodes.slice(range.value.start * columns.value, range.value.end * columns.value) : props.nodes)
@@ -58,6 +58,8 @@ let observer: ResizeObserver | null = null
 let frame: number | null = null
 let disposed = false
 let mounted = false
+let origin = 0
+let layoutDirty = true
 
 function measure() {
   const el = root.value
@@ -66,19 +68,33 @@ function measure() {
   columns.value = Math.max(1, style.gridTemplateColumns.split(' ').filter(Boolean).length)
   const contentTop = header.value ? header.value.getBoundingClientRect().bottom + gap.value
     : el.getBoundingClientRect().top + (parseFloat(style.paddingTop) || 0)
-  top.value = scroller.getBoundingClientRect().top - contentTop
+  origin = scroller.scrollTop + contentTop - scroller.getBoundingClientRect().top
+  top.value = scroller.scrollTop - origin
+  layoutDirty = false
   viewport.value = scroller.clientHeight || 600
 }
 
+// Only layout changes require resolving grid tracks and measuring the header.
+// A scrolling page can have dozens of expanded groups sharing this scroller.
 function schedule() {
   if (disposed || !virtual.value || frame !== null) return
-  frame = requestAnimationFrame(() => { frame = null; measure() })
+  frame = requestAnimationFrame(() => {
+    frame = null
+    if (layoutDirty) measure()
+    else if (scroller) top.value = scroller.scrollTop - origin
+  })
+}
+
+function invalidateLayout() {
+  layoutDirty = true
+  schedule()
 }
 
 function unpark() {
   parkObserver?.disconnect()
   parkObserver = null
   parked.value = false
+  if (mounted) observe()
 }
 
 function updateParkedHeight() {
@@ -142,15 +158,18 @@ async function onKeydown(event: KeyboardEvent) {
 }
 
 function observe() {
-  if (!virtual.value || scroller) return
+  if (!virtual.value || parked.value || scroller) return
   scroller = root.value?.closest<HTMLElement>('.main') ?? null
   scroller?.addEventListener('scroll', schedule, { passive: true })
-  window.addEventListener('resize', schedule)
+  window.addEventListener('resize', invalidateLayout)
   if (typeof ResizeObserver !== 'undefined' && scroller) {
-    observer = new ResizeObserver(schedule)
+    observer = new ResizeObserver(invalidateLayout)
     observer.observe(scroller)
     // Other groups expanding changes this grid's position without resizing it.
-    if (scroller.firstElementChild) observer.observe(scroller.firstElementChild)
+    const page = root.value?.closest('.page') ?? scroller.firstElementChild
+    if (page) observer.observe(page)
+    if (root.value) observer.observe(root.value)
+    if (header.value) observer.observe(header.value)
   }
   measure()
 }
@@ -159,7 +178,7 @@ function disconnect() {
   observer = null
   scroller?.removeEventListener('scroll', schedule)
   scroller = null
-  window.removeEventListener('resize', schedule)
+  window.removeEventListener('resize', invalidateLayout)
   if (frame !== null) cancelAnimationFrame(frame)
   frame = null
 }
@@ -177,7 +196,7 @@ watch(() => [props.nodes, props.dense, props.list, props.compact], () => {
       updateParkedHeight()
     }
   }
-  void nextTick(schedule)
+  if (!parked.value) void nextTick(invalidateLayout)
 })
 onBeforeUnmount(() => {
   disposed = true

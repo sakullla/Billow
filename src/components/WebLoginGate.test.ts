@@ -150,6 +150,79 @@ describe('WebLoginGate', () => {
 })
 
 describe('App.vue standalone billow-server integration', () => {
+  it('offers retry when the embedded panel cannot reach the API instead of starting demo mode', async () => {
+    const marker = document.createElement('meta')
+    marker.name = 'billow-server'
+    document.head.appendChild(marker)
+    try {
+      vi.stubGlobal('fetch', vi.fn()
+        .mockRejectedValueOnce(new TypeError('offline'))
+        .mockResolvedValueOnce(jsonResponse(sampleStatus)))
+      const wrapper = mount(App, { props: { width: 1200 }, attachTo: document.body })
+      mounted.push(wrapper)
+      await flushPromises()
+      expect(wrapper.find('.shell').exists()).toBe(false)
+      await wrapper.get('[data-testid="web-retry"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="web-login-gate"]').exists()).toBe(true)
+    } finally {
+      marker.remove()
+    }
+  })
+
+  it('shows the router listener and saves LAN sharing without changing the host system proxy', async () => {
+    vi.stubGlobal('EventSource', StubEventSource)
+    const snapshot = {
+      profiles: [{ id: 'p1', name: 'Router', kind: 'local', current: true }],
+      active_id: 'p1',
+      connected: true,
+      kernel_running: true,
+      mixed_port: 8088,
+      settings: { allow_lan: true },
+    }
+    const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+      if (url === '/api/auth/status') return jsonResponse({ ...sampleStatus, authenticated: true })
+      if (url === '/api/rpc/shell_state') return jsonResponse({ last_entry: 'home', server_mode: true })
+      if (url === '/api/rpc/profile_state') return jsonResponse(snapshot)
+      if (url === '/api/rpc/lan_address') return jsonResponse('192.168.8.1')
+      if (url === '/api/rpc/save_kernel_settings') {
+        return jsonResponse({ ...snapshot, settings: JSON.parse(String(options?.body)).settings })
+      }
+      if (url === '/api/auth/logout') throw new TypeError('offline')
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(App, { props: { width: 1200 }, attachTo: document.body })
+    mounted.push(wrapper)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="toggle-proxy"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="web-lan-copy"]').text()).toContain('192.168.8.1:8088')
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    const copy = Object.getOwnPropertyDescriptor(document, 'execCommand')
+    const execCommand = vi.fn(() => true)
+    try {
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined })
+      Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand })
+      const count = document.querySelectorAll('textarea').length
+      await wrapper.get('[data-testid="web-lan-copy"]').trigger('click')
+      expect(execCommand).toHaveBeenCalledWith('copy')
+      expect(document.querySelectorAll('textarea')).toHaveLength(count)
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+      if (copy) Object.defineProperty(document, 'execCommand', copy)
+      else Reflect.deleteProperty(document, 'execCommand')
+    }
+    await wrapper.get('[data-testid="toggle-lan"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="toggle-lan"]').attributes('aria-checked')).toBe('false')
+    expect(wrapper.find('[data-testid="web-lan-copy"]').exists()).toBe(false)
+    expect(fetchMock.mock.calls.some(([url]) => url.endsWith('set_system_proxy'))).toBe(false)
+    await wrapper.get('[data-testid="sidebar-web-logout"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="sidebar-web-logout"]').exists()).toBe(true)
+  })
+
   it('gates unauthenticated sessions behind WebLoginGate, authenticates, and supports logout', async () => {
     vi.stubGlobal('EventSource', StubEventSource as unknown as typeof EventSource)
 

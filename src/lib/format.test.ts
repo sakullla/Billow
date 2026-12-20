@@ -174,6 +174,17 @@ describe('format', () => {
     expect(resolveChain('missing', groups)).toEqual([])
   })
 
+  it('stops at a repeated exit when a chain dialer selects the original landing node', () => {
+    const groups = [
+      { name: 'Available', now: '自建落地' },
+      { name: '自建落地', now: 'exit', nodes: [{ name: 'exit', dialer_proxy: '前置' }] },
+      { name: '前置', now: 'exit' },
+    ]
+    expect(resolveChain('Available', groups)).toEqual(['自建落地', 'exit'])
+    groups[2]!.now = 'relay'
+    expect(resolveChain('Available', groups)).toEqual(['自建落地', 'relay', 'exit'])
+  })
+
   it('explains Smart observations and preserves new controller codes', () => {
     expect(smartDecisionLabel('failed', 'phase')).toBe('连接失败')
     expect(smartDecisionLabel('unknown', 'phase')).toBe('观测阶段未知')

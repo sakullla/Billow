@@ -3,20 +3,24 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install-linux.sh | sudo sh
 #   sudo BILLOW_WEB_SECRET="your-strong-password" BILLOW_WEB_LISTEN="0.0.0.0:9090" sh install-linux.sh
-#   sudo sh install-linux.sh --tarball ./billow-server_0.1.83_linux_x86_64.tar.gz
+#   sudo sh install-linux.sh --tarball ./billow-server_0.1.84_linux_x86_64.tar.gz
 
 set -eu
 
 REPO="${BILLOW_REPO:-sakullla/Billow}"
 INSTALL_DIR="${BILLOW_INSTALL_DIR:-/usr/local/bin}"
-DATA_DIR="${BILLOW_DATA_DIR:-/var/lib/billow}"
+DEFAULT_DATA_DIR="/var/lib/billow"
+if [ -f /etc/rc.common ]; then
+    DEFAULT_DATA_DIR="/etc/billow/data"
+fi
+DATA_DIR="${BILLOW_DATA_DIR:-$DEFAULT_DATA_DIR}"
 ENV_DIR="/etc/billow"
 ENV_FILE="${ENV_DIR}/server.env"
 LISTEN="${BILLOW_WEB_LISTEN:-0.0.0.0:9090}"
 SECRET="${BILLOW_WEB_SECRET:-}"
-ENGINE="${BILLOW_ENGINE:-mihomo}"
+ENGINE="${BILLOW_ENGINE:-}"
 AUTO_CONNECT="${BILLOW_AUTO_CONNECT:-1}"
-ENABLE_TUN="${BILLOW_TUN:-0}"
+ENABLE_TUN="${BILLOW_TUN:-}"
 VERSION="${BILLOW_VERSION:-latest}"
 TARBALL_PATH=""
 
@@ -100,34 +104,57 @@ if [ ! -f "${TMP_DIR}/billow-server" ]; then
     exit 1
 fi
 
-install -m 0755 "${TMP_DIR}/billow-server" "${INSTALL_DIR}/billow-server"
+# BusyBox builds may omit install. Replace a running binary by rename.
+install_file() {
+    staging="$(mktemp "${3}.XXXXXX")"
+    cp "$2" "$staging"
+    chmod "$1" "$staging"
+    mv -f "$staging" "$3"
+}
+
+install_file 0755 "${TMP_DIR}/billow-server" "${INSTALL_DIR}/billow-server"
 if [ -f "${TMP_DIR}/mihomo" ]; then
-    install -m 0755 "${TMP_DIR}/mihomo" "${INSTALL_DIR}/mihomo"
+    install_file 0755 "${TMP_DIR}/mihomo" "${INSTALL_DIR}/mihomo"
 fi
 if [ -f "${TMP_DIR}/billow-kernel" ]; then
-    install -m 0755 "${TMP_DIR}/billow-kernel" "${INSTALL_DIR}/billow-kernel"
+    install_file 0755 "${TMP_DIR}/billow-kernel" "${INSTALL_DIR}/billow-kernel"
 fi
 
 if [ ! -f "$ENV_FILE" ]; then
+    umask 077
     cat > "$ENV_FILE" <<EOF
 # Billow Web Panel Server configuration
 BILLOW_WEB_LISTEN=${LISTEN}
 BILLOW_DATA_DIR=${DATA_DIR}
-BILLOW_ENGINE=${ENGINE}
-BILLOW_ALLOW_LAN=1
 BILLOW_AUTO_CONNECT=${AUTO_CONNECT}
-BILLOW_TUN=${ENABLE_TUN}
 EOF
+    # Blank values leave engine selection and LAN/TUN preferences to the panel.
+    if [ -n "$ENGINE" ]; then
+        printf 'BILLOW_ENGINE=%s\n' "$ENGINE" >> "$ENV_FILE"
+    fi
+    if [ -n "${BILLOW_ALLOW_LAN:-}" ]; then
+        printf 'BILLOW_ALLOW_LAN=%s\n' "$BILLOW_ALLOW_LAN" >> "$ENV_FILE"
+    fi
+    if [ -n "$ENABLE_TUN" ]; then
+        printf 'BILLOW_TUN=%s\n' "$ENABLE_TUN" >> "$ENV_FILE"
+    fi
     if [ -n "$SECRET" ]; then
         printf 'BILLOW_WEB_SECRET=%s\n' "$SECRET" >> "$ENV_FILE"
     fi
     chmod 0600 "$ENV_FILE"
+    umask 022
+else
+    echo "Keeping existing settings from $ENV_FILE."
+    saved_dir="$(sed -n 's/^BILLOW_DATA_DIR=//p' "$ENV_FILE" | tail -n 1)"
+    saved_listen="$(sed -n 's/^BILLOW_WEB_LISTEN=//p' "$ENV_FILE" | tail -n 1)"
+    DATA_DIR="${saved_dir:-$DATA_DIR}"
+    LISTEN="${saved_listen:-$LISTEN}"
 fi
 
 if have systemctl && [ -d /run/systemd/system ]; then
     echo "Installing systemd service..."
     if [ -f "${TMP_DIR}/billow-server.service" ]; then
-        install -m 0644 "${TMP_DIR}/billow-server.service" /etc/systemd/system/billow-server.service
+        install_file 0644 "${TMP_DIR}/billow-server.service" /etc/systemd/system/billow-server.service
     else
         cat > /etc/systemd/system/billow-server.service <<'EOF'
 [Unit]
@@ -152,13 +179,15 @@ WantedBy=multi-user.target
 EOF
     fi
     systemctl daemon-reload
-    systemctl enable --now billow-server
+    systemctl enable billow-server
+    systemctl restart billow-server
 elif [ -f /etc/rc.common ] && [ -d /etc/init.d ]; then
     echo "Installing OpenWrt procd init service..."
     if [ -f "${TMP_DIR}/billow-server.init" ]; then
-        install -m 0755 "${TMP_DIR}/billow-server.init" /etc/init.d/billow-server
+        install_file 0755 "${TMP_DIR}/billow-server.init" /etc/init.d/billow-server
     else
-        echo "OpenWrt init script missing from archive; download deploy/openwrt/billow-server.init to /etc/init.d/billow-server." >&2
+        echo "OpenWrt init script missing from archive." >&2
+        exit 1
     fi
     if [ -x /etc/init.d/billow-server ]; then
         /etc/init.d/billow-server enable
@@ -179,7 +208,7 @@ echo "  Billow Web Panel Server installed!"
 echo "  LAN Panel : http://${LAN_IP}:${PORT}"
 echo "  Config    : ${ENV_FILE}"
 echo "  Data Dir  : ${DATA_DIR}"
-if [ -n "$SECRET" ]; then
+if grep -q '^BILLOW_WEB_SECRET=.' "$ENV_FILE"; then
     echo "  Secret    : (configured via BILLOW_WEB_SECRET)"
 else
     echo "  Secret    : auto-generated on first boot; check:"

@@ -1,7 +1,7 @@
 import { computed, inject, reactive, ref, shallowRef, watch, type InjectionKey } from 'vue'
 import { inTauri, type Backend, type NodeTestEvent } from './backend'
 import { createAppUpdater, nativeUpdateDriver } from './appUpdate'
-import { formatKernelVersion, hostOf } from './format'
+import { createNodeIndex, formatKernelVersion, hostOf } from './format'
 import { applyLocale, normalizeLanguage, normalizeLocale, t, tr } from './i18n'
 import { runPool } from './pool'
 import {
@@ -504,6 +504,16 @@ export function createStore(backend: Backend) {
     },
     set(state) { nativeSnapshot.value = state },
   })
+  // Traffic updates replace the snapshot but share the unchanged node catalog.
+  const nodeCatalog = computed(() => snapshot.value.node_catalog)
+  const nodeIndex = computed(() => createNodeIndex(nodeCatalog.value))
+  const catalogNames = computed(() => {
+    const proxies = new Set<string>()
+    for (const group of nodeCatalog.value) {
+      for (const node of group.nodes) proxies.add(node.name)
+    }
+    return { groups: nodeCatalog.value.map((group) => group.name), proxies: [...proxies] }
+  })
   const theme = ref<ThemePreference>('system')
   const palette = ref<PalettePreference>('sapphire')
   /** Stored language preference; the dictionary locale comes from the backend (R42). */
@@ -979,7 +989,24 @@ export function createStore(backend: Backend) {
    */
   async function copyText(text: string, success: string) {
     try {
-      await navigator.clipboard.writeText(text)
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        // Plain HTTP LAN panels often have no async clipboard API.
+        const previous = document.activeElement
+        const field = document.createElement('textarea')
+        field.value = text
+        field.readOnly = true
+        field.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0'
+        document.body.appendChild(field)
+        try {
+          field.select()
+          if (!document.execCommand('copy')) throw new Error('Copy failed')
+        } finally {
+          field.remove()
+          if (previous instanceof HTMLElement) previous.focus({ preventScroll: true })
+        }
+      }
       toast(success, 'success')
       return true
     } catch (error) {
@@ -2981,6 +3008,9 @@ export function createStore(backend: Backend) {
     },
     appUpdate,
     snapshot,
+    nodeCatalog,
+    nodeIndex,
+    catalogNames,
     kernel,
     engines,
     displayedKernel,

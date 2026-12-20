@@ -228,6 +228,9 @@ const parityMessages: Record<string, string> = {
   '测速已取消': 'Test cancelled',
 
   // Standalone billow-server Web Panel & Login Gate
+  '退出登录失败，请检查网络后重试': 'Sign out failed. Check your connection and try again',
+  '仅本机代理': 'Local proxy only',
+  '复制局域网代理地址': 'Copy LAN proxy address',
   '远程管理面板': 'Web Panel',
   '访问密码': 'Access password',
   '输入管理面板访问密码': 'Enter web panel password',

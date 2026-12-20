@@ -63,8 +63,12 @@ pub(crate) fn android_metric_demand() -> bool {
 pub(crate) fn wake_android_status() {}
 
 pub(crate) fn lan_ipv4() -> Option<String> {
+    ipv4_towards(std::net::Ipv4Addr::new(8, 8, 8, 8))
+}
+
+pub(crate) fn ipv4_towards(peer: std::net::Ipv4Addr) -> Option<String> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
+    sock.connect((peer, 80)).ok()?;
     let addr = sock.local_addr().ok()?;
     match addr.ip() {
         std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Mutex;
@@ -57,20 +58,21 @@ impl AuthState {
         }
 
         let cfg_path = data_dir.join("server.json");
-        if cfg_path.is_file() {
-            if let Ok(raw) = fs::read_to_string(&cfg_path) {
-                if let Ok(parsed) = serde_json::from_str::<PersistedServerConfig>(&raw) {
-                    let s = parsed.secret.trim().to_string();
-                    if !s.is_empty() {
-                        return Ok(Self {
-                            auth_required: true,
-                            secret: s,
-                            auto_generated: false,
-                            failures: Mutex::new(HashMap::new()),
-                        });
-                    }
-                }
+        if cfg_path.exists() {
+            let raw = fs::read_to_string(&cfg_path)
+                .map_err(|e| format!("failed to read {}: {e}", cfg_path.display()))?;
+            let parsed: PersistedServerConfig = serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid {}: {e}", cfg_path.display()))?;
+            let secret = parsed.secret.trim().to_string();
+            if secret.is_empty() {
+                return Err(format!("empty secret in {}", cfg_path.display()));
             }
+            return Ok(Self {
+                auth_required: true,
+                secret,
+                auto_generated: false,
+                failures: Mutex::new(HashMap::new()),
+            });
         }
 
         let generated = generate_secret();
@@ -82,13 +84,12 @@ impl AuthState {
             created_at: now,
         })
         .map_err(|e| format!("failed to serialize server.json: {e}"))?;
-        fs::write(&cfg_path, body)
+        let mut file = tempfile::NamedTempFile::new_in(data_dir)
+            .map_err(|e| format!("failed to create private server config: {e}"))?;
+        file.write_all(body.as_bytes())
             .map_err(|e| format!("failed to write {}: {e}", cfg_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
-        }
+        file.persist_noclobber(&cfg_path)
+            .map_err(|e| format!("failed to save {}: {e}", cfg_path.display()))?;
 
         Ok(Self {
             auth_required: true,
@@ -272,6 +273,15 @@ mod tests {
         assert!(auth.verify_session_token(&tok));
         let rotated = AuthState::load_or_init(dir.path(), Some("new-secret-123".into()), false).unwrap();
         assert!(!rotated.verify_session_token(&tok));
+    }
+
+    #[test]
+    fn invalid_existing_config_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.json");
+        fs::write(&path, "{").unwrap();
+        assert!(AuthState::load_or_init(dir.path(), None, false).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{");
     }
 
     #[test]

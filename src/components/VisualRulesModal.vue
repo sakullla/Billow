@@ -121,14 +121,14 @@ const RULE_TYPE_OPTIONS: SelectOption[] = VISUAL_RULE_TYPES.map((type) => ({
 
 const primaryManualGroup = computed(
   () =>
-    snap.value.node_catalog.find(
+    store.nodeCatalog.value.find(
       (g) => g.kind === 'manual' && !g.hidden && g.name !== 'GLOBAL' && g.name !== LANDING_GROUP_NAME,
     )?.name ?? null,
 )
 
 const validPolicyTargets = computed<Set<string>>(() => {
   const set = new Set<string>(BUILTIN_POLICIES)
-  for (const group of snap.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     set.add(group.name)
     for (const node of group.nodes) {
       if (node.name) set.add(node.name)
@@ -143,7 +143,7 @@ const validPolicyTargets = computed<Set<string>>(() => {
   return set
 })
 
-const hasActiveCatalog = computed(() => snap.value.node_catalog.length > 0)
+const hasActiveCatalog = computed(() => store.nodeCatalog.value.length > 0)
 
 const policyOptions = computed<SelectOption[]>(() => {
   const seen = new Set<string>()
@@ -154,7 +154,7 @@ const policyOptions = computed<SelectOption[]>(() => {
     { value: 'PASS', label: 'PASS', hint: tr('跳过匹配'), icon: 'arrow-right' },
   ]
   for (const opt of options) seen.add(String(opt.value))
-  for (const group of snap.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     if (group.hidden || seen.has(group.name)) continue
     seen.add(group.name)
     options.push({

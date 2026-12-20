@@ -34,15 +34,17 @@ import ToolsView from './ToolsView.vue'
  */
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
+const webSession = inject(WEB_SESSION, null)
 const snap = computed(() => store.snapshot.value)
 const kernel = store.displayedKernel
 
 const platform = computed(() => ({
+  server: webSession?.isServerMode.value,
   android: store.isAndroid.value,
   ios: store.isIos.value,
   packetTunnel: store.snapshot.value.packet_tunnel,
   windows:
-    store.app.value?.platform === 'windows' || (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)),
+    store.app.value?.platform === 'windows' || (!webSession?.isServerMode.value && typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)),
   linux: store.isLinux.value,
   mac: store.isMac.value,
   compact: Boolean(props.compact),
@@ -306,7 +308,6 @@ onBeforeUnmount(() => clearTimeout(flashTimer))
 
 /** Phone sub-pages go back through the app history when possible (App provides it). */
 const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab.value = 'home'))
-const webSession = inject(WEB_SESSION, null)
 </script>
 
 <template>
@@ -585,7 +586,7 @@ const webSession = inject(WEB_SESSION, null)
           :data-testid="`open-${category.id}`"
           @click="openCategory(category.id)"
         >
-          <Icon navigation :name="category.icon" :size="15" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
+          <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
           <span class="settings-tab-label">{{ category.label() }}</span>
           <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
         </button>
@@ -596,7 +597,7 @@ const webSession = inject(WEB_SESSION, null)
           data-testid="open-apps"
           @click="store.go('apps')"
         >
-          <Icon navigation name="apps" :size="15" />
+          <Icon navigation name="apps" :size="17" />
           <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
         </button>
       </template>

@@ -6,10 +6,12 @@ import Icon from '../../components/Icon.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { REPO_LABEL, REPO_URL, openExternal } from '../../lib/links'
+import { useServerMode } from '../../lib/webSession'
 import { useStore } from '../../lib/store'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const serverMode = useServerMode()
 const app = computed(() => store.app.value)
 const product = computed(() => app.value?.edition === 'rust' ? 'Billow Rust' : 'Billow')
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
@@ -68,7 +70,7 @@ async function copyDataDir() {
     </div>
   </section>
 
-  <SettingsSection :title="tr('应用更新')">
+  <SettingsSection v-if="!serverMode" :title="tr('应用更新')">
     <div data-setting="app-update" class="about-update">
       <AppUpdateCard variant="row" hide-brand />
     </div>
@@ -83,7 +85,7 @@ async function copyDataDir() {
         </div>
         <div class="about-data-actions">
           <button
-            v-if="!isMobile"
+            v-if="!isMobile && !serverMode"
             type="button"
             class="btn sm"
             :disabled="openingDataDir"

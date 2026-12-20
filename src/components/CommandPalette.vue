@@ -45,6 +45,7 @@ const props = withDefaults(
     /** Pinning a url-test / fallback node only needs the kernel controller, not takeover (R28). */
     kernelRunning?: boolean
     hasProfiles?: boolean
+    serverMode?: boolean
     systemProxy?: boolean
     tun?: boolean
     currentPage?: string
@@ -122,7 +123,7 @@ const availablePages = computed(() =>
 )
 const settings = computed(() =>
   props.settings.filter(
-    (item) => !((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')),
+    (item) => !(props.serverMode && item.id === 'proxy') && !((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')),
   ),
 )
 
@@ -411,7 +412,8 @@ const paletteResult = computed(() => {
   }
 
   const actionItems = (props.actions ?? defaultActions.value).filter(
-    (item) => !DESTRUCTIVE_ACTION.test(`${item.id} ${item.label}`),
+    (item) => !(props.serverMode && ['toggle-system-proxy', 'copy-proxy-env'].includes(item.id))
+      && !DESTRUCTIVE_ACTION.test(`${item.id} ${item.label}`),
   )
 
   const visibleGroups = props.mode === 'global'

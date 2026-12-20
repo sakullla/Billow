@@ -17,6 +17,7 @@ export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
 export type CategoryGroup = 'connection' | 'app' | 'system'
 
 export interface PlatformContext {
+  server?: boolean
   android: boolean
   ios?: boolean
   packetTunnel?: boolean
@@ -57,6 +58,7 @@ export interface SettingsPane {
   when?: (ctx: PlatformContext) => boolean
 }
 
+const localApp = (ctx: PlatformContext) => !ctx.server
 const desktop = (ctx: PlatformContext) => !ctx.android && !ctx.ios
 const desktopTakeover = (ctx: PlatformContext) => desktop(ctx) && !ctx.packetTunnel
 const applePacketTunnel = (ctx: PlatformContext) => Boolean(ctx.ios || ctx.packetTunnel)
@@ -66,7 +68,7 @@ export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'general', label: () => tr('通用'), description: () => tr('启动、窗口、语言与自动化') },
   { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案') },
   { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察') },
-  { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: desktopTakeover },
+  { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: (ctx) => !ctx.server && desktopTakeover(ctx) },
   { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: tunEditable },
   { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6') },
   { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅') },
@@ -208,7 +210,7 @@ const windowsTakeover = (ctx: PlatformContext) => desktopTakeover(ctx) && ctx.wi
 const mac = (ctx: PlatformContext) => desktop(ctx) && ctx.mac
 const linuxTakeover = (ctx: PlatformContext) => desktopTakeover(ctx) && ctx.linux
 const notCompact = (ctx: PlatformContext) => !ctx.compact
-const autostartSupported = (ctx: PlatformContext) => desktop(ctx) && ctx.autostartAvailable !== false
+const autostartSupported = (ctx: PlatformContext) => !ctx.server && desktop(ctx) && ctx.autostartAvailable !== false
 const mihomoKernelManageable = (ctx: PlatformContext) => !ctx.ios && ctx.edition !== 'rust'
 const debugLogEnabled = (ctx: PlatformContext) => ctx.debugLogging !== false
 const KILL_SWITCH_KEYWORDS = 'kill switch killswitch leak block fail-closed 断网保护 防泄漏 阻断'
@@ -220,7 +222,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 通用
   { id: 'language', tab: 'general', title: () => tr('界面语言'), keywords: 'language english 中文 语言' },
   { id: 'shortcuts', tab: 'general', title: () => tr('键盘快捷键'), keywords: 'shortcut hotkey keyboard 快捷键 热键 全局', when: notCompact },
-  { id: 'auto-connect', tab: 'general', title: () => tr('打开时自动启动内核'), keywords: 'auto connect start 自动连接' },
+  { id: 'auto-connect', tab: 'general', title: () => tr('打开时自动启动内核'), keywords: 'auto connect start 自动连接', when: localApp },
   { id: 'autostart', tab: 'general', title: () => tr('开机自启'), keywords: 'autostart login boot 开机', when: autostartSupported },
   {
     id: 'silent-start',
@@ -230,13 +232,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     when: autostartSupported,
     requires: { setting: 'autostart', hint: () => tr('请先开启「开机自启」') },
   },
-  { id: 'close-to-tray', tab: 'general', title: () => tr('关闭时最小化到托盘'), keywords: 'tray close minimize 托盘', when: desktop },
+  { id: 'close-to-tray', tab: 'general', title: () => tr('关闭时最小化到托盘'), keywords: 'tray close minimize 托盘', when: (ctx) => !ctx.server && desktop(ctx) },
   {
     id: 'release-ui',
     tab: 'general',
     title: () => tr('关闭窗口时释放界面'),
     keywords: 'lightweight memory 轻量 内存',
-    when: desktop,
+    when: (ctx) => !ctx.server && desktop(ctx),
     requires: { setting: 'close-to-tray', hint: () => tr('请先开启「关闭时最小化到托盘」') },
   },
   { id: 'tray-speed', tab: 'general', title: () => tr('状态栏显示实时速率'), description: () => tr('连接后在 macOS 菜单栏显示简洁的实时下行与上行速率'), keywords: 'tray menu bar speed traffic macos 状态栏 菜单栏 速率 网速', when: mac },
@@ -318,6 +320,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   { id: 'keep-alive', tab: 'network', title: () => tr('TCP 保活'), keywords: 'keep-alive-interval 保活 省电', when: desktop },
   {
     id: 'wifi-scene',
+    when: localApp,
     tab: 'general',
     title: () => tr('Wi-Fi 场景自动化'),
     description: () => tr('接入受信任 Wi-Fi（SSID）时自动切直连或断开代理，离开自动恢复'),
@@ -485,7 +488,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'webdav auto sync cloud conflict keystore keychain 自动 同步 双向 冲突 凭据',
   },
   // 关于
-  { id: 'app-update', tab: 'about', title: () => tr('应用更新'), keywords: 'update version 更新 版本' },
+  { id: 'app-update', tab: 'about', title: () => tr('应用更新'), keywords: 'update version 更新 版本', when: localApp },
   {
     id: 'data-dir',
     tab: 'about',

@@ -176,13 +176,7 @@ const livePreviewItem = computed(() => {
   return items.value.find((item) => item.id === previewItem.value!.id) ?? previewItem.value
 })
 
-const knownNames = computed(() => {
-  const catalog = snap.value.node_catalog
-  return {
-    groups: catalog.map((group) => group.name),
-    proxies: [...new Set(catalog.flatMap((group) => group.nodes.map((node) => node.name)))],
-  }
-})
+const knownNames = store.catalogNames
 
 function draftSnapshot(draft: ItemDraft | null): string {
   if (!draft) return ''

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useWindowedRows } from '../lib/ui/windowedRows'
 import { t, tr } from '../lib/i18n'
 import {
   canScanNativeQr,
@@ -34,6 +35,10 @@ const dialerChoice = ref('direct')
 const fixedProxyName = ref('')
 const fixedProxyManual = ref(false)
 const preview = ref<ParseNodesResult>({ parsed: [], errors: [] })
+const previewList = ref<HTMLElement | null>(null)
+const { rows: previewRows, before, after, enabled: windowed } = useWindowedRows(
+  computed(() => preview.value.parsed), previewList, { height: 42, gap: 6 },
+)
 const previewing = ref(false)
 const qrBusy = ref(false)
 const submitError = ref<string | null>(null)
@@ -212,7 +217,7 @@ const dialerOptions = computed<SelectOption[]>(() => {
         { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap', hint: tr('推荐') },
         { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe' },
       ]
-  for (const group of store.snapshot.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     if (group.kind === 'manual' && !group.hidden && group.name !== LANDING_GROUP_NAME) {
       options.push({
         value: `profile_group:${group.name}`,
@@ -239,7 +244,7 @@ const dialerOptions = computed<SelectOption[]>(() => {
 const fixedProxyOptions = computed<SelectOption[]>(() => {
   const seen = new Set<string>()
   const options: SelectOption[] = []
-  for (const group of store.snapshot.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     if (group.hidden || group.name === LANDING_GROUP_NAME || seen.has(group.name)) continue
     seen.add(group.name)
     options.push({
@@ -250,7 +255,7 @@ const fixedProxyOptions = computed<SelectOption[]>(() => {
       groupType: group.group_type || 'select',
     })
   }
-  for (const group of store.snapshot.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     for (const node of group.nodes) {
       if (!node.name || seen.has(node.name)) continue
       seen.add(node.name)
@@ -536,12 +541,14 @@ onBeforeUnmount(() => {
             {{ t('customNodes.import.previewErrors', { count: preview.errors.length }) }}
           </span>
         </header>
-        <ul class="custom-preview-list">
-          <li v-for="(item, idx) in preview.parsed" :key="`${item.name}-${idx}`" class="custom-preview-item">
+        <ul ref="previewList" class="custom-preview-list" :class="{ windowed }">
+          <li v-if="before" class="window-spacer" aria-hidden="true" :style="{ height: `${before}px` }" />
+          <li v-for="{ item, index } in previewRows" :key="`${item.name}-${index}`" class="custom-preview-item">
             <span class="custom-proto-chip mono" :class="protocolTone(item.protocol)">{{ item.protocol.toUpperCase() }}</span>
             <span class="custom-preview-name ellipsis grow">{{ item.name }}</span>
             <span class="muted small mono ellipsis">{{ item.server }}:{{ item.port }}</span>
           </li>
+          <li v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
         </ul>
       </section>
 

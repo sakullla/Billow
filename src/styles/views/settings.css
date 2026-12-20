@@ -70,19 +70,12 @@
     color var(--dur-fast) var(--ease),
     box-shadow var(--dur-fast) var(--ease);
 }
-.settings-tab .icon {
-  color: var(--text-3);
-  transition: color var(--dur-fast) var(--ease);
-}
 .settings-tab-label {
   min-width: 0;
 }
 .settings-tab:hover:not(.active) {
   background: var(--hover);
   color: var(--text);
-}
-.settings-tab:hover:not(.active) .icon {
-  color: var(--text-2);
 }
 .settings-tab.active {
   background: color-mix(in srgb, var(--accent-soft) 88%, var(--surface));
@@ -91,9 +84,6 @@
   box-shadow:
     inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
     var(--shadow-sm);
-}
-.settings-tab.active .icon {
-  color: var(--accent);
 }
 
 /* Unified Flagship Search Field */
@@ -160,7 +150,6 @@
   border-radius: 10px;
   border: 0;
   color: color-mix(in srgb, var(--text) 55%, var(--accent-ink));
-  --icon-accent: var(--accent);
   background: var(--accent-soft);
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }

@@ -255,58 +255,78 @@ export function groupStrategy(type: string): GroupStrategy | null {
   return strategy ? { ...strategy, label: tr(strategy.label), hint: tr(strategy.hint) } : null
 }
 
-/**
- * Follow `now` through nested groups (节点选择 → 自动选择 → 香港 01) so the UI can
- * name the server that actually carries traffic. When the resolved server itself
- * declares a `dialer-proxy`, its upstream transit hop is placed right before it.
- */
-export function resolveChain(
-  start: string,
-  groups: readonly { name: string; now: string; group_type?: string; nodes?: readonly { name: string; dialer_proxy?: string | null }[] }[],
-): string[] {
+type ChainGroup = {
+  name: string
+  now: string
+  group_type?: string
+  nodes?: readonly { name: string; dialer_proxy?: string | null }[]
+}
+
+/** Build the routing tables once per catalog, shared by all visible groups and rows. */
+function indexChains<T extends ChainGroup>(groups: readonly T[]) {
   const byName = new Map(groups.map((group) => [group.name, group]))
-  const chain: string[] = []
-  let current = byName.get(start)?.now ?? ''
-  while (current && !chain.includes(current) && chain.length < 8) {
-    chain.push(current)
-    // A parent's actual exit through Smart depends on the destination of each connection.
-    if (byName.get(current)?.group_type?.toLowerCase() === 'smart') break
-    current = byName.get(current)?.now ?? ''
-  }
-  const dialerByNode = new Map<string, string>()
+  const dialers = new Map<string, string>()
   for (const group of groups) {
     for (const node of group.nodes ?? []) {
-      if (node.dialer_proxy && !dialerByNode.has(node.name)) {
-        dialerByNode.set(node.name, node.dialer_proxy)
-      }
+      if (node.dialer_proxy && !dialers.has(node.name)) dialers.set(node.name, node.dialer_proxy)
     }
   }
-  if (chain.length > 0 && dialerByNode.size > 0) {
-    const pre: string[] = []
-    let cursor = dialerByNode.get(chain[chain.length - 1]!) ?? ''
+
+  function selectedPath(start: string): string[] {
+    const path: string[] = []
+    let current = byName.get(start)?.now ?? ''
+    while (current && !path.includes(current) && path.length < 8) {
+      path.push(current)
+      const next = byName.get(current)
+      // Smart chooses its real server separately for each destination.
+      if (next?.group_type?.toLowerCase() === 'smart') break
+      current = next?.now ?? ''
+    }
+    return path
+  }
+
+  function resolve(start: string): string[] {
+    const chain = selectedPath(start)
+    if (!chain.length || !dialers.size) return chain
+    let cursor = dialers.get(chain[chain.length - 1]!)
+    if (!cursor) return chain
     const seen = new Set(chain)
-    while (cursor && !seen.has(cursor) && pre.length < 4) {
+    const transit: string[] = []
+    while (cursor && !seen.has(cursor) && transit.length < 4) {
       seen.add(cursor)
-      const resolvedGroup = byName.get(cursor)
-      if (resolvedGroup) {
-        const sub = resolveChain(cursor, groups)
-        const server = sub[sub.length - 1]
-        if (server && !seen.has(server)) {
-          seen.add(server)
-          pre.unshift(server)
-          cursor = dialerByNode.get(server) ?? ''
-          continue
-        }
-      }
-      pre.unshift(cursor)
-      cursor = dialerByNode.get(cursor) ?? ''
+      // Only the exit of a dialer group is needed. Follow its own dialer in
+      // this same loop so a group routing back to our exit cannot recurse.
+      const path = selectedPath(cursor)
+      const server = path[path.length - 1] || cursor
+      if (server !== cursor && seen.has(server)) break
+      seen.add(server)
+      transit.unshift(server)
+      cursor = dialers.get(server)
     }
-    if (pre.length > 0) {
-      chain.splice(chain.length - 1, 0, ...pre)
+    chain.splice(chain.length - 1, 0, ...transit)
+    return chain
+  }
+  return { byName, dialers, resolve }
+}
+
+export function resolveChain(start: string, groups: readonly ChainGroup[]): string[] {
+  return indexChains(groups).resolve(start)
+}
+
+export function createNodeIndex(catalog: readonly NodeGroup[]) {
+  const chains = indexChains(catalog)
+  // The same server may be listed in many groups. Preserve the first measured
+  // fallback, while effectiveGroupDelay still prefers live and local results.
+  const measured = new Map<string, NodeItem>()
+  for (const group of catalog) {
+    for (const node of group.nodes) {
+      if ((node.delay_ms != null || node.failed) && !measured.has(node.name)) measured.set(node.name, node)
     }
   }
-  return chain
+  return { ...chains, measured }
 }
+
+type NodeIndex = ReturnType<typeof createNodeIndex>
 
 /**
  * Resolves the delay of a group's active chain. A measured nested group entry is
@@ -315,26 +335,23 @@ export function resolveChain(
  */
 export function effectiveGroupDelay(
   group: NodeGroup,
-  catalog: readonly NodeGroup[],
+  catalog: readonly NodeGroup[] | NodeIndex,
   liveResults: Readonly<Record<string, { delay: number | null; failed: boolean }>> = {},
 ): { delay: number | null; failed: boolean; target: string } {
-  const chain = resolveChain(group.name, catalog)
+  const index = 'resolve' in catalog ? catalog : createNodeIndex(catalog)
+  const chain = index.resolve(group.name)
   const target = chain[chain.length - 1] || group.now
   if (!target || ['direct', 'reject', 'reject-drop'].includes(target.toLowerCase()) || isInfoNode(target)) {
     return { delay: null, failed: false, target: '' }
   }
 
-  const groupNames = new Set(catalog.map((item) => item.name))
+  const groupNames = index.byName
   const measuredState = (name: string): { delay: number | null; failed: boolean } | null => {
     const live = liveResults[name]
     if (live) return { delay: live.delay, failed: live.failed }
-    const inCurrent = group.nodes.find((node) => node.name === name && (node.delay_ms != null || node.failed))
-    if (inCurrent) return { delay: inCurrent.delay_ms, failed: inCurrent.failed }
-    for (const item of catalog) {
-      const found = item.nodes.find((node) => node.name === name && (node.delay_ms != null || node.failed))
-      if (found) return { delay: found.delay_ms, failed: found.failed }
-    }
-    return null
+    const found = group.nodes.find((node) => node.name === name && (node.delay_ms != null || node.failed))
+      ?? index.measured.get(name)
+    return found ? { delay: found.delay_ms, failed: found.failed } : null
   }
 
   // A direct delay probe of the terminal server does not necessarily describe a
@@ -351,17 +368,8 @@ export function effectiveGroupDelay(
     }
   }
 
-  const live = liveResults[target]
-  if (live) return { delay: live.delay, failed: live.failed, target }
-  const direct: NodeItem | undefined = group.nodes.find((node) => node.name === target)
-  if (direct && (direct.delay_ms != null || direct.failed)) {
-    return { delay: direct.delay_ms, failed: direct.failed, target }
-  }
-  for (const item of catalog) {
-    const found = item.nodes.find((node) => node.name === target && (node.delay_ms != null || node.failed))
-    if (found) return { delay: found.delay_ms, failed: found.failed, target }
-  }
-  return { delay: direct?.delay_ms ?? null, failed: direct?.failed ?? false, target }
+  const state = measuredState(target)
+  return { delay: state?.delay ?? null, failed: state?.failed ?? false, target }
 }
 
 const MULTI_PART_TLDS = new Set([

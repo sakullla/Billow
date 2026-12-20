@@ -204,6 +204,40 @@ describe('SelectField accessibility and viewport dismissal', () => {
     label: `选项 ${idx}`,
   }))
 
+  it.each([false, true])('windows long node options and reaches distant selections (sheet=%s)', async (sheet) => {
+    const wrapper = mount(SelectField, {
+      attachTo: document.body,
+      props: {
+        modelValue: 950, label: '前置节点', sheet,
+        options: Array.from({ length: 1000 }, (_, value) => ({ value, label: `Node ${value}` })),
+      },
+    })
+    try {
+      await wrapper.get('button.select-trigger').trigger('click')
+      await settle()
+      const list = document.querySelector<HTMLElement>('[role="listbox"]')!
+      expect(list.querySelectorAll('[role="option"]').length).toBeLessThan(40)
+      expect(list.querySelector('[aria-selected="true"]')?.textContent).toContain('Node 950')
+      await wrapper.setProps({ sheet: !sheet })
+      await settle()
+      const resized = document.querySelector<HTMLElement>(sheet ? '.select-options' : '.option-list')!
+      expect(resized.querySelector('[aria-selected="true"]')?.textContent).toContain('Node 950')
+      const firstIndex = Number(resized.querySelector('[role="option"]')?.getAttribute('aria-posinset')) - 1
+      const top = resized.querySelector<HTMLElement>('.window-spacer')!
+      expect(parseFloat(top.style.height)).toBe(sheet ? firstIndex * 35 - 1 : firstIndex * 50 - 2)
+      await wrapper.setProps({ sheet })
+      await settle()
+      const restored = document.querySelector<HTMLElement>(sheet ? '.option-list' : '.select-options')!
+      press(restored, 'End')
+      await settle()
+      expect(restored.querySelector('[data-option-value="999"]')).not.toBeNull()
+      restored.querySelector<HTMLElement>('[data-option-value="999"]')!.click()
+      expect(wrapper.emitted('update:modelValue')).toEqual([[999]])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('exposes combobox ARIA attributes and closes when the trigger scrolls out of view', async () => {
     const wrapper = mount(SelectField, {
       attachTo: document.body,

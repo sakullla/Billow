@@ -1,0 +1,9 @@
+# Enable only on hosts with a working TUN device.
+services:
+  billow-server:
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      BILLOW_TUN: "${BILLOW_TUN:-1}"

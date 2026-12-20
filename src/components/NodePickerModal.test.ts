@@ -215,6 +215,31 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     }
   }
 
+  it('formats only visible rows and retains search and the route index across traffic updates', async () => {
+    const group = makeLargeGroup(2000)
+    const readTags = vi.fn(() => ['UDP'])
+    Object.defineProperty(group.nodes[1999]!, 'tags', { get: readTags })
+    const { store, wrapper } = await mountPicker(group)
+    expect(readTags).not.toHaveBeenCalled()
+    const index = store.nodeIndex.value
+    store.snapshot.value = { ...store.snapshot.value, download: 1234 }
+    await flushPromises()
+    expect(store.nodeIndex.value).toBe(index)
+    expect(readTags).not.toHaveBeenCalled()
+
+    const search = findEl('[data-testid="node-picker-search"]') as HTMLInputElement
+    search.value = '1999'
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+    expect(pickerNodeOrder()).toEqual(['🇭🇰 香港 1999'])
+    const updated = { ...group, now: group.nodes[1999]!.name }
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [updated] }
+    await wrapper.setProps({ group: updated })
+    expect(store.nodeIndex.value.resolve(group.name)).toEqual([updated.now])
+    expect(search.value).toBe('1999')
+    expect(pickerNodeOrder()).toEqual(['🇭🇰 香港 1999'])
+  })
+
   it('virtualizes large groups via .modal-body without putting max-height/overflow on .node-picker-list', async () => {
     await mountPicker(makeLargeGroup(200))
     const rendered = pickerNodeOrder()

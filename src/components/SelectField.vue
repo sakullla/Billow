@@ -1,6 +1,7 @@
 <script setup lang="ts">import { tr } from '../lib/i18n'
 
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { useWindowedRows } from '../lib/ui/windowedRows'
 import { registerLayer } from '../lib/ui/focus'
 import GroupIcon from './GroupIcon.vue'
 import Icon from './Icon.vue'
@@ -64,6 +65,15 @@ const visibleOptions = computed(() => {
   )
 })
 
+const optionList = computed(() => props.sheet ? sheetListRef.value : listRef.value)
+const { rows: optionRows, enabled: windowed, before, after, reveal } = useWindowedRows(
+  computed(() => open.value ? visibleOptions.value : []), optionList, {
+    get height() { return props.sheet ? 48 : 34 },
+    get gap() { return props.sheet ? 2 : 1 },
+    get parent() { return props.sheet ? '.modal-body' : undefined },
+  },
+)
+
 function optionId(index: number): string {
   return `${listId}-opt-${index}`
 }
@@ -121,31 +131,28 @@ function updatePosition() {
   }
 }
 
-function scrollActiveIntoView() {
-  const list = props.sheet ? sheetListRef.value : listRef.value
-  if (!list) return
-  const el = list.children[activeIndex.value] as HTMLElement | undefined
-  el?.scrollIntoView?.({ block: 'nearest' })
+function activeOptionElement(): HTMLElement | null {
+  return document.getElementById(optionId(activeIndex.value))
 }
 
-function sheetOptionElement(index = activeIndex.value): HTMLElement | null {
-  const list = sheetListRef.value
-  if (!list) return null
-  const buttons = list.querySelectorAll<HTMLElement>('[role="option"]')
-  return buttons[index] ?? buttons[0] ?? null
+async function scrollActiveIntoView() {
+  if (!activeOptionElement() && windowed.value) {
+    reveal(activeIndex.value)
+    await nextTick()
+  }
+  activeOptionElement()?.scrollIntoView?.({ block: 'nearest' })
 }
 
 function resolveSheetInitialFocus(): HTMLElement | null | undefined {
   const coarsePointer = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches === true
   if (coarsePointer) return undefined
   if (searchable.value && sheetSearchRef.value) return sheetSearchRef.value
-  return sheetOptionElement(activeIndex.value) ?? undefined
+  return activeOptionElement() ?? undefined
 }
 
-function focusSheetOption() {
-  const el = sheetOptionElement(activeIndex.value)
-  el?.scrollIntoView?.({ block: 'nearest' })
-  el?.focus({ preventScroll: true })
+async function focusSheetOption() {
+  await scrollActiveIntoView()
+  activeOptionElement()?.focus({ preventScroll: true })
 }
 
 function openPopover() {
@@ -295,10 +302,12 @@ function detachDesktopListeners() {
 
 watch(filterQuery, () => {
   activeIndex.value = 0
+  void nextTick(scrollActiveIntoView)
 })
 
-watch(open, (isOpen) => {
-  if (props.sheet) {
+watch([open, () => props.sheet], ([isOpen, sheet], [, wasSheet]) => {
+  if (sheet) {
+    if (!wasSheet) detachDesktopListeners()
     if (isOpen) {
       void nextTick(scrollActiveIntoView)
     }
@@ -375,9 +384,12 @@ onBeforeUnmount(detachDesktopListeners)
             <Icon name="x" :size="13" />
           </button>
         </div>
-        <div :id="listId" ref="sheetListRef" class="option-list" role="listbox" :aria-label="label">
+        <div :id="listId" ref="sheetListRef" class="option-list" :class="{ windowed }" role="listbox" :aria-label="label">
+          <div v-if="before" class="window-spacer" aria-hidden="true" :style="{ height: `${before}px` }" />
           <button
-            v-for="(option, index) in visibleOptions"
+            v-for="{ item: option, index } in optionRows"
+            :aria-posinset="index + 1"
+            :aria-setsize="visibleOptions.length"
             :id="optionId(index)"
             :key="String(option.value)"
             type="button"
@@ -402,6 +414,7 @@ onBeforeUnmount(detachDesktopListeners)
             <span v-if="option.hint" class="option-hint" :title="option.hint">{{ option.hint }}</span>
             <Icon v-if="option.value === modelValue" name="check" :size="18" :stroke="2.4" class="option-check" />
           </button>
+          <div v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
           <p v-if="!visibleOptions.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
         </div>
       </div>
@@ -475,9 +488,12 @@ onBeforeUnmount(detachDesktopListeners)
           </button>
         </div>
 
-        <div :id="listId" ref="listRef" class="select-options" role="listbox" :aria-label="label">
+        <div :id="listId" ref="listRef" class="select-options" :class="{ windowed }" role="listbox" :aria-label="label">
+          <div v-if="before" class="window-spacer" aria-hidden="true" :style="{ height: `${before}px` }" />
           <button
-            v-for="(option, index) in visibleOptions"
+            v-for="{ item: option, index } in optionRows"
+            :aria-posinset="index + 1"
+            :aria-setsize="visibleOptions.length"
             :id="optionId(index)"
             :key="String(option.value)"
             type="button"
@@ -502,6 +518,7 @@ onBeforeUnmount(detachDesktopListeners)
             <span class="select-option-label" :title="option.label">{{ option.label }}</span>
             <span v-if="option.hint" class="select-option-hint mono" :title="option.hint">{{ option.hint }}</span>
           </button>
+          <div v-if="after" class="window-spacer" aria-hidden="true" :style="{ height: `${after}px` }" />
           <p v-if="!visibleOptions.length" class="select-empty muted small">{{ tr('无匹配项') }}</p>
         </div>
       </div>

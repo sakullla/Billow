@@ -10,7 +10,7 @@ import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
-import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, resolveChain, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
+import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
 import {
   buildFrozenNodeOrder,
   collectNodeRegions,
@@ -32,7 +32,8 @@ const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 const grids = new Map<string, InstanceType<typeof ProxyNodeGrid>>()
 const snap = computed(() => store.snapshot.value)
-const catalog = computed(() => snap.value.node_catalog)
+const kernelRunning = computed(() => snap.value.kernel_running)
+const catalog = store.nodeCatalog
 /** Config `hidden: true` groups stay out of every list; chains still resolve through `catalog` (R29). */
 const listed = computed(() => listedGroups(catalog.value))
 const allGroupsHidden = computed(() => catalog.value.length > 0 && listed.value.length === 0)
@@ -149,7 +150,7 @@ function revealAuto(group: NodeGroup) {
 const autoNowKey = computed(() =>
   catalog.value.filter((group) => group.kind === 'auto').map((group) => `${group.name}=${group.now}`).join('\0'),
 )
-const catalogByName = computed(() => new Map(catalog.value.map((group) => [group.name, group])))
+const catalogByName = computed(() => store.nodeIndex.value.byName)
 
 /** A manual group's entry that is itself an automatic group (自动选择, 故障转移, 智能…). */
 function autoOf(node: NodeItem): NodeGroup | null {
@@ -159,20 +160,28 @@ function autoOf(node: NodeItem): NodeGroup | null {
 
 /** Where a group currently leads, ending at the server that carries the traffic. */
 function groupHops(group: NodeGroup): string[] {
-  const chain = resolveChain(group.name, catalog.value)
+  const chain = store.nodeIndex.value.resolve(group.name)
   return chain.length ? chain : group.now ? [group.now] : []
 }
 
 /** The server an auto entry currently resolves to, following nested groups (R14). */
 function viaOf(node: NodeItem): string {
   if (isSmartGroup(autoOf(node))) return ''
-  const chain = resolveChain(node.name, catalog.value)
+  const chain = store.nodeIndex.value.resolve(node.name)
   return chain[chain.length - 1] ?? ''
 }
 
 /** Fallback priority is the config order, independent of the current sort (R14). */
+const ranks = new WeakMap<NodeItem[], Map<string, number>>()
 function rankOf(group: NodeGroup, node: NodeItem): number {
-  return (catalogByName.value.get(group.name)?.nodes.findIndex((item) => item.name === node.name) ?? -1) + 1
+  const nodes = catalogByName.value.get(group.name)?.nodes
+  if (!nodes) return 0
+  let order = ranks.get(nodes)
+  if (!order) {
+    order = new Map(nodes.map((item, i) => [item.name, i + 1]))
+    ranks.set(nodes, order)
+  }
+  return order.get(node.name) ?? 0
 }
 
 /** Reveal a hidden automatic group and jump to it from the entry that uses it. */
@@ -274,26 +283,30 @@ function isFilterableProxyNode(node: NodeItem): boolean {
   )
 }
 
-const quickFilters = computed<QuickFilter[]>(() => {
-  const seen = new Set<string>()
-  let udpCount = 0
-  let chainedCount = 0
-  const protocolCounts = new Map<string, number>()
-
+// Shared groups often repeat the same servers. Classify each name just once
+// for the protocol, region and status filters.
+const distinctProxies = computed(() => {
+  const nodes = new Map<string, NodeItem>()
   for (const group of modeListed.value) {
     if (autoHidden(group)) continue
     for (const node of group.nodes) {
-      if (!isFilterableProxyNode(node) || seen.has(node.name)) {
-        continue
-      }
-      seen.add(node.name)
-      if (isUdpNode(node)) udpCount += 1
-      if (isChainedNode(node)) chainedCount += 1
-      const rawType = node.node_type.trim().toLowerCase()
-      if (rawType && !NON_PROTOCOL_TYPES.has(rawType)) {
-        const label = protocolLabel(node.node_type).trim()
-        if (label) protocolCounts.set(label, (protocolCounts.get(label) ?? 0) + 1)
-      }
+      if (!nodes.has(node.name) && isFilterableProxyNode(node)) nodes.set(node.name, node)
+    }
+  }
+  return nodes
+})
+
+const quickFilters = computed<QuickFilter[]>(() => {
+  let udpCount = 0
+  let chainedCount = 0
+  const protocolCounts = new Map<string, number>()
+  for (const node of distinctProxies.value.values()) {
+    if (isUdpNode(node)) udpCount += 1
+    if (isChainedNode(node)) chainedCount += 1
+    const rawType = node.node_type.trim().toLowerCase()
+    if (rawType && !NON_PROTOCOL_TYPES.has(rawType)) {
+      const label = protocolLabel(node.node_type).trim()
+      if (label) protocolCounts.set(label, (protocolCounts.get(label) ?? 0) + 1)
     }
   }
 
@@ -309,17 +322,9 @@ const quickFilters = computed<QuickFilter[]>(() => {
   return chips
 })
 
-const regionFilters = computed<NodeRegionCount[]>(() => {
-  const names: string[] = []
-  for (const group of modeListed.value) {
-    if (autoHidden(group)) continue
-    for (const node of group.nodes) {
-      if (!isFilterableProxyNode(node)) continue
-      names.push(node.name)
-    }
-  }
-  return collectNodeRegions(names)
-})
+const regionFilters = computed<NodeRegionCount[]>(() =>
+  collectNodeRegions(distinctProxies.value.keys(), { dedupe: false }),
+)
 
 const favoriteCount = computed(() => {
   const seen = new Set<string>()
@@ -438,7 +443,7 @@ function percentText(value: number): string {
 }
 
 function manifest(): NodeGroup[] {
-  return listedGroups(snap.value.node_catalog)
+  return listedGroups(store.nodeCatalog.value)
 }
 
 /** The group a first visit opens: the selected manual group, else the first manual one (R26). */
@@ -542,7 +547,7 @@ function dialerTargetLabel(node: NodeItem): string {
   if (!dp) return ''
   const group = catalogByName.value.get(dp)
   if (group) {
-    const chain = resolveChain(dp, catalog.value)
+    const chain = store.nodeIndex.value.resolve(dp)
     const leaf = chain[chain.length - 1]
     return leaf ? `${dp} › ${leaf}` : dp
   }
@@ -619,9 +624,11 @@ function isHiddenByFailed(node: NodeItem): boolean {
 }
 
 function sorted(groupName: string, nodes: NodeItem[]): NodeItem[] {
+  const favorites = store.groupFavorites(groupName)
+  if (sort.value === 'default' && !favorites.size) return nodes
   return sortProxyNodes(nodes, {
     sort: sort.value,
-    favorites: store.groupFavorites(groupName),
+    favorites,
     frozenOrder: frozenOrders.value?.get(groupName) ?? null,
     getDelayState: (node) => {
       const state = nodeState(node)
@@ -663,7 +670,10 @@ const filteredGroupData = computed(() => {
       nodes = sorted(group.name, nodes)
       // Quota/expiry pseudo-nodes leave the grid unless selected or searched for (R11).
       const info = needle.value ? [] : nodes.filter((node) => !node.selected && isInfoNode(node.name))
-      if (info.length) nodes = nodes.filter((node) => !info.includes(node))
+      if (info.length) {
+        const infoNodes = new Set(info)
+        nodes = nodes.filter((node) => !infoNodes.has(node))
+      }
       if (nodes === group.nodes && hiddenFailedCount === 0) return group
       return {
         ...group,
@@ -738,63 +748,26 @@ function nodeTone(node: NodeItem): string {
 }
 
 function groupNowDelay(group: NodeGroup): string {
-  const state = effectiveGroupDelay(group, catalog.value, store.testResults.value)
+  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
   if (!state.target) return ''
   return delayText(state.delay, state.failed)
 }
 
 function groupNowTone(group: NodeGroup): string {
-  const state = effectiveGroupDelay(group, catalog.value, store.testResults.value)
+  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
   if (!state.target) return 'none'
   return delayTone(state.delay, state.failed)
 }
 
-/** Latest local test time in the group; unknown groups show nothing rather than a fake time. */
-function groupTestedAt(group: NodeGroup): number | null {
-  let latest = 0
-  group.nodes.forEach((node) => {
-    const at = store.testTimes.value[node.name]
-    if (at && at > latest) latest = at
-  })
-  return latest || null
-}
-
-const failedNodeCount = computed(() => {
-  const seen = new Set<string>()
-  let count = 0
-  for (const group of modeListed.value) {
-    if (autoHidden(group)) continue
-    for (const node of group.nodes) {
-      if (
-        groupNamesSet.value.has(node.name) ||
-        BUILTIN_POLICIES.has(node.name.toUpperCase()) ||
-        isInfoNode(node.name) ||
-        seen.has(node.name)
-      ) {
-        continue
-      }
-      seen.add(node.name)
-      if (nodeState(node).failed) count += 1
-    }
-  }
-  return count
-})
-
-/** Distinct real proxies, ignoring groups, built-in policies and quota pseudo-nodes. */
 function countDistinct(predicate: (node: NodeItem) => boolean): number {
-  const seen = new Set<string>()
   let count = 0
-  for (const group of modeListed.value) {
-    if (autoHidden(group)) continue
-    for (const node of group.nodes) {
-      if (seen.has(node.name) || !isFilterableProxyNode(node)) continue
-      seen.add(node.name)
-      if (predicate(node)) count += 1
-    }
+  for (const node of distinctProxies.value.values()) {
+    if (predicate(node)) count += 1
   }
   return count
 }
 
+const failedNodeCount = computed(() => countDistinct((node) => nodeState(node).failed))
 const insecureNodeCount = computed(() => (insecureMarks.value ? countDistinct((node) => insecureOf(node).length > 0) : 0))
 /** Hidden by the timeout rule (R6); the backend never hides a selected node. */
 const autoHiddenCount = computed(() => countDistinct((node) => Boolean(node.auto_hidden) && !node.selected))
@@ -820,36 +793,58 @@ function probeNodes(nodes: string[], label: string) {
   store.openNetworkCheck('services', { nodes, label })
 }
 
-function groupFailedCount(group: NodeGroup): number {
-  const nodes = catalogByName.value.get(group.name)?.nodes ?? group.nodes
-  let count = 0
-  for (const node of nodes) {
-    if (!isFilterableProxyNode(node)) continue
-    if (nodeState(node).failed) count += 1
-  }
-  return count
+// Group headers are rendered even when their grid is folded. Keep node scans
+// out of the render path (including the v-memo dependency list).
+const groupStats = computed(() => {
+  const results = store.testResults.value
+  const times = store.testTimes.value
+  const proxies = distinctProxies.value
+  return new Map(groups.value.map((group) => {
+    let latest = 0
+    let failed = 0
+    let ok = 0
+    let best: { node: NodeItem; delay: number } | null = null
+    for (const node of group.nodes) {
+      const at = times[node.name]
+      if (at && at > latest) latest = at
+      if (!proxies.has(node.name)) continue
+      const live = results[node.name]
+      if (live ? live.failed : node.failed) {
+        failed++
+        continue
+      }
+      const delay = live ? live.delay : node.delay_ms
+      if (delay == null) continue
+      ok++
+      if (group.kind === 'manual' && delay > 0 && (!best || delay < best.delay)) best = { node, delay }
+    }
+    // Retry operates on the original group even when filters hide failures.
+    const original = catalogByName.value.get(group.name)
+    let retry = failed
+    if (original && original.nodes !== group.nodes) {
+      retry = 0
+      for (const node of original.nodes) {
+        if (proxies.has(node.name) && (results[node.name]?.failed ?? node.failed)) retry++
+      }
+    }
+    return [group.name, {
+      latest: latest || null, retry,
+      health: ok + failed > 0 ? { ok, tested: ok + failed } : null,
+      best: best?.node.selected ? null : best,
+    }]
+  }))
+})
+
+function groupTestedAt(group: NodeGroup) {
+  return groupStats.value.get(group.name)?.latest
 }
 
-function groupHealthStats(group: NodeGroup): { ok: number; tested: number } | null {
-  let tested = 0
-  let ok = 0
-  for (const node of group.nodes) {
-    if (
-      groupNamesSet.value.has(node.name) ||
-      BUILTIN_POLICIES.has(node.name.toUpperCase()) ||
-      isInfoNode(node.name)
-    ) {
-      continue
-    }
-    const state = nodeState(node)
-    if (state.failed) {
-      tested += 1
-    } else if (state.delay != null) {
-      tested += 1
-      ok += 1
-    }
-  }
-  return tested > 0 ? { ok, tested } : null
+function groupFailedCount(group: NodeGroup) {
+  return groupStats.value.get(group.name)?.retry ?? 0
+}
+
+function groupHealthStats(group: NodeGroup) {
+  return groupStats.value.get(group.name)?.health
 }
 
 function groupHealthText(group: NodeGroup): string {
@@ -864,15 +859,23 @@ function showGroupCount(group: NodeGroup): boolean {
   return !stats || stats.tested < group.nodes.length
 }
 
-function highlight(name: string) {
-  return highlightTokens(name, query.value)
-}
-
-/** The provider tag is dimmed; search hits still mark both parts. */
-function nameParts(name: string) {
-  const { prefix, rest } = splitNodePrefix(name)
-  return { prefix: prefix ? highlight(prefix) : [], rest: highlight(rest) }
-}
+/** Reuse the split/highlight work across overlapping windows for this search. */
+const nameParts = computed(() => {
+  const search = query.value
+  const split = (name: string) => {
+    const { prefix, rest } = splitNodePrefix(name)
+    return { prefix: prefix ? highlightTokens(prefix, search) : [], rest: highlightTokens(rest, search) }
+  }
+  const cache = new Map<string, ReturnType<typeof split>>()
+  return (name: string) => {
+    const hit = cache.get(name)
+    if (hit) return hit
+    const parts = split(name)
+    if (cache.size >= 512) cache.clear()
+    cache.set(name, parts)
+    return parts
+  }
+})
 
 function copyNodeName(node: NodeItem) {
   void store.copyText(node.name, tr('已复制节点名称：{0}', { 0: node.name }))
@@ -980,8 +983,8 @@ function probeMenuItem(divider = false): MenuItem {
     id: 'probe',
     label: tr('检测服务可用性'),
     icon: 'globe',
-    disabled: !snap.value.kernel_running,
-    reason: !snap.value.kernel_running ? tr('未连接') : undefined,
+    disabled: !kernelRunning.value,
+    reason: !kernelRunning.value ? tr('未连接') : undefined,
     divider,
     testId: 'probe-service',
   }
@@ -1011,7 +1014,7 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
     const isAuto = group.kind === 'auto'
     const busy = Boolean(store.busy[`select:${group.name}`])
     const alreadyPicked = isAuto ? group.fixed === node.name : node.selected
-    const offlineAuto = isAuto && !snap.value.kernel_running
+    const offlineAuto = isAuto && !kernelRunning.value
     items.push({
       id: 'pick',
       label: isAuto ? tr('固定此节点') : tr('选择此节点'),
@@ -1040,8 +1043,8 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
     id: 'test',
     label: tr('测试延迟'),
     icon: 'zap',
-    disabled: !snap.value.kernel_running || testBusy,
-    reason: !snap.value.kernel_running ? tr('未连接') : testBusy ? tr('测速中') : undefined,
+    disabled: !kernelRunning.value || testBusy,
+    reason: !kernelRunning.value ? tr('未连接') : testBusy ? tr('测速中') : undefined,
   })
   const favorited = store.isFavoriteNode(group.name, node.name)
   items.push({
@@ -1074,8 +1077,8 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
       id: 'bandwidth',
       label: tr('单节点带宽测速'),
       icon: 'activity',
-      disabled: !snap.value.kernel_running,
-      reason: !snap.value.kernel_running ? tr('未连接') : undefined,
+      disabled: !kernelRunning.value,
+      reason: !kernelRunning.value ? tr('未连接') : undefined,
       testId: 'node-bandwidth-test',
     })
   }
@@ -1132,20 +1135,8 @@ async function pick(group: NodeGroup, node: NodeItem) {
 }
 
 /** Lowest-latency tested proxy in a manual group, hidden if it is already selected. */
-function fastestCandidate(group: NodeGroup): { node: NodeItem; delay: number } | null {
-  if (group.kind !== 'manual' || !snap.value.kernel_running) return null
-  let best: { node: NodeItem; delay: number } | null = null
-  for (const node of group.nodes) {
-    if (groupNamesSet.value.has(node.name)) continue
-    if (BUILTIN_POLICIES.has(node.name.toUpperCase()) || isInfoNode(node.name)) continue
-    const state = nodeState(node)
-    if (state.failed || state.delay == null || state.delay <= 0) continue
-    if (!best || state.delay < best.delay) {
-      best = { node, delay: state.delay }
-    }
-  }
-  if (!best || best.node.selected) return null
-  return best
+function fastestCandidate(group: NodeGroup) {
+  return kernelRunning.value ? groupStats.value.get(group.name)?.best : null
 }
 
 async function pickFastest(group: NodeGroup) {
@@ -1169,7 +1160,7 @@ function groupTestProgressPct(name: string): number | null {
 
 function nodeTitle(group: NodeGroup): string | undefined {
   if (group.kind === 'manual') return undefined
-  if (group.pinnable) return snap.value.kernel_running ? tr('点选后固定使用该节点，可随时恢复自动') : tr('内核没有运行，连接后才能固定节点')
+  if (group.pinnable) return kernelRunning.value ? tr('点选后固定使用该节点，可随时恢复自动') : tr('内核没有运行，连接后才能固定节点')
   return tr('{0}组由内核自动择优，不可手动切换', { 0: groupTypeLabel(group) })
 }
 
@@ -1385,7 +1376,7 @@ onBeforeUnmount(() => {
 const moreMenuOpen = ref(false)
 const proxiesMoreItems = computed<MenuItem[]>(() => {
   const items: MenuItem[] = []
-  if (snap.value.kernel_running && failedNodeCount.value > 0) {
+  if (kernelRunning.value && failedNodeCount.value > 0) {
     items.push({
       id: 'retest-failed',
       label: tr('重测超时'),
@@ -1635,7 +1626,7 @@ onBeforeUnmount(() => {
           aria-live="polite"
         >{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
         <span
-          v-if="!snap.kernel_running && snap.node_catalog.length"
+          v-if="!kernelRunning && snap.node_catalog.length"
           id="proxy-test-hint"
           class="test-hint sr-only"
           data-testid="test-hint"
@@ -1656,9 +1647,9 @@ onBeforeUnmount(() => {
           v-else-if="snap.node_catalog.length"
           type="button"
           class="btn primary sm"
-          :disabled="!snap.kernel_running"
-          :aria-describedby="snap.kernel_running ? undefined : 'proxy-test-hint'"
-          :title="snap.kernel_running ? tr('测试全部节点延迟') : tr('连接后才能测速')"
+          :disabled="!kernelRunning"
+          :aria-describedby="kernelRunning ? undefined : 'proxy-test-hint'"
+          :title="kernelRunning ? tr('测试全部节点延迟') : tr('连接后才能测速')"
           data-testid="test-all"
           @click="store.testAll()"
         >
@@ -1682,7 +1673,7 @@ onBeforeUnmount(() => {
           >
             <Icon name="more" :size="15" />
             <span
-              v-if="snap.kernel_running && failedNodeCount > 0"
+              v-if="kernelRunning && failedNodeCount > 0"
               class="menu-trigger-badge warn mono"
               data-testid="proxies-more-failed-badge"
               aria-hidden="true"
@@ -1715,7 +1706,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="!snap.kernel_running && snap.node_catalog.length"
+      v-if="!kernelRunning && snap.node_catalog.length"
       class="proxies-connect-bar"
       data-testid="proxies-connect-bar"
     >
@@ -1774,7 +1765,7 @@ onBeforeUnmount(() => {
         @click="activeTag = null"
       >
         <span>{{ activeQuickFilter.label }}</span>
-        <span class="proxy-quick-count mono">{{ activeQuickFilter.count }}</span>
+        <span class="proxy-quick-count">{{ activeQuickFilter.count }}</span>
         <Icon name="x" :size="12" />
       </button>
       <button
@@ -1788,7 +1779,7 @@ onBeforeUnmount(() => {
       >
         <span class="region-flag" aria-hidden="true">{{ activeRegionFilter.flag }}</span>
         <span>{{ nodeRegionLabel(activeRegionFilter.id) }}</span>
-        <span class="proxy-quick-count mono">{{ activeRegionFilter.count }}</span>
+        <span class="proxy-quick-count">{{ activeRegionFilter.count }}</span>
         <Icon name="x" :size="12" />
       </button>
       <button
@@ -1801,7 +1792,7 @@ onBeforeUnmount(() => {
         @click="favoritesOnly = false"
       >
         <span>{{ tr('仅看收藏') }}</span>
-        <span class="proxy-quick-count mono">{{ favoriteCount }}</span>
+        <span class="proxy-quick-count">{{ favoriteCount }}</span>
         <Icon name="x" :size="12" />
       </button>
       <button
@@ -1814,7 +1805,7 @@ onBeforeUnmount(() => {
         @click="hideFailed = false"
       >
         <span>{{ tr('隐藏超时') }}</span>
-        <span class="proxy-quick-count mono">{{ failedNodeCount }}</span>
+        <span class="proxy-quick-count">{{ failedNodeCount }}</span>
         <Icon name="x" :size="12" />
       </button>
       <button
@@ -1827,7 +1818,7 @@ onBeforeUnmount(() => {
         @click="hideInsecure = false"
       >
         <span>{{ tr('隐藏不安全节点') }}</span>
-        <span class="proxy-quick-count mono">{{ insecureNodeCount }}</span>
+        <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
         <Icon name="x" :size="12" />
       </button>
       <button
@@ -1840,7 +1831,7 @@ onBeforeUnmount(() => {
         @click="showAutoGroups = false"
       >
         <span>{{ tr('显示自动策略组') }}</span>
-        <span class="proxy-quick-count mono">{{ totalAutoGroupCount }}</span>
+        <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
         <Icon name="x" :size="12" />
       </button>
       <button
@@ -1960,7 +1951,7 @@ onBeforeUnmount(() => {
               @click="showAutoGroups = !showAutoGroups"
             >
               <span>{{ tr('显示自动策略组') }}</span>
-              <span class="proxy-quick-count mono">{{ totalAutoGroupCount }}</span>
+              <span class="proxy-quick-count">{{ totalAutoGroupCount }}</span>
             </button>
             <button
               v-if="failedNodeCount > 0"
@@ -1972,7 +1963,7 @@ onBeforeUnmount(() => {
               @click="hideFailed = !hideFailed"
             >
               <span>{{ tr('隐藏超时') }}</span>
-              <span class="proxy-quick-count mono">{{ failedNodeCount }}</span>
+              <span class="proxy-quick-count">{{ failedNodeCount }}</span>
             </button>
             <button
               v-if="insecureNodeCount > 0"
@@ -1984,7 +1975,7 @@ onBeforeUnmount(() => {
               @click="hideInsecure = !hideInsecure"
             >
               <span>{{ tr('隐藏不安全节点') }}</span>
-              <span class="proxy-quick-count mono">{{ insecureNodeCount }}</span>
+              <span class="proxy-quick-count">{{ insecureNodeCount }}</span>
             </button>
             <template v-if="autoHiddenCount > 0">
               <button
@@ -2019,11 +2010,9 @@ onBeforeUnmount(() => {
               data-testid="quick-filter-favorites"
               @click="favoritesOnly = !favoritesOnly"
             >
-              <svg class="icon star-icon" width="12" height="12" viewBox="0 0 24 24" :fill="favoritesOnly ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
-              </svg>
+              <Icon name="star" class="star-icon" :size="12" :stroke="2" :filled="favoritesOnly" />
               <span>{{ tr('仅看收藏') }}</span>
-              <span class="proxy-quick-count mono">{{ favoriteCount }}</span>
+              <span class="proxy-quick-count">{{ favoriteCount }}</span>
             </button>
             <button
               v-for="chip in quickFilters"
@@ -2036,7 +2025,7 @@ onBeforeUnmount(() => {
               @click="toggleQuickTag(chip.id)"
             >
               <span>{{ chip.label }}</span>
-              <span class="proxy-quick-count mono">{{ chip.count }}</span>
+              <span class="proxy-quick-count">{{ chip.count }}</span>
             </button>
             <button
               v-if="hasActiveFilter"
@@ -2076,7 +2065,7 @@ onBeforeUnmount(() => {
             >
               <span class="region-flag" aria-hidden="true">{{ region.flag }}</span>
               <span>{{ nodeRegionLabel(region.id) }}</span>
-              <span class="proxy-quick-count mono">{{ region.count }}</span>
+              <span class="proxy-quick-count">{{ region.count }}</span>
             </button>
             <button
               v-if="hasActiveFilter && !quickFilters.length && favoriteCount === 0 && failedNodeCount === 0 && insecureNodeCount === 0 && autoHiddenCount === 0"
@@ -2172,7 +2161,7 @@ onBeforeUnmount(() => {
           @click="hideFailed = false"
         >{{ tr('显示超时节点') }}</button>
         <button
-          v-if="snap.kernel_running && !store.testing.value"
+          v-if="kernelRunning && !store.testing.value"
           type="button"
           class="btn ghost sm"
           data-testid="retest-failed-empty"
@@ -2207,7 +2196,7 @@ onBeforeUnmount(() => {
     <section
       v-for="(group, index) in groups"
       :key="group.name"
-      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, snap.kernel_running, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupTestedAt(group), groupFailedCount(group), busyKeys, store.isHomeGroupPinned(group.name)]"
+      v-memo="[group, autoNowKey, isOpen(group.name), view, compact, hideFailed, showAutoGroups, insecureMarks, nodeProbe, pendingSelectByGroup[group.name], quotaShownGroups.has(group.name), needle, activeTag, activeRegion, favoritesOnly, store.favoriteNodes.value, store.focusGroup.value, locatedNodeKey, kernelRunning, store.testProgress.value, store.testResults.value, store.activeTest.value, store.pendingTests.value.size, groupStats.get(group.name), busyKeys, store.isHomeGroupPinned(group.name)]"
       class="card group"
       :class="{ open: isOpen(group.name), located: store.focusGroup.value === group.name }"
       :data-group-card="group.name"
@@ -2239,7 +2228,7 @@ onBeforeUnmount(() => {
               <Icon v-if="group.kind === 'auto'" name="cpu" :size="13" />
               <span v-if="isSmartGroup(group) && group.now" class="muted">{{ tr('最近常用') }}</span>
               <ChainPath v-if="group.now" class="group-now-name" :hops="groupHops(group)" :groups="groupNamesSet" fold />
-              <span v-else class="group-now-name">{{ isSmartGroup(group) && snap.kernel_running ? tr('尚无使用记录') : group.kind === 'auto' ? tr('连接后显示') : '—' }}</span>
+              <span v-else class="group-now-name">{{ isSmartGroup(group) && kernelRunning ? tr('尚无使用记录') : group.kind === 'auto' ? tr('连接后显示') : '—' }}</span>
               <span v-if="groupNowDelay(group)" class="group-delay mono" :class="groupNowTone(group)">{{ groupNowDelay(group) }}</span>
               <span v-if="store.activeTest.value?.group === group.name" class="small mono" data-testid="group-test-progress" aria-live="polite">{{ tr('已测') }} {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}</span>
               <span v-else-if="groupTestedAt(group)" class="group-tested">{{ tr('测速') }} {{ formatRelative(groupTestedAt(group)!) }}</span>
@@ -2247,12 +2236,12 @@ onBeforeUnmount(() => {
           </span>
         </button>
         <div
-          v-if="(snap.kernel_running && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed"
+          v-if="(kernelRunning && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed"
           class="group-pill-actions"
           :data-testid="`group-pill-actions-${group.name}`"
         >
           <button
-            v-if="snap.kernel_running && groupFailedCount(group) > 0"
+            v-if="kernelRunning && groupFailedCount(group) > 0"
             type="button"
             class="btn ghost sm group-retest-failed"
             :disabled="store.testing.value"
@@ -2281,8 +2270,8 @@ onBeforeUnmount(() => {
             v-if="group.fixed"
             type="button"
             class="btn ghost sm group-unfix"
-            :disabled="!snap.kernel_running || Boolean(store.busy[`select:${group.name}`])"
-            :title="snap.kernel_running ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
+            :disabled="!kernelRunning || Boolean(store.busy[`select:${group.name}`])"
+            :title="kernelRunning ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
             :data-testid="`unfix-group-${group.name}`"
             @click="store.unfixGroup(group.name)"
           > {{ tr('恢复自动') }} </button>
@@ -2305,9 +2294,9 @@ onBeforeUnmount(() => {
           type="button"
           class="icon-btn group-test"
           :aria-label="tr('测速 {0}', { 0: group.name })"
-          :aria-describedby="snap.kernel_running ? undefined : 'proxy-test-hint'"
-          :title="snap.kernel_running ? tr('测试该组延迟') : tr('连接后才能测速')"
-          :disabled="!snap.kernel_running || store.testing.value"
+          :aria-describedby="kernelRunning ? undefined : 'proxy-test-hint'"
+          :title="kernelRunning ? tr('测试该组延迟') : tr('连接后才能测速')"
+          :disabled="!kernelRunning || store.testing.value"
           :aria-busy="store.activeTest.value?.group === group.name || undefined"
           :data-testid="`test-group-${group.name}`"
           @click="store.testGroup(group.name)"
@@ -2386,7 +2375,7 @@ onBeforeUnmount(() => {
             >{{ tr('显示超时节点') }}</button>
           </div>
           <p v-else-if="!group.nodes.length" class="muted small">
-            {{ hasSearchOrTag ? tr('没有匹配的节点') : snap.kernel_running ? tr('该组暂时没有可用节点，请检查资源页中的订阅源状态。') : tr('连接后加载订阅源节点。') }}
+            {{ hasSearchOrTag ? tr('没有匹配的节点') : kernelRunning ? tr('该组暂时没有可用节点，请检查资源页中的订阅源状态。') : tr('连接后加载订阅源节点。') }}
           </p>
           <div
             v-for="node in visibleNodes"
@@ -2442,7 +2431,7 @@ onBeforeUnmount(() => {
               <!-- An auto group entry says how it picks and where it currently points (R14). -->
               <span v-if="!dense && autoOf(node)" class="node-meta node-via" data-testid="node-via">
                 <span class="node-type strategy">{{ groupTypeLabel(autoOf(node)!) }}</span>
-                <span class="node-via-target" :title="viaOf(node) || undefined">{{ isSmartGroup(autoOf(node)) ? tr('按站点选择出口') : viaOf(node) ? `→ ${viaOf(node)}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}</span>
+                <span class="node-via-target" :title="viaOf(node) || undefined">{{ isSmartGroup(autoOf(node)) ? tr('按站点选择出口') : viaOf(node) ? `→ ${viaOf(node)}` : kernelRunning ? tr('→ 等待测速') : tr('→ 连接后显示') }}</span>
               </span>
               <span v-else-if="!dense" class="node-meta" :title="metaTitle(node) || undefined" data-testid="node-meta">
                 <span v-if="protocolLabel(node.node_type)" class="node-type">{{ protocolLabel(node.node_type) }}</span>
@@ -2490,20 +2479,7 @@ onBeforeUnmount(() => {
               :data-testid="`fav-node-${node.name}`"
               @click.stop="toggleNodeFavorite(group.name, node.name)"
             >
-              <svg
-                class="icon star-icon"
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                :fill="store.isFavoriteNode(group.name, node.name) ? 'currentColor' : 'none'"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
-              </svg>
+              <Icon name="star" class="star-icon" :size="13" :stroke="2" :filled="store.isFavoriteNode(group.name, node.name)" />
             </button>
             <button
               v-if="!isNodeSwitching(group.name, node.name) && autoOf(node) && !autoOf(node)!.hidden"
@@ -2533,10 +2509,10 @@ onBeforeUnmount(() => {
               class="delay"
               :class="[nodeTone(node), { busy: store.pendingTests.value.has(node.name), untested: !nodeDelay(node) }]"
               :aria-label="tr('测速 {0}', { 0: node.name })"
-              :aria-describedby="snap.kernel_running ? undefined : 'proxy-test-hint'"
-              :disabled="!snap.kernel_running || store.testing.value"
+              :aria-describedby="kernelRunning ? undefined : 'proxy-test-hint'"
+              :disabled="!kernelRunning || store.testing.value"
               :aria-busy="store.pendingTests.value.has(node.name) || undefined"
-              :title="snap.kernel_running ? tr('测试延迟') : tr('连接后才能测速')"
+              :title="kernelRunning ? tr('测试延迟') : tr('连接后才能测速')"
               :data-testid="`test-node-${node.name}`"
               @click="store.testNode(node.name)"
             >
@@ -2571,61 +2547,61 @@ onBeforeUnmount(() => {
           v-if="canPickNode(mobileSheetTarget.group) && mobileSheetTarget.group.kind === 'auto' && mobileSheetTarget.group.fixed !== mobileSheetTarget.node.name"
           type="button"
           class="mobile-node-action"
-          :disabled="!snap.kernel_running || isGroupSwitching(mobileSheetTarget.group.name)"
+          :disabled="!kernelRunning || isGroupSwitching(mobileSheetTarget.group.name)"
           data-testid="mobile-sheet-pin"
           @click="runMobileSheetAction('pick')"
         >
           <Icon name="pin" :size="16" />
           <span class="grow">{{ tr('固定到此节点') }}</span>
-          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+          <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
         </button>
         <button
           v-if="canPickNode(mobileSheetTarget.group) && mobileSheetTarget.group.kind === 'auto' && mobileSheetTarget.group.fixed === mobileSheetTarget.node.name"
           type="button"
           class="mobile-node-action"
-          :disabled="!snap.kernel_running || isGroupSwitching(mobileSheetTarget.group.name)"
+          :disabled="!kernelRunning || isGroupSwitching(mobileSheetTarget.group.name)"
           data-testid="mobile-sheet-unfix"
           @click="runMobileSheetAction('unfix')"
         >
           <Icon name="x" :size="16" />
           <span class="grow">{{ tr('取消固定') }}</span>
-          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+          <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
         </button>
         <button
           type="button"
           class="mobile-node-action"
-          :disabled="!snap.kernel_running || store.testing.value || store.pendingTests.value.has(mobileSheetTarget.node.name)"
+          :disabled="!kernelRunning || store.testing.value || store.pendingTests.value.has(mobileSheetTarget.node.name)"
           data-testid="mobile-sheet-test"
           @click="runMobileSheetAction('test')"
         >
           <Icon name="zap" :size="16" />
           <span class="grow">{{ tr('单节点测速') }}</span>
-          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+          <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
         </button>
         <button
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"
           type="button"
           class="mobile-node-action"
-          :disabled="!snap.kernel_running || !nodeProbe"
+          :disabled="!kernelRunning || !nodeProbe"
           data-testid="mobile-sheet-probe"
           @click="runMobileSheetAction('probe')"
         >
           <Icon name="globe" :size="16" />
           <span class="grow">{{ tr('单节点解锁检测') }}</span>
-          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+          <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
           <span v-else-if="!nodeProbe" class="muted small">{{ tr('当前不可用') }}</span>
         </button>
         <button
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"
           type="button"
           class="mobile-node-action"
-          :disabled="!snap.kernel_running"
+          :disabled="!kernelRunning"
           data-testid="mobile-sheet-bandwidth"
           @click="runMobileSheetAction('bandwidth')"
         >
           <Icon name="activity" :size="16" />
           <span class="grow">{{ tr('单节点带宽测速') }}</span>
-          <span v-if="!snap.kernel_running" class="muted small">{{ tr('未连接') }}</span>
+          <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
         </button>
         <button
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"

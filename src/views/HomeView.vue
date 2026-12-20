@@ -24,12 +24,12 @@ import {
   autoTypeLabel,
   isInfoNode,
   parseSubscriptionInfo,
-  resolveChain,
   usagePercent,
   type SubscriptionInfo,
 } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { requestProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
+import { useServerMode } from '../lib/webSession'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
 import type { Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
@@ -39,6 +39,21 @@ const store = useStore()
 const troubleshooting = ref<InstanceType<typeof TroubleshootingPanel>>()
 const snap = computed(() => store.snapshot.value)
 const connected = store.connected
+const serverMode = useServerMode()
+const lanOn = computed(() => snap.value.settings.allow_lan ?? snap.value.config_values.allow_lan ?? false)
+const lanHost = ref<string | null>(null)
+const lanEndpoint = computed(() => {
+  const port = snap.value.mixed_port ?? snap.value.settings.mixed_port ?? snap.value.config_values.mixed_port ?? 7890
+  return lanOn.value && lanHost.value ? `${lanHost.value}:${port}` : null
+})
+watch([serverMode, lanOn, connected], async ([server, on], _, onCleanup) => {
+  let valid = true
+  onCleanup(() => { valid = false })
+  lanHost.value = null
+  if (!server || !on) return
+  const host = await store.backend.lanAddress().catch(() => null)
+  if (valid && typeof host === 'string') lanHost.value = host
+}, { immediate: true })
 const trafficHistoryEnabled = computed(() => Boolean(store.app.value?.traffic_history))
 const desktop = computed(() => !store.isAndroid.value && !store.isIos.value)
 const profile = computed(() => store.current.value)
@@ -64,7 +79,7 @@ const homeGroupLimit = computed(() => (props.compact ? MOBILE_HOME_GROUP_LIMIT :
 const modeOptions = computed(() => MODES.map(({ id, label, icon }) => ({ id, label, icon })))
 
 const checkingVpn = computed(() => snap.value.packet_session_state === 'unknown' && !connected.value)
-const takeoverOn = computed(() => store.isIos.value || snap.value.packet_tunnel ? connected.value
+const takeoverOn = computed(() => serverMode.value || store.isIos.value || snap.value.packet_tunnel ? connected.value
   : store.isAndroid.value ? snap.value.vpn : snap.value.system_proxy || snap.value.tun)
 const status = computed(() => {
   if (store.restarting.value) return { word: tr('重启中'), tone: 'pending' }
@@ -207,7 +222,7 @@ function onGroupCardKeydown(event: KeyboardEvent, groupName: string) {
 const showAllGroups = ref(false)
 /** Config `hidden: true` groups stay out of the picker; chains below still pass through them (R29). The groups card also lists url-test / fallback groups, which can be pinned like select groups (R28). */
 const allPickableGroups = computed(() => {
-  const list = snap.value.node_catalog.filter(
+  const list = store.nodeCatalog.value.filter(
     (group) => canPickNode(group) && !group.hidden && (snap.value.mode === 'global' || group.name !== 'GLOBAL'),
   )
   const byName = new Map(list.map((group) => [group.name, group]))
@@ -290,7 +305,7 @@ const sheetRefreshStatus = computed(() => {
 })
 const pickerGroupName = ref<string | null>(null)
 const pickerGroup = computed(() =>
-  pickerGroupName.value ? snap.value.node_catalog.find((group) => group.name === pickerGroupName.value) ?? null : null,
+  pickerGroupName.value ? store.nodeIndex.value.byName.get(pickerGroupName.value) ?? null : null,
 )
 const welcomeDragging = ref(false)
 
@@ -457,7 +472,7 @@ const infoNodeQuota = computed<SubscriptionInfo | null>(() => {
   if (!profile.value || usage.value != null || profile.value.expire) return null
   const seen = new Set<string>()
   const texts: string[] = []
-  for (const group of snap.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     for (const node of group.nodes) {
       if (!isInfoNode(node.name)) continue
       const text = stripInfoPrefix(node.name)
@@ -495,6 +510,10 @@ const uptimeLabel = computed(() =>
 )
 
 const takeoverSummary = computed(() => {
+  if (serverMode.value) {
+    const scope = lanOn.value ? tr('局域网共享') : tr('仅本机代理')
+    return snap.value.tun ? `${scope} · TUN` : scope
+  }
   if (store.isAndroid.value || snap.value.packet_tunnel) return snap.value.vpn ? tr('VPN 已接管设备流量') : tr('VPN 未开启')
   const on: string[] = []
   if (snap.value.system_proxy) on.push(tr('系统代理'))
@@ -562,7 +581,7 @@ function uptimeText(seconds: number): string {
   return minutes > 0 ? tr('{0} 分', { 0: minutes }) : tr('不到 1 分')
 }
 
-const groupNames = computed(() => new Set(snap.value.node_catalog.map((group) => group.name)))
+const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
 
 /**
  * Home group cards always reserve a delay slot (R1). Nested policy groups follow
@@ -571,14 +590,14 @@ const groupNames = computed(() => new Set(snap.value.node_catalog.map((group) =>
 function groupDelay(group: NodeGroup): { text: string; tone: string } {
   const none = { text: '—', tone: 'none' }
   if (!snap.value.connected) return none
-  const state = effectiveGroupDelay(group, snap.value.node_catalog, store.testResults.value)
+  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
   if (!state.target || (!state.failed && state.delay == null)) return none
   return { text: delayText(state.delay, state.failed), tone: delayTone(state.delay, state.failed) }
 }
 
 /** 自动选择 › 香港 01 when a group points at another group, so the real server stays visible (R14). */
 function hopsOf(group: NodeGroup): string[] {
-  const chain = resolveChain(group.name, snap.value.node_catalog)
+  const chain = store.nodeIndex.value.resolve(group.name)
   return chain.length ? chain : group.now ? [group.now] : []
 }
 
@@ -724,7 +743,7 @@ onBeforeUnmount(() => {
       <LargeTitleHeader title="Billow" class="home-title">
         <template #actions>
           <button
-            v-if="desktop && snap.mixed_port"
+            v-if="desktop && !serverMode && snap.mixed_port"
             type="button"
             class="home-pill mono"
             :class="{ copied: portCopied }"
@@ -884,6 +903,45 @@ onBeforeUnmount(() => {
                 </p>
                 <div class="home-takeover-grid">
                   <div
+                    v-if="serverMode"
+                    class="home-takeover-cell"
+                    :class="{ active: lanOn, busy: store.busy.settings }"
+                    data-testid="web-lan"
+                    @click="store.openSettings('network', 'allow-lan')"
+                  >
+                    <div class="home-takeover-head">
+                      <span class="home-takeover-icon" :class="{ active: lanOn }"><Icon name="network" :size="14" /></span>
+                      <span class="home-takeover-title">{{ tr('局域网共享') }}</span>
+                      <span class="home-takeover-actions" @click.stop>
+                        <button
+                          type="button"
+                          class="icon-btn xs"
+                          :aria-label="tr('端口与局域网')"
+                          @click="store.openSettings('network', 'allow-lan')"
+                        >
+                          <Icon name="sliders" :size="13" />
+                        </button>
+                        <Toggle
+                          :model-value="lanOn"
+                          :busy="store.busy.settings"
+                          :label="tr('局域网共享')"
+                          data-testid="toggle-lan"
+                          @update:model-value="(on) => store.saveSettings({ allow_lan: on })"
+                        />
+                      </span>
+                    </div>
+                    <button
+                      v-if="lanEndpoint && connected"
+                      type="button"
+                      class="home-takeover-sub web-lan-copy"
+                      :title="tr('复制局域网代理地址')"
+                      data-testid="web-lan-copy"
+                      @click.stop="store.copyText(lanEndpoint, tr('已复制局域网代理地址'))"
+                    >{{ lanEndpoint }} <Icon name="copy" :size="12" /></button>
+                    <span v-else class="home-takeover-sub">{{ lanOn ? tr('端口与局域网') : tr('仅本机代理') }}</span>
+                  </div>
+                  <div
+                    v-else
                     class="home-takeover-cell"
                     :class="{ active: snap.system_proxy, busy: Boolean(store.busy.proxy) }"
                     @click="toggleSystemProxyTile"
@@ -959,7 +1017,7 @@ onBeforeUnmount(() => {
               @click="openNodePicker(primaryGroup.name)"
             >
               <span class="home-node-badge" :class="{ flag: Boolean(heroFlag) }" aria-hidden="true">
-                <template v-if="heroFlag">{{ heroFlag }}</template>
+                <span v-if="heroFlag" class="home-flag">{{ heroFlag }}</span>
                 <Icon v-else name="globe" :size="17" />
               </span>
               <span class="home-node-text">

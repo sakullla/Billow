@@ -17,7 +17,6 @@ import {
   groupTypeLabel,
   isInfoNode,
   protocolLabel,
-  resolveChain,
   splitNodePrefix,
 } from '../lib/format'
 import { tr } from '../lib/i18n'
@@ -34,7 +33,7 @@ import {
 import { highlightTokens, matchesTokens, splitQueryTokens, type HighlightPart } from '../lib/search'
 import { useStore } from '../lib/store'
 import { vDragScroll } from '../lib/ui/dragScroll'
-import { useVirtualList } from '../lib/ui/virtual'
+import { listContentTop, useVirtualList } from '../lib/ui/virtual'
 import type { NodeGroup, NodeItem } from '../lib/types'
 
 const BUILTIN_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
@@ -116,6 +115,8 @@ const emit = defineEmits<{ close: [] }>()
 
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
+const kernelRunning = computed(() => snap.value.kernel_running)
+const connected = computed(() => snap.value.connected)
 const modalOpen = computed(() => props.open && Boolean(props.group))
 
 const query = ref('')
@@ -129,14 +130,14 @@ const switchingNode = ref<string | null>(null)
 const unfixing = ref(false)
 const failedNode = ref<{ name: string; reason: string } | null>(null)
 const listEl = ref<HTMLElement | null>(null)
-const rowHeight = ref(56)
+const rowHeight = ref(54)
 let openScrollRaf: number | null = null
 
 watch(sortMode, (value) => writeSortPref(value))
 watch(hideFailed, (value) => writeBoolPref(PICKER_HIDE_FAILED_KEY, value))
 
 watch(
-  () => [props.open, props.group?.name] as const,
+  [() => props.open, () => props.group?.name] as const,
   ([isOpen], prev) => {
     if (isOpen || (prev && prev[1] !== props.group?.name)) {
       query.value = ''
@@ -175,10 +176,10 @@ watch(
       const container = listEl.value
       const scroller = container?.closest<HTMLElement>('.modal-body')
       if (!container || !scroller) return
-      const activeIndex = rowModels.value.findIndex((item) => item.node.name === activeName)
+      const activeIndex = filteredNodes.value.findIndex((node) => node.name === activeName)
       if (activeIndex < 0) return
       if (windowed.value) {
-        const listTop = container.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - scroller.clientTop
+        const listTop = listContentTop(container, scroller)
         const head = scroller.querySelector<HTMLElement>('.node-picker-head')
         const targetTop = Math.max(0, listTop + activeIndex * rowHeight.value - (scroller.clientHeight - (head?.offsetHeight ?? 0)) / 2)
         scroller.scrollTop = targetTop
@@ -212,20 +213,21 @@ const isSwitching = computed(
     unfixing.value ||
     Boolean(props.group && store.busy[`select:${props.group.name}`]),
 )
-const offlineAutoGroup = computed(() => Boolean(props.group) && !snap.value.kernel_running && props.group!.kind !== 'manual')
+const offlineAutoGroup = computed(() => Boolean(props.group) && !kernelRunning.value && props.group!.kind !== 'manual')
 const rowDisabled = computed(() => isSwitching.value || offlineAutoGroup.value)
 
-const catalogByName = computed(() => new Map(snap.value.node_catalog.map((item) => [item.name, item])))
-const groupNames = computed(() => new Set(snap.value.node_catalog.map((item) => item.name)))
+const catalogByName = computed(() => store.nodeIndex.value.byName)
+const groupNames = computed(() => new Set(store.nodeCatalog.value.map((item) => item.name)))
 
 function nestedGroupOf(node: NodeItem): NodeGroup | null {
   return catalogByName.value.get(node.name) ?? null
 }
 
 function viaOf(node: NodeItem): string {
-  if (isSmartGroup(nestedGroupOf(node))) return ''
-  const chain = resolveChain(node.name, snap.value.node_catalog)
-  return chain[chain.length - 1] ?? catalogByName.value.get(node.name)?.now ?? ''
+  const nested = nestedGroupOf(node)
+  if (!nested || isSmartGroup(nested)) return ''
+  const chain = store.nodeIndex.value.resolve(node.name)
+  return chain[chain.length - 1] ?? nested.now
 }
 
 function tagLabel(node: NodeItem, tag: string): string {
@@ -238,15 +240,15 @@ function tagLabel(node: NodeItem, tag: string): string {
 const currentHops = computed(() => {
   const group = props.group
   if (!group) return []
-  const chain = resolveChain(group.name, snap.value.node_catalog)
+  const chain = store.nodeIndex.value.resolve(group.name)
   return chain.length ? chain : group.now ? [group.now] : []
 })
 
 const currentDelay = computed(() => {
   const none = { text: '—', tone: 'none' }
   const group = props.group
-  if (!group || !snap.value.connected) return none
-  const state = effectiveGroupDelay(group, snap.value.node_catalog, store.testResults.value)
+  if (!group || !connected.value) return none
+  const state = effectiveGroupDelay(group, store.nodeIndex.value, store.testResults.value)
   if (!state.target || (!state.failed && state.delay == null)) return none
   return { text: delayText(state.delay, state.failed), tone: delayTone(state.delay, state.failed) }
 })
@@ -309,12 +311,13 @@ function isFilterableProxyNode(node: NodeItem): boolean {
   )
 }
 
+const filterableNodes = computed(() => props.group?.nodes.filter(isFilterableProxyNode) ?? [])
+
 const protocolFilters = computed<{ label: string; count: number }[]>(() => {
   const group = props.group
   if (!group) return []
   const counts = new Map<string, number>()
-  for (const node of group.nodes) {
-    if (!isFilterableProxyNode(node)) continue
+  for (const node of filterableNodes.value) {
     const rawType = node.node_type.trim().toLowerCase()
     if (!rawType || NON_PROTOCOL_TYPES.has(rawType)) continue
     const label = protocolLabel(node.node_type).trim()
@@ -326,16 +329,9 @@ const protocolFilters = computed<{ label: string; count: number }[]>(() => {
     .map(([label, count]) => ({ label, count }))
 })
 
-const regionFilters = computed<NodeRegionCount[]>(() => {
-  const group = props.group
-  if (!group) return []
-  const names: string[] = []
-  for (const node of group.nodes) {
-    if (!isFilterableProxyNode(node)) continue
-    names.push(node.name)
-  }
-  return collectNodeRegions(names)
-})
+const regionFilters = computed<NodeRegionCount[]>(() =>
+  collectNodeRegions(filterableNodes.value.map((node) => node.name)),
+)
 
 watch(protocolFilters, (items) => {
   if (activeProtocol.value && !items.some((item) => item.label === activeProtocol.value)) {
@@ -461,21 +457,25 @@ const filteredResult = computed(() => {
   const group = props.group
   if (!group) return { nodes: [] as NodeItem[], hiddenFailedMatched: 0 }
   const tokens = queryTokens.value
+  const protocol = activeProtocol.value
+  const region = activeRegion.value
+  const onlyFavorites = favoritesOnly.value && favoriteCount.value > 0
+  const skipFailures = hideFailed.value && (failedNodeCount.value > 0 || (frozenFailedNames.value?.size ?? 0) > 0)
   const favs = groupFavorites.value
   let hiddenFailedMatched = 0
   const matched = group.nodes.filter((node) => {
     if (!tokens.length && !node.selected && isInfoNode(node.name)) return false
-    if (activeProtocol.value) {
-      if (!isFilterableProxyNode(node) || protocolLabel(node.node_type).trim() !== activeProtocol.value) {
+    if (protocol) {
+      if (!isFilterableProxyNode(node) || protocolLabel(node.node_type).trim() !== protocol) {
         return false
       }
     }
-    if (activeRegion.value) {
-      if (!isFilterableProxyNode(node) || !matchesNodeRegion(node.name, activeRegion.value)) {
+    if (region) {
+      if (!isFilterableProxyNode(node) || !matchesNodeRegion(node.name, region)) {
         return false
       }
     }
-    if (favoritesOnly.value && favoriteCount.value > 0 && !favs.has(node.name)) {
+    if (onlyFavorites && !favs.has(node.name)) {
       return false
     }
     if (tokens.length) {
@@ -490,12 +490,13 @@ const filteredResult = computed(() => {
       ].join(' ')
       if (!matchesTokens(haystack, tokens)) return false
     }
-    if (hideFailed.value && (failedNodeCount.value > 0 || (frozenFailedNames.value?.size ?? 0) > 0) && isHiddenByFailed(node)) {
+    if (skipFailures && isHiddenByFailed(node)) {
       hiddenFailedMatched += 1
       return false
     }
     return true
   })
+  if (sortMode.value === 'default' && !favs.size) return { nodes: matched, hiddenFailedMatched }
   const sorted = sortProxyNodes(matched, {
     sort: sortMode.value,
     favorites: favs,
@@ -538,13 +539,21 @@ interface PickerRowModel {
   testing: boolean
 }
 
-/** Precomputed row view-models keep large-group rendering and virtualization free of repeated template work (R4). */
-const rowModels = computed<PickerRowModel[]>(() => {
+const VIRTUAL_THRESHOLD = 40
+const windowed = computed(() => filteredNodes.value.length > VIRTUAL_THRESHOLD)
+const vlist = useVirtualList(computed(() => filteredNodes.value.length), () => rowHeight.value, 4)
+
+// Slice before formatting names, tags and nested routes. Keep absolute indices
+// for keyboard navigation and error labels even after the window moves.
+const visibleRows = computed<PickerRowModel[]>(() => {
   const group = props.group
   if (!group) return []
   const favs = groupFavorites.value
   const pending = store.pendingTests.value
-  return filteredNodes.value.map((node, index) => {
+  const nodes = filteredNodes.value
+  const { start, end } = windowed.value ? vlist.window.value : { start: 0, end: nodes.length }
+  return nodes.slice(start, end).map((node, offset) => {
+    const index = start + offset
     const parts = nameParts(node.name)
     const nested = nestedGroupOf(node)
     const state = nodeState(node)
@@ -584,18 +593,11 @@ const rowModels = computed<PickerRowModel[]>(() => {
   })
 })
 
-const VIRTUAL_THRESHOLD = 40
-const windowed = computed(() => rowModels.value.length > VIRTUAL_THRESHOLD)
-const vlist = useVirtualList(computed(() => rowModels.value.length), () => rowHeight.value, 6)
-const visibleRows = computed(() =>
-  windowed.value ? rowModels.value.slice(vlist.window.value.start, vlist.window.value.end) : rowModels.value,
-)
-
 let lastContentTop = 0
 let activeScroller: HTMLElement | null = null
 
 watch(
-  [modalOpen, listEl, windowed, () => rowModels.value.length],
+  [modalOpen, listEl, windowed, () => filteredNodes.value.length],
   ([isOpen, container, isWindowed], _, onCleanup) => {
     if (!isOpen || !container || !isWindowed) {
       activeScroller = null
@@ -606,20 +608,20 @@ watch(
     activeScroller = scroller
     const syncScroll = () => vlist.measure(scroller, lastContentTop)
     const measure = () => {
-      const item = container.querySelector<HTMLElement>('.node-picker-item')
-      const measuredHeight = item?.getBoundingClientRect().height
+      const item = container.querySelector<HTMLElement>('.node-picker-item:not(.failed)')
+      const measuredHeight = item?.offsetHeight
       if (measuredHeight && measuredHeight > 20) {
         rowHeight.value = Math.round(measuredHeight) + 2
       }
-      const top = container.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-      lastContentTop = scroller.scrollTop + top - scroller.clientTop
+      lastContentTop = listContentTop(container, scroller)
       syncScroll()
     }
     measure()
     scroller.addEventListener('scroll', syncScroll, { passive: true })
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(scroller)
-    observer?.observe(container)
+    const head = scroller.querySelector('.node-picker-head')
+    if (head) observer?.observe(head)
     onCleanup(() => {
       observer?.disconnect()
       scroller.removeEventListener('scroll', syncScroll)
@@ -652,11 +654,9 @@ function onChipRowWheel(event: WheelEvent) {
 
 const fastestCandidate = computed<{ node: NodeItem; delay: number } | null>(() => {
   const group = props.group
-  if (!group || !canPickNode(group) || !snap.value.kernel_running) return null
+  if (!group || !canPickNode(group) || !kernelRunning.value) return null
   let best: { node: NodeItem; delay: number } | null = null
-  for (const node of group.nodes) {
-    if (groupNames.value.has(node.name)) continue
-    if (BUILTIN_POLICIES.has(node.name.toUpperCase()) || isInfoNode(node.name)) continue
+  for (const node of filterableNodes.value) {
     const state = nodeState(node)
     if (state.failed || state.delay == null || state.delay <= 0) continue
     if (!best || state.delay < best.delay) {
@@ -673,8 +673,8 @@ const fastestCandidate = computed<{ node: NodeItem; delay: number } | null>(() =
 const testingGroup = computed(
   () => Boolean(props.group) && (store.activeTest.value?.group === props.group!.name || Boolean(store.busy[`test:${props.group!.name}`])),
 )
-const testDisabled = computed(() => !snap.value.kernel_running || store.testing.value || isSwitching.value)
-const unfixDisabled = computed(() => !snap.value.kernel_running || isSwitching.value)
+const testDisabled = computed(() => !kernelRunning.value || store.testing.value || isSwitching.value)
+const unfixDisabled = computed(() => !kernelRunning.value || isSwitching.value)
 
 function requestClose() {
   if (isSwitching.value) return
@@ -780,10 +780,10 @@ function focusSearchInput() {
 }
 
 async function focusRowAt(targetIndex: number) {
-  const total = rowModels.value.length
+  const total = filteredNodes.value.length
   if (total <= 0) return
   const clamped = Math.min(Math.max(0, targetIndex), total - 1)
-  const target = rowModels.value[clamped]
+  const target = filteredNodes.value[clamped]
   if (!target) return
   if (windowed.value) {
     const scroller = activeScroller ?? listEl.value?.closest<HTMLElement>('.modal-body') ?? null
@@ -798,7 +798,7 @@ async function focusRowAt(targetIndex: number) {
     }
   }
   const el = listEl.value?.querySelector<HTMLElement>(
-    `[data-picker-node="${CSS.escape(target.node.name)}"]:not(:disabled)`,
+    `[data-picker-node="${CSS.escape(target.name)}"]:not(:disabled)`,
   )
   if (el) {
     el.focus({ preventScroll: false })
@@ -828,7 +828,7 @@ function onRowKeydown(event: KeyboardEvent, rowIndex: number) {
   }
   if (event.key === 'End') {
     event.preventDefault()
-    void focusRowAt(rowModels.value.length - 1)
+    void focusRowAt(filteredNodes.value.length - 1)
   }
 }
 
@@ -840,7 +840,7 @@ function onSearchKeydown(event: KeyboardEvent) {
     return
   }
   if (event.key === 'ArrowDown') {
-    if (rowModels.value.length > 0 && !offlineAutoGroup.value) {
+    if (filteredNodes.value.length > 0 && !offlineAutoGroup.value) {
       event.preventDefault()
       void focusRowAt(0)
     }
@@ -895,7 +895,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             class="btn ghost sm node-picker-unfix"
             :disabled="unfixDisabled"
             :aria-busy="unfixing || undefined"
-            :title="snap.kernel_running ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
+            :title="kernelRunning ? tr('解除固定，由组策略重新选择节点') : tr('内核没有运行')"
             data-testid="node-picker-unfix"
             @click="unfix"
           >
@@ -963,13 +963,13 @@ function onSearchKeydown(event: KeyboardEvent) {
                 ? tr('测速中 ({0}/{1})', { 0: store.testProgress.value.tested, 1: store.testProgress.value.total })
                 : tr('测速中')
               : tr('测试该组延迟')"
-            :title="snap.kernel_running ? tr('测试该组延迟') : tr('连接后才能测速')"
+            :title="kernelRunning ? tr('测试该组延迟') : tr('连接后才能测速')"
             data-testid="node-picker-test"
             @click="store.testGroup(group.name)"
           >
             <span v-if="testingGroup" class="spinner xs" aria-hidden="true" />
             <Icon v-else name="zap" :size="14" />
-            <span v-if="testingGroup && store.testProgress.value.total > 0" class="mono">
+            <span v-if="testingGroup && store.testProgress.value.total > 0" class="picker-number">
               {{ store.testProgress.value.tested }}/{{ store.testProgress.value.total }}
             </span>
             <span v-else>{{ tr('测速') }}</span>
@@ -1009,7 +1009,7 @@ function onSearchKeydown(event: KeyboardEvent) {
           >
             <Icon name="filter" :size="12" />
             <span>{{ tr('筛选') }}</span>
-            <span v-if="secondaryFilterCount > 0" class="mono">{{ secondaryFilterCount }}</span>
+            <span v-if="secondaryFilterCount > 0" class="picker-number">{{ secondaryFilterCount }}</span>
           </button>
           <button
             v-if="compact && !mobileFiltersOpen && activeRegionMeta"
@@ -1042,11 +1042,9 @@ function onSearchKeydown(event: KeyboardEvent) {
             data-testid="node-picker-favorites-only"
             @click="favoritesOnly = !favoritesOnly"
           >
-            <svg class="icon star-icon" width="12" height="12" viewBox="0 0 24 24" :fill="favoritesOnly ? 'currentColor' : 'none'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
-            </svg>
+            <Icon name="star" class="star-icon" :size="12" :stroke="2" :filled="favoritesOnly" />
             <span>{{ tr('仅看收藏') }}</span>
-            <span class="mono">{{ favoriteCount }}</span>
+            <span class="picker-number">{{ favoriteCount }}</span>
           </button>
           <button
             v-if="failedNodeCount > 0 || hideFailed"
@@ -1060,10 +1058,10 @@ function onSearchKeydown(event: KeyboardEvent) {
           >
             <Icon name="eye-off" :size="13" />
             <span>{{ tr('隐藏超时') }}</span>
-            <span v-if="failedNodeCount > 0" class="mono">{{ failedNodeCount }}</span>
+            <span v-if="failedNodeCount > 0" class="picker-number">{{ failedNodeCount }}</span>
           </button>
           <button
-            v-if="snap.kernel_running && !store.testing.value && failedNodeCount > 0"
+            v-if="kernelRunning && !store.testing.value && failedNodeCount > 0"
             type="button"
             class="chip sm node-picker-hide-failed"
             :disabled="isSwitching"
@@ -1103,7 +1101,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             >
               <span class="region-flag" aria-hidden="true">{{ region.flag }}</span>
               <span>{{ nodeRegionLabel(region.id) }}</span>
-              <span class="node-picker-chip-count mono">{{ region.count }}</span>
+              <span class="node-picker-chip-count">{{ region.count }}</span>
             </button>
             <button
               v-if="hasActiveFilter && !protocolFilters.length"
@@ -1138,7 +1136,7 @@ function onSearchKeydown(event: KeyboardEvent) {
               @click="toggleProtocolFilter(proto.label)"
             >
               <span>{{ proto.label }}</span>
-              <span class="node-picker-chip-count mono">{{ proto.count }}</span>
+              <span class="node-picker-chip-count">{{ proto.count }}</span>
             </button>
             <button
               v-if="hasActiveFilter"
@@ -1154,7 +1152,7 @@ function onSearchKeydown(event: KeyboardEvent) {
           </div>
         </div>
 
-        <p v-if="!snap.kernel_running" class="muted small node-picker-offline" data-testid="node-picker-offline-hint">
+        <p v-if="!kernelRunning" class="muted small node-picker-offline" data-testid="node-picker-offline-hint">
           {{ offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点、测速或恢复自动。') : tr('未连接时无法测速或恢复自动，连接后可用。') }}
         </p>
       </div>
@@ -1200,7 +1198,7 @@ function onSearchKeydown(event: KeyboardEvent) {
         <div
           v-if="windowed && vlist.offset.value"
           class="node-picker-spacer"
-          :style="{ height: `${vlist.offset.value}px` }"
+          :style="{ height: `${vlist.offset.value - 2}px` }"
           aria-hidden="true"
         />
         <div
@@ -1245,7 +1243,7 @@ function onSearchKeydown(event: KeyboardEvent) {
                 <span v-if="row.nestedGroup" class="node-meta node-via" data-testid="picker-node-via">
                   <span class="node-type strategy">{{ row.nestedLabel }}</span>
                   <span class="node-via-target" :title="row.via || undefined">
-                    {{ row.nestedSmart ? tr('按站点选择出口') : row.via ? `→ ${row.via}` : snap.kernel_running ? tr('→ 等待测速') : tr('→ 连接后显示') }}
+                    {{ row.nestedSmart ? tr('按站点选择出口') : row.via ? `→ ${row.via}` : kernelRunning ? tr('→ 等待测速') : tr('→ 连接后显示') }}
                   </span>
                 </span>
                 <span v-else class="node-meta" data-testid="picker-node-meta">
@@ -1282,34 +1280,21 @@ function onSearchKeydown(event: KeyboardEvent) {
               :data-testid="`picker-fav-node-${row.node.name}`"
               @click.stop="toggleFavorite(row.node)"
             >
-              <svg
-                class="icon star-icon"
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                :fill="row.favorited ? 'currentColor' : 'none'"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
-              >
-                <path d="m12 2.6 2.9 5.88 6.5.95-4.7 4.58 1.11 6.47L12 17.42 6.19 20.48 7.3 14.01 2.6 9.43l6.5-.95Z" />
-              </svg>
+              <Icon name="star" class="star-icon" :size="13" :stroke="2" :filled="row.favorited" />
             </button>
 
             <button
               v-if="switchingNode !== row.node.name && row.canTest"
               type="button"
-              class="delay mono node-picker-node-test"
+              class="delay node-picker-node-test"
               :class="[
                 row.tone,
                 { busy: row.testing, untested: !row.delayLabel },
               ]"
-              :disabled="!snap.kernel_running || store.testing.value || isSwitching"
+              :disabled="!kernelRunning || store.testing.value || isSwitching"
               :aria-busy="row.testing || undefined"
               :aria-label="tr('测速 {0}', { 0: row.node.name })"
-              :title="snap.kernel_running ? tr('测试延迟') : tr('连接后才能测速')"
+              :title="kernelRunning ? tr('测试延迟') : tr('连接后才能测速')"
               :data-testid="`picker-test-node-${row.node.name}`"
               @click.stop="store.testNode(row.node.name)"
             >
@@ -1324,7 +1309,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             </button>
             <span
               v-else-if="switchingNode !== row.node.name && row.delayLabel"
-              class="delay mono node-picker-delay-static"
+              class="delay node-picker-delay-static"
               :class="row.tone"
             >{{ row.delayLabel }}</span>
           </div>
@@ -1350,7 +1335,7 @@ function onSearchKeydown(event: KeyboardEvent) {
         <div
           v-if="windowed && vlist.tail.value"
           class="node-picker-spacer"
-          :style="{ height: `${vlist.tail.value}px` }"
+          :style="{ height: `${vlist.tail.value - 2}px` }"
           aria-hidden="true"
         />
       </div>
@@ -1455,6 +1440,10 @@ function onSearchKeydown(event: KeyboardEvent) {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent-ink);
+}
+
+.picker-number {
+  font-variant-numeric: tabular-nums;
 }
 
 .node-picker-chip-count {

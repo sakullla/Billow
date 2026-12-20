@@ -137,10 +137,7 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
 
   it('reports a clipboard without an image in the scan section', async () => {
     await mountDialog()
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { read: vi.fn().mockResolvedValue([]) },
-    })
+    vi.spyOn(navigator.clipboard, 'read').mockResolvedValue([])
     await chooseKind('qr')
     q('[data-testid="add-qr-clipboard"]')!.click()
     await settle(80)
@@ -160,13 +157,23 @@ describe('AddProfileDialog: one entry for links, files and QR codes (R5, R8)', (
 })
 
 describe('AddProfileDialog clipboard prompt and composite profile tab (R3, R8)', () => {
-  it('checks clipboard once on open with redacted preview, supports one-click import and session dismiss, and stays silent on permission denial', async () => {
+  it('waits for an explicit paste when the WebView has no Permissions API', async () => {
+    vi.spyOn(navigator, 'permissions', 'get').mockReturnValue(undefined as unknown as Permissions)
+    const readText = vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('https://example.org/feed')
+    await mountDialog()
+    expect(readText).not.toHaveBeenCalled()
+    expect(q('[data-testid="add-clipboard-banner"]')).toBeNull()
+
+    q('[data-testid="paste-url"]')!.click()
+    await flushPromises()
+    expect(readText).toHaveBeenCalledTimes(1)
+    expect(q<HTMLInputElement>('[data-testid="add-url-input"]')!.value).toBe('https://example.org/feed')
+  })
+
+  it('checks clipboard once with prior permission, redacts the preview and supports import and session dismiss', async () => {
     vi.useFakeTimers()
-    const readText = vi.fn().mockResolvedValue('https://clip.example.com/sub?token=topsecret999')
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { readText },
-    })
+    vi.spyOn(navigator.permissions, 'query').mockResolvedValue({ state: 'granted' } as PermissionStatus)
+    const readText = vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('https://clip.example.com/sub?token=topsecret999')
 
     const backend = createDemoBackend()
     const store = createStore(backend)

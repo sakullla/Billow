@@ -399,6 +399,11 @@ pre,
   text-align: left;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
+.side-search .icon,
+.settings-search > .icon,
+.sidebar-toggle .icon {
+  color: color-mix(in srgb, var(--text-3) 45%, var(--grad-a));
+}
 .side-search:hover {
   background: var(--surface);
   border-color: var(--border-input);
@@ -448,24 +453,50 @@ pre,
   font-weight: 520;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
 }
-.nav-item:not(.active) .icon,
-.compact .tab:not(.active) .icon,
-.settings-tab:not(.active) .icon {
-  --icon-accent: color-mix(in srgb, currentColor 74%, transparent);
+/* The edge stays crisp while the translucent face picks up the surface below. */
+.nav-icon {
+  --icon-light: color-mix(in srgb, var(--tint-cyan-ink) 65%, #55dded);
+  --icon-deep: var(--accent);
+  --icon-wash: 0.36;
 }
-.nav-item .icon {
-  color: var(--text-3);
-  transition: color var(--dur-fast) var(--ease);
+.nav-icon:is([data-icon='globe'], [data-icon='activity'], [data-icon='network'], [data-icon='shield']) {
+  --icon-light: color-mix(in srgb, var(--good-ink) 70%, #45e7cc);
+  --icon-deep: var(--tint-cyan-ink);
+}
+.nav-icon:is([data-icon='layers'], [data-icon='route'], [data-icon='cpu'], [data-icon='apps']) {
+  --icon-light: color-mix(in srgb, var(--tint-blue-ink) 66%, #6edfff);
+  --icon-deep: var(--tint-violet-ink);
+}
+.nav-icon:is([data-icon='terminal'], [data-icon='settings'], [data-icon='sliders']) {
+  --icon-light: color-mix(in srgb, var(--text-3) 45%, var(--tint-blue-ink));
+  --icon-deep: var(--accent-ink);
+}
+:root[data-palette='graphite'] .nav-icon {
+  --icon-light: var(--text-3);
+  --icon-deep: var(--text-2);
+}
+:is(.nav-item, .tab, .settings-tab).active .nav-icon {
+  --icon-light: color-mix(in srgb, var(--grad-a) 72%, white);
+  --icon-deep: var(--accent-ink);
+  --icon-wash: 0.6;
+}
+:is(.nav-item, .settings-tab):hover .nav-icon {
+  --icon-wash: 0.52;
+}
+@media (forced-colors: active) {
+  .nav-icon {
+    stroke: currentColor;
+  }
+  .nav-icon path {
+    fill: none;
+  }
 }
 .nav-item:hover:not(.active) {
   background: var(--hover);
   color: var(--text);
 }
-.nav-item:hover:not(.active) .icon {
-  color: var(--text-2);
-}
 .nav-item.active {
-  background: var(--surface);
+  background: linear-gradient(110deg, var(--accent-soft), var(--accent-tint)), var(--surface);
   color: var(--text);
   font-weight: 620;
   box-shadow: 0 1px 2px rgba(22, 23, 26, 0.06), inset 0 0 0 1px var(--card-border);
@@ -480,9 +511,6 @@ pre,
   height: 16px;
   border-radius: var(--radius-pill);
   background: var(--accent);
-}
-.nav-item.active .icon {
-  color: var(--accent);
 }
 .nav-count {
   margin-left: auto;
@@ -1474,7 +1502,7 @@ html[data-keyboard] .compact .tabbar {
   border-radius: 10px;
   background: var(--surface-2);
   border: 1px solid var(--card-border-subtle);
-  color: var(--text-2);
+  color: color-mix(in srgb, var(--text-2) 67%, var(--accent-ink));
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 .icon-pill.sm {
@@ -1720,7 +1748,7 @@ button.list-row:disabled {
   width: 34px;
   height: 34px;
   border-radius: var(--radius-control);
-  color: var(--text-2);
+  color: color-mix(in srgb, var(--text-2) 67%, var(--accent-ink));
   overflow: visible;
   transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), opacity var(--dur-fast) var(--ease);
   flex: none;
@@ -2576,6 +2604,27 @@ button.delay:hover:not(:disabled) {
 }
 
 /* ───────────── 9. ChainPath.vue (Exit-First Legibility) ───────────── */
+/* WebKit can spend hundreds of milliseconds resolving fallback fonts for
+   emoji at inline boundaries. Keep the boundary glyphs in CSS so the actual
+   node names, copied text, search matches and accessible labels stay intact. */
+:is(
+  .region-flag, .home-flag, .node-name, .node-via-target,
+  .chain-via, .chain-exit, .chain-relay, .chain-detail-name, .chain-step-name,
+  .group-pill-name, .group-row-name, .group-name > strong, .custom-node-name,
+  .custom-preview-name, .detail-proxy strong, .palette-label,
+  .select-trigger-text, .select-trigger-hint,
+  .select-option-label, .select-option-hint, .option-label, .option-hint
+)::before,
+:is(
+  .region-flag, .home-flag, .node-name, .node-via-target,
+  .chain-via, .chain-exit, .chain-relay, .chain-detail-name, .chain-step-name,
+  .group-pill-name, .group-row-name, .group-name > strong, .custom-node-name,
+  .custom-preview-name, .detail-proxy strong, .palette-label,
+  .select-trigger-text, .select-trigger-hint,
+  .select-option-label, .select-option-hint, .option-label, .option-hint
+)::after {
+  content: '\200b';
+}
 .chain {
   display: inline-flex;
   align-items: center;
@@ -3750,6 +3799,26 @@ html.compact[data-keyboard] .modal-foot {
 }
 .select-search input::-webkit-search-cancel-button {
   display: none;
+}
+.window-spacer,
+.detail-list > li.window-spacer {
+  flex: none;
+  grid-column: 1 / -1;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  pointer-events: none;
+}
+.option-list.windowed {
+  gap: 2px;
+}
+.option-list.windowed .option-row {
+  flex: none;
+  height: 48px;
+  margin-top: 0;
+}
+.select-options.windowed .select-option {
+  height: 34px;
 }
 .select-options {
   flex: 1 1 auto;

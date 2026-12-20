@@ -82,6 +82,12 @@ use crate::auth::AuthState;
 use crate::engine::Engine;
 use crate::rpc::ServerState;
 
+// Both editions share this crate. Report the version of the distributed archive.
+const SERVER_VERSION: &str = match option_env!("BILLOW_SERVER_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Clone)]
 struct CliConfig {
     listen: String,
@@ -94,8 +100,8 @@ struct CliConfig {
     geo_dir: Option<PathBuf>,
     web_dir: Option<PathBuf>,
     auto_connect: bool,
-    enable_tun: bool,
-    allow_lan: bool,
+    enable_tun: Option<bool>,
+    allow_lan: Option<bool>,
 }
 
 impl CliConfig {
@@ -113,11 +119,8 @@ impl CliConfig {
         let mut geo_dir = env_non_empty("BILLOW_GEO_DIR").map(PathBuf::from);
         let mut web_dir = env_non_empty("BILLOW_WEB_DIR").map(PathBuf::from);
         let mut auto_connect = env_truthy("BILLOW_AUTO_CONNECT");
-        let mut enable_tun = env_truthy("BILLOW_TUN");
-        let mut allow_lan = std::env::var("BILLOW_ALLOW_LAN")
-            .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-            .unwrap_or(true);
+        let mut enable_tun = env_flag("BILLOW_TUN")?;
+        let mut allow_lan = env_flag("BILLOW_ALLOW_LAN")?;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -127,7 +130,7 @@ impl CliConfig {
                     std::process::exit(0);
                 }
                 "-V" | "--version" => {
-                    println!("billow-server {}", env!("CARGO_PKG_VERSION"));
+                    println!("billow-server {}", SERVER_VERSION);
                     std::process::exit(0);
                 }
                 "-l" | "--listen" => {
@@ -165,13 +168,13 @@ impl CliConfig {
                     auto_connect = true;
                 }
                 "--tun" => {
-                    enable_tun = true;
+                    enable_tun = Some(true);
                 }
                 "--lan" | "--allow-lan" => {
-                    allow_lan = true;
+                    allow_lan = Some(true);
                 }
                 "--no-lan" => {
-                    allow_lan = false;
+                    allow_lan = Some(false);
                 }
                 other => {
                     return Err(format!("unknown argument: {other} (run with --help)"));
@@ -201,6 +204,15 @@ fn env_non_empty(name: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn env_flag(name: &str) -> Result<Option<bool>, String> {
+    match env_non_empty(name).map(|v| v.to_ascii_lowercase()).as_deref() {
+        None => Ok(None),
+        Some("1" | "true" | "yes" | "on") => Ok(Some(true)),
+        Some("0" | "false" | "no" | "off") => Ok(Some(false)),
+        _ => Err(format!("{name} must be 1 or 0")),
+    }
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -244,7 +256,7 @@ OPTIONS:
       --allow-lan / --no-lan      Enable/disable LAN proxy sharing (default: enabled)
   -h, --help                      Show this help message
   -V, --version                   Show version",
-        env!("CARGO_PKG_VERSION")
+        SERVER_VERSION
     );
 }
 
@@ -253,6 +265,7 @@ struct AppCtx {
     auth: Arc<AuthState>,
     web_dir: Option<PathBuf>,
     listen: String,
+    stopping: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Serialize)]
@@ -277,12 +290,13 @@ async fn handle_auth_status(
     headers: HeaderMap,
 ) -> Json<AuthStatusResponse> {
     let authenticated = ctx.auth.is_request_authenticated(&headers);
-    let edition = ctx.state.active_engine_label();
+    let state = Arc::clone(&ctx.state);
+    let edition = tokio::task::spawn_blocking(move || state.active_engine_label()).await.unwrap_or_default();
     Json(AuthStatusResponse {
         mode: "server",
         auth_required: ctx.auth.auth_required,
         authenticated,
-        version: env!("CARGO_PKG_VERSION"),
+        version: SERVER_VERSION,
         edition,
         listen: ctx.listen.clone(),
         host_os: std::env::consts::OS,
@@ -333,10 +347,11 @@ async fn handle_auth_logout() -> Response {
 }
 
 async fn handle_rpc(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     State(ctx): State<Arc<AppCtx>>,
     headers: HeaderMap,
     AxumPath(cmd): AxumPath<String>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     if !ctx.auth.is_request_authenticated(&headers) {
         return (
@@ -345,6 +360,13 @@ async fn handle_rpc(
         )
             .into_response();
     }
+    // Read large imports only after authentication and keep their memory use bounded.
+    let Ok(body) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": "请求读取失败或超过 16 MiB 限制" })),
+        ).into_response();
+    };
     let args: Value = if body.is_empty() {
         json!({})
     } else {
@@ -360,6 +382,15 @@ async fn handle_rpc(
         }
     };
 
+    // On a router the default route often points to WAN. Prefer the interface
+    // used to reach the panel client for the LAN address and QR code.
+    if cmd == "lan_address"
+        && let std::net::IpAddr::V4(ip) = peer.ip().to_canonical()
+        && ip.is_private()
+        && let Some(host) = shims::ipv4_towards(ip)
+    {
+        return Json(host).into_response();
+    }
     let state = Arc::clone(&ctx.state);
     let result = tokio::task::spawn_blocking(move || state.dispatch(&cmd, args)).await;
     match result {
@@ -394,20 +425,31 @@ async fn handle_events(
         }
         Err(_) => None,
     });
-    Sse::new(stream)
+    let mut stopping = ctx.stopping.clone();
+    let stream = futures_util::StreamExt::take_until(stream, async move {
+        let _ = stopping.wait_for(|stop| *stop).await;
+    });
+    let mut response = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))
-        .into_response()
+        .into_response();
+    response.headers_mut().insert("x-accel-buffering", HeaderValue::from_static("no"));
+    response
 }
 
 async fn handle_web_root(State(ctx): State<Arc<AppCtx>>) -> Response {
-    web::serve_web_asset(ctx.web_dir.as_deref(), "")
+    web::serve_web_asset(ctx.web_dir.as_deref(), "", false)
 }
 
 async fn handle_web_path(
     State(ctx): State<Arc<AppCtx>>,
     AxumPath(path): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Response {
-    web::serve_web_asset(ctx.web_dir.as_deref(), &path)
+    let gzip = headers.get_all(header::ACCEPT_ENCODING).iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("gzip"));
+    web::serve_web_asset(ctx.web_dir.as_deref(), &path, gzip)
 }
 
 fn build_router(ctx: Arc<AppCtx>) -> Router {
@@ -442,17 +484,6 @@ async fn main() {
         }
     };
 
-    let state = Arc::new(ServerState::open(rpc::ServerInit {
-        data_dir: cfg.data_dir.clone(),
-        preferred_engine: cfg.engine,
-        mihomo_path: cfg.mihomo_path.clone(),
-        rust_kernel_path: cfg.rust_kernel_path.clone(),
-        geo_dir: cfg.geo_dir.clone(),
-        auto_connect: cfg.auto_connect,
-        enable_tun: cfg.enable_tun,
-        allow_lan: cfg.allow_lan,
-    }));
-
     let addr: SocketAddr = match cfg.listen.parse() {
         Ok(a) => a,
         Err(err) => {
@@ -469,25 +500,42 @@ async fn main() {
         }
     };
 
+    let addr = listener.local_addr().expect("bound TCP listener");
+    let state = Arc::new(ServerState::open(rpc::ServerInit {
+        data_dir: cfg.data_dir.clone(),
+        preferred_engine: cfg.engine,
+        mihomo_path: cfg.mihomo_path.clone(),
+        rust_kernel_path: cfg.rust_kernel_path.clone(),
+        geo_dir: cfg.geo_dir.clone(),
+        auto_connect: cfg.auto_connect,
+        enable_tun: cfg.enable_tun,
+        allow_lan: cfg.allow_lan,
+    }));
+
+    let (stop, stopping) = tokio::sync::watch::channel(false);
     let ctx = Arc::new(AppCtx {
+        stopping,
         state: Arc::clone(&state),
         auth: Arc::clone(&auth),
         web_dir: cfg.web_dir.clone(),
-        listen: cfg.listen.clone(),
+        listen: addr.to_string(),
     });
 
     let app = build_router(ctx);
 
-    let lan_ip = lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string());
     eprintln!("============================================================");
-    eprintln!("  Billow Web Panel Server v{}", env!("CARGO_PKG_VERSION"));
+    eprintln!("  Billow Web Panel Server v{}", SERVER_VERSION);
     eprintln!("  Listen   : http://{addr}");
-    eprintln!("  LAN URL  : http://{lan_ip}:{}", addr.port());
+    if addr.ip().is_unspecified() && addr.is_ipv4() {
+        if let Some(ip) = lan_ipv4() {
+            eprintln!("  LAN URL  : http://{ip}:{}", addr.port());
+        }
+    }
     eprintln!("  Data Dir : {}", cfg.data_dir.display());
     eprintln!("  Engine   : {}", state.active_engine_label());
     if auth.auth_required {
         if auth.auto_generated {
-            eprintln!("  Secret   : {}  (auto-generated, saved to server.json)", auth.secret);
+            eprintln!("  Password : generated in {}", cfg.data_dir.join("server.json").display());
         } else {
             eprintln!("  Auth     : enabled (password / Bearer token required)");
         }
@@ -496,10 +544,11 @@ async fn main() {
     }
     eprintln!("============================================================");
 
-    // Background periodic runtime poll to keep Web UI clients updated via SSE.
+    // Monitor the kernel and record traffic even when no browser is open.
     let poll_state = Arc::clone(&state);
-    tokio::spawn(async move {
+    let monitor = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let s = Arc::clone(&poll_state);
@@ -514,6 +563,8 @@ async fn main() {
     )
     .with_graceful_shutdown(async move {
         wait_for_shutdown_signal().await;
+        let _ = stop.send(true);
+        monitor.abort();
         eprintln!("Billow server shutting down: stopping proxy kernel...");
         let _ = tokio::task::spawn_blocking(move || shutdown_state.shutdown()).await;
     });

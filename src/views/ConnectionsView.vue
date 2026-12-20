@@ -22,7 +22,6 @@ import {
   formatSpeed,
   isFakeIp,
   processBasename,
-  resolveChain,
   smartDecisionLabel,
 } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
@@ -399,18 +398,8 @@ let armedCloseTimer: ReturnType<typeof setTimeout> | null = null
 const idOf = (row: ConnectionRow) => row.id || `${row.host}|${row.source}|${row.start}`
 const closedRows = computed(() => store.closedConnections.value)
 
-const groupNames = computed(() => new Set(snap.value.node_catalog.map((group) => group.name)))
-const dialersByNode = computed(() => {
-  const map = new Map<string, string>()
-  for (const group of snap.value.node_catalog) {
-    for (const node of group.nodes) {
-      if (node.dialer_proxy && !map.has(node.name)) {
-        map.set(node.name, node.dialer_proxy)
-      }
-    }
-  }
-  return map
-})
+const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
+const dialersByNode = computed(() => store.nodeIndex.value.dialers)
 
 /**
  * Mihomo lists chains from the server back to the rule's target; people read them forwards.
@@ -425,7 +414,7 @@ function hopsOf(row: ConnectionRow): string[] {
   if (!dialer) return hops
   let transit = dialer
   if (groupNames.value.has(dialer)) {
-    const sub = resolveChain(dialer, snap.value.node_catalog)
+    const sub = store.nodeIndex.value.resolve(dialer)
     transit = sub[sub.length - 1] || dialer
   }
   if (transit && !hops.includes(transit)) {
@@ -1448,7 +1437,7 @@ function entryGroupOf(row: ConnectionRow): string | null {
 const detailEntryGroup = computed(() => (detailSource.value ? entryGroupOf(detailSource.value) : null))
 
 const manualGroupNames = computed(() =>
-  snap.value.node_catalog
+  store.nodeCatalog.value
     .filter((group) => group.kind === 'manual' && (snap.value.mode === 'global' || group.name !== 'GLOBAL'))
     .map((group) => group.name),
 )

@@ -286,7 +286,7 @@ async function copyRuleRow(rule: RuleRow) {
 }
 
 /** Policies that name a proxy group can be opened; DIRECT/REJECT and plain nodes stay labels. */
-const groupNames = computed(() => new Set(snap.value.node_catalog.map((group) => group.name)))
+const groupNames = computed(() => new Set(store.nodeCatalog.value.map((group) => group.name)))
 const isGroup = (name: string) => groupNames.value.has(name)
 
 // ── Static rule matcher panel (R2, R4) ──

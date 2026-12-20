@@ -52,6 +52,10 @@ export async function detectClipboardImport(
   }
   let raw: string
   try {
+    // A read during navigation can open WebKit's Paste prompt before it rejects.
+    // Only auto-detect with an existing grant. Explicit paste stays available.
+    const permission = await navigator.permissions?.query({ name: 'clipboard-read' as PermissionName })
+    if (permission?.state !== 'granted') return null
     raw = await navigator.clipboard.readText()
   } catch {
     return null

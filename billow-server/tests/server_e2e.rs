@@ -26,6 +26,17 @@ fn http_request(
     headers: &[(&str, &str)],
     body: &str,
 ) -> (u16, String, String) {
+    let (status, head, body) = http_bytes(addr, method, path, headers, body);
+    (status, head, String::from_utf8(body).unwrap())
+}
+
+fn http_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).expect("connect to billow-server");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -40,16 +51,20 @@ fn http_request(
     req.push_str("\r\n");
     req.push_str(body);
     stream.write_all(req.as_bytes()).expect("write request");
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("read response");
-    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("split http response");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let split = raw
+        .windows(4)
+        .position(|p| p == b"\r\n\r\n")
+        .expect("split http response");
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .expect("parse status code");
-    (status, head.to_string(), resp_body.to_string())
+    (status, head.to_string(), raw[split + 4..].to_vec())
 }
 
 fn wait_ready(addr: SocketAddr) {
@@ -97,6 +112,7 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
     let (status, head, body) = http_request(addr, "GET", "/", &[], "");
     assert_eq!(status, 200);
     assert!(head.to_ascii_lowercase().contains("text/html"));
+    assert!(body.contains(r#"name="billow-server""#));
     assert!(
         body.contains("<div id=\"app\">") || body.contains("Billow"),
         "expected embedded SPA HTML, got: {}",
@@ -106,6 +122,28 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
     let (status, _, fallback_body) = http_request(addr, "GET", "/proxies", &[], "");
     assert_eq!(status, 200);
     assert_eq!(fallback_body, body);
+
+    // A checkout without dist/ serves the build instructions instead.
+    if let Some(script) = body
+        .split("src=\"")
+        .filter_map(|part| part.split('"').next())
+        .find(|path| path.starts_with("/assets/") && path.ends_with(".js"))
+    {
+        let (status, head, compressed) =
+            http_bytes(addr, "GET", script, &[("Accept-Encoding", "gzip, br")], "");
+        assert_eq!(status, 200);
+        assert!(head.to_lowercase().contains("content-encoding: gzip"));
+        assert!(head.to_lowercase().contains("vary: accept-encoding"));
+        let (_, head, plain) =
+            http_bytes(addr, "GET", script, &[("Accept-Encoding", "gzip;q=0")], "");
+        assert!(!head.to_lowercase().contains("content-encoding"));
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&compressed[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, plain);
+        assert!(compressed.len() < plain.len());
+    }
 
     // 2. Auth status reports server mode + auth required + not authenticated yet.
     let (status, _, body) = http_request(addr, "GET", "/api/auth/status", &[], "");
@@ -164,8 +202,13 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
         .to_string();
 
     // 6. Cookie-authenticated auth status reports authenticated=true.
-    let (status, _, body) =
-        http_request(addr, "GET", "/api/auth/status", &[("Cookie", &cookie_pair)], "");
+    let (status, _, body) = http_request(
+        addr,
+        "GET",
+        "/api/auth/status",
+        &[("Cookie", &cookie_pair)],
+        "",
+    );
     assert_eq!(status, 200);
     let status_json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status_json["authenticated"], true);
@@ -175,7 +218,10 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
         addr,
         "POST",
         "/api/rpc/shell_state",
-        &[("Content-Type", "application/json"), ("Cookie", &cookie_pair)],
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie_pair),
+        ],
         "{}",
     );
     assert_eq!(status, 200);
@@ -187,7 +233,10 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
         addr,
         "POST",
         "/api/rpc/app_info",
-        &[("Content-Type", "application/json"), ("Cookie", &cookie_pair)],
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &cookie_pair),
+        ],
         "{}",
     );
     assert_eq!(status, 200);
@@ -218,4 +267,145 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
 
     drop(_guard);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn start_panel(dir: &std::path::Path, args: &[&str]) -> (ServerChild, SocketAddr) {
+    let addr = free_addr();
+    let child = Command::new(env!("CARGO_BIN_EXE_billow-server"))
+        .env_remove("BILLOW_ALLOW_LAN")
+        .env_remove("BILLOW_ENGINE")
+        .env_remove("BILLOW_TUN")
+        .args(["--listen", &addr.to_string(), "--no-auth", "--data-dir"])
+        .arg(dir)
+        .args(args)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let guard = ServerChild(child);
+    wait_ready(addr);
+    (guard, addr)
+}
+
+fn rpc(addr: SocketAddr, command: &str, args: Value) -> Value {
+    let (code, _, body) = http_request(
+        addr,
+        "POST",
+        &format!("/api/rpc/{command}"),
+        &[],
+        &args.to_string(),
+    );
+    assert_eq!(code, 200, "{command}: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn lan_preferences_survive_restart_and_explicit_flags_override_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (guard, addr) = start_panel(dir.path(), &[]);
+    let mut settings = rpc(addr, "profile_state", Value::Null)["settings"].take();
+    assert_eq!(settings["allow_lan"], true);
+    settings["allow_lan"] = false.into();
+    let saved = rpc(
+        addr,
+        "save_kernel_settings",
+        serde_json::json!({"settings":settings}),
+    );
+    assert_eq!(saved["settings"]["allow_lan"], false);
+    drop(guard);
+
+    let (guard, addr) = start_panel(dir.path(), &[]);
+    assert_eq!(
+        rpc(addr, "profile_state", Value::Null)["settings"]["allow_lan"],
+        false
+    );
+    drop(guard);
+
+    let (guard, addr) = start_panel(dir.path(), &["--allow-lan"]);
+    let settings = rpc(addr, "profile_state", Value::Null)["settings"].take();
+    assert_eq!(settings["allow_lan"], true);
+    rpc(
+        addr,
+        "add_local_profile",
+        serde_json::json!({"name":"router","content":"mixed-port: 7890"}),
+    );
+    drop(guard);
+
+    let (_guard, addr) = start_panel(dir.path(), &["--no-lan"]);
+    assert_eq!(
+        rpc(addr, "profile_state", Value::Null)["settings"]["allow_lan"],
+        false
+    );
+    let (status, _, _) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/set_system_proxy",
+        &[],
+        r#"{"enabled":true}"#,
+    );
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn explicit_binaries_are_visible_and_engine_switches_update_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_billow-server");
+    let (_guard, addr) = start_panel(
+        dir.path(),
+        &[
+            "--mihomo-path",
+            binary,
+            "--rust-kernel-path",
+            binary,
+            "--engine",
+            "mihomo",
+        ],
+    );
+    let engines = rpc(addr, "kernel_engines", Value::Null);
+    assert_eq!(engines["mihomo"]["available"], true);
+    assert_eq!(engines["rust"]["available"], true);
+    assert_eq!(rpc(addr, "kernel_state", Value::Null)["ready"], true);
+    assert_eq!(
+        rpc(
+            addr,
+            "set_kernel_engine",
+            serde_json::json!({"engine":"rust"})
+        )["engine"],
+        "rust"
+    );
+    assert_eq!(rpc(addr, "kernel_engines", Value::Null)["selected"], "rust");
+    let big = serde_json::json!({"padding":"x".repeat(2 * 1024 * 1024)});
+    assert_eq!(rpc(addr, "app_info", big)["server_mode"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_completes_with_browser_event_stream_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut guard, addr) = start_panel(dir.path(), &[]);
+    let mut events = TcpStream::connect(addr).unwrap();
+    events
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    events
+        .write_all(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut response = [0; 1024];
+    let n = events.read(&mut response).unwrap();
+    assert!(String::from_utf8_lossy(&response[..n]).starts_with("HTTP/1.1 200"));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &guard.0.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(status) = guard.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "SSE blocked shutdown");
+        std::thread::sleep(Duration::from_millis(30));
+    }
 }

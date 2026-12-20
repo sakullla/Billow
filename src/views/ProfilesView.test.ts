@@ -321,13 +321,21 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
 })
 
 describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions, full pipeline preview, composite profiles and manual snapshots', () => {
-  it('detects a clipboard node link once on mount with redacted preview and ignores permission errors', async () => {
+  it.each(['prompt', 'denied', 'unsupported'] as const)('skips clipboard reads on entry when clipboard permission is %s', async (state) => {
+    const query = vi.spyOn(navigator.permissions, 'query')
+    if (state === 'unsupported') query.mockRejectedValue(new TypeError('Unknown permission'))
+    else query.mockResolvedValue({ state } as PermissionStatus)
+    const readText = vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('https://example.org/feed')
+
+    const { wrapper } = await mountProfiles()
+    expect(readText).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="profiles-clipboard-banner"]').exists()).toBe(false)
+  })
+
+  it('detects a clipboard node link once with prior permission, redacts the preview and ignores read errors', async () => {
     vi.useFakeTimers()
-    const readText = vi.fn().mockResolvedValue('vless://secret-uuid-42@edge.example.com:443?security=tls#HK-01')
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { readText },
-    })
+    vi.spyOn(navigator.permissions, 'query').mockResolvedValue({ state: 'granted' } as PermissionStatus)
+    const readText = vi.spyOn(navigator.clipboard, 'readText').mockResolvedValue('vless://secret-uuid-42@edge.example.com:443?security=tls#HK-01')
 
     const backend = createDemoBackend()
     const store = createStore(backend)
@@ -422,6 +430,7 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
 
     // Confirm showing QR renders the SVG
     document.querySelector<HTMLButtonElement>('[data-testid="confirm-show-sub-qr"]')!.click()
+    await vi.dynamicImportSettled()
     await settle(200)
     expect(document.querySelector('[data-testid="sub-share-qr-svg"]')).not.toBeNull()
   })

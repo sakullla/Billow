@@ -19,11 +19,14 @@ WORKDIR /src
 COPY --from=web-builder /src/dist ./dist
 COPY src-tauri/src ./src-tauri/src
 COPY src-tauri/vendor ./src-tauri/vendor
-COPY billow-server ./billow-server
-COPY native-kernel ./native-kernel
+COPY billow-server/Cargo.toml billow-server/Cargo.lock billow-server/build.rs ./billow-server/
+COPY billow-server/src ./billow-server/src
+COPY native-kernel/Cargo.toml native-kernel/Cargo.lock ./native-kernel/
+COPY native-kernel/crates ./native-kernel/crates
+COPY native-kernel/third_party ./native-kernel/third_party
 
-RUN cargo build --release --manifest-path billow-server/Cargo.toml \
- && cargo build --release --manifest-path native-kernel/Cargo.toml -p billow-kernel --bin billow-kernel
+RUN cargo build --release --locked --manifest-path billow-server/Cargo.toml \
+ && cargo build --release --locked --manifest-path native-kernel/Cargo.toml -p billow-kernel-cli --bin billow-kernel --features desktop-tun
 
 # ── Stage 3: Minimal Alpine runtime with Mihomo v1.19.35 + Billow Rust ───────
 FROM alpine:3.21 AS runtime
@@ -48,7 +51,6 @@ COPY --from=rust-builder /src/native-kernel/target/release/billow-kernel /usr/lo
 
 ENV BILLOW_WEB_LISTEN=0.0.0.0:9090 \
     BILLOW_DATA_DIR=/var/lib/billow \
-    BILLOW_ALLOW_LAN=1 \
     BILLOW_MIHOMO_PATH=/usr/local/bin/mihomo \
     BILLOW_RUST_KERNEL_PATH=/usr/local/bin/billow-kernel
 

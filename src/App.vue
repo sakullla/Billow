@@ -52,6 +52,7 @@ provide(STORE, store)
 // ── Standalone billow-server Web Panel detection & session gate ──
 const needsWebProbe = !props.backend && !inTauri() && !hasUrlDemoOverride()
 const webProbing = ref(needsWebProbe)
+const webUnavailable = ref(false)
 const webServerStatus = ref<WebServerStatus | null>(null)
 const isWebServerMode = computed(() => webServerStatus.value !== null)
 const webAuthRequired = computed(() => Boolean(webServerStatus.value?.auth_required))
@@ -81,7 +82,10 @@ async function handleWebLogout() {
   if (webLoggingOut.value) return
   webLoggingOut.value = true
   try {
-    await logoutWebServer().catch(() => undefined)
+    await logoutWebServer()
+  } catch {
+    store.toast(tr('退出登录失败，请检查网络后重试'), 'error')
+    return
   } finally {
     webLoggingOut.value = false
   }
@@ -641,8 +645,8 @@ useHotkeys(
       allowInOverlay: binding.combo === paletteCombo,
       when:
         binding.combo === paletteCombo
-          ? () => !webProbing.value && !showLoginGate.value && (!layerOpen() || (paletteOpen.value && layerDepth() === 1))
-          : () => !webProbing.value && !showLoginGate.value && !layerOpen(),
+          ? () => !webProbing.value && !webUnavailable.value && !showLoginGate.value && (!layerOpen() || (paletteOpen.value && layerDepth() === 1))
+          : () => !webProbing.value && !webUnavailable.value && !showLoginGate.value && !layerOpen(),
     })),
 )
 
@@ -973,26 +977,30 @@ onMounted(async () => {
   window.addEventListener('billow-ios-back-cancel', onIosBackCancel)
   releaseLayerWatch = onLayerChange(handleLayerDepth)
 
-  if (needsWebProbe) {
-    const status = await probeWebServer()
-    if (unmounted) return
-    if (status) {
-      webServerStatus.value = status
-      chrome.value = null
-      webProbing.value = false
-      if (status.auth_required && !status.authenticated) {
-        webAuthenticated.value = false
-        return
-      }
-      webAuthenticated.value = true
-      await activateWebBackend()
-      return
-    }
-    webProbing.value = false
-  }
-
+  if (needsWebProbe) return connectWebPanel()
   await startStoreSession()
 })
+
+async function connectWebPanel() {
+  webProbing.value = true
+  webUnavailable.value = false
+  const status = await probeWebServer()
+  if (unmounted) return
+  webProbing.value = false
+  if (!status) {
+    if (document.querySelector('meta[name="billow-server"]')) {
+      webUnavailable.value = true
+      return
+    }
+    await startStoreSession()
+    return
+  }
+  webServerStatus.value = status
+  chrome.value = null
+  webAuthenticated.value = !status.auth_required || status.authenticated
+  if (webAuthenticated.value) await activateWebBackend()
+}
+
 onBeforeUnmount(() => {
   window.removeEventListener('resize', onResize)
   window.removeEventListener('popstate', onPopState)
@@ -1027,6 +1035,11 @@ defineExpose({ store })
   <div v-if="webProbing" class="web-probe-screen" role="status" aria-busy="true" data-testid="web-probe-loading">
     <span class="spinner" aria-hidden="true" />
     <span class="sr-only">{{ tr('正在连接服务…') }}</span>
+  </div>
+  <div v-else-if="webUnavailable" class="web-probe-screen web-unavailable" role="alert">
+    <Icon name="alert" :size="24" />
+    <p>{{ tr('无法连接到服务器，请检查网络或服务状态') }}</p>
+    <button type="button" class="btn primary" data-testid="web-retry" @click="connectWebPanel">{{ tr('重试') }}</button>
   </div>
   <WebLoginGate
     v-else-if="showLoginGate"
@@ -1125,7 +1138,7 @@ defineExpose({ store })
             :data-page="item.id"
             @click="store.go(item.id)"
           >
-            <Icon navigation :name="item.icon" :size="18" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
+            <Icon navigation :name="item.icon" :size="20" :stroke="store.page.value === item.id ? 2.0 : 1.75" />
             <span class="nav-item-label">{{ item.label }}</span>
             <span v-if="item.id === 'connections' && snap.connected" class="nav-count">{{ snap.connection_total }}</span>
           </button>
@@ -1142,7 +1155,7 @@ defineExpose({ store })
           :data-page="settingsPage.id"
           @click="store.go(settingsPage.id)"
         >
-          <Icon navigation :name="settingsPage.icon" :size="18" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
+          <Icon navigation :name="settingsPage.icon" :size="20" :stroke="store.page.value === settingsPage.id ? 2.0 : 1.75" />
           <span class="nav-item-label">{{ settingsPage.label }}</span>
           <span v-if="store.appUpdate.offer.value" class="tag nav-update-tag">{{ tr('更新') }}</span>
         </button>
@@ -1156,7 +1169,7 @@ defineExpose({ store })
           data-testid="sidebar-web-logout"
           @click="handleWebLogout"
         >
-          <Icon name="log-out" :size="18" />
+          <Icon navigation name="log-out" :size="20" />
           <span class="nav-item-label">{{ tr('退出登录') }}</span>
         </button>
         <div
@@ -1349,6 +1362,7 @@ defineExpose({ store })
       :connected="store.connected.value"
       :kernel-running="snap.kernel_running"
       :has-profiles="store.hasProfiles.value"
+      :server-mode="isWebServerMode"
       :system-proxy="snap.system_proxy"
       :tun="snap.tun"
       :profiles="snap.profiles"
@@ -1416,7 +1430,7 @@ defineExpose({ store })
             </div>
           </dl>
         </section>
-        <HotkeySection v-if="!isAndroid && !store.isIos.value" />
+        <HotkeySection v-if="!isWebServerMode && !isAndroid && !store.isIos.value" />
       </div>
     </Modal>
 
@@ -1500,6 +1514,13 @@ defineExpose({ store })
   min-height: 100vh;
   min-height: 100dvh;
   background: var(--ambient-canvas), var(--bg);
+}
+
+.web-unavailable {
+  align-content: center;
+  gap: 16px;
+  padding: 24px;
+  text-align: center;
 }
 
 .side-logout:hover:not(:disabled) {

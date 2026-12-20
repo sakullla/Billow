@@ -17,6 +17,19 @@ export interface VirtualRange {
   end: number
 }
 
+// Modal enter transitions scale bounding rectangles, but scrollTop and row
+// heights are in layout pixels. Offset coordinates stay stable during the animation.
+export function listContentTop(list: HTMLElement, viewport: HTMLElement): number {
+  function layoutTop(el: HTMLElement) {
+    let y = el.offsetTop
+    for (let parent = el.offsetParent; parent instanceof HTMLElement; parent = parent.offsetParent) {
+      y += parent.offsetTop + parent.clientTop
+    }
+    return y
+  }
+  return layoutTop(list) - layoutTop(viewport) - viewport.clientTop
+}
+
 export function useVirtualList(
   count: Ref<number>,
   rowHeight: number | (() => number),
@@ -28,7 +41,7 @@ export function useVirtualList(
 
   const viewport = computed(() => (measured.value > 0 ? measured.value : FALLBACK_VIEWPORT))
 
-  const window = computed<VirtualRange>(() => {
+  const window = computed<VirtualRange>((previous) => {
     const total = count.value
     if (total <= 0) return { start: 0, end: 0 }
     // Never start past the last full screen, so a shrinking list cannot strand the
@@ -39,7 +52,9 @@ export function useVirtualList(
       Math.max(0, Math.floor(scrollTop.value / stride()) - overscan),
       Math.max(0, total - perScreen),
     )
-    return { start, end: Math.min(total, start + visible) }
+    const end = Math.min(total, start + visible)
+    // Pixel scrolls inside the same row should not invalidate every rendered item.
+    return previous && previous.start === start && previous.end === end ? previous : { start, end }
   })
 
   /** Height of the rows above the window, kept as a spacer so the scrollbar matches the full list. */

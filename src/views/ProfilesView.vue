@@ -1701,11 +1701,7 @@ function onYamlInput(text: string) {
 /** Names the override can point at: the groups and nodes of the profile it applies to. */
 const knownNames = computed(() => {
   if (!yaml.value?.profile.current) return {}
-  const catalog = snap.value.node_catalog
-  return {
-    groups: catalog.map((group) => group.name),
-    proxies: [...new Set(catalog.flatMap((group) => group.nodes.map((node) => node.name)))],
-  }
+  return store.catalogNames.value
 })
 
 /** Ask before dropping unsaved YAML; the editor keeps its own caret and history (R27). */

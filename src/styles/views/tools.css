@@ -1538,6 +1538,9 @@ html[data-keyboard] .geo-url-row {
 .detail-list > li:first-child {
   border-top: 0;
 }
+.detail-list.windowed .detail-proxy {
+  height: 60px;
+}
 .detail-copy-btn {
   flex: none;
   opacity: 0;

@@ -8,12 +8,6 @@ services:
     # Host networking lets LAN devices reach both the Web UI (:9090) and
     # the proxy / TUN gateway directly without Docker NAT overhead.
     network_mode: host
-    cap_add:
-      - NET_ADMIN
-      - NET_BIND_SERVICE
-      - NET_RAW
-    devices:
-      - /dev/net/tun:/dev/net/tun
     volumes:
       - billow-data:/var/lib/billow
     environment:
@@ -21,10 +15,10 @@ services:
       # Leave empty on first run to auto-generate a strong secret in /var/lib/billow/server.json
       BILLOW_WEB_SECRET: "${BILLOW_WEB_SECRET:-}"
       # Optional: mihomo (default) or rust (Billow Rust kernel)
-      BILLOW_ENGINE: "${BILLOW_ENGINE:-mihomo}"
-      BILLOW_ALLOW_LAN: "${BILLOW_ALLOW_LAN:-1}"
+      BILLOW_ENGINE: "${BILLOW_ENGINE:-}"
+      BILLOW_ALLOW_LAN: "${BILLOW_ALLOW_LAN:-}"
       BILLOW_AUTO_CONNECT: "${BILLOW_AUTO_CONNECT:-1}"
-      BILLOW_TUN: "${BILLOW_TUN:-0}"
+      BILLOW_TUN: "${BILLOW_TUN:-}"
       TZ: "${TZ:-Asia/Shanghai}"
 
 volumes:

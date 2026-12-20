@@ -78,6 +78,27 @@ function splitTopLevel(text: string, separator: string): string[] {
 }
 
 describe('proxy grid windowing', () => {
+  it('coalesces rapid scrolling and only measures grid tracks again after a resize', async () => {
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback))
+    vi.stubGlobal('ResizeObserver', undefined)
+    const { host, wrapper } = setup(2000)
+    await nextTick()
+    const style = vi.spyOn(window, 'getComputedStyle')
+    for (const y of [300, 5000, 2000 * 66 - host.clientHeight]) {
+      host.scrollTop = y
+      host.dispatchEvent(new Event('scroll'))
+    }
+    expect(frames).toHaveLength(1)
+    frames.shift()!(0)
+    await nextTick()
+    expect(wrapper.find('[data-node="node 1999"]').exists()).toBe(true)
+    expect(style).not.toHaveBeenCalled()
+    window.dispatchEvent(new Event('resize'))
+    frames.shift()!(16)
+    expect(style).toHaveBeenCalledWith(wrapper.element)
+  })
+
   it('renders a small group without layout reads or scroll observers', async () => {
     const measure = vi.spyOn(window, 'getComputedStyle')
     const observer = vi.fn()

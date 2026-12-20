@@ -15,6 +15,7 @@ import { geoFailure, geoKeys, geoOrigin, geoUrlError, originLabel, type GeoKey, 
 import { runPool } from '../lib/pool'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore } from '../lib/store'
+import { useWindowedRows } from '../lib/ui/windowedRows'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
   defaultGeoUrls,
@@ -628,6 +629,11 @@ const detailProxies = computed(() => {
     matchesTokens(`${row.name} ${row.node_type} ${protocolLabel(row.node_type)} ${row.tags.join(' ')}`, detailTokens.value),
   )
 })
+const proxyList = ref<HTMLElement | null>(null)
+const { rows: proxyRows, before: proxyBefore, after: proxyAfter, enabled: windowProxies, onTab: tabProxy } = useWindowedRows(
+  detailProxies, proxyList, { height: 60, parent: '.modal-body' },
+)
+
 /** Large rule-set details are virtualized so thousands of entries stay smooth without manual paging. */
 const DETAIL_RULE_ROW = 36
 const detailRulesScroller = ref<HTMLElement | null>(null)
@@ -1329,8 +1335,9 @@ onMounted(() => {
         <div v-else-if="!detail.data" class="detail-loading muted small"><span class="spinner xs" /> {{ tr('正在读取…') }}</div>
         <template v-else>
           <p v-if="detailNotice" class="banner info small" data-testid="provider-notice"><Icon name="info" :size="15" />{{ tr(detailNotice) }}</p>
-          <ul v-if="detail.row.kind === 'proxy'" class="detail-list">
-            <li v-for="proxy in detailProxies" :key="proxy.name" class="detail-proxy">
+          <ul v-if="detail.row.kind === 'proxy'" ref="proxyList" class="detail-list" :class="{ windowed: windowProxies }" @keydown.tab="tabProxy">
+            <li v-if="proxyBefore" class="window-spacer" aria-hidden="true" :style="{ height: `${proxyBefore}px` }" />
+            <li v-for="{ item: proxy, index } in proxyRows" :data-window-index="index" :key="proxy.name" class="detail-proxy">
               <span class="grow min0">
                 <strong class="ellipsis">
                   <HighlightText :text="proxy.name" :query="detailQuery" />
@@ -1356,6 +1363,7 @@ onMounted(() => {
                 <Icon name="copy" :size="13" />
               </button>
             </li>
+            <li v-if="proxyAfter" class="window-spacer" aria-hidden="true" :style="{ height: `${proxyAfter}px` }" />
             <li v-if="!detailProxies.length" class="detail-empty-item">
               <EmptyState
                 compact

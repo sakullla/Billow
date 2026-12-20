@@ -7,6 +7,7 @@ import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { t, tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
+import { useServerMode } from '../../lib/webSession'
 import { useStore } from '../../lib/store'
 import WifiSceneSection from './WifiSceneSection.vue'
 import type { LanguagePreference } from '../../lib/types'
@@ -14,6 +15,7 @@ import type { LanguagePreference } from '../../lib/types'
 /** 通用: startup, window, language, features and automation; appearance and stats have their own pages. */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
+const serverMode = useServerMode()
 const { current, save } = useSettingsSave()
 const app = computed(() => store.app.value)
 const openShortcuts = inject<(() => void) | null>('openShortcuts', null)
@@ -30,7 +32,7 @@ const autoConnectDescription = computed(() => {
   if (store.snapshot.value.packet_tunnel) return tr('打开 Billow 后自动连接。连接成功后由 macOS 在更新或断线后恢复连接；在 Billow 断开或退出会停止恢复。')
   return tr('打开 Billow 后自动连接；连续失败时会停下并恢复系统代理')
 })
-const desktopWindow = computed(() => Boolean(app.value && !isMobile.value))
+const desktopWindow = computed(() => Boolean(app.value && !isMobile.value && !serverMode.value))
 const confirmDisableCustomNodes = ref(false)
 
 function onToggleCustomNodes(on: boolean) {
@@ -53,7 +55,7 @@ function confirmDisableCustomNodesAction() {
 </script>
 
 <template>
-  <SettingsSection :title="tr('启动')" data-testid="startup-settings">
+  <SettingsSection v-if="!serverMode" :title="tr('启动')" data-testid="startup-settings">
     <SettingsRow
       :title="tr('打开时自动启动内核')"
       :description="autoConnectDescription"
@@ -188,7 +190,7 @@ function confirmDisableCustomNodesAction() {
     </template>
   </Modal>
 
-  <WifiSceneSection :compact="compact" />
+  <WifiSceneSection v-if="!serverMode" :compact="compact" />
 
   <SettingsSection v-if="openShortcuts && !compact" :title="tr('键盘')">
     <SettingsRow

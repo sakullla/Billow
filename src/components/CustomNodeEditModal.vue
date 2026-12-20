@@ -160,18 +160,12 @@ function onProtocolChange(value: string | number) {
   error.value = null
 }
 
-const knownNames = computed(() => {
-  const catalog = store.snapshot.value.node_catalog
-  return {
-    groups: catalog.map((group) => group.name),
-    proxies: [...new Set(catalog.flatMap((group) => group.nodes.map((node) => node.name)))],
-  }
-})
+const knownNames = store.catalogNames
 
 const fixedProxyOptions = computed<SelectOption[]>(() => {
   const seen = new Set<string>()
   const options: SelectOption[] = []
-  for (const group of store.snapshot.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     if (group.hidden || group.name === LANDING_GROUP_NAME || seen.has(group.name)) continue
     seen.add(group.name)
     options.push({
@@ -182,7 +176,7 @@ const fixedProxyOptions = computed<SelectOption[]>(() => {
       groupType: group.group_type || 'select',
     })
   }
-  for (const group of store.snapshot.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     for (const node of group.nodes) {
       if (!node.name || seen.has(node.name)) continue
       seen.add(node.name)
@@ -258,7 +252,7 @@ const dialerOptions = computed<SelectOption[]>(() => {
         { value: 'direct', label: t('customNodes.dialer.direct'), icon: 'zap', hint: tr('推荐') },
         { value: 'profile_group:', label: t('customNodes.dialer.profileGroup'), icon: 'globe' },
       ]
-  for (const group of store.snapshot.value.node_catalog) {
+  for (const group of store.nodeCatalog.value) {
     if (group.kind === 'manual' && !group.hidden && group.name !== LANDING_GROUP_NAME) {
       options.push({
         value: `profile_group:${group.name}`,
@@ -316,7 +310,7 @@ const dialerWarning = computed(() => {
     const group = current.slice('profile_group:'.length).trim()
     if (
       group &&
-      !store.snapshot.value.node_catalog.some(
+      !store.nodeCatalog.value.some(
         (item) => item.kind === 'manual' && !item.hidden && item.name === group,
       )
     ) {

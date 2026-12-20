@@ -112,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install
 cd deploy && BILLOW_WEB_SECRET="your-strong-password" docker compose up -d
 ```
 
-安装完成后在局域网浏览器访问 `http://<设备局域网IP>:9090` 即可远程控制。详细部署、OpenWrt `procd` 配置、防火墙与静态 `musl` 编译说明请查看 [Linux / 软路由部署指南](docs/linux-router-web-panel.md)。
+安装后在浏览器访问 `http://<设备局域网IP>:9090`，启用配置后可在首页复制局域网代理地址。默认 Compose 无需 TUN 设备，使用 TUN 时请同时加载 `deploy/docker-compose.tun.yml`。详细部署、OpenWrt `procd` 配置、防火墙与静态 `musl` 编译说明请查看 [Linux / 软路由部署指南](docs/linux-router-web-panel.md)。
 
 ---
 

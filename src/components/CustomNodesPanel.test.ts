@@ -14,6 +14,7 @@ import ProfilesView from '../views/ProfilesView.vue'
 import ProxiesView from '../views/ProxiesView.vue'
 import ResourcesView from '../views/ResourcesView.vue'
 import RulesView from '../views/RulesView.vue'
+import CustomNodesPanel from './CustomNodesPanel.vue'
 import ConfigViewer from './ConfigViewer.vue'
 import YamlEditor from './YamlEditor.vue'
 
@@ -94,6 +95,30 @@ async function openCustomNodeMenuItem(nodeId: string, testId: string) {
   await click(`[data-testid="custom-node-more-${nodeId}"]`)
   await click(`[data-testid="${testId}"]`)
 }
+
+it('windows custom cards and keeps the original node identity after scrolling and searching', async () => {
+  const store = createStore(createDemoBackend())
+  const nodes = Array.from({ length: 1000 }, (_, i) => ({
+    id: String(i), name: `Node ${i}`, protocol: 'ss', enabled: true, note: '', raw_yaml: '',
+    dialer: { kind: 'direct' as const },
+  }))
+  store.snapshot.value = { ...store.snapshot.value, custom_nodes: { ...store.customNodes.value, nodes } }
+  const main = document.createElement('main')
+  main.className = 'main'
+  document.body.appendChild(main)
+  const view = mount(CustomNodesPanel, { attachTo: main, global: { provide: { [STORE]: store } } })
+  cleanups.push(() => { view.unmount(); store.stop() })
+  await flushPromises()
+  expect(view.findAll('[data-custom-node]').length).toBeLessThan(40)
+  main.scrollTop = 139500
+  main.dispatchEvent(new Event('scroll'))
+  await flushPromises()
+  expect(view.find('[data-custom-node="999"]').exists()).toBe(true)
+  await view.get('[data-testid="custom-node-search"]').setValue('Node 121')
+  expect(view.findAll('[data-custom-node]')).toHaveLength(1)
+  await view.get('.custom-route-trigger').trigger('click')
+  expect(view.emitted('openEdit')?.[0]?.[0]).toEqual(nodes[121])
+})
 
 describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('shows compact custom-nodes entry card while hiding full management panel for pure subscription users', async () => {
