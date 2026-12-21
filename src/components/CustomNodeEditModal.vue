@@ -105,6 +105,24 @@ const tsAuthModeOptions = computed((): readonly { id: TailscaleAuthMode; label: 
   { id: 'browser', label: tr('浏览器交互授权') },
   { id: 'key', label: tr('入网密钥 (auth-key)') },
 ])
+const availableExitPeers = computed<readonly TailscaleExitNodeOption[]>(() => {
+  if (props.exitNodePeers && props.exitNodePeers.length > 0) {
+    return props.exitNodePeers
+  }
+  if (!isTailscale.value) return []
+  const nodeName = props.node?.name?.trim() || form.value.name.trim()
+  if (!nodeName) return []
+  const status = store.tailscaleStatuses.value[nodeName]
+  if (!status) return []
+  return status.peers
+    .filter((peer) => peer.is_exit_node)
+    .map((peer) => ({
+      name: peer.name,
+      dns_name: peer.dns_name || undefined,
+      ips: peer.ips,
+      online: peer.online,
+    }))
+})
 const supportsAuthUserPass = computed(() => proto.value === 'socks5' || proto.value === 'http')
 const supportsPassword = computed(() =>
   ['socks5', 'http', 'ss', 'trojan', 'hysteria2', 'tuic', 'anytls'].includes(proto.value),
@@ -775,11 +793,15 @@ async function submit() {
                     {{ tr('自动 (auto:any)') }}
                   </button>
                   <button
-                    v-for="peer in exitNodePeers ?? []"
+                    v-for="peer in availableExitPeers"
                     :key="peer.name"
                     type="button"
                     class="custom-filter-chip mono"
-                    :class="{ active: form.exit_node.trim() === peer.name || form.exit_node.trim() === peer.ips[0] }"
+                    :class="{
+                      active:
+                        Boolean(form.exit_node.trim()) &&
+                        (form.exit_node.trim() === peer.name || peer.ips.includes(form.exit_node.trim())),
+                    }"
                     :data-testid="`custom-node-ts-exit-peer-${peer.name}`"
                     @click="form.exit_node = peer.ips[0] || peer.name"
                   >

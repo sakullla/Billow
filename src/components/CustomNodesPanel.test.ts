@@ -2218,9 +2218,64 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     const backOnline = await store.tailscaleStatus('Office Tailnet')
     expect(backOnline.phase).toBe('online')
 
-    // 5. Managed Tailnet routing state in Demo backend
+    // 4b. Editing an online Rust Tailscale node from CustomNodesPanel falls back to store.tailscaleStatuses exit peers
+    await openCustomNodeMenuItem(savedNode!.id, `edit-custom-node-${savedNode!.id}`)
+    const exitPeerChip = find<HTMLButtonElement>('[data-testid="custom-node-ts-exit-peer-tokyo-exit"]')
+    expect(exitPeerChip.textContent).toContain('tokyo-exit')
+    exitPeerChip.click()
+    await flushPromises()
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-exit-node"]').value).toBe('100.64.0.32')
+    expect(exitPeerChip.classList.contains('active')).toBe(true)
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+    expect(store.customNodes.value.nodes.find((n) => n.id === savedNode!.id)?.raw_yaml).toContain('exit-node: 100.64.0.32')
+
+    // 5. Managed Tailnet routing state & bypass conflict parity in Demo backend
+    // 5a. Disabled managed routing still reports conflict_with_bypass when a Tailscale node and tailscale_bypass coexist
     await Promise.all([
       store.saveSettings({
+        system_proxy: {
+          ...store.snapshot.value.settings.system_proxy,
+          tailscale_bypass: '100.64.0.0/10',
+        },
+        tailscale_routing: {
+          enabled: false,
+          node_name: '',
+          scope: 'network',
+          routes: [],
+          magic_dns: true,
+          tailnet_domain: '',
+        },
+      }),
+      waitDemo(500),
+    ])
+    expect(store.snapshot.value.tailscale_routing_state.status).toBe('disabled')
+    expect(store.snapshot.value.tailscale_routing_state.conflict_with_bypass).toBe(true)
+
+    // 5b. inactive_node_missing also reports conflict_with_bypass when another active Tailscale node coexists with bypass
+    await Promise.all([
+      store.saveSettings({
+        tailscale_routing: {
+          enabled: true,
+          node_name: 'Missing Tailnet',
+          scope: 'network',
+          routes: [],
+          magic_dns: true,
+          tailnet_domain: '',
+        },
+      }),
+      waitDemo(500),
+    ])
+    expect(store.snapshot.value.tailscale_routing_state.status).toBe('inactive_node_missing')
+    expect(store.snapshot.value.tailscale_routing_state.conflict_with_bypass).toBe(true)
+
+    // Clear bypass and activate managed routing for Office Tailnet
+    await Promise.all([
+      store.saveSettings({
+        system_proxy: {
+          ...store.snapshot.value.settings.system_proxy,
+          tailscale_bypass: '',
+        },
         tailscale_routing: {
           enabled: true,
           node_name: 'Office Tailnet',
@@ -2233,11 +2288,28 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
       waitDemo(500),
     ])
     expect(store.snapshot.value.tailscale_routing_state.status).toBe('active')
+    expect(store.snapshot.value.tailscale_routing_state.conflict_with_bypass).toBe(false)
     expect(store.snapshot.value.tailscale_routing_state.injected_rules).toContain('IP-CIDR,100.64.0.0/10,Office Tailnet,no-resolve')
     expect(store.snapshot.value.tailscale_routing_state.injected_dns_policies).toContain('+.ts.net -> tailscale://Office Tailnet')
 
     await finishDemo(store.setCustomNodesOverlay(false))
     expect(store.snapshot.value.tailscale_routing_state.status).toBe('inactive_node_missing')
     expect(store.snapshot.value.tailscale_routing_state.missing_reason).toBe('overlay_disabled')
+    expect(store.snapshot.value.tailscale_routing_state.conflict_with_bypass).toBe(false)
+
+    // 6. Demo parseCustomNodesInput redacts auth-key / tskey- in errors[].source for both YAML and URI lines
+    const yamlParseErr = await store.previewCustomNodesImport(
+      'auth-key: tskey-auth-leak-yaml\ntype: socks5\nserver: 1.2.3.4\nport: invalid',
+    )
+    expect(yamlParseErr.errors).toHaveLength(1)
+    expect(yamlParseErr.errors[0]?.source).not.toContain('tskey-auth-leak-yaml')
+    expect(yamlParseErr.errors[0]?.source).toContain('••••')
+
+    const uriParseErr = await store.previewCustomNodesImport(
+      'badproto://host?auth-key=tskey-auth-leak-uri-999',
+    )
+    expect(uriParseErr.errors).toHaveLength(1)
+    expect(uriParseErr.errors[0]?.source).not.toContain('tskey-auth-leak-uri-999')
+    expect(uriParseErr.errors[0]?.source).toContain('••••')
   })
 })

@@ -1435,14 +1435,36 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
+  function hasAnyDemoTailscaleProxy(): boolean {
+    if (!state.active_id) return false
+    const included = state.active_id === CUSTOM_PROFILE_ID || state.custom_nodes.overlay_enabled
+    if (
+      included &&
+      state.custom_nodes.nodes.some((n) => n.enabled && n.protocol.toLowerCase() === 'tailscale')
+    ) {
+      return true
+    }
+    return state.node_catalog.some((group) =>
+      group.nodes.some((item) => item.node_type.toLowerCase() === 'tailscale'),
+    )
+  }
+
   function computeDemoTailscaleRoutingState(): TailscaleRoutingState {
     const routing = normalizeTailscaleRouting(state.settings.tailscale_routing)
-    if (!routing.enabled) return defaultTailscaleRoutingState()
+    const hasBypass = Boolean((state.settings.system_proxy.tailscale_bypass || '').trim())
+    const bypassConflict = hasBypass && hasAnyDemoTailscaleProxy()
+    if (!routing.enabled) {
+      return {
+        ...defaultTailscaleRoutingState(),
+        conflict_with_bypass: bypassConflict,
+      }
+    }
     if (!state.active_id) {
       return {
         ...defaultTailscaleRoutingState(),
         status: 'inactive_node_missing',
         missing_reason: 'no_profile',
+        conflict_with_bypass: bypassConflict,
       }
     }
     if (!routing.node_name) {
@@ -1450,6 +1472,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         ...defaultTailscaleRoutingState(),
         status: 'inactive_node_missing',
         missing_reason: 'no_node_selected',
+        conflict_with_bypass: bypassConflict,
       }
     }
     const matchingCustom = state.custom_nodes.nodes.find(
@@ -1467,6 +1490,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         ...defaultTailscaleRoutingState(),
         status: 'inactive_node_missing',
         missing_reason: reason,
+        conflict_with_bypass: bypassConflict,
       }
     }
     const runtimeName = runtimeFound.runtimeName
@@ -1476,6 +1500,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         status: 'inactive_node_incompatible',
         runtime_node_name: runtimeName,
         missing_reason: 'node_name_incompatible',
+        conflict_with_bypass: bypassConflict,
       }
     }
     const rules: string[] = []
@@ -1506,12 +1531,11 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
     }
 
-    const bypass = (state.settings.system_proxy.tailscale_bypass || '').trim()
-    const conflict = Boolean(bypass)
-    const status = magicDnsIncompatible
-      ? 'inactive_magic_dns_incompatible'
-      : conflict
-        ? 'conflict_with_bypass'
+    const conflict = hasBypass
+    const status = conflict
+      ? 'conflict_with_bypass'
+      : magicDnsIncompatible
+        ? 'inactive_magic_dns_incompatible'
         : 'active'
 
     return {
@@ -5945,8 +5969,8 @@ function parseCustomNodesInput(raw: string, existingNames: string[]): ParseNodes
       } catch (err) {
         errors.push({
           index,
-          source: block.split('\n')[0] ?? block,
-          reason: err instanceof Error ? err.message : String(err),
+          source: redactDemoAuthKeyText(block.split('\n')[0] ?? block).text,
+          reason: redactDemoAuthKeyText(err instanceof Error ? err.message : String(err)).text,
         })
       }
     })
@@ -5977,8 +6001,8 @@ function parseCustomNodesInput(raw: string, existingNames: string[]): ParseNodes
     } catch (err) {
       errors.push({
         index,
-        source: line.slice(0, 80),
-        reason: err instanceof Error ? err.message : String(err),
+        source: redactDemoAuthKeyText(line).text.slice(0, 80),
+        reason: redactDemoAuthKeyText(err instanceof Error ? err.message : String(err)).text,
       })
     }
   })
