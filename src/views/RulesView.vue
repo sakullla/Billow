@@ -1286,7 +1286,7 @@ function onMore(item: MenuItem) {
       </div>
     </section>
 
-    <EmptyState v-if="!snap.kernel_running" variant="unavailable" icon="route" :title="tr('内核未运行')" :description="tr('连接后可以查看当前配置生效的分流规则。')">
+    <EmptyState v-if="!snap.kernel_running" compact variant="unavailable" icon="route" :title="tr('内核未运行')" :description="tr('连接后可以查看当前配置生效的分流规则。')">
       <template #action>
         <button
           type="button"

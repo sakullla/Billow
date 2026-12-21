@@ -48,7 +48,8 @@ interface ExtractedLogTarget {
 
 const FILTERS: { id: Filter; label: string; shortLabel: string }[] = [
   { id: 'all', get label() { return tr('全部') }, get shortLabel() { return tr('全部') } },
-  { id: 'issues', get label() { return tr('异常') }, get shortLabel() { return tr('异常') } },
+  // 'issues' is a combined view (warning + error); CSS separates it from the single-level chips.
+  { id: 'issues', get label() { return tr('警告与错误') }, get shortLabel() { return 'WRN+ERR' } },
   { id: 'debug', get label() { return tr('调试') }, get shortLabel() { return 'DBG' } },
   { id: 'info', get label() { return tr('信息') }, get shortLabel() { return 'INF' } },
   { id: 'warning', get label() { return tr('警告') }, get shortLabel() { return 'WRN' } },
@@ -73,6 +74,23 @@ const runtimeLevelOptions = computed(() =>
     hint: level,
   })),
 )
+/**
+ * Below ~1100px the kernel output level select folds into the ··· menu so the
+ * search field keeps its width; the filter chips only change what is shown.
+ */
+const NARROW_TOOLBAR_QUERY = '(max-width: 1100px)'
+const narrowToolbar = ref(false)
+let narrowQuery: MediaQueryList | null = null
+function syncNarrowToolbar() {
+  narrowToolbar.value = Boolean(narrowQuery?.matches)
+}
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  narrowQuery = window.matchMedia(NARROW_TOOLBAR_QUERY)
+  syncNarrowToolbar()
+}
+const runtimeLevelInMenu = computed(() => Boolean(props.compact) || narrowToolbar.value)
+const RUNTIME_LEVEL_HELP = () => tr('修改内核记录哪些级别的日志；左侧筛选只影响当前显示，不改变内核。')
+
 async function onRuntimeLogLevelChange(value: string | number) {
   const next = String(value) as RuntimeLogLevel
   if (next === kernelLogLevel.value || store.busy.logLevel) return
@@ -181,6 +199,8 @@ const ctxMenu = ref<{
 const detailExtracted = computed(() => (detailLine.value ? extractLogTarget(detailLine.value.message) : null))
 const canPause = computed(() => paused.value || snap.value.connected || snap.value.logs.length > 0)
 const debugFilterMuted = computed(() => filter.value === 'debug' && kernelLogLevel.value !== 'debug')
+/** Disconnected with nothing buffered: the card shrinks to the empty state instead of a full-height blank panel. */
+const idleEmpty = computed(() => !snap.value.connected && !snap.value.logs.length && !paused.value && !debugFilterMuted.value)
 
 const lineKey = (line: LogLine) => `${line.time_ms}|${line.level}|${line.message}`
 
@@ -311,7 +331,25 @@ const emptyActionReason = computed(() =>
 )
 
 /** Keep pause in reach and fold secondary log actions into one unified menu across desktop and mobile. */
+const runtimeLevelMenuItem = computed<MenuItem>(() => ({
+  id: 'runtime-level',
+  label: tr('内核输出级别'),
+  icon: 'sliders',
+  badge: RUNTIME_LEVEL_LABELS[kernelLogLevel.value](),
+  groupLabel: tr('修改内核输出（非筛选）'),
+  divider: true,
+  disabled: Boolean(store.busy.logLevel),
+  testId: 'runtime-log-level-menu',
+  children: RUNTIME_LOG_LEVELS.map((level) => ({
+    id: `runtime-level:${level}`,
+    label: `${RUNTIME_LEVEL_LABELS[level]()} · ${level}`,
+    checked: level === kernelLogLevel.value,
+    testId: `runtime-log-level-option-${level}`,
+  })),
+}))
+
 const moreItems = computed<MenuItem[]>(() => [
+  ...(runtimeLevelInMenu.value ? [runtimeLevelMenuItem.value] : []),
   {
     id: 'wrap',
     label: wrap.value ? tr('关闭自动换行') : tr('开启自动换行'),
@@ -350,7 +388,8 @@ const moreItems = computed<MenuItem[]>(() => [
   },
 ])
 function onMore(item: MenuItem) {
-  if (item.id === 'wrap') wrap.value = !wrap.value
+  if (item.id.startsWith('runtime-level:')) void onRuntimeLogLevelChange(item.id.slice('runtime-level:'.length))
+  else if (item.id === 'wrap') wrap.value = !wrap.value
   else if (item.id === 'copy') void copyFiltered()
   else if (item.id === 'export') void exportLogs()
   else if (item.id === 'clear') confirmClear.value = true
@@ -464,6 +503,7 @@ watch(wrap, () => {
 })
 
 onMounted(() => {
+  narrowQuery?.addEventListener?.('change', syncNarrowToolbar)
   const el = scroller.value
   if (el) {
     virtual.measure(el)
@@ -487,6 +527,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  narrowQuery?.removeEventListener?.('change', syncNarrowToolbar)
   rowObserver?.disconnect()
   rowObserver = null
   containerObserver?.disconnect()
@@ -735,14 +776,15 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
     >
       <template #filters>
         <Segmented v-model="filter" class="log-level-filter" :options="filterOptions" size="sm" :scrollable="compact" :label="tr('日志级别')" />
-        <div class="log-runtime-level" :class="{ 'is-compact': compact }" :title="tr('内核日志级别')">
-          <span class="small muted log-runtime-label" data-testid="runtime-log-level-label">{{ compact ? tr('内核级别') : tr('内核日志级别') }}</span>
+        <div v-if="!runtimeLevelInMenu" class="log-runtime-level" :title="RUNTIME_LEVEL_HELP()">
+          <span class="small muted log-runtime-label" data-testid="runtime-log-level-label">{{ tr('内核输出级别') }}</span>
+          <Icon name="info" :size="13" class="log-runtime-help" :label="RUNTIME_LEVEL_HELP()" data-testid="runtime-log-level-help" />
           <SelectField
             :model-value="kernelLogLevel"
             :options="runtimeLevelOptions"
             :sheet="compact"
             size="sm"
-            :label="tr('内核日志级别')"
+            :label="tr('内核输出级别')"
             :disabled="Boolean(store.busy.logLevel)"
             data-testid="runtime-log-level-select"
             @update:model-value="onRuntimeLogLevelChange"
@@ -769,7 +811,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
 
     <div v-if="debugFilterMuted && lines.length" class="banner info small log-debug-hint" role="status" data-testid="logs-debug-hint">
       <Icon name="info" :size="15" />
-      <span class="grow">{{ tr('当前内核日志级别为「{0}」，新的 DBG 日志不会被记录。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() }) }}</span>
+      <span class="grow">{{ tr('当前内核输出级别为「{0}」，新的 DBG 日志不会被记录。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() }) }}</span>
       <button
         type="button"
         class="btn ghost sm"
@@ -781,7 +823,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       </button>
     </div>
 
-    <div class="card log-card" :class="{ paused }">
+    <div class="card log-card" :class="{ paused, 'is-idle': idleEmpty }" data-testid="log-card">
       <div
         ref="scroller"
         class="log-scroll"
@@ -801,7 +843,7 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
           variant="no-match"
           icon="terminal"
           :title="tr('当前未开启调试日志')"
-          :description="tr('当前内核日志级别为「{0}」，不会输出 DBG 日志。切换到调试级别后可实时查看。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() })"
+          :description="tr('当前内核输出级别为「{0}」，不会输出 DBG 日志。切换到调试级别后可实时查看。', { 0: RUNTIME_LEVEL_LABELS[kernelLogLevel]() })"
           data-testid="logs-debug-empty"
         >
           <template #action>
@@ -1049,13 +1091,13 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
   gap: 6px;
   flex: none;
 }
-.log-runtime-level.is-compact {
-  flex: 1 1 auto;
-  min-width: 0;
-  justify-content: space-between;
-}
 .log-runtime-label {
   white-space: nowrap;
+}
+.log-runtime-help {
+  margin-left: -2px;
+  color: var(--text-3);
+  cursor: help;
 }
 .log-empty-actions {
   display: inline-flex;

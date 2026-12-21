@@ -897,7 +897,7 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   items.push(
     { id: 'edit', get label() { return tr('编辑信息') }, icon: 'edit' },
     { id: 'content', get label() { return tr('编辑配置文件') }, icon: 'code' },
-    { id: 'override', get label() { return tr('覆写') }, icon: 'layers' },
+    { id: 'override', get label() { return tr('编辑本配置覆写') }, icon: 'layers' },
   )
   Object.defineProperty(items[editGroupStart]!, 'groupLabel', {
     get: () => tr('编辑与配置'),
@@ -907,9 +907,9 @@ function menuItems(profile: ProfileItem): MenuItem[] {
 
   // Group 2: Rules & Snapshots
   items.push(
-    { id: 'override-library', get label() { return tr('覆写库关联') }, icon: 'sliders', get groupLabel() { return tr('规则与快照') } },
-    { id: 'visual-rules', get label() { return tr('可视化分流规则') }, icon: 'route' },
-    { id: 'snapshots', get label() { return tr('配置快照') }, icon: 'clock' },
+    { id: 'override-library', get label() { return tr('关联覆写库') }, icon: 'sliders', get groupLabel() { return tr('规则与快照') } },
+    { id: 'visual-rules', get label() { return tr('分流规则') }, icon: 'route' },
+    { id: 'snapshots', get label() { return tr('快照') }, icon: 'clock' },
   )
   // Quiet entry: only the profile that runs has a final config worth reading.
   if (profile.current) items.push({ id: 'effective', get label() { return tr('查看生效配置') }, icon: 'file' })
@@ -2019,18 +2019,43 @@ const showRefreshBanner = computed(() => {
         </p>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
+        <!-- Page-level tools: secondary header buttons on desktop; on compact they live in the ··· menu (same names). -->
+        <nav
+          v-if="!compact && snap.profiles.length"
+          class="profiles-head-tools"
+          :aria-label="tr('配置工具')"
+          data-testid="profiles-tools"
+        >
+          <button type="button" class="btn ghost sm profiles-tool" :class="{ warn: overrideLibraryAttention }" :title="tr('覆写库')" data-testid="profiles-tool-override-library" @click="openOverrideLibrary()">
+            <Icon name="layers" :size="14" />
+            <span class="profiles-tool-label">{{ tr('覆写库') }}</span>
+            <span v-if="enabledOverrideLibraryCount > 0" class="profiles-tool-count mono">{{ enabledOverrideLibraryCount }}</span>
+          </button>
+          <button type="button" class="btn ghost sm profiles-tool" :class="{ warn: store.visualRuleWarnings.value.length > 0 }" :title="tr('分流规则')" data-testid="profiles-tool-visual-rules" @click="openVisualRules()">
+            <Icon name="route" :size="14" />
+            <span class="profiles-tool-label">{{ tr('分流规则') }}</span>
+            <span v-if="enabledVisualRulesCount > 0" class="profiles-tool-count mono">{{ enabledVisualRulesCount }}</span>
+          </button>
+          <button type="button" class="btn ghost sm profiles-tool" :title="tr('快照')" data-testid="profiles-tool-snapshots" @click="openSnapshots()">
+            <Icon name="clock" :size="14" />
+            <span class="profiles-tool-label">{{ tr('快照') }}</span>
+          </button>
+        </nav>
         <button
           v-if="subscriptions"
           type="button"
           class="btn ghost sm"
+          :class="{ 'profiles-icon-action': compact }"
           data-testid="update-all-profiles"
           :disabled="store.busy.refreshAll"
           :aria-busy="store.busy.refreshAll || undefined"
+          :title="compact ? updateAllLabel : undefined"
+          :aria-label="compact ? updateAllLabel : undefined"
           @click="store.refreshAll()"
         >
           <span v-if="store.busy.refreshAll" class="spinner sm" aria-hidden="true" />
           <Icon v-else name="refresh" :size="15" />
-          {{ updateAllLabel }}
+          <template v-if="!compact">{{ updateAllLabel }}</template>
         </button>
         <div class="menu-anchor" @keydown.esc.stop.prevent="moreMenuOpen = false">
           <button
@@ -2077,8 +2102,16 @@ const showRefreshBanner = computed(() => {
             @change="onQrFileChange"
           />
         </div>
-        <button type="button" class="btn primary sm" data-testid="add-profile" @click="store.adding.value = true">
-          <Icon name="plus" :size="15" /> {{ tr('添加') }} </button>
+        <button
+          type="button"
+          class="btn primary sm"
+          :class="{ 'profiles-icon-action': compact }"
+          data-testid="add-profile"
+          :title="compact ? tr('添加') : undefined"
+          :aria-label="compact ? tr('添加') : undefined"
+          @click="store.adding.value = true"
+        >
+          <Icon name="plus" :size="15" /><template v-if="!compact"> {{ tr('添加') }} </template></button>
       </div>
     </header>
 
@@ -2553,29 +2586,6 @@ const showRefreshBanner = computed(() => {
         </div>
       </article>
     </div>
-
-    <!-- Secondary entries: quiet, one line, same targets as the ··· menu. -->
-    <nav
-      v-if="snap.profiles.length"
-      class="profiles-tools"
-      :aria-label="tr('配置工具')"
-      data-testid="profiles-tools"
-    >
-      <button type="button" class="profiles-tool" :class="{ warn: overrideLibraryAttention }" data-testid="profiles-tool-override-library" @click="openOverrideLibrary()">
-        <Icon name="layers" :size="14" />
-        <span>{{ tr('覆写库') }}</span>
-        <span v-if="enabledOverrideLibraryCount > 0" class="profiles-tool-count mono">{{ enabledOverrideLibraryCount }}</span>
-      </button>
-      <button type="button" class="profiles-tool" :class="{ warn: store.visualRuleWarnings.value.length > 0 }" data-testid="profiles-tool-visual-rules" @click="openVisualRules()">
-        <Icon name="route" :size="14" />
-        <span>{{ tr('分流规则') }}</span>
-        <span v-if="enabledVisualRulesCount > 0" class="profiles-tool-count mono">{{ enabledVisualRulesCount }}</span>
-      </button>
-      <button type="button" class="profiles-tool" data-testid="profiles-tool-snapshots" @click="openSnapshots()">
-        <Icon name="clock" :size="14" />
-        <span>{{ tr('快照') }}</span>
-      </button>
-    </nav>
 
       <section
         v-if="store.customNodesVisible.value && !store.hasCustomNodes.value && !store.customProfileActive.value"
@@ -3995,38 +4005,19 @@ textarea.pf-input {
   margin-left: 0;
 }
 
-/* ── Secondary tools: quiet unified flagship utility strip under the cards ── */
-.profiles-tools {
-  display: flex;
-  flex-wrap: wrap;
+/* ── Page-level tools: secondary buttons in the header tool area (desktop) ── */
+.profiles-head-tools {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  padding-right: 8px;
+  margin-right: 2px;
+  border-right: 1px solid var(--border);
 }
 
 .profiles-tool {
   position: relative;
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
-  min-height: 34px;
-  padding: 0 13px;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-pill, 999px);
-  background: var(--card-bg);
-  box-shadow: var(--card-highlight);
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--type-footnote, 12.5px);
-  font-weight: 560;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease);
-}
-
-.profiles-tool:hover {
-  border-color: var(--border-input);
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: var(--shadow-sm), var(--card-highlight);
 }
 
 .profiles-tool .icon {
@@ -4041,6 +4032,19 @@ textarea.pf-input {
   color: var(--fair-ink, var(--fair));
 }
 
+/* Narrow desktop windows keep the header on one line: tools drop to icon + count (title keeps the name).
+   The tool buttons only render on desktop, so no compact qualifier is needed. */
+@media (max-width: 1100px) {
+  .profiles-tool-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+}
+
 .profiles-tool-count {
   min-width: 18px;
   padding: 0 5px;
@@ -4051,13 +4055,6 @@ textarea.pf-input {
   font-variant-numeric: tabular-nums;
   line-height: 18px;
   text-align: center;
-}
-
-:global(.compact .profiles-tool) {
-  min-height: var(--touch-min, 44px);
-  flex: 1 1 0;
-  justify-content: center;
-  padding: 0 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -4238,21 +4235,36 @@ textarea.pf-input {
   box-shadow: 0 0 0 2px var(--bg);
 }
 
+/* Compact: title block and icon actions share one row; the title truncates first. */
 :global(.compact .page.profiles .page-head) {
-  flex-wrap: wrap;
-  align-items: flex-start;
-  row-gap: 10px;
+  flex-wrap: nowrap;
+  align-items: center;
+  column-gap: 10px;
 }
 
 :global(.compact .page.profiles .page-head > .min0) {
-  flex: 1 1 100%;
+  flex: 1 1 auto;
   min-width: 0;
-  max-width: 100%;
+}
+
+:global(.compact .page.profiles .page-head .meta-line) {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 :global(.compact .page.profiles .page-head .head-actions) {
-  width: 100%;
+  flex: none;
+  flex-wrap: nowrap;
   justify-content: flex-end;
+  gap: 6px;
+}
+
+:global(.compact .page.profiles .page-head .head-actions .btn) {
+  min-width: var(--touch-min, 44px);
+  min-height: var(--touch-min, 44px);
+  padding: 0;
+  justify-content: center;
 }
 
 .profiles-qr-error {

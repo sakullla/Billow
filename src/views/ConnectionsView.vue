@@ -2741,7 +2741,7 @@ function onMore(item: MenuItem) {
       </button>
     </div>
 
-    <EmptyState v-if="!snap.connected" variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
+    <EmptyState v-if="!snap.connected" compact variant="unavailable" icon="activity" :title="tr('未连接')" :description="tr('连接后这里会实时显示经过 Billow 的连接。')">
       <template #action>
         <button
           type="button"

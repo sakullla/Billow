@@ -185,3 +185,79 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(store.bandwidthTestRequest.value).toMatchObject({ node: null })
   })
 })
+
+describe('tool pages while disconnected and the logs toolbar (R5)', () => {
+  const DISCONNECTED: { name: string; view: Component }[] = [
+    { name: 'connections', view: ConnectionsView },
+    { name: 'rules', view: RulesView },
+    { name: 'resources', view: ResourcesView },
+    { name: 'logs', view: LogsView },
+  ]
+  for (const page of DISCONNECTED) {
+    for (const compact of [false, true]) {
+      it(`${page.name} (${compact ? 'phone' : 'desktop'}) shows one solid primary (connect) in a compact empty state`, async () => {
+        const { wrapper, store } = await mountPage(page.view, { compact })
+        expect(store.snapshot.value.connected).toBe(false)
+        const primaries = wrapper.findAll('.btn.primary').filter((button) => !button.element.closest('[hidden]'))
+        expect(primaries.map((button) => button.attributes('data-testid'))).toEqual([
+          page.name === 'logs' ? 'logs-empty-connect' : 'empty-connect',
+        ])
+        const empty = wrapper.get('.empty-state')
+        expect(empty.classes()).toContain('compact')
+        expect(empty.classes()).toContain('unavailable')
+        // The logs card shrinks to the empty state instead of a full-height blank panel.
+        if (page.name === 'logs') expect(wrapper.get('[data-testid="log-card"]').classes()).toContain('is-idle')
+      })
+    }
+  }
+
+  it('keeps 编辑分流规则 as a secondary action on the disconnected rules page', async () => {
+    const { wrapper } = await mountPage(RulesView)
+    const edit = wrapper.get('[data-testid="empty-open-visual-rules"]')
+    expect(edit.text()).toContain('编辑分流规则')
+    expect(edit.classes()).not.toContain('primary')
+  })
+
+  it('names the combined filter 警告与错误, sets it apart from single levels and calls the select 内核输出级别', async () => {
+    const matchMedia = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: false, media: query, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    }) as MediaQueryList)
+    const { wrapper } = await mountPage(LogsView, { connected: true })
+    const segments = wrapper.findAll('.log-level-filter .segment')
+    expect(segments.map((item) => item.attributes('data-value'))).toEqual(['all', 'issues', 'debug', 'info', 'warning', 'error'])
+    expect(segments[1]!.text()).toContain('警告与错误')
+    expect(wrapper.text()).not.toMatch(/异常 \d/)
+    expect(wrapper.get('[data-testid="runtime-log-level-label"]').text()).toBe('内核输出级别')
+    expect(wrapper.find('[data-testid="runtime-log-level-help"]').attributes('aria-label')).toContain('筛选只影响当前显示')
+    expect(wrapper.find('[data-testid="runtime-log-level-select"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-testid="runtime-log-level-menu"]')).toBeNull()
+    matchMedia.mockRestore()
+  })
+
+  it.each([
+    ['narrow desktop (≤1100px)', false, true],
+    ['phone', true, false],
+  ])('folds the kernel output level into ··· on %s and changes it from there', async (_label, compact, narrow) => {
+    const matchMedia = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: narrow && query.includes('1100px'), media: query, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    }) as MediaQueryList)
+    const { wrapper, store } = await mountPage(LogsView, { connected: true, compact })
+    expect(wrapper.find('[data-testid="runtime-log-level-select"]').exists()).toBe(false)
+    expect(wrapper.find('.log-runtime-level').exists()).toBe(false)
+    const setLevel = vi.spyOn(store, 'setRuntimeLogLevel')
+    await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+    await flushPromises()
+    const entry = document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-menu"]')!
+    expect(entry.textContent).toContain('内核输出级别')
+    entry.click()
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-testid="runtime-log-level-option-warning"]')!.click()
+    await settle(50)
+    expect(setLevel).toHaveBeenCalledWith('warning')
+    matchMedia.mockRestore()
+  })
+})

@@ -108,6 +108,21 @@
   flex: none;
   min-width: 92px;
 }
+/* 「警告与错误」 is a combined view: a hairline separates it from the single-level chips. */
+.log-level-filter .segment[data-value='debug'] {
+  position: relative;
+  margin-left: 9px;
+}
+.log-level-filter .segment[data-value='debug']::before {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: -7px;
+  width: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
 .compact .log-toolbar > .page-toolbar-filters {
   gap: 8px;
 }
@@ -1027,6 +1042,14 @@ html[data-col-resizing] * {
   background: var(--card-bg);
   border: 1px solid var(--card-border);
   box-shadow: var(--card-shadow), var(--card-highlight);
+}
+.log-card.is-idle {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+.log-card.is-idle .log-scroll {
+  flex: 0 0 auto;
+  overflow: visible;
 }
 .log-card.paused {
   border-color: color-mix(in srgb, var(--fair) 55%, var(--card-border));

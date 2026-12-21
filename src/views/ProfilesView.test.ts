@@ -209,17 +209,23 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await settle(1500)
   })
 
-  it('keeps override library, visual rules and snapshots reachable from a quiet secondary row and the ··· menu', async () => {
+  it('puts override library, visual rules and snapshots in the header tool area (desktop) and keeps them in the ··· menu', async () => {
     const { wrapper } = await mountProfiles()
     const tools = wrapper.find('[data-testid="profiles-tools"]')
     expect(tools.exists()).toBe(true)
+    // The tools live in the page header, not in a floating strip under the cards.
+    expect(wrapper.find('.page-head .head-actions [data-testid="profiles-tools"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="profiles-tools"]')).toHaveLength(1)
+    expect(wrapper.find('.profiles-tools').exists()).toBe(false)
     expect(tools.findAll('button').map((item) => item.attributes('data-testid'))).toEqual([
       'profiles-tool-override-library',
       'profiles-tool-visual-rules',
       'profiles-tool-snapshots',
     ])
-    // The header stays limited to update-all, ··· and 添加.
-    expect(wrapper.find('.head-actions [data-testid="profiles-tool-snapshots"]').exists()).toBe(false)
+    expect(tools.findAll('button').map((item) => item.text())).toEqual(['覆写库', '分流规则', '快照'])
+    // Secondary buttons: the only solid primary in the header stays 添加.
+    for (const button of tools.findAll('button')) expect(button.classes()).not.toContain('primary')
+    expect(wrapper.findAll('.page-head .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
 
     await tools.find('[data-testid="profiles-tool-snapshots"]').trigger('click')
     await vi.dynamicImportSettled()
@@ -227,6 +233,49 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
 
     await wrapper.find('[data-testid="profiles-more-trigger"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-testid="open-override-library"]')?.textContent).toContain('覆写库')
+    expect(document.querySelector('[data-testid="open-visual-rules"]')?.textContent).toContain('分流规则')
+    expect(document.querySelector('[data-testid="open-snapshots"]')?.textContent).toContain('快照')
+  })
+
+  it('names the card menu entries so own override and linked library are distinguishable, matching page-level names', async () => {
+    const { profile } = await mountProfiles()
+    await openMenu(profile.id)
+    expect(menuItem('override')?.textContent).toContain('编辑本配置覆写')
+    expect(menuItem('override-library')?.textContent).toContain('关联覆写库')
+    expect(menuItem('visual-rules')?.textContent?.trim()).toContain('分流规则')
+    expect(menuItem('visual-rules')?.textContent).not.toContain('可视化')
+    expect(menuItem('snapshots')?.textContent).toContain('快照')
+    expect(menuItem('snapshots')?.textContent).not.toContain('配置快照')
+
+    menuItem('override-library')!.click()
+    await vi.dynamicImportSettled()
+    await settle(200)
+    expect(document.querySelector('[data-testid="override-library-modal"]')).not.toBeNull()
+  })
+
+  it('compact header keeps title and icon actions on one row, with tools reachable through ···', async () => {
+    vi.useFakeTimers()
+    document.documentElement.classList.add('compact')
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(ProfilesView, { props: { compact: true }, attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+    expect(wrapper.find('[data-testid="profiles-tools"]').exists()).toBe(false)
+    const add = wrapper.get('[data-testid="add-profile"]')
+    expect(add.classes()).toContain('primary')
+    expect(add.text()).toBe('')
+    expect(add.attributes('aria-label')).toBe('添加')
+    const update = wrapper.get('[data-testid="update-all-profiles"]')
+    expect(update.text()).toBe('')
+    expect(update.attributes('aria-label')).toBe('全部更新')
+    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
     expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
     expect(document.querySelector('[data-testid="open-visual-rules"]')).not.toBeNull()
@@ -302,16 +351,17 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[role="dialog"]')?.getAttribute('data-detent')).toBe('tall')
   })
 
-  it('wraps compact mobile header so the title block and action row align without horizontal overflow', () => {
+  it('keeps the compact mobile header on one row: title truncates, actions stay icon-sized without horizontal overflow', () => {
     const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
     const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
-    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*wrap;/)
-    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
+    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*nowrap;/)
+    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
+    expect(source).not.toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
     // Residual --hero-glow wash is removed; active cards use unified flagship border/accent bar & compliant mobile tools.
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).toMatch(/\.card\.profile\.current::before\s*\{[^}]*top:\s*var\(--radius-card,\s*16px\);[^}]*bottom:\s*var\(--radius-card,\s*16px\);[^}]*background:\s*var\(--accent\);/)
-    expect(source).toMatch(/:global\(\.compact \.profiles-tool\)\s*\{[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
+    expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Compact cards with a status badge hide .profile-touch-cue across all locales (including zh-CN) and keep compact header chrome tight with >=44px hit targets.
     expect(sharedCss).not.toMatch(/:root\[lang\^='en'\]\s+\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-touch-cue/)
     expect(sharedCss).toMatch(/^\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-touch-cue\s*\{\s*display:\s*none;/m)
