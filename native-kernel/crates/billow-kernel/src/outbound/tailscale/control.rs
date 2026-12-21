@@ -2,10 +2,10 @@
 //! on the map stream. Authentication keys are used for initial registration only.
 use super::{open_transport, TailscaleControl, TailscaleError};
 use crate::outbound::tls::ClientTls;
-use crate::proxies::TailscaleOutbound;
+use crate::proxies::{Proxy, TailscaleOutbound};
 use bytes::{Buf, Bytes, BytesMut};
 use serde_json::{json, Value};
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio_util::task::AbortOnDropHandle;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -107,7 +107,12 @@ pub(super) async fn collect(mut stream: h2::RecvStream) -> io::Result<Vec<u8>> {
     Ok(body)
 }
 
-async fn discover(url: &str, tls: &ClientTls) -> io::Result<Key> {
+async fn discover(
+    url: &str,
+    hops: &[Proxy],
+    timeout: Duration,
+    tls: &ClientTls,
+) -> io::Result<Key> {
     let uri: http::Uri = url
         .parse()
         .map_err(|_| io::Error::other(TailscaleError::Url))?;
@@ -115,13 +120,19 @@ async fn discover(url: &str, tls: &ClientTls) -> io::Result<Key> {
     let host = uri
         .host()
         .ok_or_else(|| io::Error::other(TailscaleError::Url))?;
-    let mut conn = open_transport(
-        host,
-        uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
-        secure,
-        tls,
+    let mut conn = tokio::time::timeout(
+        timeout,
+        open_transport(
+            host,
+            uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
+            secure,
+            hops,
+            timeout,
+            tls,
+        ),
     )
-    .await?;
+    .await
+    .map_err(|_| io::Error::other(TailscaleError::Timeout))??;
     let authority = uri.authority().unwrap();
     conn.write_all(
         format!("GET /key?v={VERSION} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n")
@@ -181,6 +192,7 @@ fn valid_login(control: &str, link: &str) -> bool {
 
 pub(super) async fn register(
     option: &TailscaleOutbound,
+    hops: &[Proxy],
     identity: [Key; 2],
     fresh: bool,
     followup: Option<&str>,
@@ -189,8 +201,8 @@ pub(super) async fn register(
 ) -> io::Result<Registration> {
     let [machine, node] = identity;
     let url = option.control_url.as_deref().unwrap_or(DEFAULT_URL);
-    let server = discover(url, tls).await?;
-    let control = TailscaleControl::connect(url, machine, server, VERSION, timeout, tls)
+    let server = discover(url, hops, timeout, tls).await?;
+    let control = TailscaleControl::connect_via(url, machine, server, VERSION, hops, timeout, tls)
         .await
         .map_err(io::Error::other)?;
     let mut http = Http2::new(control).await?;
@@ -220,7 +232,12 @@ pub(super) async fn register(
             "Tailscale registration denied: check device approval, credentials and key expiry",
         )
     };
-    if reply["NodeKeyExpired"] == true || reply["Error"].as_str().is_some_and(|e| !e.is_empty()) {
+    if reply["NodeKeyExpired"] == true {
+        return Err(io::Error::other(
+            "Tailscale registration denied: node key expired",
+        ));
+    }
+    if reply["Error"].as_str().is_some_and(|e| !e.is_empty()) {
         return Err(denied());
     }
     if let Some(link) = reply["AuthURL"].as_str().filter(|s| !s.is_empty()) {
@@ -254,8 +271,18 @@ impl Map {
     }
 
     // Streaming map requests are read-only for modern capability versions.
-    pub(super) async fn home(&mut self, region: u64) -> io::Result<()> {
-        self.request["Hostinfo"]["NetInfo"] = json!({"PreferredDERP":region});
+    pub(super) async fn update_endpoints(
+        &mut self,
+        region: Option<u64>,
+        endpoints: Option<&[SocketAddr]>,
+    ) -> io::Result<()> {
+        if let Some(region) = region {
+            self.request["Hostinfo"]["NetInfo"] = json!({"PreferredDERP": region});
+        }
+        if let Some(endpoints) = endpoints {
+            let list: Vec<String> = endpoints.iter().map(SocketAddr::to_string).collect();
+            self.request["Endpoints"] = json!(list);
+        }
         let body = self
             .http
             .request("/machine/map", self.request.clone())

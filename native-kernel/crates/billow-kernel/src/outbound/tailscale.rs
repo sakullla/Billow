@@ -18,8 +18,9 @@ mod device;
 mod direct;
 pub(super) use direct::Direct;
 mod network;
+mod stun;
 pub use device::TailscaleUdp;
-pub(crate) use device::{dial, dns, Device};
+pub(crate) use device::{dial, dns, Device, TailscalePingResult};
 
 use std::io;
 use std::sync::Arc;
@@ -318,15 +319,30 @@ async fn open_transport(
     host: &str,
     port: u16,
     secure: bool,
+    hops: &[crate::proxies::Proxy],
+    timeout: Duration,
     tls: &ClientTls,
 ) -> io::Result<BoxStream> {
     let host = host.trim_matches(['[', ']']);
-    let address = BOOTSTRAP
-        .scope((), super::connect_tcp(host, port))
-        .await
-        .map_err(io::Error::other)?;
+    let stream: BoxStream = if hops.is_empty() {
+        let address = BOOTSTRAP
+            .scope((), super::connect_tcp(host, port))
+            .await
+            .map_err(io::Error::other)?;
+        Box::new(address)
+    } else {
+        let target = super::Target {
+            host: host.to_string(),
+            port,
+        };
+        let hop_refs: Vec<&crate::proxies::Proxy> = hops.iter().collect();
+        BOOTSTRAP
+            .scope((), super::connect_via_hops(&hop_refs, &target, timeout, tls))
+            .await
+            .map_err(|err| io::Error::other(format!("Tailscale dialer-proxy failed: {err}")))?
+    };
     if !secure {
-        return Ok(Box::new(address));
+        return Ok(stream);
     }
     let settings = TlsSettings {
         sni: Some(host.into()),
@@ -335,7 +351,7 @@ async fn open_transport(
     let connector = tokio_rustls::TlsConnector::from(client_config(&settings, tls)?);
     let name =
         rustls_pki_types::ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
-    Ok(Box::new(connector.connect(name, address).await?))
+    Ok(Box::new(connector.connect(name, stream).await?))
 }
 
 /// An established Tailscale control connection.
@@ -355,16 +371,39 @@ impl TailscaleControl {
         timeout: Duration,
         tls: &ClientTls,
     ) -> Result<Self, TailscaleError> {
+        Self::connect_via(
+            control_url,
+            machine_private,
+            control_public,
+            protocol_version,
+            &[],
+            timeout,
+            tls,
+        )
+        .await
+    }
+
+    pub(crate) async fn connect_via(
+        control_url: &str,
+        machine_private: [u8; 32],
+        control_public: [u8; 32],
+        protocol_version: u16,
+        hops: &[crate::proxies::Proxy],
+        timeout: Duration,
+        tls: &ClientTls,
+    ) -> Result<Self, TailscaleError> {
         let uri: Uri = control_url.parse().map_err(|_| TailscaleError::Url)?;
         let scheme = uri.scheme_str().unwrap_or("http");
         let host = uri.host().ok_or(TailscaleError::Url)?.to_string();
         let port = uri
             .port_u16()
             .unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let stream =
-            tokio::time::timeout(timeout, open_transport(&host, port, scheme == "https", tls))
-                .await
-                .map_err(|_| TailscaleError::Timeout)??;
+        let stream = tokio::time::timeout(
+            timeout,
+            open_transport(&host, port, scheme == "https", hops, timeout, tls),
+        )
+        .await
+        .map_err(|_| TailscaleError::Timeout)??;
         let host = uri.authority().ok_or(TailscaleError::Url)?.to_string();
         let (message, handshake) = initiation(&machine_private, &control_public, protocol_version)?;
         let mut stream = BufReader::new(stream);

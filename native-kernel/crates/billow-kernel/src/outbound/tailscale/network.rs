@@ -3,7 +3,31 @@
 use super::control::{key, Key};
 use crate::{outbound::ipstack::IpPrefix, proxies::TailscaleOutbound};
 use serde_json::Value;
-use std::{collections::BTreeMap, io, net::IpAddr, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    time::SystemTime,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DerpNode {
+    pub host: String,
+    pub ipv4: Option<Ipv4Addr>,
+    pub ipv6: Option<Ipv6Addr>,
+    pub derp_port: Option<u16>,
+    pub stun_port: Option<u16>,
+    pub stun_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DerpRegion {
+    pub id: u64,
+    pub code: String,
+    pub name: String,
+    pub avoid: bool,
+    pub nodes: Vec<DerpNode>,
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Peer {
@@ -113,18 +137,65 @@ impl Peer {
             && self.region != 0
             && self.expires.is_none_or(|t| t > SystemTime::now())
     }
+
+    pub fn dns_name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn short_name(&self) -> &str {
+        self.name
+            .split_once('.')
+            .map(|(short, _)| short)
+            .unwrap_or(&self.name)
+    }
+
+    pub fn addresses(&self) -> &[IpAddr] {
+        &self.addresses
+    }
+
+    pub fn is_online(&self) -> bool {
+        !self.disabled && !self.offline && self.expires.is_none_or(|t| t > SystemTime::now())
+    }
+
+    pub fn is_exit_node(&self) -> bool {
+        self.allowed.iter().any(|prefix| prefix.bits == 0)
+    }
+
+    pub fn advertised_routes(&self) -> Vec<String> {
+        let mut routes = Vec::new();
+        for prefix in &self.allowed {
+            if prefix.bits == 0 {
+                continue;
+            }
+            let host_bits = if prefix.addr.is_ipv4() { 32 } else { 128 };
+            if prefix.bits == host_bits && self.addresses.contains(&prefix.addr) {
+                continue;
+            }
+            let text = format!("{}/{}", prefix.addr, prefix.bits);
+            if !routes.contains(&text) {
+                routes.push(text);
+            }
+        }
+        routes
+    }
 }
 
 #[derive(Default, PartialEq)]
 pub(super) struct Network {
     pub local: Vec<IpAddr>,
-    pub regions: BTreeMap<u64, Vec<(String, u16)>>,
+    pub self_hostname: String,
+    pub self_dns_name: Option<String>,
+    pub self_home_derp: Option<u64>,
+    pub tailnet: Option<String>,
+    pub key_expiry_rfc3339: Option<String>,
+    pub regions: BTreeMap<u64, DerpRegion>,
     peers: BTreeMap<u64, Peer>,
     by_ip: BTreeMap<IpAddr, u64>,
     by_name: BTreeMap<String, Option<u64>>,
     subnets_by_peer: Vec<(IpPrefix, u64)>,
     exits: Vec<u64>,
     exit: Option<String>,
+    allow_lan_access: bool,
     subnets: bool,
     dns: Value,
     lan: Vec<IpPrefix>,
@@ -133,14 +204,20 @@ pub(super) struct Network {
 
 impl Network {
     pub fn new(option: &TailscaleOutbound) -> Self {
-        let lan = if option.exit_node.is_some() && option.exit_node_allow_lan_access == Some(true) {
+        let allow_lan_access = option.exit_node_allow_lan_access == Some(true);
+        let lan = if option.exit_node.is_some() && allow_lan_access {
             crate::dns::private_networks()
         } else {
             Vec::new()
         };
         Self {
+            self_hostname: option
+                .hostname
+                .clone()
+                .unwrap_or_else(|| "billow".to_string()),
             lan,
             exit: option.exit_node.as_deref().map(name),
+            allow_lan_access,
             subnets: option.accept_routes == Some(true),
             ..Default::default()
         }
@@ -155,6 +232,18 @@ impl Network {
         if !v["DNSConfig"].is_null() {
             self.dns = v["DNSConfig"].clone();
         }
+        if let Some(domain) = v["Domain"].as_str().filter(|s| !s.is_empty()) {
+            self.tailnet = Some(name(domain));
+        } else if self.tailnet.is_none() {
+            if let Some(domain) = self.dns["Domains"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                self.tailnet = Some(name(domain));
+            }
+        }
         if !v["Node"].is_null() {
             let node = &v["Node"];
             if node["Expired"] == true
@@ -168,6 +257,41 @@ impl Network {
                 .map(|p| p.addr)
                 .collect();
             self.expires = expiry(&node["KeyExpiry"])?;
+            self.key_expiry_rfc3339 = match node["KeyExpiry"].as_str() {
+                None | Some("0001-01-01T00:00:00Z") => None,
+                Some(s) => Some(s.to_string()),
+            };
+            if let Some(dns_name) = node["Name"].as_str().filter(|s| !s.is_empty()) {
+                let normalized = name(dns_name);
+                if self.tailnet.is_none() {
+                    if let Some((_, suffix)) = normalized.split_once('.') {
+                        if !suffix.is_empty() {
+                            self.tailnet = Some(suffix.to_string());
+                        }
+                    }
+                }
+                self.self_dns_name = Some(normalized);
+            }
+            if let Some(hostname) = node["Hostinfo"]["Hostname"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                self.self_hostname = hostname.to_string();
+            }
+            if let Some(home) = node["HomeDERP"]
+                .as_u64()
+                .filter(|id| *id != 0)
+                .or_else(|| {
+                    node["DERP"]
+                        .as_str()?
+                        .strip_prefix("127.3.3.40:")?
+                        .parse()
+                        .ok()
+                        .filter(|id: &u64| *id != 0)
+                })
+            {
+                self.self_home_derp = Some(home);
+            }
         }
         if !self.valid() {
             return Err(io::Error::other(
@@ -178,11 +302,19 @@ impl Network {
             self.regions.clear();
             for (id, region) in regions {
                 let Ok(id) = id.parse() else { continue };
-                let mut endpoints = Vec::new();
+                let code = region["RegionCode"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let region_name = region["RegionName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let avoid = region["Avoid"] == true;
+                let mut nodes = Vec::new();
                 for n in region["Nodes"].as_array().into_iter().flatten() {
-                    if n["STUNOnly"] == true {
-                        continue;
-                    }
                     let Some(host) = n["HostName"].as_str() else {
                         continue;
                     };
@@ -193,15 +325,52 @@ impl Network {
                     {
                         continue;
                     }
-                    let port = match n["DERPPort"].as_i64().unwrap_or(0) {
-                        0 => 443,
-                        n @ 1..=65535 => n as u16,
-                        _ => continue,
+                    let stun_only = n["STUNOnly"] == true;
+                    let derp_port = if stun_only {
+                        None
+                    } else {
+                        match n["DERPPort"].as_i64().unwrap_or(0) {
+                            0 => Some(443),
+                            p @ 1..=65535 => Some(p as u16),
+                            _ => None,
+                        }
                     };
-                    endpoints.push((host.to_string(), port));
+                    let stun_port = match n["STUNPort"].as_i64().unwrap_or(0) {
+                        0 => Some(3478),
+                        p @ 1..=65535 => Some(p as u16),
+                        _ => None,
+                    };
+                    if derp_port.is_none() && stun_port.is_none() {
+                        continue;
+                    }
+                    let ipv4 = n["IPv4"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast());
+                    let ipv6 = n["IPv6"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Ipv6Addr>().ok())
+                        .filter(|ip| !ip.is_unspecified() && !ip.is_multicast());
+                    nodes.push(DerpNode {
+                        host: host.to_string(),
+                        ipv4,
+                        ipv6,
+                        derp_port,
+                        stun_port,
+                        stun_only,
+                    });
                 }
-                if !endpoints.is_empty() {
-                    self.regions.insert(id, endpoints);
+                if !nodes.is_empty() {
+                    self.regions.insert(
+                        id,
+                        DerpRegion {
+                            id,
+                            code,
+                            name: region_name,
+                            avoid,
+                            nodes,
+                        },
+                    );
                 }
             }
         }
@@ -297,6 +466,88 @@ impl Network {
 
     pub fn valid(&self) -> bool {
         !self.local.is_empty() && self.expires.is_none_or(|t| t > SystemTime::now())
+    }
+
+    pub fn derp_endpoints(&self, region: u64) -> Vec<(String, u16)> {
+        self.regions
+            .get(&region)
+            .map(|r| {
+                r.nodes
+                    .iter()
+                    .filter(|n| !n.stun_only)
+                    .filter_map(|n| Some((n.host.clone(), n.derp_port?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn stun_nodes(
+        &self,
+        preferred_region: Option<u64>,
+    ) -> Vec<(u64, String, Option<Ipv4Addr>, Option<Ipv6Addr>, u16)> {
+        let mut regions: Vec<&DerpRegion> = self.regions.values().collect();
+        regions.sort_by_key(|r| {
+            let is_preferred = preferred_region.is_some_and(|pref| pref == r.id);
+            (!is_preferred, r.avoid, r.id)
+        });
+        let mut out = Vec::new();
+        for region in regions {
+            for node in &region.nodes {
+                if let Some(stun_port) = node.stun_port {
+                    out.push((
+                        region.id,
+                        node.host.clone(),
+                        node.ipv4,
+                        node.ipv6,
+                        stun_port,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn region_info(&self, region: u64) -> Option<(&str, &str)> {
+        self.regions
+            .get(&region)
+            .map(|r| (r.code.as_str(), r.name.as_str()))
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = &Peer> {
+        self.peers.values()
+    }
+
+    pub fn peer_by_key(&self, peer_key: &Key) -> Option<&Peer> {
+        self.peers.values().find(|p| p.key == *peer_key)
+    }
+
+    pub fn active_exit_peer(&self) -> Option<&Peer> {
+        self.exit_peer(false).or_else(|| self.exit_peer(true))
+    }
+
+    pub fn allow_lan_access(&self) -> bool {
+        self.allow_lan_access
+    }
+
+    pub fn inferred_tailnet(&self) -> Option<String> {
+        if let Some(domain) = &self.tailnet {
+            return Some(domain.clone());
+        }
+        if let Some(dns_name) = &self.self_dns_name {
+            if let Some((_, suffix)) = dns_name.split_once('.') {
+                if !suffix.is_empty() {
+                    return Some(suffix.to_string());
+                }
+            }
+        }
+        for peer in self.peers.values() {
+            if let Some((_, suffix)) = peer.name.split_once('.') {
+                if !suffix.is_empty() {
+                    return Some(suffix.to_string());
+                }
+            }
+        }
+        None
     }
 
     fn named(&self, host: &str) -> Option<&Peer> {
@@ -541,5 +792,59 @@ mod tests {
         assert_eq!(net.resolvers("example.com")[0].to_string(), "100.64.0.2:53");
         assert!(net.resolvers("absent").is_empty());
         assert!(net.resolvers("absent.hq.ts.net").is_empty());
+    }
+
+    #[test]
+    fn derp_map_preserves_region_and_stun_metadata() {
+        let mut net = Network::default();
+        net.update(
+            &json!({
+                "Domain": "example.ts.net",
+                "Node": {
+                    "Key": node(1),
+                    "Name": "laptop.example.ts.net.",
+                    "HomeDERP": 2,
+                    "Hostinfo": {"Hostname": "laptop"},
+                    "Addresses": ["100.64.0.1/32"]
+                },
+                "DERPMap": {
+                    "Regions": {
+                        "1": {
+                            "RegionCode": "nyc",
+                            "RegionName": "New York City",
+                            "Avoid": true,
+                            "Nodes": [
+                                {"HostName": "derp1.example", "DERPPort": 443, "STUNPort": -1}
+                            ]
+                        },
+                        "2": {
+                            "RegionCode": "tok",
+                            "RegionName": "Tokyo",
+                            "Nodes": [
+                                {"HostName": "derp2.example", "IPv4": "203.0.113.2", "DERPPort": 0, "STUNPort": 0},
+                                {"HostName": "stun2.example", "IPv4": "203.0.113.3", "STUNOnly": true, "STUNPort": 13478}
+                            ]
+                        }
+                    }
+                }
+            }),
+            [1; 32],
+        )
+        .unwrap();
+        assert_eq!(net.self_hostname, "laptop");
+        assert_eq!(net.self_dns_name.as_deref(), Some("laptop.example.ts.net"));
+        assert_eq!(net.inferred_tailnet().as_deref(), Some("example.ts.net"));
+        assert_eq!(net.self_home_derp, Some(2));
+        assert_eq!(net.region_info(2), Some(("tok", "Tokyo")));
+        assert_eq!(
+            net.derp_endpoints(2),
+            vec![("derp2.example".to_string(), 443)]
+        );
+        let stun = net.stun_nodes(Some(2));
+        assert_eq!(stun.len(), 2);
+        assert_eq!(stun[0].1, "derp2.example");
+        assert_eq!(stun[0].4, 3478);
+        assert_eq!(stun[1].1, "stun2.example");
+        assert_eq!(stun[1].4, 13478);
     }
 }

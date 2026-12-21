@@ -355,7 +355,7 @@ pub(crate) fn uses_quic_relay(protocol: &Protocol) -> bool {
 
 fn needs_transport_dial(protocol: &Protocol) -> bool {
     uses_quic_relay(protocol)
-        || matches!(protocol, Protocol::Ssh(_))
+        || matches!(protocol, Protocol::Ssh(_) | Protocol::Tailscale(_))
         || matches!(protocol, Protocol::Vmess(option) if matches!(option.network, VmessNetwork::Mkcp(_) | VmessNetwork::Mekya(_)))
         || matches!(protocol, Protocol::Vless(option)
             if matches!(&option.network, crate::proxies::VlessNetwork::Xhttp(settings) if settings.needs_transport_dial()))
@@ -657,8 +657,7 @@ fn dial_inner<'a>(
             openvpn::dial(p, target, timeout).await
         }),
         Protocol::Tailscale(p) => Box::pin(async move {
-            refuse_chain(via, "tailscale")?;
-            tailscale::dial(p, target, tls, timeout).await
+            tailscale::dial(p, target, via, tls, timeout).await
         }),
         Protocol::Easytier(_) => Box::pin(async move {
             refuse_chain(via, "easytier")?;

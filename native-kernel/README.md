@@ -1762,19 +1762,34 @@ rules:
   key. Keep the same settings across restarts. The file contains private
   machine and node keys and must be protected. `ephemeral: true` keeps these
   keys in memory only.
-- Interactive registration uses the local controller. POST to
-  `/proxies/<encoded-name>/tailscale/login` with `X-Billow-Action: tailscale-login`
-  and the configured bearer secret. A pending response contains a private
-  `auth_url`. Only open it on a trusted device. Append `?check=1` to confirm.
-  The URL is kept in memory for five minutes. Browser sign-in supports the
-  official login site or the configured custom HTTPS control origin.
-- WireGuard handshakes use DERP. Data switches to direct UDP after a verified
-  Disco response from an on-link private endpoint advertised in the network
-  map. Without a verified path, data stays on DERP. Discovery does not enable
-  local bypass. Host network changes retire the old paths and refresh the map.
-- Tailnet Lock, inbound services, chained dialers and peer NAT traversal are
-  unavailable. Local integration tests use a controlled network with a locked
-  Go Disco peer and WireGuard echo device, without a production account.
+- Interactive registration and node inspection use the local controller (loopback
+  only, no `Origin`, bearer secret, `Cache-Control: no-store`):
+  - `POST /proxies/<encoded-name>/tailscale/login` (`X-Billow-Action: tailscale-login`)
+    initiates browser sign-in (`?check=1` confirms). A pending response contains
+    a private `auth_url` kept in memory for five minutes.
+  - `GET /proxies/<encoded-name>/tailscale/status` (`X-Billow-Action: tailscale-status`)
+    returns a non-blocking snapshot of phase, self node metadata, DERP region,
+    exit-node state, and peer path/route status without exposing secrets.
+  - `POST /proxies/<encoded-name>/tailscale/ping` (`X-Billow-Action: tailscale-ping`)
+    with `{"target": "<ip|name|domain>"}` validates reachability and measures RTT
+    over the active direct UDP or DERP path.
+  - `POST /proxies/<encoded-name>/tailscale/logout` (`X-Billow-Action: tailscale-logout`)
+    disconnects the active session and removes only that node's persisted
+    `billow-<hash>.key` file.
+- `dialer-proxy` is supported for Tailscale outbounds (validating missing targets,
+  self-references, and cycles). When configured, control-plane and DERP
+  connections traverse the specified proxy chain without direct UDP/STUN
+  probing, and fail closed if the hop is unavailable.
+- WireGuard handshakes use DERP. Without `dialer-proxy`, the node shares a local
+  UDP socket for RFC 5389 STUN endpoint discovery (reporting endpoints on
+  `/machine/map`), DERP-relayed Disco `CallMeMaybe`, and authenticated Disco
+  Ping/Pong hole punching for LAN and cross-network P2P direct UDP. Unreachable
+  or blocked UDP peers fall back seamlessly to DERP without interrupting active
+  sessions. Host network changes retire old paths and refresh the map.
+- Tailnet Lock, inbound services (Serve/Funnel) and advertising this device as
+  an exit node are unavailable. Local integration tests use a controlled network
+  with a locked Go Disco/STUN peer and WireGuard echo device, without a
+  production account.
 
 ## CLI
 

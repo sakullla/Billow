@@ -245,10 +245,14 @@ func main() {
 		return
 	}
 	var network *testNetwork
-	if *mode == "tailnet" || *mode == "tailnet-direct" || *mode == "tailnet-wrong-pong" {
-		network = &testNetwork{port: make(chan int), mode: *mode}
+	if *mode == "tailnet" || *mode == "tailnet-direct" || *mode == "tailnet-wrong-pong" || *mode == "tailnet-p2p" || *mode == "tailnet-p2p-blocked" {
+		network = &testNetwork{port: make(chan int), stunReady: make(chan int), mode: *mode}
 		go derp("127.0.0.1:0", network)
 		network.derpPort = <-network.port
+		if *mode == "tailnet-p2p" || *mode == "tailnet-p2p-blocked" {
+			go stunServer("127.0.0.1:0", network)
+			network.stunPort = <-network.stunReady
+		}
 	}
 	control(*listen, network)
 }

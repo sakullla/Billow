@@ -656,3 +656,777 @@ async fn tailnet_kernel(browser: bool) {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+async fn controller_req(port: u16, request_line: &str, headers: &str, body: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "{request_line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(12), socket.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    response
+}
+
+fn response_json(raw: &str) -> serde_json::Value {
+    let (_, body) = raw
+        .split_once("\r\n\r\n")
+        .expect("valid HTTP response with body");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON body {body:?}: {e}"))
+}
+
+fn identity_file_path(
+    base: &std::path::Path,
+    state_dir: &str,
+    name: &str,
+    control_url: &str,
+    auth_key: &str,
+) -> std::path::PathBuf {
+    let mut digest = blake3::Hasher::new();
+    for s in [name, control_url, auth_key] {
+        digest.update(s.as_bytes()).update(&[0]);
+    }
+    base.join(state_dir)
+        .join(format!("billow-{}.key", digest.finalize().to_hex()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tailscale_controller_status_ping_logout_auth_and_isolation() {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::net::TcpListener;
+
+    // Stalling control listener so we can verify status is non-blocking while login I/O is pending.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_port = stall_listener.local_addr().unwrap().port();
+    let _stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stall_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("billow-ts-ctrl-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(dir.join("tailscale")).unwrap();
+    let control_url = format!("http://127.0.0.1:{stall_port}");
+    let office_key_path = identity_file_path(&dir, "tailscale", "office", &control_url, "");
+    let backup_key_path =
+        identity_file_path(&dir, "tailscale", "backup", &control_url, "tskey-secret-xyz");
+    std::fs::write(&office_key_path, [0x11u8; 64]).unwrap();
+    std::fs::write(&backup_key_path, [0x22u8; 64]).unwrap();
+
+    let api = common::free_port();
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, hostname: office-box, control-url: {control_url}}}\n  - {{name: backup, type: tailscale, control-url: {control_url}, auth-key: tskey-secret-xyz}}\n  - {{name: plain, type: socks5, server: 127.0.0.1, port: 1080}}\nrules: ['MATCH,office']\n",
+        common::free_port()
+    );
+    let (mut kernel, _) =
+        Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();
+
+    let auth = "Authorization: Bearer test\r\n";
+
+    // Auth, Origin, and X-Billow-Action guards across status/ping/logout.
+    for (req_line, action, body) in [
+        ("GET /proxies/office/tailscale/status", "tailscale-status", ""),
+        (
+            "POST /proxies/office/tailscale/ping",
+            "tailscale-ping",
+            r#"{"target":"echo"}"#,
+        ),
+        ("POST /proxies/office/tailscale/logout", "tailscale-logout", ""),
+    ] {
+        // Missing bearer -> 401
+        let r = controller_req(
+            api,
+            req_line,
+            &format!("X-Billow-Action: {action}\r\n"),
+            body,
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 401"), "{req_line}: {r}");
+
+        // Origin header -> 403 + no-store
+        let r = controller_req(
+            api,
+            req_line,
+            &format!("{auth}X-Billow-Action: {action}\r\nOrigin: https://evil.test\r\n"),
+            body,
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{req_line}: {r}");
+        assert!(r.contains("Cache-Control: no-store"), "{r}");
+
+        // Missing or wrong X-Billow-Action -> 403
+        let r = controller_req(api, req_line, auth, body).await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{req_line}: {r}");
+        let r = controller_req(
+            api,
+            req_line,
+            &format!("{auth}X-Billow-Action: tailscale-login\r\n"),
+            body,
+        )
+        .await;
+        assert!(r.starts_with("HTTP/1.1 403"), "{req_line}: {r}");
+    }
+
+    // 404 on unknown or non-tailscale proxy.
+    let r = controller_req(
+        api,
+        "GET /proxies/plain/tailscale/status",
+        &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+        "",
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+
+    // 400 on invalid ping body.
+    let r = controller_req(
+        api,
+        "POST /proxies/office/tailscale/ping",
+        &format!("{auth}X-Billow-Action: tailscale-ping\r\n"),
+        r#"{"target":"   "}"#,
+    )
+    .await;
+    assert!(r.starts_with("HTTP/1.1 400"), "{r}");
+    assert!(r.contains("Cache-Control: no-store"), "{r}");
+
+    // Start a slow login request in the background, then verify status returns immediately without blocking.
+    let login_headers = format!("{auth}X-Billow-Action: tailscale-login\r\n");
+    let slow_login = tokio::spawn(async move {
+        controller_req(
+            api,
+            "POST /proxies/office/tailscale/login",
+            &login_headers,
+            "",
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let t0 = std::time::Instant::now();
+    let status_resp = controller_req(
+        api,
+        "GET /proxies/office/tailscale/status",
+        &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+        "",
+    )
+    .await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "status blocked on login lock: {:?}",
+        t0.elapsed()
+    );
+    assert!(status_resp.starts_with("HTTP/1.1 200"), "{status_resp}");
+    assert!(status_resp.contains("Cache-Control: no-store"), "{status_resp}");
+    assert!(!status_resp.contains("tskey-secret-xyz"), "{status_resp}");
+    let status_json = response_json(&status_resp);
+    assert_eq!(status_json["phase"], "authorized");
+    assert_eq!(status_json["self_node"]["hostname"], "office-box");
+    assert_eq!(status_json["self_node"]["via_dialer_proxy"], false);
+
+    // Ensure backup status never leaks auth-key either.
+    let backup_status = controller_req(
+        api,
+        "GET /proxies/backup/tailscale/status",
+        &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+        "",
+    )
+    .await;
+    assert!(backup_status.starts_with("HTTP/1.1 200"), "{backup_status}");
+    assert!(!backup_status.contains("tskey-secret-xyz"), "{backup_status}");
+
+    slow_login.abort();
+
+    // Logout removes ONLY office's key file and leaves backup's key file untouched.
+    let logout_resp = controller_req(
+        api,
+        "POST /proxies/office/tailscale/logout",
+        &format!("{auth}X-Billow-Action: tailscale-logout\r\n"),
+        "",
+    )
+    .await;
+    assert!(logout_resp.starts_with("HTTP/1.1 200"), "{logout_resp}");
+    assert!(logout_resp.contains("Cache-Control: no-store"), "{logout_resp}");
+    assert_eq!(response_json(&logout_resp)["status"], "logged_out");
+    assert!(!office_key_path.exists(), "office key file must be removed");
+    assert!(backup_key_path.exists(), "sibling backup key file must remain");
+
+    let after_logout = response_json(
+        &controller_req(
+            api,
+            "GET /proxies/office/tailscale/status",
+            &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+            "",
+        )
+        .await,
+    );
+    assert_eq!(after_logout["phase"], "unregistered");
+
+    kernel.stop().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tailscale_dialer_proxy_fails_closed_when_hop_unavailable() {
+    use billow_kernel::{Kernel, Limits};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tokio::net::TcpListener;
+
+    // Live control-url listener that counts any direct TCP hit (must stay 0!).
+    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_port = direct_listener.local_addr().unwrap().port();
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = direct_hits.clone();
+    let _accept_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = direct_listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Closed port for the dialer-proxy hop.
+    let dead_port = common::free_port();
+    let api = common::free_port();
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: dead, type: socks5, server: 127.0.0.1, port: {dead_port}}}\n  - {{name: ts, type: tailscale, control-url: http://127.0.0.1:{direct_port}, auth-key: tskey-test, ephemeral: true, udp: true, dialer-proxy: dead}}\ndns:\n  enable: true\n  nameserver: ['tailscale://ts']\nrules: ['MATCH,ts']\n",
+        common::free_port()
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+
+    // TCP dial via SOCKS5 must fail cleanly.
+    assert!(common::socks5_connect(kernel.listen_addr(), "echo", 80).await.is_err());
+
+    // DNS lookup via tailscale://ts must fail cleanly.
+    let dns = kernel.dns().unwrap();
+    assert_eq!(dns.resolve_one("echo.net.ts.net").await, None);
+    drop(dns);
+
+    // Controller login must fail with 502 and ping must return ok: false.
+    let auth = "Authorization: Bearer test\r\n";
+    let login_resp = controller_req(
+        api,
+        "POST /proxies/ts/tailscale/login",
+        &format!("{auth}X-Billow-Action: tailscale-login\r\n"),
+        "",
+    )
+    .await;
+    assert!(login_resp.starts_with("HTTP/1.1 502"), "{login_resp}");
+
+    let ping_resp = controller_req(
+        api,
+        "POST /proxies/ts/tailscale/ping",
+        &format!("{auth}X-Billow-Action: tailscale-ping\r\n"),
+        r#"{"target":"echo"}"#,
+    )
+    .await;
+    assert!(ping_resp.starts_with("HTTP/1.1 200"), "{ping_resp}");
+    assert_eq!(response_json(&ping_resp)["ok"], false);
+
+    // Zero direct connections bypassed the dead dialer-proxy!
+    assert_eq!(
+        direct_hits.load(Ordering::SeqCst),
+        0,
+        "Tailscale must never bypass dialer-proxy to connect directly"
+    );
+
+    kernel.stop().unwrap();
+}
+
+/// Minimal SOCKS5 TCP relay for testing Tailscale `dialer-proxy` forwarding & shutdown.
+struct CountingSocks5 {
+    port: u16,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl CountingSocks5 {
+    async fn start() -> Self {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let counter = connections.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut client, _)) = accepted else { break };
+                        let counter = counter.clone();
+                        let mut stop = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let mut hdr = [0u8; 2];
+                            if client.read_exact(&mut hdr).await.is_err() || hdr[0] != 5 {
+                                return;
+                            }
+                            let mut methods = vec![0u8; hdr[1] as usize];
+                            if client.read_exact(&mut methods).await.is_err() {
+                                return;
+                            }
+                            if client.write_all(&[5, 0]).await.is_err() {
+                                return;
+                            }
+                            let mut req = [0u8; 4];
+                            if client.read_exact(&mut req).await.is_err() || req[1] != 1 {
+                                return;
+                            }
+                            let host = match req[3] {
+                                1 => {
+                                    let mut ip = [0u8; 4];
+                                    if client.read_exact(&mut ip).await.is_err() { return; }
+                                    std::net::Ipv4Addr::from(ip).to_string()
+                                }
+                                3 => {
+                                    let mut len = [0u8; 1];
+                                    if client.read_exact(&mut len).await.is_err() { return; }
+                                    let mut name = vec![0u8; len[0] as usize];
+                                    if client.read_exact(&mut name).await.is_err() { return; }
+                                    String::from_utf8_lossy(&name).to_string()
+                                }
+                                4 => {
+                                    let mut ip = [0u8; 16];
+                                    if client.read_exact(&mut ip).await.is_err() { return; }
+                                    std::net::Ipv6Addr::from(ip).to_string()
+                                }
+                                _ => return,
+                            };
+                            let mut port_bytes = [0u8; 2];
+                            if client.read_exact(&mut port_bytes).await.is_err() {
+                                return;
+                            }
+                            let dst_port = u16::from_be_bytes(port_bytes);
+                            let Ok(mut upstream) = TcpStream::connect((host.as_str(), dst_port)).await else {
+                                let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                                return;
+                            };
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.is_err() {
+                                return;
+                            }
+                            tokio::select! {
+                                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                                _ = stop.changed() => {}
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            port,
+            connections,
+            shutdown,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn stop(&self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_dialer_proxy_routes_control_derp_dns_tcp_and_udp_and_fails_when_closed() {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet-dialer", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet-dialer", "KC_WIREGUARD_PEER_BIN");
+    }
+
+    // Use tailnet-p2p-blocked or tailnet-p2p: since dialer-proxy is enabled, Tailscale MUST
+    // route control + DERP strictly through the SOCKS5 hop and never open direct UDP P2P!
+    let _peer = start(&bin, &["-mode", "tailnet-p2p-blocked"]);
+    let socks = CountingSocks5::start().await;
+    let api = common::free_port();
+    let limit = Duration::from_secs(8);
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: hop, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-test, ephemeral: true, udp: true, dialer-proxy: hop}}\ndns:\n  enable: true\n  nameserver: ['tailscale://office']\nrules: ['MATCH,office']\n",
+        common::free_port(),
+        socks.port,
+        _peer.port,
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+    let auth = "Authorization: Bearer test\r\n";
+
+    // DNS, TCP, and UDP must all succeed through the SOCKS5 hop.
+    let dns = kernel.dns().unwrap();
+    let ip = tokio::time::timeout(limit, dns.resolve_one("echo.net.ts.net"))
+        .await
+        .unwrap();
+    assert_eq!(ip, Some("100.64.0.1".parse().unwrap()));
+
+    let mut tcp = tokio::time::timeout(
+        limit,
+        common::socks5_connect(kernel.listen_addr(), "echo", 80),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tcp.write_all(b"via-hop").await.unwrap();
+    let mut buf = [0; 7];
+    tokio::time::timeout(limit, tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"via-hop");
+    drop(tcp);
+
+    // UDP echo through SOCKS5 UDP ASSOCIATE -> Tailscale -> DERP via dialer-proxy.
+    let mut ctrl = TcpStream::connect(kernel.listen_addr()).await.unwrap();
+    ctrl.write_all(&[5, 1, 0]).await.unwrap();
+    let mut sel = [0; 2];
+    ctrl.read_exact(&mut sel).await.unwrap();
+    ctrl.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    let mut resp = [0; 10];
+    ctrl.read_exact(&mut resp).await.unwrap();
+    let relay = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([resp[8], resp[9]])));
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let req = b"\x00\x00\x00\x03\x04echo\x1f\x90hop-udp";
+    udp.send_to(req, relay).await.unwrap();
+    let mut reply = [0; 256];
+    let n = tokio::time::timeout(limit, udp.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[..n], req);
+    drop(ctrl);
+
+    // At least 3 connections went through the SOCKS5 hop: /key discovery, /ts2021 control, and /derp relay.
+    assert!(
+        socks.count() >= 3,
+        "expected >= 3 proxied connections (key + control + derp), got {}",
+        socks.count()
+    );
+
+    // Status reports via_dialer_proxy: true and path: derp.
+    let status = response_json(
+        &controller_req(
+            api,
+            "GET /proxies/office/tailscale/status",
+            &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+            "",
+        )
+        .await,
+    );
+    assert_eq!(status["phase"], "online");
+    assert_eq!(status["self_node"]["via_dialer_proxy"], true);
+    assert_eq!(status["peers"][0]["path"], "derp");
+
+    // Ping succeeds over DERP through the dialer-proxy.
+    let ping = response_json(
+        &controller_req(
+            api,
+            "POST /proxies/office/tailscale/ping",
+            &format!("{auth}X-Billow-Action: tailscale-ping\r\n"),
+            r#"{"target":"echo.net.ts.net"}"#,
+        )
+        .await,
+    );
+    assert_eq!(ping["ok"], true, "{ping}");
+    assert_eq!(ping["path"], "derp");
+
+    // Stop the SOCKS5 hop and notify network change -> subsequent traffic MUST fail closed.
+    socks.stop();
+    let changed = controller_req(api, "POST /network/changed", auth, "").await;
+    assert!(changed.starts_with("HTTP/1.1 204"), "{changed}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        common::socks5_connect(kernel.listen_addr(), "echo", 80)
+            .await
+            .is_err(),
+        "must fail closed when dialer-proxy is shut down"
+    );
+
+    drop(dns);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_stun_call_me_maybe_establishes_p2p_direct_and_reports_status_and_ping() {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet-p2p", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet-p2p", "KC_WIREGUARD_PEER_BIN");
+    }
+
+    let _peer = start(&bin, &["-mode", "tailnet-p2p"]);
+    let api = common::free_port();
+    let limit = Duration::from_secs(10);
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-test, ephemeral: true, udp: true}}\ndns:\n  enable: true\n  nameserver: ['tailscale://office']\nrules: ['MATCH,office']\n",
+        common::free_port(),
+        _peer.port,
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+    let auth = "Authorization: Bearer test\r\n";
+
+    // Connect TCP & echo: in tailnet-p2p mode, initial peer Endpoints are empty and DERP drops
+    // WireGuard transport packets (type 4), so echo can ONLY succeed once STUN + CallMeMaybe +
+    // Disco Ping/Pong establish the direct P2P UDP tunnel!
+    let mut tcp = tokio::time::timeout(
+        limit,
+        common::socks5_connect(kernel.listen_addr(), "echo", 80),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tcp.write_all(b"p2p-direct-ok").await.unwrap();
+    let mut buf = [0; 13];
+    tokio::time::timeout(limit, tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"p2p-direct-ok");
+    drop(tcp);
+
+    // Status reports DERP region metadata + P2P direct path + routes + exit node capability.
+    let status = response_json(
+        &controller_req(
+            api,
+            "GET /proxies/office/tailscale/status",
+            &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+            "",
+        )
+        .await,
+    );
+    assert_eq!(status["phase"], "online", "{status}");
+    assert_eq!(status["self_node"]["home_derp_id"], 1, "{status}");
+    assert_eq!(status["self_node"]["home_derp_code"], "lab", "{status}");
+    assert_eq!(status["self_node"]["home_derp_name"], "Controlled Lab", "{status}");
+    assert_eq!(status["self_node"]["via_dialer_proxy"], false, "{status}");
+    assert_eq!(status["peers"][0]["name"], "echo", "{status}");
+    assert_eq!(status["peers"][0]["path"], "p2p", "{status}");
+    assert!(status["peers"][0]["active_endpoint"].is_string(), "{status}");
+    assert!(status["peers"][0]["rtt_ms"].is_u64(), "{status}");
+    assert_eq!(status["peers"][0]["is_exit_node"], true, "{status}");
+    assert_eq!(
+        status["peers"][0]["advertised_routes"],
+        serde_json::json!(["10.99.0.0/24"]),
+        "{status}"
+    );
+
+    // Ping succeeds over P2P direct path.
+    let ping = response_json(
+        &controller_req(
+            api,
+            "POST /proxies/office/tailscale/ping",
+            &format!("{auth}X-Billow-Action: tailscale-ping\r\n"),
+            r#"{"target":"echo.net.ts.net"}"#,
+        )
+        .await,
+    );
+    assert_eq!(ping["ok"], true, "{ping}");
+    assert_eq!(ping["path"], "p2p", "{ping}");
+    assert_eq!(ping["resolved_ip"], "100.64.0.1", "{ping}");
+    assert!(ping["latency_ms"].as_u64().is_some_and(|ms| ms >= 1), "{ping}");
+
+    // Ping to unknown peer fails cleanly with ok: false.
+    let missing = response_json(
+        &controller_req(
+            api,
+            "POST /proxies/office/tailscale/ping",
+            &format!("{auth}X-Billow-Action: tailscale-ping\r\n"),
+            r#"{"target":"missing-peer.net.ts.net"}"#,
+        )
+        .await,
+    );
+    assert_eq!(missing["ok"], false, "{missing}");
+
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_blocked_udp_falls_back_to_derp_without_interrupting_traffic() {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet-p2p-blocked", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet-p2p-blocked", "KC_WIREGUARD_PEER_BIN");
+    }
+
+    let _peer = start(&bin, &["-mode", "tailnet-p2p-blocked"]);
+    let api = common::free_port();
+    let limit = Duration::from_secs(8);
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-test, ephemeral: true, udp: true}}\nrules: ['MATCH,office']\n",
+        common::free_port(),
+        _peer.port,
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+    let auth = "Authorization: Bearer test\r\n";
+
+    let mut tcp = tokio::time::timeout(
+        limit,
+        common::socks5_connect(kernel.listen_addr(), "echo", 80),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tcp.write_all(b"derp-fallback").await.unwrap();
+    let mut buf = [0; 13];
+    tokio::time::timeout(limit, tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"derp-fallback");
+    drop(tcp);
+
+    let status = response_json(
+        &controller_req(
+            api,
+            "GET /proxies/office/tailscale/status",
+            &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+            "",
+        )
+        .await,
+    );
+    assert_eq!(status["phase"], "online", "{status}");
+    assert_eq!(status["peers"][0]["path"], "derp", "{status}");
+
+    let ping = response_json(
+        &controller_req(
+            api,
+            "POST /proxies/office/tailscale/ping",
+            &format!("{auth}X-Billow-Action: tailscale-ping\r\n"),
+            r#"{"target":"100.64.0.1"}"#,
+        )
+        .await,
+    );
+    assert_eq!(ping["ok"], true, "{ping}");
+    assert_eq!(ping["path"], "derp", "{ping}");
+
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_logout_deletes_identity_and_allows_reauthorization() {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet-logout", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet-logout", "KC_WIREGUARD_PEER_BIN");
+    }
+
+    let _peer = start(&bin, &["-mode", "tailnet-p2p"]);
+    let dir = std::env::temp_dir().join(format!("billow-ts-logout-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let api = common::free_port();
+    let limit = Duration::from_secs(10);
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-relogin, udp: true}}\nrules: ['MATCH,office']\n",
+        common::free_port(),
+        _peer.port,
+    );
+    let (mut kernel, _) =
+        Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();
+    let auth = "Authorization: Bearer test\r\n";
+
+    // Initial connection creates persisted key file and brings node online.
+    let mut tcp = tokio::time::timeout(
+        limit,
+        common::socks5_connect(kernel.listen_addr(), "echo", 80),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tcp.write_all(b"first").await.unwrap();
+    let mut buf = [0; 5];
+    tokio::time::timeout(limit, tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"first");
+    drop(tcp);
+
+    let key_file = identity_file_path(
+        &dir,
+        "tailscale",
+        "office",
+        &format!("http://127.0.0.1:{}", _peer.port),
+        "tskey-relogin",
+    );
+    let first_key_bytes = std::fs::read(&key_file).unwrap();
+    assert_eq!(first_key_bytes.len(), 64);
+
+    // Logout removes the persisted key file and drops status to unregistered.
+    let logout = controller_req(
+        api,
+        "POST /proxies/office/tailscale/logout",
+        &format!("{auth}X-Billow-Action: tailscale-logout\r\n"),
+        "",
+    )
+    .await;
+    assert!(logout.starts_with("HTTP/1.1 200"), "{logout}");
+    assert!(!key_file.exists(), "identity key file must be deleted on logout");
+    let st = response_json(
+        &controller_req(
+            api,
+            "GET /proxies/office/tailscale/status",
+            &format!("{auth}X-Billow-Action: tailscale-status\r\n"),
+            "",
+        )
+        .await,
+    );
+    assert_eq!(st["phase"], "unregistered");
+
+    // Reconnecting registers a brand-new identity and restores echo traffic.
+    let mut tcp2 = tokio::time::timeout(
+        limit,
+        common::socks5_connect(kernel.listen_addr(), "echo", 80),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tcp2.write_all(b"second").await.unwrap();
+    let mut buf2 = [0; 6];
+    tokio::time::timeout(limit, tcp2.read_exact(&mut buf2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf2, b"second");
+    drop(tcp2);
+
+    let second_key_bytes = std::fs::read(&key_file).unwrap();
+    assert_eq!(second_key_bytes.len(), 64);
+    assert_ne!(
+        first_key_bytes, second_key_bytes,
+        "re-registration after logout must generate a fresh device identity"
+    );
+
+    kernel.stop().unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

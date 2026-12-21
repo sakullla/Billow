@@ -1939,7 +1939,13 @@ impl GroupRegistry {
         mut select: impl FnMut(DialPlan, usize, crate::config::NetworkKind) -> Selected,
     ) -> Result<Vec<Arc<Proxy>>, outbound::DialError> {
         while let Some(current) = hops.last() {
-            network = outbound::udp::dialer_network(&current.protocol, network);
+            // Tailscale's control plane and DERP transport both run over TCP/TLS,
+            // even when carrying UDP datagrams inside the WireGuard overlay.
+            network = if matches!(current.protocol, Protocol::Tailscale(_)) {
+                crate::config::NetworkKind::Tcp
+            } else {
+                outbound::udp::dialer_network(&current.protocol, network)
+            };
             if let Some(reason) = current.unavailable_reason() {
                 return Err(outbound::DialError::Chain(format!("{}: {reason}", current.name)));
             }

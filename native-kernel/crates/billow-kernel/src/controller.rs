@@ -944,11 +944,25 @@ async fn dispatch(
     if enforce_auth && !authenticated(request, state) {
         return Dispatch::Reply(Response::message(401, "Unauthorized", "Unauthorized"));
     }
-    if matches!(route, Route::TailscaleLogin(_))
-        && (!local || request.header("origin").is_some() || request.is_websocket()
-            || request.header("x-billow-action") != Some("tailscale-login"))
-    {
-        return Dispatch::Reply(Response::message(403, "Forbidden", "Local client required"));
+    let expected_tailscale_action = match &route {
+        Route::TailscaleLogin(_) => Some("tailscale-login"),
+        Route::TailscaleStatus(_) => Some("tailscale-status"),
+        Route::TailscalePing(_) => Some("tailscale-ping"),
+        Route::TailscaleLogout(_) => Some("tailscale-logout"),
+        _ => None,
+    };
+    if let Some(action) = expected_tailscale_action {
+        if !local
+            || request.header("origin").is_some()
+            || request.is_websocket()
+            || request.header("x-billow-action") != Some(action)
+        {
+            let mut response = Response::message(403, "Forbidden", "Local client required");
+            response
+                .headers
+                .push(("Cache-Control".into(), "no-store".into()));
+            return Dispatch::Reply(response);
+        }
     }
     if matches!(route, Route::SmartCacheCheckpoint) && !local {
         return Dispatch::Reply(Response::message(403, "Forbidden", "Local host required"));
@@ -1024,6 +1038,9 @@ enum Route {
     ProxyGet(String),
     ProxyDelay(String),
     TailscaleLogin(String),
+    TailscaleStatus(String),
+    TailscalePing(String),
+    TailscaleLogout(String),
     ProxyPut(String),
     ProxyDelete(String),
     Groups,
@@ -1182,6 +1199,21 @@ impl Route {
             Route::ProxyDelete(name) => delete_selection(name, state),
             Route::TailscaleLogin(name) => {
                 let mut response = tailscale_login(state, name, request.query("check") == Some("1")).await;
+                response.headers.push(("Cache-Control".into(), "no-store".into()));
+                response
+            }
+            Route::TailscaleStatus(name) => {
+                let mut response = tailscale_status(state, name);
+                response.headers.push(("Cache-Control".into(), "no-store".into()));
+                response
+            }
+            Route::TailscalePing(name) => {
+                let mut response = tailscale_ping(state, name, &request.body).await;
+                response.headers.push(("Cache-Control".into(), "no-store".into()));
+                response
+            }
+            Route::TailscaleLogout(name) => {
+                let mut response = tailscale_logout(state, name).await;
                 response.headers.push(("Cache-Control".into(), "no-store".into()));
                 response
             }
@@ -1557,8 +1589,16 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
             _ => Err(allow(&["GET", "PUT", "DELETE"])),
         },
         [proxies, name, protocol, action]
-            if proxies == "proxies" && protocol == "tailscale" && action == "login" =>
-            matched(Route::TailscaleLogin(name.clone()), &["POST"]),
+            if proxies == "proxies" && protocol == "tailscale" =>
+        {
+            match action.as_str() {
+                "login" => matched(Route::TailscaleLogin(name.clone()), &["POST"]),
+                "status" => matched(Route::TailscaleStatus(name.clone()), &["GET"]),
+                "ping" => matched(Route::TailscalePing(name.clone()), &["POST"]),
+                "logout" => matched(Route::TailscaleLogout(name.clone()), &["POST"]),
+                _ => Err(Response::not_found()),
+            }
+        }
         [proxies, name, delay] if proxies == "proxies" && delay == "delay" => {
             matched(Route::ProxyDelay(name.clone()), &["GET"])
         }
@@ -2679,26 +2719,61 @@ fn expected_matches(spec: Option<&str>, status: u16) -> bool {
     false
 }
 
-async fn tailscale_login(state: &Arc<ControlState>, name: &str, check: bool) -> Response {
-    use crate::outbound;
-    let runtime = state.core.runtime.snapshot();
+fn resolve_tailscale_proxy(
+    runtime: &crate::engine::RuntimeSnapshot,
+    name: &str,
+) -> Result<Arc<crate::proxies::Proxy>, Response> {
     let missing = || Response::message(404, "Not Found", "Tailscale node not found");
     let proxy = match runtime.groups.adapter_ref(name) {
         Some(crate::groups::MemberRef::Proxy(proxy)) => proxy,
         None => {
-            let mut matches = runtime.providers.proxy_provider_names().into_iter()
-                .filter_map(|provider| provider_node(&runtime, provider, name));
-            let Some(proxy) = matches.next() else { return missing() };
+            let mut matches = runtime
+                .providers
+                .proxy_provider_names()
+                .into_iter()
+                .filter_map(|provider| provider_node(runtime, provider, name));
+            let Some(proxy) = matches.next() else {
+                return Err(missing());
+            };
             if matches.next().is_some() {
-                return Response::message(409, "Conflict", "Ambiguous Tailscale node");
+                return Err(Response::message(409, "Conflict", "Ambiguous Tailscale node"));
             }
             Arc::new(proxy)
         }
-        _ => return missing(),
+        _ => return Err(missing()),
     };
-    let crate::proxies::Protocol::Tailscale(option) = &proxy.protocol else { return missing() };
+    if !matches!(proxy.protocol, crate::proxies::Protocol::Tailscale(_)) {
+        return Err(missing());
+    }
+    Ok(proxy)
+}
+
+async fn tailscale_login(state: &Arc<ControlState>, name: &str, check: bool) -> Response {
+    use crate::outbound;
+    let runtime = state.core.runtime.snapshot();
+    let proxy = match resolve_tailscale_proxy(&runtime, name) {
+        Ok(proxy) => proxy,
+        Err(response) => return response,
+    };
+    let crate::proxies::Protocol::Tailscale(option) = &proxy.protocol else {
+        unreachable!("validated above")
+    };
+    let chain = match runtime
+        .groups
+        .proxy_chain(&proxy, crate::config::NetworkKind::Tcp, false)
+    {
+        Ok(chain) => chain,
+        Err(_) => {
+            return Response::message(
+                502,
+                "Bad Gateway",
+                "Tailscale dialer-proxy unavailable",
+            );
+        }
+    };
+    let via: Vec<&crate::proxies::Proxy> = chain.iter().skip(1).map(Arc::as_ref).collect();
     let limit = Duration::from_secs(10);
-    let login = option.device.login(option, &runtime.tls, limit, check);
+    let login = option.device.login(option, &via, &runtime.tls, limit, check);
     let login = outbound::with_dialer(proxy.dialer.clone(), login);
     let login = outbound::with_direct_hosts(runtime.hosts.clone(), login);
     let login = outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), login);
@@ -2721,6 +2796,119 @@ async fn tailscale_login(state: &Arc<ControlState>, name: &str, check: bool) -> 
             Ok(Err(_)) => Response::message(502, "Bad Gateway", "Tailscale registration failed"),
             Err(_) => Response::message(504, "Gateway Timeout", "Tailscale registration timed out"),
         }
+    }
+}
+
+fn tailscale_status(state: &Arc<ControlState>, name: &str) -> Response {
+    let runtime = state.core.runtime.snapshot();
+    let proxy = match resolve_tailscale_proxy(&runtime, name) {
+        Ok(proxy) => proxy,
+        Err(response) => return response,
+    };
+    let crate::proxies::Protocol::Tailscale(option) = &proxy.protocol else {
+        unreachable!("validated above")
+    };
+    let via_dialer_proxy = option
+        .dialer_proxy
+        .as_deref()
+        .is_some_and(|v| !v.is_empty() && !v.eq_ignore_ascii_case("DIRECT"));
+    let status = option.device.status(option, via_dialer_proxy);
+    Response::json(200, "OK", status)
+}
+
+#[derive(serde::Deserialize)]
+struct TailscalePingBody {
+    target: String,
+}
+
+async fn tailscale_ping(state: &Arc<ControlState>, name: &str, body: &[u8]) -> Response {
+    use crate::outbound;
+    let Ok(parsed) = serde_json::from_slice::<TailscalePingBody>(body) else {
+        return Response::message(400, "Bad Request", "Body invalid");
+    };
+    let target = parsed.target.trim().to_string();
+    if target.is_empty() || target.len() > 255 || target.chars().any(char::is_control) {
+        return Response::message(400, "Bad Request", "Body invalid");
+    }
+    let runtime = state.core.runtime.snapshot();
+    let proxy = match resolve_tailscale_proxy(&runtime, name) {
+        Ok(proxy) => proxy,
+        Err(response) => return response,
+    };
+    let crate::proxies::Protocol::Tailscale(option) = &proxy.protocol else {
+        unreachable!("validated above")
+    };
+    if !runtime.groups.health_probes_enabled() {
+        return Response::message(503, "Service Unavailable", "Network paused");
+    }
+    let chain = match runtime
+        .groups
+        .proxy_chain(&proxy, crate::config::NetworkKind::Tcp, false)
+    {
+        Ok(chain) => chain,
+        Err(_) => {
+            return Response::json(
+                200,
+                "OK",
+                crate::outbound::tailscale::TailscalePingResult {
+                    ok: false,
+                    target,
+                    resolved_ip: None,
+                    path: "derp",
+                    latency_ms: None,
+                    error: Some("Tailscale dialer-proxy unavailable".into()),
+                },
+            );
+        }
+    };
+    let via: Vec<&crate::proxies::Proxy> = chain.iter().skip(1).map(Arc::as_ref).collect();
+    let limit = Duration::from_secs(10);
+    let ping = option
+        .device
+        .ping(option, &via, &target, &runtime.tls, limit);
+    let ping = outbound::with_dialer(proxy.dialer.clone(), ping);
+    let ping = outbound::with_direct_hosts(runtime.hosts.clone(), ping);
+    let ping = outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), ping);
+    let ping = runtime.groups.egress.scope(ping);
+    let ping = async {
+        match &runtime.dns {
+            Some(dns) => outbound::with_proxy_dns(dns.clone(), ping).await,
+            None => ping.await,
+        }
+    };
+    let mut changes = runtime.groups.probe_changes();
+    tokio::select! {
+        _ = changes.changed() => Response::message(503, "Service Unavailable", "Configuration changed"),
+        result = tokio::time::timeout(limit, ping) => match result {
+            Ok(outcome) => Response::json(200, "OK", outcome),
+            Err(_) => Response::json(
+                200,
+                "OK",
+                crate::outbound::tailscale::TailscalePingResult {
+                    ok: false,
+                    target,
+                    resolved_ip: None,
+                    path: "derp",
+                    latency_ms: None,
+                    error: Some("Tailscale ping timed out".into()),
+                },
+            ),
+        }
+    }
+}
+
+async fn tailscale_logout(state: &Arc<ControlState>, name: &str) -> Response {
+    let runtime = state.core.runtime.snapshot();
+    let proxy = match resolve_tailscale_proxy(&runtime, name) {
+        Ok(proxy) => proxy,
+        Err(response) => return response,
+    };
+    let crate::proxies::Protocol::Tailscale(option) = &proxy.protocol else {
+        unreachable!("validated above")
+    };
+    match option.device.logout(option).await {
+        Ok(()) => Response::json(200, "OK", json!({"status": "logged_out"})),
+        Err(_) => Response::message(500, "Internal Server Error", "Tailscale logout failed"),
     }
 }
 

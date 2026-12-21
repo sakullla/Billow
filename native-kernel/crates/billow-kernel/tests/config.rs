@@ -2237,14 +2237,33 @@ fn mesh_control_planes_load_the_pinned_shapes() {
             "proxies:\n  - {name: m, type: zerotier, network: 8056c2e21c000001, tcp-fallback-relay: relay:443}\nrules: ['MATCH,m']\n",
             "tcp-fallback-relay",
         ),
-        (
-            "proxies:\n  - {name: m, type: tailscale, control-url: http://127.0.0.1:1, dialer-proxy: p2}\n  - {name: p2, type: direct}\nrules: ['MATCH,m']\n",
-            "dialer-proxy",
-        ),
     ] {
         let error = proxy_err(yaml);
         assert!(error.starts_with("unsupported:"), "{error}");
         assert!(error.contains(needle), "{error}");
+    }
+
+    // Tailscale supports dialer-proxy and validates self-reference, missing target, and cycles.
+    let valid_dialer = "mixed-port: 1\nproxies:\n  - {name: p2, type: socks5, server: 127.0.0.1, port: 1080}\n  - {name: m, type: tailscale, control-url: http://127.0.0.1:1, dialer-proxy: p2, udp: true}\nrules: ['MATCH,m']\n";
+    let loaded = load_config(valid_dialer, "t.yaml").unwrap().config;
+    assert_eq!(loaded.proxies[1].dialer_proxy(), Some("p2"));
+
+    for (bad_yaml, expected) in [
+        (
+            "mixed-port: 1\nproxies:\n  - {name: m, type: tailscale, control-url: http://127.0.0.1:1, dialer-proxy: m}\nrules: ['MATCH,m']\n",
+            "refers to itself",
+        ),
+        (
+            "mixed-port: 1\nproxies:\n  - {name: m, type: tailscale, control-url: http://127.0.0.1:1, dialer-proxy: missing}\nrules: ['MATCH,m']\n",
+            "not found",
+        ),
+        (
+            "mixed-port: 1\nproxies:\n  - {name: a, type: tailscale, control-url: http://127.0.0.1:1, dialer-proxy: b}\n  - {name: b, type: socks5, server: 127.0.0.1, port: 1080, dialer-proxy: a}\nrules: ['MATCH,a']\n",
+            "circular",
+        ),
+    ] {
+        let err = load_config(bad_yaml, "bad-dialer.yaml").unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
     }
 }
 

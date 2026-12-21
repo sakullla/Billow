@@ -2518,7 +2518,12 @@ impl DnsRoute for EngineRoute {
                 else { return Err(io::Error::other("expected a Tailscale proxy")); };
             let Protocol::Tailscale(option) = &proxy.protocol
                 else { return Err(io::Error::other("expected a Tailscale proxy")); };
-            let query = outbound::tailscale::dns(option, raw, &self.tls, self.timeout);
+            let chain = self
+                .groups()?
+                .proxy_chain(&proxy, NetworkKind::Tcp, false)
+                .map_err(io::Error::other)?;
+            let via: Vec<&crate::proxies::Proxy> = chain.iter().skip(1).map(Arc::as_ref).collect();
+            let query = outbound::tailscale::dns(option, &via, raw, &self.tls, self.timeout);
             outbound::with_proxy_dns(self.dns()?, outbound::with_dialer(proxy.dialer.clone(), query)).await
         })
     }

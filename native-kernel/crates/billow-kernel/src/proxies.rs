@@ -852,6 +852,7 @@ pub struct TailscaleOutbound {
     pub accept_routes: Option<bool>,
     pub exit_node: Option<String>,
     pub exit_node_allow_lan_access: Option<bool>,
+    pub dialer_proxy: Option<String>,
 }
 
 /// One `orbit:` entry (`world` + `seed` node address).
@@ -1552,10 +1553,10 @@ impl Protocol {
             Protocol::Mieru(p) => p.dialer_proxy = value,
             Protocol::Sudoku(p) => p.dialer_proxy = value,
             Protocol::ShadowQuic(p) => p.dialer_proxy = value,
+            Protocol::Tailscale(p) => p.dialer_proxy = value,
             Protocol::Masque(_)
             | Protocol::Wireguard(_)
             | Protocol::OpenVpn(_)
-            | Protocol::Tailscale(_)
             | Protocol::Zerotier(_)
             | Protocol::Easytier(_) => return false,
         }
@@ -1587,7 +1588,7 @@ impl Protocol {
             Protocol::ShadowQuic(p) => p.dialer_proxy.as_deref(),
             Protocol::Wireguard(_) => None,
             Protocol::OpenVpn(_) => None,
-            Protocol::Tailscale(_) => None,
+            Protocol::Tailscale(p) => p.dialer_proxy.as_deref(),
             Protocol::Zerotier(_) => None,
             Protocol::Easytier(_) => None,
         }
@@ -3052,9 +3053,7 @@ fn reject_unwired_basic(entry: &mut Entry<'_>, kind: &str) -> Result<(), ConfigE
 }
 
 fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigError> {
-    if entry.string("dialer-proxy")?.is_some_and(|v| !v.is_empty()) {
-        return Err(entry.unsupported("Tailscale control connections cannot use 'dialer-proxy'"));
-    }
+    let dialer_proxy = entry.string("dialer-proxy")?.filter(|v| !v.is_empty());
     let hostname = entry.string("hostname")?.filter(|v| !v.is_empty());
     if hostname.as_deref().is_some_and(|name| {
         name.len() > 63
@@ -3135,6 +3134,7 @@ fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigErr
         accept_routes,
         exit_node,
         exit_node_allow_lan_access,
+        dialer_proxy,
     })
 }
 
