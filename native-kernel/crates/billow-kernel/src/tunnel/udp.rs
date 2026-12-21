@@ -161,13 +161,6 @@ async fn stream_association_task(
                     connect_stream_udp(proxy, destination, &hops, timeout, tls).await
                 })),
             );
-            let connect = session.runtime.groups.egress.scope(connect);
-            let connect = async {
-                match &session.runtime.dns {
-                    Some(dns) => outbound::with_proxy_dns(dns.clone(), connect).await,
-                    None => connect.await,
-                }
-            };
             let opened = if let Some(association) = prepared.take() {
                 let PreparedAssociation::Anytls(reader, writer) = *association else {
                     unreachable!("prepared stream association is AnyTLS");
@@ -609,7 +602,43 @@ async fn resolve_ip_only_target(
 
 /// The one association task: connect once, then multiplex every destination
 /// of that proxy over it (the pinned association is destination-agnostic).
+///
+/// A spawned association is a fresh task and does not inherit task-local dial
+/// scopes from the engine. Keep `EGRESS`, `TCP_KEEPALIVE`, `DIAL_IPV6`,
+/// `DIRECT_HOSTS`, and `PROXY_DNS` active across the full connect + send
+/// lifecycle so lazy dials during `transport.send()` (e.g. Tailscale DERP
+/// relays, `dialer-proxy` hops, and LAN bypass sockets) honor `interface-name`,
+/// `routing-mark`, `proxy-server-nameserver`, `hosts`, and `ipv6` just like
+/// mixed/SOCKS5 UDP (`engine::run_pinned_udp` + `route_udp`).
 pub(super) async fn association_task(
+    session: Arc<crate::engine::SessionContext>,
+    proxy: Arc<Proxy>,
+    replies: ReplySender,
+    fake_host: Option<Arc<str>>,
+    commands: mpsc::Receiver<AssocCommand>,
+    prepared: Option<Box<PreparedAssociation>>,
+) {
+    let egress = session.runtime.groups.egress.clone();
+    let keepalive = session.runtime.config.tcp_keepalive;
+    let ipv6 = session.runtime.groups.ipv6.clone();
+    let hosts = session.runtime.hosts.clone();
+    let proxy_dns = session.runtime.dns.clone();
+    let run = association_task_inner(session, proxy, replies, fake_host, commands, prepared);
+    let run = async move {
+        match proxy_dns {
+            Some(dns) => outbound::with_proxy_dns(dns, run).await,
+            None => run.await,
+        }
+    };
+    egress
+        .scope(outbound::with_tcp_keepalive(
+            keepalive,
+            outbound::with_dial_ipv6(ipv6, outbound::with_direct_hosts(hosts, run)),
+        ))
+        .await;
+}
+
+async fn association_task_inner(
     session: Arc<crate::engine::SessionContext>,
     proxy: Arc<Proxy>,
     replies: ReplySender,
@@ -626,19 +655,11 @@ pub(super) async fn association_task(
         return;
     }
     if stream_udp(&proxy.protocol) {
-        outbound::with_tcp_keepalive(
-            session.runtime.config.tcp_keepalive,
-            stream_association_task(inner, &session, &proxy, replies.clone(), fake_host, commands, prepared),
-        ).await;
+        stream_association_task(inner, &session, &proxy, replies.clone(), fake_host, commands, prepared).await;
         return;
     }
     let timeout = session.limits.dial_timeout;
     let tls = session.runtime.tls.clone();
-    // The engine scopes `proxy-server-nameserver` around its dials; a spawned
-    // association is a fresh task and does not inherit a task-local scope, so
-    // the scope is re-entered here. Without this an `ss`/`ssr`/`socks5` server
-    // name would go to the OS resolver while DNS is configured.
-    let proxy_dns = session.runtime.dns.clone();
     let family = proxy.type_name();
     let supported = match &proxy.protocol {
         Protocol::Socks5(option) => option.udp,
@@ -785,16 +806,13 @@ pub(super) async fn association_task(
             Box::pin(open(chain, timeout))
         }),
     );
-    let connect = outbound::with_tcp_keepalive(session.runtime.config.tcp_keepalive, connect);
-    let connect = session.runtime.groups.egress.scope(connect);
-    let transport = match (prepared, proxy_dns) {
-        (Some(association), _) => Ok(match *association {
+    let transport = match prepared {
+        Some(association) => Ok(match *association {
             PreparedAssociation::Socks5(association) => Transport::Socks5(association),
             PreparedAssociation::Trojan(association) => Transport::Trojan(association),
             PreparedAssociation::Anytls(..) => unreachable!("AnyTLS uses the stream association"),
         }),
-        (None, Some(dns)) => outbound::with_proxy_dns(dns, connect).await,
-        (None, None) => connect.await,
+        None => connect.await,
     };
     let mut transport = match transport {
         Ok(transport) => transport,

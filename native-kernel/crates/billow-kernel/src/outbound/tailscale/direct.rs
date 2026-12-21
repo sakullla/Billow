@@ -23,7 +23,10 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex as StdMutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, RwLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -246,6 +249,32 @@ struct ActiveDirectPath {
     last_pong: Instant,
 }
 
+fn should_replace_direct_path(
+    current: Option<(SocketAddr, DirectPathKind, u64, Instant)>,
+    candidate_addr: SocketAddr,
+    candidate_kind: DirectPathKind,
+    candidate_rtt_ms: u64,
+    now: Instant,
+) -> bool {
+    let Some((cur_addr, cur_kind, cur_rtt_ms, cur_last_pong)) = current else {
+        return true;
+    };
+    if now.saturating_duration_since(cur_last_pong) > DIRECT_STALE_AFTER {
+        return true;
+    }
+    if cur_addr == candidate_addr {
+        return true;
+    }
+    match (cur_kind, candidate_kind) {
+        // Never downgrade a fresh LAN path to a P2P (e.g. hairpinned public) endpoint.
+        (DirectPathKind::Lan, DirectPathKind::P2p) => false,
+        // Always upgrade from P2P to a verified LAN endpoint.
+        (DirectPathKind::P2p, DirectPathKind::Lan) => true,
+        // For same-tier endpoints, switch only when strictly lower RTT to avoid flapping.
+        _ => candidate_rtt_ms < cur_rtt_ms,
+    }
+}
+
 struct PendingPing {
     addr: SocketAddr,
     sent_at: Instant,
@@ -259,11 +288,23 @@ struct PeerDirectControl {
     active: RwLock<Option<ActiveDirectPath>>,
     pending_pings: StdMutex<HashMap<[u8; 12], PendingPing>>,
     cmm_endpoints: StdMutex<Vec<SocketAddr>>,
+    started: Instant,
+    last_traffic_ms: AtomicU64,
     traffic_notify: Notify,
     probe_notify: Notify,
 }
 
 impl PeerDirectControl {
+    fn touch_traffic(&self) {
+        let elapsed_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.last_traffic_ms.store(elapsed_ms, Ordering::Relaxed);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let last = Duration::from_millis(self.last_traffic_ms.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+
     fn snapshot(&self) -> PeerPathSnapshot {
         let guard = self.active.read().unwrap();
         match guard.as_ref() {
@@ -515,8 +556,11 @@ impl UdpMux {
                     .read()
                     .unwrap()
                     .get(&from)
-                    .map(|(_, tx)| tx.clone());
-                if let Some(tx) = target {
+                    .map(|(k, tx)| (*k, tx.clone()));
+                if let Some((peer_key, tx)) = target {
+                    if let Some(peer) = self.peers.read().unwrap().get(&peer_key) {
+                        peer.touch_traffic();
+                    }
                     let _ = tx.try_send(packet.to_vec());
                 }
             }
@@ -575,33 +619,44 @@ impl UdpMux {
             if !peer_allowed {
                 return;
             }
-            let rtt = pending.sent_at.elapsed();
+            let now = Instant::now();
+            let rtt = now.saturating_duration_since(pending.sent_at);
             let rtt_ms = rtt.as_millis().max(1) as u64;
-            {
+            let updated = {
                 let mut active = peer.active.write().unwrap();
-                let previous_addr = active.as_ref().map(|a| a.addr);
-                *active = Some(ActiveDirectPath {
-                    socket: socket.clone(),
-                    addr: from,
-                    kind,
-                    rtt_ms,
-                    last_pong: Instant::now(),
-                });
-                let mut wg_routes = self.wg_routes.write().unwrap();
-                if let Some(prev) = previous_addr.filter(|prev| *prev != from) {
-                    if wg_routes
-                        .get(&prev)
-                        .is_some_and(|(k, _)| *k == peer.peer_key)
-                    {
-                        wg_routes.remove(&prev);
+                let current = active
+                    .as_ref()
+                    .map(|a| (a.addr, a.kind, a.rtt_ms, a.last_pong));
+                if should_replace_direct_path(current, from, kind, rtt_ms, now) {
+                    let previous_addr = active.as_ref().map(|a| a.addr);
+                    *active = Some(ActiveDirectPath {
+                        socket: socket.clone(),
+                        addr: from,
+                        kind,
+                        rtt_ms,
+                        last_pong: now,
+                    });
+                    let mut wg_routes = self.wg_routes.write().unwrap();
+                    if let Some(prev) = previous_addr.filter(|prev| *prev != from) {
+                        if wg_routes
+                            .get(&prev)
+                            .is_some_and(|(k, _)| *k == peer.peer_key)
+                        {
+                            wg_routes.remove(&prev);
+                        }
                     }
+                    wg_routes.insert(from, (peer.peer_key, peer.inbound.clone()));
+                    true
+                } else {
+                    false
                 }
-                wg_routes.insert(from, (peer.peer_key, peer.inbound.clone()));
-            }
+            };
             if let Some(reply) = pending.reply {
                 let _ = reply.send(rtt);
             }
-            peer.probe_notify.notify_one();
+            if updated {
+                peer.probe_notify.notify_one();
+            }
         }
     }
 
@@ -635,6 +690,7 @@ impl UdpMux {
         timeout: Duration,
     ) -> Option<(DirectPathKind, SocketAddr, Duration)> {
         let peer = self.peers.read().unwrap().get(peer_key).cloned()?;
+        peer.touch_traffic();
         let active = peer.active.read().unwrap().clone()?;
         if active.last_pong.elapsed() > DIRECT_STALE_AFTER {
             peer.clear_active(&self.wg_routes);
@@ -854,6 +910,8 @@ impl Direct {
             active: RwLock::new(None),
             pending_pings: StdMutex::default(),
             cmm_endpoints: StdMutex::default(),
+            started: Instant::now(),
+            last_traffic_ms: AtomicU64::new(0),
             traffic_notify: Notify::new(),
             probe_notify: Notify::new(),
         });
@@ -970,10 +1028,12 @@ impl Direct {
                         probe_ctrl.clear_active(&probe_mux.wg_routes);
                         break;
                     }
-                    // If idle (no traffic since last keepalive), stop active probing after grace.
-                    if probe_ctrl.traffic_notify.notified().now_or_never().is_none()
-                        && active.last_pong.elapsed() >= DIRECT_KEEPALIVE_INTERVAL * 3
-                    {
+                    // Stop active keepalive probes once the peer has carried no traffic
+                    // for 3 keepalive intervals. Drain any stale notification before
+                    // checking `idle_duration` so the backoff wait below sleeps until
+                    // fresh traffic or an incoming CallMeMaybe arrives.
+                    let _ = probe_ctrl.traffic_notify.notified().now_or_never();
+                    if probe_ctrl.idle_duration() >= DIRECT_KEEPALIVE_INTERVAL * 3 {
                         probe_ctrl.clear_active(&probe_mux.wg_routes);
                         break;
                     }
@@ -1025,6 +1085,7 @@ impl Direct {
     }
 
     pub(crate) fn try_send(&self, packet: &[u8]) -> bool {
+        self.control.touch_traffic();
         self.control.traffic_notify.notify_one();
         if self.task.is_finished() {
             return false;
@@ -1145,5 +1206,107 @@ mod tests {
         assert_eq!(encoded.len(), 2 + 36);
         assert_eq!(parse_call_me_maybe(&encoded), Some(addrs));
         assert_eq!(parse_call_me_maybe(&[0x03, 0x00, 1, 2, 3]), None);
+    }
+
+    #[test]
+    fn direct_path_selection_prefers_lan_and_avoids_slower_downgrade() {
+        let now = Instant::now();
+        let lan_a: SocketAddr = "192.168.1.10:41641".parse().unwrap();
+        let lan_b: SocketAddr = "192.168.1.11:41641".parse().unwrap();
+        let p2p_a: SocketAddr = "203.0.113.10:41641".parse().unwrap();
+        let p2p_b: SocketAddr = "203.0.113.11:41641".parse().unwrap();
+
+        // Empty active accepts any valid candidate.
+        assert!(should_replace_direct_path(None, p2p_a, DirectPathKind::P2p, 30, now));
+
+        // Fresh LAN path is never downgraded to P2P even if P2P claims lower RTT.
+        assert!(!should_replace_direct_path(
+            Some((lan_a, DirectPathKind::Lan, 5, now)),
+            p2p_a,
+            DirectPathKind::P2p,
+            2,
+            now
+        ));
+
+        // Fresh P2P path always upgrades to verified LAN path.
+        assert!(should_replace_direct_path(
+            Some((p2p_a, DirectPathKind::P2p, 2, now)),
+            lan_a,
+            DirectPathKind::Lan,
+            5,
+            now
+        ));
+
+        // Same endpoint always refreshes (keepalive Pong).
+        assert!(should_replace_direct_path(
+            Some((lan_a, DirectPathKind::Lan, 3, now)),
+            lan_a,
+            DirectPathKind::Lan,
+            8,
+            now
+        ));
+
+        // Same tier switches only when strictly faster.
+        assert!(!should_replace_direct_path(
+            Some((p2p_a, DirectPathKind::P2p, 15, now)),
+            p2p_b,
+            DirectPathKind::P2p,
+            15,
+            now
+        ));
+        assert!(!should_replace_direct_path(
+            Some((p2p_a, DirectPathKind::P2p, 15, now)),
+            p2p_b,
+            DirectPathKind::P2p,
+            25,
+            now
+        ));
+        assert!(should_replace_direct_path(
+            Some((p2p_a, DirectPathKind::P2p, 15, now)),
+            p2p_b,
+            DirectPathKind::P2p,
+            9,
+            now
+        ));
+        assert!(should_replace_direct_path(
+            Some((lan_a, DirectPathKind::Lan, 5, now)),
+            lan_b,
+            DirectPathKind::Lan,
+            2,
+            now
+        ));
+
+        // Stale LAN path can be replaced by P2P.
+        let stale = now - (DIRECT_STALE_AFTER + Duration::from_secs(1));
+        assert!(should_replace_direct_path(
+            Some((lan_a, DirectPathKind::Lan, 2, stale)),
+            p2p_a,
+            DirectPathKind::P2p,
+            40,
+            now
+        ));
+    }
+
+    #[test]
+    fn peer_direct_control_tracks_idle_duration_independently_of_keepalive() {
+        let (tx, _rx) = mpsc::channel(1);
+        let started = Instant::now() - Duration::from_secs(12);
+        let ctrl = PeerDirectControl {
+            peer_key: [1u8; 32],
+            peer_disco: [2u8; 32],
+            inbound: tx,
+            active: RwLock::new(None),
+            pending_pings: StdMutex::default(),
+            cmm_endpoints: StdMutex::default(),
+            started,
+            last_traffic_ms: AtomicU64::new(0),
+            traffic_notify: Notify::new(),
+            probe_notify: Notify::new(),
+        };
+        // 12s since last traffic exceeds the 3 * DIRECT_KEEPALIVE_INTERVAL (9s) idle threshold.
+        assert!(ctrl.idle_duration() >= DIRECT_KEEPALIVE_INTERVAL * 3);
+        // Touching traffic resets idle_duration to near zero.
+        ctrl.touch_traffic();
+        assert!(ctrl.idle_duration() < Duration::from_secs(1));
     }
 }

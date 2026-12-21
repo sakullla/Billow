@@ -164,7 +164,11 @@ fn sanitize_error(err: &io::Error, p: &TailscaleOutbound) -> String {
         }
     }
     if text.len() > 200 {
-        text.truncate(200);
+        let mut end = 200;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
     }
     text
 }
@@ -463,7 +467,10 @@ impl Device {
         // Cancel any in-flight connect/session immediately so we don't wait on slow I/O.
         self.invalidate();
         let mut state = self.state.lock().await;
-        state.session = None;
+        if let Some(old) = state.session.take() {
+            old.stop.cancel();
+            old.stack.fail("Tailscale session closed");
+        }
         state.identity = None;
         state.registered = false;
         state.pending = None;
@@ -660,7 +667,10 @@ impl Device {
                 return Ok(s.clone());
             }
         }
-        state.session = None;
+        if let Some(old) = state.session.take() {
+            old.stop.cancel();
+            old.stack.fail("Tailscale session replaced");
+        }
         {
             let mut st = self.status.write().unwrap();
             st.session = None;
@@ -1170,6 +1180,9 @@ impl Session {
     }
 
     async fn ensure(&self, addr: SocketAddr, limit: Duration) -> io::Result<SocketAddr> {
+        if self.stop.is_cancelled() {
+            return Err(io::Error::other("Tailscale session closed"));
+        }
         let (key, region, peer_disco) = {
             let net = self.routes.read().unwrap();
             let peer = net
@@ -1575,5 +1588,39 @@ mod tests {
         assert!(!cleaned.contains("secret-token"), "{cleaned}");
         assert!(cleaned.contains("[redacted]"), "{cleaned}");
         assert!(cleaned.contains("[redacted-url]"), "{cleaned}");
+    }
+
+    #[test]
+    fn sanitize_error_handles_multibyte_utf8_at_truncation_boundary() {
+        let option = TailscaleOutbound {
+            device: Arc::new(Device::new("ts")),
+            hostname: None,
+            auth_key: Some(Secret::new("secret-val")),
+            control_url: None,
+            state_dir: "tailscale".into(),
+            ephemeral: true,
+            udp: true,
+            accept_routes: None,
+            exit_node: None,
+            exit_node_allow_lan_access: None,
+            dialer_proxy: None,
+        };
+        // Build a >200-byte error where byte 200 lands strictly inside a 3-byte UTF-8 character.
+        let prefix = "前置代理组「香港节点」不可用："; // 45 bytes (15 CJK chars)
+        let msg = format!("{}{} secret-val", "a".repeat(199), prefix.repeat(5));
+        assert!(msg.len() > 200);
+        assert!(!msg.is_char_boundary(200));
+        let cleaned = sanitize_error(&io::Error::other(msg), &option);
+        assert!(cleaned.len() <= 200, "len={}", cleaned.len());
+        assert!(cleaned.is_char_boundary(cleaned.len()));
+        assert!(!cleaned.contains("secret-val"));
+
+        // Also test when the entire string is multi-byte CJK characters spanning byte 200.
+        let cjk = "前置代理不可用".repeat(20); // 420 bytes, 200 % 3 == 2 -> mid-character
+        assert!(!cjk.is_char_boundary(200));
+        let cleaned_cjk = sanitize_error(&io::Error::other(cjk), &option);
+        assert!(cleaned_cjk.len() <= 200);
+        assert_eq!(cleaned_cjk.len(), 198);
+        assert!(cleaned_cjk.ends_with("前置代理不可用") || !cleaned_cjk.is_empty());
     }
 }

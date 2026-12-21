@@ -941,6 +941,7 @@ async fn tailscale_dialer_proxy_fails_closed_when_hop_unavailable() {
 struct CountingSocks5 {
     port: u16,
     connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     shutdown: tokio::sync::watch::Sender<bool>,
 }
 
@@ -953,11 +954,20 @@ impl CountingSocks5 {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        struct ActiveGuard(Arc<AtomicUsize>);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
         let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let counter = connections.clone();
+        let active_counter = active.clone();
 
         tokio::spawn(async move {
             loop {
@@ -966,6 +976,7 @@ impl CountingSocks5 {
                     accepted = listener.accept() => {
                         let Ok((mut client, _)) = accepted else { break };
                         let counter = counter.clone();
+                        let active_counter = active_counter.clone();
                         let mut stop = shutdown_rx.clone();
                         tokio::spawn(async move {
                             let mut hdr = [0u8; 2];
@@ -1013,6 +1024,8 @@ impl CountingSocks5 {
                                 return;
                             };
                             counter.fetch_add(1, Ordering::SeqCst);
+                            active_counter.fetch_add(1, Ordering::SeqCst);
+                            let _active_guard = ActiveGuard(active_counter);
                             if client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await.is_err() {
                                 return;
                             }
@@ -1028,12 +1041,17 @@ impl CountingSocks5 {
         Self {
             port,
             connections,
+            active,
             shutdown,
         }
     }
 
     fn count(&self) -> usize {
         self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn active(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn stop(&self) {
@@ -1159,6 +1177,133 @@ async fn tailscale_dialer_proxy_routes_control_derp_dns_tcp_and_udp_and_fails_wh
     );
 
     drop(dns);
+    kernel.stop().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_dialer_proxy_hop_switch_terminates_old_session_and_active_udp() {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpStream, UdpSocket};
+
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet-dialer-switch", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet-dialer-switch", "KC_WIREGUARD_PEER_BIN");
+    }
+
+    let _peer = start(&bin, &["-mode", "tailnet-p2p-blocked"]);
+    let hop_a = CountingSocks5::start().await;
+    let hop_b = CountingSocks5::start().await;
+    let api = common::free_port();
+    let limit = Duration::from_secs(8);
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: hop-a, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: hop-b, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-test, ephemeral: true, udp: true, dialer-proxy: upstream}}\nproxy-groups:\n  - {{name: upstream, type: select, proxies: [hop-a, hop-b]}}\nrules: ['MATCH,office']\n",
+        common::free_port(),
+        hop_a.port,
+        hop_b.port,
+        _peer.port,
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+    let auth = "Authorization: Bearer test\r\n";
+
+    // Establish an active SOCKS5 UDP association over hop-a and keep `ctrl_a` open
+    // so `TailscaleUdp` retains a live `Arc<Session>` to Session A.
+    let mut ctrl_a = TcpStream::connect(kernel.listen_addr()).await.unwrap();
+    ctrl_a.write_all(&[5, 1, 0]).await.unwrap();
+    let mut sel = [0; 2];
+    ctrl_a.read_exact(&mut sel).await.unwrap();
+    ctrl_a.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    let mut resp = [0; 10];
+    ctrl_a.read_exact(&mut resp).await.unwrap();
+    let relay_a = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([resp[8], resp[9]])));
+    let udp_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let req_a = b"\x00\x00\x00\x03\x04echo\x1f\x90hop-a-1";
+    udp_a.send_to(req_a, relay_a).await.unwrap();
+    let mut reply = [0; 256];
+    let n = tokio::time::timeout(limit, udp_a.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[..n], req_a);
+    assert!(hop_a.count() >= 3, "expected >=3 dials on hop-a, got {}", hop_a.count());
+    assert!(hop_a.active() >= 2, "expected live map+DERP TCP tunnels on hop-a, got {}", hop_a.active());
+    assert_eq!(hop_b.count(), 0);
+
+    // Switch the select group from hop-a to hop-b.
+    let switched = controller_req(
+        api,
+        "PUT /proxies/upstream",
+        auth,
+        r#"{"name":"hop-b"}"#,
+    )
+    .await;
+    assert!(switched.starts_with("HTTP/1.1 204"), "{switched}");
+
+    // New TCP connection over `office` must build a new session through hop-b and
+    // cancel Session A even though `ctrl_a` is still open.
+    let mut tcp = tokio::time::timeout(
+        limit,
+        common::socks5_connect(kernel.listen_addr(), "echo", 80),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tcp.write_all(b"via-hop-b").await.unwrap();
+    let mut buf = [0; 9];
+    tokio::time::timeout(limit, tcp.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"via-hop-b");
+    drop(tcp);
+    assert!(hop_b.count() >= 3, "expected >=3 dials on hop-b, got {}", hop_b.count());
+
+    // Even while `ctrl_a` is still open, Session A's `/machine/map` and DERP TCP
+    // connections through hop-a MUST terminate immediately once Session A is replaced.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hop_a.active() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        hop_a.active(),
+        0,
+        "replaced session must close all active map/DERP connections over hop-a even while UDP association stays open"
+    );
+
+    // Stop hop-a completely; subsequent datagrams on the STILL-OPEN `udp_a`
+    // association must fail over cleanly to Session B via hop-b with zero dials on hop-a.
+    let hop_a_count_after_switch = hop_a.count();
+    hop_a.stop();
+    let next_req = b"\x00\x00\x00\x03\x04echo\x1f\x90rebound";
+    udp_a.send_to(next_req, relay_a).await.unwrap();
+    let n = tokio::time::timeout(limit, udp_a.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[..n], next_req);
+    assert_eq!(hop_a.count(), hop_a_count_after_switch);
+    drop(ctrl_a);
+
+    // A fresh UDP association now succeeds over hop-b.
+    let mut ctrl_b = TcpStream::connect(kernel.listen_addr()).await.unwrap();
+    ctrl_b.write_all(&[5, 1, 0]).await.unwrap();
+    ctrl_b.read_exact(&mut sel).await.unwrap();
+    ctrl_b.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+    ctrl_b.read_exact(&mut resp).await.unwrap();
+    let relay_b = SocketAddr::from(([127, 0, 0, 1], u16::from_be_bytes([resp[8], resp[9]])));
+    let udp_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let req_b = b"\x00\x00\x00\x03\x04echo\x1f\x90hop-b-1";
+    udp_b.send_to(req_b, relay_b).await.unwrap();
+    let n = tokio::time::timeout(limit, udp_b.recv(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply[..n], req_b);
+    drop(ctrl_b);
+
     kernel.stop().unwrap();
 }
 
