@@ -158,29 +158,43 @@ const tailscaleEntry = computed<{
   const coexistEditable = serverMode.value || (!store.isAndroid.value && !store.isIos.value && !s.packet_tunnel)
   const bypass = coexistEditable ? (s.settings.system_proxy.tailscale_bypass || '').trim() : ''
 
-  const enabledNames: string[] = []
+  const enabledNodes: { name: string; runtimeName: string }[] = []
   const seen = new Set<string>()
-  for (const node of s.custom_nodes.nodes) {
-    if (node.enabled && node.protocol.toLowerCase() === 'tailscale' && !seen.has(node.name)) {
-      seen.add(node.name)
-      enabledNames.push(node.name)
-    }
-  }
+  const catalogNames = new Set<string>()
   for (const group of store.nodeCatalog.value) {
     for (const node of group.nodes) {
-      if (node.node_type.toLowerCase() === 'tailscale' && !seen.has(node.name)) {
-        seen.add(node.name)
-        enabledNames.push(node.name)
-      }
+      if (node.node_type.toLowerCase() === 'tailscale') catalogNames.add(node.name)
+    }
+  }
+  for (const node of s.custom_nodes.nodes) {
+    if (node.enabled && node.protocol.toLowerCase() === 'tailscale' && !seen.has(node.name)) {
+      const suffixed = `${node.name} · 自建`
+      const runtimeName = catalogNames.has(node.name)
+        ? node.name
+        : catalogNames.has(suffixed)
+          ? suffixed
+          : node.name
+      seen.add(node.name)
+      seen.add(suffixed)
+      enabledNodes.push({ name: node.name, runtimeName })
+    }
+  }
+  for (const name of catalogNames) {
+    if (!seen.has(name)) {
+      seen.add(name)
+      enabledNodes.push({ name, runtimeName: name })
     }
   }
 
-  if (!enabledNames.length && !bypass) return null
+  if (!enabledNodes.length && !bypass) return null
 
   const isRust = (s.running_engine ?? store.displayedKernel.value.id) === 'rust'
-  if (enabledNames.length && s.kernel_running && isRust) {
-    const cached = enabledNames
-      .map((name) => ({ name, status: store.tailscaleStatuses.value[name] }))
+  if (enabledNodes.length && s.kernel_running && isRust) {
+    const cached = enabledNodes
+      .map((item) => ({
+        name: item.name,
+        status: store.tailscaleStatuses.value[item.runtimeName] ?? store.tailscaleStatuses.value[item.name],
+      }))
       .filter((item): item is { name: string; status: NonNullable<typeof item.status> } => Boolean(item.status))
     const online = cached.find((item) => item.status.phase === 'online')
     if (online) {
@@ -213,16 +227,16 @@ const tailscaleEntry = computed<{
     }
   }
 
-  if (enabledNames.length) {
-    if (s.tailscale_routing_state?.conflict_with_bypass || bypass) {
+  if (enabledNodes.length) {
+    if (Boolean(bypass) && Boolean(s.tailscale_routing_state?.conflict_with_bypass)) {
       return {
         badge: tr('规则冲突'),
         tone: 'warn',
-        summary: tr('{0} · 与官方共存规则重叠，点击处理', { 0: enabledNames[0]! }),
+        summary: tr('{0} · 与官方共存规则重叠，点击处理', { 0: enabledNodes[0]!.name }),
       }
     }
-    const primary = enabledNames[0]!
-    const extra = enabledNames.length > 1 ? ` +${enabledNames.length - 1}` : ''
+    const primary = enabledNodes[0]!.name
+    const extra = enabledNodes.length > 1 ? ` +${enabledNodes.length - 1}` : ''
     if (s.tailscale_routing_state?.status === 'active') {
       return {
         badge: s.kernel_running ? tr('已启用') : tr('已配置'),

@@ -114,20 +114,172 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(login).not.toHaveBeenCalled()
   })
 
-  it('detects overlap between built-in Tailscale node and coexistence bypass and clears bypass in one click', async () => {
+  it('detects overlap between built-in Tailscale node and coexistence bypass only when runtime overlaps, and clears bypass in one click', async () => {
     const { store, wrapper } = await setup('macos', false, 'outbound')
     const originalBypass = [...store.snapshot.value.settings.system_proxy.bypass]
+    await store.setCustomNodesOverlay(false)
     await store.saveSettings({
       system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: 'network' },
     })
     await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
     await flushPromises()
 
+    // Custom node is not overlaid into the active profile yet -> backend conflict_with_bypass is false.
+    expect(store.snapshot.value.tailscale_routing_state.conflict_with_bypass).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(false)
+
+    // Enable overlay -> node is active in runtime and overlaps with bypass.
+    await store.setCustomNodesOverlay(true)
+    await flushPromises()
+    expect(store.snapshot.value.tailscale_routing_state.conflict_with_bypass).toBe(true)
     expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(true)
+
     await wrapper.get('[data-testid="tailscale-clear-conflict"]').trigger('click')
     await vi.waitFor(() => expect(store.snapshot.value.settings.system_proxy.tailscale_bypass || '').toBe(''))
     expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(false)
     expect(store.snapshot.value.settings.system_proxy.bypass).toEqual(originalBypass)
+  })
+
+  it('respects backend conflict_with_bypass for non-overlapping custom routes and preserves inactive_node_missing fix banner when another node conflicts', async () => {
+    const { wrapper, store } = await setupRustOnline(false, true)
+    await store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.0.1' },
+      tailscale_routing: {
+        enabled: true,
+        node_name: 'Office',
+        scope: 'custom',
+        routes: ['10.20.0.0/24'],
+        magic_dns: false,
+        tailnet_domain: '',
+      },
+    })
+    await flushPromises()
+
+    // Simulate backend confirming non-overlapping custom route (conflict_with_bypass: false).
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      tailscale_routing_state: {
+        status: 'active',
+        runtime_node_name: 'Office',
+        missing_reason: null,
+        dns_disabled: false,
+        conflict_with_bypass: false,
+        injected_rules: ['IP-CIDR,10.20.0.0/24,Office,no-resolve'],
+        injected_dns_policies: [],
+      },
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
+
+    // Simulate bound node disabled (status=inactive_node_missing, injected_rules=[]) while another active node overlaps (conflict_with_bypass=true).
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      tailscale_routing_state: {
+        status: 'inactive_node_missing',
+        runtime_node_name: null,
+        missing_reason: 'node_disabled',
+        dns_disabled: false,
+        conflict_with_bypass: true,
+        injected_rules: [],
+        injected_dns_policies: [],
+      },
+    }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tailscale-conflict-banner"]').exists()).toBe(true)
+    const banner = wrapper.get('[data-testid="tailscale-routing-status"]')
+    expect(banner.text()).toContain('绑定的 Tailscale 节点已停用')
+    expect(banner.text()).not.toContain('托管分流已注入')
+    expect(wrapper.get('[data-testid="tailscale-routing-fix"]').text()).toBe('启用节点')
+  })
+
+  it('validates IPv6 routes and Tailnet domains strictly and preserves drafts with inline errors when saving fails', async () => {
+    const { wrapper, store, backend } = await setupRustOnline(false, true)
+    await wrapper.get('[data-testid="tailscale-routing-toggle"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.enabled).toBe(true))
+
+    const routeInput = wrapper.get('[data-testid="tailscale-route-input"]')
+    const routeForm = routeInput.element.closest('form')!
+    const saveSpy = vi.spyOn(backend, 'saveSettings')
+    saveSpy.mockClear()
+
+    // Invalid IPv6 strings rejected locally without calling backend.
+    for (const invalid of [':', '1::2::3', ':1', '1:', '1:2:3:4:5:6:7::8', 'fd7a::1/129']) {
+      await routeInput.setValue(invalid)
+      await wrapper.find('[data-testid="tailscale-route-add"]').trigger('submit')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="tailscale-route-error"]').exists()).toBe(true)
+      expect((routeInput.element as HTMLInputElement).value).toBe(invalid)
+    }
+    expect(saveSpy).not.toHaveBeenCalled()
+
+    // Valid IPv6 CIDR fails on backend -> keeps draft and surfaces inline alert, then retry succeeds.
+    saveSpy.mockRejectedValueOnce(new Error('热重载校验失败'))
+    await routeInput.setValue('fd7a:115c:a1e0::1/128')
+    routeForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect((routeInput.element as HTMLInputElement).value).toBe('fd7a:115c:a1e0::1/128')
+    expect(wrapper.get('[data-testid="tailscale-route-error"]').text()).toContain('热重载校验失败')
+
+    // Retry succeeds and clears draft.
+    routeForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await vi.waitFor(() =>
+      expect(store.snapshot.value.settings.tailscale_routing.routes).toContain('fd7a:115c:a1e0::1/128'),
+    )
+    expect((routeInput.element as HTMLInputElement).value).toBe('')
+    expect(wrapper.find('[data-testid="tailscale-route-error"]').exists()).toBe(false)
+
+    // Invalid Tailnet domain suffix rejected inline with role="alert" while preserving draft.
+    const domainInput = wrapper.get('[data-testid="tailscale-routing-domain"]')
+    saveSpy.mockClear()
+    await domainInput.trigger('focus')
+    await domainInput.setValue('-bad domain!.ts.net')
+    await domainInput.trigger('blur')
+    await flushPromises()
+    expect(saveSpy).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="tailscale-domain-error"]').attributes('role')).toBe('alert')
+    expect((domainInput.element as HTMLInputElement).value).toBe('-bad domain!.ts.net')
+
+    // Valid domain fails on backend -> keeps draft, shows readable error, retry saves cleanly.
+    saveSpy.mockRejectedValueOnce(new Error('域名保存失败'))
+    await domainInput.trigger('focus')
+    await domainInput.setValue('corp.example.net')
+    await domainInput.trigger('blur')
+    await flushPromises()
+    expect((domainInput.element as HTMLInputElement).value).toBe('corp.example.net')
+    expect(wrapper.get('[data-testid="tailscale-domain-error"]').text()).toContain('域名保存失败')
+
+    await wrapper.get('[data-testid="tailscale-domain-retry"]').trigger('click')
+    await vi.waitFor(() =>
+      expect(store.snapshot.value.settings.tailscale_routing.tailnet_domain).toBe('corp.example.net'),
+    )
+    expect(wrapper.find('[data-testid="tailscale-domain-error"]').exists()).toBe(false)
+  })
+
+  it('keeps the renamed node selected after editing when multiple Tailscale nodes exist', async () => {
+    const { wrapper, store } = await setup('macos', false, 'outbound')
+    await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: office\nudp: true')
+    await store.importCustomNodes('name: Lab\ntype: tailscale\nhostname: lab\nudp: true')
+    await flushPromises()
+
+    // Select the second node ("Lab") and rename it via the in-place editor.
+    await wrapper.get('[data-testid="tailscale-node-select"]').trigger('click')
+    await flushPromises()
+    const labOption = document.body.querySelector<HTMLElement>('[data-option-value="Lab"]')
+    expect(labOption).not.toBeNull()
+    labOption!.click()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-selected-node"]').text()).toContain('lab')
+
+    await wrapper.get('[data-testid="tailscale-edit-node"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="custom-node-name"]').setValue('Lab-Renamed')
+    await wrapper.get('[data-testid="custom-node-save"]').trigger('click')
+    await vi.waitFor(() =>
+      expect(store.customNodes.value.nodes.some((n) => n.name === 'Lab-Renamed')).toBe(true),
+    )
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-overview"]').text()).toContain('Lab-Renamed')
   })
 
   async function setupRustOnline(server = false, withAuthKey = true) {

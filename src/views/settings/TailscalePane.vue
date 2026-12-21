@@ -175,11 +175,7 @@ const busy = computed(() =>
 )
 
 const hasCoexistenceConflict = computed(
-  () =>
-    Boolean(savedBypass.value) &&
-    (Boolean(routingState.value?.conflict_with_bypass) ||
-      allNodes.value.some((item) => item.enabled) ||
-      routing.value.enabled),
+  () => Boolean(savedBypass.value) && Boolean(routingState.value?.conflict_with_bypass),
 )
 
 // ── Rust live device status, Peer topology, ping & logout.
@@ -338,7 +334,11 @@ function openEditNode(node: CustomNode) {
 
 function onNodeSaved() {
   editorOpen.value = false
-  if (!editingNode.value) {
+  const editedId = editingNode.value?.id
+  if (editedId) {
+    const updated = customTsNodes.value.find((item) => item.id === editedId)
+    if (updated) selectedName.value = updated.name
+  } else {
     const created = customTsNodes.value.find((item) => !knownNodeIdsBeforeAdd.has(item.id))
     if (created) selectedName.value = created.name
   }
@@ -383,10 +383,11 @@ const routeInput = ref('')
 const routeError = ref('')
 const domainDraft = ref(routing.value.tailnet_domain)
 const domainFocused = ref(false)
+const domainError = ref('')
 watch(
-  () => routing.value.tailnet_domain,
+  () => (snap.value.settings.tailscale_routing ?? defaultTailscaleRouting()).tailnet_domain,
   (next) => {
-    if (!domainFocused.value) domainDraft.value = next
+    if (!domainFocused.value && !domainError.value) domainDraft.value = next
   },
 )
 
@@ -428,25 +429,50 @@ const detectedTailnetDomain = computed(() => {
   return raw
 })
 
+function isValidIpv4(addr: string): boolean {
+  const parts = addr.split('.')
+  return parts.length === 4 && parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255)
+}
+
+function isValidIpv6(addr: string): boolean {
+  if (!addr || addr.includes(':::')) return false
+  const halves = addr.split('::')
+  if (halves.length > 2) return false
+
+  const parseGroups = (part: string, allowIpv4Tail: boolean): number | null => {
+    if (!part) return 0
+    const segments = part.split(':')
+    let count = 0
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i]!
+      if (!seg) return null
+      if (allowIpv4Tail && i === segments.length - 1 && seg.includes('.')) {
+        if (!isValidIpv4(seg)) return null
+        count += 2
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null
+        count += 1
+      }
+    }
+    return count
+  }
+
+  if (halves.length === 1) {
+    return parseGroups(halves[0]!, true) === 8
+  }
+  const left = parseGroups(halves[0]!, false)
+  const right = parseGroups(halves[1]!, true)
+  return left !== null && right !== null && left + right <= 7
+}
+
 function isValidIpOrCidr(raw: string): boolean {
   const text = raw.trim()
   if (!text) return false
   const slash = text.indexOf('/')
   const addr = slash >= 0 ? text.slice(0, slash) : text
   const prefixStr = slash >= 0 ? text.slice(slash + 1) : null
-  if (addr.includes('.')) {
-    const parts = addr.split('.')
-    if (parts.length !== 4) return false
-    if (!parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p) && Number(p) <= 255)) return false
-    if (prefixStr !== null) {
-      if (!/^\d{1,2}$/.test(prefixStr)) return false
-      const bits = Number(prefixStr)
-      if (bits < 0 || bits > 32) return false
-    }
-    return true
-  }
   if (addr.includes(':')) {
-    if (!/^[0-9a-fA-F:]+$/.test(addr) || addr.includes(':::')) return false
+    if (!isValidIpv6(addr)) return false
     if (prefixStr !== null) {
       if (!/^\d{1,3}$/.test(prefixStr)) return false
       const bits = Number(prefixStr)
@@ -454,7 +480,41 @@ function isValidIpOrCidr(raw: string): boolean {
     }
     return true
   }
+  if (addr.includes('.')) {
+    if (!isValidIpv4(addr)) return false
+    if (prefixStr !== null) {
+      if (!/^\d{1,2}$/.test(prefixStr)) return false
+      const bits = Number(prefixStr)
+      if (bits < 0 || bits > 32) return false
+    }
+    return true
+  }
   return false
+}
+
+function normalizeTailnetDomainInput(raw: string): string {
+  let s = raw.trim().toLowerCase()
+  while (s.startsWith('+.') || s.startsWith('*.') || s.startsWith('.')) {
+    s = s.startsWith('+.') || s.startsWith('*.') ? s.slice(2) : s.slice(1)
+  }
+  while (s.endsWith('.')) {
+    s = s.slice(0, -1)
+  }
+  return s
+}
+
+function isValidTailnetDomain(domain: string): boolean {
+  if (!domain || domain.length > 253) return false
+  return domain
+    .split('.')
+    .every(
+      (label) =>
+        label.length > 0 &&
+        label.length <= 63 &&
+        !label.startsWith('-') &&
+        !label.endsWith('-') &&
+        /^[a-z0-9-]+$/.test(label),
+    )
 }
 
 async function patchRouting(patch: Partial<TailscaleRoutingSettings>) {
@@ -465,7 +525,7 @@ async function patchRouting(patch: Partial<TailscaleRoutingSettings>) {
   if (next.enabled && !next.node_name.trim() && selectedEntry.value) {
     next.node_name = selectedEntry.value.name
   }
-  await save({ tailscale_routing: next })
+  return await save({ tailscale_routing: next })
 }
 
 async function toggleRoutingEnabled(on: boolean) {
@@ -499,8 +559,12 @@ async function addCustomRoutes() {
   for (const item of items) {
     if (!nextRoutes.includes(item)) nextRoutes.push(item)
   }
+  const saved = await patchRouting({ routes: nextRoutes })
+  if (!saved) {
+    routeError.value = store.lastRunError.value ?? tr('分流网段未能保存，请稍后重试。')
+    return
+  }
   routeInput.value = ''
-  await patchRouting({ routes: nextRoutes })
 }
 
 async function removeCustomRoute(item: string) {
@@ -509,9 +573,23 @@ async function removeCustomRoute(item: string) {
 
 async function commitTailnetDomain() {
   domainFocused.value = false
-  const clean = domainDraft.value.trim().replace(/^\.+|\.+$/g, '')
-  if (clean === routing.value.tailnet_domain) return
-  await patchRouting({ tailnet_domain: clean })
+  const raw = domainDraft.value.trim()
+  const clean = raw ? normalizeTailnetDomainInput(raw) : ''
+  if (raw && !isValidTailnetDomain(clean)) {
+    domainError.value = tr('Tailnet 域名后缀格式无效，例如 tail12345.ts.net')
+    return
+  }
+  domainError.value = ''
+  if (clean === routing.value.tailnet_domain) {
+    domainDraft.value = clean
+    return
+  }
+  const saved = await patchRouting({ tailnet_domain: clean })
+  if (!saved) {
+    domainError.value = store.lastRunError.value ?? tr('Tailnet 域名后缀未能保存，请稍后重试。')
+    return
+  }
+  domainDraft.value = clean
 }
 
 const routingPreview = computed(() => {
@@ -552,13 +630,6 @@ const routingStatusBanner = computed<{ tone: 'good' | 'warn' | 'poor' | 'neutral
   if (!routing.value.enabled) return null
   const st = routingState.value
   if (!st) return null
-  if (st.conflict_with_bypass || st.status === 'conflict_with_bypass') {
-    return {
-      tone: 'warn',
-      text: tr('托管分流已注入，但与官方客户端共存绕过规则存在重叠范围。'),
-      action: 'clear-bypass',
-    }
-  }
   if (st.status === 'inactive_node_missing') {
     switch (st.missing_reason) {
       case 'node_disabled':
@@ -575,6 +646,13 @@ const routingStatusBanner = computed<{ tone: 'good' | 'warn' | 'poor' | 'neutral
   }
   if (st.status === 'inactive_node_incompatible') {
     return { tone: 'poor', text: tr('绑定节点名称包含逗号或换行等特殊字符，无法生成分流规则，请修改节点名称。') }
+  }
+  if (st.status === 'conflict_with_bypass') {
+    return {
+      tone: 'warn',
+      text: tr('托管分流已注入，但与官方客户端共存绕过规则存在重叠范围。'),
+      action: coexistenceEditable.value ? 'clear-bypass' : undefined,
+    }
   }
   if (st.status === 'inactive_magic_dns_incompatible') {
     return { tone: 'warn', text: tr('节点名称包含特殊 URI 字符，MagicDNS 上游暂未注入，请简化节点名称。') }
@@ -1759,7 +1837,9 @@ void props
                   :disabled="busy"
                   :placeholder="tr('输入 IP 或网段，例如 10.10.0.0/24')"
                   :aria-label="tr('添加 Tailnet IP 或子网')"
+                  :aria-invalid="routeError ? 'true' : undefined"
                   data-testid="tailscale-route-input"
+                  @input="routeError = ''"
                 />
                 <button
                   type="submit"
@@ -1806,22 +1886,46 @@ void props
                   :disabled="busy"
                   :placeholder="detectedTailnetDomain || 'tail12345.ts.net'"
                   :aria-label="tr('Tailnet 自定义后缀域名')"
+                  :aria-invalid="domainError ? 'true' : undefined"
+                  :aria-describedby="domainError ? 'tailscale-domain-error' : undefined"
                   data-testid="tailscale-routing-domain"
                   @focus="domainFocused = true"
+                  @input="domainError = ''"
                   @blur="commitTailnetDomain"
                   @keydown.enter.prevent="commitTailnetDomain"
                 />
+                <button
+                  v-if="domainError"
+                  type="button"
+                  class="btn sm"
+                  :disabled="busy"
+                  data-testid="tailscale-domain-retry"
+                  @mousedown.prevent
+                  @click="commitTailnetDomain"
+                >
+                  {{ tr('重试') }}
+                </button>
                 <button
                   v-if="detectedTailnetDomain && detectedTailnetDomain !== routing.tailnet_domain"
                   type="button"
                   class="btn ghost sm"
                   :disabled="busy"
                   data-testid="tailscale-fill-domain"
+                  @mousedown.prevent
                   @click="domainDraft = detectedTailnetDomain; commitTailnetDomain()"
                 >
                   {{ tr('填入 {0}', { 0: detectedTailnetDomain }) }}
                 </button>
               </div>
+              <p
+                v-if="domainError"
+                id="tailscale-domain-error"
+                class="field-error small tail-mt-6"
+                role="alert"
+                data-testid="tailscale-domain-error"
+              >
+                <Icon name="alert" :size="13" /><span>{{ domainError }}</span>
+              </p>
             </div>
           </SettingsRow>
 

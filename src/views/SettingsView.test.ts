@@ -1848,6 +1848,21 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('共存中')
 
+      // Adding an un-overlaid Tailscale node does not falsely flag 规则冲突; enabling overlay does.
+      await store.setCustomNodesOverlay(false)
+      await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('共存中')
+      await store.setCustomNodesOverlay(true)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('规则冲突')
+      // On non-coexistence-editable packet_tunnel builds, bypass conflict pill is suppressed.
+      store.snapshot.value = { ...store.snapshot.value, packet_tunnel: true }
+      await flushPromises()
+      expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('规则冲突')
+      store.snapshot.value = { ...store.snapshot.value, packet_tunnel: false }
+      await flushPromises()
+
       // Searching for official coexistence jumps to Tailscale sub-tab and switches directly to coexistence mode.
       await wrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()

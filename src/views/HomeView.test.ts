@@ -1219,4 +1219,54 @@ describe('HomeView restrained Tailscale linkage (R7)', () => {
     // Zero background polling from HomeView.
     expect(statusSpy).not.toHaveBeenCalled()
   })
+
+  it('trusts conflict_with_bypass and deduplicates suffixed custom Tailscale nodes in Home summary', async () => {
+    const { wrapper, store } = await mountHome()
+
+    // Set single-device bypass + enabled custom node without overlay (conflict_with_bypass = false).
+    const saveCoexist = store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.12.34' },
+    })
+    await settle(600)
+    await saveCoexist
+    const importNode = store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
+    await settle(600)
+    await importNode
+
+    // Suffixed runtime catalog entry for the same custom node must not double-count as "+1".
+    const baseGroup = store.snapshot.value.node_catalog[0]!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      kernel_running: false,
+      tailscale_routing_state: {
+        ...store.snapshot.value.tailscale_routing_state,
+        conflict_with_bypass: false,
+      },
+      node_catalog: [
+        {
+          ...baseGroup,
+          nodes: [
+            ...baseGroup.nodes,
+            { name: 'Office · 自建', node_type: 'tailscale', tags: [], selected: false, delay_ms: null, failed: false },
+          ],
+        },
+      ],
+    }
+    await settle(100)
+
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).not.toBe('规则冲突')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toContain('Office')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).not.toContain('+1')
+
+    // When backend marks conflict_with_bypass=true alongside bypass, HomeView surfaces 规则冲突.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      tailscale_routing_state: {
+        ...store.snapshot.value.tailscale_routing_state,
+        conflict_with_bypass: true,
+      },
+    }
+    await settle(100)
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).toBe('规则冲突')
+  })
 })

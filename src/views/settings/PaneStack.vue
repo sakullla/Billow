@@ -70,7 +70,7 @@ function tailscaleTabStatus(): { on: boolean; warn?: boolean; label: string } | 
       return { on: false, warn: true, label: tr('异常') }
     }
   }
-  if (s.tailscale_routing_state?.conflict_with_bypass) {
+  if (Boolean(bypass) && Boolean(s.tailscale_routing_state?.conflict_with_bypass)) {
     return { on: false, warn: true, label: tr('规则冲突') }
   }
   if (bypass) return { on: true, label: tr('共存中') }
