@@ -1575,3 +1575,195 @@ async fn tailscale_logout_deletes_identity_and_allows_reauthorization() {
     kernel.stop().unwrap();
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_login_immediately_starts_session_and_reports_online_without_prior_traffic() {
+    use billow_kernel::{Kernel, Limits};
+
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet-login-online", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet-login-online", "KC_WIREGUARD_PEER_BIN");
+    }
+
+    let auth = "Authorization: Bearer test\r\n";
+    let login_hdr = format!("{auth}X-Billow-Action: tailscale-login\r\n");
+    let status_hdr = format!("{auth}X-Billow-Action: tailscale-status\r\n");
+
+    // 1) Interactive browser auth: POST /login?check=1 immediately starts Session so
+    // GET /status reports phase == "online" with self IPs and peers without any SOCKS5 traffic.
+    let peer_browser = start(&bin, &["-mode", "tailnet"]);
+    let dir = std::env::temp_dir().join(format!("billow-ts-login-online-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    {
+        let api = common::free_port();
+        let yaml = format!(
+            "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, udp: true}}\nrules: ['MATCH,office']\n",
+            common::free_port(),
+            peer_browser.port,
+        );
+        let (mut kernel, _) =
+            Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();
+
+        let st0 = response_json(
+            &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+        );
+        assert_eq!(st0["phase"], "unregistered", "{st0}");
+        assert_eq!(st0["self_node"]["ips"], serde_json::json!([]), "{st0}");
+
+        // Start login -> pending_auth
+        let r1 = controller_req(api, "POST /proxies/office/tailscale/login", &login_hdr, "").await;
+        assert!(r1.starts_with("HTTP/1.1 200"), "{r1}");
+        assert!(r1.contains("test-login-token"), "{r1}");
+        let st1 = response_json(
+            &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+        );
+        assert_eq!(st1["phase"], "pending_auth", "{st1}");
+
+        // First check -> mock stays pending once
+        let r2 = controller_req(
+            api,
+            "POST /proxies/office/tailscale/login?check=1",
+            &login_hdr,
+            "",
+        )
+        .await;
+        assert!(r2.starts_with("HTTP/1.1 200"), "{r2}");
+        assert!(r2.contains("test-login-token"), "{r2}");
+
+        // Second check -> mock approves; Device::login must immediately start Session
+        let r3 = controller_req(
+            api,
+            "POST /proxies/office/tailscale/login?check=1",
+            &login_hdr,
+            "",
+        )
+        .await;
+        assert!(r3.starts_with("HTTP/1.1 200"), "{r3}");
+        assert_eq!(response_json(&r3)["status"], "authorized", "{r3}");
+
+        // Immediately query /status with ZERO prior SOCKS5/DNS/ping traffic!
+        let st_online = response_json(
+            &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+        );
+        assert_eq!(st_online["phase"], "online", "{st_online}");
+        assert_eq!(
+            st_online["self_node"]["ips"],
+            serde_json::json!(["10.13.13.2"]),
+            "{st_online}"
+        );
+        assert_eq!(st_online["self_node"]["tailnet"], "net.ts.net", "{st_online}");
+        assert_eq!(st_online["peers"][0]["name"], "echo", "{st_online}");
+        assert_eq!(
+            st_online["peers"][0]["ips"],
+            serde_json::json!(["100.64.0.1"]),
+            "{st_online}"
+        );
+
+        kernel.stop().unwrap();
+    }
+
+    // 2) Restart with persisted identity: before connecting, /status reports phase == "authorized";
+    // calling POST /login connects immediately without browser approval or SOCKS5 traffic.
+    {
+        let api = common::free_port();
+        let yaml = format!(
+            "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, udp: true}}\nrules: ['MATCH,office']\n",
+            common::free_port(),
+            peer_browser.port,
+        );
+        let (mut kernel, _) =
+            Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();
+
+        let st_before = response_json(
+            &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+        );
+        assert_eq!(st_before["phase"], "authorized", "{st_before}");
+        assert_eq!(st_before["self_node"]["ips"], serde_json::json!([]), "{st_before}");
+
+        let connect =
+            controller_req(api, "POST /proxies/office/tailscale/login", &login_hdr, "").await;
+        assert!(connect.starts_with("HTTP/1.1 200"), "{connect}");
+        assert_eq!(response_json(&connect)["status"], "authorized", "{connect}");
+
+        let st_after = response_json(
+            &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+        );
+        assert_eq!(st_after["phase"], "online", "{st_after}");
+        assert_eq!(
+            st_after["self_node"]["ips"],
+            serde_json::json!(["10.13.13.2"]),
+            "{st_after}"
+        );
+        assert_eq!(st_after["peers"][0]["name"], "echo", "{st_after}");
+
+        kernel.stop().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+
+    // 3) Auth-key node + dialer-proxy hop switch via POST /login:
+    // starts in "idle", connects to "online" on POST /login without SOCKS5 traffic,
+    // and replaces the old session when the dialer-proxy select group changes.
+    let peer_auth = start(&bin, &["-mode", "tailnet-p2p-blocked"]);
+    let hop_a = CountingSocks5::start().await;
+    let hop_b = CountingSocks5::start().await;
+    let api = common::free_port();
+    let yaml = format!(
+        "mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: hop-a, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: hop-b, type: socks5, server: 127.0.0.1, port: {}}}\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-test, ephemeral: true, udp: true, dialer-proxy: upstream}}\nproxy-groups:\n  - {{name: upstream, type: select, proxies: [hop-a, hop-b]}}\nrules: ['MATCH,office']\n",
+        common::free_port(),
+        hop_a.port,
+        hop_b.port,
+        peer_auth.port,
+    );
+    let (mut kernel, _) = Kernel::start_from_yaml(&yaml, None, Limits::default()).unwrap();
+
+    let st_idle = response_json(
+        &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+    );
+    assert_eq!(st_idle["phase"], "idle", "{st_idle}");
+
+    let r_a = controller_req(api, "POST /proxies/office/tailscale/login", &login_hdr, "").await;
+    assert!(r_a.starts_with("HTTP/1.1 200"), "{r_a}");
+    assert_eq!(response_json(&r_a)["status"], "authorized", "{r_a}");
+    let st_a = response_json(
+        &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+    );
+    assert_eq!(st_a["phase"], "online", "{st_a}");
+    assert_eq!(st_a["self_node"]["via_dialer_proxy"], true, "{st_a}");
+    assert_eq!(
+        st_a["self_node"]["ips"],
+        serde_json::json!(["10.13.13.2"]),
+        "{st_a}"
+    );
+    assert_eq!(st_a["peers"][0]["name"], "echo", "{st_a}");
+    assert!(hop_a.active() >= 1, "expected live control session on hop-a");
+    assert_eq!(hop_b.count(), 0);
+
+    // Switch dialer-proxy group to hop-b and reconnect via POST /login: old hop-a session must terminate.
+    let switched = controller_req(api, "PUT /proxies/upstream", auth, r#"{"name":"hop-b"}"#).await;
+    assert!(switched.starts_with("HTTP/1.1 204"), "{switched}");
+    let r_b = controller_req(api, "POST /proxies/office/tailscale/login", &login_hdr, "").await;
+    assert!(r_b.starts_with("HTTP/1.1 200"), "{r_b}");
+    assert_eq!(response_json(&r_b)["status"], "authorized", "{r_b}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hop_a.active() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        hop_a.active(),
+        0,
+        "POST /login with changed dialer-proxy hop must terminate old session"
+    );
+    assert!(hop_b.count() >= 2, "expected control session dials on hop-b, got {}", hop_b.count());
+    let st_b = response_json(
+        &controller_req(api, "GET /proxies/office/tailscale/status", &status_hdr, "").await,
+    );
+    assert_eq!(st_b["phase"], "online", "{st_b}");
+    assert_eq!(st_b["peers"][0]["name"], "echo", "{st_b}");
+
+    hop_a.stop();
+    hop_b.stop();
+    kernel.stop().unwrap();
+}

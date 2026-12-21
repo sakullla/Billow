@@ -134,6 +134,33 @@ impl PartialEq for Device {
 }
 impl Eq for Device {}
 
+struct ConnectingGuard<'a> {
+    status: &'a RwLock<StatusState>,
+    armed: bool,
+}
+
+impl<'a> ConnectingGuard<'a> {
+    fn start(status: &'a RwLock<StatusState>) -> Self {
+        status.write().unwrap().connecting = true;
+        Self {
+            status,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConnectingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.status.write().unwrap().connecting = false;
+        }
+    }
+}
+
 fn hops_fingerprint(hops: &[Proxy]) -> Vec<u64> {
     hops.iter().map(Proxy::instance_id).collect()
 }
@@ -401,6 +428,9 @@ impl Device {
 
     // A regular connection must never initiate interactive registration.
     // Followup reuses both keys and the exact URL returned by control.
+    // Once authorized, immediately reuse the control-plane stream to pull the
+    // initial network map and start the active Session so status reflects the
+    // online node and peer topology without waiting for lazy proxy traffic.
     pub(crate) async fn login(
         &self,
         p: &TailscaleOutbound,
@@ -410,13 +440,20 @@ impl Device {
         check: bool,
     ) -> io::Result<Option<String>> {
         let hops: Vec<Proxy> = via.iter().map(|proxy| (*proxy).clone()).collect();
+        let fp = hops_fingerprint(&hops);
         let mut state = self.state.lock().await;
-        if state
-            .session
-            .as_ref()
-            .is_some_and(|s| s.active() && s.hops_fingerprint == hops_fingerprint(&hops))
+        if let Some(s) = &state.session {
+            if s.active() && s.hops_fingerprint == fp {
+                return Ok(None);
+            }
+        }
+        if let Some(old) = state.session.take() {
+            old.stop.cancel();
+            old.stack.fail("Tailscale session replaced");
+        }
         {
-            return Ok(None);
+            let mut st = self.status.write().unwrap();
+            st.session = None;
         }
         let (identity, path) = self.identity(&mut state, p)?;
         if state
@@ -431,14 +468,65 @@ impl Device {
         if !check && followup.is_some() {
             return Ok(followup.map(str::to_owned));
         }
-        let result =
-            control::register(p, &hops, identity, !state.registered, followup, tls, limit).await;
+        let stop = self.network.lock().unwrap().child_token();
+        let result = stop
+            .run_until_cancelled(control::register(
+                p,
+                &hops,
+                identity,
+                !state.registered,
+                followup,
+                tls,
+                limit,
+            ))
+            .await
+            .ok_or_else(|| io::Error::other("Tailscale network changed"));
         match result {
-            Ok(Registration::Authorized(..)) => {
+            Ok(Ok(Registration::Authorized(http, request, disco))) => {
                 self.authorized(&mut state, identity, path)?;
-                Ok(None)
+                let mut connecting = ConnectingGuard::start(&self.status);
+                let session_result = stop
+                    .run_until_cancelled(Self::start_session_from_registration(
+                        p,
+                        http,
+                        request,
+                        identity[1],
+                        disco,
+                        hops,
+                        fp,
+                        tls,
+                        stop.clone(),
+                    ))
+                    .await
+                    .ok_or_else(|| io::Error::other("Tailscale network changed"));
+                match session_result {
+                    Ok(Ok(session)) => {
+                        state.session = Some(session.clone());
+                        let mut st = self.status.write().unwrap();
+                        st.connecting = false;
+                        st.logged_out = false;
+                        st.key_expired = false;
+                        st.last_error = None;
+                        st.session = Some(session);
+                        connecting.disarm();
+                        Ok(None)
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        let mut st = self.status.write().unwrap();
+                        st.connecting = false;
+                        let sanitized = sanitize_error(&err, p);
+                        if sanitized.contains("key expired") {
+                            st.key_expired = true;
+                        }
+                        if sanitized != "Tailscale network changed" {
+                            st.last_error = Some(sanitized);
+                        }
+                        connecting.disarm();
+                        Err(err)
+                    }
+                }
             }
-            Ok(Registration::Pending(link)) => {
+            Ok(Ok(Registration::Pending(link))) => {
                 if followup != Some(&link) {
                     let now = Instant::now();
                     state.pending = Some((now, link.clone()));
@@ -449,13 +537,15 @@ impl Device {
                 }
                 Ok(Some(link))
             }
-            Err(err) => {
+            Ok(Err(err)) | Err(err) => {
                 let mut st = self.status.write().unwrap();
                 let sanitized = sanitize_error(&err, p);
                 if sanitized.contains("key expired") {
                     st.key_expired = true;
                 }
-                st.last_error = Some(sanitized);
+                if sanitized != "Tailscale network changed" {
+                    st.last_error = Some(sanitized);
+                }
                 Err(err)
             }
         }
@@ -674,8 +764,8 @@ impl Device {
         {
             let mut st = self.status.write().unwrap();
             st.session = None;
-            st.connecting = true;
         }
+        let mut connecting = ConnectingGuard::start(&self.status);
         let stop = self.network.lock().unwrap().child_token();
         let result = stop
             .run_until_cancelled(self.connect(&mut state, p, hops, fp, tls, limit, stop.clone()))
@@ -690,6 +780,7 @@ impl Device {
                 st.key_expired = false;
                 st.last_error = None;
                 st.session = Some(session.clone());
+                connecting.disarm();
                 Ok(session)
             }
             Ok(Err(err)) | Err(err) => {
@@ -702,9 +793,47 @@ impl Device {
                 if sanitized != "Tailscale network changed" {
                     st.last_error = Some(sanitized);
                 }
+                connecting.disarm();
                 Err(err)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_session_from_registration(
+        p: &TailscaleOutbound,
+        http: control::Http2,
+        request: serde_json::Value,
+        node: Key,
+        disco: Key,
+        hops: Vec<Proxy>,
+        hops_fp: Vec<u64>,
+        tls: &ClientTls,
+        stop: CancellationToken,
+    ) -> io::Result<Arc<Session>> {
+        let mut map = Map::start((http, request)).await?;
+        let mut network = Network::new(p);
+        loop {
+            let first = map.next().await?;
+            if first["KeepAlive"] == true {
+                continue;
+            }
+            network.update(&first, control::public(node))?;
+            break;
+        }
+        Ok(Arc::new(Session::start(
+            stop,
+            network,
+            map,
+            node,
+            disco,
+            hops,
+            hops_fp,
+            tls.clone(),
+            p.control_url
+                .as_deref()
+                .is_some_and(|s| s.starts_with("http://")),
+        )?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -730,30 +859,18 @@ impl Device {
             return Err(required());
         };
         self.authorized(state, identity, path)?;
-        let mut map = Map::start((http, request)).await?;
-        let node = identity[1];
-        let mut network = Network::new(p);
-        loop {
-            let first = map.next().await?;
-            if first["KeepAlive"] == true {
-                continue;
-            }
-            network.update(&first, control::public(node))?;
-            break;
-        }
-        Ok(Arc::new(Session::start(
-            stop,
-            network,
-            map,
-            node,
+        Self::start_session_from_registration(
+            p,
+            http,
+            request,
+            identity[1],
             disco,
             hops,
             hops_fp,
-            tls.clone(),
-            p.control_url
-                .as_deref()
-                .is_some_and(|s| s.starts_with("http://")),
-        )?))
+            tls,
+            stop,
+        )
+        .await
     }
 }
 
@@ -1622,5 +1739,23 @@ mod tests {
         assert!(cleaned_cjk.len() <= 200);
         assert_eq!(cleaned_cjk.len(), 198);
         assert!(cleaned_cjk.ends_with("前置代理不可用") || !cleaned_cjk.is_empty());
+    }
+
+    #[test]
+    fn connecting_guard_clears_connecting_flag_on_cancel_drop() {
+        let status = RwLock::new(StatusState::default());
+        {
+            let _guard = ConnectingGuard::start(&status);
+            assert!(status.read().unwrap().connecting);
+        }
+        assert!(!status.read().unwrap().connecting);
+
+        {
+            let mut guard = ConnectingGuard::start(&status);
+            assert!(status.read().unwrap().connecting);
+            status.write().unwrap().connecting = false;
+            guard.disarm();
+        }
+        assert!(!status.read().unwrap().connecting);
     }
 }

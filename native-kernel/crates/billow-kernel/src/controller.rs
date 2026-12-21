@@ -2777,6 +2777,7 @@ async fn tailscale_login(state: &Arc<ControlState>, name: &str, check: bool) -> 
     let login = outbound::with_dialer(proxy.dialer.clone(), login);
     let login = outbound::with_direct_hosts(runtime.hosts.clone(), login);
     let login = outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), login);
+    let login = outbound::with_tcp_keepalive(runtime.config.tcp_keepalive, login);
     let login = runtime.groups.egress.scope(login);
     let login = async {
         match &runtime.dns {
@@ -2869,6 +2870,7 @@ async fn tailscale_ping(state: &Arc<ControlState>, name: &str, body: &[u8]) -> R
     let ping = outbound::with_dialer(proxy.dialer.clone(), ping);
     let ping = outbound::with_direct_hosts(runtime.hosts.clone(), ping);
     let ping = outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), ping);
+    let ping = outbound::with_tcp_keepalive(runtime.config.tcp_keepalive, ping);
     let ping = runtime.groups.egress.scope(ping);
     let ping = async {
         match &runtime.dns {
