@@ -561,6 +561,27 @@
   align-items: center;
   gap: 4px;
 }
+/* Narrow two-column desktop (~1024–1200): keep 系统代理 / TUN 模式 readable instead of ellipsized (R10). */
+@media (min-width: 1024px) and (max-width: 1199px) {
+  .shell:not(.compact) .home-takeover-cell {
+    padding: 10px 11px;
+  }
+  .shell:not(.compact) .home-takeover-head {
+    gap: 6px;
+  }
+  .shell:not(.compact) .home-takeover-actions {
+    gap: 2px;
+  }
+  .shell:not(.compact) .home-takeover-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    white-space: normal;
+  }
+  .shell:not(.compact) .home-takeover-sub {
+    padding-left: 32px;
+  }
+}
 
 /* ───────────── 2. Unified Node & Live Telemetry Card ───────────── */
 .home-telemetry {
@@ -1321,6 +1342,10 @@
   color: var(--text-3);
   font-size: var(--type-caption);
   font-variant-numeric: tabular-nums;
+}
+/* "· 剩 114 GB" wraps as one unit, never leaving the unit alone on a line (R10). */
+.home-usage-text > .mono > span {
+  white-space: nowrap;
 }
 .home-profile-failure {
   display: flex;

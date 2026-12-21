@@ -274,7 +274,8 @@ export function tailscaleStage(input: TailscaleStageInput): TailscaleStage {
     const hasAuthKey = Boolean(node.meta?.hasAuthKey)
     return {
       stage: 'idle',
-      tone: 'accent',
+      // Same neutral tone as the node list and the self-phase pill (one color per state).
+      tone: 'neutral',
       label: hasAuthKey ? tr('已配置密钥 · 待连接') : tr('待连接'),
       primary: { id: 'connect-tailnet', label: tr('连接 Tailnet') },
       reason: hasAuthKey

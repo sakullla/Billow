@@ -2698,7 +2698,7 @@ export const UI_EN: Record<string, string> = {
   '已删除覆写': 'Override deleted',
   '已确认远程脚本': 'Remote script approved',
   '远程覆写已更新': 'Remote override updated',
-  '已保存分流规则': 'Visual rules saved',
+  '已保存分流规则': 'Routing rules saved',
   '已添加分流规则': 'Visual rule added',
   '已回滚到选定快照': 'Rolled back to selected snapshot',
   '后台服务已安装并启动': 'Background service installed and started',
@@ -2734,7 +2734,7 @@ export const UI_EN: Record<string, string> = {
   '收起': 'Collapse',
   '覆写库关联': 'Linked overrides',
   '配置快照': 'Snapshots',
-  '分流规则': 'Visual rules',
+  '分流规则': 'Routing rules',
   '快照': 'Snapshots',
   '有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。':
     '{0} visual routing rules reference proxy groups missing from the current profile and were safely skipped.',

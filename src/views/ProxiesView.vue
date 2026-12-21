@@ -2763,6 +2763,8 @@ onBeforeUnmount(() => {
   min-width: 0;
   color: var(--text-2);
   font-size: var(--type-footnote);
+  /* Narrow screens: balanced lines instead of a one-word orphan (R11). */
+  text-wrap: balance;
 }
 .page.proxies .proxies-connect-bar .btn {
   flex: none;

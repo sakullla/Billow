@@ -50,6 +50,16 @@
 .settings-nav-bar::-webkit-scrollbar {
   display: none;
 }
+/* Categories wrap instead of clipping off the edge (narrow windows, longer languages; R10). */
+.settings-nav-bar {
+  flex-wrap: wrap;
+}
+@media (max-width: 1440px) {
+  .settings-tab {
+    gap: 5px;
+    padding: 0 9px;
+  }
+}
 .settings-tab {
   position: relative;
   display: inline-flex;

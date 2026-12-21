@@ -6,6 +6,14 @@
 //   npm run ui:shots -- --only ios-light,macos-dark,windows-light --screens home,connections,exit-ip
 //   npm run ui:shots -- --url http://localhost:1420   # reuse a running `npm run dev`
 //
+// Boundary walks (R10/R11) add options on top of the variants and screens:
+//   --demo empty|many|long   # demo data shape, comma-separated (`?demo=`)
+//   --lang en                # switch the UI language before shooting
+//   --viewport 1024x700      # override the variant viewport
+//   --offline                # keep the kernel stopped instead of connecting first
+//   --bottom                 # scroll the page to the bottom before each shot
+// Each run also prints pages or open dialogs that scroll horizontally.
+//
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
 // Set BILLOW_SHOTS_CHROME to an executable, otherwise the newest Playwright
@@ -42,6 +50,7 @@ const SCREENS = [
   'network-check',
   'traffic-stats',
   'exit-ip',
+  'tailscale',
 ]
 
 function isDesktopForm(form) {
@@ -49,7 +58,7 @@ function isDesktopForm(form) {
 }
 
 function parseArgs(argv) {
-  const args = { run: null, url: null, only: null, screens: null, port: 0 }
+  const args = { run: null, url: null, only: null, screens: null, port: 0, demo: null, lang: null, viewport: null, offline: false, bottom: false }
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index]
     const value = argv[index + 1]
@@ -58,8 +67,18 @@ function parseArgs(argv) {
     else if (key === '--only') args.only = value.split(',').map((item) => item.trim()).filter(Boolean)
     else if (key === '--screens') args.screens = value.split(',').map((item) => item.trim()).filter(Boolean)
     else if (key === '--port') args.port = Number(value)
+    else if (key === '--demo') args.demo = value
+    else if (key === '--lang') args.lang = value
+    else if (key === '--viewport') {
+      const [width, height] = String(value).split('x').map(Number)
+      if (!width || !height) throw new Error(`--viewport expects WIDTHxHEIGHT, got ${value}`)
+      args.viewport = { width, height }
+    } else if (key === '--offline' || key === '--bottom') {
+      args[key.slice(2)] = true
+      continue
+    }
     else if (key === '--help' || key === '-h') {
-      console.log('Usage: node tool/ui-shots.mjs [--run name] [--url http://host:port] [--only v1,v2] [--screens s1,s2]')
+      console.log('Usage: node tool/ui-shots.mjs [--run name] [--url http://host:port] [--only v1,v2] [--screens s1,s2] [--demo empty,many,long] [--lang en] [--viewport 1024x700] [--offline] [--bottom]')
       console.log(`Variants: ${Object.keys(VARIANTS).join(', ')}`)
       console.log(`Screens: ${SCREENS.join(', ')}`)
       process.exit(0)
@@ -138,19 +157,26 @@ async function startVite(port) {
   return { url: `http://127.0.0.1:${actualPort}`, close: () => server.close() }
 }
 
-function pageUrl(base, form) {
+function pageUrl(base, form, demo) {
   const url = new URL(base)
   url.searchParams.set('platform', form)
-  if (form === 'android') url.searchParams.set('demo', 'android')
-  if (form === 'ios') url.searchParams.set('demo', 'ios')
+  const flags = demo ? demo.split(',').map((item) => item.trim()).filter(Boolean) : []
+  if (form === 'android') flags.unshift('android')
+  if (form === 'ios') flags.unshift('ios')
+  if (flags.length) url.searchParams.set('demo', flags.join(','))
   if (form === 'macos') url.searchParams.set('chrome', 'macos')
   if (form === 'windows') url.searchParams.set('chrome', 'windows')
   return url.toString()
 }
 
-function contextOptions(variant) {
+function contextOptions(variant, args = {}) {
+  const options = variantContextOptions(variant, args.lang)
+  return args.viewport ? { ...options, viewport: args.viewport } : options
+}
+
+function variantContextOptions(variant, lang) {
   const dark = variant.theme === 'dark'
-  const base = { colorScheme: dark ? 'dark' : 'light', reducedMotion: 'reduce', locale: 'zh-CN' }
+  const base = { colorScheme: dark ? 'dark' : 'light', reducedMotion: 'reduce', locale: lang === 'en' ? 'en-US' : 'zh-CN' }
   if (isDesktopForm(variant.form)) {
     const mac = variant.form === 'macos'
     return {
@@ -230,6 +256,37 @@ async function scrollTop(page) {
   })
 }
 
+async function scrollBottom(page) {
+  await page.evaluate(() => {
+    const main = document.querySelector('.main')
+    if (main) main.scrollTop = main.scrollHeight
+    for (const pane of document.querySelectorAll('.settings-detail, .settings-pane, .page-scroll')) {
+      pane.scrollTop = pane.scrollHeight
+    }
+  })
+}
+
+/** Pages and open dialogs that scroll sideways (R10/R11), as short descriptions. */
+async function horizontalOverflow(page) {
+  return page.evaluate(() => {
+    const found = []
+    const targets = [
+      ['main', document.querySelector('.main')],
+      ['document', document.scrollingElement],
+      ...[...document.querySelectorAll('.modal, .sheet, [role="dialog"]')].map((node) => ['dialog', node]),
+    ]
+    for (const [label, node] of targets) {
+      if (!node) continue
+      const style = getComputedStyle(node)
+      if (style.overflowX === 'hidden' || style.overflowX === 'clip') continue
+      if (node.scrollWidth - node.clientWidth > 1) {
+        found.push(`${label}${node.className ? `.${String(node.className).split(' ').join('.')}` : ''} ${node.scrollWidth}>${node.clientWidth}`)
+      }
+    }
+    return found
+  })
+}
+
 async function goToolPage(page, variant, target) {
   await withStore(
     page,
@@ -273,10 +330,11 @@ const SCREEN_ACTIONS = {
     await withStore(page, (store) => store.openExitIpSheet())
     await settle(page, 900)
   },
+  tailscale: (page) => withStore(page, (store) => store.openSettings('tailscale')),
 }
 
-async function shootVariant(browser, baseUrl, name, variant, screens, outDir) {
-  const context = await browser.newContext(contextOptions(variant))
+async function shootVariant(browser, baseUrl, name, variant, screens, outDir, args = {}) {
+  const context = await browser.newContext(contextOptions(variant, args))
   const page = await context.newPage()
   const localOrigin = new URL(baseUrl).origin
   await page.route(/^https?:\/\//i, (route) => {
@@ -286,27 +344,35 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir) {
   })
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
-  await page.goto(pageUrl(baseUrl, variant.form), { waitUntil: 'domcontentloaded' })
+  await page.goto(pageUrl(baseUrl, variant.form, args.demo), { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('.shell .main', { timeout: 20000 })
   await settle(page, 600)
-  await withStore(page, async (store, theme) => {
+  await withStore(page, async (store, { theme, lang, offline }) => {
     await store.setTheme?.(theme)
-    if (!store.snapshot.value.connected) await store.connect()
-  }, variant.theme)
+    if (lang) await store.setLanguage?.(lang)
+    if (!offline && !store.snapshot.value.connected) await store.connect()
+  }, { theme: variant.theme, lang: args.lang, offline: Boolean(args.offline) })
   await settle(page, 1800)
   const written = []
+  const overflow = []
   for (const screen of screens) {
     await resetOverlays(page)
     await applyForm(page, variant)
     await SCREEN_ACTIONS[screen](page, variant)
     await scrollTop(page)
     await settle(page)
+    if (args.bottom) {
+      await scrollBottom(page)
+      await settle(page, 250)
+    }
     const file = join(outDir, `${name}-${screen}.png`)
     await page.screenshot({ path: file })
     written.push(file)
+    for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)
   }
   await context.close()
   if (errors.length) console.warn(`[${name}] page errors:\n  ${errors.join('\n  ')}`)
+  if (overflow.length) console.warn(`[${name}] horizontal overflow:\n  ${overflow.join('\n  ')}`)
   return written
 }
 
@@ -331,7 +397,7 @@ async function main() {
   let count = 0
   try {
     for (const name of variants) {
-      const files = await shootVariant(browser, baseUrl, name, VARIANTS[name], screens, outDir)
+      const files = await shootVariant(browser, baseUrl, name, VARIANTS[name], screens, outDir, args)
       count += files.length
       console.log(`${name}: ${files.length} screenshots`)
     }

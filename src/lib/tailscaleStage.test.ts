@@ -104,6 +104,8 @@ describe('tailscaleStage (ADR-1)', () => {
     expect(stage({ phase: 'authorized' })).toMatchObject({ label: '已授权待连接', primary: { label: '连接 Tailnet' } })
     expect(stage({ phase: 'idle' })).toMatchObject({ label: '已配置密钥 · 待连接', primary: { label: '连接 Tailnet' } })
     expect(stage({ phase: 'idle', node: entry({}, false) }).label).toBe('待连接')
+    // One tone per state across the app: idle is neutral like the node list badge and the phase pill.
+    expect(stage({ phase: 'idle' }).tone).toBe('neutral')
     expect(stage({ phase: 'unregistered' })).toMatchObject({ stage: 'unauthorized', label: '未授权', primary: { label: '登录或检查授权' } })
     // An unread status is unknown, not unauthorized: neutral badge, refresh as the next step.
     expect(stage({ phase: null })).toMatchObject({ stage: 'checking', label: '待检查', tone: 'neutral', primary: { id: 'refresh' } })

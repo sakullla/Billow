@@ -1111,6 +1111,48 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     }
   })
 
+  it('omits the empty current node (no "—" placeholder) on desktop Home while disconnected (R2)', async () => {
+    const { wrapper, store } = await mountHome()
+    const base = store.snapshot.value.node_catalog.find((group) => group.kind === 'manual' && !group.hidden)!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      connected: false,
+      node_catalog: [
+        { ...base, name: '节点选择', now: '香港 01' },
+        {
+          ...base,
+          name: '自动选择',
+          kind: 'auto',
+          group_type: 'url-test',
+          pinnable: true,
+          now: '',
+        },
+        {
+          ...base,
+          name: '故障转移',
+          kind: 'auto',
+          group_type: 'fallback',
+          pinnable: true,
+          now: '',
+        },
+      ],
+    }
+    await flushPromises()
+
+    const card = wrapper.find('[data-testid="groups-card"]')
+    const manualRow = card.find('[data-group="节点选择"]')
+    expect(manualRow.find('.group-row-name').text()).toBe('节点选择')
+    expect(manualRow.find('[data-testid="home-group-now"]').text()).toContain('香港 01')
+
+    for (const emptyName of ['自动选择', '故障转移']) {
+      const row = card.find(`[data-group="${emptyName}"]`)
+      expect(row.find('.group-row-name').text()).toBe(emptyName)
+      expect(row.find('.group-row-now').exists()).toBe(false)
+      expect(row.find('[data-testid="home-group-now"]').exists()).toBe(false)
+      expect(row.text()).not.toContain('—')
+    }
+  })
+
   it('removes home-mobile-soft.css and mobileSoft branches while enforcing unified flagship home.css and >=44px compact touch-target invariants', async () => {
     const { existsSync, readFileSync } = await import('node:fs')
     expect(existsSync(`${process.cwd()}/src/styles/views/home-mobile-soft.css`)).toBe(false)
@@ -1268,5 +1310,68 @@ describe('HomeView restrained Tailscale linkage (R7)', () => {
     }
     await settle(100)
     expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).toBe('规则冲突')
+  })
+
+  it('follows the shared stage model: never 已配置 while the kernel is stopped, 已接入 once Mihomo runs (ADR-1)', async () => {
+    const { wrapper, store } = await mountHome()
+    const importNode = store.importCustomNodes(
+      'name: Office\ntype: tailscale\nhostname: billow\nauth-key: tskey-auth-demo\nudp: true',
+    )
+    await settle(600)
+    await importNode
+    const baseGroup = store.snapshot.value.node_catalog[0]!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      running_engine: null,
+      kernel_running: false,
+      node_catalog: [
+        {
+          ...baseGroup,
+          nodes: [
+            ...baseGroup.nodes,
+            { name: 'Office · 自建', node_type: 'tailscale', tags: [], selected: false, delay_ms: null, failed: false },
+          ],
+        },
+      ],
+    }
+    await settle(100)
+
+    const badge = wrapper.get('[data-testid="home-tailscale-badge"]')
+    expect(badge.text()).toBe('内核未运行')
+    expect(badge.text()).not.toBe('已配置')
+    expect(badge.classes()).not.toContain('ok')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toBe('Office · 启动内核')
+
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: true }
+    await settle(100)
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).toBe('已接入')
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').classes()).toContain('ok')
+    expect(wrapper.text()).not.toContain('已配置')
+  })
+
+  it('names the missing auth key for a Mihomo node saved with browser auth instead of claiming it is configured', async () => {
+    const { wrapper, store } = await mountHome()
+    const importNode = store.importCustomNodes('name: Lab\ntype: tailscale\nhostname: lab\nudp: true')
+    await settle(600)
+    await importNode
+    const baseGroup = store.snapshot.value.node_catalog[0]!
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      running_engine: null,
+      kernel_running: true,
+      node_catalog: [
+        {
+          ...baseGroup,
+          nodes: [
+            ...baseGroup.nodes,
+            { name: 'Lab', node_type: 'tailscale', tags: [], selected: false, delay_ms: null, failed: false },
+          ],
+        },
+      ],
+    }
+    await settle(100)
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).toBe('待填写密钥')
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').classes()).toContain('warn')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toBe('Lab · 填写入网密钥')
   })
 })

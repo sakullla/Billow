@@ -85,6 +85,8 @@ const ordered = computed(() => snap.value.profiles)
 const profileQuery = ref('')
 const profileNeedle = computed(() => profileQuery.value.trim().toLowerCase())
 const profileQueryTokens = computed(() => splitQueryTokens(profileQuery.value))
+/** No profiles and no custom nodes: the empty state is the page's one call to action. */
+const profilesEmpty = computed(() => !snap.value.profiles.length && !store.hasCustomNodes.value)
 const filteredProfiles = computed(() => {
   if (!profileQueryTokens.value.length) return ordered.value
   return ordered.value.filter((profile) => {
@@ -2102,10 +2104,11 @@ const showRefreshBanner = computed(() => {
             @change="onQrFileChange"
           />
         </div>
+        <!-- With no profiles the empty state carries the one solid 添加配置; the header add steps back (R1). -->
         <button
           type="button"
-          class="btn primary sm"
-          :class="{ 'profiles-icon-action': compact }"
+          class="btn sm"
+          :class="[profilesEmpty ? 'tonal' : 'primary', { 'profiles-icon-action': compact }]"
           data-testid="add-profile"
           :title="compact ? tr('添加') : undefined"
           :aria-label="compact ? tr('添加') : undefined"
@@ -2336,7 +2339,7 @@ const showRefreshBanner = computed(() => {
     </div>
 
     <EmptyState
-      v-if="!snap.profiles.length && !store.hasCustomNodes.value"
+      v-if="profilesEmpty"
       variant="no-data"
       icon="layers"
       :title="tr('还没有配置')"

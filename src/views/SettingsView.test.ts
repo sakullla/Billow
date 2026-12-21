@@ -1893,4 +1893,51 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
   })
+
+  it('shows a failed settings save next to the pane and clears it after the next successful save (R9)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('network')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
+
+      const original = backend.saveSettings.bind(backend)
+      backend.saveSettings = async () => {
+        throw new Error('端口 7890 已被占用')
+      }
+      const failed = store.saveSettings({ allow_lan: true })
+      expect(store.busy.settings).toBe(true)
+      await failed
+      await flushPromises()
+      expect(store.busy.settings).toBeFalsy()
+      const error = wrapper.get('[data-testid="settings-save-error"]')
+      expect(error.attributes('role')).toBe('alert')
+      expect(error.text()).toContain('端口 7890 已被占用')
+
+      backend.saveSettings = original
+      await store.saveSettings({ allow_lan: false })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
+
+      backend.saveSettings = async () => {
+        throw new Error('写入失败')
+      }
+      await store.saveSettings({ allow_lan: true })
+      await flushPromises()
+      await wrapper.get('[data-testid="settings-save-error-dismiss"]').trigger('click')
+      expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
+  it('wraps the desktop category bar instead of clipping categories at 1024px or in English (R10)', () => {
+    const css = readFileSync(join(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
+    expect(css).toMatch(/\.settings-nav-bar\s*\{\s*flex-wrap:\s*wrap;\s*\}/)
+  })
 })

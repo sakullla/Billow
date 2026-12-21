@@ -870,6 +870,13 @@ function onDragLeave(event: DragEvent) {
 .add-profile :deep(.segmented.scrollable.block .segment) {
   width: auto;
 }
+/* Phone sheets: tighter segments keep all four kinds visible in longer languages (R10). */
+@media (max-width: 480px) {
+  .add-profile :deep(.segmented.scrollable.block .segment) {
+    padding: 0 8px;
+    gap: 4px;
+  }
+}
 
 .add-profile.drop-over {
   box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px var(--accent-soft);

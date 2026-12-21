@@ -30,6 +30,14 @@ import {
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { requestProfileEdit, useProfileRecovery } from '../lib/profileRecovery'
 import { useServerMode } from '../lib/webSession'
+import {
+  listTailscaleNodes,
+  pickTailscaleNode,
+  tailscaleEngineOf,
+  tailscaleStage,
+  tailscaleSummaryOf,
+  type TailscaleTone,
+} from '../lib/tailscaleStage'
 import { useStore } from '../lib/store'
 import { t, tr } from '../lib/i18n'
 import type { Mode, NodeGroup, ProfileItem, TrafficHistoryView } from '../lib/types'
@@ -145,120 +153,89 @@ const hasSyncConflict = computed(
 )
 const syncConflictDevice = computed(() => store.syncStatus.value.conflict?.remote_device?.trim() || '')
 
+/** Badge class for a shared Tailscale tone (same mapping as the rest of the app's `.tag`). */
+function tailscaleTagTone(tone: TailscaleTone): 'accent' | 'ok' | 'warn' | 'danger' | '' {
+  if (tone === 'good') return 'ok'
+  if (tone === 'warn') return 'warn'
+  if (tone === 'poor') return 'danger'
+  if (tone === 'accent') return 'accent'
+  return ''
+}
+
 /**
  * Restrained Home Tailscale entry (R7): rendered only when an enabled Tailscale
- * built-in node exists or official coexistence rules are active; zero polling.
+ * node exists or official coexistence rules are saved; zero polling. The badge
+ * comes from the shared stage model (ADR-1), so it never says "configured"
+ * while the kernel is stopped or the node is not in the running config.
  */
 const tailscaleEntry = computed<{
   badge: string
-  tone: 'accent' | 'good' | 'warn' | 'poor' | ''
+  tone: 'accent' | 'ok' | 'warn' | 'danger' | ''
   summary: string
 } | null>(() => {
   const s = snap.value
-  const coexistEditable = serverMode.value || (!store.isAndroid.value && !store.isIos.value && !s.packet_tunnel)
-  const bypass = coexistEditable ? (s.settings.system_proxy.tailscale_bypass || '').trim() : ''
+  const summary = tailscaleSummaryOf(store, serverMode.value)
+  const enabledNodes = listTailscaleNodes(s).filter((item) => item.enabled)
+  if (!enabledNodes.length && !summary.bypass) return null
 
-  const enabledNodes: { name: string; runtimeName: string }[] = []
-  const seen = new Set<string>()
-  const catalogNames = new Set<string>()
-  for (const group of store.nodeCatalog.value) {
-    for (const node of group.nodes) {
-      if (node.node_type.toLowerCase() === 'tailscale') catalogNames.add(node.name)
-    }
-  }
-  for (const node of s.custom_nodes.nodes) {
-    if (node.enabled && node.protocol.toLowerCase() === 'tailscale' && !seen.has(node.name)) {
-      const suffixed = `${node.name} · 自建`
-      const runtimeName = catalogNames.has(node.name)
-        ? node.name
-        : catalogNames.has(suffixed)
-          ? suffixed
-          : node.name
-      seen.add(node.name)
-      seen.add(suffixed)
-      enabledNodes.push({ name: node.name, runtimeName })
-    }
-  }
-  for (const name of catalogNames) {
-    if (!seen.has(name)) {
-      seen.add(name)
-      enabledNodes.push({ name, runtimeName: name })
-    }
-  }
-
-  if (!enabledNodes.length && !bypass) return null
-
-  const isRust = (s.running_engine ?? store.displayedKernel.value.id) === 'rust'
-  if (enabledNodes.length && s.kernel_running && isRust) {
-    const cached = enabledNodes
-      .map((item) => ({
-        name: item.name,
-        status: store.tailscaleStatuses.value[item.runtimeName] ?? store.tailscaleStatuses.value[item.name],
-      }))
-      .filter((item): item is { name: string; status: NonNullable<typeof item.status> } => Boolean(item.status))
-    const online = cached.find((item) => item.status.phase === 'online')
-    if (online) {
-      const ip = online.status.self_node.ips[0] ?? ''
-      const onlinePeers = online.status.peers.filter((peer) => peer.online).length
-      const summary = [
-        online.name,
-        ip,
-        online.status.peers.length ? tr('{0}/{1} 台设备在线', { 0: onlinePeers, 1: online.status.peers.length }) : '',
-      ]
-        .filter(Boolean)
-        .join(' · ')
-      return { badge: tr('已在线'), tone: 'good', summary }
-    }
-    const pending = cached.find((item) => item.status.phase === 'pending_auth' || item.status.phase === 'unregistered')
-    if (pending) {
-      return {
-        badge: pending.status.phase === 'pending_auth' ? tr('待授权') : tr('未授权'),
-        tone: 'warn',
-        summary: tr('{0} · 点击完成设备授权', { 0: pending.name }),
-      }
-    }
-    const errored = cached.find((item) => item.status.phase === 'key_expired' || item.status.phase === 'error')
-    if (errored) {
-      return {
-        badge: errored.status.phase === 'key_expired' ? tr('密钥过期') : tr('状态异常'),
-        tone: 'poor',
-        summary: tr('{0} · 点击查看状态或重置身份', { 0: errored.name }),
-      }
-    }
-  }
-
-  if (enabledNodes.length) {
-    if (Boolean(bypass) && Boolean(s.tailscale_routing_state?.conflict_with_bypass)) {
-      return {
-        badge: tr('规则冲突'),
-        tone: 'warn',
-        summary: tr('{0} · 与官方共存规则重叠，点击处理', { 0: enabledNodes[0]!.name }),
-      }
-    }
-    const primary = enabledNodes[0]!.name
-    const extra = enabledNodes.length > 1 ? ` +${enabledNodes.length - 1}` : ''
-    if (s.tailscale_routing_state?.status === 'active') {
-      return {
-        badge: s.kernel_running ? tr('已启用') : tr('已配置'),
-        tone: s.kernel_running ? 'accent' : '',
-        summary: tr('{0} · 托管分流与 MagicDNS 已启用', { 0: `${primary}${extra}` }),
-      }
-    }
+  const tone = tailscaleTagTone(summary.tone)
+  if (summary.kind === 'coexist' || !enabledNodes.length) {
     return {
-      badge: s.kernel_running ? tr('内置节点') : tr('已配置'),
-      tone: s.kernel_running ? 'accent' : '',
-      summary: tr('{0} · 点击管理授权与拓扑', { 0: `${primary}${extra}` }),
+      badge: tr('共存中'),
+      tone: 'ok',
+      summary:
+        summary.bypass === 'network'
+          ? tr('官方客户端共存 · 整个 Tailnet 网段')
+          : tr('官方客户端共存 · {0}', { 0: summary.bypass }),
     }
   }
 
-  return {
-    badge: tr('共存中'),
-    tone: 'good',
-    summary:
-      bypass === 'network'
-        ? tr('官方客户端共存 · 整个 Tailnet 网段')
-        : tr('官方客户端共存 · {0}', { 0: bypass }),
+  const routing = s.settings.tailscale_routing
+  // Same node the badge describes (shared pick), so badge and summary never disagree.
+  const node = pickTailscaleNode(listTailscaleNodes(s), [routing?.node_name ?? '']) ?? enabledNodes[0]!
+  const extra = enabledNodes.length > 1 ? ` +${enabledNodes.length - 1}` : ''
+  const label = `${node.name}${extra}`
+
+  if (summary.kind === 'conflict') {
+    return { badge: summary.label, tone, summary: tr('{0} · 与官方共存规则重叠，点击处理', { 0: label }) }
   }
+  if (summary.kind === 'online') {
+    const status = store.tailscaleStatuses.value[node.runtimeName] ?? store.tailscaleStatuses.value[node.name]
+    const ip = status?.self_node.ips[0] ?? ''
+    const peers = status?.peers ?? []
+    const onlinePeers = peers.filter((peer) => peer.online).length
+    const text = [
+      label,
+      ip,
+      peers.length ? tr('{0}/{1} 台设备在线', { 0: onlinePeers, 1: peers.length }) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    return { badge: summary.label, tone, summary: text }
+  }
+  if (summary.kind === 'pending-auth' || summary.kind === 'unauthorized') {
+    return { badge: summary.label, tone, summary: tr('{0} · 点击完成设备授权', { 0: label }) }
+  }
+  if (summary.kind === 'key-expired' || summary.kind === 'error') {
+    return { badge: summary.label, tone, summary: tr('{0} · 点击查看状态或重置身份', { 0: label }) }
+  }
+  if (summary.kind === 'mihomo-ready' && s.tailscale_routing_state?.status === 'active') {
+    return { badge: summary.label, tone, summary: tr('{0} · 托管分流与 MagicDNS 已启用', { 0: label }) }
+  }
+  // Every other stage names its single next step (start kernel, overlay, add a key…).
+  const stage = tailscaleStage({
+    engine: tailscaleEngineOf(store),
+    kernelRunning: s.kernel_running,
+    controllerReady: s.packet_controller_ready,
+    node,
+    hasActiveProfile: Boolean(s.active_id || s.custom_profile_active),
+    phase: node.runtimeName ? store.tailscaleStatuses.value[node.runtimeName]?.phase ?? null : null,
+    routingEnabled: Boolean(routing?.enabled),
+  })
+  if (!stage.primary || stage.stage === 'checking') {
+    return { badge: summary.label, tone, summary: tr('{0} · 点击管理授权与拓扑', { 0: label }) }
+  }
+  return { badge: summary.label, tone, summary: `${label} · ${stage.primary.label}` }
 })
 
 /**
@@ -1298,7 +1275,7 @@ onBeforeUnmount(() => {
                     data-testid="home-group-fixed"
                   >{{ tr('已固定') }}</span>
                 </span>
-                <span v-if="!compact || compactGroupHopsOf(group).length" class="group-row-now">
+                <span v-if="(compact ? compactGroupHopsOf(group) : hopsOf(group)).length" class="group-row-now">
                   <ChainPath :hops="compact ? compactGroupHopsOf(group) : hopsOf(group)" :groups="groupNames" fold data-testid="home-group-now" />
                 </span>
               </span>

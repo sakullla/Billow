@@ -537,6 +537,11 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         </EmptyState>
       </div>
       <div v-else ref="content">
+        <p v-if="store.settingsSaveError.value" class="field-error settings-save-error" role="alert" data-testid="settings-save-error">
+          <Icon name="alert" :size="14" />
+          <span class="grow">{{ store.settingsSaveError.value }}</span>
+          <button type="button" class="link-btn" data-testid="settings-save-error-dismiss" @click="store.settingsSaveError.value = null">{{ tr('关闭') }}</button>
+        </p>
         <PaneStack
           :key="active.id"
           :panes="activePanes"
@@ -623,6 +628,11 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     </nav>
 
     <div ref="content" class="settings-content">
+      <p v-if="store.settingsSaveError.value" class="field-error settings-save-error" role="alert" data-testid="settings-save-error">
+        <Icon name="alert" :size="14" />
+        <span class="grow">{{ store.settingsSaveError.value }}</span>
+        <button type="button" class="link-btn" data-testid="settings-save-error-dismiss" @click="store.settingsSaveError.value = null">{{ tr('关闭') }}</button>
+      </p>
       <template v-if="searching">
         <header class="settings-pane-head">
           <div>
@@ -680,6 +690,13 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
 </template>
 
 <style scoped>
+.settings-save-error {
+  align-items: center;
+  margin: 0 0 var(--space-3);
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--poor-soft);
+}
 .settings-subhead-search {
   justify-self: end;
   min-width: var(--touch-min);

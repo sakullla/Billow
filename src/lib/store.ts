@@ -665,6 +665,8 @@ export function createStore(backend: Backend) {
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
+  /** Why the last settings save did not apply; Settings shows it next to the pane (R9). Cleared by the next successful save. */
+  const settingsSaveError = ref<string | null>(null)
 
   const current = computed(() => snapshot.value.profiles.find((item) => item.current) ?? null)
   const hasProfiles = computed(
@@ -3822,8 +3824,8 @@ export function createStore(backend: Backend) {
      * `quiet` skips the success toast for rows that apply in place and show their
      * own state; `message` replaces it, e.g. for a reset.
      */
-    saveSettings: (patch: Partial<KernelSettings>, options?: { quiet?: boolean; message?: string }) =>
-      act('settings', async () => {
+    async saveSettings(patch: Partial<KernelSettings>, options?: { quiet?: boolean; message?: string }) {
+      const result = await act('settings', async () => {
         const settings = { ...snapshot.value.settings, ...patch }
         if (!('geo_urls' in patch)) return backend.saveSettings(settings)
         const message = tr('GEO 下载地址保存失败，请检查后重试。')
@@ -3834,7 +3836,13 @@ export function createStore(backend: Backend) {
           throw new Error(message)
         }
       },
-        options?.message ?? (options?.quiet ? undefined : tr('内核设置已保存'))),
+        options?.message ?? (options?.quiet ? undefined : tr('内核设置已保存')))
+      settingsSaveError.value = result
+        ? result.input_error || null
+        : lastRunError.value ?? tr('设置没有保存，请重试')
+      return result
+    },
+    settingsSaveError,
     async openUwpTool() {
       const ok = await run('uwp', async () => {
         await backend.openUwpTool()

@@ -757,3 +757,33 @@ describe('ProfilesView R9: grouped card menu, ContextMenu parity, pointer modali
     expect(sheet.querySelector('[data-menu-item="share-qr"]')).not.toBeNull()
   })
 })
+
+describe('empty profiles page (R1)', () => {
+  it('keeps one solid primary: the empty state adds, the header add steps back to tonal', async () => {
+    vi.useFakeTimers()
+    const store = createStore(createDemoBackend({ profiles: false }))
+    const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+    expect(store.snapshot.value.profiles).toHaveLength(0)
+
+    const headerAdd = wrapper.get('[data-testid="add-profile"]')
+    expect(headerAdd.classes()).toContain('tonal')
+    expect(headerAdd.classes()).not.toContain('primary')
+    const primaries = wrapper.findAll('.btn.primary')
+    expect(primaries).toHaveLength(1)
+    expect(primaries[0]!.text()).toContain('添加配置')
+
+    await headerAdd.trigger('click')
+    expect(store.adding.value).toBe(true)
+  })
+
+  it('keeps the header add as the solid primary once profiles exist', async () => {
+    const { wrapper } = await mountProfiles()
+    expect(wrapper.get('[data-testid="add-profile"]').classes()).toContain('primary')
+  })
+})
