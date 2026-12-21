@@ -312,6 +312,134 @@ export interface ProvidersResult {
   error: string | null
 }
 
+export type TailscaleRoutingScope = 'network' | 'custom'
+
+export interface TailscaleRoutingSettings {
+  enabled: boolean
+  node_name: string
+  scope: TailscaleRoutingScope
+  routes: string[]
+  magic_dns: boolean
+  tailnet_domain: string
+}
+
+export function defaultTailscaleRouting(): TailscaleRoutingSettings {
+  return {
+    enabled: false,
+    node_name: '',
+    scope: 'network',
+    routes: [],
+    magic_dns: true,
+    tailnet_domain: '',
+  }
+}
+
+export type TailscaleRoutingStatus =
+  | 'disabled'
+  | 'active'
+  | 'inactive_node_missing'
+  | 'inactive_dns_disabled'
+  | 'inactive_node_incompatible'
+  | 'inactive_magic_dns_incompatible'
+  | 'conflict_with_bypass'
+
+export type TailscaleRoutingMissingReason =
+  | 'no_profile'
+  | 'no_node_selected'
+  | 'node_disabled'
+  | 'overlay_disabled'
+  | 'node_not_found'
+  | 'node_name_incompatible'
+  | 'magic_dns_node_name_incompatible'
+
+export interface TailscaleRoutingState {
+  status: TailscaleRoutingStatus | string
+  runtime_node_name: string | null
+  missing_reason: TailscaleRoutingMissingReason | string | null
+  dns_disabled: boolean
+  conflict_with_bypass: boolean
+  injected_rules: string[]
+  injected_dns_policies: string[]
+}
+
+export function defaultTailscaleRoutingState(): TailscaleRoutingState {
+  return {
+    status: 'disabled',
+    runtime_node_name: null,
+    missing_reason: null,
+    dns_disabled: false,
+    conflict_with_bypass: false,
+    injected_rules: [],
+    injected_dns_policies: [],
+  }
+}
+
+export type TailscalePhase =
+  | 'idle'
+  | 'unregistered'
+  | 'pending_auth'
+  | 'authorized'
+  | 'connecting'
+  | 'online'
+  | 'key_expired'
+  | 'error'
+
+export type TailscalePeerPath = 'lan' | 'p2p' | 'derp' | 'idle'
+
+export interface TailscaleSelfNode {
+  hostname: string
+  dns_name: string | null
+  tailnet: string | null
+  ips: string[]
+  home_derp_id: number | null
+  home_derp_code: string | null
+  home_derp_name: string | null
+  key_expiry: string | null
+  via_dialer_proxy: boolean
+}
+
+export interface TailscaleExitNode {
+  configured: string | null
+  active_peer_name: string | null
+  active_peer_ip: string | null
+  allow_lan_access: boolean
+}
+
+export interface TailscalePeerStatus {
+  name: string
+  dns_name: string
+  ips: string[]
+  online: boolean
+  path: TailscalePeerPath | string
+  active_endpoint: string | null
+  rtt_ms: number | null
+  derp_region: number | null
+  advertised_routes: string[]
+  is_exit_node: boolean
+  is_active_exit: boolean
+}
+
+export interface TailscaleStatus {
+  phase: TailscalePhase | string
+  self_node: TailscaleSelfNode
+  exit_node: TailscaleExitNode
+  peers: TailscalePeerStatus[]
+  last_error: string | null
+}
+
+export interface TailscalePingResult {
+  ok: boolean
+  target: string
+  resolved_ip: string | null
+  path: TailscalePeerPath | string
+  latency_ms: number | null
+  error: string | null
+}
+
+export interface TailscaleLogoutResult {
+  status: string
+}
+
 export interface KernelSettings {
   auto_connect: boolean
   close_connections_on_switch: boolean
@@ -340,6 +468,8 @@ export interface KernelSettings {
   tun: TunSettings
   /** Desktop per-app / per-process split routing rules (R6, ADR-1). */
   desktop_app_split: DesktopAppSplit
+  /** Managed reversible Tailnet routing & MagicDNS injection (R3, ADR-5). */
+  tailscale_routing: TailscaleRoutingSettings
   /** GEO databases; null follows the profile (false = db/MMDB, true = dat). */
   geodata_mode: boolean | null
   geodata_loader: 'standard' | 'memconservative' | null
@@ -1512,6 +1642,7 @@ export interface CustomNodeShare {
   uri: string | null
   reason: string | null
   yaml: string
+  has_secret?: boolean
 }
 
 /** Result of switching the kernel log level at runtime (R8). */
@@ -1661,6 +1792,8 @@ export interface Snapshot {
   override_library: OverrideItemView[]
   visual_rules: VisualRulesState
   visual_rule_warnings: VisualRuleWarning[]
+  /** Managed Tailnet routing / MagicDNS effective status & diagnostics (R3, ADR-5). */
+  tailscale_routing_state: TailscaleRoutingState
   /** The Kill Switch keeps the network closed after the kernel died (R5); absent while false. */
   kill_switch_blocking?: boolean
   /** Structured Linux system proxy environment capability & WM guidance (R6). */
@@ -2312,6 +2445,7 @@ export function emptyKernelSettings(): KernelSettings {
     dns: defaultDns(),
     tun: defaultTun(),
     desktop_app_split: defaultDesktopAppSplit(),
+    tailscale_routing: defaultTailscaleRouting(),
     mixed_port: null,
     allow_lan: null,
     ipv6: null,
@@ -2391,6 +2525,7 @@ export function emptySnapshot(): Snapshot {
     override_library: [],
     visual_rules: emptyVisualRulesState(),
     visual_rule_warnings: [],
+    tailscale_routing_state: defaultTailscaleRoutingState(),
   }
 }
 
@@ -2710,6 +2845,98 @@ function normalizeTun(raw: unknown): TunSettings {
   }
 }
 
+export function normalizeTailscaleRouting(raw: unknown): TailscaleRoutingSettings {
+  const base = defaultTailscaleRouting()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const value = obj(raw)
+  const scopeRaw = str(value.scope).trim().toLowerCase()
+  return {
+    enabled: Boolean(value.enabled),
+    node_name: str(value.node_name).trim(),
+    scope: scopeRaw === 'custom' ? 'custom' : 'network',
+    routes: strings(value.routes).map((item) => item.trim()).filter(Boolean),
+    magic_dns: value.magic_dns !== false,
+    tailnet_domain: str(value.tailnet_domain).trim(),
+  }
+}
+
+export function normalizeTailscaleRoutingState(raw: unknown): TailscaleRoutingState {
+  const base = defaultTailscaleRoutingState()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base
+  const value = obj(raw)
+  return {
+    status: str(value.status, base.status),
+    runtime_node_name: optStr(value.runtime_node_name),
+    missing_reason: optStr(value.missing_reason),
+    dns_disabled: Boolean(value.dns_disabled),
+    conflict_with_bypass: Boolean(value.conflict_with_bypass),
+    injected_rules: strings(value.injected_rules),
+    injected_dns_policies: strings(value.injected_dns_policies),
+  }
+}
+
+export function normalizeTailscaleStatus(raw: unknown): TailscaleStatus {
+  const value = obj(raw)
+  const selfNode = obj(value.self_node)
+  const exitNode = obj(value.exit_node)
+  return {
+    phase: str(value.phase, 'idle'),
+    self_node: {
+      hostname: str(selfNode.hostname),
+      dns_name: optStr(selfNode.dns_name),
+      tailnet: optStr(selfNode.tailnet),
+      ips: strings(selfNode.ips),
+      home_derp_id: num(selfNode.home_derp_id),
+      home_derp_code: optStr(selfNode.home_derp_code),
+      home_derp_name: optStr(selfNode.home_derp_name),
+      key_expiry: optStr(selfNode.key_expiry),
+      via_dialer_proxy: Boolean(selfNode.via_dialer_proxy),
+    },
+    exit_node: {
+      configured: optStr(exitNode.configured),
+      active_peer_name: optStr(exitNode.active_peer_name),
+      active_peer_ip: optStr(exitNode.active_peer_ip),
+      allow_lan_access: Boolean(exitNode.allow_lan_access),
+    },
+    peers: list(value.peers).map((item): TailscalePeerStatus => {
+      const peer = obj(item)
+      return {
+        name: str(peer.name),
+        dns_name: str(peer.dns_name),
+        ips: strings(peer.ips),
+        online: Boolean(peer.online),
+        path: str(peer.path, 'idle'),
+        active_endpoint: optStr(peer.active_endpoint),
+        rtt_ms: num(peer.rtt_ms),
+        derp_region: num(peer.derp_region),
+        advertised_routes: strings(peer.advertised_routes),
+        is_exit_node: Boolean(peer.is_exit_node),
+        is_active_exit: Boolean(peer.is_active_exit),
+      }
+    }),
+    last_error: optStr(value.last_error),
+  }
+}
+
+export function normalizeTailscalePingResult(raw: unknown): TailscalePingResult {
+  const value = obj(raw)
+  return {
+    ok: Boolean(value.ok),
+    target: str(value.target),
+    resolved_ip: optStr(value.resolved_ip),
+    path: str(value.path, 'idle'),
+    latency_ms: num(value.latency_ms),
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeTailscaleLogoutResult(raw: unknown): TailscaleLogoutResult {
+  const value = obj(raw)
+  return {
+    status: str(value.status),
+  }
+}
+
 function normalizeSettings(raw: unknown): KernelSettings {
   const value = obj(raw)
   const geoSource = str(value.geo_source)
@@ -2733,6 +2960,7 @@ function normalizeSettings(raw: unknown): KernelSettings {
     dns: normalizeDns(value.dns),
     tun: normalizeTun(value.tun),
     desktop_app_split: normalizeDesktopAppSplit(value.desktop_app_split),
+    tailscale_routing: normalizeTailscaleRouting(value.tailscale_routing),
     mixed_port: num(value.mixed_port),
     allow_lan: optBool(value.allow_lan),
     ipv6: optBool(value.ipv6),
@@ -2934,6 +3162,7 @@ export function normalizeCustomNodeShare(raw: unknown): CustomNodeShare {
     uri: optStr(value.uri),
     reason: optStr(value.reason),
     yaml: str(value.yaml),
+    has_secret: Boolean(value.has_secret),
   }
 }
 
@@ -3510,6 +3739,7 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     visual_rule_warnings: list(source.visual_rule_warnings)
       .map(normalizeVisualRuleWarning)
       .filter((item): item is VisualRuleWarning => item !== null),
+    tailscale_routing_state: normalizeTailscaleRoutingState(source.tailscale_routing_state),
     // Omitted while false, like the backend payload (R5).
     ...(source.kill_switch_blocking === true && { kill_switch_blocking: true }),
     ...(source.linux_system_proxy ? { linux_system_proxy: normalizeLinuxSystemProxyStatus(source.linux_system_proxy) } : {}),

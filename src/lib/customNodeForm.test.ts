@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest'
 import {
   CUSTOM_NODE_PROTOCOLS,
   defaultCustomNodeForm,
+  isServerlessProtocol,
   normalizeFormProtocol,
   parseCustomNodeYaml,
+  parseTailscaleNodeMeta,
   quoteYamlScalar,
   serializeCustomNodeForm,
   validateCustomNodeForm,
+  validateTailscaleFormFields,
 } from './customNodeForm'
 
 describe('customNodeForm', () => {
-  it('supports all 9 mainstream protocols and normalizes common aliases', () => {
+  it('supports all 10 protocols including tailscale and normalizes common aliases', () => {
     expect(CUSTOM_NODE_PROTOCOLS).toEqual([
       'socks5',
       'http',
@@ -21,12 +24,16 @@ describe('customNodeForm', () => {
       'hysteria2',
       'tuic',
       'anytls',
+      'tailscale',
     ])
     expect(normalizeFormProtocol('hy2')).toBe('hysteria2')
     expect(normalizeFormProtocol('https')).toBe('http')
     expect(normalizeFormProtocol('socks5h')).toBe('socks5')
     expect(normalizeFormProtocol('shadowsocks')).toBe('ss')
+    expect(normalizeFormProtocol('Tailscale')).toBe('tailscale')
     expect(normalizeFormProtocol('wireguard')).toBeNull()
+    expect(isServerlessProtocol('tailscale')).toBe(true)
+    expect(isServerlessProtocol('socks5')).toBe(false)
   })
 
   it('round-trips VLESS Reality + WS/extra nested and top-level YAML keys without data loss', () => {
@@ -267,5 +274,119 @@ describe('customNodeForm', () => {
     const reparsed = parseCustomNodeYaml(out)
     expect(reparsed.form?.name).toBe('- Leading Dash')
     expect(reparsed.form?.reality_short_id).toBe('1e04')
+  })
+
+  it('round-trips tailscale YAML losslessly without server/port and strips dialer-proxy', () => {
+    const yaml = [
+      'name: Office Tailnet',
+      'type: tailscale',
+      'hostname: work-laptop',
+      'auth-key: tskey-auth-demo-123',
+      'control-url: https://headscale.example.com:8443',
+      'state-dir: ts-office',
+      'ephemeral: true',
+      'udp: false',
+      'accept-routes: true',
+      'exit-node: 100.64.0.32',
+      'exit-node-allow-lan-access: true',
+      'dialer-proxy: 节点选择',
+      'custom-ext: keep-me',
+    ].join('\n')
+
+    const parsed = parseCustomNodeYaml(yaml)
+    expect(parsed.form).not.toBeNull()
+    expect(parsed.form?.protocol).toBe('tailscale')
+    expect(parsed.form?.hostname).toBe('work-laptop')
+    expect(parsed.form?.auth_mode).toBe('key')
+    expect(parsed.form?.auth_key).toBe('tskey-auth-demo-123')
+    expect(parsed.form?.control_url).toBe('https://headscale.example.com:8443')
+    expect(parsed.form?.state_dir).toBe('ts-office')
+    expect(parsed.form?.ephemeral).toBe(true)
+    expect(parsed.form?.udp).toBe(false)
+    expect(parsed.form?.accept_routes).toBe(true)
+    expect(parsed.form?.exit_node).toBe('100.64.0.32')
+    expect(parsed.form?.exit_node_allow_lan_access).toBe(true)
+    expect(parsed.extraLines).toEqual(['custom-ext: keep-me'])
+
+    const out = serializeCustomNodeForm(parsed.form!, parsed.extraLines, parsed.extraNested)
+    expect(out).toContain('type: tailscale')
+    expect(out).not.toContain('server:')
+    expect(out).not.toContain('port:')
+    expect(out).not.toContain('dialer-proxy')
+    expect(out).toContain('custom-ext: keep-me')
+
+    const reparsed = parseCustomNodeYaml(out)
+    expect(reparsed.form).toEqual(parsed.form)
+    expect(reparsed.extraLines).toEqual(['custom-ext: keep-me'])
+
+    const meta = parseTailscaleNodeMeta(out)
+    expect(meta).toEqual({
+      hostname: 'work-laptop',
+      controlUrl: 'https://headscale.example.com:8443',
+      controlHost: 'headscale.example.com:8443',
+      hasAuthKey: true,
+      acceptRoutes: true,
+      exitNode: '100.64.0.32',
+      ephemeral: true,
+    })
+
+    // Browser auth mode omits auth-key when serialized even if stale text exists
+    parsed.form!.auth_mode = 'browser'
+    const browserOut = serializeCustomNodeForm(parsed.form!)
+    expect(browserOut).not.toContain('auth-key')
+  })
+
+  it('validates tailscale hostname, HTTPS control-url origin, relative state-dir, and auth-key mode', () => {
+    const form = defaultCustomNodeForm('tailscale')
+    expect(validateCustomNodeForm(form)).toBeNull()
+
+    // Invalid hostnames
+    for (const badHost of ['-leading', 'trailing-', 'has.dot', 'has space', 'a'.repeat(64)]) {
+      form.hostname = badHost
+      expect(validateTailscaleFormFields(form).hostname, badHost).toBeTruthy()
+      expect(validateCustomNodeForm(form), badHost).toBeTruthy()
+    }
+    form.hostname = 'my-node-01'
+    expect(validateTailscaleFormFields(form).hostname).toBeNull()
+
+    // Invalid control URLs (plaintext HTTP non-loopback, credentials, path, query, fragment, port 0)
+    for (const badUrl of [
+      'not-a-url',
+      'http://headscale.example.com',
+      'https://user:pass@headscale.example.com',
+      'https://headscale.example.com/api',
+      'https://headscale.example.com/?a=1',
+      'https://headscale.example.com/#frag',
+      'https://headscale.example.com:0',
+    ]) {
+      form.control_url = badUrl
+      expect(validateTailscaleFormFields(form).control_url, badUrl).toBeTruthy()
+    }
+    // Valid HTTPS origin and loopback HTTP test origins
+    for (const goodUrl of [
+      'https://headscale.example.com',
+      'https://headscale.example.com:8443',
+      'http://127.0.0.1:8080',
+      'http://[::1]:8080',
+    ]) {
+      form.control_url = goodUrl
+      expect(validateTailscaleFormFields(form).control_url, goodUrl).toBeNull()
+    }
+
+    // Invalid state-dir paths
+    for (const badDir of ['/etc/ts', '../escape', 'a/../b', 'a\\b', 'C:ts']) {
+      form.state_dir = badDir
+      expect(validateTailscaleFormFields(form).state_dir, badDir).toBeTruthy()
+    }
+    form.state_dir = 'tailscale/office'
+    expect(validateTailscaleFormFields(form).state_dir).toBeNull()
+
+    // Key mode requires non-empty auth-key
+    form.auth_mode = 'key'
+    form.auth_key = ''
+    expect(validateTailscaleFormFields(form).auth_key).toBeTruthy()
+    expect(validateCustomNodeForm(form)).toBeTruthy()
+    form.auth_key = 'tskey-auth-ok'
+    expect(validateCustomNodeForm(form)).toBeNull()
   })
 })

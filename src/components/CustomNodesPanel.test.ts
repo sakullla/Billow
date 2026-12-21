@@ -2091,4 +2091,153 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(titleWrap.querySelector('.custom-node-endpoint')).toBeNull()
     expect(metaRow.querySelector('.custom-node-endpoint')?.textContent).toContain('node.example.com:443')
   })
+
+  it('T5 (R2, R7): supports zero-YAML Tailscale visual form, inline validation, auth-key mask toggle, dialer hint, card summary, workspace jump & Demo state machine', async () => {
+    const { store } = await setupProfiles()
+
+    // 1. Open manual add modal and switch protocol to Tailscale
+    await click('[data-testid="add-custom-node-manual"]')
+    find<HTMLButtonElement>('[data-testid="custom-node-protocol"]').click()
+    await flushPromises()
+    find<HTMLElement>('[role="option"][data-option-value="tailscale"]').click()
+    await flushPromises()
+
+    // Server & port are hidden; Tailscale fields & Mihomo browser-auth hint appear
+    expect(document.querySelector('[data-testid="custom-node-server"]')).toBeNull()
+    expect(document.querySelector('[data-testid="custom-node-port"]')).toBeNull()
+    expect(find('[data-testid="custom-node-ts-mihomo-hint"]').textContent).toContain('Mihomo')
+
+    // Invalid HTTPS control-url shows inline error and blocks save
+    await setInput('[data-testid="custom-node-name"]', 'Office Tailnet')
+    await setInput('[data-testid="custom-node-ts-hostname"]', 'work-mac')
+    await setInput('[data-testid="custom-node-ts-control-url"]', 'http://headscale.example.com')
+    expect(find('[data-testid="custom-node-ts-control-url-error"]').textContent).toContain('HTTPS')
+    await click('[data-testid="custom-node-save"]')
+    await flushPromises()
+    expect(find('[data-testid="custom-node-edit-error"]').textContent).toContain('HTTPS')
+
+    // Fix control-url to valid HTTPS, switch to auth-key mode, verify password mask & reveal toggle
+    await setInput('[data-testid="custom-node-ts-control-url"]', 'https://headscale.example.com')
+    expect(document.querySelector('[data-testid="custom-node-ts-control-url-error"]')).toBeNull()
+
+    await click('[data-testid="custom-node-ts-auth-mode"] [data-value="key"]')
+    const authKeyInput = find<HTMLInputElement>('[data-testid="custom-node-ts-auth-key"]')
+    expect(authKeyInput.type).toBe('password')
+    await setInput('[data-testid="custom-node-ts-auth-key"]', 'tskey-auth-visual-123')
+    await click('[data-testid="custom-node-ts-auth-key-toggle"]')
+    expect(authKeyInput.type).toBe('text')
+    await click('[data-testid="custom-node-ts-auth-key-toggle"]')
+    expect(authKeyInput.type).toBe('password')
+
+    // Configure accept-routes, auto:any exit-node, allow-lan, ephemeral, state-dir, and chained dialer
+    await click('[data-testid="custom-node-ts-accept-routes"]')
+    await click('[data-testid="custom-node-ts-exit-auto"]')
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-exit-node"]').value).toBe('auto:any')
+    await click('[data-testid="custom-node-ts-exit-lan"]')
+    await click('[data-testid="custom-node-ts-ephemeral"]')
+    await setInput('[data-testid="custom-node-ts-state-dir"]', 'ts-office')
+
+    // Enable dialer-proxy chain and confirm Tailscale dialer privacy hint renders
+    await click('[data-testid="edit-mode-chain"]')
+    expect(find('[data-testid="custom-node-ts-dialer-hint"]').textContent).toContain('前置代理')
+
+    // Round-trip Form -> YAML -> Form before saving
+    await click('[data-testid="custom-node-edit-mode"] [data-value="yaml"]')
+    await waitDemo(80)
+    await click('[data-testid="custom-node-edit-mode"] [data-value="simple"]')
+    await flushPromises()
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-hostname"]').value).toBe('work-mac')
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-control-url"]').value).toBe('https://headscale.example.com')
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-exit-node"]').value).toBe('auto:any')
+
+    // Save node
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+
+    const savedNode = store.customNodes.value.nodes.find((n) => n.name === 'Office Tailnet')
+    expect(savedNode).toBeTruthy()
+    expect(savedNode?.protocol).toBe('tailscale')
+    expect(savedNode?.raw_yaml).toContain('hostname: work-mac')
+    expect(savedNode?.raw_yaml).toContain('control-url: "https://headscale.example.com"')
+    expect(savedNode?.raw_yaml).toContain('accept-routes: true')
+    expect(savedNode?.raw_yaml).toContain('exit-node: "auto:any"')
+    expect(savedNode?.raw_yaml).toContain('exit-node-allow-lan-access: true')
+    expect(savedNode?.raw_yaml).toContain('ephemeral: true')
+    expect(savedNode?.raw_yaml).toContain('state-dir: ts-office')
+    expect(savedNode?.dialer.kind).toBe('profile_group')
+
+    // 2. Card displays Tailscale protocol summary, auth badge, and clicking Edit opens visual form directly
+    expect(find(`[data-testid="custom-node-ts-summary-${savedNode!.id}"]`).textContent).toContain('work-mac')
+    expect(find(`[data-testid="custom-node-ts-summary-${savedNode!.id}"]`).textContent).toContain('headscale.example.com')
+    expect(find(`[data-testid="custom-node-ts-status-${savedNode!.id}"]`).textContent).toContain('密钥认证')
+
+    await openCustomNodeMenuItem(savedNode!.id, `edit-custom-node-${savedNode!.id}`)
+    expect(document.querySelector('[data-testid="custom-node-simple-form"]')).not.toBeNull()
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-hostname"]').value).toBe('work-mac')
+    await click('.modal-head .icon-btn')
+
+    // 3. One-click Tailscale workspace button routes to Settings -> Tailscale
+    const openSettingsSpy = vi.spyOn(store, 'openSettings')
+    await click(`[data-testid="open-tailscale-workspace-${savedNode!.id}"]`)
+    expect(openSettingsSpy).toHaveBeenCalledWith('network', 'tailscale')
+
+    // 4. Demo Rust Tailscale state machine: status -> online peers -> ping -> logout -> login -> online
+    await Promise.all([store.setEngine('rust'), waitDemo(800)])
+    await Promise.all([store.connect(), waitDemo(800)])
+    await flushPromises()
+
+    const initialStatus = await store.tailscaleStatus('Office Tailnet')
+    expect(initialStatus.phase).toBe('online')
+    expect(initialStatus.self_node.hostname).toBe('work-mac')
+    expect(initialStatus.self_node.via_dialer_proxy).toBe(true)
+    expect(initialStatus.exit_node.active_peer_name).toBe('tokyo-exit')
+    expect(initialStatus.peers.length).toBeGreaterThanOrEqual(3)
+    expect(find(`[data-testid="custom-node-ts-status-${savedNode!.id}"]`).textContent).toContain('已在线')
+
+    const pingOk = await store.tailscalePing('Office Tailnet', 'office-nas')
+    expect(pingOk.ok).toBe(true)
+    expect(pingOk.resolved_ip).toBe('100.64.0.21')
+
+    const pingOffline = await store.tailscalePing('Office Tailnet', 'backup-box')
+    expect(pingOffline.ok).toBe(false)
+    expect(pingOffline.error).toBe('peer_offline')
+
+    const logoutRes = await store.tailscaleLogout('Office Tailnet')
+    expect(logoutRes.status).toBe('logged_out')
+    const afterLogout = await store.tailscaleStatus('Office Tailnet')
+    expect(afterLogout.phase).toBe('unregistered')
+    expect(afterLogout.peers).toEqual([])
+
+    const loginPending = await store.tailscaleLogin('Office Tailnet', false)
+    expect(loginPending).toEqual({ status: 'pending', origin: 'https://headscale.example.com' })
+    const pendingStatus = await store.tailscaleStatus('Office Tailnet')
+    expect(pendingStatus.phase).toBe('pending_auth')
+
+    const loginDone = await store.tailscaleLogin('Office Tailnet', true)
+    expect(loginDone).toEqual({ status: 'authorized' })
+    const backOnline = await store.tailscaleStatus('Office Tailnet')
+    expect(backOnline.phase).toBe('online')
+
+    // 5. Managed Tailnet routing state in Demo backend
+    await Promise.all([
+      store.saveSettings({
+        tailscale_routing: {
+          enabled: true,
+          node_name: 'Office Tailnet',
+          scope: 'network',
+          routes: ['10.10.0.0/24'],
+          magic_dns: true,
+          tailnet_domain: 'taildemo.ts.net',
+        },
+      }),
+      waitDemo(500),
+    ])
+    expect(store.snapshot.value.tailscale_routing_state.status).toBe('active')
+    expect(store.snapshot.value.tailscale_routing_state.injected_rules).toContain('IP-CIDR,100.64.0.0/10,Office Tailnet,no-resolve')
+    expect(store.snapshot.value.tailscale_routing_state.injected_dns_policies).toContain('+.ts.net -> tailscale://Office Tailnet')
+
+    await finishDemo(store.setCustomNodesOverlay(false))
+    expect(store.snapshot.value.tailscale_routing_state.status).toBe('inactive_node_missing')
+    expect(store.snapshot.value.tailscale_routing_state.missing_reason).toBe('overlay_disabled')
+  })
 })

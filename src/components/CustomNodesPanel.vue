@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { parseTailscaleNodeMeta, type TailscaleNodeMeta } from '../lib/customNodeForm'
 import { useWindowedRows } from '../lib/ui/windowedRows'
 import { delayTone } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
-import type { CustomNode, CustomNodeDelayResult, DialerTarget, LandingRule } from '../lib/types'
+import type { CustomNode, CustomNodeDelayResult, DialerTarget, LandingRule, TailscaleStatus } from '../lib/types'
 import Icon from './Icon.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
@@ -134,6 +135,83 @@ watch(nodes, (list) => {
 })
 
 const kernelConnected = computed(() => store.connected.value && store.snapshot.value.kernel_running)
+const isRustEngine = computed(() => (store.snapshot.value.running_engine ?? store.displayedKernel.value.id) === 'rust')
+
+function isTailscaleNode(node: CustomNode): boolean {
+  return node.protocol.toLowerCase() === 'tailscale'
+}
+
+const tailscaleMetaById = computed(() => {
+  const map = new Map<string, TailscaleNodeMeta>()
+  for (const node of nodes.value) {
+    if (isTailscaleNode(node)) {
+      map.set(node.id, parseTailscaleNodeMeta(node.raw_yaml, node.name))
+    }
+  }
+  return map
+})
+
+const activeTailscaleNames = computed(() => {
+  if (!kernelConnected.value || !isRustEngine.value || overlayPaused.value) return []
+  return nodes.value
+    .filter((node) => node.enabled && isTailscaleNode(node))
+    .map((node) => node.name)
+})
+
+// On-demand single read when Rust kernel is running; never polls in the background (R7).
+watch(
+  activeTailscaleNames,
+  (names) => {
+    for (const name of names) {
+      if (store.tailscaleStatuses.value[name]) continue
+      void store.tailscaleStatus(name).catch(() => undefined)
+    }
+  },
+  { immediate: true },
+)
+
+function tailscaleSummary(node: CustomNode): string {
+  const meta = tailscaleMetaById.value.get(node.id)
+  if (!meta) return ''
+  const parts: string[] = []
+  if (meta.hostname) parts.push(meta.hostname)
+  if (meta.controlHost) parts.push(meta.controlHost)
+  return parts.join(' · ')
+}
+
+function tailscaleBadge(node: CustomNode): { label: string; tone: string } | null {
+  if (!isTailscaleNode(node) || !node.enabled) return null
+  const live: TailscaleStatus | undefined =
+    kernelConnected.value && isRustEngine.value ? store.tailscaleStatuses.value[node.name] : undefined
+  if (live) {
+    switch (live.phase) {
+      case 'online':
+        return { label: tr('已在线'), tone: 'good' }
+      case 'pending_auth':
+        return { label: tr('待授权'), tone: 'fair' }
+      case 'unregistered':
+        return { label: tr('未授权'), tone: 'fair' }
+      case 'authorized':
+      case 'connecting':
+        return { label: tr('连接中'), tone: 'info' }
+      case 'key_expired':
+        return { label: tr('密钥过期'), tone: 'poor' }
+      case 'error':
+        return { label: tr('状态异常'), tone: 'poor' }
+      default:
+        break
+    }
+  }
+  const meta = tailscaleMetaById.value.get(node.id)
+  return {
+    label: meta?.hasAuthKey ? tr('密钥认证') : tr('浏览器授权'),
+    tone: 'neutral',
+  }
+}
+
+function openTailscaleWorkspace() {
+  store.openSettings('network', 'tailscale')
+}
 
 function nodeDelay(nodeId: string): CustomNodeDelayResult | null {
   return store.customNodeDelays.value[nodeId] ?? null
@@ -255,6 +333,16 @@ function nodeMenuItems(node: CustomNode, index: number): MenuItem[] {
       icon: 'edit',
       testId: `edit-custom-node-${node.id}`,
     },
+    ...(isTailscaleNode(node)
+      ? [
+          {
+            id: 'tailscale-workspace',
+            label: tr('打开 Tailscale 工作区'),
+            icon: 'network',
+            testId: `menu-tailscale-workspace-${node.id}`,
+          } satisfies MenuItem,
+        ]
+      : []),
     {
       id: 'share',
       label: t('customNodes.share'),
@@ -295,6 +383,8 @@ function onNodeMenuSelect(node: CustomNode, index: number, item: MenuItem) {
   nodeMenuFor.value = null
   if (item.id === 'edit') {
     emit('openEdit', node)
+  } else if (item.id === 'tailscale-workspace') {
+    openTailscaleWorkspace()
   } else if (item.id === 'share') {
     sharingNode.value = node
   } else if (item.id === 'move-up') {
@@ -428,11 +518,14 @@ const filteredNodes = computed(() => {
     if (routeFilter.value === 'disabled' && node.enabled) return false
     if (!needle) return true
     const endpoint = extractEndpoint(node.raw_yaml)
+    const tsMeta = tailscaleMetaById.value.get(node.id)
     return (
       node.name.toLowerCase().includes(needle) ||
       node.protocol.toLowerCase().includes(needle) ||
       node.note.toLowerCase().includes(needle) ||
-      (endpoint && endpoint.toLowerCase().includes(needle))
+      (endpoint && endpoint.toLowerCase().includes(needle)) ||
+      Boolean(tsMeta?.hostname.toLowerCase().includes(needle)) ||
+      Boolean(tsMeta?.controlHost.toLowerCase().includes(needle))
     )
   })
   if (sortBy.value !== 'delay') return list
@@ -490,7 +583,7 @@ const disableImpact = computed(() => (disabling.value ? affectedByNode(disabling
 
 function protocolTone(protocol: string): string {
   const p = protocol.toLowerCase()
-  if (p === 'anytls' || p === 'vless') return 'proto-teal'
+  if (p === 'anytls' || p === 'vless' || p === 'tailscale') return 'proto-teal'
   if (p === 'hysteria2' || p === 'tuic') return 'proto-indigo'
   if (p === 'socks5' || p === 'http') return 'proto-amber'
   return 'proto-slate'
@@ -879,15 +972,31 @@ async function confirmDelete() {
               <strong class="custom-node-name ellipsis" :title="node.name">{{ node.name }}</strong>
             </div>
             <div
-              v-if="extractEndpoint(node.raw_yaml) || isTestingNode(node.id) || nodeDelay(node.id) || !node.enabled || node.note"
+              v-if="extractEndpoint(node.raw_yaml) || isTailscaleNode(node) || isTestingNode(node.id) || nodeDelay(node.id) || !node.enabled || node.note"
               class="custom-node-meta-row min0"
             >
               <span
-                v-if="extractEndpoint(node.raw_yaml)"
+                v-if="isTailscaleNode(node) && tailscaleSummary(node)"
+                class="custom-node-endpoint mono muted ellipsis"
+                :title="tailscaleSummary(node)"
+                :data-testid="`custom-node-ts-summary-${node.id}`"
+              >
+                {{ tailscaleSummary(node) }}
+              </span>
+              <span
+                v-else-if="extractEndpoint(node.raw_yaml)"
                 class="custom-node-endpoint mono muted ellipsis"
                 :title="extractEndpoint(node.raw_yaml) ?? undefined"
               >
                 {{ extractEndpoint(node.raw_yaml) }}
+              </span>
+              <span
+                v-if="tailscaleBadge(node)"
+                class="custom-node-delay"
+                :class="tailscaleBadge(node)!.tone"
+                :data-testid="`custom-node-ts-status-${node.id}`"
+              >
+                {{ tailscaleBadge(node)!.label }}
               </span>
               <span
                 v-if="isTestingNode(node.id)"
@@ -980,6 +1089,18 @@ async function confirmDelete() {
                   : tr('{0} 条落地', { 0: rulesForNode(node.id).length })
               }}
             </span>
+          </button>
+
+          <button
+            v-if="isTailscaleNode(node)"
+            type="button"
+            class="custom-quick-chain-btn custom-ts-workspace-btn"
+            :title="tr('前往 Tailscale 工作区查看状态、授权或管理 Peer')"
+            :data-testid="`open-tailscale-workspace-${node.id}`"
+            @click="openTailscaleWorkspace"
+          >
+            <Icon name="network" :size="11" />
+            <span>{{ tr('Tailscale 工作区') }}</span>
           </button>
 
           <button
@@ -1200,6 +1321,12 @@ async function confirmDelete() {
   background: var(--poor-soft);
   border-color: color-mix(in srgb, var(--poor) 24%, transparent);
   color: var(--poor-ink);
+}
+
+.custom-node-delay.info {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
 }
 
 :global(.compact .custom-nodes-workspace .custom-hero-actions),

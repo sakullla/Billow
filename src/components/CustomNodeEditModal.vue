@@ -6,9 +6,11 @@ import {
   defaultCustomNodeForm,
   defaultPortForProtocol,
   emptyPreservedNested,
+  isServerlessProtocol,
   isSupportedFormProtocol,
   normalizeFormProtocol,
   parseCustomNodeYaml,
+  parseTailscaleNodeMeta,
   PROTOCOL_OPTIONS,
   serializeCustomNodeForm,
   SS_CIPHERS,
@@ -17,11 +19,13 @@ import {
   TUIC_CONGESTION_CONTROLLERS,
   TUIC_UDP_RELAY_MODES,
   validateCustomNodeForm,
+  validateTailscaleFormFields,
   VLESS_FLOWS,
   VMESS_CIPHERS,
   type CustomNodeForm,
   type CustomNodeProtocol,
   type PreservedNestedBlocks,
+  type TailscaleAuthMode,
 } from '../lib/customNodeForm'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
@@ -38,10 +42,19 @@ import SelectField, { type SelectOption } from './SelectField.vue'
 import Toggle from './Toggle.vue'
 import YamlEditor from './YamlEditor.vue'
 
+export interface TailscaleExitNodeOption {
+  name: string
+  dns_name?: string
+  ips: readonly string[]
+  online?: boolean
+}
+
 const props = defineProps<{
   open: boolean
   node: CustomNode | null
   compact?: boolean
+  initialProtocol?: CustomNodeProtocol
+  exitNodePeers?: readonly TailscaleExitNodeOption[]
 }>()
 
 const emit = defineEmits<{
@@ -57,6 +70,8 @@ const dialerChoice = ref('direct')
 const fixedProxyName = ref('')
 const fixedProxyManual = ref(false)
 const showPassword = ref(false)
+const showAuthKey = ref(false)
+const submitAttempted = ref(false)
 const error = ref<string | null>(null)
 const discardOpen = ref(false)
 const initialSnapshot = ref('')
@@ -79,6 +94,17 @@ const extraFieldCount = computed(() =>
 )
 
 const proto = computed<CustomNodeProtocol>(() => form.value.protocol)
+const isTailscale = computed(() => isServerlessProtocol(proto.value))
+const isRustEngine = computed(() => (store.snapshot.value.running_engine ?? store.displayedKernel.value.id) === 'rust')
+const tsFieldErrors = computed(() =>
+  isTailscale.value
+    ? validateTailscaleFormFields(form.value)
+    : { hostname: null, auth_key: null, control_url: null, state_dir: null },
+)
+const tsAuthModeOptions = computed((): readonly { id: TailscaleAuthMode; label: string }[] => [
+  { id: 'browser', label: tr('浏览器交互授权') },
+  { id: 'key', label: tr('入网密钥 (auth-key)') },
+])
 const supportsAuthUserPass = computed(() => proto.value === 'socks5' || proto.value === 'http')
 const supportsPassword = computed(() =>
   ['socks5', 'http', 'ss', 'trojan', 'hysteria2', 'tuic', 'anytls'].includes(proto.value),
@@ -91,7 +117,7 @@ const supportsSni = computed(() => ['trojan', 'vmess', 'vless', 'hysteria2', 'tu
 const supportsFingerprint = computed(() => ['trojan', 'vmess', 'vless', 'anytls'].includes(proto.value))
 const supportsAlpn = computed(() => ['trojan', 'vless', 'hysteria2', 'tuic', 'anytls'].includes(proto.value))
 const supportsTransport = computed(() => ['trojan', 'vmess', 'vless'].includes(proto.value))
-const supportsUdp = computed(() => ['socks5', 'ss', 'trojan', 'vmess', 'vless', 'anytls'].includes(proto.value))
+const supportsUdp = computed(() => ['socks5', 'ss', 'trojan', 'vmess', 'vless', 'anytls', 'tailscale'].includes(proto.value))
 const showTlsFields = computed(() => tlsAlwaysOn.value || form.value.tls)
 
 const cipherOptions = computed<SelectOption[]>(() => {
@@ -157,6 +183,10 @@ function onProtocolChange(value: string | number) {
   } else if (next === 'vmess' && (!form.value.cipher || SS_CIPHERS.includes(form.value.cipher as never))) {
     form.value.cipher = 'auto'
   }
+  if (next === 'tailscale' && !props.node && dialerChoice.value === 'profile_group:') {
+    dialerChoice.value = 'direct'
+  }
+  submitAttempted.value = false
   error.value = null
 }
 
@@ -212,6 +242,13 @@ function onFixedProxySelect(value: string | number) {
 const modalSubtitle = computed(() => {
   if (!props.node) return tr('填写主流协议参数或直接粘贴单节点 YAML')
   const p = props.node.protocol.toUpperCase()
+  if (props.node.protocol.toLowerCase() === 'tailscale') {
+    const meta = parseTailscaleNodeMeta(props.node.raw_yaml, props.node.name)
+    const parts = [p]
+    if (meta.hostname) parts.push(meta.hostname)
+    if (meta.controlHost) parts.push(meta.controlHost)
+    return parts.join(' · ')
+  }
   let server = ''
   let port = ''
   for (const line of props.node.raw_yaml.split(/\r?\n/)) {
@@ -330,6 +367,12 @@ function switchEditMode(next: 'simple' | 'yaml') {
         form.value.username.trim() ||
         form.value.password ||
         form.value.uuid.trim() ||
+        form.value.protocol === 'tailscale' ||
+        form.value.hostname.trim() ||
+        form.value.auth_key.trim() ||
+        form.value.control_url.trim() ||
+        form.value.exit_node.trim() ||
+        form.value.state_dir.trim() ||
         extraFieldCount.value > 0,
     )
     if (hasFormContent) {
@@ -351,7 +394,7 @@ function switchEditMode(next: 'simple' | 'yaml') {
   }
   const parsed = parseCustomNodeYaml(yamlText.value, yamlName.value)
   if (!parsed.form) {
-    error.value = tr('当前 YAML 不是表单支持的协议或缺少有效服务器与端口，请继续使用 YAML 编辑')
+    error.value = tr('当前 YAML 不是表单支持的协议或缺少有效参数，请继续使用 YAML 编辑')
     return
   }
   form.value = parsed.form
@@ -427,8 +470,8 @@ function decodeDialer(): DialerTarget {
 }
 
 watch(
-  () => [props.open, props.node] as const,
-  ([open, node]) => {
+  () => [props.open, props.node, props.initialProtocol] as const,
+  ([open, node, initialProtocol]) => {
     if (!open) {
       discardOpen.value = false
       return
@@ -436,16 +479,19 @@ watch(
     error.value = null
     discardOpen.value = false
     showPassword.value = false
+    showAuthKey.value = false
+    submitAttempted.value = false
     fixedProxyManual.value = false
     if (!node) {
+      const startProto = initialProtocol ?? 'socks5'
       mode.value = 'simple'
       enabled.value = true
       note.value = ''
-      dialerChoice.value = hasSubscription.value ? 'profile_group:' : 'direct'
+      dialerChoice.value = startProto === 'tailscale' ? 'direct' : hasSubscription.value ? 'profile_group:' : 'direct'
       fixedProxyName.value = ''
       preservedExtraLines.value = []
       preservedExtraNested.value = emptyPreservedNested()
-      form.value = defaultCustomNodeForm('socks5')
+      form.value = defaultCustomNodeForm(startProto)
       yamlName.value = ''
       yamlText.value = ''
       initialSnapshot.value = currentDraftSnapshot()
@@ -478,6 +524,7 @@ watch(
 
 async function submit() {
   if (store.busy['customNodes:save']) return
+  submitAttempted.value = true
   error.value = null
   const dialer = decodeDialer()
   if (dialer.kind === 'fixed_proxy' && !dialer.name) {
@@ -492,9 +539,12 @@ async function submit() {
       error.value = validationErr
       return
     }
-    const server = form.value.server.trim()
-    const port = Number(form.value.port)
-    const name = form.value.name.trim() || `${server}:${port}`
+    const serverless = isServerlessProtocol(form.value.protocol)
+    const server = serverless ? '' : form.value.server.trim()
+    const port = serverless ? 0 : Number(form.value.port)
+    const name = serverless
+      ? form.value.name.trim() || form.value.hostname.trim() || 'Tailscale'
+      : form.value.name.trim() || `${server}:${port}`
     const normalizedForm: CustomNodeForm = {
       ...form.value,
       name,
@@ -583,12 +633,12 @@ async function submit() {
               <input
                 v-model="form.name"
                 type="text"
-                :placeholder="tr('例如：美国住宅落地')"
+                :placeholder="isTailscale ? tr('例如：Office Tailnet') : tr('例如：美国住宅落地')"
                 data-testid="custom-node-name"
               />
             </label>
 
-            <div class="custom-form-grid custom-server-grid">
+            <div class="custom-form-grid" :class="{ 'custom-server-grid': !isTailscale }">
               <div class="field">
                 <span>{{ t('customNodes.edit.protocol') }}</span>
                 <SelectField
@@ -602,31 +652,224 @@ async function submit() {
                 />
               </div>
 
-              <label class="field">
-                <span>{{ t('customNodes.edit.server') }}</span>
-                <input
-                  v-model="form.server"
-                  type="text"
-                  spellcheck="false"
-                  placeholder="1.2.3.4"
-                  data-testid="custom-node-server"
-                />
-              </label>
+              <template v-if="!isTailscale">
+                <label class="field">
+                  <span>{{ t('customNodes.edit.server') }}</span>
+                  <input
+                    v-model="form.server"
+                    type="text"
+                    spellcheck="false"
+                    placeholder="1.2.3.4"
+                    data-testid="custom-node-server"
+                  />
+                </label>
 
-              <label class="field">
-                <span>{{ t('customNodes.edit.port') }}</span>
+                <label class="field">
+                  <span>{{ t('customNodes.edit.port') }}</span>
+                  <input
+                    v-model.number="form.port"
+                    type="number"
+                    min="1"
+                    max="65535"
+                    data-testid="custom-node-port"
+                  />
+                </label>
+              </template>
+
+              <label v-else class="field">
+                <span>{{ tr('设备主机名 (hostname)') }}</span>
                 <input
-                  v-model.number="form.port"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  data-testid="custom-node-port"
+                  v-model="form.hostname"
+                  type="text"
+                  class="mono"
+                  spellcheck="false"
+                  placeholder="billow"
+                  :aria-invalid="Boolean(tsFieldErrors.hostname)"
+                  data-testid="custom-node-ts-hostname"
                 />
+                <span
+                  v-if="tsFieldErrors.hostname"
+                  class="field-error small"
+                  role="alert"
+                  data-testid="custom-node-ts-hostname-error"
+                >{{ tsFieldErrors.hostname }}</span>
               </label>
             </div>
 
+            <!-- Tailscale dedicated visual fields -->
+            <template v-if="isTailscale">
+              <div class="field">
+                <span>{{ tr('认证方式') }}</span>
+                <Segmented
+                  :model-value="form.auth_mode"
+                  :options="tsAuthModeOptions"
+                  size="sm"
+                  block
+                  :label="tr('认证方式')"
+                  data-testid="custom-node-ts-auth-mode"
+                  @update:model-value="(val) => { form.auth_mode = val === 'key' ? 'key' : 'browser'; error = null }"
+                />
+              </div>
+
+              <div
+                v-if="form.auth_mode === 'browser' && !isRustEngine"
+                class="banner info small"
+                role="status"
+                data-testid="custom-node-ts-mihomo-hint"
+              >
+                <Icon name="info" :size="15" />
+                <span>{{ tr('当前为 Mihomo 内核，不支持浏览器交互授权；建议改用入网密钥（auth-key），或切换至 Billow Rust 内核。') }}</span>
+              </div>
+
+              <label v-if="form.auth_mode === 'key'" class="field">
+                <span>{{ tr('入网密钥 (auth-key)') }}</span>
+                <div class="input-with-action">
+                  <input
+                    v-model="form.auth_key"
+                    class="input mono"
+                    :type="showAuthKey ? 'text' : 'password'"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="tskey-auth-..."
+                    :aria-invalid="Boolean(submitAttempted && tsFieldErrors.auth_key)"
+                    data-testid="custom-node-ts-auth-key"
+                  />
+                  <button
+                    type="button"
+                    class="icon-btn xs"
+                    :title="showAuthKey ? tr('隐藏入网密钥') : tr('显示入网密钥')"
+                    :aria-label="showAuthKey ? tr('隐藏入网密钥') : tr('显示入网密钥')"
+                    :aria-pressed="showAuthKey"
+                    data-testid="custom-node-ts-auth-key-toggle"
+                    @click="showAuthKey = !showAuthKey"
+                  >
+                    <Icon :name="showAuthKey ? 'eye-off' : 'eye'" :size="15" />
+                  </button>
+                </div>
+                <span
+                  v-if="submitAttempted && tsFieldErrors.auth_key"
+                  class="field-error small"
+                  role="alert"
+                  data-testid="custom-node-ts-auth-key-error"
+                >{{ tsFieldErrors.auth_key }}</span>
+              </label>
+
+              <div class="field">
+                <span>{{ tr('出口节点 (exit-node)') }}</span>
+                <input
+                  v-model="form.exit_node"
+                  type="text"
+                  class="mono"
+                  spellcheck="false"
+                  :placeholder="tr('留空不使用，可填 auto:any、设备名或 Tailscale IP')"
+                  data-testid="custom-node-ts-exit-node"
+                />
+                <div class="ts-exit-chips">
+                  <button
+                    type="button"
+                    class="custom-filter-chip"
+                    :class="{ active: form.exit_node.trim() === 'auto:any' }"
+                    data-testid="custom-node-ts-exit-auto"
+                    @click="form.exit_node = form.exit_node.trim() === 'auto:any' ? '' : 'auto:any'"
+                  >
+                    {{ tr('自动 (auto:any)') }}
+                  </button>
+                  <button
+                    v-for="peer in exitNodePeers ?? []"
+                    :key="peer.name"
+                    type="button"
+                    class="custom-filter-chip mono"
+                    :class="{ active: form.exit_node.trim() === peer.name || form.exit_node.trim() === peer.ips[0] }"
+                    :data-testid="`custom-node-ts-exit-peer-${peer.name}`"
+                    @click="form.exit_node = peer.ips[0] || peer.name"
+                  >
+                    {{ peer.name }}
+                  </button>
+                  <button
+                    v-if="form.exit_node.trim()"
+                    type="button"
+                    class="custom-filter-chip"
+                    @click="form.exit_node = ''"
+                  >
+                    {{ tr('清除') }}
+                  </button>
+                </div>
+              </div>
+
+              <div class="custom-form-grid">
+                <label class="field">
+                  <span>{{ tr('自定义控制服务器 (control-url)') }}</span>
+                  <input
+                    v-model="form.control_url"
+                    type="url"
+                    class="mono"
+                    spellcheck="false"
+                    placeholder="https://controlplane.tailscale.com"
+                    :aria-invalid="Boolean(tsFieldErrors.control_url)"
+                    data-testid="custom-node-ts-control-url"
+                  />
+                  <span
+                    v-if="tsFieldErrors.control_url"
+                    class="field-error small"
+                    role="alert"
+                    data-testid="custom-node-ts-control-url-error"
+                  >{{ tsFieldErrors.control_url }}</span>
+                </label>
+
+                <label class="field">
+                  <span>{{ tr('状态目录 (state-dir)') }}</span>
+                  <input
+                    v-model="form.state_dir"
+                    type="text"
+                    class="mono"
+                    spellcheck="false"
+                    placeholder="tailscale"
+                    :aria-invalid="Boolean(tsFieldErrors.state_dir)"
+                    data-testid="custom-node-ts-state-dir"
+                  />
+                  <span
+                    v-if="tsFieldErrors.state_dir"
+                    class="field-error small"
+                    role="alert"
+                    data-testid="custom-node-ts-state-dir-error"
+                  >{{ tsFieldErrors.state_dir }}</span>
+                </label>
+              </div>
+
+              <div class="custom-inline-toggles">
+                <div class="custom-inline-toggle" :title="tr('接受 Tailnet 中其他设备通告的子网路由')">
+                  <span class="custom-inline-toggle-label">{{ tr('接收子网路由') }}</span>
+                  <Toggle
+                    v-model="form.accept_routes"
+                    :label="tr('接收子网路由')"
+                    data-testid="custom-node-ts-accept-routes"
+                  />
+                </div>
+                <div class="custom-inline-toggle" :title="tr('使用出口节点时仍允许访问本地局域网地址')">
+                  <span class="custom-inline-toggle-label">{{ tr('出口节点允许局域网') }}</span>
+                  <Toggle
+                    v-model="form.exit_node_allow_lan_access"
+                    :label="tr('出口节点允许局域网')"
+                    data-testid="custom-node-ts-exit-lan"
+                  />
+                </div>
+                <div class="custom-inline-toggle" :title="tr('仅在内存中保存设备身份，断开后不落盘')">
+                  <span class="custom-inline-toggle-label">{{ tr('临时设备 (ephemeral)') }}</span>
+                  <Toggle
+                    v-model="form.ephemeral"
+                    :label="tr('临时设备 (ephemeral)')"
+                    data-testid="custom-node-ts-ephemeral"
+                  />
+                </div>
+                <div class="custom-inline-toggle" :title="tr('允许 DNS 与 QUIC/UDP 流量经此节点转发')">
+                  <span class="custom-inline-toggle-label">{{ t('customNodes.edit.udp') }}</span>
+                  <Toggle v-model="form.udp" :label="t('customNodes.edit.udp')" data-testid="custom-node-udp" />
+                </div>
+              </div>
+            </template>
+
             <!-- Auth fields by protocol -->
-            <div v-if="supportsAuthUserPass" class="custom-form-grid">
+            <div v-else-if="supportsAuthUserPass" class="custom-form-grid">
               <label class="field">
                 <span>{{ t('customNodes.edit.username') }}</span>
                 <input
@@ -923,7 +1166,7 @@ async function submit() {
               </div>
             </div>
 
-            <div class="custom-inline-toggles">
+            <div v-if="!isTailscale" class="custom-inline-toggles">
               <div v-if="supportsTlsToggle" class="custom-inline-toggle" :title="tr('服务端启用 TLS/HTTPS 时开启')">
                 <span class="custom-inline-toggle-label">{{ t('customNodes.edit.tls') }}</span>
                 <Toggle v-model="form.tls" :label="t('customNodes.edit.tls')" data-testid="custom-node-tls" />
@@ -1052,6 +1295,15 @@ async function submit() {
               <Icon name="alert" :size="13" />
               <span>{{ dialerWarning }}</span>
             </p>
+            <p
+              v-if="isTailscale && isChainedMode"
+              class="muted small custom-ts-dialer-hint"
+              role="status"
+              data-testid="custom-node-ts-dialer-hint"
+            >
+              <Icon name="info" :size="13" />
+              <span>{{ tr('开启前置代理后，Tailscale 控制面与 DERP 流量均经前置代理出站，不绕过前置代理发起公网直连探测。') }}</span>
+            </p>
 
             <div v-if="dialerChoice === 'fixed_proxy'" class="field">
               <div class="field-label-row">
@@ -1143,5 +1395,20 @@ async function submit() {
 .custom-yaml-editor {
   height: min(32vh, 240px);
   min-height: 168px;
+}
+
+.ts-exit-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.custom-ts-dialer-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 0;
+  line-height: 1.45;
 }
 </style>

@@ -20,6 +20,7 @@ import {
   RUNTIME_LOG_LEVELS,
   VISUAL_RULE_TYPES,
   defaultLandingPresets,
+  defaultTailscaleRoutingState,
   defaultWifiSceneSettings,
   emptyConfigValues,
   emptyCustomNodesState,
@@ -37,6 +38,7 @@ import {
   normalizeOverrideItemView,
   normalizePalette,
   normalizeRuntimeLogLevel,
+  normalizeTailscaleRouting,
   normalizeVisualRulesState,
   shiftDateKey,
   visualRuleSupportsNoResolve,
@@ -120,6 +122,11 @@ import {
   type SyncConflictResolution,
   type SyncPhase,
   type SyncStatus,
+  type TailscaleLogoutResult,
+  type TailscalePeerStatus,
+  type TailscalePingResult,
+  type TailscaleRoutingState,
+  type TailscaleStatus,
   type ThemePreference,
   type TrafficHistoryEntry,
   type TrafficHistoryView,
@@ -600,6 +607,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
   const delays = new Map<string, number | null>()
+  interface DemoTailscaleNodeState {
+    phase: 'unregistered' | 'pending_auth' | 'online'
+    loggedOut: boolean
+    origin: string
+  }
+  const tailscaleStates = new Map<string, DemoTailscaleNodeState>()
   const selections = new Map<string, string>([['节点选择', '香港 01']])
   if (options.longNames) {
     selections.set('节点选择', '自动选择')
@@ -1247,6 +1260,271 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     if (Math.random() > 0.97) kernelLog('warning', `[UDP] dial ${selections.get('节点选择')} error: i/o timeout`)
   }
 
+  function findDemoTailscaleRuntimeNode(nodeName: string): {
+    runtimeName: string
+    customNode: CustomNode | null
+  } | null {
+    const clean = nodeName.trim()
+    if (!clean) return null
+    const included = state.active_id === CUSTOM_PROFILE_ID || state.custom_nodes.overlay_enabled
+    if (included) {
+      const custom = state.custom_nodes.nodes.find(
+        (n) => n.enabled && n.protocol.toLowerCase() === 'tailscale' && n.name === clean,
+      )
+      if (custom) return { runtimeName: custom.name, customNode: custom }
+    }
+    for (const group of state.node_catalog) {
+      for (const item of group.nodes) {
+        if (item.node_type.toLowerCase() === 'tailscale' && item.name === clean) {
+          return { runtimeName: item.name, customNode: null }
+        }
+      }
+    }
+    return null
+  }
+
+  function demoTailscaleOrigin(customNode: CustomNode | null): string {
+    const fields = customNode ? parseSimpleYamlMap(customNode.raw_yaml) ?? {} : {}
+    const controlUrl = (fields['control-url'] ?? '').trim()
+    if (controlUrl) {
+      try {
+        return new URL(controlUrl).origin
+      } catch {
+        // fall back to default Tailscale login origin
+      }
+    }
+    return 'https://login.tailscale.com'
+  }
+
+  function buildDemoTailscaleStatus(nodeName: string): TailscaleStatus {
+    const found = findDemoTailscaleRuntimeNode(nodeName)
+    if (!found) throw new Error('node_unavailable')
+    const fields = found.customNode ? parseSimpleYamlMap(found.customNode.raw_yaml) ?? {} : {}
+    const hostname = (fields.hostname ?? '').trim() || 'billow'
+    const authKey = (fields['auth-key'] ?? fields.auth_key ?? '').trim()
+    const exitNodeCfg = (fields['exit-node'] ?? '').trim() || null
+    const allowLan = fields['exit-node-allow-lan-access'] === 'true'
+    const viaDialer = Boolean(found.customNode && found.customNode.dialer.kind !== 'direct')
+
+    let entry = tailscaleStates.get(found.runtimeName)
+    if (!entry) {
+      entry = {
+        phase: authKey ? 'online' : 'unregistered',
+        loggedOut: false,
+        origin: demoTailscaleOrigin(found.customNode),
+      }
+      tailscaleStates.set(found.runtimeName, entry)
+    } else if (!entry.loggedOut && entry.phase === 'unregistered' && authKey) {
+      entry.phase = 'online'
+    }
+
+    if (entry.phase !== 'online') {
+      return {
+        phase: entry.phase,
+        self_node: {
+          hostname,
+          dns_name: null,
+          tailnet: null,
+          ips: [],
+          home_derp_id: null,
+          home_derp_code: null,
+          home_derp_name: null,
+          key_expiry: null,
+          via_dialer_proxy: viaDialer,
+        },
+        exit_node: {
+          configured: exitNodeCfg,
+          active_peer_name: null,
+          active_peer_ip: null,
+          allow_lan_access: allowLan,
+        },
+        peers: [],
+        last_error: null,
+      }
+    }
+
+    const basePeers: Omit<TailscalePeerStatus, 'is_active_exit'>[] = [
+      {
+        name: 'office-nas',
+        dns_name: 'office-nas.taildemo.ts.net.',
+        ips: ['100.64.0.21', 'fd7a:115c:a1e0::21'],
+        online: true,
+        path: viaDialer ? 'derp' : 'lan',
+        active_endpoint: viaDialer ? null : '192.168.1.20:41641',
+        rtt_ms: viaDialer ? 42 : 4,
+        derp_region: 20,
+        advertised_routes: ['10.10.0.0/24', '192.168.50.0/24'],
+        is_exit_node: false,
+      },
+      {
+        name: 'tokyo-exit',
+        dns_name: 'tokyo-exit.taildemo.ts.net.',
+        ips: ['100.64.0.32', 'fd7a:115c:a1e0::32'],
+        online: true,
+        path: viaDialer ? 'derp' : 'p2p',
+        active_endpoint: viaDialer ? null : '203.0.113.32:41641',
+        rtt_ms: viaDialer ? 58 : 34,
+        derp_region: 8,
+        advertised_routes: [],
+        is_exit_node: true,
+      },
+      {
+        name: 'home-mac',
+        dns_name: 'home-mac.taildemo.ts.net.',
+        ips: ['100.64.0.45'],
+        online: true,
+        path: 'derp',
+        active_endpoint: null,
+        rtt_ms: 68,
+        derp_region: 20,
+        advertised_routes: [],
+        is_exit_node: false,
+      },
+      {
+        name: 'backup-box',
+        dns_name: 'backup-box.taildemo.ts.net.',
+        ips: ['100.64.0.99'],
+        online: false,
+        path: 'idle',
+        active_endpoint: null,
+        rtt_ms: null,
+        derp_region: 20,
+        advertised_routes: [],
+        is_exit_node: false,
+      },
+    ]
+
+    const activeExitPeer = exitNodeCfg
+      ? basePeers.find((peer) => {
+          if (!peer.is_exit_node || !peer.online) return false
+          if (exitNodeCfg === 'auto:any') return true
+          return (
+            peer.name.toLowerCase() === exitNodeCfg.toLowerCase() ||
+            peer.dns_name.replace(/\.$/, '').toLowerCase() === exitNodeCfg.replace(/\.$/, '').toLowerCase() ||
+            peer.ips.includes(exitNodeCfg)
+          )
+        }) ?? null
+      : null
+
+    const peers: TailscalePeerStatus[] = basePeers.map((peer) => ({
+      ...peer,
+      is_active_exit: Boolean(activeExitPeer && activeExitPeer.name === peer.name),
+    }))
+
+    return {
+      phase: 'online',
+      self_node: {
+        hostname,
+        dns_name: `${hostname}.taildemo.ts.net.`,
+        tailnet: 'taildemo.ts.net',
+        ips: ['100.64.0.10', 'fd7a:115c:a1e0::10'],
+        home_derp_id: 20,
+        home_derp_code: 'hkg',
+        home_derp_name: 'Hong Kong',
+        key_expiry: null,
+        via_dialer_proxy: viaDialer,
+      },
+      exit_node: {
+        configured: exitNodeCfg,
+        active_peer_name: activeExitPeer?.name ?? null,
+        active_peer_ip: activeExitPeer?.ips[0] ?? null,
+        allow_lan_access: allowLan,
+      },
+      peers,
+      last_error: null,
+    }
+  }
+
+  function computeDemoTailscaleRoutingState(): TailscaleRoutingState {
+    const routing = normalizeTailscaleRouting(state.settings.tailscale_routing)
+    if (!routing.enabled) return defaultTailscaleRoutingState()
+    if (!state.active_id) {
+      return {
+        ...defaultTailscaleRoutingState(),
+        status: 'inactive_node_missing',
+        missing_reason: 'no_profile',
+      }
+    }
+    if (!routing.node_name) {
+      return {
+        ...defaultTailscaleRoutingState(),
+        status: 'inactive_node_missing',
+        missing_reason: 'no_node_selected',
+      }
+    }
+    const matchingCustom = state.custom_nodes.nodes.find(
+      (n) => n.protocol.toLowerCase() === 'tailscale' && n.name === routing.node_name,
+    )
+    const runtimeFound = findDemoTailscaleRuntimeNode(routing.node_name)
+    if (!runtimeFound) {
+      let reason: string = 'node_not_found'
+      if (matchingCustom && !matchingCustom.enabled) {
+        reason = 'node_disabled'
+      } else if (matchingCustom && state.active_id !== CUSTOM_PROFILE_ID && !state.custom_nodes.overlay_enabled) {
+        reason = 'overlay_disabled'
+      }
+      return {
+        ...defaultTailscaleRoutingState(),
+        status: 'inactive_node_missing',
+        missing_reason: reason,
+      }
+    }
+    const runtimeName = runtimeFound.runtimeName
+    if (/[,(\r\n]/.test(runtimeName)) {
+      return {
+        ...defaultTailscaleRoutingState(),
+        status: 'inactive_node_incompatible',
+        runtime_node_name: runtimeName,
+        missing_reason: 'node_name_incompatible',
+      }
+    }
+    const rules: string[] = []
+    if (routing.magic_dns) {
+      rules.push(`DOMAIN-SUFFIX,ts.net,${runtimeName}`)
+      if (routing.tailnet_domain && routing.tailnet_domain.toLowerCase() !== 'ts.net') {
+        rules.push(`DOMAIN-SUFFIX,${routing.tailnet_domain},${runtimeName}`)
+      }
+    }
+    if (routing.scope === 'network') {
+      rules.push(`IP-CIDR,100.64.0.0/10,${runtimeName},no-resolve`)
+      rules.push(`IP-CIDR6,fd7a:115c:a1e0::/48,${runtimeName},no-resolve`)
+    }
+    for (const route of routing.routes) {
+      const kind = route.includes(':') ? 'IP-CIDR6' : 'IP-CIDR'
+      const cidr = route.includes('/') ? route : `${route}${route.includes(':') ? '/128' : '/32'}`
+      const line = `${kind},${cidr},${runtimeName},no-resolve`
+      if (!rules.includes(line)) rules.push(line)
+    }
+
+    const magicDnsIncompatible = routing.magic_dns && /[/?#@]/.test(runtimeName)
+    const encodedNode = runtimeName.replace(/%/g, '%25')
+    const dnsPolicies: string[] = []
+    if (routing.magic_dns && !magicDnsIncompatible) {
+      dnsPolicies.push(`+.ts.net -> tailscale://${encodedNode}`)
+      if (routing.tailnet_domain && routing.tailnet_domain.toLowerCase() !== 'ts.net') {
+        dnsPolicies.push(`+.${routing.tailnet_domain} -> tailscale://${encodedNode}`)
+      }
+    }
+
+    const bypass = (state.settings.system_proxy.tailscale_bypass || '').trim()
+    const conflict = Boolean(bypass)
+    const status = magicDnsIncompatible
+      ? 'inactive_magic_dns_incompatible'
+      : conflict
+        ? 'conflict_with_bypass'
+        : 'active'
+
+    return {
+      status,
+      runtime_node_name: runtimeName,
+      missing_reason: magicDnsIncompatible ? 'magic_dns_node_name_incompatible' : null,
+      dns_disabled: false,
+      conflict_with_bypass: conflict,
+      injected_rules: rules,
+      injected_dns_policies: dnsPolicies,
+    }
+  }
+
   function snapshot(): Snapshot {
     state.connected = state.kernel_running && (state.system_proxy || state.tun || state.vpn)
     tick()
@@ -1281,6 +1559,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.landing_presets = defaultLandingPresets()
     state.override_library = overrideItems.map(toOverrideView)
     state.visual_rule_warnings = computeVisualRuleWarnings(state.active_id, state.visual_rules.rules)
+    state.tailscale_routing_state = computeDemoTailscaleRoutingState()
     if (killSwitchBlocking) state.kill_switch_blocking = true
     else delete state.kill_switch_blocking
     if (options.linuxSystemProxy !== undefined) {
@@ -4235,12 +4514,35 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (editingId) {
         const target = nextNodes.find((node) => node.id === editingId)
         if (!target) throw new Error('找不到对应的自建节点')
+        const oldName = target.name
+        const wasTailscale = target.protocol.toLowerCase() === 'tailscale'
         target.name = parsed.name
         target.enabled = enabled
         target.note = note
         target.protocol = parsed.protocol
         target.raw_yaml = parsed.raw_yaml
         target.dialer = dialer
+        if (
+          wasTailscale &&
+          parsed.protocol.toLowerCase() === 'tailscale' &&
+          state.settings.tailscale_routing.node_name.trim() === oldName.trim()
+        ) {
+          state.settings.tailscale_routing.node_name = parsed.name
+        }
+        if (wasTailscale && oldName !== parsed.name) {
+          const prevState = tailscaleStates.get(oldName)
+          if (prevState) {
+            tailscaleStates.delete(oldName)
+            tailscaleStates.set(parsed.name, prevState)
+          }
+        }
+        if (parsed.protocol.toLowerCase() === 'tailscale') {
+          const updatedFields = parseSimpleYamlMap(parsed.raw_yaml) ?? {}
+          if ((updatedFields['auth-key'] ?? updatedFields.auth_key ?? '').trim()) {
+            const cur = tailscaleStates.get(parsed.name)
+            if (cur) cur.loggedOut = false
+          }
+        }
       } else {
         nextNodes.push({
           id: `cn${nextId}`,
@@ -4502,11 +4804,14 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (custom) {
         const share = serializeDemoCustomNodeShare(custom)
         const parsed = parseSimpleYamlMap(custom.raw_yaml) ?? {}
-        const fields = Object.entries(parsed).map(([key, value]) => ({
-          key,
-          value,
-          sensitive: /^(password|uuid|token|auth|auth[-_]key|auth-str|private-key)$/i.test(key),
-        }))
+        const fields = Object.entries(parsed).map(([key, value]) => {
+          const isAuthKey = /^auth[-_]key$/i.test(key)
+          return {
+            key,
+            value: isAuthKey && value ? '••••' : value,
+            sensitive: /^(password|uuid|token|auth|auth[-_]key|auth-str|private-key)$/i.test(key),
+          }
+        })
         return {
           name: custom.name,
           protocol: custom.protocol,
@@ -4514,7 +4819,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           provider: null,
           server: parsed.server ?? null,
           port: parsed.port ? Number(parsed.port) : null,
-          transport: parsed.network ?? 'tcp',
+          transport: parsed.network ?? (custom.protocol.toLowerCase() === 'tailscale' ? null : 'tcp'),
           tls: parsed.tls ? parsed.tls === 'true' : null,
           sni: parsed.servername ?? parsed.sni ?? null,
           udp: parsed.udp ? parsed.udp === 'true' : null,
@@ -4526,7 +4831,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           share_unsupported_reason: share.reason,
           has_sensitive_fields: fields.some((f) => f.sensitive),
           stripped_keys: [],
-          raw_yaml: custom.raw_yaml,
+          raw_yaml: share.yaml,
         }
       }
       const proto = types.get(lookup) ?? types.get(rawName)
@@ -4651,8 +4956,94 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       await simulateTestAll()
       return done(0)
     },
-    async tailscaleLogin(_node, check) {
-      return check ? { status: 'authorized' } : { status: 'pending', origin: 'https://login.tailscale.com' }
+    async tailscaleLogin(node, check) {
+      const clean = node.trim()
+      const found = findDemoTailscaleRuntimeNode(clean)
+      const origin = demoTailscaleOrigin(found?.customNode ?? null)
+      if (check) {
+        if (clean) {
+          tailscaleStates.set(clean, { phase: 'online', loggedOut: false, origin })
+        }
+        return { status: 'authorized' }
+      }
+      if (clean) {
+        tailscaleStates.set(clean, { phase: 'pending_auth', loggedOut: false, origin })
+      }
+      return { status: 'pending', origin }
+    },
+    async tailscaleStatus(node) {
+      if (!state.kernel_running || (state.running_engine ?? state.engine) !== 'rust') {
+        throw new Error('kernel_unavailable')
+      }
+      return structuredClone(buildDemoTailscaleStatus(node))
+    },
+    async tailscalePing(node, target): Promise<TailscalePingResult> {
+      if (!state.kernel_running || (state.running_engine ?? state.engine) !== 'rust') {
+        throw new Error('kernel_unavailable')
+      }
+      const cleanTarget = target.trim()
+      if (!cleanTarget || cleanTarget.length > 255 || /[\x00-\x1f\x7f]/.test(cleanTarget)) {
+        throw new Error('invalid_target')
+      }
+      const status = buildDemoTailscaleStatus(node)
+      if (status.phase !== 'online') {
+        return {
+          ok: false,
+          target: cleanTarget,
+          resolved_ip: null,
+          path: 'idle',
+          latency_ms: null,
+          error: 'not_connected',
+        }
+      }
+      const lower = cleanTarget.replace(/\.$/, '').toLowerCase()
+      const peer = status.peers.find(
+        (item) =>
+          item.name.toLowerCase() === lower ||
+          item.dns_name.replace(/\.$/, '').toLowerCase() === lower ||
+          item.ips.some((ip) => ip.toLowerCase() === lower),
+      )
+      if (!peer) {
+        return {
+          ok: false,
+          target: cleanTarget,
+          resolved_ip: null,
+          path: 'idle',
+          latency_ms: null,
+          error: 'peer_not_found',
+        }
+      }
+      if (!peer.online) {
+        return {
+          ok: false,
+          target: cleanTarget,
+          resolved_ip: peer.ips[0] ?? null,
+          path: 'idle',
+          latency_ms: null,
+          error: 'peer_offline',
+        }
+      }
+      return {
+        ok: true,
+        target: cleanTarget,
+        resolved_ip: peer.ips[0] ?? null,
+        path: peer.path === 'idle' ? 'derp' : peer.path,
+        latency_ms: peer.rtt_ms ?? 36,
+        error: null,
+      }
+    },
+    async tailscaleLogout(node): Promise<TailscaleLogoutResult> {
+      if (!state.kernel_running || (state.running_engine ?? state.engine) !== 'rust') {
+        throw new Error('kernel_unavailable')
+      }
+      const found = findDemoTailscaleRuntimeNode(node)
+      if (!found) throw new Error('node_unavailable')
+      tailscaleStates.set(found.runtimeName, {
+        phase: 'unregistered',
+        loggedOut: true,
+        origin: demoTailscaleOrigin(found.customNode),
+      })
+      return { status: 'logged_out' }
     },
     async testNode(node) {
       if (options.latin) node = delatinName(node)
@@ -5164,6 +5555,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.settings = JSON.parse(JSON.stringify({
         ...emptyKernelSettings(),
         ...settings,
+        tailscale_routing: normalizeTailscaleRouting(settings.tailscale_routing),
         kill_switch: Boolean(state.settings.kill_switch),
         kill_switch_allow_lan: Boolean(state.settings.kill_switch_allow_lan),
       }))
@@ -6463,19 +6855,39 @@ function formatDemoHost(host: string): string {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
 }
 
+function redactDemoAuthKeyText(input: string): { text: string; redacted: boolean } {
+  let out = input.replace(/tskey-[A-Za-z0-9_-]+/gi, '••••')
+  out = out.replace(
+    /(\b['"]?auth[-_]key['"]?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s,}\];#]+)/gi,
+    (full, prefix: string) => {
+      const val = full.slice(prefix.length).trim()
+      if (!val || val === '""' || val === "''" || val === '••••' || val === '"••••"' || val === "'••••'") {
+        return full
+      }
+      return `${prefix}••••`
+    },
+  )
+  return { text: out, redacted: out !== input }
+}
+
 function serializeDemoCustomNodeShare(node: CustomNode): CustomNodeShare {
   const fields = parseSimpleYamlMap(node.raw_yaml) ?? {}
   const protocol = (node.protocol || fields.type || '').trim().toLowerCase()
   const server = (fields.server ?? '').trim()
   const port = Number.parseInt(fields.port ?? '', 10)
+  const { text: redactedYaml, redacted: hasSecret } = redactDemoAuthKeyText(node.raw_yaml)
   const fallback = (reason: string): CustomNodeShare => ({
     id: node.id,
     name: node.name,
     protocol,
     uri: null,
     reason,
-    yaml: node.raw_yaml,
+    yaml: redactedYaml,
+    has_secret: hasSecret,
   })
+  if (protocol === 'tailscale') {
+    return fallback('Tailscale 协议暂不支持导出为标准 URI，请改为复制已脱敏 YAML')
+  }
   if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
     return fallback('节点缺少有效的服务器或端口，请改为复制节点 YAML')
   }

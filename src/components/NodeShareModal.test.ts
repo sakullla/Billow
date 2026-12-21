@@ -54,22 +54,61 @@ function find<T extends Element = HTMLElement>(selector: string): T {
 }
 
 describe('NodeShareModal (R7, R10)', () => {
-  it('masks the Tailscale registration key in the YAML preview', async () => {
-    const { store, open, node } = await setupShareModal()
+  it('coordinates with backend auth-key redaction so Tailscale registration keys never leak in preview or copy', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const { backend, store, open, node } = await setupShareModal()
     await store.importCustomNodes('name: office\ntype: tailscale\nauth-key: tskey-auth-example', { kind: 'direct' })
     node.value = store.customNodes.value.nodes[0]!
     open.value = true
     await vi.waitFor(() => {
       const yaml = find('[data-testid="node-share-yaml"]')
-      expect(yaml.textContent).toContain('auth-key: ••••••••')
+      expect(yaml.textContent).toContain('auth-key: ••••')
       expect(yaml.textContent).not.toContain('tskey-auth-example')
     })
+
+    expect(find('[data-testid="node-share-secret-banner"]').textContent).toContain('脱敏')
+    expect(document.querySelector('[data-testid="node-share-toggle-secrets"]')).toBeNull()
+
     const copy = find<HTMLButtonElement>('[data-testid="node-share-copy-yaml"]')
-    expect(copy.disabled).toBe(true)
-    find('[data-testid="node-share-toggle-secrets"]').click()
-    await flushPromises()
     expect(copy.disabled).toBe(false)
-    expect(find('[data-testid="node-share-yaml"]').textContent).toContain('tskey-auth-example')
+    copy.click()
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(writeText.mock.calls[0]![0]).toContain('auth-key: ••••')
+    expect(writeText.mock.calls[0]![0]).not.toContain('tskey-auth-example')
+
+    // Defense-in-depth: even if an older backend returned unredacted auth-key / auth_key, NodeShareModal redacts both preview and copy
+    open.value = false
+    await flushPromises()
+    vi.spyOn(backend, 'exportNodeShare').mockResolvedValueOnce({
+      id: node.value.id,
+      name: 'office',
+      protocol: 'tailscale',
+      uri: null,
+      reason: 'Tailscale 协议暂不支持导出为标准 URI',
+      yaml: 'name: office\ntype: tailscale\nauth_key: preauth-headscale-secret-42\n# token tskey-auth-raw-999',
+      has_secret: false,
+    })
+    open.value = true
+    await vi.waitFor(() => {
+      expect(find('[data-testid="node-share-yaml"]').textContent).toContain('auth_key: ••••')
+    })
+    const rawPreview = find('[data-testid="node-share-yaml"]').textContent ?? ''
+    expect(rawPreview).not.toContain('preauth-headscale-secret-42')
+    expect(rawPreview).not.toContain('tskey-auth-raw-999')
+    expect(find('[data-testid="node-share-secret-banner"]').textContent).toContain('脱敏')
+
+    find<HTMLButtonElement>('[data-testid="node-share-copy-yaml"]').click()
+    await flushPromises()
+    const copied = writeText.mock.calls[1]![0] as string
+    expect(copied).not.toContain('preauth-headscale-secret-42')
+    expect(copied).not.toContain('tskey-auth-raw-999')
+    expect(copied).toContain('auth_key: ••••')
   })
 
   it('lazily renders a QR SVG and copies URI or YAML for supported protocols', async () => {

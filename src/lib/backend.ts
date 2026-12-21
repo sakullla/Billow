@@ -28,6 +28,9 @@ import {
   normalizeSnapshotDiffView,
   normalizeSnapshotMeta,
   normalizeSyncStatus,
+  normalizeTailscaleLogoutResult,
+  normalizeTailscalePingResult,
+  normalizeTailscaleStatus,
   normalizeTrafficHistory,
   normalizeInsights,
   normalizeKillSwitchEvent,
@@ -100,6 +103,9 @@ import {
   type SnapshotMeta,
   type SyncConflictResolution,
   type SyncStatus,
+  type TailscaleLogoutResult,
+  type TailscalePingResult,
+  type TailscaleStatus,
   type ThemePreference,
   type TrafficHistoryView,
   type TrafficRange,
@@ -339,6 +345,9 @@ export interface Backend {
   testGroup(group: string): Promise<Snapshot>
   testAll(): Promise<Snapshot>
   tailscaleLogin(node: string, check: boolean, openOrigin?: string): Promise<TailscaleLogin>
+  tailscaleStatus(node: string): Promise<TailscaleStatus>
+  tailscalePing(node: string, target: string): Promise<TailscalePingResult>
+  tailscaleLogout(node: string): Promise<TailscaleLogoutResult>
   testNode(node: string): Promise<Snapshot>
   /** Retest only currently failed/timed-out nodes globally or inside one group (R3). */
   testFailedNodes(group?: string | null): Promise<Snapshot>
@@ -1028,6 +1037,12 @@ function createRpcBackend(transport: RpcTransport): Backend {
     testGroup: (group) => snap('test_profile_group', { group }),
     testAll: () => snap('test_all_nodes'),
     tailscaleLogin: (node, check, openOrigin) => call<TailscaleLogin>('tailscale_login', { node, check, openOrigin }),
+    tailscaleStatus: async (node) =>
+      normalizeTailscaleStatus(await call<unknown>('tailscale_status', { node })),
+    tailscalePing: async (node, target) =>
+      normalizeTailscalePingResult(await call<unknown>('tailscale_ping', { node, target })),
+    tailscaleLogout: async (node) =>
+      normalizeTailscaleLogoutResult(await call<unknown>('tailscale_logout', { node })),
     testNode: (node) => snap('test_node', { node }),
     testFailedNodes: (group) => snap('test_failed_nodes', { group: group ?? null }),
     cancelNodeTest: async () => Boolean(await call<unknown>('cancel_node_test')),

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { locale, t, tr } from '../lib/i18n'
+import { t, tr } from '../lib/i18n'
 import { insecureReasonLabel } from '../lib/i18n/diagnostics'
 import { encodeQrMatrix } from '../lib/qrEncode'
 import { useStore } from '../lib/store'
@@ -96,6 +96,31 @@ const SENSITIVE_YAML_KEYS = new Set([
 function maskSecretValue(value: string): string {
   if (!value) return '••••••••'
   return '••••••••'
+}
+
+/**
+ * Defense-in-depth redaction for Tailscale/Headscale registration keys (`auth-key` / `auth_key` / `tskey-...`).
+ * Coordinates with backend `export_node_share` (`has_secret`) so plaintext auth keys are never displayed or copied.
+ */
+function redactAuthKeyYaml(yaml: string): string {
+  if (!yaml) return ''
+  let out = yaml.replace(/tskey-[A-Za-z0-9_-]+/gi, '••••')
+  out = out.replace(
+    /(\b['"]?auth[-_]key['"]?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s,}\];#]+)/gi,
+    (full, prefix: string) => {
+      const val = full.slice(prefix.length).trim()
+      if (!val || val === '""' || val === "''" || val === '••••' || val === '"••••"' || val === "'••••'") {
+        return full
+      }
+      return `${prefix}••••`
+    },
+  )
+  return out
+}
+
+function isAuthKeyFieldName(key: string): boolean {
+  const leaf = key.trim().toLowerCase().split('.').pop() ?? ''
+  return leaf === 'auth-key' || leaf === 'auth_key'
 }
 
 function safeDecodeQueryKey(raw: string): string {
@@ -349,14 +374,34 @@ const displayedUri = computed(() => {
   return uri
 })
 
-const hasRegistrationKey = computed(() => /\bauth[-_]key['"]?\s*:/i.test(share.value?.yaml ?? ''))
+const safeYaml = computed(() => redactAuthKeyYaml(share.value?.yaml ?? ''))
+const hasRedactedAuthKey = computed(() => {
+  const raw = share.value?.yaml ?? ''
+  if (share.value?.has_secret) return true
+  if (raw && safeYaml.value !== raw) return true
+  if (share.value?.protocol.toLowerCase() === 'tailscale' && /\bauth[-_]key['"]?\s*:\s*['"]?••••/i.test(safeYaml.value)) {
+    return true
+  }
+  return Boolean(detail.value?.fields.some((field) => isAuthKeyFieldName(field.key) && Boolean(field.value.trim())))
+})
 const maskedYaml = computed(() => {
-  const yaml = share.value?.yaml ?? ''
-  if (!yaml || (!isDetailMode.value && !hasRegistrationKey.value)) return yaml
+  const yaml = safeYaml.value
+  if (!yaml || !isDetailMode.value) return yaml
   return maskYamlSecrets(yaml, detail.value?.fields ?? [])
 })
-const hasMaskedYaml = computed(() => maskedYaml.value !== (share.value?.yaml ?? ''))
-const displayedYaml = computed(() => secretsRevealed.value ? share.value?.yaml ?? '' : maskedYaml.value)
+const hasMaskedYaml = computed(() => maskedYaml.value !== safeYaml.value)
+const displayedYaml = computed(() => (secretsRevealed.value ? safeYaml.value : maskedYaml.value))
+const hasRevealableSecrets = computed(() => {
+  if (detail.value?.share_uri || hasMaskedYaml.value) return true
+  if (!detail.value?.has_sensitive_fields) return false
+  if (detail.value.fields.length === 0) return true
+  return detail.value.fields.some((field) => field.sensitive && !isAuthKeyFieldName(field.key))
+})
+
+function formatDetailFieldValue(field: { key: string; value: string; sensitive: boolean }): string {
+  if (isAuthKeyFieldName(field.key) && field.value.trim()) return '••••'
+  return field.sensitive && !secretsRevealed.value ? maskSecretValue(field.value) : field.value
+}
 
 async function buildQr(uri: string, seq: number) {
   try {
@@ -425,6 +470,7 @@ async function loadDetail(name: string) {
       uri: result.share_uri,
       reason: result.share_unsupported_reason,
       yaml: result.raw_yaml ?? '',
+      has_secret: result.fields.some((field) => isAuthKeyFieldName(field.key) && Boolean(field.value.trim())),
     }
     if (result.share_uri) {
       await buildQr(result.share_uri, seq)
@@ -560,8 +606,8 @@ async function copyUri() {
 }
 
 async function copyYaml() {
-  if (!share.value?.yaml || (hasRegistrationKey.value && !secretsRevealed.value)) return
-  await store.copyText(share.value.yaml, t('customNodes.share.yamlCopied'))
+  if (!safeYaml.value) return
+  await store.copyText(safeYaml.value, t('customNodes.share.yamlCopied'))
 }
 </script>
 
@@ -600,15 +646,21 @@ async function copyYaml() {
       </div>
 
       <div
-        v-if="detail?.has_sensitive_fields || detail?.share_uri || hasMaskedYaml || hasRegistrationKey"
+        v-if="hasRevealableSecrets || hasRedactedAuthKey"
         class="banner info small node-share-secret-bar"
         role="status"
         data-testid="node-share-secret-banner"
       >
         <Icon name="shield" :size="15" />
-        <span v-if="hasRegistrationKey" class="grow">{{ locale === 'en' ? 'This YAML contains a device registration key. Reveal it before copying.' : '配置含入网密钥。请确认接收方可信，显示密钥后才能复制。' }}</span>
+        <span v-if="hasRedactedAuthKey && !hasRevealableSecrets" class="grow">
+          {{ tr('出于安全考虑，入网密钥（auth-key）已自动脱敏，分享或复制的内容不含明文密钥') }}
+        </span>
+        <span v-else-if="hasRedactedAuthKey" class="grow">
+          {{ tr('凭据默认已遮罩，且入网密钥（auth-key）已自动脱敏不会以明文导出') }}
+        </span>
         <span v-else class="grow">{{ tr('凭据与密钥默认已遮罩，分享前请确认接收方可信') }}</span>
         <button
+          v-if="hasRevealableSecrets"
           type="button"
           class="btn ghost sm"
           :aria-pressed="secretsRevealed"
@@ -641,7 +693,7 @@ async function copyYaml() {
           >
             <dt class="mono small muted">{{ field.key }}</dt>
             <dd class="mono small node-detail-param-val" :data-testid="`node-field-${field.key}`">
-              {{ field.sensitive && !secretsRevealed ? maskSecretValue(field.value) : field.value }}
+              {{ formatDetailFieldValue(field) }}
             </dd>
           </div>
         </dl>
@@ -747,12 +799,11 @@ async function copyYaml() {
     <template #footer>
       <button type="button" class="btn ghost" @click="emit('close')">{{ tr('关闭') }}</button>
       <button
-        v-if="share && share.yaml"
+        v-if="share && safeYaml"
         type="button"
         class="btn"
         :class="share.uri ? 'ghost' : 'primary'"
         data-testid="node-share-copy-yaml"
-        :disabled="hasRegistrationKey && !secretsRevealed"
         @click="copyYaml"
       >
         <Icon name="copy" :size="14" />

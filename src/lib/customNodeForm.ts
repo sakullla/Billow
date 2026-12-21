@@ -2,11 +2,11 @@ import { tr } from './i18n'
 import type { SimpleProxyForm } from './types'
 
 /**
- * Multi-protocol visual form model for custom nodes (R7).
+ * Multi-protocol visual form model for custom nodes (R2, R7).
  *
- * Supports lossless bidirectional YAML parsing and serialization across 9
- * mainstream protocols (`socks5`, `http`, `ss`, `trojan`, `vmess`, `vless`,
- * `hysteria2`, `tuic`, `anytls`) while preserving unmapped top-level and
+ * Supports lossless bidirectional YAML parsing and serialization across 10
+ * protocols (`socks5`, `http`, `ss`, `trojan`, `vmess`, `vless`, `hysteria2`,
+ * `tuic`, `anytls`, `tailscale`) while preserving unmapped top-level and
  * nested extension YAML keys (`smux`, `plugin-opts`, `tfo`, `reality-opts`
  * extensions, `ws-opts` extras, `idle-session-*`, etc.) across form ↔ YAML
  * switches and saves.
@@ -22,9 +22,12 @@ export const CUSTOM_NODE_PROTOCOLS = [
   'hysteria2',
   'tuic',
   'anytls',
+  'tailscale',
 ] as const
 
 export type CustomNodeProtocol = (typeof CUSTOM_NODE_PROTOCOLS)[number]
+
+export type TailscaleAuthMode = 'browser' | 'key'
 
 export const PROTOCOL_OPTIONS: readonly { value: CustomNodeProtocol; label: string }[] = [
   { value: 'socks5', label: 'SOCKS5' },
@@ -36,6 +39,7 @@ export const PROTOCOL_OPTIONS: readonly { value: CustomNodeProtocol; label: stri
   { value: 'hysteria2', label: 'Hysteria2' },
   { value: 'tuic', label: 'TUIC' },
   { value: 'anytls', label: 'AnyTLS' },
+  { value: 'tailscale', label: 'Tailscale' },
 ]
 
 export const SS_CIPHERS = [
@@ -108,6 +112,16 @@ export interface CustomNodeForm {
   // TUIC
   congestion_controller: string
   udp_relay_mode: string
+  // Tailscale
+  hostname: string
+  auth_mode: TailscaleAuthMode
+  auth_key: string
+  control_url: string
+  accept_routes: boolean
+  exit_node: string
+  exit_node_allow_lan_access: boolean
+  ephemeral: boolean
+  state_dir: string
   // General
   udp: boolean
 }
@@ -189,6 +203,8 @@ export function normalizeFormProtocol(raw: string): CustomNodeProtocol | null {
       return 'tuic'
     case 'anytls':
       return 'anytls'
+    case 'tailscale':
+      return 'tailscale'
     default:
       return null
   }
@@ -196,6 +212,11 @@ export function normalizeFormProtocol(raw: string): CustomNodeProtocol | null {
 
 export function isSupportedFormProtocol(protocol: string): protocol is CustomNodeProtocol {
   return normalizeFormProtocol(protocol) !== null
+}
+
+/** Serverless protocols (e.g. Tailscale) do not use fixed `server` / `port` fields. */
+export function isServerlessProtocol(protocol: string): boolean {
+  return normalizeFormProtocol(protocol) === 'tailscale'
 }
 
 export function defaultPortForProtocol(protocol: CustomNodeProtocol): number {
@@ -206,6 +227,8 @@ export function defaultPortForProtocol(protocol: CustomNodeProtocol): number {
       return 8080
     case 'ss':
       return 8388
+    case 'tailscale':
+      return 0
     default:
       return 443
   }
@@ -240,6 +263,15 @@ export function defaultCustomNodeForm(protocol: CustomNodeProtocol = 'socks5'): 
     down: '',
     congestion_controller: 'bbr',
     udp_relay_mode: 'native',
+    hostname: '',
+    auth_mode: 'browser',
+    auth_key: '',
+    control_url: '',
+    accept_routes: false,
+    exit_node: '',
+    exit_node_allow_lan_access: false,
+    ephemeral: false,
+    state_dir: '',
     udp: true,
   }
 }
@@ -279,6 +311,11 @@ const MAPPED_KEYS_BY_PROTOCOL: Record<CustomNodeProtocol, ReadonlySet<string>> =
   anytls: new Set([
     'name', 'type', 'server', 'port', 'password', 'sni', 'servername',
     'skip-cert-verify', 'client-fingerprint', 'alpn', 'udp', 'dialer-proxy',
+  ]),
+  tailscale: new Set([
+    'name', 'type', 'hostname', 'auth-key', 'auth_key', 'control-url',
+    'state-dir', 'ephemeral', 'udp', 'accept-routes', 'exit-node',
+    'exit-node-allow-lan-access', 'dialer-proxy',
   ]),
 }
 
@@ -612,6 +649,28 @@ export function parseCustomNodeYaml(
     return found ? unquoteYamlScalar(found.rawValue) : ''
   }
 
+  if (isServerlessProtocol(protocol)) {
+    const form = defaultCustomNodeForm(protocol)
+    form.name = scalar('name') || fallbackName || ''
+    form.hostname = scalar('hostname')
+    form.auth_key = scalar('auth-key') || scalar('auth_key')
+    form.auth_mode = form.auth_key.trim() ? 'key' : 'browser'
+    form.control_url = scalar('control-url')
+    form.state_dir = scalar('state-dir')
+    form.ephemeral = parseBoolScalar(byKey.get('ephemeral')?.rawValue, false)
+    form.udp = parseBoolScalar(byKey.get('udp')?.rawValue, true)
+    form.accept_routes = parseBoolScalar(byKey.get('accept-routes')?.rawValue, false)
+    form.exit_node = scalar('exit-node')
+    form.exit_node_allow_lan_access = parseBoolScalar(byKey.get('exit-node-allow-lan-access')?.rawValue, false)
+    return {
+      form,
+      protocol,
+      extraLines,
+      extraNested,
+      extraFieldCount: countPreservedExtras(extraLines, extraNested),
+    }
+  }
+
   const server = scalar('server')
   const port = Number.parseInt(scalar('port'), 10)
   if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
@@ -733,11 +792,13 @@ export function serializeCustomNodeForm(
   const name = form.name.trim()
   if (name) out.push(`name: ${quoteYamlScalar(name)}`)
   out.push(`type: ${form.protocol}`)
-  const server = form.server.trim()
-  if (server) out.push(`server: ${quoteYamlScalar(server)}`)
-  const port = Number(form.port)
-  if (Number.isInteger(port) && port >= 1 && port <= 65535) {
-    out.push(`port: ${port}`)
+  if (!isServerlessProtocol(form.protocol)) {
+    const server = form.server.trim()
+    if (server) out.push(`server: ${quoteYamlScalar(server)}`)
+    const port = Number(form.port)
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      out.push(`port: ${port}`)
+    }
   }
 
   const pushAlpn = () => {
@@ -894,6 +955,23 @@ export function serializeCustomNodeForm(
       out.push(`udp: ${form.udp ? 'true' : 'false'}`)
       break
     }
+    case 'tailscale': {
+      const hostname = form.hostname.trim()
+      if (hostname) out.push(`hostname: ${quoteYamlScalar(hostname)}`)
+      const authKey = form.auth_mode === 'key' ? form.auth_key.trim() : ''
+      if (authKey) out.push(`auth-key: ${quoteYamlScalar(authKey)}`)
+      const controlUrl = form.control_url.trim()
+      if (controlUrl) out.push(`control-url: ${quoteYamlScalar(controlUrl)}`)
+      const stateDir = form.state_dir.trim()
+      if (stateDir) out.push(`state-dir: ${quoteYamlScalar(stateDir)}`)
+      if (form.ephemeral) out.push('ephemeral: true')
+      out.push(`udp: ${form.udp ? 'true' : 'false'}`)
+      if (form.accept_routes) out.push('accept-routes: true')
+      const exitNode = form.exit_node.trim()
+      if (exitNode) out.push(`exit-node: ${quoteYamlScalar(exitNode)}`)
+      if (form.exit_node_allow_lan_access) out.push('exit-node-allow-lan-access: true')
+      break
+    }
   }
 
   for (const line of extraLines) {
@@ -902,7 +980,125 @@ export function serializeCustomNodeForm(
   return out.join('\n')
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (bare === '::1' || bare === '0:0:0:0:0:0:0:1') return true
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(bare)
+  if (!ipv4) return false
+  const octets = ipv4.slice(1).map(Number)
+  return octets[0] === 127 && octets.every((n) => n >= 0 && n <= 255)
+}
+
+export function validateTailscaleHostname(raw: string): string | null {
+  const hostname = raw.trim()
+  if (!hostname) return null
+  if (hostname.length > 63 || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/.test(hostname)) {
+    return tr('设备主机名仅支持英文字母、数字与连字符，不能以连字符开头或结尾，且不超过 63 位')
+  }
+  return null
+}
+
+export function validateTailscaleControlUrl(raw: string): string | null {
+  const value = raw.trim()
+  if (!value) return null
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return tr('控制服务器地址格式无效，请填写合法 HTTPS 源，例如 https://headscale.example.com')
+  }
+  const allowedScheme =
+    url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname))
+  if (
+    !allowedScheme ||
+    !url.hostname ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== '/' ||
+    url.port === '0'
+  ) {
+    return tr('控制服务器仅允许合法 HTTPS 源（不含路径、查询参数或凭据；仅本地回环测试允许 HTTP）')
+  }
+  return null
+}
+
+export function validateTailscaleStateDir(raw: string): string | null {
+  const value = raw.trim()
+  if (!value) return null
+  if (
+    value.startsWith('/') ||
+    value.includes('\\') ||
+    value.includes(':') ||
+    value.includes('\0')
+  ) {
+    return tr('状态目录须为配置目录内的相对路径，不能包含盘符、反斜杠或父目录跳转')
+  }
+  const segments = value.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) {
+    return tr('状态目录须为配置目录内的相对路径，不能包含盘符、反斜杠或父目录跳转')
+  }
+  return null
+}
+
+export interface TailscaleFormFieldErrors {
+  hostname: string | null
+  auth_key: string | null
+  control_url: string | null
+  state_dir: string | null
+}
+
+export function validateTailscaleFormFields(form: CustomNodeForm): TailscaleFormFieldErrors {
+  return {
+    hostname: validateTailscaleHostname(form.hostname),
+    auth_key:
+      form.auth_mode === 'key' && !form.auth_key.trim()
+        ? tr('选择入网密钥认证时请填写 auth-key')
+        : null,
+    control_url: validateTailscaleControlUrl(form.control_url),
+    state_dir: validateTailscaleStateDir(form.state_dir),
+  }
+}
+
+export interface TailscaleNodeMeta {
+  hostname: string
+  controlUrl: string
+  controlHost: string
+  hasAuthKey: boolean
+  acceptRoutes: boolean
+  exitNode: string
+  ephemeral: boolean
+}
+
+export function parseTailscaleNodeMeta(rawYaml: string, fallbackName = ''): TailscaleNodeMeta {
+  const parsed = parseCustomNodeYaml(rawYaml, fallbackName, 'tailscale')
+  const form = parsed.form
+  const controlUrl = form?.control_url.trim() ?? ''
+  let controlHost = ''
+  if (controlUrl) {
+    try {
+      controlHost = new URL(controlUrl).host
+    } catch {
+      controlHost = controlUrl
+    }
+  }
+  return {
+    hostname: form?.hostname.trim() ?? '',
+    controlUrl,
+    controlHost,
+    hasAuthKey: Boolean(form?.auth_key.trim()),
+    acceptRoutes: Boolean(form?.accept_routes),
+    exitNode: form?.exit_node.trim() ?? '',
+    ephemeral: Boolean(form?.ephemeral),
+  }
+}
+
 export function validateCustomNodeForm(form: CustomNodeForm): string | null {
+  if (isServerlessProtocol(form.protocol)) {
+    const errs = validateTailscaleFormFields(form)
+    return errs.hostname ?? errs.auth_key ?? errs.control_url ?? errs.state_dir ?? null
+  }
   if (!form.server.trim()) return tr('请填写服务器地址')
   const port = Number(form.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {

@@ -87,6 +87,9 @@ import {
   type SnapshotMeta,
   type SyncConflictResolution,
   type SyncStatus,
+  type TailscaleLogoutResult,
+  type TailscalePingResult,
+  type TailscaleStatus,
   type ThemePreference,
   type LanguagePreference,
   type AppMode,
@@ -552,6 +555,8 @@ export function createStore(backend: Backend) {
   const homePinnedGroups = ref<string[]>(loadHomePinnedGroups())
   /** Latest direct latency test result per custom node id (R7). */
   const customNodeDelays = ref<Record<string, CustomNodeDelayResult>>({})
+  /** Latest on-demand Tailscale node status snapshots keyed by runtime node name (R4, R7). */
+  const tailscaleStatuses = ref<Record<string, TailscaleStatus>>({})
   /** Windows optional background service status (R4). */
   const winService = ref<WinServiceStatus | null>(null)
   const winServiceStage = ref<ServiceStage | null>(null)
@@ -2155,6 +2160,7 @@ export function createStore(backend: Backend) {
         invalidateNodeTest(false)
         clearTestProgress()
         customNodeDelays.value = {}
+        tailscaleStatuses.value = {}
       }
     },
   )
@@ -2504,6 +2510,7 @@ export function createStore(backend: Backend) {
     invalidateNodeTest(false)
     retiredRunId = 0
     customNodeDelays.value = {}
+    tailscaleStatuses.value = {}
     dnsQueryOpen.value = false
     dnsQueryPrefill.value = null
     dnsQueryHistory.value = []
@@ -3059,6 +3066,7 @@ export function createStore(backend: Backend) {
     setHomePinnedGroups,
     toggleHomePinnedGroup,
     customNodeDelays,
+    tailscaleStatuses,
     overrideLibrary,
     visualRules,
     visualRuleWarnings,
@@ -3667,6 +3675,22 @@ export function createStore(backend: Backend) {
       backend.exportConnections(filename, content),
     /** Runs outside the action queue: a slow resolver must not hold up other controls. */
     tailscaleLogin: (node: string, check: boolean, openOrigin?: string) => backend.tailscaleLogin(node, check, openOrigin),
+    async tailscaleStatus(node: string): Promise<TailscaleStatus> {
+      const status = await backend.tailscaleStatus(node)
+      tailscaleStatuses.value = { ...tailscaleStatuses.value, [node]: status }
+      return status
+    },
+    tailscalePing: (node: string, target: string): Promise<TailscalePingResult> =>
+      backend.tailscalePing(node, target),
+    async tailscaleLogout(node: string): Promise<TailscaleLogoutResult> {
+      const result = await backend.tailscaleLogout(node)
+      if (node in tailscaleStatuses.value) {
+        const next = { ...tailscaleStatuses.value }
+        delete next[node]
+        tailscaleStatuses.value = next
+      }
+      return result
+    },
     dnsQuery: (name: string, qtype: DnsQueryType) => backend.dnsQuery(name, qtype),
     /** Side-by-side direct vs proxy DNS comparison query outside the action queue (R7). */
     dnsCompareQuery: (name: string, qtype: DnsQueryType, directServer?: string | null): Promise<DnsCompareResult> =>
