@@ -5,7 +5,9 @@ import {
   countPreservedExtras,
   defaultCustomNodeForm,
   defaultPortForProtocol,
+  EMPTY_TAILSCALE_FIELD_ERRORS,
   emptyPreservedNested,
+  hasTailscaleAdvancedValues,
   isServerlessProtocol,
   isSupportedFormProtocol,
   normalizeFormProtocol,
@@ -18,6 +20,7 @@ import {
   TRANSPORT_NETWORKS,
   TUIC_CONGESTION_CONTROLLERS,
   TUIC_UDP_RELAY_MODES,
+  uniqueCustomNodeName,
   validateCustomNodeForm,
   validateTailscaleFormFields,
   VLESS_FLOWS,
@@ -80,6 +83,8 @@ const preservedExtraNested = ref<PreservedNestedBlocks>(emptyPreservedNested())
 
 const MANUAL_FIXED_PROXY = '__manual__'
 
+const advancedOpen = ref(false)
+
 const form = ref<CustomNodeForm>(defaultCustomNodeForm('socks5'))
 const yamlName = ref('')
 const yamlText = ref('')
@@ -96,11 +101,41 @@ const extraFieldCount = computed(() =>
 const proto = computed<CustomNodeProtocol>(() => form.value.protocol)
 const isTailscale = computed(() => isServerlessProtocol(proto.value))
 const isRustEngine = computed(() => (store.snapshot.value.running_engine ?? store.displayedKernel.value.id) === 'rust')
+const currentEngine = computed(() => (isRustEngine.value ? 'rust' : 'mihomo'))
 const tsFieldErrors = computed(() =>
   isTailscale.value
-    ? validateTailscaleFormFields(form.value)
-    : { hostname: null, auth_key: null, control_url: null, state_dir: null },
+    ? validateTailscaleFormFields(form.value, { engine: currentEngine.value })
+    : EMPTY_TAILSCALE_FIELD_ERRORS,
 )
+/** Tailscale advanced options (control-url, state-dir, ephemeral, dialer) are progressively disclosed. */
+const tsAdvancedWrap = computed(() => isTailscale.value && mode.value === 'simple')
+const tsAdvancedSet = computed(() => {
+  const items: string[] = []
+  if (form.value.control_url.trim()) items.push('control-url')
+  if (form.value.state_dir.trim()) items.push('state-dir')
+  if (form.value.ephemeral) items.push('ephemeral')
+  if (dialerChoice.value !== 'direct') items.push(tr('前置代理'))
+  return items
+})
+function tsAdvancedNonDefault(): boolean {
+  return hasTailscaleAdvancedValues(form.value) || dialerChoice.value !== 'direct'
+}
+function onAdvancedToggle(event: Event) {
+  const target = event.target as HTMLElement | null
+  if (target instanceof HTMLDetailsElement) advancedOpen.value = target.open
+}
+const otherCustomNodeNames = computed(() => {
+  const selfId = props.node?.id ?? null
+  return store.customNodes.value.nodes.filter((item) => item.id !== selfId).map((item) => item.name)
+})
+/** Name used when the Tailscale name field is left blank; never collides with existing custom nodes. */
+const suggestedTailscaleName = computed(() =>
+  uniqueCustomNodeName(form.value.hostname.trim() || 'Tailscale', otherCustomNodeNames.value),
+)
+function useAuthKeyMode() {
+  form.value.auth_mode = 'key'
+  error.value = null
+}
 const tsAuthModeOptions = computed((): readonly { id: TailscaleAuthMode; label: string }[] => [
   { id: 'browser', label: tr('浏览器交互授权') },
   { id: 'key', label: tr('入网密钥 (auth-key)') },
@@ -419,6 +454,7 @@ function switchEditMode(next: 'simple' | 'yaml') {
   preservedExtraLines.value = parsed.extraLines
   preservedExtraNested.value = parsed.extraNested
   mode.value = 'simple'
+  if (tsAdvancedNonDefault()) advancedOpen.value = true
 }
 
 function currentDraftSnapshot(): string {
@@ -509,9 +545,10 @@ watch(
       fixedProxyName.value = ''
       preservedExtraLines.value = []
       preservedExtraNested.value = emptyPreservedNested()
-      form.value = defaultCustomNodeForm(startProto)
+      form.value = defaultCustomNodeForm(startProto, { engine: currentEngine.value })
       yamlName.value = ''
       yamlText.value = ''
+      advancedOpen.value = false
       initialSnapshot.value = currentDraftSnapshot()
       return
     }
@@ -531,10 +568,11 @@ watch(
     } else {
       preservedExtraLines.value = []
       preservedExtraNested.value = emptyPreservedNested()
-      form.value = defaultCustomNodeForm('socks5')
+      form.value = defaultCustomNodeForm('socks5', { engine: currentEngine.value })
       form.value.name = node.name
       mode.value = 'yaml'
     }
+    advancedOpen.value = tsAdvancedNonDefault()
     initialSnapshot.value = currentDraftSnapshot()
   },
   { immediate: true },
@@ -552,16 +590,17 @@ async function submit() {
 
   let input: SaveCustomNodeInput
   if (mode.value === 'simple') {
-    const validationErr = validateCustomNodeForm(form.value)
+    const validationErr = validateCustomNodeForm(form.value, { engine: currentEngine.value })
     if (validationErr) {
       error.value = validationErr
+      if (tsFieldErrors.value.control_url || tsFieldErrors.value.state_dir) advancedOpen.value = true
       return
     }
     const serverless = isServerlessProtocol(form.value.protocol)
     const server = serverless ? '' : form.value.server.trim()
     const port = serverless ? 0 : Number(form.value.port)
     const name = serverless
-      ? form.value.name.trim() || form.value.hostname.trim() || 'Tailscale'
+      ? form.value.name.trim() || suggestedTailscaleName.value
       : form.value.name.trim() || `${server}:${port}`
     const normalizedForm: CustomNodeForm = {
       ...form.value,
@@ -651,7 +690,7 @@ async function submit() {
               <input
                 v-model="form.name"
                 type="text"
-                :placeholder="isTailscale ? tr('例如：Office Tailnet') : tr('例如：美国住宅落地')"
+                :placeholder="isTailscale ? tr('留空使用「{0}」', { 0: suggestedTailscaleName }) : tr('例如：美国住宅落地')"
                 data-testid="custom-node-name"
               />
             </label>
@@ -727,16 +766,23 @@ async function submit() {
                   data-testid="custom-node-ts-auth-mode"
                   @update:model-value="(val) => { form.auth_mode = val === 'key' ? 'key' : 'browser'; error = null }"
                 />
-              </div>
-
-              <div
-                v-if="form.auth_mode === 'browser' && !isRustEngine"
-                class="banner info small"
-                role="status"
-                data-testid="custom-node-ts-mihomo-hint"
-              >
-                <Icon name="info" :size="15" />
-                <span>{{ tr('当前为 Mihomo 内核，不支持浏览器交互授权；建议改用入网密钥（auth-key），或切换至 Billow Rust 内核。') }}</span>
+                <p
+                  v-if="tsFieldErrors.auth_mode"
+                  class="field-error small custom-ts-auth-error"
+                  role="alert"
+                  data-testid="custom-node-ts-auth-mode-error"
+                >
+                  <Icon name="alert" :size="13" />
+                  <span class="grow">{{ tsFieldErrors.auth_mode }}</span>
+                  <button
+                    type="button"
+                    class="link-btn small"
+                    data-testid="custom-node-ts-use-auth-key"
+                    @click="useAuthKeyMode"
+                  >
+                    {{ tr('改用入网密钥') }}
+                  </button>
+                </p>
               </div>
 
               <label v-if="form.auth_mode === 'key'" class="field">
@@ -774,24 +820,27 @@ async function submit() {
 
               <div class="field">
                 <span>{{ tr('出口节点 (exit-node)') }}</span>
-                <input
-                  v-model="form.exit_node"
-                  type="text"
-                  class="mono"
-                  spellcheck="false"
-                  :placeholder="tr('留空不使用，可填 auto:any、设备名或 Tailscale IP')"
-                  data-testid="custom-node-ts-exit-node"
-                />
-                <div class="ts-exit-chips">
+                <div class="ts-exit-combo" data-testid="custom-node-ts-exit-field">
+                  <input
+                    v-model="form.exit_node"
+                    type="text"
+                    class="mono grow min0"
+                    spellcheck="false"
+                    :placeholder="tr('留空不使用，可填 auto:any、设备名或 Tailscale IP')"
+                    data-testid="custom-node-ts-exit-node"
+                  />
                   <button
                     type="button"
-                    class="custom-filter-chip"
+                    class="custom-filter-chip ts-exit-auto"
                     :class="{ active: form.exit_node.trim() === 'auto:any' }"
+                    :aria-pressed="form.exit_node.trim() === 'auto:any'"
                     data-testid="custom-node-ts-exit-auto"
                     @click="form.exit_node = form.exit_node.trim() === 'auto:any' ? '' : 'auto:any'"
                   >
                     {{ tr('自动 (auto:any)') }}
                   </button>
+                </div>
+                <div v-if="availableExitPeers.length > 0 || form.exit_node.trim()" class="ts-exit-chips">
                   <button
                     v-for="peer in availableExitPeers"
                     :key="peer.name"
@@ -818,47 +867,7 @@ async function submit() {
                 </div>
               </div>
 
-              <div class="custom-form-grid">
-                <label class="field">
-                  <span>{{ tr('自定义控制服务器 (control-url)') }}</span>
-                  <input
-                    v-model="form.control_url"
-                    type="url"
-                    class="mono"
-                    spellcheck="false"
-                    placeholder="https://controlplane.tailscale.com"
-                    :aria-invalid="Boolean(tsFieldErrors.control_url)"
-                    data-testid="custom-node-ts-control-url"
-                  />
-                  <span
-                    v-if="tsFieldErrors.control_url"
-                    class="field-error small"
-                    role="alert"
-                    data-testid="custom-node-ts-control-url-error"
-                  >{{ tsFieldErrors.control_url }}</span>
-                </label>
-
-                <label class="field">
-                  <span>{{ tr('状态目录 (state-dir)') }}</span>
-                  <input
-                    v-model="form.state_dir"
-                    type="text"
-                    class="mono"
-                    spellcheck="false"
-                    placeholder="tailscale"
-                    :aria-invalid="Boolean(tsFieldErrors.state_dir)"
-                    data-testid="custom-node-ts-state-dir"
-                  />
-                  <span
-                    v-if="tsFieldErrors.state_dir"
-                    class="field-error small"
-                    role="alert"
-                    data-testid="custom-node-ts-state-dir-error"
-                  >{{ tsFieldErrors.state_dir }}</span>
-                </label>
-              </div>
-
-              <div class="custom-inline-toggles">
+              <div class="custom-inline-toggles custom-toggle-grid" :class="{ single: compact }" data-testid="custom-node-ts-toggles">
                 <div class="custom-inline-toggle" :title="tr('接受 Tailnet 中其他设备通告的子网路由')">
                   <span class="custom-inline-toggle-label">{{ tr('接收子网路由') }}</span>
                   <Toggle
@@ -873,14 +882,6 @@ async function submit() {
                     v-model="form.exit_node_allow_lan_access"
                     :label="tr('出口节点允许局域网')"
                     data-testid="custom-node-ts-exit-lan"
-                  />
-                </div>
-                <div class="custom-inline-toggle" :title="tr('仅在内存中保存设备身份，断开后不落盘')">
-                  <span class="custom-inline-toggle-label">{{ tr('临时设备 (ephemeral)') }}</span>
-                  <Toggle
-                    v-model="form.ephemeral"
-                    :label="tr('临时设备 (ephemeral)')"
-                    data-testid="custom-node-ts-ephemeral"
                   />
                 </div>
                 <div class="custom-inline-toggle" :title="tr('允许 DNS 与 QUIC/UDP 流量经此节点转发')">
@@ -1245,6 +1246,74 @@ async function submit() {
         </div>
       </template>
 
+      <component
+        :is="tsAdvancedWrap ? 'details' : 'div'"
+        :class="tsAdvancedWrap ? 'custom-ts-advanced' : 'custom-advanced-passthrough'"
+        :open="tsAdvancedWrap ? advancedOpen || undefined : undefined"
+        :data-testid="tsAdvancedWrap ? 'custom-node-ts-advanced' : undefined"
+        @toggle="onAdvancedToggle"
+      >
+        <summary v-if="tsAdvancedWrap" class="custom-ts-advanced-summary" data-testid="custom-node-ts-advanced-toggle">
+          <Icon name="chevron-right" :size="14" class="custom-ts-advanced-chevron" />
+          <span class="grow">{{ tr('高级') }}</span>
+          <span class="muted small custom-ts-advanced-meta">
+            {{ tsAdvancedSet.length > 0 ? tsAdvancedSet.join(' · ') : tr('控制服务器、状态目录、临时设备、前置代理') }}
+          </span>
+        </summary>
+
+        <div v-if="tsAdvancedWrap" class="custom-form-card stack-sm custom-ts-advanced-body">
+          <div class="custom-form-grid">
+            <label class="field">
+              <span>{{ tr('自定义控制服务器 (control-url)') }}</span>
+              <input
+                v-model="form.control_url"
+                type="url"
+                class="mono"
+                spellcheck="false"
+                placeholder="https://controlplane.tailscale.com"
+                :aria-invalid="Boolean(tsFieldErrors.control_url)"
+                data-testid="custom-node-ts-control-url"
+              />
+              <span
+                v-if="tsFieldErrors.control_url"
+                class="field-error small"
+                role="alert"
+                data-testid="custom-node-ts-control-url-error"
+              >{{ tsFieldErrors.control_url }}</span>
+            </label>
+
+            <label class="field">
+              <span>{{ tr('状态目录 (state-dir)') }}</span>
+              <input
+                v-model="form.state_dir"
+                type="text"
+                class="mono"
+                spellcheck="false"
+                placeholder="tailscale"
+                :aria-invalid="Boolean(tsFieldErrors.state_dir)"
+                data-testid="custom-node-ts-state-dir"
+              />
+              <span
+                v-if="tsFieldErrors.state_dir"
+                class="field-error small"
+                role="alert"
+                data-testid="custom-node-ts-state-dir-error"
+              >{{ tsFieldErrors.state_dir }}</span>
+            </label>
+          </div>
+
+          <div class="custom-inline-toggles custom-toggle-grid" :class="{ single: compact }">
+            <div class="custom-inline-toggle" :title="tr('仅在内存中保存设备身份，断开后不落盘')">
+              <span class="custom-inline-toggle-label">{{ tr('临时设备 (ephemeral)') }}</span>
+              <Toggle
+                v-model="form.ephemeral"
+                :label="tr('临时设备 (ephemeral)')"
+                data-testid="custom-node-ts-ephemeral"
+              />
+            </div>
+          </div>
+        </div>
+
       <div class="custom-form-section">
         <p class="custom-section-title">{{ tr('出站与中转') }}</p>
 
@@ -1362,6 +1431,7 @@ async function submit() {
           </div>
         </div>
       </div>
+      </component>
 
       <label class="field">
         <span>{{ t('customNodes.edit.note') }}</span>
@@ -1424,6 +1494,106 @@ async function submit() {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
+}
+
+/* Exit-node input and its "auto" shortcut read as one field. */
+.ts-exit-combo {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ts-exit-combo > input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ts-exit-auto {
+  flex: none;
+  white-space: nowrap;
+}
+
+.custom-ts-auth-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px 0 0;
+  line-height: 1.45;
+}
+
+.custom-ts-auth-error .link-btn {
+  flex: none;
+}
+
+/* Toggles sit in a two-column grid; one column on narrow screens. */
+.custom-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+
+.custom-toggle-grid .custom-inline-toggle {
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.custom-toggle-grid.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 560px) {
+  .custom-toggle-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.custom-advanced-passthrough {
+  display: contents;
+}
+
+.custom-ts-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.custom-ts-advanced-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 2px;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 500;
+}
+
+.custom-ts-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+
+.custom-ts-advanced-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+}
+
+.custom-ts-advanced-chevron {
+  flex: none;
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.custom-ts-advanced[open] .custom-ts-advanced-chevron {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .custom-ts-advanced-chevron {
+    transition: none;
+  }
 }
 
 .custom-ts-dialer-hint {

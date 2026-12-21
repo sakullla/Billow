@@ -2102,10 +2102,46 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     find<HTMLElement>('[role="option"][data-option-value="tailscale"]').click()
     await flushPromises()
 
-    // Server & port are hidden; Tailscale fields & Mihomo browser-auth hint appear
+    // Server & port are hidden; under Mihomo the auth mode defaults to auth-key
     expect(document.querySelector('[data-testid="custom-node-server"]')).toBeNull()
     expect(document.querySelector('[data-testid="custom-node-port"]')).toBeNull()
-    expect(find('[data-testid="custom-node-ts-mihomo-hint"]').textContent).toContain('Mihomo')
+    expect(find('[data-testid="custom-node-ts-auth-mode"] [data-value="key"]').getAttribute('aria-checked')).toBe('true')
+    expect(document.querySelector('[data-testid="custom-node-ts-auth-key"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="custom-node-ts-auth-mode-error"]')).toBeNull()
+
+    // Mihomo + browser auth: inline reason next to the field and save is blocked
+    await click('[data-testid="custom-node-ts-auth-mode"] [data-value="browser"]')
+    const authReason = find('[data-testid="custom-node-ts-auth-mode-error"]').textContent ?? ''
+    expect(authReason).toContain('Mihomo')
+    expect(authReason).toContain('Billow Rust')
+    const nodesBefore = store.customNodes.value.nodes.length
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+    expect(find('[data-testid="custom-node-edit-error"]').textContent).toContain('Mihomo')
+    expect(store.customNodes.value.nodes.length).toBe(nodesBefore)
+    await click('[data-testid="custom-node-ts-use-auth-key"]')
+    expect(find('[data-testid="custom-node-ts-auth-mode"] [data-value="key"]').getAttribute('aria-checked')).toBe('true')
+    expect(document.querySelector('[data-testid="custom-node-ts-auth-mode-error"]')).toBeNull()
+    await setInput('[data-testid="custom-node-ts-auth-key"]', 'tskey-auth-visual-123')
+
+    // Progressive disclosure: advanced options are collapsed for a new node; toggles use a grid
+    const advanced = find<HTMLDetailsElement>('[data-testid="custom-node-ts-advanced"]')
+    expect(advanced.tagName).toBe('DETAILS')
+    expect(advanced.open).toBe(false)
+    for (const id of ['custom-node-ts-control-url', 'custom-node-ts-state-dir', 'custom-node-ts-ephemeral', 'edit-mode-chain']) {
+      expect(advanced.querySelector(`[data-testid="${id}"]`), id).not.toBeNull()
+    }
+    const toggles = find('[data-testid="custom-node-ts-toggles"]')
+    expect(toggles.classList.contains('custom-toggle-grid')).toBe(true)
+    for (const id of ['custom-node-ts-accept-routes', 'custom-node-ts-exit-lan', 'custom-node-udp']) {
+      expect(toggles.querySelector(`[data-testid="${id}"]`), id).not.toBeNull()
+    }
+    expect(toggles.querySelector('[data-testid="custom-node-ts-ephemeral"]')).toBeNull()
+    const exitField = find('[data-testid="custom-node-ts-exit-field"]')
+    expect(exitField.querySelector('[data-testid="custom-node-ts-exit-node"]')).not.toBeNull()
+    expect(exitField.querySelector('[data-testid="custom-node-ts-exit-auto"]')).not.toBeNull()
+    advanced.open = true
+    await flushPromises()
 
     // Invalid HTTPS control-url shows inline error and blocks save
     await setInput('[data-testid="custom-node-name"]', 'Office Tailnet')
@@ -2174,6 +2210,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await openCustomNodeMenuItem(savedNode!.id, `edit-custom-node-${savedNode!.id}`)
     expect(document.querySelector('[data-testid="custom-node-simple-form"]')).not.toBeNull()
     expect(find<HTMLInputElement>('[data-testid="custom-node-ts-hostname"]').value).toBe('work-mac')
+    // Saved non-default control-url / state-dir / dialer auto-expand the advanced section
+    expect(find<HTMLDetailsElement>('[data-testid="custom-node-ts-advanced"]').open).toBe(true)
+    expect(find<HTMLInputElement>('[data-testid="custom-node-ts-control-url"]').value).toBe('https://headscale.example.com')
+    expect(find('[data-testid="custom-node-ts-auth-mode"] [data-value="key"]').getAttribute('aria-checked')).toBe('true')
     await click('.modal-head .icon-btn')
 
     // 3. One-click Tailscale workspace button routes to Settings -> Tailscale
@@ -2311,6 +2351,47 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(uriParseErr.errors).toHaveLength(1)
     expect(uriParseErr.errors[0]?.source).not.toContain('tskey-auth-leak-uri-999')
     expect(uriParseErr.errors[0]?.source).toContain('••••')
+  })
+
+  it('R8: Tailscale form defaults to browser auth on Rust, saves directly, and names blank nodes without collisions', async () => {
+    const { store } = await setupProfiles()
+    await finishDemo(store.importCustomNodes('name: Tailscale\ntype: tailscale\nauth-key: tskey-existing\nudp: true', { kind: 'direct' }))
+    expect(store.customNodes.value.nodes.some((n) => n.name === 'Tailscale')).toBe(true)
+
+    // Mihomo: blank name with auth-key saves as "Tailscale 2"
+    await openCustomNodesMoreItem('open-custom-add')
+    find<HTMLButtonElement>('[data-testid="custom-node-protocol"]').click()
+    await flushPromises()
+    find<HTMLElement>('[role="option"][data-option-value="tailscale"]').click()
+    await flushPromises()
+    expect(find<HTMLInputElement>('[data-testid="custom-node-name"]').placeholder).toContain('Tailscale 2')
+    await setInput('[data-testid="custom-node-ts-auth-key"]', 'tskey-auth-second')
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+    expect(store.customNodes.value.nodes.map((n) => n.name)).toContain('Tailscale 2')
+
+    // Rust: browser auth is the default and saves without an auth-key
+    await Promise.all([store.setEngine('rust'), waitDemo(800)])
+    await flushPromises()
+    await openCustomNodesMoreItem('open-custom-add')
+    find<HTMLButtonElement>('[data-testid="custom-node-protocol"]').click()
+    await flushPromises()
+    find<HTMLElement>('[role="option"][data-option-value="tailscale"]').click()
+    await flushPromises()
+    expect(find('[data-testid="custom-node-ts-auth-mode"] [data-value="browser"]').getAttribute('aria-checked')).toBe('true')
+    expect(document.querySelector('[data-testid="custom-node-ts-auth-mode-error"]')).toBeNull()
+    expect(document.querySelector('[data-testid="custom-node-ts-auth-key"]')).toBeNull()
+    await click('[data-testid="custom-node-save"]')
+    await waitDemo()
+    expect(document.querySelector('[data-testid="custom-node-edit-error"]')).toBeNull()
+    const third = store.customNodes.value.nodes.find((n) => n.name === 'Tailscale 3')
+    expect(third?.protocol).toBe('tailscale')
+    expect(third?.raw_yaml).not.toContain('auth-key')
+
+    // Editing an existing browser-auth node keeps its saved auth mode
+    await openCustomNodeMenuItem(third!.id, `edit-custom-node-${third!.id}`)
+    expect(find('[data-testid="custom-node-ts-auth-mode"] [data-value="browser"]').getAttribute('aria-checked')).toBe('true')
+    expect(find<HTMLDetailsElement>('[data-testid="custom-node-ts-advanced"]').open).toBe(false)
   })
 
   it('distinguishes Tailscale live phases (authorized, idle, connecting, etc.) on custom node cards (R4, R7)', async () => {

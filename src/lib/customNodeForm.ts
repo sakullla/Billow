@@ -234,7 +234,26 @@ export function defaultPortForProtocol(protocol: CustomNodeProtocol): number {
   }
 }
 
-export function defaultCustomNodeForm(protocol: CustomNodeProtocol = 'socks5'): CustomNodeForm {
+/** Kernel engine that will run the node; drives engine-specific defaults and validation. */
+export type CustomNodeEngine = 'mihomo' | 'rust'
+
+export interface CustomNodeFormOptions {
+  engine?: CustomNodeEngine | string | null
+}
+
+/**
+ * Default Tailscale auth mode for a brand-new node: Mihomo cannot complete the
+ * interactive browser login, so it defaults to an auth-key; Billow Rust defaults
+ * to browser authorization. Without a known engine the legacy default is kept.
+ */
+export function defaultTailscaleAuthMode(engine?: CustomNodeEngine | string | null): TailscaleAuthMode {
+  return engine === 'mihomo' ? 'key' : 'browser'
+}
+
+export function defaultCustomNodeForm(
+  protocol: CustomNodeProtocol = 'socks5',
+  options: CustomNodeFormOptions = {},
+): CustomNodeForm {
   return {
     name: '',
     protocol,
@@ -264,7 +283,7 @@ export function defaultCustomNodeForm(protocol: CustomNodeProtocol = 'socks5'): 
     congestion_controller: 'bbr',
     udp_relay_mode: 'native',
     hostname: '',
-    auth_mode: 'browser',
+    auth_mode: defaultTailscaleAuthMode(options.engine),
     auth_key: '',
     control_url: '',
     accept_routes: false,
@@ -1044,14 +1063,38 @@ export function validateTailscaleStateDir(raw: string): string | null {
 
 export interface TailscaleFormFieldErrors {
   hostname: string | null
+  auth_mode: string | null
   auth_key: string | null
   control_url: string | null
   state_dir: string | null
 }
 
-export function validateTailscaleFormFields(form: CustomNodeForm): TailscaleFormFieldErrors {
+export const EMPTY_TAILSCALE_FIELD_ERRORS: Readonly<TailscaleFormFieldErrors> = Object.freeze({
+  hostname: null,
+  auth_mode: null,
+  auth_key: null,
+  control_url: null,
+  state_dir: null,
+})
+
+/** Mihomo cannot run the interactive browser login, so such a node would never come online. */
+export function validateTailscaleAuthMode(
+  authMode: TailscaleAuthMode,
+  engine?: CustomNodeEngine | string | null,
+): string | null {
+  if (engine === 'mihomo' && authMode === 'browser') {
+    return tr('Mihomo 内核不支持浏览器授权，请填写入网密钥或切换到 Billow Rust 内核')
+  }
+  return null
+}
+
+export function validateTailscaleFormFields(
+  form: CustomNodeForm,
+  options: CustomNodeFormOptions = {},
+): TailscaleFormFieldErrors {
   return {
     hostname: validateTailscaleHostname(form.hostname),
+    auth_mode: validateTailscaleAuthMode(form.auth_mode, options.engine),
     auth_key:
       form.auth_mode === 'key' && !form.auth_key.trim()
         ? tr('选择入网密钥认证时请填写 auth-key')
@@ -1094,10 +1137,38 @@ export function parseTailscaleNodeMeta(rawYaml: string, fallbackName = ''): Tail
   }
 }
 
-export function validateCustomNodeForm(form: CustomNodeForm): string | null {
+/** True when any progressively-disclosed Tailscale option differs from its default. */
+export function hasTailscaleAdvancedValues(form: CustomNodeForm): boolean {
+  return Boolean(form.control_url.trim() || form.state_dir.trim() || form.ephemeral)
+}
+
+/**
+ * Return `base` (or `base 2`, `base 3` …) so that it does not collide with any
+ * of `existingNames` (case-insensitive, trimmed).
+ */
+export function uniqueCustomNodeName(base: string, existingNames: Iterable<string>): string {
+  const root = base.trim() || 'Tailscale'
+  const taken = new Set<string>()
+  for (const name of existingNames) {
+    const key = name.trim().toLowerCase()
+    if (key) taken.add(key)
+  }
+  if (!taken.has(root.toLowerCase())) return root
+  for (let n = 2; ; n += 1) {
+    const candidate = `${root} ${n}`
+    if (!taken.has(candidate.toLowerCase())) return candidate
+  }
+}
+
+export function validateCustomNodeForm(
+  form: CustomNodeForm,
+  options: CustomNodeFormOptions = {},
+): string | null {
   if (isServerlessProtocol(form.protocol)) {
-    const errs = validateTailscaleFormFields(form)
-    return errs.hostname ?? errs.auth_key ?? errs.control_url ?? errs.state_dir ?? null
+    const errs = validateTailscaleFormFields(form, options)
+    return (
+      errs.hostname ?? errs.auth_mode ?? errs.auth_key ?? errs.control_url ?? errs.state_dir ?? null
+    )
   }
   if (!form.server.trim()) return tr('请填写服务器地址')
   const port = Number(form.port)

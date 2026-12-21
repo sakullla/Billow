@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest'
 import {
   CUSTOM_NODE_PROTOCOLS,
   defaultCustomNodeForm,
+  defaultTailscaleAuthMode,
+  hasTailscaleAdvancedValues,
   isServerlessProtocol,
   normalizeFormProtocol,
   parseCustomNodeYaml,
   parseTailscaleNodeMeta,
   quoteYamlScalar,
   serializeCustomNodeForm,
+  uniqueCustomNodeName,
   validateCustomNodeForm,
   validateTailscaleFormFields,
 } from './customNodeForm'
@@ -388,5 +391,60 @@ describe('customNodeForm', () => {
     expect(validateCustomNodeForm(form)).toBeTruthy()
     form.auth_key = 'tskey-auth-ok'
     expect(validateCustomNodeForm(form)).toBeNull()
+  })
+
+  it('defaults Tailscale auth mode by engine and blocks browser auth under Mihomo only', () => {
+    expect(defaultTailscaleAuthMode('mihomo')).toBe('key')
+    expect(defaultTailscaleAuthMode('rust')).toBe('browser')
+    expect(defaultTailscaleAuthMode()).toBe('browser')
+    expect(defaultCustomNodeForm('tailscale', { engine: 'mihomo' }).auth_mode).toBe('key')
+    expect(defaultCustomNodeForm('tailscale', { engine: 'rust' }).auth_mode).toBe('browser')
+
+    const rust = defaultCustomNodeForm('tailscale', { engine: 'rust' })
+    expect(validateTailscaleFormFields(rust, { engine: 'rust' }).auth_mode).toBeNull()
+    expect(validateCustomNodeForm(rust, { engine: 'rust' })).toBeNull()
+
+    const browserOnMihomo = defaultCustomNodeForm('tailscale', { engine: 'mihomo' })
+    browserOnMihomo.auth_mode = 'browser'
+    const reason = validateTailscaleFormFields(browserOnMihomo, { engine: 'mihomo' }).auth_mode
+    expect(reason).toContain('Mihomo')
+    expect(reason).toContain('Billow Rust')
+    expect(validateCustomNodeForm(browserOnMihomo, { engine: 'mihomo' })).toBe(reason)
+
+    // Mihomo + key: the existing auth-key requirement still applies
+    const keyOnMihomo = defaultCustomNodeForm('tailscale', { engine: 'mihomo' })
+    expect(validateCustomNodeForm(keyOnMihomo, { engine: 'mihomo' })).toBeTruthy()
+    keyOnMihomo.auth_key = 'tskey-auth-ok'
+    expect(validateCustomNodeForm(keyOnMihomo, { engine: 'mihomo' })).toBeNull()
+
+    // Editing keeps the saved auth mode: YAML parsing does not depend on the engine
+    expect(parseCustomNodeYaml('name: A\ntype: tailscale\nhostname: a', 'A').form?.auth_mode).toBe('browser')
+    expect(
+      parseCustomNodeYaml('name: B\ntype: tailscale\nauth-key: tskey-x', 'B').form?.auth_mode,
+    ).toBe('key')
+
+    // Non-Tailscale protocols ignore the engine
+    const vless = defaultCustomNodeForm('vless', { engine: 'mihomo' })
+    vless.server = 'a.example.com'
+    vless.uuid = '11111111-1111-1111-1111-111111111111'
+    expect(validateCustomNodeForm(vless, { engine: 'mihomo' })).toBeNull()
+  })
+
+  it('detects non-default Tailscale advanced values', () => {
+    const form = defaultCustomNodeForm('tailscale')
+    expect(hasTailscaleAdvancedValues(form)).toBe(false)
+    expect(hasTailscaleAdvancedValues({ ...form, control_url: 'https://hs.example.com' })).toBe(true)
+    expect(hasTailscaleAdvancedValues({ ...form, state_dir: 'ts' })).toBe(true)
+    expect(hasTailscaleAdvancedValues({ ...form, ephemeral: true })).toBe(true)
+    expect(hasTailscaleAdvancedValues({ ...form, accept_routes: true, exit_node: 'auto:any' })).toBe(false)
+  })
+
+  it('generates node names that do not collide with existing custom nodes', () => {
+    expect(uniqueCustomNodeName('Tailscale', [])).toBe('Tailscale')
+    expect(uniqueCustomNodeName('Tailscale', ['HK'])).toBe('Tailscale')
+    expect(uniqueCustomNodeName('Tailscale', ['Tailscale'])).toBe('Tailscale 2')
+    expect(uniqueCustomNodeName('Tailscale', ['tailscale ', 'Tailscale 2'])).toBe('Tailscale 3')
+    expect(uniqueCustomNodeName('  ', ['Tailscale'])).toBe('Tailscale 2')
+    expect(uniqueCustomNodeName('work-mac', ['work-mac'])).toBe('work-mac 2')
   })
 })
