@@ -259,7 +259,7 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
   it('keeps the renamed node selected after editing when multiple Tailscale nodes exist', async () => {
     const { wrapper, store } = await setup('macos', false, 'outbound')
     await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: office\nudp: true')
-    await store.importCustomNodes('name: Lab\ntype: tailscale\nhostname: lab\nudp: true')
+    await store.importCustomNodes('name: Lab\ntype: tailscale\nhostname: lab\nauth-key: tskey-lab\nudp: true')
     await flushPromises()
 
     // Select the second node ("Lab") and rename it via the in-place editor.
@@ -453,18 +453,72 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
   })
 
-  it('shows clear Mihomo differences while keeping node editing, managed routing and coexistence available', async () => {
+  it('renders exactly one solid 新建 action and a non-togglable routing switch when no node exists (R7)', async () => {
+    const { wrapper, store, save } = await setup('macos', false, 'outbound')
+    expect(store.snapshot.value.custom_nodes.nodes.some((n) => n.protocol === 'tailscale')).toBe(false)
+    const solid = wrapper.findAll('.btn.primary')
+    expect(solid).toHaveLength(1)
+    expect(solid[0]!.attributes('data-testid')).toBe('tailscale-hero-primary')
+    expect(solid[0]!.text()).toBe('新建 Tailscale 节点')
+    expect(wrapper.text().match(/新建 Tailscale 节点/g)).toHaveLength(1)
+    expect(wrapper.find('[data-testid="tailscale-create-node"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-empty-create"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('未配置')
+
+    // Managed routing explains the prerequisite and cannot be switched on without a node.
+    const toggle = wrapper.get('[data-testid="tailscale-routing-toggle"]')
+    expect(toggle.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="tailscale-routing-row"]').text()).toContain('需要先新建一个 Tailscale 节点')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(save).not.toHaveBeenCalled()
+
+    // Once a node exists, the section header offers 新建节点 as a secondary action.
+    await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nauth-key: tskey-secret\nudp: true')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="tailscale-create-node"]').classes()).not.toContain('primary')
+    expect(wrapper.get('[data-testid="tailscale-routing-toggle"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('walks Mihomo through enable, overlay and kernel start with one hero action and no stacked notices (R7)', async () => {
     const { wrapper, store } = await setup('macos', false, 'outbound')
     await store.setEngine('mihomo')
+    await store.setCustomNodesOverlay(false)
     await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nauth-key: tskey-secret\nudp: true')
-    await store.setCustomNodesOverlay(true)
+    await flushPromises()
+    const hero = () => wrapper.get('[data-testid="tailscale-hero-primary"]')
+    const badge = () => wrapper.get('[data-testid="tailscale-overview-badge"]').text()
+    const solidCount = () => wrapper.findAll('.btn.primary').length
+
+    // Not overlaid → 叠加到当前订阅 (never 编辑节点, never 已配置).
+    expect(badge()).toBe('待接入')
+    expect(hero().text()).toBe('叠加到当前订阅')
+    expect(solidCount()).toBe(1)
+    expect(wrapper.get('[data-testid="tailscale-stage-checklist"] [aria-current="step"]').attributes('data-step')).toBe('runtime')
+
+    await hero().trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.custom_nodes.overlay_enabled).toBe(true))
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="tailscale-mihomo-notice"]').exists()).toBe(true)
+    // In the runtime but kernel stopped → 启动内核; only one explanation of the blocker is visible.
+    expect(store.snapshot.value.kernel_running).toBe(false)
+    expect(badge()).toBe('内核未运行')
+    expect(hero().text()).toBe('启动内核')
+    expect(wrapper.text().match(/内核未运行/g)).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('当前为 Mihomo 内核')
+    expect(solidCount()).toBe(1)
+    await hero().trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.kernel_running).toBe(true))
+    await flushPromises()
+
+    // Running → 已接入, routing is the next step, checklist and auth/peer sections stay hidden for Mihomo.
+    expect(badge()).toBe('已接入')
+    expect(hero().text()).toBe('设置托管分流')
+    expect(wrapper.find('[data-testid="tailscale-stage-checklist"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="tailscale-login"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="tailscale-peers-section"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="tailscale-routing-section"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="tailscale-edit-node"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="tailscale-selected-node"] .srow-title').classes()).not.toContain('mono')
 
     // Opening in-place visual editor works directly from TailscalePane
     await wrapper.get('[data-testid="tailscale-edit-node"]').trigger('click')
@@ -472,6 +526,19 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(wrapper.find('[data-testid="custom-node-simple-form"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="custom-node-ts-hostname"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="custom-node-ts-auth-key"]').exists()).toBe(true)
+  })
+
+  it('asks Mihomo users to add an auth key to a browser-auth node instead of starting the kernel', async () => {
+    const { wrapper, store } = await setup('macos', false, 'outbound')
+    await store.setEngine('mihomo')
+    await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
+    await store.setCustomNodesOverlay(true)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('待填写密钥')
+    expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('填写入网密钥')
+    await wrapper.get('[data-testid="tailscale-hero-primary"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="custom-node-ts-hostname"]').exists()).toBe(true)
   })
 
   it('distinguishes authorized, idle (with/without auth-key), and connecting phases and connects Tailnet in one click', async () => {

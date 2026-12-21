@@ -233,6 +233,18 @@ describe('CommandPalette', () => {
     expect(document.activeElement).toBe(trigger)
   })
 
+  it('lists Tailscale and opens its workspace category directly (R6)', async () => {
+    const { wrapper } = mountPalette()
+    await settle()
+    expect(option('setting:tailscale')).not.toBeNull()
+    search('Tailscale')
+    await nextTick()
+    expect(option('setting:tailscale')).not.toBeNull()
+    option('setting:tailscale')!.click()
+    expect(wrapper.emitted('open-settings')).toEqual([['tailscale']])
+    wrapper.unmount()
+  })
+
   it('opens a settings category through its own event', async () => {
     const { wrapper } = mountPalette()
     await settle()

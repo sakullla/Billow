@@ -49,23 +49,25 @@ function reachable(id: string, ctx: PlatformContext): boolean {
 }
 
 describe('settings catalog (7-category consolidation)', () => {
-  it('has seven cohesive categories in three groups owning all twelve panes', () => {
+  it('has eight cohesive categories in three groups owning all twelve panes', () => {
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
+      'general', 'appearance', 'proxy', 'network', 'tailscale', 'nodes', 'kernel', 'about',
     ])
     expect(SETTINGS_PANES).toHaveLength(12)
     expect(SETTINGS_INDEX).toHaveLength(102)
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'network')?.panes).toEqual(['network', 'dns', 'tailscale'])
+    // R6: Tailscale is its own category (category → workspace), so Network & DNS keeps two sub-tabs.
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'network')?.panes).toEqual(['network', 'dns'])
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'tailscale')).toMatchObject({ panes: ['tailscale'], group: 'connection' })
     const desktop = groupedCategories(CONTEXTS.mac!)
     expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['proxy', 'network', 'nodes']],
+      ['connection', ['proxy', 'network', 'tailscale', 'nodes']],
       ['app', ['general', 'appearance']],
       ['system', ['kernel', 'about']],
     ])
     // Mobile hides only the desktop takeover category (6 categories total).
     const android = groupedCategories(CONTEXTS.android!)
     expect(android.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['network', 'nodes']],
+      ['connection', ['network', 'tailscale', 'nodes']],
       ['app', ['general', 'appearance']],
       ['system', ['kernel', 'about']],
     ])
@@ -118,7 +120,7 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(resolveSettingsTab('network', 'wifi-scene')).toBe('general')
     expect(resolveSettingsTab('network', 'tailscale')).toBe('tailscale')
     expect(resolveSettingsTab('tailscale')).toBe('tailscale')
-    expect(categoryOf('tailscale').id).toBe('network')
+    expect(categoryOf('tailscale').id).toBe('tailscale')
     expect(resolveSettingsTab('backup', 'app-update')).toBe('about')
     expect(resolveSettingsTab('general', 'custom-nodes')).toBe('general')
     expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
@@ -152,5 +154,11 @@ describe('settings catalog (7-category consolidation)', () => {
     )
     expect(ids('MagicDNS', CONTEXTS.ios)).toEqual(expect.arrayContaining(['tailscale', 'tailscale-routing']))
     expect(ids('官方客户端共存', CONTEXTS.android)).toContain('tailscale-coexistence')
+    // R6: "Tailscale", "MagicDNS" and "共存" all land on the Tailscale category.
+    for (const term of ['Tailscale', 'MagicDNS', '共存']) {
+      const hits = searchSettings(term, CONTEXTS.mac!)
+      expect(hits.length, term).toBeGreaterThan(0)
+      expect(hits.every((entry) => categoryOf(entry.tab).id === 'tailscale'), term).toBe(true)
+    }
   })
 })

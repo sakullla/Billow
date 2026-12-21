@@ -17,6 +17,7 @@ import {
 } from '../lib/settings/catalog'
 import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
+import { tailscaleSummaryOf } from '../lib/tailscaleStage'
 import { WEB_SESSION } from '../lib/webSession'
 import { vDragScroll } from '../lib/ui/dragScroll'
 import { haptic } from '../lib/ui/haptics'
@@ -54,6 +55,14 @@ const platform = computed(() => ({
 }))
 const categories = computed(() => visibleCategories(platform.value))
 const groups = computed(() => groupedCategories(platform.value))
+
+/** Live Tailscale stage for the category pill and the phone row (shared stage model, ADR-1). */
+const tailscale = computed(() => tailscaleSummaryOf(store, Boolean(webSession?.isServerMode.value)))
+function categoryState(id: CategoryId): { label: string; on: boolean; warn: boolean } | null {
+  if (id !== 'tailscale' || tailscale.value.kind === 'none') return null
+  const { tone, label } = tailscale.value
+  return { label, on: tone === 'good', warn: tone === 'warn' || tone === 'poor' }
+}
 
 /** Phone root lists grouped categories + Tools entry; desktop always shows a category. */
 const atRoot = computed(() => props.compact && store.settingsTab.value === 'home')
@@ -147,16 +156,10 @@ function summary(id: CategoryId): string {
       const port = tr('端口 {0}', { 0: s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890 })
       const parts = [port]
       if (s.settings.dns_override) parts.push('DNS')
-      const hasTsNode =
-        s.custom_nodes.nodes.some((n) => n.enabled && n.protocol.toLowerCase() === 'tailscale') ||
-        s.node_catalog.some((g) => g.nodes.some((n) => n.node_type.toLowerCase() === 'tailscale'))
-      const hasTsBypass = Boolean(
-        (webSession?.isServerMode.value || (!store.isAndroid.value && !store.isIos.value && !s.packet_tunnel)) &&
-          (s.settings.system_proxy.tailscale_bypass || '').trim(),
-      )
-      if (hasTsNode || hasTsBypass) parts.push('Tailscale')
       return parts.join(' · ')
     }
+    case 'tailscale':
+      return tailscale.value.label
     case 'nodes':
       return s.settings.test_timeout_ms ? `${s.settings.test_timeout_ms} ms` : tr('默认')
     case 'kernel': {
@@ -599,6 +602,12 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
           <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
           <span class="settings-tab-label">{{ category.label() }}</span>
           <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+          <span
+            v-else-if="categoryState(category.id)"
+            class="settings-subtab-state"
+            :class="{ on: categoryState(category.id)!.on, warn: categoryState(category.id)!.warn }"
+            :data-testid="`pane-status-${category.id}`"
+          >{{ categoryState(category.id)!.label }}</span>
         </button>
         <button
           v-if="category.id === 'network' && store.isAndroid.value"

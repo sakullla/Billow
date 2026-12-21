@@ -910,7 +910,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('lists seven categories in a flat horizontal desktop bar, routes legacy tabs, and auto-expands collapsible advanced sections on search (R4, R7)', async () => {
+  it('lists eight categories in a flat horizontal desktop bar, routes legacy tabs, and auto-expands collapsible advanced sections on search (R4, R7)', async () => {
     // Desktop: flat single-column workspace without inner sidebar or duplicate h2; legacy openSettings('behavior', ...) lands on 节点与测速; search unfolds <details>.
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
@@ -929,9 +929,9 @@ describe('SettingsView & panes (T7)', () => {
       expect(nav.element.tagName).toBe('NAV')
       expect(nav.classes()).toContain('settings-nav-bar')
       const desktopTabs = nav.findAll('.settings-tab').map((el) => el.attributes('data-value'))
-      expect(desktopTabs).toEqual(['general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about'])
+      expect(desktopTabs).toEqual(['general', 'appearance', 'proxy', 'network', 'tailscale', 'nodes', 'kernel', 'about'])
       expect(nav.findAll('.settings-tab').map((el) => el.text())).toEqual([
-        '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与测速', '内核与备份', '关于',
+        '通用', '外观与首页', '代理与接管', '网络与 DNS', 'Tailscale', '节点与测速', '内核与备份', '关于',
       ])
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
@@ -1058,7 +1058,7 @@ describe('SettingsView & panes (T7)', () => {
       const groups = androidWrapper.findAll('section.sgroup[data-group]')
       expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
       expect(groups.map((group) => group.findAll('[data-testid^="open-"]').map((row) => row.attributes('data-testid')))).toEqual([
-        ['open-network', 'open-apps', 'open-nodes'],
+        ['open-network', 'open-apps', 'open-tailscale', 'open-nodes'],
         ['open-general', 'open-appearance'],
         ['open-kernel', 'open-tools', 'open-about'],
       ])
@@ -1816,7 +1816,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('registers Tailscale as the third Network & DNS sub-tab with live status pill, lightweight NetworkPane jump and search deep-linking (R1)', async () => {
+  it('makes Tailscale its own category (two navigation levels) with a live stage pill, NetworkPane jump and search deep-linking (R6, R7)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -1828,20 +1828,22 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Network & DNS shows 3 sub-tabs: Ports & LAN, DNS & Sniffing, Tailscale.
+      // Network & DNS keeps only Ports & LAN and DNS & Sniffing.
       await wrapper.get('[data-testid="open-network"]').trigger('click')
       await flushPromises()
       const subtabs = wrapper.findAll('[data-testid="settings-subtabs"] [role="tab"]')
-      expect(subtabs.map((el) => el.attributes('data-subtab'))).toEqual(['network', 'dns', 'tailscale'])
+      expect(subtabs.map((el) => el.attributes('data-subtab'))).toEqual(['network', 'dns'])
+      expect(wrapper.find('[data-testid="pane-status-tailscale"]').exists()).toBe(false)
 
-      // Lightweight entry in NetworkPane jumps straight to the Tailscale sub-tab.
+      // Lightweight entry in NetworkPane jumps to the Tailscale category: category → workspace, no sub-tab strip.
       await wrapper.get('[data-testid="open-tailscale-pane"]').trigger('click')
       await flushPromises()
       expect(store.settingsTab.value).toBe('tailscale')
-      expect(wrapper.get('[data-testid="subtab-tailscale"]').attributes('aria-selected')).toBe('true')
-      expect(wrapper.find('[data-testid="tailscale-workspace"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="open-tailscale"]').attributes('aria-current')).toBe('page')
+      expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
+      expect(wrapper.find('[data-pane="tailscale"] [data-testid="tailscale-workspace"]').exists()).toBe(true)
 
-      // Applying coexistence bypass updates the sub-tab live status pill to 共存中.
+      // Applying coexistence bypass updates the category pill to 共存中.
       await store.saveSettings({
         system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: 'network' },
       })
@@ -1850,23 +1852,37 @@ describe('SettingsView & panes (T7)', () => {
 
       // Adding an un-overlaid Tailscale node does not falsely flag 规则冲突; enabling overlay does.
       await store.setCustomNodesOverlay(false)
-      await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
+      await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nauth-key: tskey-office\nudp: true')
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('共存中')
       await store.setCustomNodesOverlay(true)
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('规则冲突')
-      // On non-coexistence-editable packet_tunnel builds, bypass conflict pill is suppressed.
+      // On non-coexistence-editable packet_tunnel builds, the pill shows the real node stage instead of 已配置.
       store.snapshot.value = { ...store.snapshot.value, packet_tunnel: true }
       await flushPromises()
       expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('规则冲突')
+      expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).not.toBe('已配置')
       store.snapshot.value = { ...store.snapshot.value, packet_tunnel: false }
       await flushPromises()
 
-      // Searching for official coexistence jumps to Tailscale sub-tab and switches directly to coexistence mode.
+      // Searching Tailscale / MagicDNS lands on the Tailscale category and flashes the row.
+      for (const [term, id] of [['MagicDNS', 'tailscale-routing'], ['Tailscale', 'tailscale']] as const) {
+        await wrapper.get('[data-testid="open-general"]').trigger('click')
+        await flushPromises()
+        await wrapper.get('[data-testid="settings-search"]').setValue(term)
+        await wrapper.get(`[data-result="${id}"]`).trigger('click')
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+        await flushPromises()
+        expect(store.settingsTab.value).toBe('tailscale')
+        expect(wrapper.get('[data-testid="open-tailscale"]').attributes('aria-current')).toBe('page')
+        expect(wrapper.get(`[data-setting="${id}"]`).classes()).toContain('srow-flash')
+      }
+
+      // Searching 共存 jumps to the Tailscale category and switches directly to coexistence mode.
       await wrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()
-      await wrapper.get('[data-testid="settings-search"]').setValue('官方客户端共存')
+      await wrapper.get('[data-testid="settings-search"]').setValue('共存')
       await wrapper.get('[data-result="tailscale-coexistence"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()

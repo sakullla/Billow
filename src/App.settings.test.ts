@@ -42,7 +42,7 @@ describe('settings catalog', () => {
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
+      'general', 'appearance', 'proxy', 'network', 'tailscale', 'nodes', 'kernel', 'about',
     ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
@@ -111,7 +111,7 @@ describe('settings page', () => {
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
     expect(tabs.classes()).toContain('settings-nav-bar')
     expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
-      '通用', '外观与首页', '代理与接管', '网络与 DNS', '节点与测速', '内核与备份', '关于',
+      '通用', '外观与首页', '代理与接管', '网络与 DNS', 'Tailscale', '节点与测速', '内核与备份', '关于',
     ])
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
     await tabs.find('[data-value="appearance"]').trigger('click')
@@ -146,6 +146,35 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="subtab-backup"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="backup"]').exists()).toBe(true)
+  })
+
+  it('reaches the Tailscale workspace in two levels from the palette, the category bar and the phone root (R6)', async () => {
+    const { wrapper } = await mountApp()
+    const store = storeOf(wrapper)
+    await wrapper.get('[data-testid="open-palette"]').trigger('click')
+    await settle(100)
+    const item = document.body.querySelector<HTMLElement>('[data-command="setting:tailscale"]')
+    expect(item).not.toBeNull()
+    item!.click()
+    await settle(100)
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('tailscale')
+    expect(wrapper.get('[data-testid="open-tailscale"]').attributes('aria-current')).toBe('page')
+    expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
+    expect(wrapper.find('[data-pane="tailscale"] [data-testid="tailscale-workspace"]').exists()).toBe(true)
+  })
+
+  it('shows the Tailscale stage label on the phone settings root and opens the workspace as one sub-page', async () => {
+    const { wrapper } = await mountApp({ platform: 'android' }, 390)
+    storeOf(wrapper).go('settings')
+    await flushPromises()
+    const row = wrapper.get('[data-testid="open-tailscale"]')
+    expect(row.find('.srow-value').text()).toBe('未配置')
+    await row.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.settings-subhead h1').text()).toBe('Tailscale')
+    expect(wrapper.find('[data-testid="settings-subtabs"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="tailscale-workspace"]').exists()).toBe(true)
   })
 
   it('finds a folded row by search and opens its group to show it', async () => {
@@ -213,13 +242,13 @@ describe('settings page', () => {
     expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
-    expect(wrapper.findAll('.settings-root .nav-icon')).toHaveLength(8)
+    expect(wrapper.findAll('.settings-root .nav-icon')).toHaveLength(9)
     expect(wrapper.findAll('.tabbar .nav-icon')).toHaveLength(4)
     expect(wrapper.find('[data-group="system"] [data-testid="open-tools"]').exists()).toBe(true)
     expect(wrapper.find('.settings-root').text().match(/工具与诊断/g)).toHaveLength(1)
     expect(wrapper.find('.settings-foot').exists()).toBe(false)
-    // Six mobile categories + per-app access row + Tools & Diagnostics entry, all clean single-line rows.
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(8)
+    // Seven mobile categories (Tailscale included) + per-app access row + Tools & Diagnostics entry, all clean single-line rows.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(9)
     expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
     await wrapper.find('[data-testid="open-tools"]').trigger('click')
     await flushPromises()

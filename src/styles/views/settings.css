@@ -1257,14 +1257,53 @@ button.copy-chip:hover {
   align-items: center;
   gap: 8px;
 }
+.tail-node-name {
+  overflow-wrap: anywhere;
+}
 .tail-stage-card {
   gap: 12px;
   flex-wrap: wrap;
-  background: color-mix(in srgb, var(--accent-soft) 42%, transparent);
-}
-.tail-mihomo-card {
   align-items: flex-start;
-  gap: 12px;
+}
+.tail-stage-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+  color: var(--text-3);
+}
+.tail-stage-steps li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tail-stage-steps li.done {
+  color: var(--text-2);
+}
+.tail-stage-steps li.current {
+  color: var(--text);
+  font-weight: 620;
+}
+.tail-stage-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  border: 1.5px solid var(--card-border);
+}
+.tail-stage-steps li.done .tail-stage-mark {
+  border-color: transparent;
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+.tail-stage-steps li.current .tail-stage-mark {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 .tail-auth-card {
   background: color-mix(in srgb, var(--surface-2) 64%, transparent);
@@ -1572,5 +1611,14 @@ button.copy-chip:hover {
   .sgroup-fold-chevron,
   .tail-subnet-chip {
     transition: none;
+  }
+}
+
+/* Settings sub-page switch: short fade-in; no animation when the system asks for reduced motion (R9). */
+@media (prefers-reduced-motion: no-preference) {
+  .settings-content > .settings-pane,
+  .settings-content > .settings-subtabs-wrap > .settings-pane,
+  .settings-phone .settings-pane {
+    animation: fade var(--dur-base) var(--ease);
   }
 }

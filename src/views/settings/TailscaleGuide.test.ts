@@ -39,7 +39,7 @@ describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
     const { store, wrapper } = await setup('macos')
     const row = wrapper.get('[data-testid="open-tailscale-pane"]')
     expect(row.text()).toContain('Tailscale')
-    expect(row.text()).toContain('管理工作区')
+    expect(row.text()).toContain('未配置')
     expect(wrapper.find('[data-testid="tailscale-guide"]').exists()).toBe(false)
 
     await row.trigger('click')
@@ -55,6 +55,10 @@ describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="open-tailscale-pane"]').text()).toContain('共存中 · 100.80.12.34')
 
+    // A rule conflict outranks other states, so clear the bypass before checking the live node stage.
+    await store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '' },
+    })
     await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
     await store.setEngine('rust')
     store.snapshot.value = { ...store.snapshot.value, running_engine: 'rust', kernel_running: true }

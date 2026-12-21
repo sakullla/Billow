@@ -9,16 +9,18 @@ import Toggle from '../../components/Toggle.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import type { TailscaleLogin } from '../../lib/backend'
-import {
-  parseCustomNodeYaml,
-  parseTailscaleNodeMeta,
-  serializeCustomNodeForm,
-  type TailscaleNodeMeta,
-} from '../../lib/customNodeForm'
+import { parseCustomNodeYaml, serializeCustomNodeForm } from '../../lib/customNodeForm'
 import { tr } from '../../lib/i18n'
 import { openExternal } from '../../lib/links'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
+import {
+  listTailscaleNodes,
+  pickTailscaleNode,
+  tailscaleStage,
+  type TailscaleNodeEntry,
+  type TailscalePrimaryId,
+} from '../../lib/tailscaleStage'
 import {
   defaultTailscaleRouting,
   type CustomNode,
@@ -52,87 +54,17 @@ const savedBypass = computed(() => (coexistenceEditable.value ? (proxy.value.tai
 const routing = computed<TailscaleRoutingSettings>(() => current.value.tailscale_routing ?? defaultTailscaleRouting())
 const routingState = computed(() => snap.value.tailscale_routing_state)
 
-// ── Node discovery: merge custom Tailscale nodes + runtime profile Tailscale nodes.
-interface TsNodeEntry {
-  name: string
-  runtimeName: string
-  source: 'custom' | 'profile'
-  enabled: boolean
-  inRuntime: boolean
-  customNode: CustomNode | null
-  meta: TailscaleNodeMeta | null
-}
-
+// ── Node discovery: merge custom Tailscale nodes + runtime profile Tailscale nodes (shared stage model).
 const customTsNodes = computed(() =>
   snap.value.custom_nodes.nodes.filter((item) => item.protocol.toLowerCase() === 'tailscale'),
 )
-const customIncluded = computed(
-  () => snap.value.custom_profile_active || snap.value.custom_nodes.overlay_enabled,
-)
 const hasActiveProfile = computed(() => Boolean(snap.value.active_id || snap.value.custom_profile_active))
-
-const catalogTsNames = computed(() => {
-  const names = new Set<string>()
-  for (const group of snap.value.node_catalog) {
-    for (const item of group.nodes) {
-      if (item.node_type.toLowerCase() === 'tailscale') names.add(item.name)
-    }
-  }
-  return names
-})
-
-const allNodes = computed<TsNodeEntry[]>(() => {
-  const entries: TsNodeEntry[] = []
-  const coveredRuntime = new Set<string>()
-  for (const node of customTsNodes.value) {
-    const suffixed = `${node.name} · 自建`
-    const inCatalogDirect = catalogTsNames.value.has(node.name)
-    const inCatalogSuffixed = catalogTsNames.value.has(suffixed)
-    const inRuntime =
-      node.enabled &&
-      (inCatalogDirect || inCatalogSuffixed || (hasActiveProfile.value && customIncluded.value))
-    const runtimeName = inCatalogDirect ? node.name : inCatalogSuffixed ? suffixed : node.name
-    if (inRuntime) coveredRuntime.add(runtimeName)
-    entries.push({
-      name: node.name,
-      runtimeName: inRuntime ? runtimeName : '',
-      source: 'custom',
-      enabled: node.enabled,
-      inRuntime,
-      customNode: node,
-      meta: parseTailscaleNodeMeta(node.raw_yaml, node.name),
-    })
-  }
-  for (const name of catalogTsNames.value) {
-    if (coveredRuntime.has(name)) continue
-    entries.push({
-      name,
-      runtimeName: name,
-      source: 'profile',
-      enabled: true,
-      inRuntime: true,
-      customNode: null,
-      meta: null,
-    })
-  }
-  return entries
-})
+const allNodes = computed<TailscaleNodeEntry[]>(() => listTailscaleNodes(snap.value))
 
 const selectedName = ref('')
-const selectedEntry = computed<TsNodeEntry | null>(() => {
-  const list = allNodes.value
-  if (!list.length) return null
-  if (selectedName.value) {
-    const match = list.find((item) => item.name === selectedName.value || item.runtimeName === selectedName.value)
-    if (match) return match
-  }
-  const bound = routing.value.node_name.trim()
-  if (bound) {
-    const match = list.find((item) => item.name === bound || item.runtimeName === bound)
-    if (match) return match
-  }
-  return list.find((item) => item.inRuntime) ?? list.find((item) => item.enabled) ?? list[0]!
-})
+const selectedEntry = computed<TailscaleNodeEntry | null>(() =>
+  pickTailscaleNode(allNodes.value, [selectedName.value, routing.value.node_name]),
+)
 
 const runtimeNodeName = computed(() => selectedEntry.value?.runtimeName || '')
 const nodeSelectOptions = computed(() =>
@@ -531,11 +463,13 @@ async function patchRouting(patch: Partial<TailscaleRoutingSettings>) {
   return await save({ tailscale_routing: next })
 }
 
+/** Managed routing needs a node to bind; without one the toggle stays off and explains why (R7). */
+const routingUnavailable = computed(() => !allNodes.value.length && !routing.value.enabled)
+
 async function toggleRoutingEnabled(on: boolean) {
-  await patchRouting({
-    enabled: on,
-    node_name: routing.value.node_name.trim() || selectedEntry.value?.name || '',
-  })
+  const nodeName = routing.value.node_name.trim() || selectedEntry.value?.name || ''
+  if (on && !nodeName) return
+  await patchRouting({ enabled: on, node_name: nodeName })
 }
 
 async function toggleSubnetRoute(cidr: string) {
@@ -977,9 +911,105 @@ interface OverviewState {
   tone: 'good' | 'warn' | 'poor' | 'accent' | 'neutral'
   title: string
   subtitle: string
+  /** Empty when the current stage needs nothing (no hero button is rendered). */
   primaryLabel: string
   primaryAction: () => void
   primaryDisabled?: boolean
+  stage?: string
+}
+
+const builtInStage = computed(() =>
+  tailscaleStage({
+    engine: isRustEngine.value ? 'rust' : 'mihomo',
+    kernelRunning: snap.value.kernel_running,
+    controllerReady: snap.value.packet_controller_ready,
+    node: selectedEntry.value,
+    hasActiveProfile: hasActiveProfile.value,
+    phase: liveStatus.value?.phase ?? null,
+    loginPending: login.value?.status === 'pending',
+    routingEnabled: routing.value.enabled,
+  }),
+)
+
+/** Readiness steps for a node that is not usable yet; empty once the node is ready (or absent). */
+const stageSteps = computed<{ id: string; label: string; state: 'done' | 'current' | 'todo' }[]>(() => {
+  const entry = selectedEntry.value
+  const stage = builtInStage.value.stage
+  if (!entry || stage === 'online' || stage === 'mihomo-ready') return []
+  const raw: { id: string; label: string; done: boolean }[] = [
+    { id: 'enable', label: tr('启用节点'), done: entry.enabled },
+    { id: 'runtime', label: tr('接入当前配置'), done: entry.inRuntime },
+  ]
+  if (!isRustEngine.value && entry.meta) raw.push({ id: 'key', label: tr('填写入网密钥'), done: entry.meta.hasAuthKey })
+  raw.push({ id: 'kernel', label: tr('启动内核'), done: snap.value.kernel_running })
+  // Once every prerequisite is met, the Rust authorization card below takes over.
+  if (raw.every((step) => step.done)) return []
+  let currentSet = false
+  return raw.map((step) => {
+    if (step.done) return { id: step.id, label: step.label, state: 'done' as const }
+    if (!currentSet) {
+      currentSet = true
+      return { id: step.id, label: step.label, state: 'current' as const }
+    }
+    return { id: step.id, label: step.label, state: 'todo' as const }
+  })
+})
+
+const workspaceEl = ref<HTMLElement | null>(null)
+function revealSection(testid: string) {
+  const target = workspaceEl.value?.querySelector<HTMLElement>(`[data-testid="${testid}"]`)
+  if (!target) return
+  const reduce = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+  target.scrollIntoView?.({ block: 'start', behavior: reduce ? 'auto' : 'smooth' })
+  target.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)')?.focus({ preventScroll: true })
+}
+
+function runPrimary(id: TailscalePrimaryId) {
+  const entry = selectedEntry.value
+  switch (id) {
+    case 'create':
+      openCreateNode()
+      break
+    case 'enable':
+      if (entry?.customNode) void enableCustomNode(entry.customNode)
+      break
+    case 'use-standalone':
+      void store.useCustomProfile()
+      break
+    case 'overlay':
+      void store.setCustomNodesOverlay(true)
+      break
+    case 'edit':
+      if (entry?.customNode) openEditNode(entry.customNode)
+      break
+    case 'start-kernel':
+      void store.connect()
+      break
+    case 'routing':
+      revealSection('tailscale-routing-section')
+      break
+    case 'peers':
+      revealSection('tailscale-peers-section')
+      break
+    case 'refresh':
+      void refreshStatus(true)
+      break
+    case 'check-auth':
+      void authorize('check')
+      break
+    case 'reauthorize':
+    case 'connect-tailnet':
+    case 'login':
+      void authorize('start')
+      break
+  }
+}
+
+function primaryDisabled(id: TailscalePrimaryId): boolean {
+  if (id === 'routing' || id === 'peers') return false
+  if (id === 'refresh') return statusBusy.value || snap.value.packet_controller_ready === false
+  if (id === 'check-auth' || id === 'reauthorize' || id === 'connect-tailnet' || id === 'login') return loginBusy.value
+  return busy.value
 }
 
 const overview = computed<OverviewState>(() => {
@@ -1029,200 +1059,35 @@ const overview = computed<OverviewState>(() => {
     }
   }
 
-  // Built-in node mode overview
+  // Built-in node mode overview: the shared stage model decides badge, reason and the single next step.
   const entry = selectedEntry.value
-  if (!entry) {
-    return {
-      badge: tr('未配置'),
-      tone: 'neutral',
-      title: tr('Tailscale 内置节点'),
-      subtitle: tr('无需手写 YAML，可视化创建节点并一键托管 Tailnet 分流与 MagicDNS。'),
-      primaryLabel: tr('新建 Tailscale 节点'),
-      primaryAction: openCreateNode,
-      primaryDisabled: busy.value,
-    }
-  }
-  if (!entry.enabled && entry.customNode) {
-    return {
-      badge: tr('已停用'),
-      tone: 'warn',
-      title: entry.name,
-      subtitle: tr('该节点已保存但尚未启用，启用后即可加入代理配置。'),
-      primaryLabel: tr('启用节点'),
-      primaryAction: () => {
-        if (entry.customNode) void enableCustomNode(entry.customNode)
-      },
-      primaryDisabled: busy.value,
-    }
-  }
-  if (entry.source === 'custom' && !entry.inRuntime) {
-    if (!hasActiveProfile.value) {
-      return {
-        badge: tr('待接入配置'),
-        tone: 'warn',
-        title: entry.name,
-        subtitle: tr('尚未选择订阅配置，可一键切换为纯自建模式立即使用。'),
-        primaryLabel: tr('使用纯自建模式'),
-        primaryAction: () => {
-          void store.useCustomProfile()
-        },
-        primaryDisabled: busy.value,
-      }
-    }
-    return {
-      badge: tr('未叠加订阅'),
-      tone: 'warn',
-      title: entry.name,
-      subtitle: tr('当前订阅未开启自建节点叠加，开启后该节点即生效。'),
-      primaryLabel: tr('叠加到当前订阅'),
-      primaryAction: () => {
-        void store.setCustomNodesOverlay(true)
-      },
-      primaryDisabled: busy.value,
-    }
-  }
-  if (!isRustEngine.value) {
-    return {
-      badge: tr('Mihomo 节点'),
-      tone: 'accent',
-      title: entry.name,
-      subtitle: tr('已接入当前配置；Mihomo 内核请通过入网密钥认证，下方托管分流与共存可正常使用。'),
-      primaryLabel: entry.customNode ? tr('编辑节点') : tr('新建节点'),
-      primaryAction: () => {
-        if (entry.customNode) openEditNode(entry.customNode)
-        else openCreateNode()
-      },
-      primaryDisabled: busy.value,
-    }
-  }
-  if (!snap.value.kernel_running) {
-    return {
-      badge: tr('内核未运行'),
-      tone: 'neutral',
-      title: entry.name,
-      subtitle: tr('启动 Rust 内核后即可进行浏览器授权、查看 Peer 拓扑与连通验证。'),
-      primaryLabel: tr('启动内核'),
-      primaryAction: () => {
-        void store.connect()
-      },
-      primaryDisabled: busy.value,
-    }
-  }
-  if (snap.value.packet_controller_ready === false) {
-    return {
-      badge: tr('等待就绪'),
-      tone: 'neutral',
-      title: entry.name,
-      subtitle: tr('正在等待 VPN 扩展的控制器就绪…'),
-      primaryLabel: tr('刷新状态'),
-      primaryAction: () => {
-        void refreshStatus(true)
-      },
-      primaryDisabled: true,
-    }
-  }
-
+  const stage = builtInStage.value
+  let title = entry?.name ?? tr('Tailscale 内置节点')
+  let subtitle = stage.reason
   const st = liveStatus.value
-  const phase = st?.phase
-  if (phase === 'online') {
-    const onlinePeers = st!.peers.filter((p) => p.online).length
-    const primaryIp = st!.self_node.ips[0] ?? ''
-    const derp = st!.self_node.home_derp_code?.toUpperCase() || st!.self_node.home_derp_name || ''
-    const parts = [
-      primaryIp,
-      derp ? `DERP ${derp}` : '',
-      tr('{0}/{1} 台设备在线', { 0: onlinePeers, 1: st!.peers.length }),
-    ].filter(Boolean)
-    return {
-      badge: tr('已在线'),
-      tone: 'good',
-      title: st!.self_node.tailnet ? `${entry.name} · ${st!.self_node.tailnet}` : entry.name,
-      subtitle: parts.join(' · '),
-      primaryLabel: tr('刷新状态'),
-      primaryAction: () => {
-        void refreshStatus(true)
-      },
-      primaryDisabled: statusBusy.value,
-    }
+  if (stage.stage === 'online' && st && entry) {
+    const onlinePeers = st.peers.filter((p) => p.online).length
+    const primaryIp = st.self_node.ips[0] ?? ''
+    const derp = st.self_node.home_derp_code?.toUpperCase() || st.self_node.home_derp_name || ''
+    title = st.self_node.tailnet ? `${entry.name} · ${st.self_node.tailnet}` : entry.name
+    subtitle = [primaryIp, derp ? `DERP ${derp}` : '', tr('{0}/{1} 台设备在线', { 0: onlinePeers, 1: st.peers.length })]
+      .filter(Boolean)
+      .join(' · ')
+  } else if ((stage.stage === 'key-expired' || stage.stage === 'error') && st?.last_error) {
+    subtitle = st.last_error
   }
-  if (phase === 'pending_auth' || login.value?.status === 'pending') {
-    return {
-      badge: tr('待授权'),
-      tone: 'warn',
-      title: entry.name,
-      subtitle: tr('请在浏览器完成设备审批，随后点击确认授权。'),
-      primaryLabel: tr('确认授权'),
-      primaryAction: () => {
-        void authorize('check')
-      },
-      primaryDisabled: loginBusy.value,
-    }
-  }
-  if (phase === 'key_expired' || phase === 'error') {
-    return {
-      badge: phase === 'key_expired' ? tr('密钥过期') : tr('状态异常'),
-      tone: 'poor',
-      title: entry.name,
-      subtitle: st?.last_error || tr('设备认证已失效或控制面连接异常，请重新授权或重置设备身份。'),
-      primaryLabel: tr('重新授权'),
-      primaryAction: () => {
-        void authorize('start')
-      },
-      primaryDisabled: loginBusy.value,
-    }
-  }
-  if (phase === 'connecting') {
-    return {
-      badge: tr('连接中'),
-      tone: 'accent',
-      title: entry.name,
-      subtitle: tr('正在建立 Tailnet 会话并同步网络映射与 DERP 连接…'),
-      primaryLabel: tr('刷新状态'),
-      primaryAction: () => {
-        void refreshStatus(true)
-      },
-      primaryDisabled: statusBusy.value,
-    }
-  }
-  if (phase === 'authorized') {
-    return {
-      badge: tr('已授权待连接'),
-      tone: 'accent',
-      title: entry.name,
-      subtitle: tr('设备已保存本地授权凭据，尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。'),
-      primaryLabel: tr('连接 Tailnet'),
-      primaryAction: () => {
-        void authorize('start')
-      },
-      primaryDisabled: loginBusy.value,
-    }
-  }
-  if (phase === 'idle') {
-    const hasAuthKey = Boolean(entry.meta?.hasAuthKey)
-    return {
-      badge: hasAuthKey ? tr('已配置密钥 · 待连接') : tr('待连接'),
-      tone: 'accent',
-      title: entry.name,
-      subtitle: hasAuthKey
-        ? tr('已配置入网密钥但尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。')
-        : tr('当前节点尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。'),
-      primaryLabel: tr('连接 Tailnet'),
-      primaryAction: () => {
-        void authorize('start')
-      },
-      primaryDisabled: loginBusy.value,
-    }
-  }
+  const primary = stage.primary
   return {
-    badge: tr('未授权'),
-    tone: 'warn',
-    title: entry.name,
-    subtitle: tr('点击发起浏览器授权，或在节点编辑中配置入网密钥。'),
-    primaryLabel: tr('登录或检查授权'),
+    badge: stage.label,
+    tone: stage.tone,
+    title,
+    subtitle,
+    primaryLabel: primary?.label ?? '',
     primaryAction: () => {
-      void authorize('start')
+      if (primary) runPrimary(primary.id)
     },
-    primaryDisabled: loginBusy.value,
+    primaryDisabled: primary ? primaryDisabled(primary.id) : true,
+    stage: stage.stage,
   }
 })
 
@@ -1264,7 +1129,7 @@ void props
 </script>
 
 <template>
-  <div class="tail-workspace" data-testid="tailscale-workspace">
+  <div ref="workspaceEl" class="tail-workspace" data-testid="tailscale-workspace">
     <!-- 1. Unified Top Status Overview Card -->
     <section
       class="tail-hero"
@@ -1288,7 +1153,7 @@ void props
           </div>
         </div>
       </div>
-      <div class="tail-hero-actions">
+      <div v-if="overview.primaryLabel" class="tail-hero-actions">
         <button
           type="button"
           class="btn primary sm"
@@ -1339,7 +1204,7 @@ void props
     <template v-if="mode === 'outbound'">
       <!-- 4A. Node Management & Stage-by-Stage Readiness -->
       <SettingsSection :title="tr('内置节点')" data-testid="tailscale-nodes-section">
-        <template #action>
+        <template v-if="allNodes.length" #action>
           <button
             type="button"
             class="btn ghost sm"
@@ -1352,7 +1217,7 @@ void props
           </button>
         </template>
 
-        <!-- Empty State: Zero-YAML Visual Creation & Checklist -->
+        <!-- Empty state: the hero carries the single 新建 action; manual YAML setup is folded away. -->
         <div v-if="!allNodes.length" class="srow srow-info tail-empty-block" data-testid="tailscale-empty-node">
           <div class="tail-empty-content">
             <p class="tail-empty-title">{{ tr('在 Billow 内直接接入 Tailnet') }}</p>
@@ -1363,25 +1228,8 @@ void props
                   : tr('可视化填写设备名与入网密钥（auth-key）即可创建，无需手写 YAML。')
               }}
             </p>
-            <ol class="tail-steps">
-              <li>{{ tr('创建 Tailscale 节点（可视化表单，零 YAML）') }}</li>
-              <li>{{ tr('启用节点并叠加到当前订阅或使用纯自建配置') }}</li>
-              <li>{{ tr('启动内核并完成授权或入网密钥验证') }}</li>
-              <li>{{ tr('开启下方一键托管 Tailnet 分流与 MagicDNS') }}</li>
-            </ol>
-            <div class="tail-inline-actions">
+            <div v-if="canQuickAdd" class="tail-inline-actions">
               <button
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="tailscale-empty-create"
-                @click="openCreateNode"
-              >
-                <Icon name="plus" :size="14" />
-                <span>{{ tr('新建 Tailscale 节点') }}</span>
-              </button>
-              <button
-                v-if="canQuickAdd"
                 type="button"
                 class="btn ghost sm"
                 :disabled="busy || quickAddBusy"
@@ -1390,18 +1238,26 @@ void props
               >
                 {{ tr('快速添加默认节点') }}
               </button>
-              <button
-                type="button"
-                class="btn ghost sm"
-                data-testid="tailscale-copy-template"
-                @click="copyTemplate"
-              >
-                <Icon name="copy" :size="14" />
-                <span>{{ tr('复制节点模板') }}</span>
-              </button>
             </div>
-            <details class="tail-template-fold">
-              <summary>{{ tr('查看空白 YAML 模板') }}</summary>
+            <details class="tail-template-fold" data-testid="tailscale-manual-setup">
+              <summary>{{ tr('手动配置') }}</summary>
+              <ol class="tail-steps">
+                <li>{{ tr('创建 Tailscale 节点（可视化表单，零 YAML）') }}</li>
+                <li>{{ tr('启用节点并叠加到当前订阅或使用纯自建配置') }}</li>
+                <li>{{ tr('启动内核并完成授权或入网密钥验证') }}</li>
+                <li>{{ tr('开启下方一键托管 Tailnet 分流与 MagicDNS') }}</li>
+              </ol>
+              <div class="tail-inline-actions">
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  data-testid="tailscale-copy-template"
+                  @click="copyTemplate"
+                >
+                  <Icon name="copy" :size="14" />
+                  <span>{{ tr('复制节点模板') }}</span>
+                </button>
+              </div>
               <pre class="tail-template mono">{{ NODE_TEMPLATE }}</pre>
               <p class="tail-note"><Icon name="lock" :size="13" /> {{ tr('请勿分享填好密钥的配置。') }}</p>
             </details>
@@ -1424,7 +1280,7 @@ void props
                   data-testid="tailscale-node-select"
                   @update:model-value="selectedName = String($event)"
                 />
-                <span v-else class="srow-title mono">{{ selectedEntry.name }}</span>
+                <span v-else class="srow-title tail-node-name">{{ selectedEntry.name }}</span>
                 <span v-if="!selectedEntry.enabled" class="tail-pill tone-warn">{{ tr('已停用') }}</span>
                 <span
                   v-else-if="selectedEntry.customNode && selectedEntry.customNode.dialer.kind !== 'direct'"
@@ -1454,124 +1310,41 @@ void props
                 <Icon name="edit" :size="14" />
                 <span>{{ tr('编辑') }}</span>
               </button>
-              <button
-                v-if="selectedEntry.customNode && !selectedEntry.enabled"
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="tailscale-enable-node"
-                @click="enableCustomNode(selectedEntry.customNode)"
-              >
-                {{ tr('启用节点') }}
-              </button>
             </div>
           </div>
 
-          <!-- Stage readiness prompts (only the active blocking stage is shown) -->
+          <!-- Readiness checklist: explains where the node stands; the hero owns the next step. -->
           <div
-            v-if="selectedEntry.customNode && !selectedEntry.enabled"
+            v-if="stageSteps.length"
             class="srow srow-info tail-stage-card"
-            data-testid="tailscale-stage-disabled"
+            data-testid="tailscale-stage-checklist"
           >
             <div class="srow-main">
-              <span class="srow-title">{{ tr('节点尚未启用') }}</span>
-              <span class="srow-desc">{{ tr('启用该节点后，它才会注入到运行时配置并可进行连接或授权。') }}</span>
+              <span class="srow-title">{{ tr('接入进度') }}</span>
+              <ol class="tail-stage-steps">
+                <li
+                  v-for="step in stageSteps"
+                  :key="step.id"
+                  :class="step.state"
+                  :data-step="step.id"
+                  :aria-current="step.state === 'current' ? 'step' : undefined"
+                >
+                  <span class="tail-stage-mark" aria-hidden="true">
+                    <Icon v-if="step.state === 'done'" name="check" :size="12" :stroke="2.4" />
+                  </span>
+                  <span>{{ step.label }}</span>
+                </li>
+              </ol>
             </div>
             <button
+              v-if="builtInStage.detail === 'no-profile'"
               type="button"
-              class="btn primary sm"
-              :disabled="busy"
-              data-testid="tailscale-stage-enable"
-              @click="enableCustomNode(selectedEntry.customNode)"
+              class="btn ghost sm"
+              data-testid="tailscale-go-profiles"
+              @click="store.go('profiles')"
             >
-              {{ tr('立即启用') }}
+              {{ tr('前往配置页') }}
             </button>
-          </div>
-
-          <div
-            v-else-if="selectedEntry.source === 'custom' && !selectedEntry.inRuntime && hasActiveProfile"
-            class="srow srow-info tail-stage-card"
-            data-testid="tailscale-stage-overlay"
-          >
-            <div class="srow-main">
-              <span class="srow-title">{{ tr('当前订阅未包含自建节点') }}</span>
-              <span class="srow-desc">{{ tr('开启叠加后，所有已启用的自建节点都会自动加入当前订阅配置。') }}</span>
-            </div>
-            <button
-              type="button"
-              class="btn primary sm"
-              :disabled="busy"
-              data-testid="tailscale-overlay"
-              @click="store.setCustomNodesOverlay(true)"
-            >
-              {{ tr('叠加到当前订阅') }}
-            </button>
-          </div>
-
-          <div
-            v-else-if="selectedEntry.source === 'custom' && !selectedEntry.inRuntime && !hasActiveProfile"
-            class="srow srow-info tail-stage-card"
-            data-testid="tailscale-stage-profile"
-          >
-            <div class="srow-main">
-              <span class="srow-title">{{ tr('尚未启用配置') }}</span>
-              <span class="srow-desc">{{ tr('可直接启用纯自建模式，或前往配置页选择一份订阅。') }}</span>
-            </div>
-            <div class="tail-inline-actions">
-              <button
-                type="button"
-                class="btn primary sm"
-                :disabled="busy"
-                data-testid="tailscale-use-standalone"
-                @click="store.useCustomProfile()"
-              >
-                {{ tr('使用纯自建模式') }}
-              </button>
-              <button type="button" class="btn ghost sm" @click="store.go('profiles')">
-                {{ tr('前往配置页') }}
-              </button>
-            </div>
-          </div>
-
-          <div
-            v-else-if="!snap.kernel_running"
-            class="srow srow-info tail-stage-card"
-            data-testid="tailscale-stage-kernel"
-          >
-            <div class="srow-main">
-              <span class="srow-title">{{ tr('内核未运行') }}</span>
-              <span class="srow-desc">
-                {{
-                  isRustEngine
-                    ? tr('请先启动 Rust 内核，随后即可在此完成浏览器授权并查看设备拓扑。')
-                    : tr('请先启动内核使 Tailscale 节点与托管规则生效。')
-                }}
-              </span>
-            </div>
-            <button
-              type="button"
-              class="btn primary sm"
-              :disabled="busy"
-              data-testid="tailscale-start-kernel"
-              @click="store.connect()"
-            >
-              {{ tr('启动内核') }}
-            </button>
-          </div>
-
-          <!-- Mihomo kernel difference notice -->
-          <div
-            v-if="!isRustEngine"
-            class="srow srow-info tail-mihomo-card"
-            data-testid="tailscale-mihomo-notice"
-          >
-            <span class="srow-icon tone-accent" aria-hidden="true"><Icon name="info" :size="16" /></span>
-            <div class="srow-main">
-              <span class="srow-title">{{ tr('当前为 Mihomo 内核') }}</span>
-              <span class="srow-desc">
-                {{ tr('Mihomo 发行版不支持浏览器交互登录、实时 Peer 拓扑与退出重置；请在节点表单中配置入网密钥（auth-key）。下方的托管分流、MagicDNS 与官方共存功能均完整可用。') }}
-              </span>
-            </div>
           </div>
 
           <!-- Rust interactive browser login & session connect flow -->
@@ -1612,7 +1385,7 @@ void props
                     <span>{{ tr('打开浏览器') }}</span>
                   </button>
                   <button
-                    class="btn primary sm"
+                    class="btn tonal sm"
                     type="button"
                     data-testid="tailscale-check"
                     :disabled="loginBusy"
@@ -1649,7 +1422,7 @@ void props
                 </p>
                 <div class="tail-inline-actions">
                   <button
-                    class="btn primary sm"
+                    class="btn tonal sm"
                     type="button"
                     data-testid="tailscale-connect"
                     :disabled="loginBusy"
@@ -1672,7 +1445,7 @@ void props
               </p>
               <div v-else class="tail-inline-actions">
                 <button
-                  class="btn primary sm"
+                  class="btn tonal sm"
                   type="button"
                   data-testid="tailscale-start"
                   :disabled="loginBusy"
@@ -1840,11 +1613,18 @@ void props
       >
         <SettingsRow
           :title="tr('启用托管 Tailnet 分流')"
-          :description="tr('自动将 Tailnet 流量与 MagicDNS 域名解析指向所选节点')"
+          :description="
+            routingUnavailable
+              ? tr('需要先新建一个 Tailscale 节点，托管分流与 MagicDNS 会指向该节点。')
+              : tr('自动将 Tailnet 流量与 MagicDNS 域名解析指向所选节点')
+          "
           :badge="routing.enabled ? tr('已启用') : undefined"
+          :disabled="routingUnavailable"
+          data-testid="tailscale-routing-row"
         >
           <Toggle
             :model-value="routing.enabled"
+            :disabled="routingUnavailable"
             :busy="busy"
             :label="tr('启用托管 Tailnet 分流')"
             data-testid="tailscale-routing-toggle"
@@ -1866,7 +1646,7 @@ void props
             v-if="routingStatusBanner.action"
             type="button"
             class="btn sm"
-            :class="routingStatusBanner.tone === 'warn' ? 'primary' : 'ghost'"
+            :class="routingStatusBanner.tone === 'warn' ? 'tonal' : 'ghost'"
             :disabled="busy"
             data-testid="tailscale-routing-fix"
             @click="runRoutingFix(routingStatusBanner.action)"
@@ -2122,7 +1902,7 @@ void props
               />
               <button
                 type="submit"
-                class="btn primary sm"
+                class="btn tonal sm"
                 :disabled="!snap.kernel_running || !runtimeNodeName || pingBusy || !pingTarget.trim()"
                 data-testid="tailscale-ping-submit"
               >
@@ -2274,7 +2054,7 @@ void props
                 v-if="peer.is_exit_node && selectedEntry?.customNode"
                 type="button"
                 class="btn sm"
-                :class="peer.is_active_exit ? 'ghost' : 'primary'"
+                :class="peer.is_active_exit ? 'ghost' : 'tonal'"
                 :disabled="Boolean(exitNodeBusy) || busy"
                 :data-peer-exit="peer.name"
                 data-testid="tailscale-set-exit"
@@ -2323,7 +2103,7 @@ void props
               }}
             </p>
             <div class="tail-inline-actions tail-mt-8">
-              <button type="button" class="btn primary sm" @click="mode = 'outbound'">
+              <button type="button" class="btn ghost sm" @click="mode = 'outbound'">
                 {{ tr('改用内置节点模式') }}
               </button>
               <button type="button" class="btn ghost sm" @click="openCoexistenceDocs">
@@ -2433,7 +2213,7 @@ void props
             <div class="tail-inline-actions">
               <button
                 v-if="!savedBypass || bypassDraft !== savedBypass"
-                class="btn primary sm"
+                class="btn tonal sm"
                 type="button"
                 data-testid="tailscale-apply"
                 :disabled="busy || !bypassDraft"

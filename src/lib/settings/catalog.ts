@@ -3,7 +3,7 @@ import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
- * Settings information architecture (v5): seven cohesive categories across
+ * Settings information architecture (v6): eight cohesive categories across
  * desktop horizontal navigation and mobile grouped lists, owning all twelve
  * panes (`SETTINGS_PANES`) and every searchable row (`SETTINGS_INDEX`). Every
  * searchable row carries a stable id that the page renders as `data-setting`,
@@ -110,10 +110,18 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: 'network',
     label: () => tr('网络与 DNS'),
-    description: () => tr('代理端口、局域网、DNS、嗅探与 Tailscale'),
+    description: () => tr('代理端口、局域网、DNS 与嗅探'),
     icon: 'network',
-    panes: ['network', 'dns', 'tailscale'],
+    panes: ['network', 'dns'],
     layout: 'tabs',
+    group: 'connection',
+  },
+  {
+    id: 'tailscale',
+    label: () => 'Tailscale',
+    description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存'),
+    icon: 'link',
+    panes: ['tailscale'],
     group: 'connection',
   },
   {

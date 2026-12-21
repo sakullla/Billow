@@ -70,6 +70,7 @@ const props = withDefaults(
       { id: 'network', get label() { return tr('端口与局域网') }, get description() { return tr('代理端口、局域网共享与 IPv6') }, icon: 'network' },
       { id: 'nodes', get label() { return tr('节点与测速') }, get description() { return tr('节点切换、延迟测试与订阅') }, icon: 'zap' },
       { id: 'dns', get label() { return tr('DNS 与嗅探') }, get description() { return tr('Fake-IP、解析策略与 Hosts') }, icon: 'globe' },
+      { id: 'tailscale', label: 'Tailscale', get description() { return tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') }, icon: 'link' },
       { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('内核版本、日志与运行维护') }, icon: 'cpu' },
       { id: 'backup', get label() { return tr('备份与同步') }, get description() { return tr('本地备份与 WebDAV 云端同步') }, icon: 'database' },
       { id: 'about', get label() { return tr('关于') }, get description() { return tr('版本、应用更新与数据目录') }, icon: 'info' },
