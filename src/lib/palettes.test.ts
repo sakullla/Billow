@@ -99,8 +99,8 @@ describe('palette metadata single source of truth', () => {
       }
     }
 
-    // Default sapphire gradient stays within a harmonious cobalt-blue family.
-    expect(PALETTE_META.sapphire.light.grad).toEqual(['#3b7ef0', '#1d5fd6'])
+    // Default sapphire gradient stays within a crisp cobalt-sky blue family.
+    expect(PALETTE_META.sapphire.light.grad).toEqual(['#3b82f6', '#2563eb'])
     expect(getPaletteMeta('indigo')).toBe(PALETTE_META.indigo)
     expect(getPaletteMeta('unknown')).toBe(PALETTE_META.sapphire)
     expect(getPaletteMeta(null)).toBe(PALETTE_META.sapphire)
@@ -110,20 +110,21 @@ describe('palette metadata single source of truth', () => {
     for (const id of PALETTES) {
       const meta = PALETTE_META[id]
 
-      // Light mode (iOS/macOS grouped): chrome < bg < surface
+      // Light mode (crisp porcelain & cool slate): chrome < bg < surface
       const lightChrome = relativeLuminance(meta.light.chrome)
       const lightBg = relativeLuminance(meta.light.bg)
       const lightSurface = relativeLuminance(meta.light.surface)
       expect(lightChrome, `${id}.light chrome < bg`).toBeLessThan(lightBg)
       expect(lightBg, `${id}.light bg < surface`).toBeLessThan(lightSurface)
-      expect(lightBg, `${id}.light bg luminance`).toBeGreaterThan(0.8)
+      expect(lightBg, `${id}.light bg luminance`).toBeGreaterThan(0.94)
 
-      // Dark mode (system black canvas): bg <= chrome < surface, grouped cards lift off the canvas
+      // Dark mode (deep cool obsidian): bg <= chrome < surface, grouped cards lift off the canvas
       const darkChrome = relativeLuminance(meta.dark.chrome)
       const darkBg = relativeLuminance(meta.dark.bg)
       const darkSurface = relativeLuminance(meta.dark.surface)
       expect(darkBg, `${id}.dark bg <= chrome`).toBeLessThanOrEqual(darkChrome)
       expect(darkChrome, `${id}.dark chrome < surface`).toBeLessThan(darkSurface)
+      expect(darkBg, `${id}.dark bg luminance`).toBeLessThan(0.01)
       expect(darkSurface, `${id}.dark surface luminance`).toBeLessThan(0.05)
 
       // Neutral surfaces: palettes never tint the canvas or cards (cool slate-charcoal stays neutral across all palettes)
@@ -278,6 +279,20 @@ describe('palette metadata single source of truth', () => {
     const dark = extractBlockTokens(tokensCss, ":root[data-theme='dark']")
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
+    // Crisp porcelain light & obsidian dark neutral ladders + subtle top ambient accent glow.
+    expect(light['--surface-2']).toBe('#f3f6fb')
+    expect(light['--sunken']).toBe('#e9eef5')
+    expect(dark['--surface-2']).toBe('#202632')
+    expect(dark['--sunken']).toBe('#28303e')
+    for (const [label, block] of [
+      ['light', light],
+      ['dark', dark],
+      ['dark(media)', darkMedia],
+    ] as const) {
+      expect(block['--ambient-canvas'], `${label} --ambient-canvas radial glow`).toContain('radial-gradient(')
+      expect(block['--ambient-canvas'], `${label} --ambient-canvas uses var(--accent)`).toContain('var(--accent)')
+    }
+
     // Worst-case composited ambient canvas & frosted card colors (light and dark).
     for (const bg of ['#ffffff', '#edf3fa', '#eceef8']) {
       expect(contrastRatio(light['--text-3']!, bg), `light text-3 on ${bg}`).toBeGreaterThanOrEqual(4.5)
@@ -421,12 +436,12 @@ describe('palette metadata single source of truth', () => {
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
     expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f5f6f8')
-    expect(getPlatformSurfaceBg('macos', true)).toBe('#0f1012')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f5f6f8')
-    expect(getPlatformSurfaceBg('windows', true)).toBe('#0f1012')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f5f6f8')
-    expect(getPlatformSurfaceBg('linux', true)).toBe('#0f1012')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f8fafc')
+    expect(getPlatformSurfaceBg('macos', true)).toBe('#0b0e14')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f8fafc')
+    expect(getPlatformSurfaceBg('windows', true)).toBe('#0b0e14')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f8fafc')
+    expect(getPlatformSurfaceBg('linux', true)).toBe('#0b0e14')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
 
