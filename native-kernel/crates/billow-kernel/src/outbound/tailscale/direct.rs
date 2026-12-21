@@ -594,13 +594,17 @@ impl UdpMux {
             let _ = socket.try_send_to(&reply, from);
             if classify_endpoint(from, &self.lan, self.local_test).is_some() {
                 let mut cmm = peer.cmm_endpoints.lock().unwrap();
-                if !cmm.contains(&from) {
+                let added = !cmm.contains(&from);
+                if added {
                     if cmm.len() >= MAX_CANDIDATES_PER_PEER {
                         cmm.remove(0);
                     }
                     cmm.push(from);
                 }
-                peer.probe_notify.notify_one();
+                drop(cmm);
+                if added || peer.active.read().unwrap().is_none() {
+                    peer.probe_notify.notify_one();
+                }
             }
         } else if msg.len() >= 32 && msg[0] == DISCO_MSG_PONG && msg[1] == 0 {
             let txid: [u8; 12] = msg[2..14].try_into().unwrap();
@@ -622,7 +626,7 @@ impl UdpMux {
             let now = Instant::now();
             let rtt = now.saturating_duration_since(pending.sent_at);
             let rtt_ms = rtt.as_millis().max(1) as u64;
-            let updated = {
+            let endpoint_changed = {
                 let mut active = peer.active.write().unwrap();
                 let current = active
                     .as_ref()
@@ -646,7 +650,7 @@ impl UdpMux {
                         }
                     }
                     wg_routes.insert(from, (peer.peer_key, peer.inbound.clone()));
-                    true
+                    previous_addr != Some(from)
                 } else {
                     false
                 }
@@ -654,7 +658,7 @@ impl UdpMux {
             if let Some(reply) = pending.reply {
                 let _ = reply.send(rtt);
             }
-            if updated {
+            if endpoint_changed {
                 peer.probe_notify.notify_one();
             }
         }
@@ -899,6 +903,24 @@ impl Direct {
         derp_tx: RelayTx,
         inbound: mpsc::Sender<Vec<u8>>,
     ) -> Option<Self> {
+        Self::start_with_keepalive(
+            mux,
+            peer_key,
+            peer_disco,
+            derp_tx,
+            inbound,
+            DIRECT_KEEPALIVE_INTERVAL,
+        )
+    }
+
+    fn start_with_keepalive(
+        mux: Arc<UdpMux>,
+        peer_key: Key,
+        peer_disco: Key,
+        derp_tx: RelayTx,
+        inbound: mpsc::Sender<Vec<u8>>,
+        keepalive_interval: Duration,
+    ) -> Option<Self> {
         let local = x25519_dalek::StaticSecret::from(mux.disco_private);
         if !local.diffie_hellman(&peer_disco.into()).was_contributory() {
             return None;
@@ -1012,19 +1034,46 @@ impl Direct {
                         probe_ctrl.clear_active(&probe_mux.wg_routes);
                         break;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(DIRECT_KEEPALIVE_INTERVAL) => {}
-                        _ = probe_ctrl.probe_notify.notified() => {
-                            if probe_ctrl.active.read().unwrap().is_none() {
+                    let deadline = tokio::time::Instant::now() + keepalive_interval;
+                    let mut active_cleared = false;
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => {
                                 break;
                             }
+                            _ = probe_ctrl.probe_notify.notified() => {
+                                let current = probe_ctrl.active.read().unwrap().clone();
+                                match current {
+                                    None => {
+                                        active_cleared = true;
+                                        break;
+                                    }
+                                    Some(cur)
+                                        if !peer_endpoint_allowed(
+                                            &probe_mux,
+                                            &probe_ctrl,
+                                            cur.addr,
+                                        ) || cur.last_pong.elapsed() > DIRECT_STALE_AFTER =>
+                                    {
+                                        probe_ctrl.clear_active(&probe_mux.wg_routes);
+                                        active_cleared = true;
+                                        break;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
                         }
+                    }
+                    if active_cleared {
+                        break;
                     }
                     let active = { probe_ctrl.active.read().unwrap().clone() };
                     let Some(active) = active else {
                         break;
                     };
-                    if active.last_pong.elapsed() > DIRECT_STALE_AFTER {
+                    if !peer_endpoint_allowed(&probe_mux, &probe_ctrl, active.addr)
+                        || active.last_pong.elapsed() > DIRECT_STALE_AFTER
+                    {
                         probe_ctrl.clear_active(&probe_mux.wg_routes);
                         break;
                     }
@@ -1033,7 +1082,7 @@ impl Direct {
                     // checking `idle_duration` so the backoff wait below sleeps until
                     // fresh traffic or an incoming CallMeMaybe arrives.
                     let _ = probe_ctrl.traffic_notify.notified().now_or_never();
-                    if probe_ctrl.idle_duration() >= DIRECT_KEEPALIVE_INTERVAL * 3 {
+                    if probe_ctrl.idle_duration() >= keepalive_interval * 3 {
                         probe_ctrl.clear_active(&probe_mux.wg_routes);
                         break;
                     }
@@ -1308,5 +1357,198 @@ mod tests {
         // Touching traffic resets idle_duration to near zero.
         ctrl.touch_traffic();
         assert!(ctrl.idle_duration() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn keepalive_pings_stay_paced_after_keepalive_and_explicit_ping() {
+        use serde_json::json;
+
+        fn hex_key(key: &Key) -> String {
+            key.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        let local_node_priv = [7u8; 32];
+        let local_node_pub = public(local_node_priv);
+        let local_disco_priv = [8u8; 32];
+        let local_disco_pub = public(local_disco_priv);
+        let peer_node_priv = [9u8; 32];
+        let peer_node_pub = public(peer_node_priv);
+        let peer_disco_priv = [10u8; 32];
+        let peer_disco_pub = public(peer_disco_priv);
+
+        let remote_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let remote_addr = remote_sock.local_addr().unwrap();
+
+        let mut net = Network::default();
+        net.update(
+            &json!({
+                "Node": {
+                    "Key": format!("nodekey:{}", hex_key(&local_node_pub)),
+                    "Name": "local.example.ts.net.",
+                    "HomeDERP": 1,
+                    "Addresses": ["100.64.0.1/32"]
+                },
+                "Peers": [{
+                    "ID": 2,
+                    "Key": format!("nodekey:{}", hex_key(&peer_node_pub)),
+                    "DiscoKey": format!("discokey:{}", hex_key(&peer_disco_pub)),
+                    "Name": "peer.example.ts.net.",
+                    "HomeDERP": 1,
+                    "Online": true,
+                    "Addresses": ["100.64.0.2/32"],
+                    "Endpoints": [remote_addr.to_string()]
+                }]
+            }),
+            local_node_pub,
+        )
+        .unwrap();
+        let routes = Arc::new(RwLock::new(net));
+        let mux = UdpMux::new(
+            local_disco_priv,
+            local_node_pub,
+            routes,
+            Vec::new(),
+            true,
+            &DialerOptions::default(),
+        )
+        .expect("local test UdpMux");
+
+        let (ping_tx, mut ping_rx) = mpsc::unbounded_channel::<Instant>();
+        let responder_sock = remote_sock.clone();
+        let responder = AbortOnDropHandle::new(tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = responder_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let packet = &buf[..n];
+                if let Some(msg) = open_disco(&peer_disco_priv, &local_disco_pub, packet) {
+                    if msg.len() >= 46
+                        && msg[0] == DISCO_MSG_PING
+                        && msg[1] == 0
+                        && msg[14..46] == local_node_pub
+                    {
+                        let _ = ping_tx.send(Instant::now());
+                        let txid: [u8; 12] = msg[2..14].try_into().unwrap();
+                        let reply = seal_disco(
+                            &peer_disco_priv,
+                            &peer_disco_pub,
+                            &local_disco_pub,
+                            &encode_pong(&txid, Some(from)),
+                        );
+                        let _ = responder_sock.send_to(&reply, from).await;
+                    }
+                }
+            }
+        }));
+
+        let (derp_tx, _derp_rx) = mpsc::channel(16);
+        let (inbound_tx, _inbound_rx) = mpsc::channel(16);
+        let keepalive_interval = Duration::from_millis(120);
+        let direct = Direct::start_with_keepalive(
+            mux.clone(),
+            peer_node_pub,
+            peer_disco_pub,
+            derp_tx,
+            inbound_tx,
+            keepalive_interval,
+        )
+        .expect("direct task");
+
+        // 1. Wait for initial probe Ping and verified direct path establishment.
+        let initial_ping = tokio::time::timeout(Duration::from_secs(1), ping_rx.recv())
+            .await
+            .expect("initial probe ping arrives")
+            .expect("responder channel open");
+        let established_at = {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            loop {
+                let snap = mux.peer_snapshot(&peer_node_pub).unwrap();
+                if snap.path == Some(DirectPathKind::P2p) && snap.active_endpoint == Some(remote_addr)
+                {
+                    break Instant::now();
+                }
+                assert!(Instant::now() < deadline, "direct path did not become active");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        assert!(established_at >= initial_ping);
+
+        // 2. Trigger an explicit ping_active_peer, notify_all_peers, CallMeMaybe, and an
+        // incoming peer Disco Ping while active — none of them may short-circuit the
+        // keepalive sleep or trigger a Pong->probe_notify storm.
+        let ping_res = mux
+            .ping_active_peer(&peer_node_pub, Duration::from_secs(1))
+            .await;
+        assert!(ping_res.is_some(), "ping_active_peer should succeed");
+        let _explicit_ping = tokio::time::timeout(Duration::from_secs(1), ping_rx.recv())
+            .await
+            .expect("explicit ping recorded")
+            .expect("responder channel open");
+
+        mux.notify_all_peers();
+        mux.handle_call_me_maybe(peer_node_pub, vec![remote_addr]);
+        if let Some(local_ep) = mux.local_endpoints().into_iter().next() {
+            let peer_ping = seal_disco(
+                &peer_disco_priv,
+                &peer_disco_pub,
+                &local_disco_pub,
+                &encode_ping(&[42u8; 12], &peer_node_pub),
+            );
+            let _ = remote_sock.send_to(&peer_ping, local_ep).await;
+        }
+
+        // 3. Observe keepalive pings across ~3.3 keepalive intervals while keeping traffic alive.
+        let mut keepalive_pings = Vec::new();
+        let observe_until = tokio::time::Instant::now() + Duration::from_millis(410);
+        let mut traffic_tick = tokio::time::interval(Duration::from_millis(90));
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(observe_until) => break,
+                _ = traffic_tick.tick() => {
+                    assert!(direct.try_send(&[4, 0, 0, 0, 1, 2, 3, 4]));
+                }
+                maybe_ts = ping_rx.recv() => {
+                    if let Some(ts) = maybe_ts {
+                        keepalive_pings.push(ts);
+                    }
+                }
+            }
+        }
+
+        assert!(
+            (2..=4).contains(&keepalive_pings.len()),
+            "expected 2..=4 paced keepalive pings over 410ms (interval={keepalive_interval:?}), got {}",
+            keepalive_pings.len()
+        );
+        assert!(
+            keepalive_pings[0].saturating_duration_since(established_at) >= Duration::from_millis(80),
+            "first keepalive fired too early: {:?}",
+            keepalive_pings[0].saturating_duration_since(established_at)
+        );
+        for pair in keepalive_pings.windows(2) {
+            let gap = pair[1].saturating_duration_since(pair[0]);
+            assert!(
+                gap >= Duration::from_millis(80),
+                "keepalive pings were not paced at {keepalive_interval:?}: gap={gap:?}"
+            );
+        }
+
+        // 4. Stop sending traffic and confirm keepalive halts and clears the active path after 3 intervals.
+        let idle_deadline = Instant::now() + keepalive_interval * 5;
+        loop {
+            let snap = mux.peer_snapshot(&peer_node_pub).unwrap();
+            if snap.path == Some(DirectPathKind::Derp) && snap.active_endpoint.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < idle_deadline,
+                "active direct path should clear after 3 idle keepalive intervals"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        drop(direct);
+        drop(responder);
     }
 }
