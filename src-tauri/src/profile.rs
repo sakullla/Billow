@@ -1614,11 +1614,11 @@ pub enum PacketSessionState { Unknown, Connected, Disconnected }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct TailscaleRoutingState {
-    /// `"disabled"` | `"active"` | `"inactive_node_missing"` | `"inactive_dns_disabled"` | `"conflict_with_bypass"`
+    /// `"disabled"` | `"active"` | `"inactive_node_missing"` | `"inactive_dns_disabled"` | `"inactive_node_incompatible"` | `"inactive_magic_dns_incompatible"` | `"conflict_with_bypass"`
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_node_name: Option<String>,
-    /// `"no_profile"` | `"no_node_selected"` | `"node_disabled"` | `"overlay_disabled"` | `"node_not_found"`
+    /// `"no_profile"` | `"no_node_selected"` | `"node_disabled"` | `"overlay_disabled"` | `"node_not_found"` | `"node_name_incompatible"` | `"magic_dns_node_name_incompatible"`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_reason: Option<String>,
     pub dns_disabled: bool,
@@ -4764,7 +4764,10 @@ impl ProfileBook {
                 .custom_nodes
                 .nodes
                 .iter()
-                .find(|n| n.name.trim() == routing.node_name.as_str())
+                .find(|n| {
+                    n.protocol.eq_ignore_ascii_case("tailscale")
+                        && n.name.trim() == routing.node_name.as_str()
+                })
             {
                 if !custom.enabled {
                     "node_disabled"
@@ -4788,6 +4791,9 @@ impl ProfileBook {
                 injected_dns_policies: Vec::new(),
             };
         };
+        let rules_compatible = tailscale_rule_target_compatible(&runtime_name);
+        let magic_dns_incompatible =
+            routing.magic_dns && tailscale_magic_dns_upstream(&runtime_name).is_none();
         let injected_rules = tailscale_managed_rules(&routing, &runtime_name);
         let dns_enabled = effective_map
             .and_then(|map| map.get(Value::String("dns".to_string())))
@@ -4808,17 +4814,35 @@ impl ProfileBook {
             &routing.routes,
             routing.magic_dns,
         );
-        let status = if conflict_with_bypass {
-            "conflict_with_bypass"
+        let (status, missing_reason) = if !rules_compatible {
+            (
+                "inactive_node_incompatible",
+                Some("node_name_incompatible".to_string()),
+            )
+        } else if conflict_with_bypass {
+            (
+                "conflict_with_bypass",
+                magic_dns_incompatible
+                    .then(|| "magic_dns_node_name_incompatible".to_string()),
+            )
         } else if dns_disabled {
-            "inactive_dns_disabled"
+            (
+                "inactive_dns_disabled",
+                magic_dns_incompatible
+                    .then(|| "magic_dns_node_name_incompatible".to_string()),
+            )
+        } else if magic_dns_incompatible {
+            (
+                "inactive_magic_dns_incompatible",
+                Some("magic_dns_node_name_incompatible".to_string()),
+            )
         } else {
-            "active"
+            ("active", None)
         };
         TailscaleRoutingState {
             status: status.to_string(),
             runtime_node_name: Some(runtime_name),
-            missing_reason: None,
+            missing_reason,
             dns_disabled,
             conflict_with_bypass,
             injected_rules,
@@ -9245,8 +9269,35 @@ fn resolve_tailscale_runtime_proxy_name(
     None
 }
 
+/// Whether `runtime_node` can safely appear as the target of a comma-delimited
+/// Clash rule without corrupting field splitting or being altered by quote trimming.
+fn tailscale_rule_target_compatible(runtime_node: &str) -> bool {
+    let trimmed = runtime_node.trim();
+    !trimmed.is_empty()
+        && !runtime_node.contains(',')
+        && !runtime_node.bytes().any(|b| b.is_ascii_control())
+        && !trimmed.starts_with(['"', '\''])
+        && !trimmed.ends_with(['"', '\''])
+}
+
+/// Formats a `tailscale://` MagicDNS upstream for `runtime_node`, escaping `%`
+/// as `%25` so `unescape_url_component` / `percent_decode` recover the exact
+/// proxy name. Returns `None` when the name contains characters (`/`, `#`, or
+/// ASCII control characters including `\0`) that `dns::parse_nameserver` and
+/// `DnsImpact::valid_server` reject even after percent-decoding.
+fn tailscale_magic_dns_upstream(runtime_node: &str) -> Option<String> {
+    if runtime_node.trim().is_empty()
+        || runtime_node.contains(['/', '#'])
+        || runtime_node.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    let encoded = runtime_node.replace('%', "%25");
+    Some(format!("tailscale://{encoded}"))
+}
+
 fn tailscale_managed_rules(routing: &TailscaleRoutingSettings, runtime_node: &str) -> Vec<String> {
-    if !routing.enabled {
+    if !routing.enabled || !tailscale_rule_target_compatible(runtime_node) {
         return Vec::new();
     }
     let normalized = routing.clone().normalized();
@@ -9289,8 +9340,10 @@ fn tailscale_managed_dns_policies(
     if !routing.enabled || !routing.magic_dns {
         return Vec::new();
     }
+    let Some(upstream) = tailscale_magic_dns_upstream(runtime_node) else {
+        return Vec::new();
+    };
     let normalized = routing.clone().normalized();
-    let upstream = format!("tailscale://{runtime_node}");
     let mut policies = vec![("+.ts.net".to_string(), upstream.clone())];
     if !normalized.tailnet_domain.is_empty()
         && !normalized.tailnet_domain.eq_ignore_ascii_case("ts.net")
@@ -12701,13 +12754,17 @@ impl ProfileBook {
                     return Err("找不到对应的自建节点".to_string());
                 };
                 let old_name = existing.name.clone();
+                let old_is_tailscale = existing.protocol.eq_ignore_ascii_case("tailscale");
+                let new_is_tailscale = parsed.protocol.eq_ignore_ascii_case("tailscale");
                 existing.name = parsed.name.clone();
                 existing.enabled = enabled;
                 existing.note = note;
                 existing.protocol = parsed.protocol;
                 existing.raw_yaml = parsed.raw_yaml;
                 existing.dialer = dialer;
-                if old_name != parsed.name
+                if old_is_tailscale
+                    && new_is_tailscale
+                    && old_name != parsed.name
                     && book.settings.tailscale_routing.node_name.trim() == old_name.trim()
                 {
                     book.settings.tailscale_routing.node_name = parsed.name;
@@ -17363,6 +17420,218 @@ rules:
         assert_eq!(disabled_node.tailscale_routing_state.missing_reason.as_deref(), Some("node_disabled"));
         let eff_disabled = book.effective_config().unwrap();
         assert!(!eff_disabled.contains(",HomeTS"));
+    }
+
+    #[test]
+    fn tailscale_managed_routing_escapes_special_names_and_ignores_non_tailscale_collisions() {
+        // 1. `%` in node names is escaped to `%25` in `tailscale://` MagicDNS so
+        //    percent-decoding recovers the exact proxy name without breaking DnsImpact.
+        for (node_name, expected_upstream) in [
+            ("Office 100%", "tailscale://Office 100%25"),
+            ("Home%20Lab", "tailscale://Home%2520Lab"),
+        ] {
+            let yaml = format!(
+                "mixed-port: 7890\nproxies:\n  - name: \"{node_name}\"\n    type: tailscale\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\nrules:\n  - MATCH,DIRECT\n"
+            );
+            let mut settings = KernelSettings::default();
+            settings.tailscale_routing = TailscaleRoutingSettings {
+                enabled: true,
+                node_name: node_name.into(),
+                scope: "network".into(),
+                routes: Vec::new(),
+                magic_dns: true,
+                tailnet_domain: String::new(),
+            };
+            let (rendered, _) = apply_settings(&yaml, &settings, true).unwrap();
+            let doc = parse_yaml(&rendered).unwrap();
+            assert!(
+                DnsImpact::valid_rust_sections(&doc),
+                "escaped upstream must pass DnsImpact for {node_name}: {rendered}"
+            );
+            let upstream = doc["dns"]["nameserver-policy"]["+.ts.net"]
+                .as_str()
+                .expect("MagicDNS policy injected");
+            assert_eq!(upstream, expected_upstream);
+            assert_eq!(
+                percent_decode(upstream.strip_prefix("tailscale://").unwrap()),
+                node_name
+            );
+        }
+
+        // 2. Nodes containing `/` or `#` skip MagicDNS injection (keeping valid rules
+        //    and valid DNS sections) and report `inactive_magic_dns_incompatible`.
+        for bad_dns_name in ["A/B", "Office #1"] {
+            let dir = temp_dir(&format!("ts-magic-dns-incompat-{}", bad_dns_name.len()));
+            let mut book = ProfileBook::open(&dir.0);
+            book.set_platform(ClientPlatform::Desktop);
+            book.add_local(
+                "sub.yaml",
+                &format!(
+                    "mixed-port: 7890\nproxies:\n  - name: \"{bad_dns_name}\"\n    type: tailscale\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\nrules:\n  - MATCH,DIRECT\n"
+                ),
+            );
+            let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+            book.enable("p1", &RejectSource, &mut kernel);
+            let mut settings = KernelSettings::default();
+            settings.tailscale_routing = TailscaleRoutingSettings {
+                enabled: true,
+                node_name: bad_dns_name.into(),
+                scope: "network".into(),
+                routes: Vec::new(),
+                magic_dns: true,
+                tailnet_domain: String::new(),
+            };
+            let snap = save_with(&mut book, &mut kernel, settings.clone());
+            assert_eq!(snap.tailscale_routing_state.status, "inactive_magic_dns_incompatible");
+            assert_eq!(
+                snap.tailscale_routing_state.missing_reason.as_deref(),
+                Some("magic_dns_node_name_incompatible")
+            );
+            assert!(!snap.tailscale_routing_state.injected_rules.is_empty());
+            assert!(snap.tailscale_routing_state.injected_dns_policies.is_empty());
+            let eff = book.effective_config().unwrap();
+            let doc = parse_yaml(&eff).unwrap();
+            assert!(DnsImpact::valid_rust_sections(&doc), "effective config must stay valid: {eff}");
+            assert!(doc["dns"].get("nameserver-policy").is_none());
+
+            // Turning off MagicDNS makes the same node cleanly active.
+            settings.tailscale_routing.magic_dns = false;
+            let active_snap = save_with(&mut book, &mut kernel, settings);
+            assert_eq!(active_snap.tailscale_routing_state.status, "active");
+            assert_eq!(active_snap.tailscale_routing_state.missing_reason, None);
+        }
+
+        // 3. Nodes containing `,` or control chars skip malformed Clash rule injection
+        //    and report `inactive_node_incompatible`.
+        {
+            let dir = temp_dir("ts-rule-incompat");
+            let mut book = ProfileBook::open(&dir.0);
+            book.set_platform(ClientPlatform::Desktop);
+            book.add_local(
+                "sub.yaml",
+                "mixed-port: 7890\nproxies:\n  - name: \"Office, US\"\n    type: tailscale\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\nrules:\n  - MATCH,DIRECT\n",
+            );
+            let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+            book.enable("p1", &RejectSource, &mut kernel);
+            let mut settings = KernelSettings::default();
+            settings.tailscale_routing = TailscaleRoutingSettings {
+                enabled: true,
+                node_name: "Office, US".into(),
+                scope: "network".into(),
+                routes: Vec::new(),
+                magic_dns: false,
+                tailnet_domain: String::new(),
+            };
+            let snap = save_with(&mut book, &mut kernel, settings);
+            assert_eq!(snap.tailscale_routing_state.status, "inactive_node_incompatible");
+            assert_eq!(
+                snap.tailscale_routing_state.missing_reason.as_deref(),
+                Some("node_name_incompatible")
+            );
+            assert!(snap.tailscale_routing_state.injected_rules.is_empty());
+            let eff = book.effective_config().unwrap();
+            let doc = parse_yaml(&eff).unwrap();
+            let rules: Vec<&str> = doc["rules"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(rules, vec!["MATCH,DIRECT"]);
+        }
+
+        // 4. Non-Tailscale custom node with the same name neither rebinds
+        //    `tailscale_routing.node_name` nor misreports `node_disabled`.
+        {
+            let dir = temp_dir("ts-non-ts-collision");
+            let mut book = ProfileBook::open(&dir.0);
+            book.set_platform(ClientPlatform::Desktop);
+            book.add_local(
+                "with-ts.yaml",
+                "mixed-port: 7890\nproxies:\n  - name: Office\n    type: tailscale\ndns:\n  enable: true\n  nameserver: [1.1.1.1]\nrules:\n  - MATCH,DIRECT\n",
+            );
+            book.add_local(
+                "no-ts.yaml",
+                "mixed-port: 7890\nproxies:\n  - name: HK\n    type: ss\n    server: 1.2.3.4\n    port: 443\n    cipher: aes-128-gcm\n    password: p\nrules:\n  - MATCH,DIRECT\n",
+            );
+            let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+            book.enable("p1", &RejectSource, &mut kernel);
+            let added_ss = book
+                .save_custom_node(
+                    SaveCustomNodeInput {
+                        id: None,
+                        name: Some("Office".into()),
+                        raw_yaml: Some(
+                            "type: ss\nserver: 1.2.3.4\nport: 443\ncipher: aes-128-gcm\npassword: p\n"
+                                .into(),
+                        ),
+                        simple: None,
+                        enabled: true,
+                        note: String::new(),
+                        dialer: custom_nodes::DialerTarget::Direct,
+                    },
+                    &mut kernel,
+                )
+                .unwrap();
+            let ss_id = added_ss.custom_nodes.nodes[0].id.clone();
+
+            let mut settings = KernelSettings::default();
+            settings.tailscale_routing = TailscaleRoutingSettings {
+                enabled: true,
+                node_name: "Office".into(),
+                scope: "network".into(),
+                routes: Vec::new(),
+                magic_dns: true,
+                tailnet_domain: String::new(),
+            };
+            save_with(&mut book, &mut kernel, settings);
+
+            // Renaming the non-Tailscale custom node must NOT rebind tailscale_routing.node_name.
+            let renamed_ss = book
+                .save_custom_node(
+                    SaveCustomNodeInput {
+                        id: Some(ss_id.clone()),
+                        name: Some("OfficeSS".into()),
+                        raw_yaml: Some(
+                            "type: ss\nserver: 1.2.3.4\nport: 443\ncipher: aes-128-gcm\npassword: p\n"
+                                .into(),
+                        ),
+                        simple: None,
+                        enabled: true,
+                        note: String::new(),
+                        dialer: custom_nodes::DialerTarget::Direct,
+                    },
+                    &mut kernel,
+                )
+                .unwrap();
+            assert_eq!(renamed_ss.settings.tailscale_routing.node_name, "Office");
+            assert_eq!(renamed_ss.tailscale_routing_state.status, "active");
+
+            // Rename it back to `Office`, disable it, and switch to a profile without a Tailscale proxy:
+            // missing_reason must be `node_not_found`, NOT `node_disabled`.
+            book.save_custom_node(
+                SaveCustomNodeInput {
+                    id: Some(ss_id.clone()),
+                    name: Some("Office".into()),
+                    raw_yaml: Some(
+                        "type: ss\nserver: 1.2.3.4\nport: 443\ncipher: aes-128-gcm\npassword: p\n"
+                            .into(),
+                    ),
+                    simple: None,
+                    enabled: false,
+                    note: String::new(),
+                    dialer: custom_nodes::DialerTarget::Direct,
+                },
+                &mut kernel,
+            )
+            .unwrap();
+            let snap_no_ts = book.enable("p2", &RejectSource, &mut kernel);
+            assert_eq!(snap_no_ts.tailscale_routing_state.status, "inactive_node_missing");
+            assert_eq!(
+                snap_no_ts.tailscale_routing_state.missing_reason.as_deref(),
+                Some("node_not_found")
+            );
+        }
     }
 
     #[test]

@@ -343,7 +343,8 @@ pub(crate) fn redact_auth_key_text(input: &str) -> String {
             .unwrap_or(text.len());
         text.replace_range(pos..end, "••••");
     }
-    // 2. Redact any `auth-key` / `auth_key` value following `:` or `=`.
+    // 2. Redact any `auth-key` / `auth_key` value following an optional closing
+    // quote (`"`, `'`, `\"`, `\'`) and `:` or `=`.
     for needle in ["auth-key", "auth_key"] {
         let mut search_from = 0usize;
         while search_from < text.len() {
@@ -353,13 +354,20 @@ pub(crate) fn redact_auth_key_text(input: &str) -> String {
             };
             let key_end = search_from + rel + needle.len();
             let rest = &text[key_end..];
-            let trimmed_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-            let after_ws = &rest[trimmed_ws..];
+            let mut offset = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            if rest[offset..].starts_with("\\\"") || rest[offset..].starts_with("\\'") {
+                offset += 2;
+            } else if rest[offset..].starts_with(['"', '\'']) {
+                offset += 1;
+            }
+            let after_quote = &rest[offset..];
+            offset += after_quote.len() - after_quote.trim_start_matches([' ', '\t']).len();
+            let after_ws = &rest[offset..];
             let Some(sep) = after_ws.chars().next().filter(|&c| c == ':' || c == '=') else {
                 search_from = key_end;
                 continue;
             };
-            let after_sep_idx = key_end + trimmed_ws + sep.len_utf8();
+            let after_sep_idx = key_end + offset + sep.len_utf8();
             let after_sep = &text[after_sep_idx..];
             let val_ws = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
             let val_start = after_sep_idx + val_ws;
@@ -371,24 +379,75 @@ pub(crate) fn redact_auth_key_text(input: &str) -> String {
                 search_from = val_start + "••••".len();
                 continue;
             }
-            let val_end = match val_slice.chars().next() {
-                Some(quote @ ('"' | '\'')) => val_slice[1..]
-                    .find(quote)
-                    .map(|idx| val_start + 1 + idx + 1)
+            let val_end = if val_slice.starts_with("\\\"") || val_slice.starts_with("\\'") {
+                let delim = &val_slice[..2];
+                val_slice[2..]
+                    .find(delim)
+                    .map(|idx| val_start + 2 + idx + 2)
                     .unwrap_or_else(|| {
                         val_slice
                             .find(['\n', '\r'])
                             .map(|idx| val_start + idx)
                             .unwrap_or(text.len())
-                    }),
-                Some('\n' | '\r') => val_start,
-                Some(_) => val_slice
-                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | ';'))
-                    .map(|idx| val_start + idx)
-                    .unwrap_or(text.len()),
-                None => val_start,
+                    })
+            } else {
+                match val_slice.chars().next() {
+                    Some(quote @ ('"' | '\'')) => {
+                        let mut close = None;
+                        let mut chars = val_slice[1..].char_indices();
+                        while let Some((idx, ch)) = chars.next() {
+                            if quote == '"' && ch == '\\' {
+                                chars.next();
+                                continue;
+                            }
+                            if ch == quote {
+                                close = Some(val_start + 1 + idx + 1);
+                                break;
+                            }
+                            if ch == '\n' || ch == '\r' {
+                                break;
+                            }
+                        }
+                        close.unwrap_or_else(|| {
+                            val_slice
+                                .find(['\n', '\r'])
+                                .map(|idx| val_start + idx)
+                                .unwrap_or(text.len())
+                        })
+                    }
+                    Some('\n' | '\r') => val_start,
+                    Some(_) => val_slice
+                        .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | ';'))
+                        .map(|idx| val_start + idx)
+                        .unwrap_or(text.len()),
+                    None => val_start,
+                }
             };
             if val_end > val_start {
+                let raw_val = &text[val_start..val_end];
+                let unquoted = raw_val
+                    .strip_prefix("\\\"")
+                    .and_then(|s| s.strip_suffix("\\\""))
+                    .or_else(|| {
+                        raw_val
+                            .strip_prefix("\\'")
+                            .and_then(|s| s.strip_suffix("\\'"))
+                    })
+                    .or_else(|| raw_val.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+                    .or_else(|| {
+                        raw_val
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+                    .unwrap_or(raw_val)
+                    .trim();
+                if unquoted.is_empty()
+                    || unquoted == "••••"
+                    || matches!(unquoted.to_ascii_lowercase().as_str(), "null" | "~")
+                {
+                    search_from = val_end;
+                    continue;
+                }
                 text.replace_range(val_start..val_end, "••••");
                 search_from = val_start + "••••".len();
             } else {
@@ -424,8 +483,9 @@ pub(crate) fn redact_auth_key_in_value(value: &mut Value) -> bool {
             }
         }
         Value::String(text) => {
-            if text.to_ascii_lowercase().contains("tskey-") {
-                *text = redact_auth_key_text(text);
+            let sanitized = redact_auth_key_text(text);
+            if sanitized != *text {
+                *text = sanitized;
                 redacted = true;
             }
         }
@@ -460,14 +520,12 @@ pub fn export_node_share(node: &CustomNode) -> CustomNodeShare {
     // Strip dialer-proxy from the exported YAML mapping (chaining is local to the user's profile).
     map.remove(Value::String("dialer-proxy".to_string()));
     let mut share_value = Value::Mapping(map.clone());
-    let has_secret = redact_auth_key_in_value(&mut share_value);
-    let yaml = if has_secret {
-        serde_yaml::to_string(&share_value)
-            .map(|text| text.trim().to_string())
-            .unwrap_or_else(|_| redact_auth_key_text(&node.raw_yaml))
-    } else {
-        node.raw_yaml.clone()
-    };
+    let ast_redacted = redact_auth_key_in_value(&mut share_value);
+    let raw_redacted = redact_auth_key_text(&node.raw_yaml) != node.raw_yaml;
+    let has_secret = ast_redacted || raw_redacted;
+    let yaml = serde_yaml::to_string(&share_value)
+        .map(|text| redact_auth_key_text(text.trim()))
+        .unwrap_or_else(|_| redact_auth_key_text(&node.raw_yaml));
     match share_links::serialize_node_to_uri(&map) {
         Ok(uri) => CustomNodeShare {
             id: node.id.clone(),
@@ -3087,6 +3145,71 @@ rules:
         )
         .unwrap_err();
         assert!(!err.contains("my-secret-preauth"), "{err}");
+
+        // Quoted JSON/YAML keys with non-`tskey-` Headscale preauth keys must also be redacted.
+        let json_like = r#"{"type": "tailscale", "auth-key": "preauth-headscale-quoted-99"}"#;
+        let redacted_json = redact_auth_key_text(json_like);
+        assert!(!redacted_json.contains("preauth-headscale-quoted-99"), "{redacted_json}");
+        assert!(redacted_json.contains("••••"), "{redacted_json}");
+
+        let single_quoted = "type: tailscale\n'auth_key': 'headscale-single-quoted-secret'";
+        let redacted_sq = redact_auth_key_text(single_quoted);
+        assert!(!redacted_sq.contains("headscale-single-quoted-secret"), "{redacted_sq}");
+        assert!(redacted_sq.contains("••••"), "{redacted_sq}");
+
+        let escaped_quoted = r#"bad payload \"auth-key\": \"escaped-preauth-secret\" failed"#;
+        let redacted_esc = redact_auth_key_text(escaped_quoted);
+        assert!(!redacted_esc.contains("escaped-preauth-secret"), "{redacted_esc}");
+        assert!(redacted_esc.contains("••••"), "{redacted_esc}");
+
+        let broken_quoted_node = CustomNode {
+            id: "cn-ts-broken-quoted".into(),
+            name: "BrokenQuoted".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "type: tailscale\n\"auth-key\": \"preauth-broken-quoted-secret\"\n  bad: [unclosed".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let broken_quoted_share = export_node_share(&broken_quoted_node);
+        assert!(broken_quoted_share.has_secret);
+        assert!(!broken_quoted_share.yaml.contains("preauth-broken-quoted-secret"), "{}", broken_quoted_share.yaml);
+        assert!(broken_quoted_share.yaml.contains("••••"), "{}", broken_quoted_share.yaml);
+
+        let quoted_err = validate_raw_node_yaml(
+            "type: tailscale\n\"auth-key\": \"preauth-err-secret\"\n  broken: [",
+            None,
+        )
+        .unwrap_err();
+        assert!(!quoted_err.contains("preauth-err-secret"), "{quoted_err}");
+
+        // Valid YAML with commented secrets must never leak comments during share export.
+        let commented_secret_node = CustomNode {
+            id: "cn-ts-comment".into(),
+            name: "CommentSecret".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "# auth-key: tskey-auth-comment-leak-123\n# \"auth_key\": \"preauth-comment-456\"\nname: CommentSecret\ntype: tailscale\nhostname: laptop".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let commented_share = export_node_share(&commented_secret_node);
+        assert!(commented_share.has_secret);
+        assert!(!commented_share.yaml.contains("tskey-auth-comment-leak-123"), "{}", commented_share.yaml);
+        assert!(!commented_share.yaml.contains("preauth-comment-456"), "{}", commented_share.yaml);
+
+        // Empty or null auth-key fields are not falsely flagged as secrets.
+        let empty_key_node = CustomNode {
+            id: "cn-ts-empty".into(),
+            name: "EmptyKey".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "name: EmptyKey\ntype: tailscale\nauth-key: \"\"".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let empty_share = export_node_share(&empty_key_node);
+        assert!(!empty_share.has_secret);
     }
 
     #[test]
