@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install-linux.sh | sudo sh
 #   sudo BILLOW_WEB_SECRET="your-strong-password" BILLOW_WEB_LISTEN="0.0.0.0:9090" sh install-linux.sh
-#   sudo sh install-linux.sh --tarball ./billow-server_0.1.86_linux_x86_64.tar.gz
+#   sudo sh install-linux.sh --tarball ./billow-server_0.1.87_linux_x86_64.tar.gz
 
 set -eu
 
