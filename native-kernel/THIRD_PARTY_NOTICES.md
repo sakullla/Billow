@@ -322,7 +322,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 `tool/kernel-compat/peers/tailscale-peer` builds the locked
 `github.com/metacubex/tailscale` module (BSD-3-Clause) and uses it only as an
 independent test process; no Tailscale source is vendored or linked into the
-kernel. `tool/kernel-compat/peers/zerotier-peer` builds the locked
+kernel. The local tailnet fixture also relays packets to the independent
+WireGuard test peer. The runtime uses `chrono` (MIT or Apache-2.0) for RFC 3339
+node expiry timestamps. `tool/kernel-compat/peers/zerotier-peer` builds the locked
 `github.com/metacubex/zerotier-go` module (MPL-2.0) under the same test-only
 rule. EasyTier was rejected in T19 and is implemented in T20 from the locked
 LGPL-3.0-or-later source; `tool/kernel-compat/peers/easytier-peer` runs the

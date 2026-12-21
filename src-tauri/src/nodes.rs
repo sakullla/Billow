@@ -1404,6 +1404,58 @@ fn read_body(response: ureq::Response) -> Result<String, ()> {
     Ok(body)
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum TailscaleLogin {
+    Authorized,
+    Pending {
+        origin: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth_url: Option<String>,
+    },
+}
+
+/// Only the dedicated login action can obtain a registration URL. Do not
+/// propagate the controller's body or ureq errors into notices or snapshots.
+pub fn tailscale_login(endpoint: Option<&ControllerEndpoint>, node: &str, check: bool) -> Result<TailscaleLogin, String> {
+    let endpoint = endpoint.filter(|e| loopback(&e.host) && e.port != 0)
+        .ok_or("kernel_unavailable")?;
+    let url = format!("http://{}:{}/proxies/{}/tailscale/login?check={}",
+        endpoint.host, endpoint.port, encode_segment(node), u8::from(check));
+    let mut request = agent(Duration::from_secs(12)).post(&url)
+        .set("X-Billow-Action", "tailscale-login");
+    if !endpoint.secret.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", endpoint.secret));
+    }
+    let response = match request.send_bytes(&[]) {
+        Ok(response) if response.status() == 200 => response,
+        Err(ureq::Error::Status(404 | 409, _)) => return Err("node_unavailable".into()),
+        Err(ureq::Error::Status(504, _)) => return Err("login_timeout".into()),
+        _ => return Err("login_failed".into()),
+    };
+    #[derive(Deserialize)]
+    struct Reply {
+        status: String,
+        auth_url: Option<String>,
+    }
+    let reply: Reply = serde_json::from_reader(response.into_reader().take(16384))
+        .map_err(|_| "login_failed")?;
+    match (reply.status.as_str(), reply.auth_url) {
+        ("authorized", None) => Ok(TailscaleLogin::Authorized),
+        ("pending", Some(link)) => {
+            let url = url::Url::parse(&link).map_err(|_| "login_failed")?;
+            let origin = url.origin().ascii_serialization();
+            if url.scheme() != "https" || !link.starts_with(&format!("{origin}/"))
+                || link.contains(['\\', '#']) || link.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err("login_failed".into());
+            }
+            Ok(TailscaleLogin::Pending { origin, auth_url: Some(link) })
+        }
+        _ => Err("login_failed".into()),
+    }
+}
+
 fn agent(read: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(400))
@@ -2104,6 +2156,27 @@ pub fn resolve_node_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailscale_login_keeps_credentials_out_of_paths_and_errors() {
+        let (port, server) = serve(vec![
+            http_response("200 OK", r#"{"status":"pending","auth_url":"https://login.tailscale.com/a/demo"}"#),
+            http_response("200 OK", r#"{"status":"pending","auth_url":"file:///tmp/private"}"#),
+            http_response("502 Bad Gateway", "private"),
+            http_response("200 OK", r#"{"status":"authorized"}"#),
+        ]);
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "secret".into() };
+        let login = |check| tailscale_login(Some(&endpoint), "A/B", check);
+        assert!(matches!(login(false), Ok(TailscaleLogin::Pending { origin, .. }) if origin == "https://login.tailscale.com"));
+        for _ in 0..2 {
+            assert_eq!(login(true).err().as_deref(), Some("login_failed"));
+        }
+        assert!(matches!(login(true), Ok(TailscaleLogin::Authorized)));
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /proxies/A%2FB/tailscale/login?check=0 "));
+        assert!(requests[1].starts_with("POST /proxies/A%2FB/tailscale/login?check=1 "));
+        assert!(requests.iter().all(|r| r.contains("Authorization: Bearer secret") && !r.contains("demo")));
+    }
 
     #[test]
     fn provider_nodes_keep_protocol_and_use_the_provider_healthcheck_endpoint() {

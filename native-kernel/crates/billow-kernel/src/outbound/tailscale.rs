@@ -12,9 +12,14 @@
 //! * the DERP client handshake (`DERP🔑` server key frame, NaCl-boxed client
 //!   info), frame codec, ping/pong and send/recv packet framing.
 //!
-//! The pinned adapter embeds `tsnet` and a userspace netstack. The netstack,
-//! TUN device and the WireGuard data path's TCP/UDP sockets remain T6/T7, so
-//! `dial()` names that gap while the control/DERP layers below are available.
+//! Registration, network maps and the WireGuard carrier live in the submodules.
+mod control;
+mod device;
+mod direct;
+pub(super) use direct::Direct;
+mod network;
+pub use device::TailscaleUdp;
+pub(crate) use device::{dial, dns, Device};
 
 use std::io;
 use std::sync::Arc;
@@ -27,10 +32,11 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use http::Uri;
 use poly1305::{Poly1305, Tag};
 use rand::RngCore;
+use subtle::ConstantTimeEq;
 use salsa20::cipher::{KeyIvInit, StreamCipher};
 use salsa20::{hsalsa, Key as SalsaKey, XNonce, XSalsa20};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
-use tokio::net::TcpStream;
+
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::tls::{client_config, ClientTls};
@@ -141,7 +147,13 @@ fn encrypt_and_hash(
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = Nonce::from_slice(&[0u8; 12]);
     let ciphertext = cipher
-        .encrypt(nonce, Payload { msg: plaintext, aad: state })
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: state,
+            },
+        )
         .map_err(|_| TailscaleError::Handshake("encrypt"))?;
     mix_hash(state, &ciphertext);
     Ok(ciphertext)
@@ -155,7 +167,13 @@ fn decrypt_and_hash(
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     let nonce = Nonce::from_slice(&[0u8; 12]);
     let plaintext = cipher
-        .decrypt(nonce, Payload { msg: ciphertext, aad: state })
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad: state,
+            },
+        )
         .map_err(|_| TailscaleError::Authentication)?;
     mix_hash(state, ciphertext);
     Ok(plaintext)
@@ -218,7 +236,10 @@ pub struct NoiseHandshake {
 
 impl NoiseHandshake {
     /// Consume the 51-byte response and split the transport keys.
-    pub fn finish(mut self, response: &[u8; RESPONSE_LEN]) -> Result<NoiseTransport, TailscaleError> {
+    pub fn finish(
+        mut self,
+        response: &[u8; RESPONSE_LEN],
+    ) -> Result<NoiseTransport, TailscaleError> {
         if response[0] != 2 || u16::from_be_bytes([response[1], response[2]]) != 48 {
             return Err(TailscaleError::Handshake("response header"));
         }
@@ -249,7 +270,11 @@ pub struct NoiseTransport {
 }
 
 /// Encrypt a control record: `[type=4][len u16 BE][ciphertext]`.
-pub fn encode_record(transport: &NoiseTransport, counter: &mut u64, plaintext: &[u8]) -> Result<Vec<u8>, TailscaleError> {
+pub fn encode_record(
+    transport: &NoiseTransport,
+    counter: &mut u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TailscaleError> {
     if plaintext.len() + 16 > MAX_CONTROL_MESSAGE - HEADER_LEN {
         return Err(TailscaleError::RecordTooLarge);
     }
@@ -267,7 +292,11 @@ pub fn encode_record(transport: &NoiseTransport, counter: &mut u64, plaintext: &
     Ok(out)
 }
 
-fn decrypt_record(transport: &NoiseTransport, counter: &mut u64, ciphertext: &[u8]) -> Result<Vec<u8>, TailscaleError> {
+fn decrypt_record(
+    transport: &NoiseTransport,
+    counter: &mut u64,
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, TailscaleError> {
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&transport.rx));
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_be_bytes());
@@ -276,6 +305,37 @@ fn decrypt_record(transport: &NoiseTransport, counter: &mut u64, ciphertext: &[u
         .map_err(|_| TailscaleError::Authentication)?;
     *counter += 1;
     Ok(plaintext)
+}
+
+// A Tailscale DNS upstream cannot bootstrap its own control plane or relays.
+tokio::task_local! { static BOOTSTRAP: (); }
+
+pub(crate) fn bootstrapping() -> bool {
+    BOOTSTRAP.try_with(|_| ()).is_ok()
+}
+
+async fn open_transport(
+    host: &str,
+    port: u16,
+    secure: bool,
+    tls: &ClientTls,
+) -> io::Result<BoxStream> {
+    let host = host.trim_matches(['[', ']']);
+    let address = BOOTSTRAP
+        .scope((), super::connect_tcp(host, port))
+        .await
+        .map_err(io::Error::other)?;
+    if !secure {
+        return Ok(Box::new(address));
+    }
+    let settings = TlsSettings {
+        sni: Some(host.into()),
+        ..TlsSettings::default()
+    };
+    let connector = tokio_rustls::TlsConnector::from(client_config(&settings, tls)?);
+    let name =
+        rustls_pki_types::ServerName::try_from(host.to_string()).map_err(io::Error::other)?;
+    Ok(Box::new(connector.connect(name, address).await?))
 }
 
 /// An established Tailscale control connection.
@@ -298,31 +358,21 @@ impl TailscaleControl {
         let uri: Uri = control_url.parse().map_err(|_| TailscaleError::Url)?;
         let scheme = uri.scheme_str().unwrap_or("http");
         let host = uri.host().ok_or(TailscaleError::Url)?.to_string();
-        let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
-        let address = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
-            .await
-            .map_err(|_| TailscaleError::Timeout)??;
-        let stream: BoxStream = if scheme == "https" {
-            let settings = TlsSettings {
-                sni: Some(host.clone()),
-                ..TlsSettings::default()
-            };
-            let config = client_config(&settings, tls)?;
-            let connector = tokio_rustls::TlsConnector::from(config);
-            let server_name = rustls_pki_types::ServerName::try_from(host.clone())
-                .map_err(|_| TailscaleError::Url)?;
-            let tls = connector
-                .connect(server_name, address)
+        let port = uri
+            .port_u16()
+            .unwrap_or(if scheme == "https" { 443 } else { 80 });
+        let stream =
+            tokio::time::timeout(timeout, open_transport(&host, port, scheme == "https", tls))
                 .await
-                .map_err(TailscaleError::Io)?;
-            Box::new(tls)
-        } else {
-            Box::new(address)
-        };
-
+                .map_err(|_| TailscaleError::Timeout)??;
+        let host = uri.authority().ok_or(TailscaleError::Url)?.to_string();
         let (message, handshake) = initiation(&machine_private, &control_public, protocol_version)?;
         let mut stream = BufReader::new(stream);
-        let path = if uri.path().is_empty() || uri.path() == "/" { "/ts2021" } else { uri.path() };
+        let path = if uri.path().is_empty() || uri.path() == "/" {
+            "/ts2021"
+        } else {
+            uri.path()
+        };
         let request = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: tailscale-control-protocol\r\nConnection: upgrade\r\nX-Tailscale-Handshake: {}\r\nContent-Length: 0\r\n\r\n",
             super::base64(&message)
@@ -334,10 +384,15 @@ impl TailscaleControl {
             .await
             .map_err(|_| TailscaleError::Timeout)??;
         if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
-            return Err(TailscaleError::Upgrade(status.trim().to_string()));
+            return Err(TailscaleError::Upgrade("unexpected response".into()));
         }
         let mut upgrade = false;
+        let mut remaining = 100;
         loop {
+            if remaining == 0 {
+                return Err(TailscaleError::Upgrade("too many headers".into()));
+            }
+            remaining -= 1;
             let mut line = String::new();
             tokio::time::timeout(timeout, read_line(&mut stream, &mut line))
                 .await
@@ -351,7 +406,9 @@ impl TailscaleControl {
             }
         }
         if !upgrade {
-            return Err(TailscaleError::Upgrade("missing Upgrade header".to_string()));
+            return Err(TailscaleError::Upgrade(
+                "missing Upgrade header".to_string(),
+            ));
         }
         let mut response = [0u8; RESPONSE_LEN];
         tokio::time::timeout(timeout, stream.read_exact(&mut response))
@@ -365,25 +422,27 @@ impl TailscaleControl {
         let mut rx_counter = 0u64;
         let transport = Arc::new(transport);
         let writer_transport = transport.clone();
-        tokio::spawn(async move {
+        let writer = async move {
+            let mut buffer = [0u8; MAX_CONTROL_MESSAGE - HEADER_LEN - 16];
             loop {
-                let mut buffer = vec![0u8; 16 * 1024];
                 let n = match plain_read.read(&mut buffer).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
                 match encode_record(&writer_transport, &mut tx_counter, &buffer[..n]) {
                     Ok(record) => {
-                        if network_write.write_all(&record).await.is_err() {
+                        if network_write.write_all(&record).await.is_err()
+                            || network_write.flush().await.is_err()
+                        {
                             break;
                         }
                     }
                     Err(_) => break,
                 }
             }
-            let _ = network_write.shutdown().await;
-        });
-        tokio::spawn(async move {
+        };
+        let reader = async move {
+            let mut preface = Some(Vec::new());
             loop {
                 let mut header = [0u8; HEADER_LEN];
                 if network_read.read_exact(&mut header).await.is_err() {
@@ -403,11 +462,36 @@ impl TailscaleControl {
                 let Ok(plaintext) = decrypt_record(&transport, &mut rx_counter, &ciphertext) else {
                     break;
                 };
+                // ts2021 may send an early JSON payload before the first HTTP/2 SETTINGS.
+                // Either header or payload can span multiple Noise records.
+                let plaintext = if let Some(buf) = &mut preface {
+                    buf.extend_from_slice(&plaintext);
+                    if buf.len() < 9 {
+                        continue;
+                    }
+                    let skip = if buf.starts_with(b"\xff\xff\xffTS") {
+                        let len = u32::from_be_bytes(buf[5..9].try_into().unwrap()) as usize;
+                        if len > 1 << 20 {
+                            break;
+                        }
+                        if buf.len() < 9 + len {
+                            continue;
+                        }
+                        9 + len
+                    } else {
+                        0
+                    };
+                    preface.take().unwrap().split_off(skip)
+                } else {
+                    plaintext
+                };
                 if plain_write.write_all(&plaintext).await.is_err() {
                     break;
                 }
             }
-            let _ = plain_write.shutdown().await;
+        };
+        tokio::spawn(async move {
+            tokio::select! { _ = writer => (), _ = reader => () }
         });
         Ok(TailscaleControl {
             stream: plain_client,
@@ -422,50 +506,13 @@ impl TailscaleControl {
         body: &str,
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), TailscaleError> {
-        let (mut sender, connection) = h2::client::handshake(self.stream)
-            .await
-            .map_err(|e| TailscaleError::Http2(e.to_string()))?;
-        let connection = tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        let uri = format!("https://{}{}", self.host, path)
-            .parse::<Uri>()
-            .map_err(|_| TailscaleError::Url)?;
-        let request = http::Request::builder()
-            .method("POST")
-            .uri(uri)
-            .header("content-type", "application/json")
-            .body(())
-            .map_err(|_| TailscaleError::Url)?;
-        let (response, mut send) = tokio::time::timeout(timeout, async {
-            sender.send_request(request, false)
+        tokio::time::timeout(timeout, async {
+            let mut control = control::Http2::new(self).await?;
+            let (status, stream) = control.post(path, body).await?;
+            Ok((status, control::collect(stream).await?))
         })
         .await
         .map_err(|_| TailscaleError::Timeout)?
-        .map_err(|e| TailscaleError::Http2(e.to_string()))?;
-        send.send_data(bytes::Bytes::copy_from_slice(body.as_bytes()), true)
-            .map_err(|e| TailscaleError::Http2(e.to_string()))?;
-        let response = tokio::time::timeout(timeout, response)
-            .await
-            .map_err(|_| TailscaleError::Timeout)?
-            .map_err(|e| TailscaleError::Http2(e.to_string()))?;
-        let status = response.status().as_u16();
-        let mut body_stream = response.into_body();
-        let mut out = Vec::new();
-        loop {
-            match tokio::time::timeout(timeout, body_stream.data()).await {
-                Ok(Some(Ok(chunk))) => {
-                    out.extend_from_slice(&chunk);
-                    if out.len() > 1 << 20 {
-                        break;
-                    }
-                }
-                Ok(Some(Err(e))) => return Err(TailscaleError::Http2(e.to_string())),
-                Ok(None) | Err(_) => break,
-            }
-        }
-        connection.abort();
-        Ok((status, out))
     }
 }
 
@@ -478,6 +525,9 @@ async fn read_line(stream: &mut BufReader<BoxStream>, out: &mut String) -> io::R
         let n = stream.read(&mut byte).await?;
         if n == 0 {
             break;
+        }
+        if out.len() >= 8192 {
+            return Err(io::Error::other("oversized HTTP header"));
         }
         out.push(byte[0] as char);
         if byte[0] == b'\n' {
@@ -518,8 +568,20 @@ impl DerpClient {
         expected_server: Option<[u8; 32]>,
         timeout: Duration,
     ) -> Result<Self, TailscaleError> {
+        Self::connect_host(stream, client_private, expected_server, timeout, "derp").await
+    }
+
+    async fn connect_host(
+        stream: BoxStream,
+        client_private: [u8; 32],
+        expected_server: Option<[u8; 32]>,
+        timeout: Duration,
+        host: &str,
+    ) -> Result<Self, TailscaleError> {
         let mut stream = BufReader::new(stream);
-        let request = "GET /derp HTTP/1.1\r\nHost: derp\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n";
+        let request = format!(
+            "GET /derp HTTP/1.1\r\nHost: {host}\r\nUpgrade: DERP\r\nConnection: Upgrade\r\n\r\n"
+        );
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
         let mut status = String::new();
@@ -529,7 +591,12 @@ impl DerpClient {
         if !status.starts_with("HTTP/1.1 101") {
             return Err(TailscaleError::Derp("upgrade rejected"));
         }
+        let mut remaining = 100;
         loop {
+            if remaining == 0 {
+                return Err(TailscaleError::Upgrade("too many headers".into()));
+            }
+            remaining -= 1;
             let mut line = String::new();
             tokio::time::timeout(timeout, read_line(&mut stream, &mut line))
                 .await
@@ -563,7 +630,7 @@ impl DerpClient {
         header.extend_from_slice(&body);
         stream.write_all(&header).await?;
         stream.flush().await?;
-        let (read, write) = tokio::io::split(stream.into_inner());
+        let (read, write) = tokio::io::split(Box::new(stream) as BoxStream);
         Ok(DerpClient {
             read,
             write,
@@ -572,7 +639,11 @@ impl DerpClient {
         })
     }
 
-    pub async fn ping(&mut self, data: [u8; 8], timeout: Duration) -> Result<[u8; 8], TailscaleError> {
+    pub async fn ping(
+        &mut self,
+        data: [u8; 8],
+        timeout: Duration,
+    ) -> Result<[u8; 8], TailscaleError> {
         let mut frame = vec![derp::FRAME_PING];
         frame.extend_from_slice(&8u32.to_be_bytes());
         frame.extend_from_slice(&data);
@@ -595,7 +666,11 @@ impl DerpClient {
         }
     }
 
-    pub async fn send_packet(&mut self, destination: [u8; 32], packet: &[u8]) -> Result<(), TailscaleError> {
+    pub async fn send_packet(
+        &mut self,
+        destination: [u8; 32],
+        packet: &[u8],
+    ) -> Result<(), TailscaleError> {
         let mut body = Vec::with_capacity(32 + packet.len());
         body.extend_from_slice(&destination);
         body.extend_from_slice(packet);
@@ -690,7 +765,7 @@ pub fn box_open(private: &[u8; 32], public: &[u8; 32], sealed: &[u8]) -> Option<
     let mut stream = vec![0u8; 32 + ciphertext.len()];
     let mut cipher = XSalsa20::new(&SalsaKey::from(shared), &XNonce::from(nonce));
     cipher.apply_keystream(&mut stream);
-    if poly1305_tag(&stream[..32], ciphertext) != tag {
+    if !bool::from(poly1305_tag(&stream[..32], ciphertext).ct_eq(&tag)) {
         return None;
     }
     Some(
@@ -751,9 +826,15 @@ mod tests {
         let mut tx = 0u64;
         let record = encode_record(&transport, &mut tx, b"hello").unwrap();
         assert_eq!(record[0], 4);
-        assert_eq!(u16::from_be_bytes([record[1], record[2]]) as usize, record.len() - 3);
+        assert_eq!(
+            u16::from_be_bytes([record[1], record[2]]) as usize,
+            record.len() - 3
+        );
         let mut rx = 0u64;
-        assert_eq!(decrypt_record(&transport, &mut rx, &record[3..]).unwrap(), b"hello");
+        assert_eq!(
+            decrypt_record(&transport, &mut rx, &record[3..]).unwrap(),
+            b"hello"
+        );
         let mut tampered = record;
         let last = tampered.len() - 1;
         tampered[last] ^= 1;

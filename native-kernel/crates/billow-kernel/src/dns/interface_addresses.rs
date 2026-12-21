@@ -129,3 +129,78 @@ mod tests {
         }
     }
 }
+
+/// On-link private networks eligible for explicitly enabled exit-node LAN access.
+/// Ignore virtual point-to-point and loopback interfaces. A missing or invalid
+/// prefix never expands the set of destinations that may bypass an exit node.
+pub(crate) fn private_networks() -> Vec<crate::outbound::ipstack::IpPrefix> {
+    use crate::outbound::ipstack::IpPrefix;
+    let mut nets = Vec::new();
+    let mut add = |addr: IpAddr, bits: u8| {
+        let private = match addr {
+            IpAddr::V4(v4) => v4.is_private() && (8..=32).contains(&bits),
+            IpAddr::V6(v6) => v6.is_unique_local() && (7..=128).contains(&bits),
+        };
+        if private {
+            nets.push(IpPrefix { addr, bits });
+        }
+    };
+    #[cfg(unix)]
+    let _ = visit_unix(|entry| {
+        let flags = entry.ifa_flags as i32;
+        if flags & libc::IFF_UP == 0
+            || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) != 0
+            || entry.ifa_addr.is_null()
+            || entry.ifa_netmask.is_null()
+        {
+            return;
+        }
+        // SAFETY: visit_unix holds the snapshot. Both addresses must be the
+        // same IP family before reading the matching sockaddr representation.
+        unsafe {
+            if (*entry.ifa_addr).sa_family != (*entry.ifa_netmask).sa_family {
+                return;
+            }
+            match i32::from((*entry.ifa_addr).sa_family) {
+                libc::AF_INET => {
+                    let addr = (*entry.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr;
+                    let mask = (*entry.ifa_netmask.cast::<libc::sockaddr_in>()).sin_addr;
+                    add(
+                        addr.s_addr.to_ne_bytes().into(),
+                        u32::from_be(mask.s_addr).leading_ones() as u8,
+                    );
+                }
+                libc::AF_INET6 => {
+                    let addr = (*entry.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr;
+                    let mask = (*entry.ifa_netmask.cast::<libc::sockaddr_in6>()).sin6_addr;
+                    add(
+                        addr.s6_addr.into(),
+                        u128::from_be_bytes(mask.s6_addr).leading_ones() as u8,
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+    #[cfg(windows)]
+    {
+        use super::system::windows::{socket_address, visit_adapters};
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        let _ = visit_adapters(0, 0, |adapter| {
+            if adapter.OperStatus != IfOperStatusUp || !matches!(adapter.IfType, 6 | 71) {
+                return;
+            }
+            // SAFETY: the visitor holds the linked unicast address snapshot.
+            unsafe {
+                let mut node = adapter.FirstUnicastAddress;
+                while let Some(unicast) = node.as_ref() {
+                    if let Some(addr) = socket_address(&unicast.Address) {
+                        add(addr.ip(), unicast.OnLinkPrefixLength);
+                    }
+                    node = unicast.Next;
+                }
+            }
+        });
+    }
+    nets
+}

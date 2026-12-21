@@ -4165,11 +4165,11 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
 
     async previewCustomNodesImport(raw) {
       const existing = state.custom_nodes.nodes.map((node) => node.name)
-      return parseCustomNodesInput(raw, existing, state.engine === 'rust')
+      return parseCustomNodesInput(raw, existing)
     },
     async importCustomNodes(raw, dialer) {
       const existing = state.custom_nodes.nodes.map((node) => node.name)
-      const preview = parseCustomNodesInput(raw, existing, state.engine === 'rust')
+      const preview = parseCustomNodesInput(raw, existing)
       if (preview.parsed.length === 0) {
         throw new Error(preview.errors[0]?.reason ?? '没有识别到可导入的节点')
       }
@@ -4213,11 +4213,11 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         }
         parsed = buildSimpleProxyYaml(form)
       } else if (typeof input.raw_yaml === 'string') {
-        parsed = validateRawNodeYaml(input.raw_yaml, nameOverride ?? undefined, state.engine === 'rust')
+        parsed = validateRawNodeYaml(input.raw_yaml, nameOverride ?? undefined)
       } else if (editingId) {
         const existing = state.custom_nodes.nodes.find((node) => node.id === editingId)
         if (!existing) throw new Error('找不到对应的自建节点')
-        parsed = validateRawNodeYaml(existing.raw_yaml, nameOverride ?? undefined, state.engine === 'rust')
+        parsed = validateRawNodeYaml(existing.raw_yaml, nameOverride ?? undefined)
       } else {
         throw new Error('请提供节点配置或表单信息')
       }
@@ -4650,6 +4650,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       state.nodes_error = null
       await simulateTestAll()
       return done(0)
+    },
+    async tailscaleLogin(_node, check) {
+      return check ? { status: 'authorized' } : { status: 'pending', origin: 'https://login.tailscale.com' }
     },
     async testNode(node) {
       if (options.latin) node = delatinName(node)
@@ -5302,7 +5305,7 @@ function stripDialerFromYaml(raw: string, nameOverride?: string): string {
   return lines.join('\n')
 }
 
-function validateRawNodeYaml(rawYaml: string, nameOverride?: string, rust = false): ParsedCustomNode {
+function validateRawNodeYaml(rawYaml: string, nameOverride?: string): ParsedCustomNode {
   const fields = parseSimpleYamlMap(rawYaml)
   if (!fields) throw new Error('YAML 节点格式不正确，需要包含 name、type、server、port')
   const name = (nameOverride ?? fields.name ?? '').trim()
@@ -5310,7 +5313,6 @@ function validateRawNodeYaml(rawYaml: string, nameOverride?: string, rust = fals
   const server = (fields.server ?? '').trim()
   const port = Number.parseInt(fields.port ?? '', 10)
   if (protocol === 'tailscale') {
-    if (rust) throw new Error('Billow Rust 未支持 Tailscale 出站，请使用 Mihomo 或在网络设置中配置 Tailscale 共存')
     const label = name || 'Tailscale'
     return { name: label, protocol, server: '', port: 0, raw_yaml: stripDialerFromYaml(rawYaml, label), note: '' }
   }
@@ -5521,7 +5523,7 @@ function parseSingleUri(rawLine: string): ParsedCustomNode {
   }
 }
 
-function parseCustomNodesInput(raw: string, existingNames: string[], rust: boolean): ParseNodesResult {
+function parseCustomNodesInput(raw: string, existingNames: string[]): ParseNodesResult {
   const trimmed = raw.trim()
   if (!trimmed) return { parsed: [], errors: [] }
   const used = new Set(existingNames)
@@ -5541,7 +5543,7 @@ function parseCustomNodesInput(raw: string, existingNames: string[], rust: boole
       .filter(Boolean)
     blocks.forEach((block, index) => {
       try {
-        const item = validateRawNodeYaml(block, undefined, rust)
+        const item = validateRawNodeYaml(block)
         const name = dedupeCustomName(item.name, used)
         parsed.push({
           ...item,

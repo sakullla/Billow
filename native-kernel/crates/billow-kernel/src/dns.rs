@@ -56,8 +56,10 @@ use crate::proxies::IpVersion;
 mod cache;
 mod dhcp;
 mod doh;
+pub(crate) use doh::read_http1_body;
 mod fake_ip_store;
 mod interface_addresses;
+pub(crate) use interface_addresses::private_networks;
 mod query_json;
 pub(crate) mod relay;
 mod stream_pool;
@@ -153,6 +155,7 @@ pub enum NameServerNet {
     Quic,
     System,
     Dhcp,
+    Tailscale,
     Rcode(u8),
 }
 
@@ -165,6 +168,7 @@ impl NameServerNet {
             NameServerNet::Https => "https",
             NameServerNet::Quic => "quic",
             NameServerNet::System => "system",
+            NameServerNet::Tailscale => "tailscale",
             NameServerNet::Dhcp => "dhcp",
             NameServerNet::Rcode(_) => "rcode",
         }
@@ -199,6 +203,7 @@ impl NameServer {
             NameServerNet::Https => format!("https://{}:{}{}", self.host, self.port, self.path),
             NameServerNet::Rcode(_) => format!("rcode://{}", self.host),
             NameServerNet::System => "system://".to_string(),
+            NameServerNet::Tailscale => format!("tailscale://{}", self.host),
             NameServerNet::Dhcp => format!("dhcp://{}", self.host),
             other => format!("{}://{}:{}", other.scheme(), self.host, self.port),
         }
@@ -740,6 +745,18 @@ pub(crate) fn parse_nameserver(
     let (scheme, rest) = with_scheme
         .split_once("://")
         .expect("scheme inserted above");
+    if matches!(scheme, "ts" | "tailscale") {
+        let name = unescape_url_component(rest)
+            .map_err(|()| ConfigError::InvalidValue(format!("{at}: invalid Tailscale proxy name")))?;
+        if name.trim().is_empty() || name.contains(['/', '#', '\0']) {
+            return Err(ConfigError::InvalidValue(format!("{at}: tailscale:// requires a proxy name")));
+        }
+        return Ok(NameServer {
+            net: NameServerNet::Tailscale,
+            host: name.into_owned(), port: 0, path: String::new(), params: BTreeMap::new(),
+            proxy: None, plain_http: false, respect_rules: false, prefer_h3: false,
+        });
+    }
     if scheme == "dhcp" {
         if rest.is_empty() || rest.contains(['/', '#', '\0']) {
             return Err(ConfigError::InvalidValue(format!("{at}: dhcp:// requires one interface name")));
@@ -778,7 +795,7 @@ pub(crate) fn parse_nameserver(
         "tls" => NameServerNet::Tls,
         "http" | "https" => NameServerNet::Https,
         "quic" => NameServerNet::Quic,
-        "ts" | "tailscale" | "et" | "easytier" => {
+        "et" | "easytier" => {
             return Err(ConfigError::Unsupported(format!(
                 "{at}: {scheme}:// overlay nameservers are not implemented"
             )))
@@ -806,7 +823,7 @@ pub(crate) fn parse_nameserver(
         NameServerNet::Tls | NameServerNet::Quic => 853,
         NameServerNet::Https if scheme == "http" => 80,
         NameServerNet::Https => 443,
-        NameServerNet::System | NameServerNet::Dhcp | NameServerNet::Rcode(_) => unreachable!("virtual resolvers have no port"),
+        NameServerNet::System | NameServerNet::Dhcp | NameServerNet::Tailscale | NameServerNet::Rcode(_) => unreachable!("virtual resolvers have no port"),
     };
     let port = port.unwrap_or(default_port);
     let path = if net == NameServerNet::Https {
@@ -2817,6 +2834,10 @@ fn interface_options(name: &str) -> crate::proxies::DialerOptions {
 /// The rule/proxy path used by `respect-rules`: the engine evaluates the
 /// upstream destination and returns the outbound stream (DIRECT or a proxy).
 pub trait DnsRoute: Send + Sync {
+    fn tailscale<'a>(&'a self, _name: &'a str, _raw: &'a [u8]) -> BoxFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(async { Err(io::Error::other("Tailscale DNS route unavailable")) })
+    }
+
     /// Custom routers own explicit names unless they expose a narrower registry.
     fn has_named_proxy(&self, _name: &str) -> bool { true }
 
@@ -3427,6 +3448,16 @@ impl DnsService {
         }
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
+        }
+        if crate::outbound::tailscale::bootstrapping() {
+            let r = &self.resolver;
+            let selected = r.policy_for(&r.proxy_policies, host)
+                .or_else(|| (!r.proxy_server.is_empty()).then_some(r.proxy_server.as_slice()))
+                .or_else(|| r.policy_for(&r.policies, host))
+                .unwrap_or(&r.main);
+            if selected.iter().any(|s| s.net == NameServerNet::Tailscale) {
+                return self.lookup_with(host, Resolver::Bootstrap, ip_version).await;
+            }
         }
         self.lookup_with(host, Resolver::Proxy, ip_version).await
     }
@@ -4158,6 +4189,44 @@ impl DnsService {
     }
 }
 
+pub(crate) fn tailnet_query(name: &str, v6: bool) -> io::Result<Vec<u8>> {
+    validate_domain(name).map_err(io::Error::other)?;
+    let question = Question {
+        name: name.to_owned(),
+        qtype: if v6 { TYPE_AAAA } else { TYPE_A },
+    };
+    Ok(build_query(rand::random(), &question, 0))
+}
+
+pub(crate) fn tailnet_question(raw: &[u8]) -> io::Result<Question> {
+    parse_query(raw)
+        .map_err(io::Error::other)?
+        .question
+        .ok_or_else(|| io::Error::other("missing DNS question"))
+}
+
+pub(crate) fn tailnet_answer(raw: &[u8], q: &Question, ip: Option<IpAddr>) -> Vec<u8> {
+    let id = wire_query_id(raw);
+    let response = ip.map_or_else(
+        || Message::empty_answer(id, q),
+        |ip| fake_answer(id, q, ip, 30),
+    );
+    encode_message(
+        &response,
+        q,
+        u16::from_be_bytes([raw[2], raw[3]]),
+        DNS_MAX_MESSAGE,
+    )
+}
+
+pub(crate) fn tailnet_ips(query: &[u8], reply: &[u8]) -> io::Result<Vec<IpAddr>> {
+    let message = parse_message(reply).map_err(io::Error::other)?;
+    if message.id != wire_query_id(query) || message.question != Some(tailnet_question(query)?) {
+        return Err(io::Error::other("mismatched Tailscale DNS response"));
+    }
+    Ok(message.ips())
+}
+
 fn fake_answer(id: u16, question: &Question, ip: IpAddr, ttl: u32) -> Message {
     let data = match ip {
         IpAddr::V4(ip) => RrData::A(ip),
@@ -4510,6 +4579,8 @@ impl ExchangeContext {
     fn exchange_once<'a>(&'a self, server: &'a NameServer, raw: &'a [u8]) -> BoxFuture<'a, Result<Message, String>> {
         Box::pin(async move {
             let reply = match server.net {
+                NameServerNet::Tailscale => self.route.as_ref().ok_or("Tailscale DNS route unavailable")?
+                    .tailscale(&server.host, raw).await.map_err(|e| e.to_string()),
                 NameServerNet::System => return self.exchange_system(raw).await,
                 NameServerNet::Dhcp => {
                     let endpoints = self.resolver.dhcp_uplinks.servers(&server.host).await?;

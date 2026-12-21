@@ -395,7 +395,7 @@ async fn http_line(
     Ok(line)
 }
 
-async fn read_http1_body(mut reader: impl AsyncBufRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
+pub(crate) async fn read_http1_body(mut reader: impl AsyncBufRead + Unpin) -> io::Result<(Vec<u8>, bool)> {
     const HEAD_LIMIT: usize = 64 * 1024;
     let status = http_line(&mut reader, HEAD_LIMIT).await?;
     let mut remaining = HEAD_LIMIT - status.len() - 2;

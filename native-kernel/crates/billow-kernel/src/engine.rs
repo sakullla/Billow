@@ -414,7 +414,7 @@ fn own_runtime_config(mut config: Config) -> Arc<Config> {
     // Embedders can start multiple kernels from the same loaded configuration.
     // A replaced profile must only retire pools belonging to its own runtime.
     for proxy in &mut config.proxies {
-        proxy.isolate_anytls_pool();
+        proxy.isolate_runtime_state();
     }
     Arc::new(config)
 }
@@ -2510,6 +2510,19 @@ struct EngineRoute {
 }
 
 impl DnsRoute for EngineRoute {
+    fn tailscale<'a>(
+        &'a self, name: &'a str, raw: &'a [u8],
+    ) -> crate::dns::BoxFuture<'a, io::Result<Vec<u8>>> {
+        Box::pin(async move {
+            let Selected::Proxy { proxy, .. } = self.select("", 53, None, NetworkKind::Tcp, Some(name)).await?
+                else { return Err(io::Error::other("expected a Tailscale proxy")); };
+            let Protocol::Tailscale(option) = &proxy.protocol
+                else { return Err(io::Error::other("expected a Tailscale proxy")); };
+            let query = outbound::tailscale::dns(option, raw, &self.tls, self.timeout);
+            outbound::with_proxy_dns(self.dns()?, outbound::with_dialer(proxy.dialer.clone(), query)).await
+        })
+    }
+
     fn has_named_proxy(&self, name: &str) -> bool {
         self.config.outbound_name(name).is_some()
     }
@@ -2642,7 +2655,7 @@ impl EngineRoute {
                     let hops: Vec<_> = chain.iter().map(Arc::as_ref).collect();
                     let host = match &proxy.protocol {
                         Protocol::Direct | Protocol::Masque(_) | Protocol::Wireguard(_)
-                        | Protocol::OpenVpn(_) | Protocol::Tailscale(_) | Protocol::Zerotier(_)
+                        | Protocol::OpenVpn(_) | Protocol::Zerotier(_)
                         | Protocol::Easytier(_) => resolve().await?.ip().to_string(),
                         _ => host.to_owned(),
                     };
@@ -4390,6 +4403,7 @@ async fn serve_udp_associate_inner(
     let mut shadowquic: Option<outbound::shadowquic::ShadowQuicUdp> = None;
     let mut hysteria: Option<outbound::udp::HysteriaUdp> = None;
     let mut hysteria2: Option<outbound::udp::Hysteria2Udp> = None;
+    let mut tailscale: Option<outbound::tailscale::TailscaleUdp> = None;
     let mut tuic: Option<outbound::tuic::TuicUdp> = None;
     // WireGuard/OpenVPN UDP is terminated by the shared userspace L3 stack.
     // The stack owns one unconnected smoltcp UDP socket per association; the
@@ -4439,6 +4453,7 @@ async fn serve_udp_associate_inner(
     let mut shadowquic_buf: Option<Vec<u8>> = None;
     let mut hysteria_buf: Option<Vec<u8>> = None;
     let mut hysteria2_buf: Option<Vec<u8>> = None;
+    let mut tailscale_buf: Option<Vec<u8>> = None;
     let mut tuic_buf: Option<Vec<u8>> = None;
     let mut l3_buf: Option<Vec<u8>> = None;
     let mut control_probe = [0u8; 1];
@@ -4460,6 +4475,7 @@ async fn serve_udp_associate_inner(
     let mut shadowquic_eof = false;
     let mut hysteria_eof = false;
     let mut hysteria2_eof = false;
+    let mut tailscale_eof = false;
     let mut tuic_eof = false;
     let mut l3_eof = false;
 
@@ -4544,6 +4560,11 @@ async fn serve_udp_associate_inner(
             hysteria2 = None;
             hysteria2_buf = None;
             hysteria2_eof = false;
+        }
+        if tailscale_eof {
+            tailscale = None;
+            tailscale_buf = None;
+            tailscale_eof = false;
         }
         if tuic_eof {
             tuic = None;
@@ -5455,6 +5476,37 @@ async fn serve_udp_associate_inner(
                                 .send(&outgoing, payload)
                                 .await
                         }
+                        crate::proxies::Protocol::Tailscale(option) if option.udp => {
+                            reset_on_proxy_change!(tailscale, proxy);
+                            if tailscale.is_none() {
+                                match open_chain!(proxy, |hops, timeout|
+                                    outbound::tailscale::TailscaleUdp::connect(
+                                        option,
+                                        &hops,
+                                        &context.runtime.tls,
+                                        timeout,
+                                    )
+                                )
+                                .await
+                                {
+                                    Ok(association) => {
+                                        tailscale = Some(association);
+                                        tailscale_buf = Some(vec![0u8; outbound::udp::MAX_DATAGRAM]);
+                                    }
+                                    Err(e) => {
+                                        warn!(session = id, proxy = %proxy.name, "tailscale UDP association failed: {e}");
+                                        udp.transport_error(&e, UdpFlow::failed);
+                                        failed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            tailscale
+                                .as_mut()
+                                .expect("connected above")
+                                .send(&outgoing, payload)
+                                .await
+                        }
                         crate::proxies::Protocol::Tuic(option) => {
                             reset_on_proxy_change!(tuic, proxy);
                             if tuic.is_none() {
@@ -5940,6 +5992,24 @@ async fn serve_udp_associate_inner(
                 }
             }
             received = async {
+                match (tailscale.as_mut(), tailscale_buf.as_mut()) {
+                    (Some(association), Some(buffer)) => {
+                        association.recv(buffer.as_mut_slice()).await
+                    }
+                    _ => std::future::pending().await,
+                }
+            }, if tailscale.is_some() && !tailscale_eof => {
+                if udp.stream_ended(&received) {
+                    tailscale_eof = true;
+                    failed = true;
+                }
+                if let (Ok(Some((from, read))), Some(buffer)) = (received, tailscale_buf.as_ref()) {
+                    if let Some(client_udp) = client_udp {
+                        udp.send_reply(&from, &buffer[..read], client_udp, counters).await;
+                    }
+                }
+            }
+            received = async {
                 match (tuic.as_mut(), tuic_buf.as_mut()) {
                     (Some(association), Some(buffer)) => {
                         association.recv(buffer.as_mut_slice()).await
@@ -5997,7 +6067,7 @@ fn other_type(protocol: &crate::proxies::Protocol) -> &'static str {
         crate::proxies::Protocol::ShadowQuic(_) => "shadowquic",
         crate::proxies::Protocol::Wireguard(_) => "wireguard (udp: false)",
         crate::proxies::Protocol::OpenVpn(_) => "openvpn",
-        crate::proxies::Protocol::Tailscale(_) => "tailscale (no UDP association)",
+        crate::proxies::Protocol::Tailscale(_) => "tailscale (udp: false)",
         crate::proxies::Protocol::Zerotier(_) => "zerotier (no UDP association)",
         crate::proxies::Protocol::Easytier(_) => "easytier (no UDP association)",
     }

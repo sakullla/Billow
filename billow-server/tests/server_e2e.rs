@@ -213,6 +213,15 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
     let status_json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status_json["authenticated"], true);
 
+    // Login is an authenticated, non-cacheable RPC even when the kernel is down.
+    let login = "/api/rpc/tailscale_login";
+    let args = r#"{"node":"Office","check":false}"#;
+    assert_eq!(http_request(addr, "POST", login, &[], args).0, 401);
+    let (status, headers, response) = http_request(addr, "POST", login, &[("Cookie", &cookie_pair)], args);
+    assert_eq!(status, 400);
+    assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["error"], "kernel_unavailable");
+
     // 7. Cookie-authenticated RPCs return expected payloads with server_mode=true.
     let (status, _, body) = http_request(
         addr,

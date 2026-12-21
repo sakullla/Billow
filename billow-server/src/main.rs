@@ -392,8 +392,9 @@ async fn handle_rpc(
         return Json(host).into_response();
     }
     let state = Arc::clone(&ctx.state);
+    let sensitive = cmd == "tailscale_login";
     let result = tokio::task::spawn_blocking(move || state.dispatch(&cmd, args)).await;
-    match result {
+    let mut response = match result {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),
         Ok(Err(err)) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
         Err(join_err) => (
@@ -401,7 +402,11 @@ async fn handle_rpc(
             Json(json!({ "error": format!("internal worker error: {join_err}") })),
         )
             .into_response(),
+    };
+    if sensitive {
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
+    response
 }
 
 async fn handle_events(

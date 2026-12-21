@@ -944,6 +944,12 @@ async fn dispatch(
     if enforce_auth && !authenticated(request, state) {
         return Dispatch::Reply(Response::message(401, "Unauthorized", "Unauthorized"));
     }
+    if matches!(route, Route::TailscaleLogin(_))
+        && (!local || request.header("origin").is_some() || request.is_websocket()
+            || request.header("x-billow-action") != Some("tailscale-login"))
+    {
+        return Dispatch::Reply(Response::message(403, "Forbidden", "Local client required"));
+    }
     if matches!(route, Route::SmartCacheCheckpoint) && !local {
         return Dispatch::Reply(Response::message(403, "Forbidden", "Local host required"));
     }
@@ -1017,6 +1023,7 @@ enum Route {
     Proxies,
     ProxyGet(String),
     ProxyDelay(String),
+    TailscaleLogin(String),
     ProxyPut(String),
     ProxyDelete(String),
     Groups,
@@ -1173,6 +1180,11 @@ impl Route {
             }
             Route::ProxyPut(name) => put_selection(request, state, name),
             Route::ProxyDelete(name) => delete_selection(name, state),
+            Route::TailscaleLogin(name) => {
+                let mut response = tailscale_login(state, name, request.query("check") == Some("1")).await;
+                response.headers.push(("Cache-Control".into(), "no-store".into()));
+                response
+            }
             Route::ProxyDelay(name) => proxy_delay(request, state, name, None).await,
             Route::Groups => {
                 let runtime = core.runtime.snapshot();
@@ -1544,6 +1556,9 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
             "DELETE" => Ok(Route::ProxyDelete(name.clone())),
             _ => Err(allow(&["GET", "PUT", "DELETE"])),
         },
+        [proxies, name, protocol, action]
+            if proxies == "proxies" && protocol == "tailscale" && action == "login" =>
+            matched(Route::TailscaleLogin(name.clone()), &["POST"]),
         [proxies, name, delay] if proxies == "proxies" && delay == "delay" => {
             matched(Route::ProxyDelay(name.clone()), &["GET"])
         }
@@ -2662,6 +2677,51 @@ fn expected_matches(spec: Option<&str>, status: u16) -> bool {
         }
     }
     false
+}
+
+async fn tailscale_login(state: &Arc<ControlState>, name: &str, check: bool) -> Response {
+    use crate::outbound;
+    let runtime = state.core.runtime.snapshot();
+    let missing = || Response::message(404, "Not Found", "Tailscale node not found");
+    let proxy = match runtime.groups.adapter_ref(name) {
+        Some(crate::groups::MemberRef::Proxy(proxy)) => proxy,
+        None => {
+            let mut matches = runtime.providers.proxy_provider_names().into_iter()
+                .filter_map(|provider| provider_node(&runtime, provider, name));
+            let Some(proxy) = matches.next() else { return missing() };
+            if matches.next().is_some() {
+                return Response::message(409, "Conflict", "Ambiguous Tailscale node");
+            }
+            Arc::new(proxy)
+        }
+        _ => return missing(),
+    };
+    let crate::proxies::Protocol::Tailscale(option) = &proxy.protocol else { return missing() };
+    let limit = Duration::from_secs(10);
+    let login = option.device.login(option, &runtime.tls, limit, check);
+    let login = outbound::with_dialer(proxy.dialer.clone(), login);
+    let login = outbound::with_direct_hosts(runtime.hosts.clone(), login);
+    let login = outbound::with_dial_ipv6(runtime.groups.ipv6.clone(), login);
+    let login = runtime.groups.egress.scope(login);
+    let login = async {
+        match &runtime.dns {
+            Some(dns) => outbound::with_proxy_dns(dns.clone(), login).await,
+            None => login.await,
+        }
+    };
+    let mut changes = runtime.groups.probe_changes();
+    if !runtime.groups.health_probes_enabled() {
+        return Response::message(503, "Service Unavailable", "Network paused");
+    }
+    tokio::select! {
+        _ = changes.changed() => Response::message(503, "Service Unavailable", "Configuration changed"),
+        result = tokio::time::timeout(limit, login) => match result {
+            Ok(Ok(Some(link))) => Response::json(200, "OK", json!({"status":"pending", "auth_url":link})),
+            Ok(Ok(None)) => Response::json(200, "OK", json!({"status":"authorized"})),
+            Ok(Err(_)) => Response::message(502, "Bad Gateway", "Tailscale registration failed"),
+            Err(_) => Response::message(504, "Gateway Timeout", "Tailscale registration timed out"),
+        }
+    }
 }
 
 async fn proxy_delay(

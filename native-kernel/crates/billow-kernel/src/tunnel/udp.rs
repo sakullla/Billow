@@ -6,11 +6,11 @@
 //! mixed listener uses (`socks5`, `ss` including UoT, `anytls`, `vless`,
 //! `vmess`, `snell`, `trojan`, `sudoku`, `trusttunnel`,
 //! `ssr`, `masque`, `shadowquic`, `hysteria`, `hysteria2`, `tuic` including
-//! `udp-over-stream`), plus `DIRECT`. `wireguard` and `openvpn` use the shared
+//! `udp-over-stream`), plus `DIRECT`. `wireguard`, `tailscale` and `openvpn` use the shared
 //! userspace L3 stack (`outbound::l3`): one unconnected smoltcp UDP socket per
 //! association carries every destination of the flow. A family without a UDP
 //! association in this kernel is refused by name instead of being sent the
-//! wrong way. The mesh families `tailscale`/`zerotier`/`easytier` still have no
+//! wrong way. The mesh families `zerotier`/`easytier` still have no
 //! TUN transport; that is registered in the
 //! evidence rather than silently accepted.
 //!
@@ -448,6 +448,7 @@ enum Transport {
     ShadowQuic(ShadowQuicUdp),
     Hysteria(HysteriaUdp),
     Hysteria2(Hysteria2Udp),
+    Tailscale(crate::outbound::tailscale::TailscaleUdp),
     Tuic(crate::outbound::tuic::TuicUdp),
     L3(L3Association),
 }
@@ -477,6 +478,7 @@ impl Transport {
             Transport::ShadowQuic(transport) => transport.send(target, payload).await,
             Transport::Hysteria(transport) => transport.send(target, payload).await,
             Transport::Hysteria2(transport) => transport.send(target, payload).await,
+            Transport::Tailscale(transport) => transport.send(target, payload).await,
             Transport::Tuic(transport) => transport.send(target, payload).await,
             Transport::L3(transport) => transport.send(target, payload).await,
         }
@@ -521,6 +523,7 @@ impl Transport {
                 Transport::ShadowQuic(transport) => transport.recv(buffer).await,
                 Transport::Hysteria(transport) => transport.recv(buffer).await,
                 Transport::Hysteria2(transport) => transport.recv(buffer).await,
+                Transport::Tailscale(transport) => transport.recv(buffer).await,
                 Transport::Tuic(transport) => transport.recv(buffer).await,
                 // The smoltcp socket already supplies a parsed address.
                 Transport::L3(transport) => {
@@ -651,6 +654,7 @@ pub(super) async fn association_task(
         // Hysteria v1, Hysteria2 and TUIC always enable UDP in the pinned
         // outbound. Hysteria v1 uses the `udp=1` session with QUIC datagrams;
         // TUIC `udp-over-stream` opens one stream per destination below.
+        Protocol::Tailscale(option) => option.udp,
         Protocol::Hysteria(_) | Protocol::Hysteria2(_) | Protocol::Tuic(_) => true,
         // WireGuard states the UDP capability with `udp`; OpenVPN always
         // carries UDP in the pinned outbound.
@@ -732,6 +736,11 @@ pub(super) async fn association_task(
             Protocol::Hysteria2(option) => Hysteria2Udp::connect(option, &hops, timeout, &tls)
                 .await
                 .map(Transport::Hysteria2),
+            Protocol::Tailscale(option) => crate::outbound::tailscale::TailscaleUdp::connect(
+                option, &hops, &tls, timeout,
+            )
+            .await
+            .map(Transport::Tailscale),
             Protocol::Tuic(option) => crate::outbound::tuic::TuicUdp::connect(
                 option, &hops, &tls, timeout,
             )

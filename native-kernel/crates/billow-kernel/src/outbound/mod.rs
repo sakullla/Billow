@@ -656,15 +656,9 @@ fn dial_inner<'a>(
             refuse_chain(via, "openvpn")?;
             openvpn::dial(p, target, timeout).await
         }),
-        Protocol::Tailscale(_) => Box::pin(async move {
+        Protocol::Tailscale(p) => Box::pin(async move {
             refuse_chain(via, "tailscale")?;
-            Err(handshake(
-                "tailscale",
-                io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the control-plane Noise transport, HTTP/2 control request and DERP frame codec are implemented in outbound/tailscale.rs, but TCP/UDP through the tunnel needs the userspace IP stack and TUN device owned by T6/T7",
-                ),
-            ))
+            tailscale::dial(p, target, tls, timeout).await
         }),
         Protocol::Easytier(_) => Box::pin(async move {
             refuse_chain(via, "easytier")?;

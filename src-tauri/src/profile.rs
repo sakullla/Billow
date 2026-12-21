@@ -12123,8 +12123,6 @@ impl ProfileBook {
         Ok(self.publish(kernel))
     }
 
-    const TAILSCALE_UNSUPPORTED: &str = "Billow Rust 未支持 Tailscale 出站，请使用 Mihomo 或在网络设置中配置 Tailscale 共存";
-
     pub fn preview_custom_nodes_import(&self, raw: &str) -> ParseNodesResult {
         let existing: Vec<String> = self
             .custom_nodes
@@ -12132,23 +12130,7 @@ impl ProfileBook {
             .iter()
             .map(|node| node.name.clone())
             .collect();
-        let mut preview = custom_nodes::parse_nodes_input(raw, &existing);
-        if self.engine == Engine::Rust {
-            let mut index = 0;
-            preview.parsed.retain(|item| {
-                index += 1;
-                if item.protocol != "tailscale" {
-                    return true;
-                }
-                preview.errors.push(ParseItemError {
-                    index,
-                    source: item.name.clone(),
-                    reason: Self::TAILSCALE_UNSUPPORTED.into(),
-                });
-                false
-            });
-        }
-        preview
+        custom_nodes::parse_nodes_input(raw, &existing)
     }
 
     pub fn import_custom_nodes(
@@ -12234,9 +12216,6 @@ impl ProfileBook {
             return Err("请提供节点配置或表单信息".to_string());
         };
 
-        if self.engine == Engine::Rust && parsed.protocol == "tailscale" {
-            return Err(Self::TAILSCALE_UNSUPPORTED.into());
-        }
         let enabled = input.enabled;
         let note = input.note.trim().to_string();
         let dialer = input.dialer;
@@ -16643,16 +16622,16 @@ proxy-groups:
     }
 
     #[test]
-    fn tailscale_outbound_is_engine_specific_and_masks_registration_keys() {
+    fn tailscale_outbound_imports_in_both_engines_and_masks_registration_keys() {
         let dir = temp_dir("tailscale-import");
         let mut book = ProfileBook::open(&dir.0);
         let raw = "type: tailscale\nauth-key: tskey-auth-demo";
         book.engine = Engine::Mihomo;
         assert_eq!(book.preview_custom_nodes_import(raw).parsed.len(), 1);
         book.engine = Engine::Rust;
-        let blocked = book.preview_custom_nodes_import(raw);
-        assert!(blocked.parsed.is_empty());
-        assert!(blocked.errors[0].reason.contains("Mihomo"));
+        let preview = book.preview_custom_nodes_import(raw);
+        assert!(preview.errors.is_empty());
+        assert_eq!(preview.parsed[0].protocol, "tailscale");
         assert!(nodes::is_sensitive_node_key("proxy.auth-key"));
         let overview = overview_json(&serde_yaml::from_str(raw).unwrap(), 0);
         assert!(!overview.to_string().contains("tskey-"));

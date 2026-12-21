@@ -3666,6 +3666,7 @@ export function createStore(backend: Backend) {
     exportConnections: (filename: string, content: string): Promise<string | null> =>
       backend.exportConnections(filename, content),
     /** Runs outside the action queue: a slow resolver must not hold up other controls. */
+    tailscaleLogin: (node: string, check: boolean, openOrigin?: string) => backend.tailscaleLogin(node, check, openOrigin),
     dnsQuery: (name: string, qtype: DnsQueryType) => backend.dnsQuery(name, qtype),
     /** Side-by-side direct vs proxy DNS comparison query outside the action queue (R7). */
     dnsCompareQuery: (name: string, qtype: DnsQueryType, directServer?: string | null): Promise<DnsCompareResult> =>

@@ -123,6 +123,7 @@
     "allow-test-node",
     "allow-close-connection",
     "allow-close-connections",
+    "allow-tailscale-login",
     "allow-dns-query",
     "allow-exit-ip",
     "allow-kernel-rules",

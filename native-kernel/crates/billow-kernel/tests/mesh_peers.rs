@@ -430,3 +430,229 @@ async fn tailscale_derp_greeting_and_ping() {
     };
     assert!(matches!(error, TailscaleError::DerpAuthentication), "{error}");
 }
+
+#[tokio::test]
+#[ignore]
+async fn tailscale_device_registers_once_and_relays_tcp_and_udp() {
+    tailnet_echo("tailnet").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn tailscale_verified_disco_uses_lan_when_derp_only_carries_handshakes() {
+    tailnet_echo("tailnet-direct").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn tailscale_wrong_disco_transaction_keeps_tcp_and_udp_on_derp() {
+    tailnet_echo("tailnet-wrong-pong").await;
+}
+
+async fn tailnet_echo(mode: &str) {
+    use billow_kernel::{
+        config::load_config,
+        outbound::{dial, tailscale::TailscaleUdp, Target},
+        proxies::Protocol,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet", "KC_WIREGUARD_PEER_BIN");
+    }
+    let mut peer = start(&bin, &["-mode", mode]);
+    let yaml = format!("mixed-port: 1\nproxies:\n  - {{name: ts, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: tskey-test, ephemeral: true, udp: true}}\nrules: ['MATCH,ts']\n",peer.port);
+    let config = load_config(&yaml, "test.yaml").unwrap().config;
+    let proxy = &config.proxies[0];
+    let tls = ClientTls::new(&[]);
+    let limit = Duration::from_secs(5);
+    let mut target = Target {
+        host: "Echo".into(),
+        port: 8080,
+    };
+    let wrong = load_config(&yaml.replace("tskey-test", "tskey-invalid"), "denied.yaml").unwrap();
+    let Err(denied) = dial(&wrong.config.proxies[0], &target, limit, &tls).await else {
+        panic!("invalid key accepted")
+    };
+    assert!(denied.to_string().contains("registration denied"));
+    assert!(!denied.to_string().contains("tskey-invalid"));
+    let mut tcp = dial(proxy, &target, limit, &tls).await.unwrap().stream;
+    let payload = b"Billow Rust tailnet";
+    tcp.write_all(payload).await.unwrap();
+    let mut buf = [0; 128];
+    tokio::time::timeout(limit, tcp.read_exact(&mut buf[..payload.len()]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf[..payload.len()], payload);
+    let Protocol::Tailscale(p) = &proxy.protocol else {
+        panic!()
+    };
+    let mut udp = TailscaleUdp::connect(p, &[proxy], &tls, limit)
+        .await
+        .unwrap();
+    target.host = "echo.net.ts.net.".into();
+    udp.send(&target, payload).await.unwrap();
+    let (from, n) = tokio::time::timeout(limit, udp.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(from.host, target.host);
+    assert_eq!(&buf[..n], payload);
+    for host in ["unknown.ts.net", "1.1.1.1", "127.0.0.1"] {
+        target.host = host.into();
+        assert!(udp.send(&target, payload).await.is_err());
+    }
+    peer.child.kill().unwrap();
+    tokio::time::timeout(limit, async {
+        target.host = "echo".into();
+        while udp.send(&target, payload).await.is_ok() {
+            tokio::task::yield_now().await
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[allow(dead_code)]
+mod common;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_kernel_dns_socks_and_persistent_identity() {
+    tailnet_kernel(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn tailscale_browser_authorization_and_restart() {
+    tailnet_kernel(true).await;
+}
+
+async fn controller(port: u16, path: &str, headers: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Billow-Action: tailscale-login\r\n{headers}Content-Length: 0\r\n\r\n");
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    tokio::time::timeout(Duration::from_secs(12), socket.read_to_string(&mut response))
+        .await.unwrap().unwrap();
+    response
+}
+
+async fn tailnet_kernel(browser: bool) {
+    use billow_kernel::{Kernel, Limits};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(bin) = env_bin("KC_TAILSCALE_PEER_BIN") else {
+        return skip("tailnet", "KC_TAILSCALE_PEER_BIN");
+    };
+    if env_bin("KC_WIREGUARD_PEER_BIN").is_none() {
+        return skip("tailnet", "KC_WIREGUARD_PEER_BIN");
+    }
+    let peer = start(&bin, &["-mode", "tailnet"]);
+    let dir = std::env::temp_dir().join(format!("billow-ts-test-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let limit = Duration::from_secs(5);
+    // The mock accepts the registration key only once. A restart must
+    // authenticate with the saved node identity, without resending auth-key.
+    for attempt in 0..2 {
+        let api = common::free_port();
+        let auth = if browser { "" } else { "tskey-test" };
+        let yaml=format!("mixed-port: {}\nexternal-controller: 127.0.0.1:{api}\nsecret: test\nproxies:\n  - {{name: office, type: tailscale, control-url: http://127.0.0.1:{}, auth-key: \"{auth}\", udp: true}}\ndns:\n  enable: true\n  nameserver: ['tailscale://office']\nrules: ['MATCH,office']\n",common::free_port(),peer.port);
+        let (mut kernel, _) =
+            Kernel::start_from_yaml(&yaml, Some(dir.clone()), Limits::default()).unwrap();
+        if browser && attempt == 0 {
+            let start = "POST /proxies/office/tailscale/login";
+            let check = "POST /proxies/office/tailscale/login?check=1";
+            let token = "Authorization: Bearer test\r\n";
+            assert!(controller(api, start, "").await.starts_with("HTTP/1.1 401"));
+            assert!(controller(api, start, &format!("{token}Origin: https://example.org\r\n")).await.starts_with("HTTP/1.1 403"));
+            for action in [start, start, check] {
+                let response = controller(api, action, token).await;
+                assert!(response.contains("test-login-token"), "{response}");
+                assert!(response.contains("Cache-Control: no-store"));
+            }
+            assert!(!controller(api, "GET /proxies", token).await.contains("test-login-token"));
+            assert_eq!(std::fs::read_dir(dir.join("tailscale")).unwrap().count(), 0);
+            assert!(common::socks5_connect(kernel.listen_addr(), "echo", 80).await.is_err());
+            let response = controller(api, check, token).await;
+            assert!(response.contains("authorized"), "{response}");
+            assert!(!response.contains("test-login-token"));
+        }
+        let dns = kernel.dns().unwrap();
+        let ip = tokio::time::timeout(limit, dns.resolve_one("echo.net.ts.net"))
+            .await
+            .unwrap();
+        assert_eq!(ip, Some("100.64.0.1".parse().unwrap()));
+        let mut tcp = tokio::time::timeout(
+            limit,
+            common::socks5_connect(kernel.listen_addr(), "echo", 80),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tcp.write_all(b"hello").await.unwrap();
+        let mut buf = [0; 5];
+        tokio::time::timeout(limit, tcp.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"hello");
+        drop(tcp);
+        if attempt == 0 {
+            let response = controller(api, "POST /network/changed", "Authorization: Bearer test\r\n").await;
+            assert!(response.starts_with("HTTP/1.1 204"));
+            // A stale stream would still expose only the first map.
+            let renewed = tokio::time::timeout(limit, dns.resolve_one("map2.net.ts.net")).await.unwrap();
+            assert_eq!(renewed, ip);
+        }
+        let mut control = TcpStream::connect(kernel.listen_addr()).await.unwrap();
+        control.write_all(&[5, 1, 0]).await.unwrap();
+        let mut selection = [0; 2];
+        control.read_exact(&mut selection).await.unwrap();
+        assert_eq!(selection, [5, 0]);
+        control
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut response = [0; 10];
+        control.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response[..4], &[5, 0, 0, 1]);
+        let relay = SocketAddr::from((
+            [127, 0, 0, 1],
+            u16::from_be_bytes([response[8], response[9]]),
+        ));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let request = b"\x00\x00\x00\x03\x04echo\x1f\x90test";
+        udp.send_to(request, relay).await.unwrap();
+        let mut reply = [0; 256];
+        let n = tokio::time::timeout(limit, udp.recv(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..n], request);
+        drop(control);
+        drop(dns);
+        kernel.stop().unwrap();
+    }
+    let files = std::fs::read_dir(dir.join("tailscale"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    let saved = std::fs::read(files[0].path()).unwrap();
+    assert_eq!(saved.len(), 64);
+    assert!(!saved.windows(10).any(|s| s == b"tskey-test"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            files[0].metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

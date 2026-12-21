@@ -2192,8 +2192,7 @@ fn openvpn_accepts_the_pinned_shapes_and_names_its_gaps() {
 fn mesh_control_planes_load_the_pinned_shapes() {
     // These exact shapes pass `mihomo -t` for v1.19.34 (see
     // tool/kernel-compat/evidence/t16-mesh-parity.log). T19 implements the
-    // configuration semantics and protocol layers, so they load here too;
-    // every dial still names the T6/T7 device layer.
+    // configuration semantics and protocol layers, so they load here too.
     let identity = "64bb654c16:0:1621a4a2d540cdf6d3b63947a29b9aaed1c86842b12da93e468fa723944c3c4357e8ac7436ccb931a0c230df4da2a8575237262a9564d543cd725b4f48de76c2:cfedde328eca0973d0ddaf3f47f78fc43f9c332b2019cecbecc7e483652d03eda60ec8322f1589580807a3ca79163bd673892eb433b54945c697dfef79e2adc7".to_string();
     let cases = [
         "proxies:\n  - {name: m, type: tailscale, server: 127.0.0.1, port: 1}\nrules: ['MATCH,m']\n".to_string(),
@@ -2207,33 +2206,13 @@ fn mesh_control_planes_load_the_pinned_shapes() {
     for yaml in cases {
         assert_eq!(proxy_err(&yaml), "ok", "{yaml}");
     }
-    // Registration-only Tailscale options, the EasyTier digest gap and
-    // device-stack-only options are explicit rejections.
+    let yaml = "mixed-port: 1\nproxies:\n  - {name: m, type: tailscale, auth-key: tskey-private, hostname: office, udp: true, ephemeral: true, state-dir: office/device, accept-routes: true, exit-node: home, exit-node-allow-lan-access: true}\nrules: ['MATCH,m']\n";
+    let config = load_config(yaml, "t.yaml").unwrap().config;
+    assert!(!format!("{:?}",config.proxies[0]).contains("tskey-private"));
+    for invalid in ["state-dir: ../escape", "state-dir: /tmp", "control-url: http://example.com", "control-url: https://user:pass@example.org"] {
+        assert!(load_config(&yaml.replace("state-dir: office/device",invalid),"t.yaml").is_err());
+    }
     for (yaml, needle) in [
-        (
-            "proxies:\n  - {name: m, type: tailscale, auth-key: tskey-1, control-url: http://127.0.0.1:1}\nrules: ['MATCH,m']\n",
-            "auth-key",
-        ),
-        (
-            "proxies:\n  - {name: m, type: tailscale, state-dir: tailscale-state, control-url: http://127.0.0.1:1}\nrules: ['MATCH,m']\n",
-            "state-dir",
-        ),
-        (
-            "proxies:\n  - {name: m, type: tailscale, accept-routes: true, control-url: http://127.0.0.1:1}\nrules: ['MATCH,m']\n",
-            "accept-routes",
-        ),
-        (
-            "proxies:\n  - {name: m, type: tailscale, exit-node: 100.64.0.1, control-url: http://127.0.0.1:1}\nrules: ['MATCH,m']\n",
-            "exit-node",
-        ),
-        (
-            "proxies:\n  - {name: m, type: tailscale, hostname: billow, control-url: http://127.0.0.1:1}\nrules: ['MATCH,m']\n",
-            "hostname",
-        ),
-        (
-            "proxies:\n  - {name: m, type: tailscale, control-url: http://127.0.0.1:1, ephemeral: true}\nrules: ['MATCH,m']\n",
-            "ephemeral",
-        ),
         (
             "proxies:\n  - {name: m, type: easytier, network-name: n, network-secret: s, peers: ['udp://127.0.0.1:1'], enable-encryption: true}\nrules: ['MATCH,m']\n",
             "secure-mode",
@@ -2270,10 +2249,10 @@ fn mesh_control_planes_load_the_pinned_shapes() {
 }
 
 #[tokio::test]
-async fn mesh_device_families_load_and_dial_names_the_t6_t7_gap() {
+async fn mesh_dials_fail_closed_without_authorization_or_a_device() {
     let zt_identity = "64bb654c16:0:1621a4a2d540cdf6d3b63947a29b9aaed1c86842b12da93e468fa723944c3c4357e8ac7436ccb931a0c230df4da2a8575237262a9564d543cd725b4f48de76c2:cfedde328eca0973d0ddaf3f47f78fc43f9c332b2019cecbecc7e483652d03eda60ec8322f1589580807a3ca79163bd673892eb433b54945c697dfef79e2adc7".to_string();
     let configs = [
-        "mixed-port: 1\nproxies:\n  - {name: ts, type: tailscale, control-url: http://127.0.0.1:1}\nrules: ['MATCH,ts']\n".to_string(),
+        "mixed-port: 1\nproxies:\n  - {name: ts, type: tailscale, ephemeral: true, control-url: http://127.0.0.1:1}\nrules: ['MATCH,ts']\n".to_string(),
         format!(
             "mixed-port: 1\nproxies:\n  - {{name: zt, type: zerotier, network: 8056c2e21c000001, identity-secret: {zt_identity}}}\nrules: ['MATCH,zt']\n"
         ),
@@ -2299,6 +2278,10 @@ async fn mesh_device_families_load_and_dial_names_the_t6_t7_gap() {
             Err(error) => error,
         };
         let text = error.to_string();
+        if proxy.name == "ts" {
+            assert!(text.contains("tailscale"), "{text}");
+            continue;
+        }
         assert!(text.contains("T6/T7"), "{}: {text}", proxy.name);
         assert!(text.contains("IP stack"), "{}: {text}", proxy.name);
     }

@@ -66,8 +66,8 @@ keys, replay window and keepalive, verified against the locked
 `metacubex/wireguard-go` device) and `openvpn` (UDP/TCP control channel,
 TLS 1.2/1.3 client authentication, key-method 2 and the AEAD data channel,
 verified against OpenVPN 2.7.9). T19 added the mesh adapters: `tailscale`
-(control-base Noise IK, the HTTP/2 `/machine/map` control request and the DERP
-greeting/client-info/ping/packet frames) and `zerotier` (identity proof of work,
+(Noise IK registration, streaming network maps, MagicDNS and a DERP
+carrier for WireGuard TCP/UDP) and `zerotier` (identity proof of work,
 planet/moon parsing, VL1 armor and HELLO/OK/WHOIS/ECHO, VL2 frame payload).
 T35 wires both packet families into a shared userspace L3 stack
 (`src/outbound/l3/`, smoltcp over a bounded IP-packet device): `dial()` returns
@@ -229,9 +229,8 @@ remote server sees the expected source address after a switch in either
 direction. WireGuard and
 OpenVPN carrier sockets now bind through `outbound::bind_udp` /
 `udp_socket_std_blocking` / `tcp_stream_std_blocking`, so a desktop TUN does not
-capture them (T35); Tailscale/EasyTier server/control connections still use
-their own direct sockets, so this is not a blanket claim that
-all proxy-server dials are bound. The reader thread feeds `Tunnel::ingest` (the
+capture them (T35). Tailscale uses the shared TCP dialer for control and
+DERP, and the shared UDP socket helpers for LAN discovery. EasyTier retains its own sockets. The reader thread feeds `Tunnel::ingest` (the
 same T7 stack), the bounded device sink/writer thread writes replies, and stop
 (including a partial route/DNS apply) removes exactly the
 routes/addresses/DNS changes this process added, clears the bind and closes the
@@ -284,7 +283,7 @@ native-kernel/
     │   │                           # shadowquic + jls (recorded-random TLS hook),
     │   │                           # wireguard (Noise IK/transport), openvpn
     │   │                           # (control/TLS/key-method 2/AEAD data channel),
-    │   │                           # tailscale (control Noise/HTTP2 + DERP),
+    │   │                           # tailscale (registration, maps, DERP + WireGuard),
     │   │                           # zerotier (identity/planet/VL1/VL2) and
     │   │                           # easytier (LGPL cleartext host/discovery),
     │   │                           # quic, h3 + tls, ws, h2
@@ -1257,8 +1256,8 @@ The pinned parser lists 28 outbound types, matching the status recorded in
   and `openvpn` (TCP/UDP through the same stack, UDP and TCP framing verified;
   the controlled server runs `--dev null`, so payload delivery through a real
   tunnel is not verified);
-- **partial (2 more)**: `tailscale` (control/DERP protocol halves; the tunnel
-  still needs T6/T7 and registration-only options are rejected) and `zerotier`
+- **partial (2 more)**: `tailscale` (browser or auth-key registration, DNS and TCP/UDP
+  over DERP or verified local UDP paths, without direct NAT traversal) and `zerotier`
   (identity/planet/VL1/VL2 protocol halves; the controller membership exchange
   is T22/T23, the TCP fallback transport is rejected and the tunnel needs T6/T7);
 - **partial (1 more)**: `easytier` (cleartext host/discovery plus Noise
@@ -1273,7 +1272,8 @@ is silently reduced:
 | families | why not here | task / decision |
 | --- | --- | --- |
 | `wireguard`, `openvpn` (residual options) | the protocol halves are implemented (`src/outbound/wireguard.rs`, `src/outbound/openvpn.rs`) and TCP/UDP terminate in the shared smoltcp stack (`src/outbound/l3/`). AmneziaWG, stack DNS and endpoint refresh remain rejected by name; `ip-stack.mode`/congestion-controller names load and map to the in-tree smoltcp stack; the OpenVPN payload path is verified against an opt-in Docker `--dev tun0` peer | **T16** transport; **T35** userspace TCP/UDP stack, multi-peer `allowed-ips` selection and both UDP consumers. WireGuard is verified end to end against the locked device; OpenVPN payload delivery is not claimed |
-| `tailscale`, `zerotier` | the protocol/configuration adapters are implemented in `src/outbound/{tailscale,zerotier}.rs` and verified against controlled peers built from the locked Go modules; the tunnel's TCP/UDP socket layer needs the T6/T7 userspace IP stack and TUN device | **T19 partial**: control/DERP and identity/planet/VL1/VL2 are available to T6/T7/T22/T23; `dial()` names the device gap; registration-only Tailscale prefs and ZeroTier TCP fallback are rejected by name |
+| `tailscale` | `src/outbound/tailscale/` implements a userspace node with the Rust WireGuard carrier | Tested with a local ts2021 control server, DERP relay and independent WireGuard echo device. See [Tailscale outbound](#tailscale-outbound) for limits. |
+| `zerotier` | The identity, planet, VL1 and VL2 adapters are verified against the locked Go module | The tunnel still requires the device layer. TCP fallback is rejected. |
 | `easytier` | `src/outbound/easytier.rs` is an LGPL-3.0-or-later translation of the locked EasyTier source: cleartext host/discovery, Noise XX and secure-datagram AES-GCM/ChaCha20; the userspace IP stack/TUN and OSPF/route identity belong to T6/T7 | **T20 partial**: cleartext and secure handshakes/encrypted data verified against the pinned core; distribution must honor LGPL |
 
 T13 delivered `mieru` in the single-session TCP slice: an independent
@@ -1649,12 +1649,8 @@ accepted and used by the transport. `openvpn` rejects `tls-auth`/`tls-crypt`/
 `tls-crypt-v2` (the static-key control-packet codec), `comp-lzo: yes|adaptive`
 (compression), the CBC data ciphers and a non-`tun` `dev`; it implements the
 AEAD data ciphers, the `data-ciphers` negotiation, inline `ca`/`cert`/`key`,
-username/password, `peer-info`, UDP and TCP framing. The mesh
-families are partial: `tailscale` exposes the control-base Noise/HTTP2 and DERP
-layers but rejects `hostname`, `auth-key`, `state-dir`, `ephemeral`,
-`accept-routes: true`, `exit-node` and `exit-node-allow-lan-access: true`
-because node registration/control-plane prefs are not implemented; `zerotier`
-accepts the identity, planet, MTU, port, orbit, low-bandwidth and
+username/password, `peer-info`, UDP and TCP framing. See [Tailscale outbound](#tailscale-outbound) for
+registration and routing. `zerotier` accepts the identity, planet, MTU, port, orbit, low-bandwidth and
 encrypted-HELLO options, rejects an explicit `ip-stack`,
 `remote-dns-resolve`/`dns`, remote trace and the TCP fallback transport
 (`force`/non-empty relay) with the T6/T7/T22/T23 boundary. `easytier` accepts the
@@ -1715,6 +1711,70 @@ must be rejected by the kernel with the field named **and** be registered in
 problem, so the matrix cannot hide an over-strict parser). Mihomo's own verdict
 is recorded; forms it rejects need no implementation. The result and its counts
 are in the local verification output.
+
+### Tailscale outbound
+
+This Rust implementation starts a device on the first connection or DNS
+query. It shares that device across TCP and UDP flows and needs no external
+Tailscale client. In Billow, open Settings → Tailscale → Built-in node.
+For browser sign-in add the built-in node, enable it in the active profile and
+start the Rust kernel. Return to Settings → Tailscale → Built-in node, select
+the node, check the site, open the browser and confirm after signing in.
+For unattended registration copy the template, then fill in the key before importing. Keep the YAML
+private.
+
+```yaml
+proxies:
+  - name: Office
+    type: tailscale
+    hostname: billow
+    auth-key: ""
+    udp: true
+    accept-routes: false
+dns:
+  enable: true
+  nameserver: [system]
+  nameserver-policy:
+    "+.ts.net": tailscale://Office
+rules:
+  - DOMAIN-SUFFIX,ts.net,Office
+  - IP-CIDR,100.64.0.0/10,Office,no-resolve
+  - IP-CIDR6,fd7a:115c:a1e0::/48,Office,no-resolve
+  - MATCH,DIRECT
+```
+
+- The example routes the entire shared IPv4 range. Narrow it to host routes
+  if your ISP uses the same addresses. Remove overlapping client bypass rules.
+  A short device name works when the application sends it to the proxy.
+- Use `ts://Office` or `tailscale://Office` for DNS. Peer names and extra IP
+  records come from the map. Split DNS uses reachable UDP resolvers. A
+  compatible exit node can serve DNS over its WireGuard peer API.
+- `udp` and `accept-routes` default to false. Add explicit Billow rules for
+  approved subnets. For internet traffic, select an advertising `exit-node`
+  by IP or name. `auto:any` selects an available advertised exit in map ID
+  order. `exit-node-allow-lan-access: true` allows on-link private IP literals
+  through the physical interface when an exit route exists. Peer and approved
+  subnet routes take precedence. Unroutable destinations fail closed.
+- `control-url` defaults to `https://controlplane.tailscale.com`. Use an HTTPS
+  origin for custom control. Plain HTTP is restricted to loopback fixtures.
+  `state-dir` defaults to `tailscale` relative to the configuration directory.
+  The device key file is scoped to the proxy name, control origin and auth
+  key. Keep the same settings across restarts. The file contains private
+  machine and node keys and must be protected. `ephemeral: true` keeps these
+  keys in memory only.
+- Interactive registration uses the local controller. POST to
+  `/proxies/<encoded-name>/tailscale/login` with `X-Billow-Action: tailscale-login`
+  and the configured bearer secret. A pending response contains a private
+  `auth_url`. Only open it on a trusted device. Append `?check=1` to confirm.
+  The URL is kept in memory for five minutes. Browser sign-in supports the
+  official login site or the configured custom HTTPS control origin.
+- WireGuard handshakes use DERP. Data switches to direct UDP after a verified
+  Disco response from an on-link private endpoint advertised in the network
+  map. Without a verified path, data stays on DERP. Discovery does not enable
+  local bypass. Host network changes retire the old paths and refresh the map.
+- Tailnet Lock, inbound services, chained dialers and peer NAT traversal are
+  unavailable. Local integration tests use a controlled network with a locked
+  Go Disco peer and WireGuard echo device, without a production account.
 
 ## CLI
 

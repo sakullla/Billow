@@ -439,5 +439,10 @@ func main() {
 	}
 	fmt.Printf("READY %d %s\n", actualPort, base64.StdEncoding.EncodeToString(public[:]))
 	_ = os.Stdout.Sync()
+	if os.Getenv("KC_WG_EXIT_ON_EOF") == "1" {
+		var b [1]byte
+		os.Stdin.Read(b[:])
+		return
+	}
 	select {}
 }

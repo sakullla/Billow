@@ -33,6 +33,7 @@ func readHTTPHead(reader *bufio.Reader) (string, map[string]string, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	request := line
 	headers := map[string]string{}
 	for {
 		line, err = reader.ReadString('\n')
@@ -57,10 +58,10 @@ func readHTTPHead(reader *bufio.Reader) (string, map[string]string, error) {
 			}
 		}
 	}
-	return line, headers, nil
+	return request, headers, nil
 }
 
-func control(listen string) {
+func control(listen string, network *testNetwork) {
 	key := tskey.NewMachine()
 	public := key.Public()
 	listener, err := net.Listen("tcp", listen)
@@ -69,6 +70,9 @@ func control(listen string) {
 		os.Exit(1)
 	}
 	defer listener.Close()
+	if network != nil {
+		network.link = "http://" + listener.Addr().String() + "/register/test-login-token"
+	}
 	fmt.Printf("READY %d %s\n", listener.Addr().(*net.TCPAddr).Port, hex.EncodeToString(public.UntypedBytes()))
 	for {
 		conn, err := listener.Accept()
@@ -79,9 +83,13 @@ func control(listen string) {
 			defer conn.Close()
 			conn.SetDeadline(time.Now().Add(15 * time.Second))
 			reader := bufio.NewReader(conn)
-			_, headers, err := readHTTPHead(reader)
+			line, headers, err := readHTTPHead(reader)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "http head:", err)
+				return
+			}
+			if network != nil && len(line) > 4 && line[:4] == "GET " {
+				fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"publicKey\":\"mkey:%x\"}", public.UntypedBytes())
 				return
 			}
 			init, err := base64.StdEncoding.DecodeString(headers["X-Tailscale-Handshake"])
@@ -103,6 +111,13 @@ func control(listen string) {
 				return
 			}
 			fmt.Fprintln(os.Stderr, "controlbase ok")
+			if network != nil {
+				// Split the optional early payload across encrypted records.
+				cb.Write([]byte("\xff\xff\xffTS"))
+				cb.Write([]byte("\x00\x00\x00\x02{}"))
+				(&http2.Server{}).ServeConn(cb, &http2.ServeConnOpts{Handler: network})
+				return
+			}
 			server := &http2.Server{}
 			server.ServeConn(cb, &http2.ServeConnOpts{
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -146,7 +161,7 @@ func readFrame(conn net.Conn) (byte, []byte, error) {
 	return header[0], body, err
 }
 
-func derp(listen string) {
+func derp(listen string, network *testNetwork) {
 	serverPublic, serverPrivate, err := box.GenerateKey(rand.Reader)
 	if err != nil {
 		panic(err)
@@ -157,7 +172,11 @@ func derp(listen string) {
 		os.Exit(1)
 	}
 	defer listener.Close()
-	fmt.Printf("READY %d %s\n", listener.Addr().(*net.TCPAddr).Port, hex.EncodeToString(serverPublic[:]))
+	if network != nil {
+		network.port <- listener.Addr().(*net.TCPAddr).Port
+	} else {
+		fmt.Printf("READY %d %s\n", listener.Addr().(*net.TCPAddr).Port, hex.EncodeToString(serverPublic[:]))
+	}
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -194,6 +213,10 @@ func derp(listen string) {
 			if json.Unmarshal(cleartext, &info) != nil {
 				return
 			}
+			if network != nil {
+				network.forward(conn, clientPublic)
+				return
+			}
 			for {
 				kind, body, err := readFrame(conn)
 				if err != nil {
@@ -218,8 +241,14 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:0", "TCP listen address")
 	flag.Parse()
 	if *mode == "derp" {
-		derp(*listen)
+		derp(*listen, nil)
 		return
 	}
-	control(*listen)
+	var network *testNetwork
+	if *mode == "tailnet" || *mode == "tailnet-direct" || *mode == "tailnet-wrong-pong" {
+		network = &testNetwork{port: make(chan int), mode: *mode}
+		go derp("127.0.0.1:0", network)
+		network.derpPort = <-network.port
+	}
+	control(*listen, network)
 }

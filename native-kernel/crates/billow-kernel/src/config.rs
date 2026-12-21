@@ -2288,11 +2288,16 @@ fn compile_config(
         }
     }
 
-    let proxies = match (packet_proxies, proxies_value) {
+    let mut proxies = match (packet_proxies, proxies_value) {
         (Some(raw), _) => crate::proxies::parse_packet_proxy_entries(raw, importing, path, &mut warnings)?,
         (None, None) => Vec::new(),
         (None, Some(value)) => crate::proxies::parse_proxy_entries(value, importing, &mut warnings)?,
     };
+    for proxy in &mut proxies {
+        if let crate::proxies::Protocol::Tailscale(option) = &mut proxy.protocol {
+            option.device.set_base(base);
+        }
+    }
     let proxy_providers = match proxy_providers_value {
         None => Vec::new(),
         Some(value) => parse_proxy_providers(value, path)?,

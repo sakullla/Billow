@@ -145,6 +145,10 @@ export interface NodeTestEvent {
   run_id?: number | null
 }
 
+export type TailscaleLogin =
+  | { status: 'authorized' }
+  | { status: 'pending', origin: string, auth_url?: string }
+
 /** Everything the UI can ask of the Rust side. Each mutating call returns the fresh snapshot. */
 export interface Backend {
   readonly live: boolean
@@ -334,6 +338,7 @@ export interface Backend {
   unfixGroup(group: string): Promise<Snapshot>
   testGroup(group: string): Promise<Snapshot>
   testAll(): Promise<Snapshot>
+  tailscaleLogin(node: string, check: boolean, openOrigin?: string): Promise<TailscaleLogin>
   testNode(node: string): Promise<Snapshot>
   /** Retest only currently failed/timed-out nodes globally or inside one group (R3). */
   testFailedNodes(group?: string | null): Promise<Snapshot>
@@ -1022,6 +1027,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
     unfixGroup: (group) => snap('unfix_profile_group', { group }),
     testGroup: (group) => snap('test_profile_group', { group }),
     testAll: () => snap('test_all_nodes'),
+    tailscaleLogin: (node, check, openOrigin) => call<TailscaleLogin>('tailscale_login', { node, check, openOrigin }),
     testNode: (node) => snap('test_node', { node }),
     testFailedNodes: (group) => snap('test_failed_nodes', { group: group ?? null }),
     cancelNodeTest: async () => Boolean(await call<unknown>('cancel_node_test')),

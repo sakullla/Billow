@@ -1778,6 +1778,16 @@ impl ServerState {
             }
 
             // ── Diagnostics, DNS, Unlock, Bandwidth & Traffic ────────────
+            "tailscale_login" => {
+                let node = req_str(&args, &["node"])?;
+                let check = opt_bool(&args, &["check"]).unwrap_or(false);
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !s.book.is_rust_engine_active() { return Err("kernel_unavailable".into()); }
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                to_json(crate::nodes::tailscale_login(endpoint.as_ref(), node, check)?)
+            }
             "dns_query" => {
                 let name = req_str(&args, &["name"])?;
                 let qtype = opt_str(&args, &["qtype", "type"]).unwrap_or("A");

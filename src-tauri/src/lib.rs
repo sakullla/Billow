@@ -3394,6 +3394,26 @@ fn close_connections(app: AppHandle, ids: Option<Vec<String>>) -> ProfileSnapsho
     })
 }
 
+// Keep the full link out of the webview. Opening it requires a separate user
+// action and the origin must still match the one displayed in the guide.
+#[tauri::command(async)]
+fn tailscale_login(app: AppHandle, node: String, check: bool, open_origin: Option<String>) -> Result<nodes::TailscaleLogin, String> {
+    let endpoint = with_session_raw(&app, |session| {
+        if !session.book.is_rust_engine_active() { return None }
+        ProfileBook::controller_of(&mut session.runtime)
+    });
+    let mut result = nodes::tailscale_login(endpoint.as_ref(), &node, check)?;
+    if let nodes::TailscaleLogin::Pending { origin, auth_url } = &mut result {
+        let link = auth_url.take().ok_or("login_failed")?;
+        if let Some(expected) = open_origin {
+            if check || expected != *origin { return Err("login_failed".into()) }
+            use tauri_plugin_opener::OpenerExt;
+            app.opener().open_url(link, None::<&str>).map_err(|_| "open_failed")?;
+        }
+    }
+    Ok(result)
+}
+
 /// Resolves a name through the kernel's live DNS config (R31). The query runs
 /// without holding the session lock; failures come back in `error`.
 #[tauri::command(async)]
@@ -9412,6 +9432,7 @@ pub fn run() {
             close_connection,
             close_connections,
             export_connections,
+            tailscale_login,
             dns_query,
             dns_compare_query,
             exit_ip,

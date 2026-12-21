@@ -1440,6 +1440,11 @@ fn read_proxy_payload(
     }
     let mut warnings = Vec::new();
     let mut proxies = parse_proxy_entries(&serde_yaml::Value::Sequence(kept), true, &mut warnings)?;
+    for proxy in &mut proxies {
+        if let Protocol::Tailscale(option) = &mut proxy.protocol {
+            option.device.set_base(reader.base_dir);
+        }
+    }
     if share_links && proxies.iter().all(|proxy| matches!(proxy.protocol, Protocol::Unavailable(_))) {
         return Err(ConfigError::Unsupported(format!(
             "proxy-provider '{}': no usable nodes in the share links",

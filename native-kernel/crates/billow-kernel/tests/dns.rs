@@ -620,7 +620,7 @@ fn omitted_main_nameservers_use_pinned_defaults_when_dns_is_enabled() {
 
 #[test]
 fn rejects_unimplemented_dns_shapes_by_name() {
-    for (nameserver, needle) in [("tailscale://peer", "overlay nameservers"), ("easytier://peer", "overlay nameservers")] {
+    for (nameserver, needle) in [("easytier://peer", "overlay nameservers")] {
         for key in ["nameserver", "fallback"] {
             let yaml = format!(
                 "mixed-port: 18990\ndns:\n  enable: true\n  {key}: ['{nameserver}']\n"
@@ -4314,4 +4314,14 @@ async fn geo_update_reclassifies_cached_dns_and_preserves_existing_fake_addresse
     assert_eq!(dns.find_host_by_ip(held_ip).as_deref(), Some("keep.test"));
     kernel.stop().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+
+#[test]
+fn tailscale_nameservers_keep_the_named_device() {
+    for scheme in ["ts", "tailscale"] {
+        let yaml = format!("mixed-port: 18990\ndns:\n  enable: true\n  nameserver: ['{scheme}://My%20Device']\n");
+        let config = load_config(&yaml, "t.yaml").unwrap().config;
+        assert_eq!(config.dns.nameserver[0].address(), "tailscale://My Device");
+    }
 }

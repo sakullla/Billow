@@ -833,15 +833,11 @@ impl OpenVpnOutbound {
     }
 }
 
-/// Tailscale (`adapter/outbound/tailscale.go`): the pinned adapter embeds
-/// `tsnet` (the control-plane Noise protocol, DERP relays and a WireGuard data
-/// path) and a userspace netstack. T19 implements the control-plane Noise
-/// transport, the HTTP/2 control request and the DERP frame codec in
-/// `outbound/tailscale.rs`; the TCP/UDP socket layer inside the tunnel stays
-/// with T6/T7, so every `dial()` names that gap.
+/// Tailscale outbound with a lazily registered, shared Rust device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailscaleOutbound {
-    /// `hostname`; the `tsnet` default when unset.
+    pub(crate) device: Arc<crate::outbound::tailscale::Device>,
+    /// Device name sent during registration.
     pub hostname: Option<String>,
     /// `auth-key`: the node registration key.
     pub auth_key: Option<Secret>,
@@ -849,9 +845,9 @@ pub struct TailscaleOutbound {
     pub control_url: Option<String>,
     /// `state-dir`; the pinned default is `tailscale`.
     pub state_dir: String,
-    /// `ephemeral`: do not store the node in the control plane.
+    /// `ephemeral`: keep the local identity in memory only.
     pub ephemeral: bool,
-    /// `udp`: the data plane carries UDP; the T6/T7 stack supplies it.
+    /// `udp`: allow datagrams over the tunnel.
     pub udp: bool,
     pub accept_routes: Option<bool>,
     pub exit_node: Option<String>,
@@ -1604,13 +1600,14 @@ impl Proxy {
         Self { instance, config: Arc::new(ProxyConfig { name, protocol, dialer }) }
     }
 
-    pub(crate) fn isolate_anytls_pool(&mut self) {
-        // Clone shared settings only for AnyTLS. Its pool belongs to a single
-        // running kernel even when several kernels start from one LoadedConfig.
-        if !matches!(&self.protocol, Protocol::Anytls(_)) {
+    pub(crate) fn isolate_runtime_state(&mut self) {
+        // Clone only settings with per-kernel state when reusing a LoadedConfig.
+        if !matches!(&self.protocol, Protocol::Anytls(_) | Protocol::Tailscale(_)) {
             return;
         }
-        if let Protocol::Anytls(option) = &mut self.protocol {
+        if let Protocol::Tailscale(option) = &mut self.protocol {
+            option.device = option.device.isolated();
+        } else if let Protocol::Anytls(option) = &mut self.protocol {
             if option.session_pool.is_retired() || Arc::get_mut(&mut option.session_pool).is_none() {
                 option.session_pool = crate::outbound::anytls::AnytlsPool::new(
                     option.idle_session_check_interval,
@@ -1747,7 +1744,7 @@ impl Proxy {
                 .map(|peer| (peer.server.as_str(), peer.port))
                 .unwrap_or(("", 0)),
             Protocol::OpenVpn(p) => (&p.server, p.port),
-            Protocol::Tailscale(p) => (&p.state_dir, 0),
+            Protocol::Tailscale(p) => (p.control_url.as_deref().unwrap_or("tailscale"), 0),
             Protocol::Zerotier(p) => (&p.state_dir, 0),
             Protocol::Easytier(p) => (&p.state_dir, 0),
         }
@@ -3055,51 +3052,63 @@ fn reject_unwired_basic(entry: &mut Entry<'_>, kind: &str) -> Result<(), ConfigE
 }
 
 fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigError> {
-    reject_device_basic(entry)?;
+    if entry.string("dialer-proxy")?.is_some_and(|v| !v.is_empty()) {
+        return Err(entry.unsupported("Tailscale control connections cannot use 'dialer-proxy'"));
+    }
     let hostname = entry.string("hostname")?.filter(|v| !v.is_empty());
-    if hostname.is_some() {
-        return Err(entry.unsupported(
-            "option 'hostname' requires Tailscale node registration, which is not implemented (the control-base/DERP protocol layers do not register a node)",
-        ));
+    if hostname.as_deref().is_some_and(|name| {
+        name.len() > 63
+            || name.starts_with('-')
+            || name.ends_with('-')
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return Err(entry.invalid("option 'hostname' must be a DNS label"));
     }
-    let auth_key = entry.string("auth-key")?.filter(|v| !v.is_empty()).map(Secret::new);
-    if auth_key.is_some() {
-        return Err(entry.unsupported(
-            "option 'auth-key' requires Tailscale node registration, which is not implemented",
-        ));
-    }
-    let control_url = entry.string("control-url")?.filter(|v| !v.is_empty());
-    if let Some(url) = &control_url {
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err(entry.invalid("option 'control-url' must be an http(s) URL"));
+    let auth_key = entry
+        .string("auth-key")?
+        .filter(|v| !v.is_empty())
+        .map(Secret::new);
+    let mut control_url = entry.string("control-url")?.filter(|v| !v.is_empty());
+    if let Some(value) = &control_url {
+        let url = url::Url::parse(value).map_err(|_| entry.invalid("invalid 'control-url'"))?;
+        let local = url.host_str().is_some_and(|h| {
+            h.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        });
+        if !(url.scheme() == "https" || (url.scheme() == "http" && local))
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || url.path() != "/"
+            || url.port() == Some(0)
+        {
+            return Err(
+                entry.invalid("'control-url' must be an HTTPS origin (HTTP only on loopback)")
+            );
         }
+        control_url = Some(url.origin().ascii_serialization());
     }
-    if entry.string("state-dir")?.filter(|v| !v.is_empty()).is_some() {
-        return Err(entry.unsupported(
-            "option 'state-dir' requires Tailscale node registration/state persistence, which is not implemented",
-        ));
+    let state_dir = entry
+        .string("state-dir")?
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "tailscale".into());
+    if !std::path::Path::new(&state_dir)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+        || state_dir.contains(['\\', ':', '\0'])
+    {
+        return Err(
+            entry.invalid("'state-dir' must be a relative path inside the configuration directory")
+        );
     }
-    if entry.bool("ephemeral")?.unwrap_or(false) {
-        return Err(entry.unsupported(
-            "option 'ephemeral' requires Tailscale node registration, which is not implemented",
-        ));
-    }
+    let ephemeral = entry.bool("ephemeral")?.unwrap_or(false);
     let udp = entry.bool("udp")?.unwrap_or(false);
-    if entry.bool("accept-routes")?.unwrap_or(false) {
-        return Err(entry.unsupported(
-            "option 'accept-routes: true' requires Tailscale control-plane prefs, which are not implemented",
-        ));
-    }
-    if entry.string("exit-node")?.filter(|v| !v.is_empty()).is_some() {
-        return Err(entry.unsupported(
-            "option 'exit-node' requires Tailscale control-plane prefs, which are not implemented",
-        ));
-    }
-    if entry.bool("exit-node-allow-lan-access")?.unwrap_or(false) {
-        return Err(entry.unsupported(
-            "option 'exit-node-allow-lan-access: true' requires Tailscale control-plane prefs, which are not implemented",
-        ));
-    }
+    let accept_routes = entry.bool("accept-routes")?;
+    let exit_node = entry.string("exit-node")?.filter(|v| !v.is_empty());
+    let exit_node_allow_lan_access = entry.bool("exit-node-allow-lan-access")?;
     entry.reject_unknown(
         &[
             "hostname",
@@ -3116,15 +3125,16 @@ fn parse_tailscale(entry: &mut Entry<'_>) -> Result<TailscaleOutbound, ConfigErr
         None,
     )?;
     Ok(TailscaleOutbound {
-        hostname: None,
-        auth_key: None,
+        device: Arc::new(crate::outbound::tailscale::Device::new(&entry.name)),
+        hostname,
+        auth_key,
         control_url,
-        state_dir: "tailscale".to_string(),
-        ephemeral: false,
+        state_dir,
+        ephemeral,
         udp,
-        accept_routes: None,
-        exit_node: None,
-        exit_node_allow_lan_access: None,
+        accept_routes,
+        exit_node,
+        exit_node_allow_lan_access,
     })
 }
 

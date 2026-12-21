@@ -268,6 +268,56 @@ impl WireguardPeer {
     }
 }
 
+/// A DERP relay delivers complete datagrams tagged with the peer public key.
+pub(super) type RelayTx = tokio::sync::mpsc::Sender<([u8; 32], Vec<u8>)>;
+
+pub(super) enum Datagram {
+    Udp(Arc<UdpSocket>),
+    Relay {
+        key: [u8; 32],
+        tx: RelayTx,
+        direct: Option<super::tailscale::Direct>,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    },
+}
+
+impl Datagram {
+    async fn send(&self, message: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Udp(socket) => socket.send(message).await,
+            Self::Relay { key, tx, direct, .. } => {
+                // Discovery runs alongside the relay. Handshakes always have
+                // a working return path, even while the LAN path is changing.
+                if message.first() == Some(&MESSAGE_TRANSPORT_DATA)
+                    && direct.as_ref().is_some_and(|path| path.try_send(message))
+                {
+                    return Ok(message.len());
+                }
+                tx.send((*key, message.to_vec()))
+                    .await
+                    .map_err(|_| io::Error::other("DERP disconnected"))?;
+                Ok(message.len())
+            }
+        }
+    }
+
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Udp(socket) => socket.recv(buf).await,
+            Self::Relay { rx, .. } => {
+                let packet = rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| io::Error::other("DERP disconnected"))?;
+                buf.get_mut(..packet.len())
+                    .ok_or_else(|| io::Error::other("oversized DERP packet"))?
+                    .copy_from_slice(&packet);
+                Ok(packet.len())
+            }
+        }
+    }
+}
+
 /// One established WireGuard session (one peer, one handshake).
 ///
 /// The caller owns the IP packets: [`send_packet`](Self::send_packet) writes
@@ -275,7 +325,7 @@ impl WireguardPeer {
 /// returns the decrypted IP datagram the peer sent. This is exactly the
 /// boundary the device/IP-stack layer (T6/T7) needs.
 pub struct WireguardTunnel {
-    socket: Arc<UdpSocket>,
+    socket: Datagram,
     peer: WireguardPeer,
     local_static: StaticSecret,
     local_index: u32,
@@ -390,6 +440,17 @@ impl WireguardTunnel {
                 endpoint: peer.endpoint.to_string(),
                 source,
             })?;
+        Self::connect_datagram(private_key, peer, mtu, keepalive, timeout, Datagram::Udp(socket)).await
+    }
+
+    pub(super) async fn connect_datagram(
+        private_key: [u8; 32],
+        peer: WireguardPeer,
+        mtu: usize,
+        keepalive: u16,
+        timeout: Duration,
+        socket: Datagram,
+    ) -> Result<Self, WireguardError> {
         let local_static = StaticSecret::from(private_key);
         let mut tunnel = Self {
             socket,
