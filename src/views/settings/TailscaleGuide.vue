@@ -32,7 +32,10 @@ const status = computed(() => {
       .map((name) => store.tailscaleStatuses.value[name])
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
     if (live.some((item) => item.phase === 'online')) return tr('已在线')
+    if (live.some((item) => item.phase === 'connecting')) return tr('连接中')
     if (live.some((item) => item.phase === 'pending_auth')) return tr('待授权')
+    if (live.some((item) => item.phase === 'authorized')) return tr('已授权待连接')
+    if (live.some((item) => item.phase === 'idle')) return tr('待连接')
     if (live.some((item) => item.phase === 'key_expired' || item.phase === 'error')) return tr('状态异常')
   }
   if (bypass.value) {

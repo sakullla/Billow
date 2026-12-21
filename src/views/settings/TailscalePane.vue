@@ -166,6 +166,7 @@ watch(
 const busy = computed(() =>
   Boolean(
     store.busy.settings ||
+      store.busy.mode ||
       store.busy['customNodes:import'] ||
       store.busy['customNodes:overlay'] ||
       store.busy['customNodes:save'] ||
@@ -282,7 +283,7 @@ async function authorize(action: 'start' | 'open' | 'check') {
     }
     login.value = result
     if (result.status === 'authorized') {
-      void refreshStatus(true)
+      await refreshStatus(true)
     }
   } catch (cause) {
     if (currentRev !== loginRevision) return
@@ -291,6 +292,8 @@ async function authorize(action: 'start' | 'open' | 'check') {
       loginError.value = tr('请检查当前配置是否已启用该节点，且节点名称唯一。')
     } else if (code === 'kernel_unavailable') {
       loginError.value = tr('请先启动 Rust 内核。')
+    } else if (code === 'controller_unavailable') {
+      loginError.value = tr('正在等待 VPN 扩展的控制器就绪…')
     } else if (code === 'login_timeout') {
       loginError.value = tr('等待超时，请完成浏览器授权后重试。')
     } else if (action === 'open') {
@@ -626,7 +629,7 @@ const routingPreview = computed(() => {
   return { rules, dns, live: false }
 })
 
-const routingStatusBanner = computed<{ tone: 'good' | 'warn' | 'poor' | 'neutral'; text: string; action?: 'enable-node' | 'overlay' | 'standalone' | 'dns' | 'clear-bypass' } | null>(() => {
+const routingStatusBanner = computed<{ tone: 'good' | 'warn' | 'poor' | 'neutral'; text: string; action?: 'enable-node' | 'overlay' | 'standalone' | 'dns' | 'clear-bypass' | 'rule-mode' } | null>(() => {
   if (!routing.value.enabled) return null
   const st = routingState.value
   if (!st) return null
@@ -646,6 +649,16 @@ const routingStatusBanner = computed<{ tone: 'good' | 'warn' | 'poor' | 'neutral
   }
   if (st.status === 'inactive_node_incompatible') {
     return { tone: 'poor', text: tr('绑定节点名称包含逗号或换行等特殊字符，无法生成分流规则，请修改节点名称。') }
+  }
+  if (snap.value.mode === 'direct' || snap.value.mode === 'global') {
+    return {
+      tone: 'warn',
+      text:
+        snap.value.mode === 'direct'
+          ? tr('当前为直连模式，托管 Tailnet 分流规则与 MagicDNS 已被绕过，请切换为规则模式以使其生效。')
+          : tr('当前为全局模式，托管 Tailnet 分流规则与 MagicDNS 已被绕过，请切换为规则模式以使其生效。'),
+      action: 'rule-mode',
+    }
   }
   if (st.status === 'conflict_with_bypass') {
     return {
@@ -676,7 +689,7 @@ const routingStatusBanner = computed<{ tone: 'good' | 'warn' | 'poor' | 'neutral
   return null
 })
 
-async function runRoutingFix(action: 'enable-node' | 'overlay' | 'standalone' | 'dns' | 'clear-bypass') {
+async function runRoutingFix(action: 'enable-node' | 'overlay' | 'standalone' | 'dns' | 'clear-bypass' | 'rule-mode') {
   if (action === 'enable-node') {
     const target = customTsNodes.value.find((n) => n.name === routing.value.node_name) ?? selectedEntry.value?.customNode
     if (target) await enableCustomNode(target)
@@ -688,6 +701,8 @@ async function runRoutingFix(action: 'enable-node' | 'overlay' | 'standalone' | 
     store.openSettings('dns')
   } else if (action === 'clear-bypass') {
     await applyCoexistence('')
+  } else if (action === 'rule-mode') {
+    await store.setMode('rule')
   }
 }
 
@@ -786,22 +801,63 @@ watch([runtimeNodeName, () => snap.value.kernel_running, mode], () => {
 })
 
 function formatPingError(code: string | null | undefined): string {
-  switch (code) {
+  const raw = (code ?? '').trim()
+  if (!raw) return tr('连通验证失败，请稍后重试。')
+  const normalized = raw.toLowerCase()
+
+  switch (normalized) {
     case 'not_connected':
-      return tr('当前 Tailscale 节点尚未在线，请先完成授权并等待连接就绪。')
+    case 'tailscale login required in settings or configure auth-key':
+      return tr('当前 Tailscale 节点尚未在线，请先完成授权或连接 Tailnet 后重试。')
     case 'peer_not_found':
-      return tr('未在当前 Tailnet 中找到对应设备，请检查 IP 或 MagicDNS 名称。')
+    case 'target not found in tailnet':
+      return tr('未在当前 Tailnet 中找到对应设备，请检查 IP、设备名或 MagicDNS 名称。')
+    case 'no authorized tailscale route to target':
+      return tr('当前 Tailnet 中没有到达该目标的已授权路由，请检查子网路由或 ACL 权限。')
     case 'peer_offline':
       return tr('目标设备当前离线，无法完成连通验证。')
+    case 'peer did not respond to ping':
+      return tr('目标设备未响应连通探测，可能已离线或防火墙阻断了探测包。')
+    case 'ping_timeout':
+    case 'tailscale ping timed out':
+      return tr('连通验证超时，目标设备未在限定时间内响应。')
+    case 'tailscale session timed out':
+      return tr('建立 Tailscale 会话超时，请检查控制服务器、前置代理与网络连接。')
+    case 'tailscale dialer-proxy unavailable':
+      return tr('所配置的前置代理当前不可用，无法发起 Tailscale 连通验证。')
     case 'invalid_target':
+    case 'invalid ping target':
       return tr('请输入有效的 Tailscale IP、设备名或 MagicDNS 域名。')
     case 'kernel_unavailable':
       return tr('请先启动 Rust 内核。')
+    case 'controller_unavailable':
+      return tr('正在等待 VPN 扩展的控制器就绪…')
     case 'node_unavailable':
       return tr('当前配置中未找到该活跃节点。')
+    case 'tailscale network changed':
+    case 'tailscale session replaced':
+    case 'tailscale session closed':
+      return tr('网络或会话状态刚刚变更，请重新发起连通验证。')
+    case 'ping_failed':
+      return tr('连通验证失败，请检查节点连接与网络状态后重试。')
     default:
-      return code ? tr(code) : tr('连通验证失败，请稍后重试。')
+      break
   }
+
+  if (normalized.includes('key expired')) {
+    return tr('设备密钥已过期，请重新授权或重置设备身份后再验证。')
+  }
+  if (normalized.includes('dialer-proxy') || normalized.includes('dialer proxy')) {
+    return tr('所配置的前置代理当前不可用，无法发起 Tailscale 连通验证。')
+  }
+  if (normalized.includes('login required') || normalized.includes('auth-key')) {
+    return tr('当前 Tailscale 节点尚未在线，请先完成授权或连接 Tailnet 后重试。')
+  }
+  if (normalized.includes('timed out') || normalized.includes('timeout')) {
+    return tr('连通验证超时，请检查对端在线状态与网络连接后重试。')
+  }
+
+  return tr('连通验证失败，请检查节点在线状态、网络与控制面连接后重试。')
 }
 
 async function runPing(targetOverride?: string) {
@@ -1115,17 +1171,46 @@ const overview = computed<OverviewState>(() => {
       primaryDisabled: loginBusy.value,
     }
   }
-  if (phase === 'authorized' || phase === 'connecting') {
+  if (phase === 'connecting') {
     return {
       badge: tr('连接中'),
       tone: 'accent',
       title: entry.name,
-      subtitle: tr('设备已获授权，正在同步网络映射与 DERP 连接…'),
+      subtitle: tr('正在建立 Tailnet 会话并同步网络映射与 DERP 连接…'),
       primaryLabel: tr('刷新状态'),
       primaryAction: () => {
         void refreshStatus(true)
       },
       primaryDisabled: statusBusy.value,
+    }
+  }
+  if (phase === 'authorized') {
+    return {
+      badge: tr('已授权待连接'),
+      tone: 'accent',
+      title: entry.name,
+      subtitle: tr('设备已保存本地授权凭据，尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。'),
+      primaryLabel: tr('连接 Tailnet'),
+      primaryAction: () => {
+        void authorize('start')
+      },
+      primaryDisabled: loginBusy.value,
+    }
+  }
+  if (phase === 'idle') {
+    const hasAuthKey = Boolean(entry.meta?.hasAuthKey)
+    return {
+      badge: hasAuthKey ? tr('已配置密钥 · 待连接') : tr('待连接'),
+      tone: 'accent',
+      title: entry.name,
+      subtitle: hasAuthKey
+        ? tr('已配置入网密钥但尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。')
+        : tr('当前节点尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。'),
+      primaryLabel: tr('连接 Tailnet'),
+      primaryAction: () => {
+        void authorize('start')
+      },
+      primaryDisabled: loginBusy.value,
     }
   }
   return {
@@ -1156,6 +1241,12 @@ const selfPhaseLabel = computed(() => {
     case 'pending_auth':
       return { text: tr('待授权'), tone: 'warn' }
     case 'authorized':
+      return { text: tr('已授权待连接'), tone: 'accent' }
+    case 'idle':
+      return {
+        text: selectedEntry.value?.meta?.hasAuthKey ? tr('已配置密钥 · 待连接') : tr('待连接'),
+        tone: 'neutral',
+      }
     case 'connecting':
       return { text: tr('连接中'), tone: 'accent' }
     case 'key_expired':
@@ -1483,7 +1574,7 @@ void props
             </div>
           </div>
 
-          <!-- Rust interactive browser login flow -->
+          <!-- Rust interactive browser login & session connect flow -->
           <div
             v-if="showAuthBlock"
             class="srow srow-info tail-auth-card"
@@ -1491,14 +1582,17 @@ void props
           >
             <div class="tail-auth-body">
               <div class="tail-auth-head">
-                <strong>{{ tr('设备授权') }}</strong>
+                <strong>
+                  {{
+                    liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle' || liveStatus?.phase === 'connecting'
+                      ? tr('连接 Tailnet')
+                      : tr('设备授权')
+                  }}
+                </strong>
                 <span class="mono small muted">{{ runtimeNodeName }}</span>
               </div>
               <p v-if="snap.packet_controller_ready === false" class="muted small" role="status">
                 {{ tr('正在等待 VPN 扩展的控制器就绪…') }}
-              </p>
-              <p v-else-if="login?.status === 'authorized'" class="tail-ok-text small" role="status">
-                {{ tr('设备已获授权，可以验证连接了。') }}
               </p>
               <template v-else-if="login?.status === 'pending'">
                 <p class="muted small">{{ tr('请核对登录网站，授权完成后回到这里确认。') }}</p>
@@ -1528,6 +1622,54 @@ void props
                   </button>
                 </div>
               </template>
+              <template v-else-if="liveStatus?.phase === 'connecting'">
+                <p class="muted small" role="status">
+                  {{ tr('正在建立 Tailnet 会话并同步网络映射…') }}
+                </p>
+                <div class="tail-inline-actions">
+                  <button
+                    class="btn ghost sm"
+                    type="button"
+                    :disabled="statusBusy"
+                    @click="refreshStatus(true)"
+                  >
+                    {{ tr('刷新状态') }}
+                  </button>
+                </div>
+              </template>
+              <template v-else-if="liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle'">
+                <p class="muted small" role="status">
+                  {{
+                    liveStatus.phase === 'authorized'
+                      ? tr('设备已获授权并保留本地凭据，但当前会话尚未启动。点击立即复用凭据建立连接并同步本机 IP 与 Peer 列表。')
+                      : selectedEntry?.meta?.hasAuthKey
+                        ? tr('已配置入网密钥（auth-key），点击下方按钮立即连接 Tailnet 并同步本机 IP 与 Peer 列表。')
+                        : tr('当前节点尚未建立会话，点击下方按钮立即连接 Tailnet。')
+                  }}
+                </p>
+                <div class="tail-inline-actions">
+                  <button
+                    class="btn primary sm"
+                    type="button"
+                    data-testid="tailscale-connect"
+                    :disabled="loginBusy"
+                    @click="authorize('start')"
+                  >
+                    {{ tr('连接 Tailnet') }}
+                  </button>
+                  <button
+                    class="btn ghost sm"
+                    type="button"
+                    :disabled="statusBusy"
+                    @click="refreshStatus(true)"
+                  >
+                    {{ tr('刷新状态') }}
+                  </button>
+                </div>
+              </template>
+              <p v-else-if="login?.status === 'authorized'" class="tail-ok-text small" role="status">
+                {{ tr('设备已获授权，可以验证连接了。') }}
+              </p>
               <div v-else class="tail-inline-actions">
                 <button
                   class="btn primary sm"
@@ -1738,7 +1880,9 @@ void props
                     ? tr('使用纯自建模式')
                     : routingStatusBanner.action === 'dns'
                       ? tr('前往 DNS 设置')
-                      : tr('清理重叠共存规则')
+                      : routingStatusBanner.action === 'rule-mode'
+                        ? tr('切换为规则模式')
+                        : tr('清理重叠共存规则')
             }}
           </button>
         </div>
@@ -2149,7 +2293,11 @@ void props
                 ? tr('启动 Rust 内核并完成授权后，这里会列出 Tailnet 中的全部设备与传输路径。')
                 : liveStatus?.phase === 'online'
                   ? tr('当前 Tailnet 中暂无其他设备。')
-                  : tr('完成设备授权并上线后，Peer 拓扑列表会自动显示在这里。')
+                  : liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle'
+                    ? tr('点击上方「连接 Tailnet」建立会话后，Peer 拓扑列表会自动显示在这里。')
+                    : liveStatus?.phase === 'connecting'
+                      ? tr('正在同步网络映射与 Peer 拓扑…')
+                      : tr('完成设备授权并上线后，Peer 拓扑列表会自动显示在这里。')
             }}
           </span>
         </div>

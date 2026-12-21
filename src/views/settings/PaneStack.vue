@@ -63,9 +63,12 @@ function tailscaleTabStatus(): { on: boolean; warn?: boolean; label: string } | 
       .map((name) => store.tailscaleStatuses.value[name])
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
     if (live.some((item) => item.phase === 'online')) return { on: true, label: tr('已在线') }
+    if (live.some((item) => item.phase === 'connecting')) return { on: false, label: tr('连接中') }
     if (live.some((item) => item.phase === 'pending_auth' || item.phase === 'unregistered')) {
       return { on: false, warn: true, label: tr('待授权') }
     }
+    if (live.some((item) => item.phase === 'authorized')) return { on: false, label: tr('已授权待连接') }
+    if (live.some((item) => item.phase === 'idle')) return { on: false, label: tr('待连接') }
     if (live.some((item) => item.phase === 'key_expired' || item.phase === 'error')) {
       return { on: false, warn: true, label: tr('异常') }
     }

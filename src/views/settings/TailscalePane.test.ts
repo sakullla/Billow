@@ -474,6 +474,180 @@ describe('TailscalePane workspace (R1, R3, R4)', () => {
     expect(wrapper.find('[data-testid="custom-node-ts-auth-key"]').exists()).toBe(true)
   })
 
+  it('distinguishes authorized, idle (with/without auth-key), and connecting phases and connects Tailnet in one click', async () => {
+    const { wrapper, store, backend } = await setupRustOnline(false, true)
+    const statusSpy = vi.spyOn(backend, 'tailscaleStatus')
+    const loginSpy = vi.spyOn(backend, 'tailscaleLogin')
+
+    const makeStatus = (phase: 'authorized' | 'idle' | 'connecting' | 'online') => ({
+      phase,
+      self_node: {
+        hostname: 'billow-dev',
+        dns_name: phase === 'online' ? 'billow-dev.taildemo.ts.net.' : null,
+        tailnet: phase === 'online' ? 'taildemo.ts.net' : null,
+        ips: phase === 'online' ? ['100.64.0.10'] : [],
+        home_derp_id: phase === 'online' ? 20 : null,
+        home_derp_code: phase === 'online' ? 'hkg' : null,
+        home_derp_name: phase === 'online' ? 'Hong Kong' : null,
+        key_expiry: null,
+        via_dialer_proxy: false,
+      },
+      exit_node: { configured: null, active_peer_name: null, active_peer_ip: null, allow_lan_access: false },
+      peers:
+        phase === 'online'
+          ? [
+              {
+                name: 'office-nas',
+                dns_name: 'office-nas.taildemo.ts.net.',
+                ips: ['100.64.0.21'],
+                online: true,
+                path: 'p2p' as const,
+                active_endpoint: '203.0.113.20:41641',
+                rtt_ms: 14,
+                derp_region: 20,
+                advertised_routes: ['10.10.0.0/24'],
+                is_exit_node: false,
+                is_active_exit: false,
+              },
+            ]
+          : [],
+      last_error: null,
+    })
+
+    // 1) phase === 'authorized' (e.g. after restart with persisted credentials): never shown as 连接中
+    store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('authorized') }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已授权待连接')
+    expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('已授权待连接')
+    expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('连接 Tailnet')
+    expect(wrapper.get('[data-testid="tailscale-connect"]').text()).toBe('连接 Tailnet')
+    expect(wrapper.find('[data-testid="tailscale-refresh-status"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tailscale-logout-open"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="tailscale-edit-node"]').exists()).toBe(true)
+
+    // 2) phase === 'idle' with auth-key configured: never misclassified as 未授权
+    store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('idle') }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已配置密钥 · 待连接')
+    expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('已配置密钥 · 待连接')
+    expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('连接 Tailnet')
+    expect(wrapper.get('[data-testid="tailscale-connect"]').text()).toBe('连接 Tailnet')
+
+    // 3) phase === 'connecting': shows 连接中 and read-only 刷新状态
+    store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('connecting') }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('连接中')
+    expect(wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('连接中')
+    expect(wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('刷新状态')
+    expect(wrapper.find('[data-testid="tailscale-connect"]').exists()).toBe(false)
+
+    // 4) Clicking 连接 Tailnet from authorized triggers authorize('start') -> POST /tailscale/login and refreshes to online
+    store.tailscaleStatuses.value = { ...store.tailscaleStatuses.value, Office: makeStatus('authorized') }
+    await flushPromises()
+    loginSpy.mockResolvedValueOnce({ status: 'authorized' })
+    statusSpy.mockResolvedValueOnce(makeStatus('online'))
+    await wrapper.get('[data-testid="tailscale-connect"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('已在线'))
+    expect(loginSpy).toHaveBeenCalledWith('Office', false, undefined)
+    expect(wrapper.get('[data-testid="tailscale-self-status"]').text()).toContain('100.64.0.10')
+    expect(wrapper.findAll('[data-testid="tailscale-peer-row"]')).toHaveLength(1)
+
+    // 5) phase === 'idle' without auth-key shows 待连接 (never 未授权)
+    const noKeyCtx = await setupRustOnline(false, false)
+    noKeyCtx.store.tailscaleStatuses.value = { ...noKeyCtx.store.tailscaleStatuses.value, Office: makeStatus('idle') }
+    await flushPromises()
+    expect(noKeyCtx.wrapper.get('[data-testid="tailscale-overview-badge"]').text()).toBe('待连接')
+    expect(noKeyCtx.wrapper.get('[data-testid="tailscale-phase"]').text()).toBe('待连接')
+    expect(noKeyCtx.wrapper.get('[data-testid="tailscale-hero-primary"]').text()).toBe('连接 Tailnet')
+  })
+
+  it('warns when direct or global mode bypasses managed Tailnet routing & MagicDNS and switches back to rule mode in one click', async () => {
+    const { wrapper, store } = await setupRustOnline(false, true)
+    await wrapper.get('[data-testid="tailscale-routing-toggle"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.settings.tailscale_routing.enabled).toBe(true))
+    expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
+
+    const setModeSpy = vi.spyOn(store, 'setMode')
+
+    // Direct mode bypasses all rules & MagicDNS routing
+    await store.setMode('direct')
+    await flushPromises()
+    const directBanner = wrapper.get('[data-testid="tailscale-routing-status"]')
+    expect(directBanner.classes()).toContain('tone-warn')
+    expect(directBanner.text()).toContain('直连模式')
+    expect(directBanner.text()).toContain('绕过')
+    expect(directBanner.text()).not.toContain('托管分流已生效')
+    expect(wrapper.get('[data-testid="tailscale-routing-fix"]').text()).toBe('切换为规则模式')
+
+    await wrapper.get('[data-testid="tailscale-routing-fix"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.mode).toBe('rule'))
+    expect(setModeSpy).toHaveBeenCalledWith('rule')
+    expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
+
+    // Global mode also bypasses all rules & MagicDNS routing
+    await store.setMode('global')
+    await flushPromises()
+    const globalBanner = wrapper.get('[data-testid="tailscale-routing-status"]')
+    expect(globalBanner.classes()).toContain('tone-warn')
+    expect(globalBanner.text()).toContain('全局模式')
+    expect(globalBanner.text()).toContain('绕过')
+    expect(globalBanner.text()).not.toContain('托管分流已生效')
+    expect(wrapper.get('[data-testid="tailscale-routing-fix"]').text()).toBe('切换为规则模式')
+
+    await wrapper.get('[data-testid="tailscale-routing-fix"]').trigger('click')
+    await vi.waitFor(() => expect(store.snapshot.value.mode).toBe('rule'))
+    expect(wrapper.get('[data-testid="tailscale-routing-status"]').text()).toContain('托管分流已生效')
+  })
+
+  it('localizes real backend and native-kernel ping errors without leaking raw error codes or English diagnostics', async () => {
+    const { wrapper, backend } = await setupRustOnline(false, true)
+    const pingSpy = vi.spyOn(backend, 'tailscalePing')
+
+    const kernelResultCases: Array<[string, string]> = [
+      ['target not found in tailnet', '未在当前 Tailnet 中找到对应设备'],
+      ['no authorized Tailscale route to target', '已授权路由'],
+      ['peer did not respond to ping', '未响应连通探测'],
+      ['Tailscale session timed out', '会话超时'],
+      ['Tailscale ping timed out', '连通验证超时'],
+      ['Tailscale dialer-proxy unavailable', '前置代理'],
+      ['Tailscale login required in Settings or configure auth-key', '尚未在线'],
+      ['some_raw_internal_error_code', '连通验证失败'],
+    ]
+
+    for (const [rawError, expectedFragment] of kernelResultCases) {
+      pingSpy.mockResolvedValueOnce({
+        ok: false,
+        target: '100.64.0.99',
+        resolved_ip: null,
+        path: 'derp',
+        latency_ms: null,
+        error: rawError,
+      })
+      await wrapper.get('[data-testid="tailscale-ping-input"]').setValue('100.64.0.99')
+      await wrapper.get('[data-testid="tailscale-ping-submit"]').trigger('submit')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="tailscale-ping-error"]').exists()).toBe(true))
+      const text = wrapper.get('[data-testid="tailscale-ping-error"]').text()
+      expect(text).toContain(expectedFragment)
+      expect(text).not.toContain(rawError)
+    }
+
+    const rejectedCases: Array<[string, string]> = [
+      ['ping_timeout', '连通验证超时'],
+      ['ping_failed', '连通验证失败'],
+      ['unknown_backend_code', '连通验证失败'],
+    ]
+
+    for (const [rawCode, expectedFragment] of rejectedCases) {
+      pingSpy.mockRejectedValueOnce(new Error(rawCode))
+      await wrapper.get('[data-testid="tailscale-ping-input"]').setValue('100.64.0.99')
+      await wrapper.get('[data-testid="tailscale-ping-submit"]').trigger('submit')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="tailscale-ping-error"]').exists()).toBe(true))
+      const text = wrapper.get('[data-testid="tailscale-ping-error"]').text()
+      expect(text).toContain(expectedFragment)
+      expect(text).not.toContain(rawCode)
+    }
+  })
+
   it('recognizes serverless outbound YAML and indexes Tailscale keywords in settings search', () => {
     const yaml = 'type: tailscale\nhostname: office'
     expect(looksLikeCustomNodeInput(yaml)).toBe(true)
