@@ -228,6 +228,7 @@ describe('palette metadata single source of truth', () => {
       expect(contrastRatio(text3, tokens['--surface']!), `${label} text-3/surface`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(text3, tokens['--surface-2']!), `${label} text-3/surface-2`).toBeGreaterThanOrEqual(4.5)
       expect(contrastRatio(tokens['--danger-bg']!, '#ffffff'), `${label} danger contrast`).toBeGreaterThanOrEqual(4.5)
+      expect(contrastRatio(tokens['--danger-hover']!, '#ffffff'), `${label} danger-hover contrast`).toBeGreaterThanOrEqual(4.5)
     }
 
     // Dead 2.0 and removed mobile-soft tokens are absent from every stylesheet.
