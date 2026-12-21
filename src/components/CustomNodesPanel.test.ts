@@ -2312,4 +2312,76 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(uriParseErr.errors[0]?.source).not.toContain('tskey-auth-leak-uri-999')
     expect(uriParseErr.errors[0]?.source).toContain('••••')
   })
+
+  it('distinguishes Tailscale live phases (authorized, idle, connecting, etc.) on custom node cards (R4, R7)', async () => {
+    const { store } = await setupProfiles()
+    await finishDemo(
+      store.saveCustomNode({
+        name: 'Office TS',
+        enabled: true,
+        note: '',
+        dialer: { kind: 'direct' },
+        raw_yaml: [
+          'name: Office TS',
+          'type: tailscale',
+          'hostname: work-mac',
+          'auth-key: tskey-auth-phase-test',
+        ].join('\n'),
+      }),
+    )
+    const node = store.customNodes.value.nodes.find((n) => n.name === 'Office TS')!
+    expect(node).toBeTruthy()
+
+    await Promise.all([store.setEngine('rust'), waitDemo(800)])
+    await Promise.all([store.connect(), waitDemo(800)])
+    await flushPromises()
+
+    const baseStatus = await store.tailscaleStatus('Office TS')
+    const setPhase = async (phase: typeof baseStatus.phase) => {
+      store.tailscaleStatuses.value = {
+        ...store.tailscaleStatuses.value,
+        'Office TS': {
+          ...baseStatus,
+          phase,
+        },
+      }
+      await nextTick()
+      return find(`[data-testid="custom-node-ts-status-${node.id}"]`)
+    }
+
+    const authorizedBadge = await setPhase('authorized')
+    expect(authorizedBadge.textContent?.trim()).toBe('已授权待连接')
+    expect(authorizedBadge.textContent).not.toContain('连接中')
+    expect(authorizedBadge.classList.contains('info')).toBe(true)
+
+    const idleBadge = await setPhase('idle')
+    expect(idleBadge.textContent?.trim()).toBe('待连接')
+    expect(idleBadge.textContent).not.toContain('连接中')
+    expect(idleBadge.textContent).not.toContain('未授权')
+    expect(idleBadge.classList.contains('neutral')).toBe(true)
+
+    const connectingBadge = await setPhase('connecting')
+    expect(connectingBadge.textContent?.trim()).toBe('连接中')
+    expect(connectingBadge.classList.contains('info')).toBe(true)
+
+    const unregisteredBadge = await setPhase('unregistered')
+    expect(unregisteredBadge.textContent?.trim()).toBe('未授权')
+    expect(unregisteredBadge.classList.contains('fair')).toBe(true)
+
+    const pendingBadge = await setPhase('pending_auth')
+    expect(pendingBadge.textContent?.trim()).toBe('待授权')
+    expect(pendingBadge.classList.contains('fair')).toBe(true)
+
+    const onlineBadge = await setPhase('online')
+    expect(onlineBadge.textContent?.trim()).toBe('已在线')
+    expect(onlineBadge.classList.contains('good')).toBe(true)
+
+    const expiredBadge = await setPhase('key_expired')
+    expect(expiredBadge.textContent?.trim()).toBe('密钥过期')
+    expect(expiredBadge.classList.contains('poor')).toBe(true)
+
+    const errorBadge = await setPhase('error')
+    expect(errorBadge.textContent?.trim()).toBe('状态异常')
+    expect(errorBadge.classList.contains('poor')).toBe(true)
+  })
 })

@@ -3141,6 +3141,8 @@ export const UI_EN: Record<string, string> = {
   '已在线': 'Online',
   '待授权': 'Pending approval',
   '未授权': 'Unauthorized',
+  '已授权待连接': 'Authorized · ready',
+  '待连接': 'Ready to connect',
   '密钥过期': 'Key expired',
   '状态异常': 'Error',
   '密钥认证': 'Auth key',

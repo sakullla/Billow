@@ -192,6 +192,9 @@ function tailscaleBadge(node: CustomNode): { label: string; tone: string } | nul
       case 'unregistered':
         return { label: tr('未授权'), tone: 'fair' }
       case 'authorized':
+        return { label: tr('已授权待连接'), tone: 'info' }
+      case 'idle':
+        return { label: tr('待连接'), tone: 'neutral' }
       case 'connecting':
         return { label: tr('连接中'), tone: 'info' }
       case 'key_expired':
