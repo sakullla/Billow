@@ -318,23 +318,140 @@ pub struct CustomNodeShare {
     pub uri: Option<String>,
     pub reason: Option<String>,
     pub yaml: String,
+    #[serde(default)]
+    pub has_secret: bool,
+}
+
+fn is_auth_key_field(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "auth-key" | "auth_key")
+}
+
+/// Redacts Tailscale/Headscale registration keys (`auth-key` / `auth_key` / `tskey-...`)
+/// inside arbitrary text such as YAML parse errors or unparsed snippets.
+pub(crate) fn redact_auth_key_text(input: &str) -> String {
+    let mut text = input.to_string();
+    // 1. Redact explicit `tskey-...` tokens (case-insensitive prefix).
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let Some(pos) = lower.find("tskey-") else {
+            break;
+        };
+        let end = text[pos..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .map(|rel| pos + rel)
+            .unwrap_or(text.len());
+        text.replace_range(pos..end, "••••");
+    }
+    // 2. Redact any `auth-key` / `auth_key` value following `:` or `=`.
+    for needle in ["auth-key", "auth_key"] {
+        let mut search_from = 0usize;
+        while search_from < text.len() {
+            let lower = text[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower.find(needle) else {
+                break;
+            };
+            let key_end = search_from + rel + needle.len();
+            let rest = &text[key_end..];
+            let trimmed_ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let after_ws = &rest[trimmed_ws..];
+            let Some(sep) = after_ws.chars().next().filter(|&c| c == ':' || c == '=') else {
+                search_from = key_end;
+                continue;
+            };
+            let after_sep_idx = key_end + trimmed_ws + sep.len_utf8();
+            let after_sep = &text[after_sep_idx..];
+            let val_ws = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+            let val_start = after_sep_idx + val_ws;
+            if val_start >= text.len() {
+                break;
+            }
+            let val_slice = &text[val_start..];
+            if val_slice.starts_with("••••") {
+                search_from = val_start + "••••".len();
+                continue;
+            }
+            let val_end = match val_slice.chars().next() {
+                Some(quote @ ('"' | '\'')) => val_slice[1..]
+                    .find(quote)
+                    .map(|idx| val_start + 1 + idx + 1)
+                    .unwrap_or_else(|| {
+                        val_slice
+                            .find(['\n', '\r'])
+                            .map(|idx| val_start + idx)
+                            .unwrap_or(text.len())
+                    }),
+                Some('\n' | '\r') => val_start,
+                Some(_) => val_slice
+                    .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | ';'))
+                    .map(|idx| val_start + idx)
+                    .unwrap_or(text.len()),
+                None => val_start,
+            };
+            if val_end > val_start {
+                text.replace_range(val_start..val_end, "••••");
+                search_from = val_start + "••••".len();
+            } else {
+                search_from = val_start;
+            }
+        }
+    }
+    text
+}
+
+/// Recursively redacts `auth-key` / `auth_key` fields (and any literal `tskey-`
+/// strings) inside a YAML [`Value`], returning `true` if any secret was redacted.
+pub(crate) fn redact_auth_key_in_value(value: &mut Value) -> bool {
+    let mut redacted = false;
+    match value {
+        Value::Mapping(map) => {
+            for (k, v) in map.iter_mut() {
+                if k.as_str().is_some_and(is_auth_key_field) {
+                    if !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()) {
+                        *v = Value::String("••••".to_string());
+                        redacted = true;
+                    }
+                } else if redact_auth_key_in_value(v) {
+                    redacted = true;
+                }
+            }
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                if redact_auth_key_in_value(item) {
+                    redacted = true;
+                }
+            }
+        }
+        Value::String(text) => {
+            if text.to_ascii_lowercase().contains("tskey-") {
+                *text = redact_auth_key_text(text);
+                redacted = true;
+            }
+        }
+        _ => {}
+    }
+    redacted
 }
 
 /// Export a custom node as a standard share URI when losslessly representable,
 /// or return a clear fallback reason alongside the node YAML (R7).
+/// Tailscale `auth-key` credentials are always redacted before returning.
 pub fn export_node_share(node: &CustomNode) -> CustomNodeShare {
-    let yaml = node.raw_yaml.clone();
     let parsed = serde_yaml::from_str::<Value>(&node.raw_yaml)
         .ok()
         .and_then(|value| value.as_mapping().cloned());
     let Some(mut map) = parsed else {
+        let redacted_yaml = redact_auth_key_text(&node.raw_yaml);
+        let has_secret = redacted_yaml != node.raw_yaml;
         return CustomNodeShare {
             id: node.id.clone(),
             name: node.name.clone(),
             protocol: node.protocol.clone(),
             uri: None,
             reason: Some("节点 YAML 无法解析，请直接复制 YAML 分享".to_string()),
-            yaml,
+            yaml: redacted_yaml,
+            has_secret,
         };
     };
     if !node.name.trim().is_empty() {
@@ -342,6 +459,15 @@ pub fn export_node_share(node: &CustomNode) -> CustomNodeShare {
     }
     // Strip dialer-proxy from the exported YAML mapping (chaining is local to the user's profile).
     map.remove(Value::String("dialer-proxy".to_string()));
+    let mut share_value = Value::Mapping(map.clone());
+    let has_secret = redact_auth_key_in_value(&mut share_value);
+    let yaml = if has_secret {
+        serde_yaml::to_string(&share_value)
+            .map(|text| text.trim().to_string())
+            .unwrap_or_else(|_| redact_auth_key_text(&node.raw_yaml))
+    } else {
+        node.raw_yaml.clone()
+    };
     match share_links::serialize_node_to_uri(&map) {
         Ok(uri) => CustomNodeShare {
             id: node.id.clone(),
@@ -350,6 +476,7 @@ pub fn export_node_share(node: &CustomNode) -> CustomNodeShare {
             uri: Some(uri),
             reason: None,
             yaml,
+            has_secret,
         },
         Err(reason) => CustomNodeShare {
             id: node.id.clone(),
@@ -358,6 +485,7 @@ pub fn export_node_share(node: &CustomNode) -> CustomNodeShare {
             uri: None,
             reason: Some(reason),
             yaml,
+            has_secret,
         },
     }
 }
@@ -446,7 +574,7 @@ pub fn validate_raw_node_yaml(
     name_override: Option<&str>,
 ) -> Result<ParsedCustomNode, String> {
     let value: Value = serde_yaml::from_str(raw_yaml)
-        .map_err(|err| format!("节点 YAML 语法错误：{err}"))?;
+        .map_err(|err| format!("节点 YAML 语法错误：{}", redact_auth_key_text(&err.to_string())))?;
     let mut map = value
         .as_mapping()
         .cloned()
@@ -536,7 +664,7 @@ fn parse_nodes_input_inner(trimmed: &str) -> ParseNodesResult {
                     errors: vec![ParseItemError {
                         index: 1,
                         source: truncate_source(trimmed),
-                        reason: format!("YAML 语法错误：{err}"),
+                        reason: format!("YAML 语法错误：{}", redact_auth_key_text(&err.to_string())),
                     }],
                 };
             }
@@ -1845,7 +1973,8 @@ fn map_u16(map: &Mapping, key: &str) -> Option<u16> {
 }
 
 fn truncate_source(s: &str) -> String {
-    if s.contains("tskey-") || s.contains("auth-key") || s.contains("auth_key") {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("tskey-") || lower.contains("auth-key") || lower.contains("auth_key") {
         return "••••".into();
     }
     let mut chars = s.chars();
@@ -2883,6 +3012,81 @@ rules:
         assert!(wg_share.uri.is_none());
         assert!(wg_share.reason.is_some());
         assert!(wg_share.yaml.contains("wireguard"));
+        assert!(!wg_share.has_secret);
+    }
+
+    #[test]
+    fn tailscale_share_and_parse_errors_never_leak_auth_key() {
+        let ts_node = CustomNode {
+            id: "cn-ts".into(),
+            name: "Office".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "name: Office\ntype: tailscale\ncontrol-url: https://hs.example.com\nauth-key: tskey-auth-kSecret999-xyz\naccept-routes: true".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let share = export_node_share(&ts_node);
+        assert!(share.has_secret);
+        assert!(share.uri.is_none());
+        assert!(!share.yaml.contains("tskey-auth-kSecret999-xyz"), "{}", share.yaml);
+        assert!(share.yaml.contains("••••"), "{}", share.yaml);
+        assert!(share.yaml.contains("https://hs.example.com"), "{}", share.yaml);
+
+        let headscale_node = CustomNode {
+            id: "cn-hs".into(),
+            name: "Headscale".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "name: Headscale\ntype: tailscale\nauth_key: preauth-headscale-secret-42".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let hs_share = export_node_share(&headscale_node);
+        assert!(hs_share.has_secret);
+        assert!(!hs_share.yaml.contains("preauth-headscale-secret-42"), "{}", hs_share.yaml);
+        assert!(hs_share.yaml.contains("••••"), "{}", hs_share.yaml);
+
+        let no_key_node = CustomNode {
+            id: "cn-ts-browser".into(),
+            name: "Browser".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "name: Browser\ntype: tailscale\nhostname: laptop".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let no_key_share = export_node_share(&no_key_node);
+        assert!(!no_key_share.has_secret);
+
+        let broken_yaml_node = CustomNode {
+            id: "cn-ts-broken".into(),
+            name: "Broken".into(),
+            protocol: "tailscale".into(),
+            raw_yaml: "type: tailscale\nauth-key: tskey-auth-broken-123\n  bad: [unclosed".into(),
+            enabled: true,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+        };
+        let broken_share = export_node_share(&broken_yaml_node);
+        assert!(broken_share.has_secret);
+        assert!(!broken_share.yaml.contains("tskey-auth-broken-123"), "{}", broken_share.yaml);
+
+        // Malformed YAML parse errors must redact both tskey- and auth-key values.
+        let bad_import = "type: tailscale\nauth-key: tskey-auth-leaktest-777\n\t: [unclosed";
+        let res = parse_nodes_input(bad_import, &[]);
+        assert!(res.parsed.is_empty());
+        assert!(!res.errors.is_empty());
+        for err in &res.errors {
+            assert!(!err.source.contains("tskey-auth-leaktest-777"), "{}", err.source);
+            assert!(!err.reason.contains("tskey-auth-leaktest-777"), "{}", err.reason);
+        }
+        let err = validate_raw_node_yaml(
+            "type: tailscale\nauth_key: my-secret-preauth\n  broken: [",
+            None,
+        )
+        .unwrap_err();
+        assert!(!err.contains("my-secret-preauth"), "{err}");
     }
 
     #[test]

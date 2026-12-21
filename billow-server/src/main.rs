@@ -392,7 +392,10 @@ async fn handle_rpc(
         return Json(host).into_response();
     }
     let state = Arc::clone(&ctx.state);
-    let sensitive = cmd == "tailscale_login";
+    let sensitive = matches!(
+        cmd.as_str(),
+        "tailscale_login" | "tailscale_status" | "tailscale_ping" | "tailscale_logout"
+    );
     let result = tokio::task::spawn_blocking(move || state.dispatch(&cmd, args)).await;
     let mut response = match result {
         Ok(Ok(value)) => (StatusCode::OK, Json(value)).into_response(),

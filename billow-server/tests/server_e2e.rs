@@ -213,14 +213,19 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
     let status_json: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(status_json["authenticated"], true);
 
-    // Login is an authenticated, non-cacheable RPC even when the kernel is down.
-    let login = "/api/rpc/tailscale_login";
-    let args = r#"{"node":"Office","check":false}"#;
-    assert_eq!(http_request(addr, "POST", login, &[], args).0, 401);
-    let (status, headers, response) = http_request(addr, "POST", login, &[("Cookie", &cookie_pair)], args);
-    assert_eq!(status, 400);
-    assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"));
-    assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["error"], "kernel_unavailable");
+    // Tailscale RPCs are authenticated and non-cacheable even when the kernel is down.
+    for (path, args) in [
+        ("/api/rpc/tailscale_login", r#"{"node":"Office","check":false}"#),
+        ("/api/rpc/tailscale_status", r#"{"node":"Office"}"#),
+        ("/api/rpc/tailscale_ping", r#"{"node":"Office","target":"100.64.0.2"}"#),
+        ("/api/rpc/tailscale_logout", r#"{"node":"Office"}"#),
+    ] {
+        assert_eq!(http_request(addr, "POST", path, &[], args).0, 401, "{path}");
+        let (status, headers, response) = http_request(addr, "POST", path, &[("Cookie", &cookie_pair)], args);
+        assert_eq!(status, 400, "{path}");
+        assert!(headers.to_ascii_lowercase().contains("cache-control: no-store"), "{path}: {headers}");
+        assert_eq!(serde_json::from_str::<Value>(&response).unwrap()["error"], "kernel_unavailable", "{path}");
+    }
 
     // 7. Cookie-authenticated RPCs return expected payloads with server_mode=true.
     let (status, _, body) = http_request(

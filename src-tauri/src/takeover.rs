@@ -110,6 +110,39 @@ impl SystemProxySettings {
         }
     }
 
+    pub fn has_tailscale_bypass(&self) -> bool {
+        !self.tailscale_routes().is_empty()
+    }
+
+    /// Returns whether the configured official-client coexistence bypass overlaps
+    /// with a managed Tailscale routing configuration (`scope`, `routes`, `magic_dns`).
+    pub fn tailscale_bypass_overlaps(&self, scope: &str, routes: &[String], magic_dns: bool) -> bool {
+        let is_network_scope = !scope.trim().eq_ignore_ascii_case("custom");
+        if self.tailscale_bypass == "network" {
+            if is_network_scope || magic_dns {
+                return true;
+            }
+            let cgnat_v4 = u32::from(std::net::Ipv4Addr::new(100, 64, 0, 0));
+            let ula_v6 = u128::from(std::net::Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0));
+            return routes.iter().any(|entry| match parse_cidr_bits(entry) {
+                Some(CidrBits::V4(addr, prefix)) => cidr_overlaps_v4(addr, prefix, cgnat_v4, 10),
+                Some(CidrBits::V6(addr, prefix)) => cidr_overlaps_v6(addr, prefix, ula_v6, 48),
+                None => false,
+            });
+        }
+        if let Some(peer_ip) = self.tailscale_peer() {
+            if is_network_scope {
+                return true;
+            }
+            let peer_bits = u32::from(peer_ip);
+            return routes.iter().any(|entry| match parse_cidr_bits(entry) {
+                Some(CidrBits::V4(addr, prefix)) => cidr_overlaps_v4(addr, prefix, peer_bits, 32),
+                _ => false,
+            });
+        }
+        false
+    }
+
     // Expand after normalizing the user's list so the 256-entry cap cannot drop a user rule.
     fn with_tailscale(mut self, windows: bool) -> Self {
         if self.mode == "pac" || self.tailscale_bypass.is_empty() {
@@ -185,6 +218,46 @@ impl SystemProxySettings {
     pub fn effective_host(&self) -> String {
         normalize_proxy_host(&self.host)
     }
+}
+
+enum CidrBits {
+    V4(u32, u8),
+    V6(u128, u8),
+}
+
+fn parse_cidr_bits(raw: &str) -> Option<CidrBits> {
+    let text = raw.trim();
+    if let Some((ip_part, prefix_part)) = text.split_once('/') {
+        let prefix: u8 = prefix_part.parse().ok()?;
+        match ip_part.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(v4) if prefix <= 32 => Some(CidrBits::V4(u32::from(v4), prefix)),
+            std::net::IpAddr::V6(v6) if prefix <= 128 => Some(CidrBits::V6(u128::from(v6), prefix)),
+            _ => None,
+        }
+    } else {
+        match text.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(v4) => Some(CidrBits::V4(u32::from(v4), 32)),
+            std::net::IpAddr::V6(v6) => Some(CidrBits::V6(u128::from(v6), 128)),
+        }
+    }
+}
+
+fn cidr_overlaps_v4(a: u32, p: u8, b: u32, q: u8) -> bool {
+    let min_p = p.min(q);
+    if min_p == 0 {
+        return true;
+    }
+    let mask = u32::MAX << (32 - min_p);
+    (a & mask) == (b & mask)
+}
+
+fn cidr_overlaps_v6(a: u128, p: u8, b: u128, q: u8) -> bool {
+    let min_p = p.min(q);
+    if min_p == 0 {
+        return true;
+    }
+    let mask = u128::MAX << (128 - min_p);
+    (a & mask) == (b & mask)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6620,6 +6693,35 @@ mod tests {
             assert_eq!(settings.clone().with_tailscale(false), settings);
             assert!(settings.clone().normalized().tailscale_bypass.is_empty());
         }
+    }
+
+    #[test]
+    fn tailscale_bypass_overlap_detects_exact_and_subnet_conflicts() {
+        let none = SystemProxySettings::default();
+        assert!(!none.has_tailscale_bypass());
+        assert!(!none.tailscale_bypass_overlaps("network", &[], true));
+
+        let network = SystemProxySettings {
+            tailscale_bypass: "network".into(),
+            ..Default::default()
+        };
+        assert!(network.has_tailscale_bypass());
+        assert!(network.tailscale_bypass_overlaps("network", &[], false));
+        assert!(network.tailscale_bypass_overlaps("custom", &[], true));
+        assert!(network.tailscale_bypass_overlaps("custom", &["100.80.1.2".into()], false));
+        assert!(network.tailscale_bypass_overlaps("custom", &["fd7a:115c:a1e0::1".into()], false));
+        assert!(!network.tailscale_bypass_overlaps("custom", &["10.0.0.0/24".into()], false));
+
+        let single = SystemProxySettings {
+            tailscale_bypass: "100.80.0.5".into(),
+            ..Default::default()
+        };
+        assert!(single.has_tailscale_bypass());
+        assert!(single.tailscale_bypass_overlaps("network", &[], false));
+        assert!(single.tailscale_bypass_overlaps("custom", &["100.80.0.5".into()], false));
+        assert!(single.tailscale_bypass_overlaps("custom", &["100.80.0.0/24".into()], false));
+        assert!(!single.tailscale_bypass_overlaps("custom", &["100.80.0.6".into()], false));
+        assert!(!single.tailscale_bypass_overlaps("custom", &["10.0.0.0/24".into()], true));
     }
 
     #[test]

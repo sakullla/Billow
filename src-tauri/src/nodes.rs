@@ -1456,6 +1456,222 @@ pub fn tailscale_login(endpoint: Option<&ControllerEndpoint>, node: &str, check:
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleStatus {
+    pub phase: String,
+    pub self_node: TailscaleSelfNode,
+    pub exit_node: TailscaleExitNode,
+    #[serde(default)]
+    pub peers: Vec<TailscalePeerStatus>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleSelfNode {
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub dns_name: Option<String>,
+    #[serde(default)]
+    pub tailnet: Option<String>,
+    #[serde(default)]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub home_derp_id: Option<u64>,
+    #[serde(default)]
+    pub home_derp_code: Option<String>,
+    #[serde(default)]
+    pub home_derp_name: Option<String>,
+    #[serde(default)]
+    pub key_expiry: Option<String>,
+    #[serde(default)]
+    pub via_dialer_proxy: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleExitNode {
+    #[serde(default)]
+    pub configured: Option<String>,
+    #[serde(default)]
+    pub active_peer_name: Option<String>,
+    #[serde(default)]
+    pub active_peer_ip: Option<String>,
+    #[serde(default)]
+    pub allow_lan_access: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscalePeerStatus {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub dns_name: String,
+    #[serde(default)]
+    pub ips: Vec<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub active_endpoint: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub derp_region: Option<u64>,
+    #[serde(default)]
+    pub advertised_routes: Vec<String>,
+    #[serde(default)]
+    pub is_exit_node: bool,
+    #[serde(default)]
+    pub is_active_exit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscalePingResult {
+    pub ok: bool,
+    pub target: String,
+    #[serde(default)]
+    pub resolved_ip: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TailscaleLogoutResult {
+    pub status: String,
+}
+
+/// Queries live Tailscale device status and peer topology from the local Rust
+/// controller (R4, ADR-4). Never propagates raw transport or controller errors.
+pub fn tailscale_status(
+    endpoint: Option<&ControllerEndpoint>,
+    node: &str,
+) -> Result<TailscaleStatus, String> {
+    let endpoint = endpoint
+        .filter(|e| loopback(&e.host) && e.port != 0)
+        .ok_or("kernel_unavailable")?;
+    let node = node.trim();
+    if node.is_empty() {
+        return Err("node_unavailable".into());
+    }
+    let url = format!(
+        "http://{}:{}/proxies/{}/tailscale/status",
+        endpoint.host,
+        endpoint.port,
+        encode_segment(node)
+    );
+    let mut request = agent(Duration::from_secs(5))
+        .get(&url)
+        .set("X-Billow-Action", "tailscale-status");
+    if !endpoint.secret.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", endpoint.secret));
+    }
+    let response = match request.call() {
+        Ok(response) if response.status() == 200 => response,
+        Err(ureq::Error::Status(404 | 409, _)) => return Err("node_unavailable".into()),
+        _ => return Err("status_failed".into()),
+    };
+    let mut status: TailscaleStatus =
+        serde_json::from_reader(response.into_reader().take(512 * 1024))
+            .map_err(|_| "status_failed")?;
+    if let Some(err) = status.last_error.as_mut() {
+        *err = crate::custom_nodes::redact_auth_key_text(err);
+    }
+    Ok(status)
+}
+
+/// Runs an in-place connectivity probe against a Tailscale peer IP, peer name,
+/// or MagicDNS domain via the local Rust controller (R4, ADR-4).
+pub fn tailscale_ping(
+    endpoint: Option<&ControllerEndpoint>,
+    node: &str,
+    target: &str,
+) -> Result<TailscalePingResult, String> {
+    let endpoint = endpoint
+        .filter(|e| loopback(&e.host) && e.port != 0)
+        .ok_or("kernel_unavailable")?;
+    let node = node.trim();
+    if node.is_empty() {
+        return Err("node_unavailable".into());
+    }
+    let target = target.trim();
+    if target.is_empty() || target.len() > 255 || target.chars().any(char::is_control) {
+        return Err("invalid_target".into());
+    }
+    let url = format!(
+        "http://{}:{}/proxies/{}/tailscale/ping",
+        endpoint.host,
+        endpoint.port,
+        encode_segment(node)
+    );
+    let payload = serde_json::to_vec(&serde_json::json!({ "target": target }))
+        .map_err(|_| "invalid_target")?;
+    let mut request = agent(Duration::from_secs(12))
+        .post(&url)
+        .set("X-Billow-Action", "tailscale-ping")
+        .set("Content-Type", "application/json");
+    if !endpoint.secret.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", endpoint.secret));
+    }
+    let response = match request.send_bytes(&payload) {
+        Ok(response) if response.status() == 200 => response,
+        Err(ureq::Error::Status(400, _)) => return Err("invalid_target".into()),
+        Err(ureq::Error::Status(404 | 409, _)) => return Err("node_unavailable".into()),
+        Err(ureq::Error::Status(504, _)) => return Err("ping_timeout".into()),
+        _ => return Err("ping_failed".into()),
+    };
+    let mut result: TailscalePingResult =
+        serde_json::from_reader(response.into_reader().take(64 * 1024))
+            .map_err(|_| "ping_failed")?;
+    if let Some(err) = result.error.as_mut() {
+        *err = crate::custom_nodes::redact_auth_key_text(err);
+    }
+    Ok(result)
+}
+
+/// Logs out a single Tailscale node, dropping its in-memory session and
+/// deleting its persisted identity key file (R4, ADR-4).
+pub fn tailscale_logout(
+    endpoint: Option<&ControllerEndpoint>,
+    node: &str,
+) -> Result<TailscaleLogoutResult, String> {
+    let endpoint = endpoint
+        .filter(|e| loopback(&e.host) && e.port != 0)
+        .ok_or("kernel_unavailable")?;
+    let node = node.trim();
+    if node.is_empty() {
+        return Err("node_unavailable".into());
+    }
+    let url = format!(
+        "http://{}:{}/proxies/{}/tailscale/logout",
+        endpoint.host,
+        endpoint.port,
+        encode_segment(node)
+    );
+    let mut request = agent(Duration::from_secs(10))
+        .post(&url)
+        .set("X-Billow-Action", "tailscale-logout");
+    if !endpoint.secret.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", endpoint.secret));
+    }
+    let response = match request.send_bytes(&[]) {
+        Ok(response) if response.status() == 200 => response,
+        Err(ureq::Error::Status(404 | 409, _)) => return Err("node_unavailable".into()),
+        _ => return Err("logout_failed".into()),
+    };
+    let result: TailscaleLogoutResult =
+        serde_json::from_reader(response.into_reader().take(16 * 1024))
+            .map_err(|_| "logout_failed")?;
+    if result.status != "logged_out" {
+        return Err("logout_failed".into());
+    }
+    Ok(result)
+}
+
 fn agent(read: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(400))
@@ -1852,9 +2068,28 @@ pub fn node_detail_from_mapping(
 
     let mut fields = Vec::new();
     flatten_mapping_fields(proxy, "", 0, &mut fields);
+    for field in &mut fields {
+        let leaf = field
+            .key
+            .rsplit('.')
+            .next()
+            .unwrap_or(&field.key)
+            .to_ascii_lowercase();
+        if matches!(leaf.as_str(), "auth-key" | "auth_key") {
+            field.sensitive = true;
+            if !field.value.trim().is_empty() {
+                field.value = "••••".to_string();
+            }
+        } else if field.value.to_ascii_lowercase().contains("tskey-") {
+            field.sensitive = true;
+            field.value = crate::custom_nodes::redact_auth_key_text(&field.value);
+        }
+    }
     let has_sensitive_fields = fields.iter().any(|field| field.sensitive);
     let (share_uri, share_unsupported_reason, stripped_keys) = build_node_share_uri(proxy);
-    let raw_yaml = serde_yaml::to_string(&val).ok();
+    let mut detail_val = val;
+    crate::custom_nodes::redact_auth_key_in_value(&mut detail_val);
+    let raw_yaml = serde_yaml::to_string(&detail_val).ok();
 
     NodeDetailView {
         name,
@@ -2176,6 +2411,125 @@ mod tests {
         assert!(requests[0].starts_with("POST /proxies/A%2FB/tailscale/login?check=0 "));
         assert!(requests[1].starts_with("POST /proxies/A%2FB/tailscale/login?check=1 "));
         assert!(requests.iter().all(|r| r.contains("Authorization: Bearer secret") && !r.contains("demo")));
+    }
+
+    #[test]
+    fn tailscale_status_ping_logout_enforce_headers_encoding_and_redacted_errors() {
+        let status_body = r#"{
+            "phase":"online",
+            "self_node":{
+                "hostname":"macbook",
+                "dns_name":"macbook.tail1234.ts.net",
+                "tailnet":"tail1234.ts.net",
+                "ips":["100.64.0.1"],
+                "home_derp_id":1,
+                "home_derp_code":"nyc",
+                "home_derp_name":"New York",
+                "via_dialer_proxy":true
+            },
+            "exit_node":{
+                "configured":"100.64.0.2",
+                "active_peer_name":"exit-box",
+                "active_peer_ip":"100.64.0.2",
+                "allow_lan_access":true
+            },
+            "peers":[{
+                "name":"exit-box",
+                "dns_name":"exit-box.tail1234.ts.net",
+                "ips":["100.64.0.2"],
+                "online":true,
+                "path":"p2p",
+                "active_endpoint":"203.0.113.5:41641",
+                "rtt_ms":18,
+                "derp_region":1,
+                "advertised_routes":["10.0.0.0/24"],
+                "is_exit_node":true,
+                "is_active_exit":true
+            }],
+            "last_error":"failed with tskey-auth-leaked-123"
+        }"#;
+        let ping_body = r#"{"ok":true,"target":"100.64.0.2","resolved_ip":"100.64.0.2","path":"p2p","latency_ms":14,"error":null}"#;
+        let logout_body = r#"{"status":"logged_out"}"#;
+        let (port, server) = serve(vec![
+            http_response("200 OK", status_body),
+            http_response("404 Not Found", "secret internal body"),
+            http_response("200 OK", ping_body),
+            http_response("502 Bad Gateway", "raw controller error"),
+            http_response("200 OK", logout_body),
+            http_response("500 Internal Server Error", "disk path /private/key"),
+        ]);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: "secret".into(),
+        };
+
+        // Non-loopback endpoints are rejected without issuing any network call.
+        let remote = ControllerEndpoint {
+            host: "192.168.1.1".into(),
+            port,
+            secret: "secret".into(),
+        };
+        assert_eq!(tailscale_status(Some(&remote), "A/B").err().as_deref(), Some("kernel_unavailable"));
+        assert_eq!(tailscale_ping(Some(&remote), "A/B", "100.64.0.2").err().as_deref(), Some("kernel_unavailable"));
+        assert_eq!(tailscale_logout(Some(&remote), "A/B").err().as_deref(), Some("kernel_unavailable"));
+        // Invalid ping target rejected locally before HTTP.
+        assert_eq!(tailscale_ping(Some(&endpoint), "A/B", "  ").err().as_deref(), Some("invalid_target"));
+        assert_eq!(tailscale_ping(Some(&endpoint), "A/B", "bad\ntarget").err().as_deref(), Some("invalid_target"));
+
+        let status = tailscale_status(Some(&endpoint), "A/B").unwrap();
+        assert_eq!(status.phase, "online");
+        assert_eq!(status.self_node.hostname, "macbook");
+        assert!(status.self_node.via_dialer_proxy);
+        assert_eq!(status.peers.len(), 1);
+        assert_eq!(status.peers[0].path, "p2p");
+        assert_eq!(status.peers[0].advertised_routes, vec!["10.0.0.0/24"]);
+        assert!(status.last_error.as_deref().is_some_and(|e| !e.contains("tskey-auth-leaked-123") && e.contains("••••")));
+
+        assert_eq!(tailscale_status(Some(&endpoint), "Missing").err().as_deref(), Some("node_unavailable"));
+
+        let ping = tailscale_ping(Some(&endpoint), "A/B", "100.64.0.2").unwrap();
+        assert!(ping.ok);
+        assert_eq!(ping.path, "p2p");
+        assert_eq!(ping.latency_ms, Some(14));
+        assert_eq!(tailscale_ping(Some(&endpoint), "A/B", "100.64.0.2").err().as_deref(), Some("ping_failed"));
+
+        let logout = tailscale_logout(Some(&endpoint), "A/B").unwrap();
+        assert_eq!(logout.status, "logged_out");
+        assert_eq!(tailscale_logout(Some(&endpoint), "A/B").err().as_deref(), Some("logout_failed"));
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /proxies/A%2FB/tailscale/status "));
+        assert!(requests[0].contains("X-Billow-Action: tailscale-status"));
+        assert!(requests[2].starts_with("POST /proxies/A%2FB/tailscale/ping "));
+        assert!(requests[2].contains("X-Billow-Action: tailscale-ping"));
+        assert!(requests[2].contains(r#"{"target":"100.64.0.2"}"#));
+        assert!(requests[4].starts_with("POST /proxies/A%2FB/tailscale/logout "));
+        assert!(requests[4].contains("X-Billow-Action: tailscale-logout"));
+        assert!(requests.iter().all(|r| r.contains("Authorization: Bearer secret")));
+    }
+
+    #[test]
+    fn node_detail_redacts_tailscale_auth_key_from_raw_yaml_and_fields() {
+        let yaml = r#"
+proxies:
+  - name: Office TS
+    type: tailscale
+    hostname: my-mac
+    control-url: https://hs.example.org
+    auth-key: tskey-auth-super-secret-xyz
+    accept-routes: true
+"#;
+        let detail = resolve_node_detail("Office TS", Some(yaml), None, None).unwrap();
+        assert_eq!(detail.protocol, "tailscale");
+        assert!(detail.has_sensitive_fields);
+        let key_field = detail.fields.iter().find(|f| f.key == "auth-key").unwrap();
+        assert!(key_field.sensitive);
+        assert_eq!(key_field.value, "••••");
+        let raw = detail.raw_yaml.as_deref().unwrap();
+        assert!(!raw.contains("tskey-auth-super-secret-xyz"), "{raw}");
+        assert!(raw.contains("••••"), "{raw}");
+        assert!(raw.contains("https://hs.example.org"), "{raw}");
     }
 
     #[test]

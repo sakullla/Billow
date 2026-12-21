@@ -1788,6 +1788,34 @@ impl ServerState {
                 };
                 to_json(crate::nodes::tailscale_login(endpoint.as_ref(), node, check)?)
             }
+            "tailscale_status" => {
+                let node = req_str(&args, &["node"])?;
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !s.book.is_rust_engine_active() { return Err("kernel_unavailable".into()); }
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                to_json(crate::nodes::tailscale_status(endpoint.as_ref(), node)?)
+            }
+            "tailscale_ping" => {
+                let node = req_str(&args, &["node"])?;
+                let target = req_str(&args, &["target"])?;
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !s.book.is_rust_engine_active() { return Err("kernel_unavailable".into()); }
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                to_json(crate::nodes::tailscale_ping(endpoint.as_ref(), node, target)?)
+            }
+            "tailscale_logout" => {
+                let node = req_str(&args, &["node"])?;
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    if !s.book.is_rust_engine_active() { return Err("kernel_unavailable".into()); }
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                to_json(crate::nodes::tailscale_logout(endpoint.as_ref(), node)?)
+            }
             "dns_query" => {
                 let name = req_str(&args, &["name"])?;
                 let qtype = opt_str(&args, &["qtype", "type"]).unwrap_or("A");

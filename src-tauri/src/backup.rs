@@ -3380,4 +3380,48 @@ mod tests {
         assert!(app_diff.modified.contains(&"app_routing".to_string()));
         assert!(!app_diff.modified.contains(&"kernel_general".to_string()));
     }
+
+    #[test]
+    fn tailscale_routing_round_trips_cross_platform_and_keeps_legacy_backups_compatible() {
+        let mut local = sample_file();
+        local.platform = "desktop".into();
+        let mut remote = sample_file();
+        remote.platform = "android".into();
+        remote.profiles.settings.tailscale_routing = crate::profile::TailscaleRoutingSettings {
+            enabled: true,
+            node_name: "Office".into(),
+            scope: "custom".into(),
+            routes: vec!["10.20.0.0/16".into()],
+            magic_dns: true,
+            tailnet_domain: "tail1234.ts.net".into(),
+        };
+
+        // Cross-platform restore carries portable tailscale_routing while preserving local system_proxy.
+        local.profiles.settings.system_proxy.tailscale_bypass = "network".into();
+        let mut merged = remote.clone();
+        let local_shell = ShellState::default();
+        assert!(merge_platform(&mut merged, "desktop", &local.profiles, &local_shell));
+        assert_eq!(merged.profiles.settings.tailscale_routing, remote.profiles.settings.tailscale_routing);
+        assert_eq!(merged.profiles.settings.system_proxy.tailscale_bypass, "network");
+
+        // Legacy backup JSON without `tailscale_routing` parses cleanly to defaults.
+        let mut json_val = serde_json::to_value(&local).unwrap();
+        json_val["profiles"]["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("tailscale_routing");
+        let parsed: BackupFile = serde_json::from_value(json_val).unwrap();
+        assert!(!parsed.profiles.settings.tailscale_routing.enabled);
+        assert_eq!(parsed.profiles.settings.tailscale_routing.scope, "network");
+        assert!(parsed.profiles.settings.tailscale_routing.magic_dns);
+
+        // Diff detects tailscale_routing changes.
+        let diff = diff_backups(&local, &merged);
+        let app_diff = diff
+            .categories
+            .iter()
+            .find(|c| c.category == BackupCategory::AppSettings)
+            .unwrap();
+        assert!(app_diff.changed);
+    }
 }

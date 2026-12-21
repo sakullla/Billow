@@ -194,6 +194,21 @@ description = "Request a Tailscale node login and open its confirmed origin."
 commands.allow = ["tailscale_login"]
 
 [[permission]]
+identifier = "allow-tailscale-status"
+description = "Query live Tailscale device status and peer topology from the local Rust controller."
+commands.allow = ["tailscale_status"]
+
+[[permission]]
+identifier = "allow-tailscale-ping"
+description = "Probe reachability and path to a Tailscale peer via the local Rust controller."
+commands.allow = ["tailscale_ping"]
+
+[[permission]]
+identifier = "allow-tailscale-logout"
+description = "Disconnect a Tailscale node session and delete its persisted device identity key."
+commands.allow = ["tailscale_logout"]
+
+[[permission]]
 identifier = "allow-dns-query"
 description = "Enables the dns_query command without any pre-configured scope."
 commands.allow = ["dns_query"]

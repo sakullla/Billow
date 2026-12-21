@@ -430,18 +430,18 @@ fn load_state(app: &AppHandle) -> ShellState {
 /// `src/styles/tokens.css` and `src/styles/palettes.css` (`0%`, `54%`, `100%`).
 fn palette_tile_stops(palette: &str, dark: bool) -> [[f32; 3]; 3] {
     match (palette, dark) {
-        ("teal", false) => [[22.0, 150.0, 136.0], [13.0, 116.0, 104.0], [8.0, 82.0, 73.0]],
-        ("teal", true) => [[45.0, 212.0, 191.0], [19.0, 155.0, 142.0], [11.0, 105.0, 97.0]],
-        ("indigo", false) => [[85.0, 101.0, 201.0], [57.0, 73.0, 171.0], [38.0, 50.0, 128.0]],
-        ("indigo", true) => [[126.0, 142.0, 242.0], [82.0, 98.0, 207.0], [52.0, 65.0, 163.0]],
-        ("terracotta", false) => [[217.0, 95.0, 44.0], [184.0, 67.0, 20.0], [138.0, 46.0, 10.0]],
-        ("terracotta", true) => [[245.0, 149.0, 83.0], [207.0, 100.0, 37.0], [156.0, 67.0, 16.0]],
-        ("berry", false) => [[201.0, 59.0, 105.0], [166.0, 36.0, 79.0], [125.0, 22.0, 56.0]],
-        ("berry", true) => [[235.0, 115.0, 153.0], [194.0, 61.0, 104.0], [143.0, 32.0, 69.0]],
-        ("graphite", false) => [[61.0, 64.0, 72.0], [31.0, 33.0, 38.0], [17.0, 18.0, 22.0]],
-        ("graphite", true) => [[89.0, 93.0, 104.0], [53.0, 56.0, 64.0], [29.0, 31.0, 37.0]],
-        (_, false) => [[59.0, 126.0, 240.0], [29.0, 95.0, 214.0], [19.0, 68.0, 160.0]],
-        (_, true) => [[88.0, 166.0, 255.0], [38.0, 120.0, 224.0], [19.0, 80.0, 168.0]],
+        ("teal", false) => [[20.0, 184.0, 166.0], [15.0, 118.0, 110.0], [17.0, 94.0, 89.0]],
+        ("teal", true) => [[94.0, 234.0, 212.0], [20.0, 184.0, 166.0], [15.0, 118.0, 110.0]],
+        ("indigo", false) => [[99.0, 102.0, 241.0], [79.0, 70.0, 229.0], [55.0, 48.0, 163.0]],
+        ("indigo", true) => [[129.0, 140.0, 248.0], [99.0, 102.0, 241.0], [67.0, 56.0, 202.0]],
+        ("terracotta", false) => [[234.0, 88.0, 12.0], [194.0, 65.0, 12.0], [154.0, 52.0, 18.0]],
+        ("terracotta", true) => [[251.0, 146.0, 60.0], [234.0, 88.0, 12.0], [154.0, 52.0, 18.0]],
+        ("berry", false) => [[225.0, 29.0, 72.0], [190.0, 18.0, 60.0], [136.0, 19.0, 55.0]],
+        ("berry", true) => [[251.0, 113.0, 133.0], [225.0, 29.0, 72.0], [159.0, 18.0, 57.0]],
+        ("graphite", false) => [[71.0, 85.0, 105.0], [30.0, 41.0, 59.0], [15.0, 23.0, 42.0]],
+        ("graphite", true) => [[100.0, 116.0, 139.0], [51.0, 65.0, 85.0], [30.0, 41.0, 59.0]],
+        (_, false) => [[59.0, 130.0, 246.0], [37.0, 99.0, 235.0], [29.0, 78.0, 216.0]],
+        (_, true) => [[96.0, 165.0, 250.0], [59.0, 130.0, 246.0], [29.0, 78.0, 216.0]],
     }
 }
 
@@ -3394,14 +3394,26 @@ fn close_connections(app: AppHandle, ids: Option<Vec<String>>) -> ProfileSnapsho
     })
 }
 
+fn rust_tailscale_controller(app: &AppHandle) -> Option<nodes::ControllerEndpoint> {
+    with_session_raw(app, |session| {
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
+        if (cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel())
+            && ProfileBook::controller_of(&mut session.runtime).is_none()
+        {
+            sync_packet_session(session, false);
+        }
+        if !session.book.is_rust_engine_active() {
+            return None;
+        }
+        ProfileBook::controller_of(&mut session.runtime)
+    })
+}
+
 // Keep the full link out of the webview. Opening it requires a separate user
 // action and the origin must still match the one displayed in the guide.
 #[tauri::command(async)]
 fn tailscale_login(app: AppHandle, node: String, check: bool, open_origin: Option<String>) -> Result<nodes::TailscaleLogin, String> {
-    let endpoint = with_session_raw(&app, |session| {
-        if !session.book.is_rust_engine_active() { return None }
-        ProfileBook::controller_of(&mut session.runtime)
-    });
+    let endpoint = rust_tailscale_controller(&app);
     let mut result = nodes::tailscale_login(endpoint.as_ref(), &node, check)?;
     if let nodes::TailscaleLogin::Pending { origin, auth_url } = &mut result {
         let link = auth_url.take().ok_or("login_failed")?;
@@ -3412,6 +3424,28 @@ fn tailscale_login(app: AppHandle, node: String, check: bool, open_origin: Optio
         }
     }
     Ok(result)
+}
+
+#[tauri::command(async)]
+fn tailscale_status(app: AppHandle, node: String) -> Result<nodes::TailscaleStatus, String> {
+    let endpoint = rust_tailscale_controller(&app);
+    nodes::tailscale_status(endpoint.as_ref(), &node)
+}
+
+#[tauri::command(async)]
+fn tailscale_ping(
+    app: AppHandle,
+    node: String,
+    target: String,
+) -> Result<nodes::TailscalePingResult, String> {
+    let endpoint = rust_tailscale_controller(&app);
+    nodes::tailscale_ping(endpoint.as_ref(), &node, &target)
+}
+
+#[tauri::command(async)]
+fn tailscale_logout(app: AppHandle, node: String) -> Result<nodes::TailscaleLogoutResult, String> {
+    let endpoint = rust_tailscale_controller(&app);
+    nodes::tailscale_logout(endpoint.as_ref(), &node)
 }
 
 /// Resolves a name through the kernel's live DNS config (R31). The query runs
@@ -9433,6 +9467,9 @@ pub fn run() {
             close_connections,
             export_connections,
             tailscale_login,
+            tailscale_status,
+            tailscale_ping,
+            tailscale_logout,
             dns_query,
             dns_compare_query,
             exit_ip,
