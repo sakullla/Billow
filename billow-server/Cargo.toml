@@ -1,6 +1,6 @@
 [package]
 name = "billow-server"
-version = "0.1.85"
+version = "0.1.86"
 description = "Headless Billow Web Panel & Soft-Router Server"
 license = "GPL-3.0-only"
 edition = "2024"
