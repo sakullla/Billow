@@ -11,6 +11,7 @@ const cleanups: (() => void)[] = []
 afterEach(() => {
   cleanups.splice(0).forEach((cleanup) => cleanup())
   document.body.innerHTML = ''
+  document.documentElement.classList.remove('compact')
   localStorage.clear()
   vi.restoreAllMocks()
   vi.useRealTimers()
@@ -386,8 +387,14 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     const dupSpy = vi.spyOn(backend, 'duplicateProfile')
     const exportSpy = vi.spyOn(backend, 'exportProfileYaml')
 
-    // Duplicate profile
+    // Duplicate profile (inside folded Export & share submenu)
     await openMenu(profile.id)
+    expect(menuItem('duplicate')).toBeNull()
+    expect(menuItem('export-yaml')).toBeNull()
+    expect(menuItem('share-qr')).toBeNull()
+    expect(menuItem('export-share')).not.toBeNull()
+    menuItem('export-share')!.click()
+    await flushPromises()
     expect(menuItem('duplicate')).not.toBeNull()
     expect(menuItem('export-yaml')).not.toBeNull()
     expect(menuItem('share-qr')).not.toBeNull()
@@ -399,6 +406,8 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
 
     // Export YAML
     await openMenu(profile.id)
+    menuItem('export-share')!.click()
+    await flushPromises()
     menuItem('export-yaml')!.click()
     await settle(300)
     expect(exportSpy).toHaveBeenCalledWith(profile.id)
@@ -406,6 +415,8 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     // Local profile does NOT offer subscription QR share
     const local = store.snapshot.value.profiles.find((p) => p.kind === 'local')!
     await openMenu(local.id)
+    menuItem('export-share')!.click()
+    await flushPromises()
     expect(menuItem('share-qr')).toBeNull()
     expect(menuItem('duplicate')).not.toBeNull()
     expect(menuItem('export-yaml')).not.toBeNull()
@@ -415,6 +426,8 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
 
     // Remote subscription QR share requires explicit risk confirmation & masks token by default
     await openMenu(profile.id)
+    menuItem('export-share')!.click()
+    await flushPromises()
     menuItem('share-qr')!.click()
     await flushPromises()
 
@@ -605,5 +618,92 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     await settle(300)
 
     expect(await backend.content(profile.id)).toBe(originalContent)
+  })
+})
+
+describe('ProfilesView R9: grouped card menu, ContextMenu parity, pointer modality, and mobile sheet', () => {
+  it('groups card actions with folded export/share submenu, inline reorder row, and zero removed actions across Menu and ContextMenu', async () => {
+    const { wrapper, profile } = await mountProfiles()
+
+    // Pointer click opens Menu in pointer nav mode with 3 clear group headings
+    const trigger = document.querySelector<HTMLElement>(`[data-menu-trigger="${profile.id}"]`)!
+    trigger.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    trigger.click()
+    await flushPromises()
+
+    const menu = document.querySelector<HTMLElement>('[role="menu"]')!
+    expect(menu.getAttribute('data-nav-mode')).toBe('pointer')
+    expect(Array.from(menu.querySelectorAll('.menu-group-label')).map((el) => el.textContent?.trim())).toEqual([
+      '编辑与配置',
+      '规则与快照',
+      '管理与分享',
+    ])
+
+    // Top layer keeps core actions, inline reorder row, and folded export-share trigger
+    expect(menuItem('edit')).not.toBeNull()
+    expect(menuItem('content')).not.toBeNull()
+    expect(menuItem('override')).not.toBeNull()
+    expect(menuItem('override-library')).not.toBeNull()
+    expect(menuItem('visual-rules')).not.toBeNull()
+    expect(menuItem('snapshots')).not.toBeNull()
+    expect(menuItem('effective')).not.toBeNull()
+    expect(menuItem('copy')).not.toBeNull()
+    expect(menuItem('export-share')).not.toBeNull()
+    expect(menu.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
+    expect(menuItem('move-up')).not.toBeNull()
+    expect(menuItem('move-down')).not.toBeNull()
+    expect(menuItem('remove')).not.toBeNull()
+    expect(menuItem('export-yaml')).toBeNull()
+    expect(menuItem('duplicate')).toBeNull()
+    expect(menuItem('share-qr')).toBeNull()
+
+    // Keyboard ArrowDown switches into keyboard mode and Escape closes cleanly
+    menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(menu.getAttribute('data-nav-mode')).toBe('keyboard')
+    menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+
+    // Right-click ContextMenu shares the exact same grouped & folded structure in pointer mode
+    const card = wrapper.get(`[data-profile="${profile.id}"]`)
+    await card.trigger('contextmenu', { clientX: 120, clientY: 160 })
+    await flushPromises()
+
+    const ctx = document.querySelector<HTMLElement>('[data-testid="context-menu"]')!
+    expect(ctx).not.toBeNull()
+    expect(ctx.getAttribute('data-nav-mode')).toBe('pointer')
+    expect(Array.from(ctx.querySelectorAll('.menu-group-label')).map((el) => el.textContent?.trim())).toEqual([
+      '编辑与配置',
+      '规则与快照',
+      '管理与分享',
+    ])
+    expect(ctx.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
+    ctx.querySelector<HTMLButtonElement>('[data-menu-item="export-share"]')!.click()
+    await flushPromises()
+    expect(ctx.querySelector('[data-menu-item="export-yaml"]')).not.toBeNull()
+    expect(ctx.querySelector('[data-menu-item="duplicate"]')).not.toBeNull()
+    expect(ctx.querySelector('[data-menu-item="share-qr"]')).not.toBeNull()
+  })
+
+  it('adapts grouped profile actions and expandable export/share submenu to mobile bottom sheet', async () => {
+    document.documentElement.classList.add('compact')
+    const { profile } = await mountProfiles()
+
+    await openMenu(profile.id)
+    const sheet = document.querySelector<HTMLElement>('[role="menu"].sheet')!
+    expect(sheet).not.toBeNull()
+    expect(Array.from(sheet.querySelectorAll('.menu-group-label')).map((el) => el.textContent?.trim())).toEqual([
+      '编辑与配置',
+      '规则与快照',
+      '管理与分享',
+    ])
+    expect(sheet.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
+    expect(sheet.querySelector('[data-menu-item="export-yaml"]')).toBeNull()
+
+    sheet.querySelector<HTMLButtonElement>('[data-menu-item="export-share"]')!.click()
+    await flushPromises()
+    expect(sheet.querySelector('[data-menu-item="export-yaml"]')).not.toBeNull()
+    expect(sheet.querySelector('[data-menu-item="duplicate"]')).not.toBeNull()
+    expect(sheet.querySelector('[data-menu-item="share-qr"]')).not.toBeNull()
   })
 })

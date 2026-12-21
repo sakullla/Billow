@@ -874,6 +874,9 @@ function menuItems(profile: ProfileItem): MenuItem[] {
   const items: MenuItem[] = []
   // Card clicks are pointer-only; the menu gives keyboard and screen-reader users the same switch.
   if (!profile.current) items.push({ id: 'enable', get label() { return tr('启用此配置') }, icon: 'check' })
+
+  // Group 1: Edit & Config
+  const editGroupStart = items.length
   if (profile.kind === 'composite') {
     items.push(
       {
@@ -895,40 +898,21 @@ function menuItems(profile: ProfileItem): MenuItem[] {
     { id: 'edit', get label() { return tr('编辑信息') }, icon: 'edit' },
     { id: 'content', get label() { return tr('编辑配置文件') }, icon: 'code' },
     { id: 'override', get label() { return tr('覆写') }, icon: 'layers' },
-    { id: 'override-library', get label() { return tr('覆写库关联') }, icon: 'sliders' },
+  )
+  Object.defineProperty(items[editGroupStart]!, 'groupLabel', {
+    get: () => tr('编辑与配置'),
+    enumerable: true,
+    configurable: true,
+  })
+
+  // Group 2: Rules & Snapshots
+  items.push(
+    { id: 'override-library', get label() { return tr('覆写库关联') }, icon: 'sliders', get groupLabel() { return tr('规则与快照') } },
     { id: 'visual-rules', get label() { return tr('可视化分流规则') }, icon: 'route' },
     { id: 'snapshots', get label() { return tr('配置快照') }, icon: 'clock' },
   )
   // Quiet entry: only the profile that runs has a final config worth reading.
   if (profile.current) items.push({ id: 'effective', get label() { return tr('查看生效配置') }, icon: 'file' })
-  items.push(
-    {
-      id: 'duplicate',
-      get label() { return tr('复制配置副本') },
-      icon: 'copy',
-      disabled: Boolean(store.busy[`duplicate:${profile.id}`]),
-      divider: true,
-      testId: `duplicate-profile-${profile.id}`,
-    },
-    {
-      id: 'export-yaml',
-      get label() { return tr('导出 YAML') },
-      icon: 'download',
-      disabled: Boolean(store.busy[`exportProfile:${profile.id}`]),
-      testId: `export-yaml-${profile.id}`,
-    },
-  )
-  if (profile.kind === 'subscription') {
-    items.push(
-      { id: 'copy', get label() { return tr('复制链接') }, icon: 'copy' },
-      {
-        id: 'share-qr',
-        get label() { return tr('分享订阅二维码') },
-        icon: 'grid',
-        testId: `share-profile-qr-${profile.id}`,
-      },
-    )
-  }
   // Only profiles that hide timed-out nodes offer the way back (R6).
   if (profile.auto_hide_timeouts) {
     items.push({
@@ -939,29 +923,75 @@ function menuItems(profile: ProfileItem): MenuItem[] {
       testId: `restore-hidden-${profile.id}`,
     })
   }
+
+  // Group 3: Manage & Share (secondary export/duplicate/QR actions fold into an inline submenu)
+  const manageGroupStart = items.length
+  if (profile.kind === 'subscription') {
+    items.push({ id: 'copy', get label() { return tr('复制链接') }, icon: 'copy' })
+  }
+  const exportShareChildren: MenuItem[] = [
+    {
+      id: 'export-yaml',
+      get label() { return tr('导出 YAML') },
+      icon: 'download',
+      disabled: Boolean(store.busy[`exportProfile:${profile.id}`]),
+      testId: `export-yaml-${profile.id}`,
+    },
+    {
+      id: 'duplicate',
+      get label() { return tr('复制配置副本') },
+      icon: 'copy',
+      disabled: Boolean(store.busy[`duplicate:${profile.id}`]),
+      testId: `duplicate-profile-${profile.id}`,
+    },
+  ]
+  if (profile.kind === 'subscription') {
+    exportShareChildren.push({
+      id: 'share-qr',
+      get label() { return tr('分享订阅二维码') },
+      icon: 'grid',
+      testId: `share-profile-qr-${profile.id}`,
+    })
+  }
+  items.push({
+    id: 'export-share',
+    get label() { return tr('导出与分享') },
+    icon: 'upload',
+    testId: `export-share-${profile.id}`,
+    children: exportShareChildren,
+  })
   if (canReorderProfiles.value) {
     const index = snap.value.profiles.findIndex((item) => item.id === profile.id)
     if (index >= 0) {
-      items.push(
-        {
-          id: 'move-up',
-          get label() { return tr('上移') },
-          icon: 'up',
-          disabled: index <= 0 || Boolean(store.busy['reorder:profiles']),
-          divider: true,
-          testId: `move-profile-up-${profile.id}`,
-        },
-        {
-          id: 'move-down',
-          get label() { return tr('下移') },
-          icon: 'down',
-          disabled: index >= snap.value.profiles.length - 1 || Boolean(store.busy['reorder:profiles']),
-          testId: `move-profile-down-${profile.id}`,
-        },
-      )
+      items.push({
+        id: 'reorder',
+        get label() { return tr('调整顺序') },
+        inlineItems: [
+          {
+            id: 'move-up',
+            get label() { return tr('上移') },
+            icon: 'up',
+            disabled: index <= 0 || Boolean(store.busy['reorder:profiles']),
+            testId: `move-profile-up-${profile.id}`,
+          },
+          {
+            id: 'move-down',
+            get label() { return tr('下移') },
+            icon: 'down',
+            disabled: index >= snap.value.profiles.length - 1 || Boolean(store.busy['reorder:profiles']),
+            testId: `move-profile-down-${profile.id}`,
+          },
+        ],
+      })
     }
   }
-  items.push({ id: 'remove', get label() { return tr('删除') }, icon: 'trash', danger: true })
+  Object.defineProperty(items[manageGroupStart]!, 'groupLabel', {
+    get: () => tr('管理与分享'),
+    enumerable: true,
+    configurable: true,
+  })
+
+  items.push({ id: 'remove', get label() { return tr('删除') }, icon: 'trash', danger: true, divider: true })
   return items
 }
 

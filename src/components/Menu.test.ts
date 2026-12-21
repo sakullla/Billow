@@ -398,8 +398,122 @@ describe('Menu', () => {
     expect(css).toContain('.menu-warn-dot')
     expect(css).toContain('.menu-check')
     expect(css).toContain('.menu-item.has-divider')
+    expect(css).toContain('.menu-group-label')
+    expect(css).toContain('.menu-submenu')
+    expect(css).toContain('.menu-inline-row')
     expect(css).toMatch(/\.menu\s*\{[^}]*max-width:\s*var\(--menu-max-w,\s*min\(260px,\s*calc\(100vw - 16px\)\)\)/)
     expect(css).toMatch(/\.menu\s*\{[^}]*--menu-shift-x/)
+    expect(css).toMatch(/\.menu\s*\{[^}]*gap:\s*2px/)
+    expect(css).toMatch(/\.menu button\s*\{[^}]*flex:\s*0 0 auto;[^}]*min-height:\s*36px/)
+    expect(css).toMatch(/\.menu-item\s*\{[^}]*flex:\s*0 0 auto/)
+    expect(css).toMatch(/\.menu\[data-nav-mode='pointer'\]\s+\.menu-item:focus-visible\s*\{[^}]*outline:\s*none/)
+    expect(css).toMatch(/\.menu\[data-nav-mode='keyboard'\]\s+\.menu-item:focus-visible\s*\{[^}]*box-shadow:\s*inset/)
+  })
+
+  it('distinguishes pointer open from keyboard navigation without breaking focus readiness or return', async () => {
+    // Pointer open: mousedown before opening sets pointer nav mode
+    document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    const { wrapper, trigger } = mountMenu()
+    await settle()
+
+    const menuEl = document.body.querySelector<HTMLElement>('[role="menu"]')!
+    expect(menuEl.getAttribute('data-nav-mode')).toBe('pointer')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+
+    // ArrowDown transitions into keyboard navigation mode
+    press(document.activeElement!, 'ArrowDown')
+    await settle()
+    expect(menuEl.getAttribute('data-nav-mode')).toBe('keyboard')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('copy')
+
+    // Moving pointer inside the menu transitions back to pointer mode
+    menuEl.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+    await settle()
+    expect(menuEl.getAttribute('data-nav-mode')).toBe('pointer')
+
+    press(document.activeElement!, 'Escape')
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    expect(document.activeElement).toBe(trigger)
+    wrapper.unmount()
+
+    // Keyboard open: keydown Enter before opening starts directly in keyboard nav mode
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    const kb = mountMenu()
+    await settle()
+    const kbMenuEl = document.body.querySelector<HTMLElement>('[role="menu"]')!
+    expect(kbMenuEl.getAttribute('data-nav-mode')).toBe('keyboard')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('edit')
+    kb.wrapper.unmount()
+  })
+
+  it('supports semantic group labels, expandable inline submenus, and compact inline rows with full keyboard navigation', async () => {
+    const groupedItems: MenuItem[] = [
+      { id: 'edit', label: '编辑信息', icon: 'edit', groupLabel: '编辑与配置' },
+      {
+        id: 'export-share',
+        label: '导出与分享',
+        icon: 'upload',
+        groupLabel: '管理与分享',
+        children: [
+          { id: 'export-yaml', label: '导出 YAML', icon: 'download' },
+          { id: 'duplicate', label: '复制配置副本', icon: 'copy' },
+        ],
+      },
+      {
+        id: 'reorder',
+        label: '调整顺序',
+        inlineItems: [
+          { id: 'move-up', label: '上移', icon: 'up', disabled: true },
+          { id: 'move-down', label: '下移', icon: 'down' },
+        ],
+      },
+      { id: 'remove', label: '删除', icon: 'trash', danger: true, divider: true },
+    ]
+
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    const wrapper = mount(Menu, { attachTo: document.body, props: { items: groupedItems, label: '配置操作' } })
+    await settle()
+
+    const menuEl = document.body.querySelector<HTMLElement>('[role="menu"]')!
+    const labels = Array.from(menuEl.querySelectorAll('.menu-group-label')).map((el) => el.textContent?.trim())
+    expect(labels).toEqual(['编辑与配置', '管理与分享'])
+
+    // Submenu starts collapsed
+    const parentBtn = menuEl.querySelector<HTMLButtonElement>('[data-menu-item="export-share"]')!
+    expect(parentBtn.getAttribute('aria-haspopup')).toBe('menu')
+    expect(parentBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(menuEl.querySelector('[data-menu-item="export-yaml"]')).toBeNull()
+
+    // Inline row renders both menuitem buttons cleanly
+    expect(menuEl.querySelector('[data-menu-group="reorder"]')).not.toBeNull()
+    expect(menuEl.querySelector('[data-menu-item="move-up"]')?.getAttribute('aria-disabled')).toBe('true')
+    expect(menuEl.querySelector('[data-menu-item="move-down"]')).not.toBeNull()
+
+    // Navigate to export-share and expand with ArrowRight
+    press(document.activeElement!, 'ArrowDown')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('export-share')
+    press(document.activeElement!, 'ArrowRight')
+    await settle()
+    expect(parentBtn.getAttribute('aria-expanded')).toBe('true')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('export-yaml')
+
+    // ArrowDown moves within submenu, ArrowLeft collapses and returns focus to parent
+    press(document.activeElement!, 'ArrowDown')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('duplicate')
+    press(document.activeElement!, 'ArrowLeft')
+    await settle()
+    expect(parentBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement?.getAttribute('data-menu-item')).toBe('export-share')
+
+    // Clicking parent toggles expansion and clicking child selects & closes
+    parentBtn.click()
+    await settle()
+    const yamlBtn = menuEl.querySelector<HTMLButtonElement>('[data-menu-item="export-yaml"]')!
+    expect(yamlBtn).not.toBeNull()
+    yamlBtn.click()
+    expect(wrapper.emitted('select')?.[0]?.[0]).toMatchObject({ id: 'export-yaml' })
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
   })
 })
 
@@ -436,6 +550,54 @@ describe('ContextMenu', () => {
     expect(wrapper.emitted('close')).toHaveLength(1)
     expect(document.activeElement).toBe(trigger)
     wrapper.unmount()
+  })
+
+  it('opens in pointer nav mode on right-click, switches to keyboard mode on ArrowDown, and supports grouped submenus with edge clamping', async () => {
+    const rect = (left: number, width: number, top: number, height: number) =>
+      ({ top, bottom: top + height, height, left, right: left + width, width, x: left, y: top, toJSON() {} }) as DOMRect
+    const originalRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.getAttribute('data-testid') === 'context-menu' ? rect(900, 220, 720, 240) : originalRect.call(this)
+    }
+
+    document.body.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))
+    const ctxItems: MenuItem[] = [
+      { id: 'edit', label: '编辑信息', icon: 'edit', groupLabel: '编辑与配置' },
+      {
+        id: 'export-share',
+        label: '导出与分享',
+        icon: 'upload',
+        children: [{ id: 'export-yaml', label: '导出 YAML', icon: 'download' }],
+      },
+      { id: 'remove', label: '删除', icon: 'trash', danger: true, divider: true },
+    ]
+    const wrapper = mount(ContextMenu, {
+      attachTo: document.body,
+      props: { x: 960, y: 740, items: ctxItems },
+    })
+    try {
+      await settle()
+      const menu = document.body.querySelector<HTMLElement>('[data-testid="context-menu"]')!
+      expect(menu.getAttribute('data-nav-mode')).toBe('pointer')
+      // Clamped inside the 1024x768 viewport
+      expect(parseInt(menu.style.left, 10)).toBeLessThanOrEqual(1024 - 220 - 10)
+      expect(parseInt(menu.style.top, 10)).toBeLessThan(740)
+      expect(menu.style.getPropertyValue('--menu-max-h')).toMatch(/^\d+px$/)
+
+      press(document.activeElement!, 'ArrowDown')
+      await settle()
+      expect(menu.getAttribute('data-nav-mode')).toBe('keyboard')
+      expect(document.activeElement?.getAttribute('data-menu-item')).toBe('export-share')
+
+      press(document.activeElement!, 'ArrowRight')
+      await settle()
+      expect(document.activeElement?.getAttribute('data-menu-item')).toBe('export-yaml')
+      menu.querySelector<HTMLButtonElement>('[data-menu-item="export-yaml"]')!.click()
+      expect(wrapper.emitted('select')?.[0]?.[0]).toMatchObject({ id: 'export-yaml' })
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = originalRect
+      wrapper.unmount()
+    }
   })
 
   it('reactively updates default aria-label on hot locale switch for both Menu and ContextMenu', async () => {

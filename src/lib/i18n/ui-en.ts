@@ -3110,6 +3110,12 @@ export const UI_EN: Record<string, string> = {
   '工具与诊断': 'Tools & Diagnostics',
   '连接 · 诊断 · 统计': 'Connections · Diagnostics · Stats',
   '与明暗模式自由组合，适配当前系统原生界面': 'Combine freely with light or dark mode while adapting to your OS',
+  // R9 Card & Context Menu grouping
+  '编辑与配置': 'Edit & Config',
+  '规则与快照': 'Rules & Snapshots',
+  '管理与分享': 'Manage & Share',
+  '导出与分享': 'Export & share',
+  '调整顺序': 'Reorder',
 }
 
 const featureMessages = import.meta.glob<Record<string, string>>('./*-messages.ts', {
