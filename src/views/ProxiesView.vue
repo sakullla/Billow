@@ -1642,9 +1642,10 @@ onBeforeUnmount(() => {
           <Icon name="x" :size="14" />
           {{ compact ? tr('取消') : tr('取消测速') }}
         </button>
-        <!-- Without groups there is nothing to test; the empty state below owns the next step. -->
+        <!-- Without groups there is nothing to test; the empty state below owns the next step.
+             Disconnected, the connect bar's 「立即连接」 is the only primary action. -->
         <button
-          v-else-if="snap.node_catalog.length"
+          v-else-if="snap.node_catalog.length && kernelRunning"
           type="button"
           class="btn primary sm"
           :disabled="!kernelRunning"
@@ -2468,8 +2469,9 @@ onBeforeUnmount(() => {
               <span class="spinner xs" aria-hidden="true" />
               <span>{{ tr('切换中') }}</span>
             </span>
+            <!-- Phones show the star only for favourites; the node sheet toggles it. -->
             <button
-              v-else
+              v-else-if="!compact || store.isFavoriteNode(group.name, node.name)"
               type="button"
               class="icon-btn xs node-fav"
               :class="{ active: store.isFavoriteNode(group.name, node.name) }"
@@ -2503,8 +2505,9 @@ onBeforeUnmount(() => {
             >
               <Icon name="more" :size="14" />
             </button>
+            <!-- Phone rows keep one resident action (node-more): an untested node offers 测速 via long-press or the sheet. -->
             <button
-              v-if="!isNodeSwitching(group.name, node.name)"
+              v-if="!isNodeSwitching(group.name, node.name) && (!compact || nodeDelay(node) || store.pendingTests.value.has(node.name))"
               type="button"
               class="delay"
               :class="[nodeTone(node), { busy: store.pendingTests.value.has(node.name), untested: !nodeDelay(node) }]"
@@ -3422,6 +3425,22 @@ onBeforeUnmount(() => {
 }
 .page.proxies .node .delay.untested:disabled {
   opacity: 0.4;
+}
+/* Desktop pointers: an untested zap stays out of the way until the card is hovered or focused
+   (Tab still reaches it); measured values and in-flight tests always show. */
+@media (hover: hover) {
+  .page.proxies .node .delay.untested:not(.busy) {
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+  .page.proxies .node:hover .delay.untested:not(.busy),
+  .page.proxies .node:focus-within .delay.untested:not(.busy) {
+    opacity: 1;
+  }
+  .page.proxies .node:hover .delay.untested:not(.busy):disabled,
+  .page.proxies .node:focus-within .delay.untested:not(.busy):disabled {
+    opacity: 0.4;
+  }
 }
 
 .page.proxies .group-pin,

@@ -2795,6 +2795,15 @@ export function createStore(backend: Backend) {
     return next
   }
 
+  /**
+   * Whether the shell already shows the connection state (desktop sidebar status card, phone Home
+   * connect card). The App layer provides it; without it the success toast keeps announcing.
+   */
+  let connectStatusVisible: () => boolean = () => false
+  function setConnectStatusVisible(visible: () => boolean) {
+    connectStatusVisible = visible
+  }
+
   /** Explicit connect used by the command palette; no implicit add-profile dialog. */
   function connect() {
     if (connecting.value || connected.value) return Promise.resolve(undefined)
@@ -2844,7 +2853,7 @@ export function createStore(backend: Backend) {
       } finally {
         connectStage.value = ''
       }
-    }, tr('已连接'), {
+    }, connectStatusVisible() ? undefined : tr('已连接'), {
       action: { kind: 'connect' },
       done: (next) => isIos.value ? connected.value : next.connected,
     })
@@ -3148,6 +3157,7 @@ export function createStore(backend: Backend) {
     diffRemoteBackup,
     restoreRemoteBackup,
     connect,
+    setConnectStatusVisible,
     disconnect,
     retryLastAction,
     /** Cycle system → light → dark so the palette command never needs a submenu. */

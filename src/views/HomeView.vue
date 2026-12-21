@@ -1318,7 +1318,7 @@ onBeforeUnmount(() => {
                   <Icon name="pin" :size="12" />
                 </button>
                 <span
-                  v-if="!compact || groupDelay(group).tone !== 'none'"
+                  v-if="(!compact && snap.connected) || groupDelay(group).tone !== 'none'"
                   class="delay home-group-delay mono"
                   :class="groupDelay(group).tone"
                   data-testid="home-group-delay"

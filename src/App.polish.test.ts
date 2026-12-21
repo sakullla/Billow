@@ -54,8 +54,9 @@ describe('UI/UX polish', () => {
     expect(card().find('[data-testid="home-group-type"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] [data-testid="home-group-type"]').text()).toBe('自动')
     expect(wrapper.find('[data-testid="groups-card"]').text()).not.toContain('手选')
-    // Disconnected: the slot reads "—", never 0 ms or 超时.
-    expect(card().find('[data-testid="home-group-delay"]').text()).toBe('—')
+    // Disconnected: no column of "—" placeholders (and never 0 ms or 超时); the slot returns once connected.
+    expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="groups-card"] [data-testid="home-group-delay"]')).toHaveLength(0)
 
     await connect(wrapper)
     const store = storeOf(wrapper)
@@ -1820,6 +1821,70 @@ describe('UI/UX polish', () => {
       const pureCard = wrapper.find(`[data-group-card="${pureGroupName}"]`)
       expect(pureCard.find('.group-count').exists()).toBe(false)
       expect(pureCard.find('.group-health').text()).toBe('可用 1/2')
+    })
+  })
+
+  describe('home-proxies polish: one emphasised connect and no redundant toasts', () => {
+    const successToasts = (wrapper: Wrapper) => storeOf(wrapper).toasts.value.filter((item) => item.tone === 'success' && item.text === '已连接')
+
+    it('keeps the Home connect button the only primary while the sidebar power stays quiet but usable', async () => {
+      const { wrapper } = await mountApp()
+      const home = wrapper.find('.page.home')
+      expect(home.findAll('.btn.primary')).toHaveLength(0)
+      expect(home.find('[data-testid="power"]').exists()).toBe(true)
+      expect(home.findAll('[data-testid="home-group-delay"]')).toHaveLength(0)
+
+      const side = () => wrapper.get('[data-testid="side-power"]')
+      expect(side().classes()).toContain('quiet')
+      await side().trigger('click')
+      await settle(1500)
+      expect(storeOf(wrapper).snapshot.value.connected).toBe(true)
+      expect(side().classes()).toContain('quiet')
+
+      await openPage(wrapper, 'proxies')
+      expect(side().classes()).not.toContain('quiet')
+      const css = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+      expect(css).toMatch(/\.side-status\.on \.side-power\.quiet\s*\{[^}]*box-shadow:\s*none/)
+    })
+
+    it('skips the 已连接 toast when the status is already visible on desktop', async () => {
+      const { wrapper } = await mountApp()
+      await openPage(wrapper, 'proxies')
+      await wrapper.get('[data-testid="proxies-connect"]').trigger('click')
+      await settle(1500)
+      expect(storeOf(wrapper).snapshot.value.connected).toBe(true)
+      expect(successToasts(wrapper)).toHaveLength(0)
+    })
+
+    it('skips the toast on phone Home but keeps it on other phone pages', async () => {
+      const first = await mountApp({ platform: 'android' }, 360)
+      await connect(first.wrapper)
+      expect(storeOf(first.wrapper).snapshot.value.connected).toBe(true)
+      expect(successToasts(first.wrapper)).toHaveLength(0)
+      first.wrapper.unmount()
+      mounted.splice(mounted.indexOf(first.wrapper), 1)
+      localStorage.clear()
+
+      const { wrapper } = await mountApp({ platform: 'android' }, 360)
+      await wrapper.get('.tabbar [data-page="proxies"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="proxies-connect"]').trigger('click')
+      await settle(1500)
+      expect(storeOf(wrapper).snapshot.value.connected).toBe(true)
+      expect(successToasts(wrapper)).toHaveLength(1)
+    })
+
+    it('still reports connect failures with a toast, the Home banner and retry', async () => {
+      const { wrapper, backend } = await mountApp()
+      vi.spyOn(backend, 'connect').mockRejectedValueOnce(new Error('内核没有启动'))
+      await connect(wrapper)
+      const store = storeOf(wrapper)
+      expect(store.toasts.value.some((item) => item.tone === 'error' && item.text.includes('内核没有启动'))).toBe(true)
+      expect(wrapper.find('[data-testid="home-failure"]').text()).toContain('重试')
+      await wrapper.get('[data-testid="retry"]').trigger('click')
+      await settle(1500)
+      expect(store.snapshot.value.connected).toBe(true)
+      expect(successToasts(wrapper)).toHaveLength(0)
     })
   })
 })

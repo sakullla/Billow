@@ -637,6 +637,13 @@ pre,
   border-color: var(--danger-bg);
   color: var(--on-poor);
 }
+/* On Home the connect card owns the emphasis; the sidebar power stays usable but quiet. */
+.side-status.on .side-power.quiet {
+  background: var(--accent-soft);
+  border-color: var(--border);
+  color: var(--accent-ink);
+  box-shadow: none;
+}
 .side-power:disabled {
   opacity: 0.65;
 }

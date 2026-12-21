@@ -119,6 +119,17 @@ describe('ProxiesView native layout', () => {
     expect(delay().text()).toBe('48 ms')
   })
 
+  it('reveals an untested desktop zap only on card hover or focus, keeping measured values visible', () => {
+    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node .delay.untested'))
+    const block = hover.slice(0, hover.indexOf('\n}\n'))
+    expect(block).toMatch(/\.page\.proxies \.node \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*0;/)
+    expect(block).toMatch(/\.page\.proxies \.node:hover \.delay\.untested:not\(\.busy\),\s*\.page\.proxies \.node:focus-within \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*1;/)
+    // Only untested slots fade; measured tones (good/fair/poor/fail) are never hidden, and the button is never removed from the tab order.
+    expect(block).not.toMatch(/\.delay(?!\.untested)[^{]*\{[^}]*opacity:\s*0;/)
+    expect(block).not.toMatch(/visibility|display:\s*none|tabindex/)
+  })
+
   it('tints node latency capsules by tone and keeps untested nodes as a one-tap test', async () => {
     const { wrapper, store } = await mountProxies()
     const card = wrapper.get('[data-group-card="节点选择"]')

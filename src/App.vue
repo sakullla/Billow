@@ -153,6 +153,8 @@ const height = ref(typeof window !== 'undefined' ? window.innerHeight : 768)
 const compact = computed(() =>
   width.value < 760 || ((store.isAndroid.value || store.isIos.value) && height.value < 760),
 )
+// The sidebar status card (desktop) or Home's connect card (phone) already shows a successful connect.
+store.setConnectStatusVisible(() => !compact.value || store.page.value === 'home')
 const SIDEBAR_STORAGE_KEY = 'billow.sidebarCollapsed'
 function readSidebarCollapsed(): boolean {
   try {
@@ -1211,6 +1213,7 @@ defineExpose({ store })
             v-if="store.hasProfiles.value"
             type="button"
             class="side-power"
+            :class="{ quiet: store.page.value === 'home' }"
             :disabled="store.connecting.value"
             :aria-label="snap.connected ? tr('断开') : tr('连接')"
             :title="sidebarCollapsed ? tr('{0}（点击{1}）', { 0: sideStatusWord, 1: snap.connected ? tr('断开') : tr('连接') }) : (snap.connected ? tr('断开') : tr('连接'))"

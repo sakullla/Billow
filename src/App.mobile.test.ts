@@ -170,20 +170,43 @@ describe('phone layout', () => {
     expect(baseCss).not.toMatch(/\.compact \.node-picker-list\s*\{[^}]*max-height/)
   })
 
-  it('keeps a quiet, tappable latency slot on untested proxy rows', async () => {
+  it('keeps one resident action on phone proxy rows and tests untested nodes from the sheet', async () => {
     const { wrapper, backend } = await mountPhone({ platform: 'android' })
     await connect(wrapper)
     const testNode = vi.spyOn(backend, 'testNode')
     storeOf(wrapper).go('proxies')
     await settle(100)
-    const slot = wrapper.find('[data-group-card="节点选择"] [data-node="日本 02"] .delay')
-    expect(slot.classes()).toContain('untested')
-    // The zap glyph is kept for desktop hover; phones hide it and draw a dash in its place.
-    expect(slot.find('.delay-zap').exists()).toBe(true)
-    expect(slot.text()).toBe('')
+    const row = () => wrapper.find('[data-group-card="节点选择"] [data-node="日本 02"]')
+    // Untested: no resident zap and no idle star — node-more is the only action icon.
+    expect(row().find('.delay').exists()).toBe(false)
+    expect(row().find('.delay-zap').exists()).toBe(false)
+    expect(row().find('.node-fav').exists()).toBe(false)
+    expect(row().findAll('button.icon-btn').map((button) => button.classes()).filter((classes) => !classes.includes('node-insecure'))).toEqual([
+      expect.arrayContaining(['node-more']),
+    ])
+
+    // 测速 stays reachable from the node sheet.
+    await row().get('[data-testid="node-actions-日本 02"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-test"]')!.click()
+    await settle(1500)
+    expect(testNode).toHaveBeenCalledWith('日本 02')
+
+    // A measured value is shown and tapping it re-tests.
+    const slot = row().get('.delay')
+    expect(slot.classes()).not.toContain('untested')
+    expect(slot.text()).toMatch(/^(\d+ ms|超时)$/)
+    testNode.mockClear()
     await slot.trigger('click')
     await settle(50)
     expect(testNode).toHaveBeenCalledWith('日本 02')
+
+    // The star appears only once the node is a favourite.
+    await row().get('[data-testid="node-actions-日本 02"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-testid="mobile-sheet-favorite"]')!.click()
+    await flushPromises()
+    expect(row().find('.node-fav.active').exists()).toBe(true)
   })
 
   it('displays read-only bundled kernel status on Android without an engine switcher', async () => {

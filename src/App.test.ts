@@ -3345,6 +3345,9 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
+    // Disconnected, 「立即连接」 is the page's only primary action: no disabled test-all beside it.
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
+    expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(1)
 
     // Tapping a second group pill on mobile (after expanding options) collapses the previously open group for zero clutter
     expect(wrapper.find('[data-group-card="节点选择"]').classes('open')).toBe(true)
@@ -3568,10 +3571,13 @@ describe('App', () => {
 
     // Desktop Proxies also offers inline 1-click connect when disconnected
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
+    expect(wrapper.findAll('.page.proxies .btn.primary').map((button) => button.attributes('data-testid'))).toEqual(['proxies-connect'])
     await wrapper.find('[data-testid="proxies-connect"]').trigger('click')
     await settle(1500)
     expect(store.snapshot.value.connected).toBe(true)
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(true)
   })
 
   it('supports selecting the GLOBAL node after switching outbound mode on Home and Proxies', async () => {
