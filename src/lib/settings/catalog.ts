@@ -4,12 +4,12 @@ import type { KernelEngine } from '../types'
 
 /**
  * Settings information architecture (v5): seven cohesive categories across
- * desktop horizontal navigation and mobile grouped lists, owning all eleven
+ * desktop horizontal navigation and mobile grouped lists, owning all twelve
  * panes (`SETTINGS_PANES`) and every searchable row (`SETTINGS_INDEX`). Every
  * searchable row carries a stable id that the page renders as `data-setting`,
  * so search results, error banners and the effective-config viewer can all
- * jump to the exact row. Pane ids (`stats`, `tun`, `dns`, `backup`) and legacy
- * tab names (`behavior`) stay accepted and resolve to their owning category.
+ * jump to the exact row. Pane ids (`stats`, `tun`, `dns`, `tailscale`, `backup`)
+ * and legacy tab names (`behavior`) stay accepted and resolve to their owning category.
  */
 
 export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
@@ -73,6 +73,7 @@ export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6') },
   { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅') },
   { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探') },
+  { id: 'tailscale', label: () => 'Tailscale', description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') },
   { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护') },
   { id: 'backup', label: () => tr('备份与同步'), description: () => tr('本地备份与 WebDAV 云端同步') },
   { id: 'about', label: () => tr('关于'), description: () => tr('版本、应用更新与数据目录') },
@@ -109,9 +110,9 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: 'network',
     label: () => tr('网络与 DNS'),
-    description: () => tr('代理端口、局域网、DNS 与域名嗅探'),
+    description: () => tr('代理端口、局域网、DNS、嗅探与 Tailscale'),
     icon: 'network',
-    panes: ['network', 'dns'],
+    panes: ['network', 'dns', 'tailscale'],
     layout: 'tabs',
     group: 'connection',
   },
@@ -303,8 +304,36 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: KILL_SWITCH_KEYWORDS,
     when: (ctx) => !desktopTakeover(ctx),
   },
+  // Tailscale 专属工作区
+  {
+    id: 'tailscale',
+    tab: 'tailscale',
+    title: () => 'Tailscale',
+    description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存'),
+    keywords: 'tailnet magicdns ts.net 100.64.0.0/10 vpn 共存 组网 旁路 软路由 headscale',
+  },
+  {
+    id: 'tailscale-routing',
+    tab: 'tailscale',
+    title: () => tr('Tailnet 托管分流与 MagicDNS'),
+    description: () => tr('一键托管 Tailnet 网段分流、子网路由与 MagicDNS 解析'),
+    keywords: 'tailscale tailnet routing magicdns ts.net subnet nameserver-policy 托管 分流 子网 路由',
+  },
+  {
+    id: 'tailscale-peers',
+    tab: 'tailscale',
+    title: () => tr('Tailscale 设备与 Peer 拓扑'),
+    description: () => tr('查看本机 Tailnet 状态、Peer 路径、连通验证与退出重置'),
+    keywords: 'tailscale peer topology ping derp p2p lan exit-node logout 拓扑 探活 连通 出口 退出',
+  },
+  {
+    id: 'tailscale-coexistence',
+    tab: 'tailscale',
+    title: () => tr('Tailscale 官方客户端共存'),
+    description: () => tr('为本机或软路由配置绕过 Billow 的 Tailscale 地址范围'),
+    keywords: 'tailscale coexistence official app 共存 官方客户端 旁路',
+  },
   // 端口与局域网
-  { id: 'tailscale', tab: 'network', title: () => 'Tailscale', keywords: 'tailnet magicdns ts.net 100.64.0.0/10 vpn 共存 组网 旁路 软路由' },
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
   { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网' },

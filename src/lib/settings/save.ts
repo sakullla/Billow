@@ -69,6 +69,14 @@ export function classifySettingsEffect(
     return 'next-connect'
   }
 
+  // Editing Tailscale routing fields while managed routing stays off only saves preferences for later.
+  const onlyTailscaleRouting = keys.every((key) => key === 'tailscale_routing')
+  const tsRoutingWasOn = Boolean(state.settings.tailscale_routing?.enabled)
+  const tsRoutingNowOn = Boolean(patch.tailscale_routing?.enabled ?? tsRoutingWasOn)
+  if (onlyTailscaleRouting && !tsRoutingWasOn && !tsRoutingNowOn) {
+    return 'next-connect'
+  }
+
   return state.kernel_running || state.connected ? 'hot-reload' : 'next-connect'
 }
 

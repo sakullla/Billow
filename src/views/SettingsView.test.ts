@@ -1815,4 +1815,51 @@ describe('SettingsView & panes (T7)', () => {
       store.stop()
     }
   })
+
+  it('registers Tailscale as the third Network & DNS sub-tab with live status pill, lightweight NetworkPane jump and search deep-linking (R1)', async () => {
+    const backend = createDemoBackend({ os: 'macos' })
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      props: { compact: false },
+      global: { provide: { [STORE]: store } },
+    })
+    try {
+      store.start()
+      await flushPromises()
+
+      // Network & DNS shows 3 sub-tabs: Ports & LAN, DNS & Sniffing, Tailscale.
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      const subtabs = wrapper.findAll('[data-testid="settings-subtabs"] [role="tab"]')
+      expect(subtabs.map((el) => el.attributes('data-subtab'))).toEqual(['network', 'dns', 'tailscale'])
+
+      // Lightweight entry in NetworkPane jumps straight to the Tailscale sub-tab.
+      await wrapper.get('[data-testid="open-tailscale-pane"]').trigger('click')
+      await flushPromises()
+      expect(store.settingsTab.value).toBe('tailscale')
+      expect(wrapper.get('[data-testid="subtab-tailscale"]').attributes('aria-selected')).toBe('true')
+      expect(wrapper.find('[data-testid="tailscale-workspace"]').exists()).toBe(true)
+
+      // Applying coexistence bypass updates the sub-tab live status pill to 共存中.
+      await store.saveSettings({
+        system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: 'network' },
+      })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="pane-status-tailscale"]').text()).toBe('共存中')
+
+      // Searching for official coexistence jumps to Tailscale sub-tab and switches directly to coexistence mode.
+      await wrapper.get('[data-testid="open-general"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="settings-search"]').setValue('官方客户端共存')
+      await wrapper.get('[data-result="tailscale-coexistence"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(store.settingsTab.value).toBe('tailscale')
+      expect(wrapper.find('[data-testid="tailscale-coexistence-section"]').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      store.stop()
+    }
+  })
 })

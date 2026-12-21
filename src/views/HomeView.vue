@@ -146,6 +146,108 @@ const hasSyncConflict = computed(
 const syncConflictDevice = computed(() => store.syncStatus.value.conflict?.remote_device?.trim() || '')
 
 /**
+ * Restrained Home Tailscale entry (R7): rendered only when an enabled Tailscale
+ * built-in node exists or official coexistence rules are active; zero polling.
+ */
+const tailscaleEntry = computed<{
+  badge: string
+  tone: 'accent' | 'good' | 'warn' | 'poor' | ''
+  summary: string
+} | null>(() => {
+  const s = snap.value
+  const coexistEditable = serverMode.value || (!store.isAndroid.value && !store.isIos.value && !s.packet_tunnel)
+  const bypass = coexistEditable ? (s.settings.system_proxy.tailscale_bypass || '').trim() : ''
+
+  const enabledNames: string[] = []
+  const seen = new Set<string>()
+  for (const node of s.custom_nodes.nodes) {
+    if (node.enabled && node.protocol.toLowerCase() === 'tailscale' && !seen.has(node.name)) {
+      seen.add(node.name)
+      enabledNames.push(node.name)
+    }
+  }
+  for (const group of store.nodeCatalog.value) {
+    for (const node of group.nodes) {
+      if (node.node_type.toLowerCase() === 'tailscale' && !seen.has(node.name)) {
+        seen.add(node.name)
+        enabledNames.push(node.name)
+      }
+    }
+  }
+
+  if (!enabledNames.length && !bypass) return null
+
+  const isRust = (s.running_engine ?? store.displayedKernel.value.id) === 'rust'
+  if (enabledNames.length && s.kernel_running && isRust) {
+    const cached = enabledNames
+      .map((name) => ({ name, status: store.tailscaleStatuses.value[name] }))
+      .filter((item): item is { name: string; status: NonNullable<typeof item.status> } => Boolean(item.status))
+    const online = cached.find((item) => item.status.phase === 'online')
+    if (online) {
+      const ip = online.status.self_node.ips[0] ?? ''
+      const onlinePeers = online.status.peers.filter((peer) => peer.online).length
+      const summary = [
+        online.name,
+        ip,
+        online.status.peers.length ? tr('{0}/{1} 台设备在线', { 0: onlinePeers, 1: online.status.peers.length }) : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      return { badge: tr('已在线'), tone: 'good', summary }
+    }
+    const pending = cached.find((item) => item.status.phase === 'pending_auth' || item.status.phase === 'unregistered')
+    if (pending) {
+      return {
+        badge: pending.status.phase === 'pending_auth' ? tr('待授权') : tr('未授权'),
+        tone: 'warn',
+        summary: tr('{0} · 点击完成设备授权', { 0: pending.name }),
+      }
+    }
+    const errored = cached.find((item) => item.status.phase === 'key_expired' || item.status.phase === 'error')
+    if (errored) {
+      return {
+        badge: errored.status.phase === 'key_expired' ? tr('密钥过期') : tr('状态异常'),
+        tone: 'poor',
+        summary: tr('{0} · 点击查看状态或重置身份', { 0: errored.name }),
+      }
+    }
+  }
+
+  if (enabledNames.length) {
+    if (s.tailscale_routing_state?.conflict_with_bypass || bypass) {
+      return {
+        badge: tr('规则冲突'),
+        tone: 'warn',
+        summary: tr('{0} · 与官方共存规则重叠，点击处理', { 0: enabledNames[0]! }),
+      }
+    }
+    const primary = enabledNames[0]!
+    const extra = enabledNames.length > 1 ? ` +${enabledNames.length - 1}` : ''
+    if (s.tailscale_routing_state?.status === 'active') {
+      return {
+        badge: s.kernel_running ? tr('已启用') : tr('已配置'),
+        tone: s.kernel_running ? 'accent' : '',
+        summary: tr('{0} · 托管分流与 MagicDNS 已启用', { 0: `${primary}${extra}` }),
+      }
+    }
+    return {
+      badge: s.kernel_running ? tr('内置节点') : tr('已配置'),
+      tone: s.kernel_running ? 'accent' : '',
+      summary: tr('{0} · 点击管理授权与拓扑', { 0: `${primary}${extra}` }),
+    }
+  }
+
+  return {
+    badge: tr('共存中'),
+    tone: 'good',
+    summary:
+      bypass === 'network'
+        ? tr('官方客户端共存 · 整个 Tailnet 网段')
+        : tr('官方客户端共存 · {0}', { 0: bypass }),
+  }
+})
+
+/**
  * The exit IP row is there while automatic lookup is on, or while connected so a
  * lookup is one tap away. Showing it never asks: only automatic mode or opening
  * the sheet sends a request (R3).
@@ -1373,6 +1475,29 @@ onBeforeUnmount(() => {
                 <span class="home-row-sub">{{ tr('检查流量接管与转发') }}</span>
               </span>
               <Icon name="chevron-right" :size="14" class="home-chevron" />
+            </button>
+
+            <!-- Restrained Tailscale status entry (R7): shown only when configured. -->
+            <button
+              v-if="tailscaleEntry"
+              type="button"
+              class="home-row home-row-btn"
+              data-testid="home-tailscale-row"
+              @click="store.openSettings('tailscale')"
+            >
+              <span class="list-row-icon" data-tone="accent" aria-hidden="true"><Icon name="network" :size="15" /></span>
+              <span class="home-row-main">
+                <span class="home-row-title">
+                  Tailscale
+                  <span
+                    class="tag sm"
+                    :class="tailscaleEntry.tone"
+                    data-testid="home-tailscale-badge"
+                  >{{ tailscaleEntry.badge }}</span>
+                </span>
+                <span class="home-row-sub" data-testid="home-tailscale-summary">{{ tailscaleEntry.summary }}</span>
+              </span>
+              <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>
 
             <!-- Exit IP (R3, R7): one row; the sheet holds copy, details and re-query. -->

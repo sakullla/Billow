@@ -145,7 +145,17 @@ function summary(id: CategoryId): string {
     }
     case 'network': {
       const port = tr('端口 {0}', { 0: s.mixed_port ?? s.settings.mixed_port ?? s.config_values.mixed_port ?? 7890 })
-      return s.settings.dns_override ? `${port} · DNS` : port
+      const parts = [port]
+      if (s.settings.dns_override) parts.push('DNS')
+      const hasTsNode =
+        s.custom_nodes.nodes.some((n) => n.enabled && n.protocol.toLowerCase() === 'tailscale') ||
+        s.node_catalog.some((g) => g.nodes.some((n) => n.node_type.toLowerCase() === 'tailscale'))
+      const hasTsBypass = Boolean(
+        (webSession?.isServerMode.value || (!store.isAndroid.value && !store.isIos.value && !s.packet_tunnel)) &&
+          (s.settings.system_proxy.tailscale_bypass || '').trim(),
+      )
+      if (hasTsNode || hasTsBypass) parts.push('Tailscale')
+      return parts.join(' · ')
     }
     case 'nodes':
       return s.settings.test_timeout_ms ? `${s.settings.test_timeout_ms} ms` : tr('默认')

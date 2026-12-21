@@ -49,12 +49,13 @@ function reachable(id: string, ctx: PlatformContext): boolean {
 }
 
 describe('settings catalog (7-category consolidation)', () => {
-  it('has seven cohesive categories in three groups owning all eleven panes', () => {
+  it('has seven cohesive categories in three groups owning all twelve panes', () => {
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
       'general', 'appearance', 'proxy', 'network', 'nodes', 'kernel', 'about',
     ])
-    expect(SETTINGS_PANES).toHaveLength(11)
-    expect(SETTINGS_INDEX).toHaveLength(99)
+    expect(SETTINGS_PANES).toHaveLength(12)
+    expect(SETTINGS_INDEX).toHaveLength(102)
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'network')?.panes).toEqual(['network', 'dns', 'tailscale'])
     const desktop = groupedCategories(CONTEXTS.mac!)
     expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
       ['connection', ['proxy', 'network', 'nodes']],
@@ -96,6 +97,9 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(tabOf('wifi-scene')).toBe('general')
     expect(['node-switch', 'test-url', 'test-timeout', 'unified-delay', 'subscription-ua', 'insecure-node-marks', 'node-probe'].map(tabOf)).toEqual(Array(7).fill('nodes'))
     expect(['sniffer', 'sniffer-options', 'process-mode'].map(tabOf)).toEqual(['dns', 'dns', 'dns'])
+    expect(['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence'].map(tabOf)).toEqual([
+      'tailscale', 'tailscale', 'tailscale', 'tailscale',
+    ])
     expect(['backup-file', 'webdav', 'webdav-auto-sync'].map(tabOf)).toEqual(['backup', 'backup', 'backup'])
     expect(['about', 'app-update', 'data-dir'].map(tabOf)).toEqual(['about', 'about', 'about'])
     expect(SETTINGS_INDEX.some((entry) => (entry.tab as string) === 'behavior')).toBe(false)
@@ -112,6 +116,9 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(resolveSettingsTab('general', 'theme')).toBe('appearance')
     expect(resolveSettingsTab('general', 'exit-ip')).toBe('stats')
     expect(resolveSettingsTab('network', 'wifi-scene')).toBe('general')
+    expect(resolveSettingsTab('network', 'tailscale')).toBe('tailscale')
+    expect(resolveSettingsTab('tailscale')).toBe('tailscale')
+    expect(categoryOf('tailscale').id).toBe('network')
     expect(resolveSettingsTab('backup', 'app-update')).toBe('about')
     expect(resolveSettingsTab('general', 'custom-nodes')).toBe('general')
     expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
@@ -139,5 +146,11 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(ids('fallback-filter', CONTEXTS.mac)).toEqual(['dns-fallback-filter'])
     expect(ids('fake-ip-range6', CONTEXTS.mac)).toEqual(['dns-fake-ip-range6'])
     expect(ids('proxy-server-nameserver-policy', CONTEXTS.mac)).toEqual(['dns-proxy-nameserver-policy'])
+    // R1 / R3 / R4: Tailscale workspace entries are searchable across desktop and mobile.
+    expect(ids('tailscale', CONTEXTS.mac)).toEqual(
+      expect.arrayContaining(['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence']),
+    )
+    expect(ids('MagicDNS', CONTEXTS.ios)).toEqual(expect.arrayContaining(['tailscale', 'tailscale-routing']))
+    expect(ids('官方客户端共存', CONTEXTS.android)).toContain('tailscale-coexistence')
   })
 })

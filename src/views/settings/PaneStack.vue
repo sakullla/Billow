@@ -3,6 +3,7 @@ import { computed, type Component } from 'vue'
 import { tr } from '../../lib/i18n'
 import { paneOf, type CategoryId } from '../../lib/settings/catalog'
 import { useStore } from '../../lib/store'
+import { useServerMode } from '../../lib/webSession'
 import AboutPane from './AboutPane.vue'
 import AppearancePane from './AppearancePane.vue'
 import DataPane from './DataPane.vue'
@@ -13,6 +14,7 @@ import NetworkPane from './NetworkPane.vue'
 import NodesPane from './NodesPane.vue'
 import ProxyPane from './ProxyPane.vue'
 import StatsPane from './StatsPane.vue'
+import TailscalePane from './TailscalePane.vue'
 import TunPane from './TunPane.vue'
 
 /**
@@ -32,16 +34,56 @@ const props = defineProps<{
 const emit = defineEmits<{ select: [id: CategoryId] }>()
 
 const store = useStore()
+const server = useServerMode()
 const snap = computed(() => store.snapshot.value)
 
 const currentSubPane = computed<CategoryId>(() =>
   props.activePane && props.panes.includes(props.activePane) ? props.activePane : props.panes[0]!,
 )
 
-function subTabStatus(id: CategoryId): { on: boolean; label: string } | null {
+function tailscaleTabStatus(): { on: boolean; warn?: boolean; label: string } | null {
+  const s = snap.value
+  const mobile = store.isIos.value || store.isAndroid.value
+  const editable = server.value || (!mobile && !s.packet_tunnel)
+  const bypass = editable ? (s.settings.system_proxy.tailscale_bypass || '').trim() : ''
+  const isRust = (s.running_engine ?? store.displayedKernel.value.id) === 'rust'
+
+  const names = new Set<string>()
+  for (const node of s.custom_nodes.nodes) {
+    if (node.enabled && node.protocol.toLowerCase() === 'tailscale') names.add(node.name)
+  }
+  for (const group of s.node_catalog) {
+    for (const node of group.nodes) {
+      if (node.node_type.toLowerCase() === 'tailscale') names.add(node.name)
+    }
+  }
+
+  if (s.kernel_running && isRust && names.size > 0) {
+    const live = [...names]
+      .map((name) => store.tailscaleStatuses.value[name])
+      .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    if (live.some((item) => item.phase === 'online')) return { on: true, label: tr('已在线') }
+    if (live.some((item) => item.phase === 'pending_auth' || item.phase === 'unregistered')) {
+      return { on: false, warn: true, label: tr('待授权') }
+    }
+    if (live.some((item) => item.phase === 'key_expired' || item.phase === 'error')) {
+      return { on: false, warn: true, label: tr('异常') }
+    }
+  }
+  if (s.tailscale_routing_state?.conflict_with_bypass) {
+    return { on: false, warn: true, label: tr('规则冲突') }
+  }
+  if (bypass) return { on: true, label: tr('共存中') }
+  if (s.tailscale_routing_state?.status === 'active') return { on: true, label: tr('已配置') }
+  if (names.size > 0) return { on: false, label: tr('已配置') }
+  return null
+}
+
+function subTabStatus(id: CategoryId): { on: boolean; warn?: boolean; label: string } | null {
   if (id === 'proxy') return { on: snap.value.system_proxy, label: snap.value.system_proxy ? tr('已开启') : tr('已关闭') }
   if (id === 'tun') return { on: snap.value.tun, label: snap.value.tun ? tr('已开启') : tr('已关闭') }
   if (id === 'dns' && snap.value.settings.dns_override) return { on: true, label: tr('已覆写') }
+  if (id === 'tailscale') return tailscaleTabStatus()
   return null
 }
 
@@ -74,6 +116,7 @@ const PANES: Record<CategoryId, Component> = {
   appearance: AppearancePane,
   stats: StatsPane,
   dns: DnsPane,
+  tailscale: TailscalePane,
   kernel: KernelPane,
   backup: DataPane,
   about: AboutPane,
@@ -109,7 +152,7 @@ const PANES: Record<CategoryId, Component> = {
         <span
           v-if="subTabStatus(id)"
           class="settings-subtab-state"
-          :class="{ on: subTabStatus(id)!.on }"
+          :class="{ on: subTabStatus(id)!.on, warn: subTabStatus(id)!.warn }"
           :data-testid="`pane-status-${id}`"
         >{{ subTabStatus(id)!.label }}</span>
       </button>

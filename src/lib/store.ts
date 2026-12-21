@@ -128,6 +128,7 @@ export type SettingsTab =
   | 'nodes'
   | 'behavior'
   | 'dns'
+  | 'tailscale'
   | 'kernel'
   | 'backup'
   | 'about'

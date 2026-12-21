@@ -1137,3 +1137,86 @@ describe('HomeView unified modern flagship layout across desktop and mobile (R3,
     expect(homeCss).toMatch(/\.compact \.home-node-note \.link-btn\s*\{[^}]*min-width:\s*var\(--touch-min\);[^}]*min-height:\s*var\(--touch-min\)/s)
   })
 })
+
+describe('HomeView restrained Tailscale linkage (R7)', () => {
+  it('renders nothing and never polls tailscaleStatus when Tailscale is unconfigured', async () => {
+    const { wrapper, backend } = await mountHome()
+    const statusSpy = vi.spyOn(backend, 'tailscaleStatus')
+    await settle(200)
+    expect(wrapper.find('[data-testid="home-tailscale-row"]').exists()).toBe(false)
+    expect(statusSpy).not.toHaveBeenCalled()
+  })
+
+  it('shows lightweight status entry for enabled built-in node or coexistence bypass and opens Tailscale workspace on click', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    const statusSpy = vi.spyOn(backend, 'tailscaleStatus')
+
+    // Official coexistence rule active -> shows 共存中 entry.
+    const saveCoexist = store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.12.34' },
+    })
+    await settle(600)
+    await saveCoexist
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).toBe('共存中')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toContain('100.80.12.34')
+
+    // Click navigates straight to Settings -> Tailscale sub-tab.
+    await wrapper.get('[data-testid="home-tailscale-row"]').trigger('click')
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('tailscale')
+    store.go('home')
+
+    // Clear bypass and add enabled Tailscale built-in node with cached online Rust status.
+    const clearCoexist = store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '' },
+    })
+    await settle(600)
+    await clearCoexist
+    const setRust = store.setEngine('rust')
+    await settle(600)
+    await setRust
+    const importNode = store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
+    await settle(600)
+    await importNode
+    store.snapshot.value = { ...store.snapshot.value, running_engine: 'rust', kernel_running: true }
+    store.tailscaleStatuses.value = {
+      Office: {
+        phase: 'online',
+        self_node: {
+          hostname: 'billow',
+          dns_name: 'billow.taildemo.ts.net.',
+          tailnet: 'taildemo.ts.net',
+          ips: ['100.64.0.10'],
+          home_derp_id: 20,
+          home_derp_code: 'hkg',
+          home_derp_name: 'Hong Kong',
+          key_expiry: null,
+          via_dialer_proxy: false,
+        },
+        exit_node: { configured: null, active_peer_name: null, active_peer_ip: null, allow_lan_access: false },
+        peers: [
+          {
+            name: 'office-nas',
+            dns_name: 'office-nas.taildemo.ts.net.',
+            ips: ['100.64.0.21'],
+            online: true,
+            path: 'lan',
+            active_endpoint: '192.168.1.20:41641',
+            rtt_ms: 4,
+            derp_region: 20,
+            advertised_routes: [],
+            is_exit_node: false,
+            is_active_exit: false,
+          },
+        ],
+        last_error: null,
+      },
+    }
+    await settle(100)
+    expect(wrapper.get('[data-testid="home-tailscale-badge"]').text()).toBe('已在线')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toContain('100.64.0.10')
+    expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toContain('1/1 台设备在线')
+    // Zero background polling from HomeView.
+    expect(statusSpy).not.toHaveBeenCalled()
+  })
+})
