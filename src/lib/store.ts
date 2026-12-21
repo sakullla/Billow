@@ -665,8 +665,14 @@ export function createStore(backend: Backend) {
   let pendingEntry: PageId | null = null
   let savingEntry = false
   const lastRunError = ref<string | null>(null)
-  /** Why the last settings save did not apply; Settings shows it next to the pane (R9). Cleared by the next successful save. */
+  /**
+   * Why the last settings save did not apply; Settings shows it next to the pane (R9).
+   * Only set while Settings can show it inline (`settingsSaveErrorInline`); cleared by the
+   * next successful save and when Settings closes, so saves elsewhere never leave a stale alert.
+   */
   const settingsSaveError = ref<string | null>(null)
+  /** Set by SettingsView while its inline save-error alert is on screen; such failures skip the error toast. */
+  const settingsSaveErrorInline = ref(false)
 
   const current = computed(() => snapshot.value.profiles.find((item) => item.current) ?? null)
   const hasProfiles = computed(
@@ -1760,7 +1766,7 @@ export function createStore(backend: Backend) {
   }
 
   /** Runs mutating calls one at a time so snapshots arrive in order. */
-  function run<T>(key: string | null, action: () => Promise<T>): Promise<T | undefined> {
+  function run<T>(key: string | null, action: () => Promise<T>, options?: { silentError?: boolean }): Promise<T | undefined> {
     if (key) busy[key] = true
     const task = queue.then(async () => {
       try {
@@ -1771,7 +1777,7 @@ export function createStore(backend: Backend) {
         console.error(error)
         const message = error && typeof error === 'object' && 'message' in error ? error.message : null
         lastRunError.value = typeof message === 'string' ? message : String(error)
-        toast(lastRunError.value, 'error')
+        if (!options?.silentError) toast(lastRunError.value, 'error')
         return undefined
       } finally {
         if (key) delete busy[key]
@@ -1981,6 +1987,7 @@ export function createStore(backend: Backend) {
     action: () => Promise<Snapshot>,
     success?: string,
     attempt?: HomeAttempt,
+    options?: { silentError?: boolean },
   ) {
     const before = snapshot.value
     lastRunError.value = null
@@ -1989,7 +1996,7 @@ export function createStore(backend: Backend) {
       lastActionError.value = null
       lastFailedAction.value = null
     }
-    const result = await run(key, action)
+    const result = await run(key, action, options)
     if (!result) {
       if (attempt) {
         lastActionError.value = lastRunError.value ?? tr('操作没有完成')
@@ -2001,11 +2008,14 @@ export function createStore(backend: Backend) {
     const changed = rejectedSettings || newFailure(before, result)
     const failed = attempt ? !attempt.done(result) : false
     if (changed) {
-      toast(
-        changed,
-        'error',
-        page.value !== 'logs' ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
-      )
+      // A rejected settings save already shows inline when the caller asked for a silent error.
+      if (!(rejectedSettings && options?.silentError)) {
+        toast(
+          changed,
+          'error',
+          page.value !== 'logs' ? { label: tr('查看日志'), onClick: () => go('logs') } : undefined,
+        )
+      }
     } else if (!failed && success) {
       toast(success, 'success')
     }
@@ -3825,6 +3835,9 @@ export function createStore(backend: Backend) {
      * own state; `message` replaces it, e.g. for a reset.
      */
     async saveSettings(patch: Partial<KernelSettings>, options?: { quiet?: boolean; message?: string }) {
+      // Failures surface either next to the Settings pane (when it is on screen) or as a toast, never both (R9).
+      // Read at completion time, so leaving Settings mid-save still falls back to the toast.
+      const inline = { get silentError() { return settingsSaveErrorInline.value } }
       const result = await act('settings', async () => {
         const settings = { ...snapshot.value.settings, ...patch }
         if (!('geo_urls' in patch)) return backend.saveSettings(settings)
@@ -3836,13 +3849,14 @@ export function createStore(backend: Backend) {
           throw new Error(message)
         }
       },
-        options?.message ?? (options?.quiet ? undefined : tr('内核设置已保存')))
-      settingsSaveError.value = result
-        ? result.input_error || null
+        options?.message ?? (options?.quiet ? undefined : tr('内核设置已保存')), undefined, inline)
+      settingsSaveError.value = !inline.silentError || result
+        ? null
         : lastRunError.value ?? tr('设置没有保存，请重试')
       return result
     },
     settingsSaveError,
+    settingsSaveErrorInline,
     async openUwpTool() {
       const ok = await run('uwp', async () => {
         await backend.openUwpTool()

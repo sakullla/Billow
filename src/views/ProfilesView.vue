@@ -2391,8 +2391,7 @@ const showRefreshBanner = computed(() => {
             <div class="profile-name">
               <strong :title="profile.name">{{ profile.name }}</strong>
               <span v-if="profile.current" class="tag accent profile-active-tag">{{ tr('使用中') }}</span>
-              <span v-else-if="compact" class="tag profile-touch-cue" aria-hidden="true">{{ tr('启用') }}</span>
-              <span v-else class="profile-switch-hint" aria-hidden="true">{{ tr('点击启用') }}</span>
+              <span v-else class="profile-switch-hint" data-testid="profile-switch-hint" aria-hidden="true">{{ tr('点击启用') }}</span>
             </div>
             <p class="profile-source ellipsis" data-testid="profile-source">
               {{ profileSubtitle(profile) }}

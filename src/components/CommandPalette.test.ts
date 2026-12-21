@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from '../App.vue'
 import { createDemoBackend } from '../lib/demo'
+import { applyLocale } from '../lib/i18n'
 import { getShortcut, shortcutKeyLabel } from '../lib/ui/shortcuts'
 import CommandPalette from './CommandPalette.vue'
 
@@ -243,6 +244,36 @@ describe('CommandPalette', () => {
     option('setting:tailscale')!.click()
     expect(wrapper.emitted('open-settings')).toEqual([['tailscale']])
     wrapper.unmount()
+  })
+
+  it('names routing rules and snapshots the same as the Profiles entries, in both languages (R1)', async () => {
+    const { wrapper } = mountPalette()
+    await settle()
+    const label = (key: string) => option(key)?.querySelector('.palette-label')?.textContent?.trim() ?? ''
+    expect(label('action:visual-rules')).toContain('分流规则')
+    expect(label('action:visual-rules')).not.toContain('可视化规则')
+    expect(label('action:snapshots')).toContain('快照')
+    expect(label('action:snapshots')).not.toContain('配置快照与回滚')
+    // Old wording stays searchable through the hint.
+    search('可视化')
+    await nextTick()
+    expect(option('action:visual-rules')).not.toBeNull()
+    search('回滚')
+    await nextTick()
+    expect(option('action:snapshots')).not.toBeNull()
+    wrapper.unmount()
+
+    applyLocale('en')
+    try {
+      const { wrapper: en } = mountPalette()
+      await settle()
+      expect(label('action:visual-rules')).toContain('Routing rules')
+      expect(label('action:snapshots')).toContain('Snapshots')
+      expect(label('action:snapshots')).not.toContain('Rollback')
+      en.unmount()
+    } finally {
+      applyLocale('zh-CN')
+    }
   })
 
   it('opens a settings category through its own event', async () => {

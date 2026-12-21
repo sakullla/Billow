@@ -319,6 +319,21 @@ watch(
 )
 onBeforeUnmount(() => clearTimeout(flashTimer))
 
+/**
+ * The inline save-error alert is on screen on desktop and on phone category sub-pages.
+ * While it is, settings save failures show only there (no duplicate toast); leaving
+ * Settings clears it so failures elsewhere never leave a stale alert (R9).
+ */
+const saveErrorInline = computed(() => !props.compact || (!atRoot.value && !atTools.value && !searching.value))
+watch(saveErrorInline, (visible) => {
+  store.settingsSaveErrorInline.value = visible
+  if (!visible) store.settingsSaveError.value = null
+}, { immediate: true })
+onBeforeUnmount(() => {
+  store.settingsSaveErrorInline.value = false
+  store.settingsSaveError.value = null
+})
+
 /** Phone sub-pages go back through the app history when possible (App provides it). */
 const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab.value = 'home'))
 </script>

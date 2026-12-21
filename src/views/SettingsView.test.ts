@@ -1936,6 +1936,56 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
+  it('settings save failures show inline only while Settings is open; elsewhere they toast and never leave a stale alert (R9)', async () => {
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const original = backend.saveSettings.bind(backend)
+    const errorToasts = () => store.toasts.value.filter((item) => item.tone === 'error').map((item) => item.text)
+    let wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      store.openSettings('network')
+      await flushPromises()
+
+      // Inside Settings: thrown failure -> inline alert, no duplicate error toast.
+      backend.saveSettings = async () => {
+        throw new Error('端口 7890 已被占用')
+      }
+      await store.saveSettings({ allow_lan: true }, { quiet: true })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="settings-save-error"]').text()).toContain('端口 7890 已被占用')
+      expect(errorToasts()).toEqual([])
+
+      // Inside Settings: rejected input -> inline alert, no duplicate error toast.
+      backend.saveSettings = async (settings) => ({ ...(await original(settings)), input_error: '端口无效' })
+      await store.saveSettings({ allow_lan: true })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="settings-save-error"]').text()).toContain('端口无效')
+      expect(errorToasts()).toEqual([])
+
+      // Leaving Settings clears the alert; a quiet save failing elsewhere toasts instead.
+      wrapper.unmount()
+      expect(store.settingsSaveError.value).toBeNull()
+      backend.saveSettings = async () => {
+        throw new Error('写入失败')
+      }
+      await store.saveSettings({ allow_lan: false }, { quiet: true })
+      await flushPromises()
+      expect(errorToasts()).toContain('写入失败')
+      expect(store.settingsSaveError.value).toBeNull()
+
+      // Reopening Settings does not show a stale alert for that outside failure.
+      wrapper = mount(SettingsView, { props: { compact: false }, global: { provide: { [STORE]: store } } })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="settings-save-error"]').exists()).toBe(false)
+    } finally {
+      backend.saveSettings = original
+      wrapper.unmount()
+      store.stop()
+    }
+  })
+
   it('wraps the desktop category bar instead of clipping categories at 1024px or in English (R10)', () => {
     const css = readFileSync(join(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
     expect(css).toMatch(/\.settings-nav-bar\s*\{\s*flex-wrap:\s*wrap;\s*\}/)

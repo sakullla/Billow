@@ -282,6 +282,33 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
   })
 
+  it.each([false, true])('a non-current local profile shows the same non-badge switch cue on desktop and compact (compact=%s)', async (compact) => {
+    vi.useFakeTimers()
+    if (compact) document.documentElement.classList.add('compact')
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(ProfilesView, { props: { compact }, attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    store.start()
+    await settle(200)
+    const local = store.snapshot.value.profiles.find((item) => item.kind === 'local' && !item.current)!
+    expect(local).toBeTruthy()
+    const name = wrapper.get(`[data-profile="${local.id}"] .profile-name`)
+    // Only real status tags render as badges; the switch cue is plain text with identical wording on both layouts.
+    expect(name.findAll('.tag')).toHaveLength(0)
+    expect(name.find('.profile-touch-cue').exists()).toBe(false)
+    const hint = name.get('[data-testid="profile-switch-hint"]')
+    expect(hint.classes()).not.toContain('tag')
+    expect(hint.text()).toBe('点击启用')
+    const current = store.snapshot.value.profiles.find((item) => item.current)!
+    const currentName = wrapper.get(`[data-profile="${current.id}"] .profile-name`)
+    expect(currentName.find('.profile-active-tag').text()).toBe('使用中')
+    expect(currentName.find('[data-testid="profile-switch-hint"]').exists()).toBe(false)
+  })
+
   it('groups the edit dialog into 基本信息 / 更新 / 高级 with one error style', async () => {
     const { profile } = await mountProfiles()
     await openMenu(profile.id)
@@ -362,9 +389,12 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(sharedCss).not.toContain('var(--hero-glow)')
     expect(source).toMatch(/\.card\.profile\.current::before\s*\{[^}]*top:\s*var\(--radius-card,\s*16px\);[^}]*bottom:\s*var\(--radius-card,\s*16px\);[^}]*background:\s*var\(--accent\);/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
-    // Compact cards with a status badge hide .profile-touch-cue across all locales (including zh-CN) and keep compact header chrome tight with >=44px hit targets.
-    expect(sharedCss).not.toMatch(/:root\[lang\^='en'\]\s+\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-touch-cue/)
-    expect(sharedCss).toMatch(/^\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-touch-cue\s*\{\s*display:\s*none;/m)
+    // Compact cards with a status badge hide the switch cue across all locales (including zh-CN); the badge-styled touch cue is gone, and compact header chrome stays tight with >=44px hit targets.
+    expect(sharedCss).not.toContain('.profile-touch-cue')
+    expect(sharedCss).not.toMatch(/:root\[lang\^='en'\]\s+\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-switch-hint/)
+    expect(sharedCss).toMatch(/^\.compact\s+\.profile-head:has\(\.profile-status\)\s+\.profile-switch-hint\s*\{\s*display:\s*none;/m)
+    // Touch devices show the cue as muted text (no hover-only reveal), hover devices reveal it on hover/focus.
+    expect(sharedCss).toMatch(/^\.profile-switch-hint\s*\{[^}]*display:\s*inline;[^}]*color:\s*var\(--text-3\);/m)
     expect(source).toMatch(/:global\(\.compact \.profile-head\)\s*\{[^}]*gap:\s*8px;/)
     expect(source).toMatch(/:global\(\.compact \.profile-head \.icon-btn\)\s*\{[^}]*width:\s*34px;[^}]*height:\s*34px;/)
     expect(source).toMatch(/:global\(\.compact \.profile-head \.icon-btn::after\)\s*\{[^}]*inset:\s*-5px;/)

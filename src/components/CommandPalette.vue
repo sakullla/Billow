@@ -177,9 +177,9 @@ const defaultActions = computed<PaletteAction[]>(() => [
     reason: !props.hasProfiles ? tr('先添加配置') : undefined,
   },
   { id: 'add-profile', get label() { return tr('添加配置') }, icon: 'plus' },
-  { id: 'visual-rules', get label() { return tr('可视化规则') }, icon: 'sliders', get hint() { return tr('可视化分流规则') } },
+  { id: 'visual-rules', get label() { return tr('分流规则') }, icon: 'route', get hint() { return tr('可视化分流规则') } },
   { id: 'override-library', get label() { return tr('覆写库') }, icon: 'layers', hint: 'YAML / JS' },
-  { id: 'snapshots', get label() { return tr('配置快照与回滚') }, icon: 'clock', get hint() { return tr('手动检查点') } },
+  { id: 'snapshots', get label() { return tr('快照') }, icon: 'clock', get hint() { return tr('配置快照与回滚') } },
   { id: 'custom-nodes', get label() { return tr('自建节点') }, icon: 'server', hint: 'VLESS / Trojan / SS' },
   { id: 'rule-matcher', get label() { return tr('打开规则测试') }, icon: 'locate', hint: 'Rule Matcher' },
   {
