@@ -14,6 +14,9 @@ export default {
     'The node is in the running config and joins the tailnet with its auth key. Managed routing, MagicDNS, and coexistence are available.',
   '设备已在线，可查看 Peer 拓扑并托管 Tailnet 分流。': 'This device is online. View peers or set up managed tailnet routing.',
   '接入当前配置': 'Add to current profile',
+  '待检查': 'Not checked',
+  '尚未读取到该节点的 Tailscale 状态，刷新后即可查看授权与连接情况。':
+    'This node’s Tailscale status has not been read yet. Refresh to see its sign-in and connection state.',
   '手动配置': 'Manual setup',
   '接入进度': 'Setup progress',
   '需要先新建一个 Tailscale 节点，托管分流与 MagicDNS 会指向该节点。':

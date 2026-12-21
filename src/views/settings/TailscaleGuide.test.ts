@@ -62,6 +62,11 @@ describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
     await store.importCustomNodes('name: Office\ntype: tailscale\nhostname: billow\nudp: true')
     await store.setEngine('rust')
     store.snapshot.value = { ...store.snapshot.value, running_engine: 'rust', kernel_running: true }
+    // Status cache empty right after a kernel start: unknown, never a false 未授权.
+    store.tailscaleStatuses.value = {}
+    await flushPromises()
+    expect(wrapper.get('[data-testid="open-tailscale-pane"]').text()).toContain('待检查')
+    expect(wrapper.get('[data-testid="open-tailscale-pane"]').text()).not.toContain('未授权')
     store.tailscaleStatuses.value = {
       Office: {
         phase: 'online',

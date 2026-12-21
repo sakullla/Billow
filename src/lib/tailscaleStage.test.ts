@@ -105,7 +105,10 @@ describe('tailscaleStage (ADR-1)', () => {
     expect(stage({ phase: 'idle' })).toMatchObject({ label: '已配置密钥 · 待连接', primary: { label: '连接 Tailnet' } })
     expect(stage({ phase: 'idle', node: entry({}, false) }).label).toBe('待连接')
     expect(stage({ phase: 'unregistered' })).toMatchObject({ stage: 'unauthorized', label: '未授权', primary: { label: '登录或检查授权' } })
-    expect(stage({ phase: null }).stage).toBe('unauthorized')
+    // An unread status is unknown, not unauthorized: neutral badge, refresh as the next step.
+    expect(stage({ phase: null })).toMatchObject({ stage: 'checking', label: '待检查', tone: 'neutral', primary: { id: 'refresh' } })
+    expect(stage({ phase: undefined }).stage).toBe('checking')
+    expect(stage({ phase: null, loginPending: true }).stage).toBe('pending-auth')
   })
 })
 
@@ -153,5 +156,11 @@ describe('node discovery and summary', () => {
     expect(
       tailscaleSummary({ ...input(running), engine: 'rust', statuses: { Office: { phase: 'idle' } as never } }).label,
     ).toBe('待连接')
+    // Rust kernel running with an empty status cache never claims 未授权.
+    const unread = tailscaleSummary({ ...input(running), engine: 'rust', statuses: {} })
+    expect(unread).toMatchObject({ kind: 'checking', label: '待检查', tone: 'neutral' })
+    expect(
+      tailscaleSummary({ ...input(running), engine: 'rust', statuses: { Office: { phase: 'unregistered' } as never } }),
+    ).toMatchObject({ kind: 'unauthorized', label: '未授权', tone: 'warn' })
   })
 })

@@ -27,6 +27,7 @@ export type TailscaleStageId =
   | 'authorized'
   | 'idle'
   | 'online'
+  | 'checking'
   | 'unauthorized'
 
 export type TailscalePrimaryId =
@@ -127,7 +128,11 @@ export interface TailscaleStageInput {
   controllerReady?: boolean | null
   node: TailscaleNodeEntry | null
   hasActiveProfile: boolean
-  /** Live Rust phase of the node, when known. */
+  /**
+   * Live Rust phase of the node, when known. `null`/absent means it has not
+   * been read yet (the status cache is empty after every kernel start or stop),
+   * which is reported as a neutral `checking` stage, never as 未授权.
+   */
   phase?: TailscaleStatus['phase'] | null
   /** A browser login started in this session is waiting for confirmation. */
   loginPending?: boolean
@@ -275,6 +280,15 @@ export function tailscaleStage(input: TailscaleStageInput): TailscaleStage {
       reason: hasAuthKey
         ? tr('已配置入网密钥但尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。')
         : tr('当前节点尚未建立 Tailnet 会话，点击即可连接并同步设备拓扑。'),
+    }
+  }
+  if (phase === null) {
+    return {
+      stage: 'checking',
+      tone: 'neutral',
+      label: tr('待检查'),
+      primary: { id: 'refresh', label: tr('刷新状态') },
+      reason: tr('尚未读取到该节点的 Tailscale 状态，刷新后即可查看授权与连接情况。'),
     }
   }
   return {

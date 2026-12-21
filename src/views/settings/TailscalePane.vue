@@ -1075,6 +1075,8 @@ const overview = computed<OverviewState>(() => {
       .join(' · ')
   } else if ((stage.stage === 'key-expired' || stage.stage === 'error') && st?.last_error) {
     subtitle = st.last_error
+  } else if (stage.stage === 'checking' && statusError.value) {
+    subtitle = statusError.value
   }
   const primary = stage.primary
   return {

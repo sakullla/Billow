@@ -807,8 +807,8 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Seven grouped categories on desktop-compact + dedicated Tools & Diagnostics entry.
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(8)
+    // Eight grouped categories (Tailscale has its own) + dedicated Tools & Diagnostics entry.
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(9)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
