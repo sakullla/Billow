@@ -326,16 +326,90 @@ describe('VisualRulesModal redesign (R4)', () => {
   })
 
   it('works cleanly in compact mobile sheet mode and renders English without stray CJK', async () => {
-    await mountModal({ compact: true, locale: 'en' })
+    const seed: VisualRule[] = [
+      {
+        id: 'vr-compact',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'example.com',
+        policy: 'DIRECT',
+        no_resolve: false,
+        note: '',
+        position: 'prepend',
+      },
+    ]
+    await mountModal({ rules: seed, compact: true, locale: 'en' })
 
     const modalEl = find('[data-testid="visual-rules-modal"]')
     expect(modalEl.textContent).not.toMatch(/[\u3400-\u9fff]/)
+    expect(find('[data-testid="visual-rules-scope-filter"]').classList.contains('scrollable')).toBe(true)
 
     await click('[data-testid="visual-rules-add-toggle"]')
+    await click('[data-testid="visual-rule-advanced-toggle"]')
+    expect(find('[data-testid="visual-rule-scope"]').classList.contains('scrollable')).toBe(true)
+    const positionSeg = find('[data-testid="visual-rule-position"]')
+    expect(positionSeg.classList.contains('scrollable')).toBe(true)
+    const positionLabels = Array.from(positionSeg.querySelectorAll('.segment')).map((el) => el.textContent?.trim())
+    expect(positionLabels).toEqual(['Prepend', 'Before MATCH'])
+
     await click('[data-testid="visual-rule-type"]')
     // Compact mode renders grouped rule type options inside a sheet modal
     expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThanOrEqual(16)
     expect(document.body.textContent).not.toMatch(/[\u3400-\u9fff]/)
+    await click('[role="option"][data-option-value="DOMAIN-SUFFIX"]')
+
+    await click('[data-testid="visual-rules-batch-toggle"]')
+    expect(find('[data-testid="visual-rules-batch-scope"]').classList.contains('scrollable')).toBe(true)
+    expect(find('[data-testid="visual-rules-batch-position"]').classList.contains('scrollable')).toBe(true)
+  })
+
+  it('preserves explicit no-resolve semantics when auto-filling pasted IP-CIDR standard rules and keeps manual IP-CIDR default-on', async () => {
+    const { store } = await mountModal()
+
+    // 1. Pasting IP-CIDR standard rule without no-resolve keeps no_resolve === false
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'IP-CIDR,1.2.3.4/32,DIRECT')
+    await click('[data-testid="visual-rule-smart-apply"]')
+    await click('[data-testid="visual-rule-advanced-toggle"]')
+    const desktopPosSeg = find('[data-testid="visual-rule-position"]')
+    expect(desktopPosSeg.classList.contains('scrollable')).toBe(true)
+    expect(Array.from(desktopPosSeg.querySelectorAll('.segment')).map((el) => el.textContent?.trim())).toEqual([
+      '前置（订阅规则之前）',
+      '兜底前（MATCH / FINAL 之前）',
+    ])
+    expect(find('[data-testid="visual-rule-no-resolve"]').getAttribute('aria-checked')).toBe('false')
+    await click('[data-testid="visual-rule-add"]')
+
+    // 2. Pasting IP-CIDR6 standard rule WITH no-resolve sets no_resolve === true
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await setInput('[data-testid="visual-rule-value"]', 'IP-CIDR6,2001:db8::/32,DIRECT,no-resolve')
+    await click('[data-testid="visual-rule-smart-apply"]')
+    await click('[data-testid="visual-rule-advanced-toggle"]')
+    expect(find('[data-testid="visual-rule-no-resolve"]').getAttribute('aria-checked')).toBe('true')
+    await click('[data-testid="visual-rule-add"]')
+
+    // 3. Manually picking IP-CIDR from the type picker in new-rule mode still defaults no_resolve to true
+    await click('[data-testid="visual-rules-add-toggle"]')
+    await click('[data-testid="visual-rule-type"]')
+    await click('[role="option"][data-option-value="IP-CIDR"]')
+    await setInput('[data-testid="visual-rule-value"]', '10.20.0.0/16')
+    await click('[data-testid="visual-rule-advanced-toggle"]')
+    expect(find('[data-testid="visual-rule-no-resolve"]').getAttribute('aria-checked')).toBe('true')
+    await click('[data-testid="visual-rule-add"]')
+
+    await click('[data-testid="visual-rules-save"]')
+    await vi.waitFor(() => {
+      const r1 = store.visualRules.value.rules.find((r) => r.value === '1.2.3.4/32')
+      const r2 = store.visualRules.value.rules.find((r) => r.value === '2001:db8::/32')
+      const r3 = store.visualRules.value.rules.find((r) => r.value === '10.20.0.0/16')
+      expect(r1?.rule_type).toBe('IP-CIDR')
+      expect(r1?.no_resolve).toBe(false)
+      expect(r2?.rule_type).toBe('IP-CIDR6')
+      expect(r2?.no_resolve).toBe(true)
+      expect(r3?.rule_type).toBe('IP-CIDR')
+      expect(r3?.no_resolve).toBe(true)
+    })
   })
 
   it('auto-expands advanced options when editing before_match rules, protects unsaved edits on close, and skips duplicate conflicts on bulk enable', async () => {

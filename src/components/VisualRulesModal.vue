@@ -641,7 +641,13 @@ function toggleTypePicker() {
 }
 
 function selectRuleType(nextType: VisualRuleType) {
+  const changed = formType.value !== nextType
   formType.value = nextType
+  if (!visualRuleSupportsNoResolve(nextType)) {
+    formNoResolve.value = false
+  } else if (changed && editingRuleId.value === null && (nextType === 'IP-CIDR' || nextType === 'IP-CIDR6')) {
+    formNoResolve.value = true
+  }
   formError.value = null
   formErrorField.value = null
   closeTypePicker(true)
@@ -711,8 +717,6 @@ watch(
 watch(formType, (next) => {
   if (!visualRuleSupportsNoResolve(next)) {
     formNoResolve.value = false
-  } else if (editingRuleId.value === null && (next === 'IP-CIDR' || next === 'IP-CIDR6')) {
-    formNoResolve.value = true
   }
 })
 
@@ -759,7 +763,9 @@ function applySmartSuggestion() {
     formPolicyManual.value = false
     formPolicy.value = suggestion.suggestedPolicy
   }
-  if (suggestion.suggestedNoResolve !== undefined && visualRuleSupportsNoResolve(suggestion.suggestedType)) {
+  if (!visualRuleSupportsNoResolve(suggestion.suggestedType)) {
+    formNoResolve.value = false
+  } else if (suggestion.suggestedNoResolve !== undefined) {
     formNoResolve.value = suggestion.suggestedNoResolve
   }
   formError.value = null
@@ -1355,6 +1361,7 @@ async function saveAll() {
           v-model="scopeFilter"
           :options="SCOPE_FILTER_OPTIONS"
           size="sm"
+          scrollable
           :label="tr('按作用域筛选')"
           data-testid="visual-rules-scope-filter"
         />
@@ -1577,6 +1584,7 @@ async function saveAll() {
                 v-model="formScope"
                 :options="FORM_SCOPE_OPTIONS"
                 size="sm"
+                scrollable
                 :label="tr('规则作用域')"
                 data-testid="visual-rule-scope"
               />
@@ -1586,8 +1594,9 @@ async function saveAll() {
               <span class="small muted vr-adv-label">{{ tr('插入位置') }}</span>
               <Segmented
                 v-model="formPosition"
-                :options="POSITION_OPTIONS"
+                :options="compact ? COMPACT_POSITION_OPTIONS : POSITION_OPTIONS"
                 size="sm"
+                scrollable
                 :label="tr('插入位置')"
                 data-testid="visual-rule-position"
               />
@@ -1696,6 +1705,7 @@ async function saveAll() {
               v-model="batchScope"
               :options="BATCH_SCOPE_OPTIONS"
               size="sm"
+              scrollable
               :label="tr('批量导入作用域')"
               data-testid="visual-rules-batch-scope"
             />
@@ -1707,6 +1717,7 @@ async function saveAll() {
               v-model="batchPosition"
               :options="COMPACT_POSITION_OPTIONS"
               size="sm"
+              scrollable
               :label="tr('批量导入位置')"
               data-testid="visual-rules-batch-position"
             />
@@ -2305,6 +2316,7 @@ async function saveAll() {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .vr-filter-selects {
@@ -2323,6 +2335,7 @@ async function saveAll() {
 }
 
 .vr-panel {
+  min-width: 0;
   padding: 14px;
   border-radius: var(--radius-card);
   border: 1px solid var(--card-border);
@@ -2346,6 +2359,11 @@ async function saveAll() {
   display: grid;
   grid-template-columns: minmax(190px, 1fr) minmax(220px, 1.45fr);
   gap: 10px;
+}
+
+.vr-form-primary-grid > .field,
+.vr-form-secondary-grid > .field {
+  min-width: 0;
 }
 
 .vr-type-trigger {
@@ -2414,6 +2432,7 @@ async function saveAll() {
 
 .vr-advanced-panel {
   margin-top: 10px;
+  min-width: 0;
 }
 
 .vr-adv-row {
@@ -2421,6 +2440,8 @@ async function saveAll() {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vr-adv-label {
@@ -2431,6 +2452,8 @@ async function saveAll() {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vr-inline-note {
@@ -2454,6 +2477,12 @@ async function saveAll() {
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 10px;
+  min-width: 0;
+}
+
+.vr-batch-options > .field {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .vr-batch-policy {
