@@ -746,7 +746,8 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
       <template #subtitle>
         <span data-testid="log-count">{{ source.length }} {{ tr('条') }}</span>
         <template v-if="isFiltered"> {{ tr('· 显示') }} {{ lines.length }} {{ tr('条') }}</template>
-        · {{ counts.warning }} {{ tr('警告 ·') }} {{ counts.error }} {{ tr('错误') }} <template v-if="paused"> {{ tr('· 暂停于') }} {{ formatClock(pausedAt ?? 0) }}</template>
+        <template v-if="counts.warning > 0 || counts.error > 0"> · {{ counts.warning }} {{ tr('警告 ·') }} {{ counts.error }} {{ tr('错误') }}</template>
+        <template v-if="paused"> {{ tr('· 暂停于') }} {{ formatClock(pausedAt ?? 0) }}</template>
       </template>
       <template v-if="!useMobileBackActions" #actions>
         <button
@@ -1144,8 +1145,8 @@ const conflictAction = computed<{ message: string; label: string; tab: 'network'
   padding: var(--space-3);
   border-radius: var(--radius-control);
   background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+  border: 0;
+  box-shadow: none;
   font-size: var(--text-sm);
   line-height: var(--leading-relaxed);
   white-space: pre-wrap;

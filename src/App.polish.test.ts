@@ -1886,5 +1886,46 @@ describe('UI/UX polish', () => {
       expect(store.snapshot.value.connected).toBe(true)
       expect(successToasts(wrapper)).toHaveLength(0)
     })
+
+    it('R5: keeps sidebar active/status surfaces restrained, softens warn trigger badges, and avoids stacked dots on RulesView', async () => {
+      const baseCss = readFileSync(resolve(process.cwd(), 'src/styles/base.css'), 'utf8')
+      expect(baseCss).toMatch(/\.nav-item\.active\s*\{[^}]*box-shadow:\s*none;/)
+      expect(baseCss).toMatch(/\.side-status\s*\{[^}]*box-shadow:\s*none;/)
+      expect(baseCss).toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*color:\s*var\(--fair-ink\);/)
+      expect(baseCss).not.toMatch(/\.icon-btn\s*>\s*\.menu-trigger-badge\.warn\s*\{[^}]*background:\s*var\(--fair\);/)
+
+      const { wrapper } = await mountApp()
+      const store = storeOf(wrapper)
+      await connect(wrapper)
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        visual_rules: {
+          next_id: 2,
+          rules: [
+            {
+              id: 'r1',
+              enabled: true,
+              scope: { kind: 'global' },
+              rule_type: 'DOMAIN-SUFFIX',
+              value: 'example.com',
+              policy: 'MissingPolicyGroup',
+              no_resolve: false,
+              note: '',
+              position: 'prepend',
+            },
+          ],
+        },
+        visual_rule_warnings: [
+          { rule_id: 'r1', policy: 'MissingPolicyGroup', reason: '策略组不存在' },
+        ],
+      }
+      await openPage(wrapper, 'rules')
+      await settle(200)
+
+      const btn = wrapper.get('[data-testid="open-visual-rules"]')
+      expect(btn.classes()).toContain('has-warn')
+      expect(btn.find('.rules-mini-badge.warn').text()).toBe('1')
+      expect(btn.find('.menu-trigger-dot').exists()).toBe(false)
+    })
   })
 })

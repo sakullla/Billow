@@ -3809,9 +3809,9 @@ function onMore(item: MenuItem) {
 .smart-events-card {
   padding: 0;
   overflow: hidden;
-  border-color: var(--accent-border);
-  background: var(--card-bg);
-  box-shadow: var(--card-shadow), var(--card-highlight);
+  border-color: var(--card-border-subtle);
+  background: var(--surface-2);
+  box-shadow: none;
 }
 .smart-events-summary {
   display: flex;

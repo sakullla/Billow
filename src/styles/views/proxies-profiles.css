@@ -72,14 +72,14 @@
 .group-fastest {
   flex: none;
   gap: 4px;
-  height: 28px;
-  padding: 0 10px;
+  height: 26px;
+  padding: 0 9px;
   border-radius: var(--radius-pill);
-  background: var(--good-soft);
-  border: 1px solid color-mix(in srgb, var(--good) 24%, transparent);
+  background: color-mix(in srgb, var(--good) 8%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--good) 20%, transparent);
   color: var(--good-ink);
   font-size: 12px;
-  font-weight: 620;
+  font-weight: 580;
 }
 .group-fastest .icon {
   display: none;

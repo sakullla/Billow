@@ -213,4 +213,14 @@ describe('GEO download URLs', () => {
     expect(button('geo-files').textContent).toContain('自定义地址')
     expect(update.mock.calls[0][0]).toEqual(geoKeys)
   })
+
+  it('harmonizes .res-head-action contrast and renders GEO files as a clean borderless metadata strip (R5)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { resolve } = await import('node:path')
+    const resourcesVue = readFileSync(resolve(process.cwd(), 'src/views/ResourcesView.vue'), 'utf8')
+    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    expect(resourcesVue).toMatch(/\.res-head-action\s*\{[^}]*color:\s*var\(--text-2\);/)
+    expect(toolsCss).toMatch(/\.geo-chips\s*\{[^}]*border-top:\s*1px solid var\(--separator\);/)
+    expect(toolsCss).not.toMatch(/\.geo-chips li\s*\{[^}]*border-radius:\s*var\(--radius-pill\);/)
+  })
 })

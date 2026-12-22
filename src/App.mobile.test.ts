@@ -532,10 +532,17 @@ describe('phone layout', () => {
     expect(wrapper.find('[data-testid="hide-failed-nodes"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="active-hide-failed-pill"]').exists()).toBe(false)
 
-    // Fastest button on mobile carries readable text ("最快")
+    // Fastest button on mobile carries readable text ("最快") on expanded cards and stays hidden on collapsed cards
     const fastestBtn = wrapper.find('[data-testid="pick-fastest-节点选择"]')
     expect(fastestBtn.exists()).toBe(true)
     expect(fastestBtn.text()).toBe('最快')
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="pick-fastest-节点选择"]').exists()).toBe(true)
 
     // Mobile health counter omits verbose "可用 " prefix ("2/3") and excludes non-group/info entries
     const health = wrapper.find('[data-group-card="节点选择"] .group-health')

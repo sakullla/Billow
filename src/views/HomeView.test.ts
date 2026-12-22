@@ -235,7 +235,12 @@ describe('HomeView T4 refinements (R1, R3, R4)', () => {
     }
     await flushPromises()
     expect(wrapper.find('[data-testid="home-custom-profile-summary"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="home-custom-profile-summary"] .home-row-sub')).toHaveLength(1)
     expect(wrapper.find('[data-testid="profile-card"]').text()).not.toContain('还没有启用配置')
+
+    const { readFileSync } = await import('node:fs')
+    const homeCss = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
+    expect(homeCss).toMatch(/\.home-chart\s*\{[^}]*border:\s*0;/)
   })
 
   it('distinguishes bare-kernel state cleanly and avoids duplicating desktop takeover buttons', async () => {

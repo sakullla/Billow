@@ -1514,8 +1514,8 @@ onMounted(() => {
 }
 
 .res-head-action {
-  color: var(--text-3);
-  font-weight: 500;
+  color: var(--text-2);
+  font-weight: 550;
 }
 
 .res-head-action:hover:not(:disabled) {

@@ -858,15 +858,10 @@ function onMore(item: MenuItem) {
         <Icon name="sliders" :size="14" />
         {{ tr('分流规则') }}
         <span
-          v-if="enabledVisualRulesCount > 0"
+          v-if="enabledVisualRulesCount > 0 || store.visualRuleWarnings.value.length > 0"
           class="rules-mini-badge mono"
           :class="{ warn: store.visualRuleWarnings.value.length > 0 }"
-        >{{ enabledVisualRulesCount }}</span>
-        <span
-          v-if="store.visualRuleWarnings.value.length > 0"
-          class="menu-trigger-dot warn"
-          aria-hidden="true"
-        />
+        >{{ enabledVisualRulesCount || store.visualRuleWarnings.value.length }}</span>
       </button>
     </Teleport>
 
@@ -892,15 +887,10 @@ function onMore(item: MenuItem) {
           <Icon name="sliders" :size="14" />
           {{ tr('分流规则') }}
           <span
-            v-if="enabledVisualRulesCount > 0"
+            v-if="enabledVisualRulesCount > 0 || store.visualRuleWarnings.value.length > 0"
             class="rules-mini-badge mono"
             :class="{ warn: store.visualRuleWarnings.value.length > 0 }"
-          >{{ enabledVisualRulesCount }}</span>
-          <span
-            v-if="store.visualRuleWarnings.value.length > 0"
-            class="menu-trigger-dot warn"
-            aria-hidden="true"
-          />
+          >{{ enabledVisualRulesCount || store.visualRuleWarnings.value.length }}</span>
         </button>
       </template>
     </LargeTitleHeader>

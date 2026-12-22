@@ -260,4 +260,33 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     expect(setLevel).toHaveBeenCalledWith('warning')
     matchMedia.mockRestore()
   })
+
+  it('trims zero warning/error subtitle noise in LogsView and flattens nested borders in tools.css (R5)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const { resolve } = await import('node:path')
+    const toolsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    expect(toolsCss).toMatch(/\.conn-filter-drawer\s*\{[^}]*box-shadow:\s*none;/)
+    expect(toolsCss).toMatch(/\.conn-stat-item\s*\{[^}]*border:\s*0;/)
+    expect(toolsCss).toMatch(/\.conn-rule-box\s*\{[^}]*border:\s*0;/)
+
+    const { wrapper, store } = await mountPage(LogsView, { connected: true })
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      logs: [{ level: 'info', message: 'all clear', time_ms: Date.now() }],
+    }
+    await flushPromises()
+    const subtitle = wrapper.get('.large-title-header').text()
+    expect(subtitle).not.toContain('0 警告')
+    expect(subtitle).not.toContain('0 错误')
+
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      logs: [
+        { level: 'info', message: 'all clear', time_ms: Date.now() },
+        { level: 'warning', message: 'dns slow', time_ms: Date.now() },
+      ],
+    }
+    await flushPromises()
+    expect(wrapper.get('.large-title-header').text()).toContain('1 警告')
+  })
 })

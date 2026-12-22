@@ -1435,7 +1435,6 @@ onBeforeUnmount(() => {
               <span class="home-row-main" data-testid="home-custom-profile-summary">
                 <span class="home-row-title">{{ t('customNodes.standaloneActive') }}</span>
                 <span class="home-row-sub">{{ tr('独立使用 {0} 个已启用的自建节点', { 0: enabledCustomNodeCount }) }}</span>
-                <span class="home-row-sub">{{ tr('未依赖远程订阅，可在配置页增删节点或配置落地分流规则') }}</span>
               </span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>

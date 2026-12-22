@@ -745,11 +745,20 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
     document.querySelector<HTMLButtonElement>('[data-testid="close-proxy-filters"]')!.click()
     await flushPromises()
 
+    // Collapsed auto group stays a clean 2-row card without rendering group-pill-actions as a 3rd row.
+    expect(wrapper.find('[data-testid="group-pill-actions-自动选择"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="retest-failed-group-自动选择"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="unfix-group-自动选择"]').exists()).toBe(false)
+
+    // Expanding the group reveals its compact action bar cleanly.
+    await wrapper.get('[data-testid="group-toggle-自动选择"]').trigger('click')
+    await flushPromises()
+
     for (const locale of ['zh-CN', 'en'] as const) {
       applyLocale(locale)
       await flushPromises()
 
-      // 3-pill combination: retest-failed + fastest + unfix all live in the flex container outside .group-toggle
+      // 3-pill combination on expanded card: retest-failed + fastest + unfix live in the flex container outside .group-toggle
       const manualHead = wrapper.get('[data-group-card="节点选择"] .group-head')
       const manualRow = manualHead.get('[data-testid="group-pill-actions-节点选择"]')
       expect(manualRow.classes()).toContain('group-pill-actions')
@@ -758,12 +767,36 @@ describe('ProxiesView competitive parity enhancements (R2)', () => {
       expect(manualRow.find('[data-testid="unfix-group-节点选择"]').exists()).toBe(true)
       expect(manualHead.get('.group-toggle').find('.group-pill-actions').exists()).toBe(false)
 
-      // Pinned auto group with failed nodes: retest-failed + unfix live together in the flex container
+      // Expanded pinned auto group with failed nodes: retest-failed + unfix live together in the flex container
       const autoHead = wrapper.get('[data-group-card="自动选择"] .group-head')
       const autoRow = autoHead.get('[data-testid="group-pill-actions-自动选择"]')
       expect(autoRow.find('[data-testid="retest-failed-group-自动选择"]').exists()).toBe(true)
       expect(autoRow.find('[data-testid="unfix-group-自动选择"]').exists()).toBe(true)
       expect(autoHead.get('.group-toggle').find('.group-pill-actions').exists()).toBe(false)
     }
+
+    // Collapsing a manual group hides its group-pill-actions row again.
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(false)
+  })
+
+  it('hides group-pill-actions on collapsed desktop cards and keeps unpinned group-pin visually quieter (R5)', async () => {
+    const { wrapper } = await mountProxies(false)
+    // Open card (节点选择) shows its pill actions; collapsing it hides them cleanly.
+    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(false)
+
+    // Re-expanding brings all pill actions back.
+    await wrapper.get('[data-testid="group-toggle-节点选择"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="group-pill-actions-节点选择"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="retest-failed-group-节点选择"]').exists()).toBe(true)
+
+    const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group-pin\s*\{[^}]*opacity:\s*0\.45;/)
+    expect(proxiesVue).toMatch(/\.page\.proxies\s+\.group-pin\.active\s*\{[^}]*opacity:\s*1;/)
   })
 })

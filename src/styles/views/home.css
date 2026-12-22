@@ -404,8 +404,9 @@
   margin: 0;
   text-align: right;
   color: var(--text-3);
-  font-size: var(--type-caption);
+  font-size: 11px;
   line-height: 1.3;
+  opacity: 0.88;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -786,10 +787,10 @@
 }
 .home-chart {
   min-width: 0;
-  padding: 5px 10px 6px;
+  padding: 4px 8px 5px;
   border-radius: var(--radius-control);
-  border: 1px solid var(--card-border-subtle);
-  background: color-mix(in srgb, var(--bg) 52%, var(--surface));
+  border: 0;
+  background: color-mix(in srgb, var(--bg) 36%, transparent);
 }
 .home-chart .chart-wrap {
   gap: 2px;

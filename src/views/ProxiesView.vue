@@ -2237,7 +2237,7 @@ onBeforeUnmount(() => {
           </span>
         </button>
         <div
-          v-if="(kernelRunning && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed"
+          v-if="isOpen(group.name) && ((kernelRunning && groupFailedCount(group) > 0) || fastestCandidate(group) || group.fixed)"
           class="group-pill-actions"
           :data-testid="`group-pill-actions-${group.name}`"
         >
@@ -3462,10 +3462,27 @@ onBeforeUnmount(() => {
 }
 .page.proxies .group-pin {
   color: var(--text-4);
+  opacity: 0.45;
+  transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.page.proxies .group-pin:hover,
+.page.proxies .group-pin:focus-visible {
+  opacity: 1;
+  color: var(--text-2);
 }
 .page.proxies .group-pin.active {
+  opacity: 1;
   background: var(--accent-soft);
   color: var(--accent-ink);
+}
+@media (hover: hover) {
+  .page.proxies .group-pin:not(.active) {
+    opacity: 0.32;
+  }
+  .page.proxies .group-head:hover .group-pin:not(.active),
+  .page.proxies .group-pin:focus-visible {
+    opacity: 1;
+  }
 }
 .page.proxies .group-chevron {
   width: 26px;
@@ -3485,36 +3502,29 @@ onBeforeUnmount(() => {
   flex: none;
 }
 .page.proxies .group-fastest,
-.page.proxies .group-unfix {
-  position: relative;
-  flex: none;
-  gap: 4px;
-  min-height: 28px;
-  padding: 0 10px;
-  border: 1px solid var(--card-border);
-  border-radius: var(--radius-pill);
-  background: var(--surface-2);
-  color: var(--text-2);
-  font-size: var(--type-caption);
-  font-weight: 620;
-}
-.page.proxies .group-fastest {
-  background: var(--good-soft);
-  border-color: color-mix(in srgb, var(--good) 24%, transparent);
-  color: var(--good-ink);
-}
+.page.proxies .group-unfix,
 .page.proxies .group-retest-failed {
   position: relative;
   flex: none;
   gap: 4px;
-  min-height: 28px;
-  padding: 0 10px;
-  border: 1px solid color-mix(in srgb, var(--fair) 28%, transparent);
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--card-border-subtle);
   border-radius: var(--radius-pill);
-  background: var(--fair-soft);
-  color: var(--fair-ink);
+  background: var(--surface-2);
+  color: var(--text-2);
   font-size: var(--type-caption);
-  font-weight: 620;
+  font-weight: 580;
+}
+.page.proxies .group-fastest {
+  background: color-mix(in srgb, var(--good) 8%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--good) 20%, transparent);
+  color: var(--good-ink);
+}
+.page.proxies .group-retest-failed {
+  background: color-mix(in srgb, var(--fair) 8%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--fair) 22%, transparent);
+  color: var(--fair-ink);
 }
 .compact .page.proxies .node-more {
   width: 28px;
@@ -3623,7 +3633,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
-  padding: 2px 8px 6px 52px;
+  margin: 2px 8px 4px 52px;
+  padding: 6px 0 2px;
+  border-top: 1px solid var(--separator);
 }
 .compact .page.proxies .group-pill-actions :is(.group-retest-failed, .group-fastest, .group-unfix) {
   position: relative;
