@@ -2064,10 +2064,60 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('keeps the desktop category bar single-row horizontally scrollable with overflow edge indicators (R2)', () => {
+  it('keeps the desktop category bar single-row horizontally scrollable with overflow edge indicators (R2)', async () => {
     const css = readFileSync(join(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
     expect(css).toMatch(/\.settings-nav-bar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/s)
     expect(css).not.toMatch(/\.settings-nav-bar\s*\{[^}]*flex-wrap:\s*wrap;/s)
     expect(css).toMatch(/\.settings-nav-shell\.overflow-right::after/)
+
+    // Responsive 1440px .settings-tab override must appear after base .settings-tab so it is not overridden by cascade order.
+    const baseTabIdx = css.indexOf('\n.settings-tab {')
+    const mediaTabIdx = css.indexOf('@media (max-width: 1440px)')
+    expect(baseTabIdx).toBeGreaterThan(-1)
+    expect(mediaTabIdx).toBeGreaterThan(baseTabIdx)
+
+    // Transitioning from compact -> desktop attaches ResizeObserver to navEl and refreshes overflow indicators.
+    const observed: Element[] = []
+    const resizeCallbacks: Array<() => void> = []
+    const OrigResizeObserver = globalThis.ResizeObserver
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private cb: ResizeObserverCallback
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb
+        resizeCallbacks.push(() => this.cb([], this as unknown as ResizeObserver))
+      }
+      observe(target: Element) {
+        observed.push(target)
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver
+
+    const backend = createDemoBackend()
+    const store = createStore(backend)
+    const wrapper = mount(SettingsView, { props: { compact: true }, global: { provide: { [STORE]: store } } })
+    try {
+      store.start()
+      await flushPromises()
+      expect(wrapper.find('.settings-nav-bar').exists()).toBe(false)
+      expect(observed).toHaveLength(0)
+
+      await wrapper.setProps({ compact: false })
+      await flushPromises()
+      const nav = wrapper.get('.settings-nav-bar').element as HTMLElement
+      expect(observed).toContain(nav)
+
+      Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: 640 })
+      Object.defineProperty(nav, 'clientWidth', { configurable: true, value: 420 })
+      Object.defineProperty(nav, 'scrollLeft', { configurable: true, value: 0 })
+      expect(resizeCallbacks.length).toBeGreaterThan(0)
+      resizeCallbacks.forEach((cb) => cb())
+      await flushPromises()
+      expect(wrapper.get('.settings-nav-shell').classes()).toContain('overflow-right')
+    } finally {
+      globalThis.ResizeObserver = OrigResizeObserver
+      wrapper.unmount()
+      store.stop()
+    }
   })
 })

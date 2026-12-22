@@ -3438,6 +3438,7 @@ export const UI_EN: Record<string, string> = {
   '关闭后会停用已启用的 Tailscale 节点、托管分流与官方共存旁路，并隐藏设置与首页入口；本地节点数据会保留，随时可重新开启。': 'Disables active Tailscale nodes, managed routing and coexistence bypass, and hides Settings and Home entries; local node configs stay saved and can be re-enabled anytime.',
   '已关闭 Tailscale，可在「设置 → 通用」重新开启': 'Tailscale disabled; re-enable it anytime in Settings → General',
   '已开启 Tailscale': 'Tailscale enabled',
+  '停用 Tailscale 配置未生效，请重试': 'Could not disable active Tailscale configuration; please try again',
 }
 
 const featureMessages = import.meta.glob<Record<string, string>>('./*-messages.ts', {

@@ -570,7 +570,7 @@ void props
     </template>
   </SettingsSection>
 
-  <SettingsSection>
+  <SettingsSection v-if="store.tailscaleFeatureEnabled.value">
     <TailscaleGuide />
   </SettingsSection>
 

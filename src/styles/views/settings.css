@@ -83,12 +83,6 @@
 .settings-nav-bar::-webkit-scrollbar {
   display: none;
 }
-@media (max-width: 1440px) {
-  .settings-tab {
-    gap: 6px;
-    padding: 0 11px;
-  }
-}
 .settings-tab {
   position: relative;
   display: inline-flex;
@@ -108,6 +102,12 @@
     background var(--dur-fast) var(--ease),
     color var(--dur-fast) var(--ease),
     box-shadow var(--dur-fast) var(--ease);
+}
+@media (max-width: 1440px) {
+  .settings-tab {
+    gap: 6px;
+    padding: 0 11px;
+  }
 }
 .settings-tab-label {
   min-width: 0;

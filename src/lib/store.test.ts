@@ -2740,4 +2740,102 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     await offStart
     expect(explicitOff.store.tailscaleFeatureEnabled.value).toBe(false)
   })
+
+  it('keeps Tailscale enabled and visible when backend deactivation fails or returns input_error (R8)', async () => {
+    const { store, backend } = setupLiveDemo(true)
+    const startP = store.start()
+    await vi.advanceTimersByTimeAsync(200)
+    await startP
+
+    const importP = store.importCustomNodes('name: OfficeTS\ntype: tailscale\nhostname: billow\nauth-key: tskey-1\nudp: true')
+    await vi.advanceTimersByTimeAsync(200)
+    await importP
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+
+    const saveP = store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.1.2' },
+      tailscale_routing: { ...store.snapshot.value.settings.tailscale_routing, enabled: true, node_name: 'OfficeTS' },
+    })
+    await vi.advanceTimersByTimeAsync(400)
+    await saveP
+    store.tailscaleStatuses.value = { OfficeTS: {} as never }
+    store.openSettings('tailscale')
+    expect(store.settingsTab.value).toBe('tailscale')
+
+    const originalSave = backend.saveSettings.bind(backend)
+    const originalToggle = backend.setCustomNodeEnabled.bind(backend)
+
+    // 1. saveSettings throws -> must not hide Tailscale or persist disabled state.
+    store.toasts.value = []
+    const saveThrowSpy = vi.spyOn(backend, 'saveSettings').mockRejectedValueOnce(new Error('save failed'))
+    const res1 = await store.setTailscaleFeatureEnabled(false)
+    expect(res1).toBe(false)
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('true')
+    expect(store.tailscaleStatuses.value).toHaveProperty('OfficeTS')
+    expect(store.settingsTab.value).toBe('tailscale')
+    expect(store.busy['tailscale:feature']).toBeFalsy()
+    expect(store.toasts.value.some((item) => item.text.includes('已关闭 Tailscale'))).toBe(false)
+    saveThrowSpy.mockRestore()
+
+    // 2. saveSettings returns input_error -> must not hide Tailscale or persist disabled state.
+    store.toasts.value = []
+    const saveInputErrSpy = vi.spyOn(backend, 'saveSettings').mockResolvedValueOnce({
+      ...store.snapshot.value,
+      input_error: '校验失败',
+    })
+    const res2 = await store.setTailscaleFeatureEnabled(false)
+    expect(res2).toBe(false)
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('true')
+    expect(store.tailscaleStatuses.value).toHaveProperty('OfficeTS')
+    expect(store.settingsTab.value).toBe('tailscale')
+    expect(store.toasts.value.some((item) => item.text.includes('已关闭 Tailscale'))).toBe(false)
+    saveInputErrSpy.mockRestore()
+
+    // 3. saveSettings succeeds, but setCustomNodeEnabled throws -> node still active, so Tailscale stays enabled.
+    store.toasts.value = []
+    const toggleThrowSpy = vi.spyOn(backend, 'setCustomNodeEnabled').mockRejectedValueOnce(new Error('node toggle failed'))
+    const res3P = store.setTailscaleFeatureEnabled(false)
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+    const res3 = await res3P
+    expect(res3).toBe(false)
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('true')
+    expect(store.tailscaleStatuses.value).toHaveProperty('OfficeTS')
+    expect(store.settingsTab.value).toBe('tailscale')
+    expect(store.toasts.value.some((item) => item.text.includes('已关闭 Tailscale'))).toBe(false)
+    toggleThrowSpy.mockRestore()
+
+    // 4. setCustomNodeEnabled returns input_error -> stays enabled and surfaces the error.
+    store.toasts.value = []
+    const toggleInputErrSpy = vi.spyOn(backend, 'setCustomNodeEnabled').mockResolvedValueOnce({
+      ...store.snapshot.value,
+      input_error: '节点停用失败',
+    })
+    const res4 = await store.setTailscaleFeatureEnabled(false)
+    expect(res4).toBe(false)
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('true')
+    expect(store.tailscaleStatuses.value).toHaveProperty('OfficeTS')
+    expect(store.toasts.value.some((item) => item.text.includes('节点停用失败'))).toBe(true)
+    expect(store.toasts.value.some((item) => item.text.includes('已关闭 Tailscale'))).toBe(false)
+    toggleInputErrSpy.mockRestore()
+
+    // 5. Once backend calls succeed, Tailscale deactivates cleanly and persists disabled state.
+    backend.saveSettings = originalSave
+    backend.setCustomNodeEnabled = originalToggle
+    store.toasts.value = []
+    const res5P = store.setTailscaleFeatureEnabled(false)
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+    const res5 = await res5P
+    expect(res5).toBe(true)
+    expect(store.tailscaleFeatureEnabled.value).toBe(false)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('false')
+    expect(store.tailscaleStatuses.value).toEqual({})
+    expect(store.settingsTab.value).toBe('general')
+    expect(store.toasts.value.some((item) => item.text.includes('已关闭 Tailscale'))).toBe(true)
+  })
 })

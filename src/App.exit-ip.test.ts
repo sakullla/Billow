@@ -261,8 +261,8 @@ describe('Exit IP lookup (R40)', () => {
 
     const network = wrapper.find('[data-testid="settings-network"]')
     expect(network.exists()).toBe(true)
-    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('appearance')
-    expect(wrapper.find('[data-pane="stats"] .settings-stack-head h3').text()).toBe('首页与统计')
+    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('general')
+    expect(wrapper.find('[data-testid="subtab-stats"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('.settings-content').text()).toContain('首页与统计')
     const setting = network.find('[data-testid="auto-exit-ip-setting"]')
     expect(setting.text()).toContain('ip.sb')
@@ -279,13 +279,15 @@ describe('Exit IP lookup (R40)', () => {
     expect(wrapper.findAll('[data-testid="traffic-history-setting"]')).toHaveLength(1)
   })
 
-  it('reaches the same group on the phone through the 外观与首页 category', async () => {
+  it('reaches the same group on the phone through the 通用 category', async () => {
     const { wrapper } = await mountApp({}, 390)
     const store = storeOf(wrapper)
     store.go('settings')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-network"]').exists()).toBe(false)
-    await wrapper.find('[data-testid="open-appearance"]').trigger('click')
+    await wrapper.find('[data-testid="open-general"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="subtab-stats"]').trigger('click')
     await flushPromises()
 
     const network = wrapper.find('[data-testid="settings-network"]')

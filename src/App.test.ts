@@ -807,12 +807,12 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Eight grouped categories (Tailscale has its own) + dedicated Tools & Diagnostics entry.
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(9)
+    // Four default grouped categories (Tailscale is opt-in and off by default) + dedicated Tools & Diagnostics entry.
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(5)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与 DNS')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与节点')
     await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="dns-settings"]').exists()).toBe(true)
@@ -3697,7 +3697,7 @@ describe('App', () => {
     const { wrapper, backend } = await mountApp({}, 1280)
     const store = storeOf(wrapper)
 
-    // R1/R2: Profiles overflow menu aggregates warning dot when visual rules warn or overrides need attention
+    // R3: Desktop exposes tools in the header without duplicating them or their warnings in the overflow menu
     store.snapshot.value = {
       ...store.snapshot.value,
       visual_rule_warnings: [
@@ -3706,13 +3706,16 @@ describe('App', () => {
     }
     await openProfiles(wrapper)
     expect(wrapper.find('.quick-import').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="profiles-tool-visual-rules"]').classes()).toContain('warn')
+    expect(wrapper.find('[data-testid="profiles-tool-override-library"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="profiles-tool-snapshots"]').exists()).toBe(true)
     const profilesMore = wrapper.get('[data-testid="profiles-more-trigger"]')
-    expect(profilesMore.find('.menu-trigger-dot').exists()).toBe(true)
+    expect(profilesMore.find('.menu-trigger-dot').exists()).toBe(false)
     await profilesMore.trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="open-snapshots"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="open-override-library"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-visual-rules"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="open-snapshots"]').exists()).toBe(false)
 
     // R8: SnapshotsModal single-delete requires secondary confirmation dialog
     const saveTask = store.saveVisualRules([
@@ -3729,7 +3732,7 @@ describe('App', () => {
     ])
     await settle(600)
     await saveTask
-    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-tool-snapshots"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(250)
     const bodyDom = new DOMWrapper(document.body)

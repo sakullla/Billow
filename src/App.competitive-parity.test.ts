@@ -77,9 +77,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
     store.go('profiles')
     await flushPromises()
 
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="open-override-library"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-tool-override-library"]').trigger('click')
     await settleAsync(200)
     expect(body().find('[data-testid="override-library-modal"]').exists()).toBe(true)
 
@@ -257,9 +255,7 @@ describe('Competitive parity & cross-platform UX upgrade (R1–R8)', () => {
 
     store.go('profiles')
     await flushPromises()
-    await wrapper.get('[data-testid="profiles-more-trigger"]').trigger('click')
-    await flushPromises()
-    await wrapper.get('[data-testid="open-snapshots"]').trigger('click')
+    await wrapper.get('[data-testid="profiles-tool-snapshots"]').trigger('click')
     await settleAsync(300)
 
     expect(body().find('[data-testid="snapshots-modal"]').exists()).toBe(true)

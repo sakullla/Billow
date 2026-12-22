@@ -35,13 +35,22 @@ async function setup(os = 'macos', server = false) {
 }
 
 describe('TailscaleGuide lightweight NetworkPane entry (R1)', () => {
-  it('renders a lightweight jump row without any legacy modal and navigates to the Tailscale sub-tab', async () => {
+  it('renders a lightweight jump row without any legacy modal and navigates to the Tailscale sub-tab when enabled', async () => {
     const { store, wrapper } = await setup('macos')
     const row = wrapper.get('[data-testid="open-tailscale-pane"]')
     expect(row.text()).toContain('Tailscale')
     expect(row.text()).toContain('未配置')
     expect(wrapper.find('[data-testid="tailscale-guide"]').exists()).toBe(false)
 
+    // Default-off (R8): clicking redirects to General -> tailscale-feature toggle
+    await row.trigger('click')
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('general')
+    expect(store.settingsFocus.value).toBe('tailscale-feature')
+
+    // When Tailscale feature is enabled, clicking navigates directly to the Tailscale workspace
+    await store.setTailscaleFeatureEnabled(true, { silent: true })
+    await flushPromises()
     await row.trigger('click')
     expect(store.page.value).toBe('settings')
     expect(store.settingsTab.value).toBe('tailscale')

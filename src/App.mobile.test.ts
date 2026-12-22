@@ -249,13 +249,15 @@ describe('phone layout', () => {
 
     // The root is a grouped list of categories; each says what is on without opening it.
     expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
-    expect(wrapper.find('[data-testid="open-appearance"] .srow-value').text()).toBe('自动')
+    expect(wrapper.find('[data-testid="open-general"] .srow-value').text()).toBe('跟随系统')
     expect(wrapper.find('[data-testid="open-tools"] .srow-value').text()).toBe('连接 · 诊断 · 统计')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
-    await wrapper.find('[data-testid="open-nodes"]').trigger('click')
+    await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('节点与测速')
+    await wrapper.find('[data-testid="subtab-nodes"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与节点')
     // The subscription User-Agent is a row in the same grouped list, marked once customised.
     const row = wrapper.find('[data-testid="subscription-settings"]')
     expect(row.classes()).toContain('srow')
@@ -270,10 +272,12 @@ describe('phone layout', () => {
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ subscription_user_agent: 'phone-client/1' }))
     expect(wrapper.find('[data-testid="subscription-settings"] .srow-badge').text()).toBe('已自定义')
 
-    // Update status sits in the about page as a row under the version hero.
+    // Update status sits in the about sub-tab under System & About.
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="open-about"]').trigger('click')
+    await wrapper.find('[data-testid="open-kernel"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="subtab-about"]').trigger('click')
     await flushPromises()
     const about = wrapper.find('[data-testid="settings-about"]')
     expect(about.exists()).toBe(true)

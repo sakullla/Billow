@@ -282,12 +282,22 @@ function onNavWheel(event: WheelEvent) {
   }
 }
 
-onMounted(() => {
-  updateNavOverflow()
-  if (typeof ResizeObserver !== 'undefined' && navEl.value) {
+function bindNavResizeObserver(el: HTMLElement | null) {
+  navResizeObserver?.disconnect()
+  navResizeObserver = null
+  if (el && typeof ResizeObserver !== 'undefined') {
     navResizeObserver = new ResizeObserver(() => updateNavOverflow())
-    navResizeObserver.observe(navEl.value)
+    navResizeObserver.observe(el)
   }
+  updateNavOverflow()
+}
+
+watch(navEl, (el) => {
+  bindNavResizeObserver(el)
+})
+
+onMounted(() => {
+  bindNavResizeObserver(navEl.value)
   if (typeof window !== 'undefined') {
     window.addEventListener('resize', updateNavOverflow)
   }
