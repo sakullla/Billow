@@ -28,11 +28,23 @@ pub struct Request {
     pub(crate) auth_user: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpForwardBody {
+    Fixed(u64),
+    Chunked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HttpForward {
     pub head: String,
-    pub body_len: u64,
+    pub body: HttpForwardBody,
     pub expect_continue: bool,
+}
+
+impl HttpForward {
+    pub(crate) fn expects_body(&self) -> bool {
+        matches!(self.body, HttpForwardBody::Fixed(1..) | HttpForwardBody::Chunked)
+    }
 }
 
 /// The inbound command of a request.
@@ -122,6 +134,8 @@ pub enum HandshakeError {
     UnsupportedProtocol(String),
     #[error("bad HTTP request: {0}")]
     BadHttp(&'static str),
+    #[error("HTTP expectation failed")]
+    ExpectationFailed,
     #[error("host name exceeds {MAX_HOST_BYTES} bytes")]
     HostTooLong,
     #[error("handshake exceeded {MAX_HANDSHAKE_BYTES} bytes or its deadline")]
@@ -142,6 +156,7 @@ impl HandshakeError {
             HandshakeError::UnknownProtocol(_) => "unknown_protocol",
             HandshakeError::UnsupportedProtocol(_) => "unsupported_protocol",
             HandshakeError::BadHttp(_) => "bad_http",
+            HandshakeError::ExpectationFailed => "expectation_failed",
             HandshakeError::HostTooLong => "host_too_long",
             HandshakeError::TooLarge => "handshake_too_large",
             HandshakeError::Io(_) => "io",
@@ -168,7 +183,8 @@ pub fn socks_reply_code(err: &HandshakeError) -> u8 {
         HandshakeError::SocksAuthFailed => 0x01,
         HandshakeError::UnknownProtocol(_)
         | HandshakeError::UnsupportedProtocol(_)
-        | HandshakeError::BadHttp(_) => 0x07,
+        | HandshakeError::BadHttp(_)
+        | HandshakeError::ExpectationFailed => 0x07,
         _ => 0x01,
     }
 }
@@ -220,10 +236,19 @@ where
                 stream
                     .write_all(http_error("405 Method Not Allowed").as_bytes())
                     .await?;
+                let _ = stream.flush().await;
                 Err(HandshakeError::UnsupportedProtocol(method))
+            }
+            Err(HandshakeError::ExpectationFailed) => {
+                let _ = stream
+                    .write_all(http_error("417 Expectation Failed").as_bytes())
+                    .await;
+                let _ = stream.flush().await;
+                Err(HandshakeError::ExpectationFailed)
             }
             Err(error @ (HandshakeError::BadHttp(_) | HandshakeError::HostTooLong)) => {
                 let _ = stream.write_all(http_error("400 Bad Request").as_bytes()).await;
+                let _ = stream.flush().await;
                 Err(error)
             }
             other => other,
@@ -364,7 +389,7 @@ where
                 .await;
         }
         Protocol::HttpConnect | Protocol::HttpForward => {
-            let status = if protocol == Protocol::HttpConnect && code == 0x07 {
+            let status = if code == 0x07 {
                 "403 Forbidden"
             } else {
                 "502 Bad Gateway"
@@ -636,7 +661,10 @@ fn parse_http_forward(
         .map_err(|_| HandshakeError::BadHttp("invalid method"))?;
     let uri = target.parse::<http::Uri>()
         .map_err(|_| HandshakeError::BadHttp("invalid request target"))?;
-    let Some(authority) = uri.authority().filter(|_| uri.scheme_str() == Some("http")) else {
+    let Some(authority) = uri
+        .authority()
+        .filter(|_| uri.scheme_str().is_some_and(|scheme| scheme.eq_ignore_ascii_case("http")))
+    else {
         return Err(HandshakeError::BadHttp("forward requests need an absolute http:// URI"));
     };
     if authority.as_str().contains('@') {
@@ -658,13 +686,21 @@ fn parse_http_forward(
         .flat_map(|(_, value)| value.split(',').map(str::trim))
         .collect();
     let mut body_len = None;
+    let mut chunked = false;
     let mut expect_continue = false;
     let path = uri.path_and_query().map_or("/", http::uri::PathAndQuery::as_str);
     let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
     let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\n");
     for (name, value) in headers {
         if name == "transfer-encoding" {
-            return Err(HandshakeError::BadHttp("forward request body needs Content-Length"));
+            if chunked {
+                return Err(HandshakeError::BadHttp("duplicate Transfer-Encoding"));
+            }
+            if !value.eq_ignore_ascii_case("chunked") {
+                return Err(HandshakeError::BadHttp("unsupported Transfer-Encoding"));
+            }
+            chunked = true;
+            continue;
         }
         if name == "content-length" {
             let size = (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
@@ -677,13 +713,14 @@ fn parse_http_forward(
         }
         if name == "expect" {
             if !value.eq_ignore_ascii_case("100-continue") {
-                return Err(HandshakeError::BadHttp("unsupported Expect value"));
+                return Err(HandshakeError::ExpectationFailed);
             }
             expect_continue = true;
             continue;
         }
         if matches!(name.as_str(), "host" | "connection" | "proxy-connection" |
             "proxy-authorization" | "proxy-authenticate" | "keep-alive" | "te" | "trailer" | "upgrade")
+            || name.starts_with("proxy-")
             || connection_fields.iter().any(|field| field.eq_ignore_ascii_case(name))
         {
             continue;
@@ -694,13 +731,22 @@ fn parse_http_forward(
             .map_err(|_| HandshakeError::BadHttp("invalid header value"))?;
         write!(head, "{name}: {value}\r\n").expect("write to String");
     }
-    if let Some(size) = body_len {
-        write!(head, "Content-Length: {size}\r\n").expect("write to String");
+    if chunked && body_len.is_some() {
+        return Err(HandshakeError::BadHttp("conflicting Transfer-Encoding and Content-Length"));
     }
+    let body = if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+        HttpForwardBody::Chunked
+    } else {
+        if let Some(size) = body_len {
+            write!(head, "Content-Length: {size}\r\n").expect("write to String");
+        }
+        HttpForwardBody::Fixed(body_len.unwrap_or_default())
+    };
     head.push_str("Connection: close\r\n\r\n");
     Ok((host.to_ascii_lowercase(), port, HttpForward {
         head,
-        body_len: body_len.unwrap_or_default(),
+        body,
         expect_continue,
     }))
 }
@@ -755,5 +801,74 @@ mod socks4_tests {
         bytes[256] = b'x';
         assert!(matches!(socks4_field(&mut &bytes[..]).await, Err(HandshakeError::Socks4(_))));
         assert!(matches!(socks4_field(&mut &b"partial"[..]).await, Err(HandshakeError::Closed)));
+    }
+}
+
+#[cfg(test)]
+mod http_forward_tests {
+    use super::*;
+
+    #[test]
+    fn parses_case_insensitive_scheme_chunked_expect_and_hop_headers() {
+        let headers = vec![
+            ("host".into(), "ignored.test".into()),
+            ("transfer-encoding".into(), "CHUNKED".into()),
+            ("expect".into(), "100-Continue".into()),
+            ("proxy-agent".into(), "custom".into()),
+            ("connection".into(), "X-Custom-Hop".into()),
+            ("x-custom-hop".into(), "drop".into()),
+            ("x-app".into(), "keep".into()),
+        ];
+        let (host, port, forward) =
+            parse_http_forward("POST", "HTTP://Example.COM:8080/upload?x=1", &headers).unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 8080);
+        assert_eq!(forward.body, HttpForwardBody::Chunked);
+        assert!(forward.expect_continue);
+        assert!(forward.expects_body());
+        assert_eq!(
+            forward.head,
+            "POST /upload?x=1 HTTP/1.1\r\nHost: Example.COM:8080\r\nx-app: keep\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_framing_and_unsupported_expect() {
+        let conflicting = vec![
+            ("content-length".into(), "5".into()),
+            ("transfer-encoding".into(), "chunked".into()),
+        ];
+        assert!(matches!(
+            parse_http_forward("POST", "http://example.com/", &conflicting),
+            Err(HandshakeError::BadHttp(_))
+        ));
+
+        let bad_te = vec![("transfer-encoding".into(), "gzip".into())];
+        assert!(matches!(
+            parse_http_forward("POST", "http://example.com/", &bad_te),
+            Err(HandshakeError::BadHttp(_))
+        ));
+
+        let dup_te = vec![
+            ("transfer-encoding".into(), "chunked".into()),
+            ("transfer-encoding".into(), "chunked".into()),
+        ];
+        assert!(matches!(
+            parse_http_forward("POST", "http://example.com/", &dup_te),
+            Err(HandshakeError::BadHttp(_))
+        ));
+
+        let bad_expect = vec![("expect".into(), "200-ok".into())];
+        assert!(matches!(
+            parse_http_forward("POST", "http://example.com/", &bad_expect),
+            Err(HandshakeError::ExpectationFailed)
+        ));
+
+        let zero_expect = vec![("expect".into(), "100-continue".into())];
+        let (_, _, forward) =
+            parse_http_forward("GET", "http://example.com/", &zero_expect).unwrap();
+        assert_eq!(forward.body, HttpForwardBody::Fixed(0));
+        assert!(forward.expect_continue);
+        assert!(!forward.expects_body());
     }
 }

@@ -745,9 +745,12 @@ async fn http_forward_applies_rules_and_rewrites_the_request() {
     client.write_all(format!("{head}hello").as_bytes()).await.unwrap();
     let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), origin.accept())
         .await.unwrap().unwrap();
-    let mut request = String::new();
-    tokio::time::timeout(Duration::from_secs(2), upstream.read_to_string(&mut request))
+    let received_head = tokio::time::timeout(Duration::from_secs(2), read_http_head(&mut upstream))
+        .await.unwrap();
+    let mut body = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(2), upstream.read_exact(&mut body))
         .await.unwrap().unwrap();
+    let request = format!("{received_head}{}", std::str::from_utf8(&body).unwrap());
     assert_eq!(
         request,
         format!("POST /submit?key=value HTTP/1.1\r\nHost: {addr}\r\nx-end-to-end: kept\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
@@ -1099,9 +1102,9 @@ async fn verify_smart_http_forward_backup(warm_dials: usize) {
                 .await
                 .starts_with("POST /submit HTTP/1.1\r\n")
         );
-        let mut body = Vec::new();
-        received.read_to_end(&mut body).await.unwrap();
-        assert_eq!(body, b"order");
+        let mut body = [0u8; 5];
+        received.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"order");
         assert_eq!(backup.connections.load(Ordering::Relaxed), 1);
         peer.await.unwrap();
 
@@ -1173,4 +1176,538 @@ async fn smart_never_replays_a_partly_forwarded_upload_on_another_exit() {
         assert!(wait_until(Duration::from_secs(1), || running.kernel().stats().active == 0).await);
         assert_eq!(backup.connections.load(Ordering::Relaxed), 0);
     }).await.expect("failed upload releases the client without replay");
+}
+
+async fn read_crlf_line_raw(stream: &mut tokio::net::TcpStream) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"\r\n") {
+        assert!(bytes.len() < 4096);
+        bytes.push(stream.read_u8().await?);
+    }
+    bytes.truncate(bytes.len() - 2);
+    Ok(String::from_utf8(bytes).unwrap())
+}
+
+async fn read_chunked_body_decoded(stream: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let size_line = read_crlf_line_raw(stream).await?;
+        let size = usize::from_str_radix(size_line.split(';').next().unwrap().trim(), 16).unwrap();
+        if size == 0 {
+            loop {
+                if read_crlf_line_raw(stream).await?.is_empty() {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        stream.read_exact(&mut out[start..]).await?;
+        let mut crlf = [0u8; 2];
+        stream.read_exact(&mut crlf).await?;
+        assert_eq!(&crlf, b"\r\n");
+    }
+}
+
+/// Spawn an HTTP/1.1 origin that mimics nginx (`proxy_ignore_client_abort off`):
+/// after reading the request head and body, it waits `abort_window` while
+/// probing for a premature client TCP FIN. If FIN arrives before the response
+/// is written, it closes immediately with 0 bytes (`Empty reply`).
+fn spawn_abort_sensitive_origin(
+    abort_window: Duration,
+) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    let listener = loopback_listener();
+    let addr = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = requests.clone();
+    std::mem::forget(tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let counter = counter.clone();
+            tokio::spawn(async move {
+                let head = read_http_head(&mut stream).await;
+                counter.fetch_add(1, Ordering::Relaxed);
+                let mut lines = head.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                let mut content_length = None::<usize>;
+                let mut chunked = false;
+                for line in lines {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.trim().parse().ok();
+                        } else if name.eq_ignore_ascii_case("transfer-encoding")
+                            && value.trim().eq_ignore_ascii_case("chunked")
+                        {
+                            chunked = true;
+                        }
+                    }
+                }
+                let body = if chunked {
+                    match read_chunked_body_decoded(&mut stream).await {
+                        Ok(b) => b,
+                        Err(_) => return,
+                    }
+                } else if let Some(len) = content_length {
+                    let mut b = vec![0u8; len];
+                    if stream.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    b
+                } else {
+                    Vec::new()
+                };
+                // Simulate nginx checking for early client FIN during upstream processing.
+                let mut probe = [0u8; 1];
+                if matches!(
+                    tokio::time::timeout(abort_window, stream.read(&mut probe)).await,
+                    Ok(Ok(0)) | Ok(Err(_))
+                ) {
+                    // Abort: close immediately with 0 response bytes!
+                    return;
+                }
+                let payload = format!("{method} {path}:{}", String::from_utf8_lossy(&body));
+                let response = if method == "HEAD" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    }));
+    (addr, requests)
+}
+
+#[tokio::test]
+async fn http_forward_does_not_send_premature_fin_to_abort_sensitive_origin() {
+    let (origin_addr, _requests) = spawn_abort_sensitive_origin(Duration::from_millis(40));
+
+    // 1. DIRECT outbound across standard HTTP methods and case-insensitive scheme.
+    let (direct_running, _) = Running::start(&direct_config(), standard_limits());
+    let cases = [
+        ("GET", "http", "/get?a=1", ""),
+        ("GET", "HTTP", "/upper-scheme", ""),
+        ("GET", "Http", "/mixed-scheme", ""),
+        ("HEAD", "http", "/head", ""),
+        ("POST", "http", "/post", "post-body"),
+        ("PUT", "http", "/put", "put-body"),
+        ("DELETE", "http", "/delete", ""),
+        ("PATCH", "http", "/patch", "patch-body"),
+        ("OPTIONS", "http", "/options", ""),
+    ];
+    for (method, scheme, path, body) in cases {
+        let mut client = tokio::net::TcpStream::connect(direct_running.proxy)
+            .await
+            .unwrap();
+        let cl = if body.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", body.len())
+        };
+        let req = format!(
+            "{method} {scheme}://{origin_addr}{path} HTTP/1.1\r\nHost: {origin_addr}\r\n{cl}\r\n{body}"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(reply).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "DIRECT {method} {scheme}://{path} got: {text:?}"
+        );
+        let expected_body = format!("{method} {path}:{body}");
+        if method == "HEAD" {
+            assert!(text.ends_with("\r\n\r\n"), "{text:?}");
+        } else {
+            assert!(
+                text.ends_with(&format!("\r\n\r\n{expected_body}")),
+                "DIRECT {method} {path} body mismatch: {text:?}"
+            );
+        }
+    }
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let s = direct_running.kernel().stats();
+            s.active == 0 && s.completed == cases.len() as u64 && s.bytes_down > 0
+        })
+        .await
+    );
+
+    // 2. Proxy outbounds (SOCKS5 and HTTP CONNECT upstream hops) must also avoid premature FIN.
+    let (socks_origin, _) = spawn_abort_sensitive_origin(Duration::from_millis(40));
+    let (http_origin, _) = spawn_abort_sensitive_origin(Duration::from_millis(40));
+    let socks_hop = spawn_socks5_node();
+    let http_hop = spawn_http_proxy_node(ProxyNodeMode::Forward);
+    let proxy_yaml = format!(
+        "mixed-port: {}\nlog-level: silent\nproxies:\n  \
+         - {{name: S5, type: socks5, server: 127.0.0.1, port: {}}}\n  \
+         - {{name: HP, type: http, server: 127.0.0.1, port: {}}}\n\
+         rules:\n  - 'DST-PORT,{},S5'\n  - 'DST-PORT,{},HP'\n  - 'MATCH,REJECT'\n",
+        free_port(),
+        socks_hop.port,
+        http_hop.port,
+        socks_origin.port(),
+        http_origin.port()
+    );
+    let (proxy_running, _) = Running::start(&proxy_yaml, standard_limits());
+    for (label, target_addr, method, body) in [
+        ("socks5", socks_origin, "GET", ""),
+        ("socks5", socks_origin, "POST", "via-socks-payload"),
+        ("http-proxy", http_origin, "GET", ""),
+        ("http-proxy", http_origin, "POST", "via-http-payload"),
+    ] {
+        let mut client = tokio::net::TcpStream::connect(proxy_running.proxy)
+            .await
+            .unwrap();
+        let cl = if body.is_empty() {
+            String::new()
+        } else {
+            format!("Content-Length: {}\r\n", body.len())
+        };
+        let req = format!(
+            "{method} http://{target_addr}/proxy HTTP/1.1\r\nHost: {target_addr}\r\n{cl}\r\n{body}"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8(reply).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "proxy {label} {method} got: {text:?}"
+        );
+        assert!(
+            text.ends_with(&format!("\r\n\r\n{method} /proxy:{body}")),
+            "proxy {label} {method} body mismatch: {text:?}"
+        );
+    }
+    assert!(socks_hop.connections.load(Ordering::Relaxed) >= 2);
+    assert!(http_hop.connections.load(Ordering::Relaxed) >= 2);
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let s = proxy_running.kernel().stats();
+            s.active == 0 && s.completed == 4
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn http_forward_streams_chunked_body_and_handles_expect_and_errors() {
+    let (origin_addr, origin_requests) = spawn_abort_sensitive_origin(Duration::from_millis(30));
+    let yaml = config_for(&[
+        "DOMAIN,blocked.test,REJECT",
+        "MATCH,DIRECT",
+    ]);
+    let (running, _) = Running::start(
+        &yaml,
+        Limits {
+            buffer_size: 256,
+            ..standard_limits()
+        },
+    );
+
+    // 1. Streaming chunked body + Expect: 100-continue (including chunk > buffer_size, extension, trailer).
+    let before_up = running.kernel().stats().bytes_up;
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/chunked HTTP/1.1\r\n\
+                 Host: {origin_addr}\r\n\
+                 Transfer-Encoding: chunked\r\n\
+                 Expect: 100-continue\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let interim = tokio::time::timeout(Duration::from_secs(2), read_http_head(&mut client))
+        .await
+        .expect("proxy must answer 100 Continue for chunked body");
+    assert_eq!(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+
+    let big_chunk = "B".repeat(600);
+    client.write_all(b"5;ext=1\r\nhello\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client
+        .write_all(format!("{:x}\r\n{big_chunk}\r\n", big_chunk.len()).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client
+        .write_all(b"6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n")
+        .await
+        .unwrap();
+
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(reply).unwrap();
+    let expected_body = format!("POST /chunked:hello{big_chunk} world");
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+    assert!(
+        text.ends_with(&format!("\r\n\r\n{expected_body}")),
+        "{text:?}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            running.kernel().stats().active == 0
+                && running.kernel().stats().bytes_up > before_up + big_chunk.len() as u64
+        })
+        .await
+    );
+
+    // 2. Fixed(>0) body + Expect: 100-continue.
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/fixed-expect HTTP/1.1\r\n\
+                 Host: {origin_addr}\r\n\
+                 Content-Length: 5\r\n\
+                 Expect: 100-continue\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let interim = tokio::time::timeout(Duration::from_secs(2), read_http_head(&mut client))
+        .await
+        .expect("proxy must answer 100 Continue for Fixed(>0) body");
+    assert_eq!(interim, "HTTP/1.1 100 Continue\r\n\r\n");
+    client.write_all(b"fixed").await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(reply).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+    assert!(text.ends_with("\r\n\r\nPOST /fixed-expect:fixed"), "{text:?}");
+
+    // 3. Fixed(0) + Expect: 100-continue does not emit spurious 100 Continue.
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://{origin_addr}/zero-expect HTTP/1.1\r\n\
+                 Host: {origin_addr}\r\n\
+                 Expect: 100-continue\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8(reply).unwrap();
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text:?}");
+
+    let hits_before_errors = origin_requests.load(Ordering::Relaxed);
+
+    // 4. Conflicting Content-Length + Transfer-Encoding -> 400 Bad Request.
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/conflict HTTP/1.1\r\n\
+                 Host: {origin_addr}\r\n\
+                 Content-Length: 5\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(
+        reply.starts_with(b"HTTP/1.1 400 Bad Request"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+
+    // 5. Unsupported Expect -> 417 Expectation Failed.
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "POST http://{origin_addr}/bad-expect HTTP/1.1\r\n\
+                 Host: {origin_addr}\r\n\
+                 Content-Length: 5\r\n\
+                 Expect: 200-magic\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(
+        reply.starts_with(b"HTTP/1.1 417 Expectation Failed"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+
+    // 6. REJECT rule -> 403 Forbidden for HttpForward.
+    let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://blocked.test:{}/forbidden HTTP/1.1\r\nHost: blocked.test\r\n\r\n",
+                origin_addr.port()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    client.read_to_end(&mut reply).await.unwrap();
+    assert!(
+        reply.starts_with(b"HTTP/1.1 403 Forbidden"),
+        "{}",
+        String::from_utf8_lossy(&reply)
+    );
+
+    assert_eq!(
+        origin_requests.load(Ordering::Relaxed),
+        hits_before_errors,
+        "400/417/403 must not dial origin"
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let s = running.kernel().stats();
+            s.active == 0 && s.rejected == 1
+        })
+        .await
+    );
+}
+
+#[tokio::test]
+async fn http_forward_supports_slow_ttfb_and_cancels_on_early_client_disconnect() {
+    // 1. Slow TTFB (exceeds half_close_timeout) must still succeed while client stays open.
+    let slow_origin = loopback_listener();
+    let slow_addr = slow_origin.local_addr().unwrap();
+    let (slow_running, _) = Running::start(
+        &direct_config(),
+        Limits {
+            half_close_timeout: Duration::from_millis(200),
+            ..standard_limits()
+        },
+    );
+    let server = tokio::spawn(async move {
+        let (mut upstream, _) = slow_origin.accept().await.unwrap();
+        assert!(read_http_head(&mut upstream).await.starts_with("GET /slow HTTP/1.1\r\n"));
+        // Wait longer than half_close_timeout before writing the first response byte,
+        // and verify no premature TCP FIN arrives.
+        let mut probe = [0u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(450), upstream.read(&mut probe))
+                .await
+                .is_err(),
+            "origin must not receive premature FIN during slow TTFB"
+        );
+        upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow")
+            .await
+            .unwrap();
+        upstream.shutdown().await.unwrap();
+    });
+    let mut client = tokio::net::TcpStream::connect(slow_running.proxy)
+        .await
+        .unwrap();
+    client
+        .write_all(format!("GET http://{slow_addr}/slow HTTP/1.1\r\nHost: {slow_addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    assert!(reply.ends_with(b"\r\n\r\nslow"), "{}", String::from_utf8_lossy(&reply));
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            let s = slow_running.kernel().stats();
+            s.active == 0 && s.completed == 1
+        })
+        .await
+    );
+
+    // 2. Early client disconnect (both normal close FIN and RST) promptly cancels
+    //    a hung upstream even when half_close_timeout is long.
+    let hung_origin = loopback_listener();
+    let hung_addr = hung_origin.local_addr().unwrap();
+    let (running, _) = Running::start(
+        &direct_config(),
+        Limits {
+            half_close_timeout: Duration::from_secs(10),
+            ..standard_limits()
+        },
+    );
+
+    for reset in [false, true] {
+        let mut client = tokio::net::TcpStream::connect(running.proxy).await.unwrap();
+        client
+            .write_all(format!("GET http://{hung_addr}/hang HTTP/1.1\r\nHost: {hung_addr}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let (mut upstream, _) = tokio::time::timeout(Duration::from_secs(2), hung_origin.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(read_http_head(&mut upstream).await.starts_with("GET /hang HTTP/1.1\r\n"));
+        assert!(wait_until(Duration::from_secs(1), || running.kernel().stats().active == 1).await);
+
+        let started = Instant::now();
+        if reset {
+            socket2::SockRef::from(&client)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+        }
+        drop(client);
+
+        let mut eof = [0u8; 1];
+        let upstream_closed = tokio::time::timeout(Duration::from_secs(2), upstream.read(&mut eof))
+            .await
+            .expect("upstream must be cancelled promptly on client disconnect");
+        assert!(
+            matches!(upstream_closed, Ok(0) | Err(_)),
+            "expected upstream close/reset, got {upstream_closed:?}"
+        );
+        assert!(
+            wait_until(Duration::from_secs(2), || running.kernel().stats().active == 0).await,
+            "session must be reclaimed after client disconnect (reset={reset})"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "disconnect cleanup took {:?}, must not wait for 10s half_close_timeout",
+            started.elapsed()
+        );
+    }
 }

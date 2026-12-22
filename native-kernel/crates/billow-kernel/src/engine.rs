@@ -3376,19 +3376,22 @@ async fn serve_request(
         close: closed.clone(),
     });
 
-    let body_len = if let Some(forward) = request.http_forward {
-        if upstream.write_all(forward.head.as_bytes()).await.is_err() {
+    let http_body = if let Some(forward) = request.http_forward {
+        if upstream.write_all(forward.head.as_bytes()).await.is_err()
+            || upstream.flush().await.is_err()
+        {
             inbound::reply_failure(&mut client, protocol, 0x01).await;
             return Err(SessionOutcome::Failed);
         }
         counters.record_upload(forward.head.len() as u64, Some(&upload));
         if forward.expect_continue
-            && forward.body_len > 0
-            && client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err()
+            && forward.expects_body()
+            && (client.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.is_err()
+                || client.flush().await.is_err())
         {
             return Err(SessionOutcome::Failed);
         }
-        Some(forward.body_len)
+        Some(forward.body)
     } else {
         None
     };
@@ -3397,7 +3400,7 @@ async fn serve_request(
         client,
         upstream,
         prefix,
-        body_len,
+        http_body,
         opened.supports_half_close,
         limits.buffer_size,
         limits.half_close_timeout,
@@ -6099,7 +6102,7 @@ async fn relay(
     client: InboundStream,
     upstream: Box<dyn outbound::Stream>,
     prefix: Vec<u8>,
-    body_len: Option<u64>,
+    http_body: Option<inbound::HttpForwardBody>,
     supports_half_close: bool,
     buffer_size: usize,
     linger: Duration,
@@ -6112,6 +6115,26 @@ async fn relay(
     let (upstream_r, mut upstream_w) = tokio::io::split(upstream);
     let mut uploaded = RelayTotals::new(up_bytes.clone(), total_up);
     let downloaded = RelayTotals::new(down_bytes.clone(), total_down);
+    if let Some(body) = http_body {
+        let failed = relay_http_forward(
+            client_r,
+            client_w,
+            upstream_r,
+            upstream_w,
+            body,
+            buffer_size,
+            linger,
+            uploaded,
+            downloaded,
+            &down_bytes,
+        )
+        .await;
+        return Relayed {
+            bytes_up: up_bytes.load(Ordering::Relaxed),
+            bytes_down: down_bytes.load(Ordering::Relaxed),
+            failed,
+        };
+    }
     let upload = async {
         if !prefix.is_empty() {
             if let Err(error) = uploaded.write_all(&mut upstream_w, &prefix).await {
@@ -6123,12 +6146,7 @@ async fn relay(
         // When FIN also closes the response direction (AnyTLS), leave the
         // stream readable after the client finishes sending.
         let end = if supports_half_close { RelayEnd::Shutdown } else { RelayEnd::Flush };
-        // A forward request owns one outbound decision. Stop after its body
-        // so extra requests on the same socket cannot reuse that decision.
-        match body_len {
-            Some(limit) => copy_half(client_r.take(limit), upstream_w, buffer_size, uploaded, end).await,
-            None => copy_half(client_r, upstream_w, buffer_size, uploaded, end).await,
-        }
+        copy_half(client_r, upstream_w, buffer_size, uploaded, end).await
     };
     let download = copy_half(upstream_r, client_w, buffer_size, downloaded, RelayEnd::Shutdown);
     tokio::pin!(upload);
@@ -6148,6 +6166,498 @@ async fn relay(
         bytes_up: up_bytes.load(Ordering::Relaxed),
         bytes_down: down_bytes.load(Ordering::Relaxed),
         failed,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpUploadOutcome {
+    Complete,
+    ClientAborted,
+    UpstreamFailed,
+}
+
+async fn relay_http_forward(
+    mut client_r: inbound_stream::InboundRead,
+    client_w: inbound_stream::InboundWrite,
+    upstream_r: tokio::io::ReadHalf<Box<dyn outbound::Stream>>,
+    mut upstream_w: tokio::io::WriteHalf<Box<dyn outbound::Stream>>,
+    body: inbound::HttpForwardBody,
+    buffer_size: usize,
+    linger: Duration,
+    mut uploaded: RelayTotals,
+    downloaded: RelayTotals,
+    down_bytes: &AtomicU64,
+) -> bool {
+    let download = copy_half(upstream_r, client_w, buffer_size, downloaded, RelayEnd::Shutdown);
+    tokio::pin!(download);
+
+    let upload_outcome = {
+        let upload = forward_http_body(
+            &mut client_r,
+            &mut upstream_w,
+            body,
+            buffer_size,
+            &mut uploaded,
+        );
+        tokio::pin!(upload);
+        tokio::select! {
+            outcome = &mut upload => outcome,
+            down_error = &mut download => {
+                // Upstream closed the HTTP response while the request body was
+                // still uploading (for example 413/401 or an early drop).
+                return down_error;
+            }
+        }
+    };
+    uploaded.flush();
+
+    match upload_outcome {
+        HttpUploadOutcome::Complete => {
+            // Do not half-close upstream_w: HTTP/1.1 servers (such as nginx
+            // with proxy_ignore_client_abort off) treat a premature TCP FIN as
+            // a client abort and close with an empty reply.
+            let _keep_upstream_w = upstream_w;
+            tokio::select! {
+                biased;
+                down_error = &mut download => down_error,
+                _ = wait_client_disconnect(&mut client_r) => {
+                    debug!("http-forward client disconnected while awaiting response");
+                    true
+                }
+            }
+        }
+        HttpUploadOutcome::ClientAborted => {
+            debug!("http-forward client aborted or sent malformed request body");
+            true
+        }
+        HttpUploadOutcome::UpstreamFailed => {
+            // Drain any early error response already buffered from upstream,
+            // while still cancelling immediately if the client disconnects.
+            let _keep_upstream_w = upstream_w;
+            let _ = tokio::select! {
+                biased;
+                down_error = finish_relay(download.as_mut(), down_bytes, linger) => down_error,
+                _ = wait_client_disconnect(&mut client_r) => true,
+            };
+            true
+        }
+    }
+}
+
+async fn wait_client_disconnect<R>(reader: &mut R)
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = [0u8; 256];
+    loop {
+        let read_fut = reader.read(&mut buf);
+        #[cfg(target_os = "macos")]
+        let result = with_relay_read_retry(read_fut).await;
+        #[cfg(not(target_os = "macos"))]
+        let result = read_fut.await;
+        match result {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+async fn forward_http_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    body: inbound::HttpForwardBody,
+    buffer_size: usize,
+    totals: &mut RelayTotals,
+) -> HttpUploadOutcome
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    match body {
+        inbound::HttpForwardBody::Fixed(0) => {
+            if writer.flush().await.is_err() {
+                HttpUploadOutcome::UpstreamFailed
+            } else {
+                HttpUploadOutcome::Complete
+            }
+        }
+        inbound::HttpForwardBody::Fixed(limit) => {
+            copy_fixed_http_body(reader, writer, limit, buffer_size, totals).await
+        }
+        inbound::HttpForwardBody::Chunked => {
+            copy_chunked_http_body(reader, writer, buffer_size, totals).await
+        }
+    }
+}
+
+async fn copy_fixed_http_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mut remaining: u64,
+    buffer_size: usize,
+    totals: &mut RelayTotals,
+) -> HttpUploadOutcome
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let cap = (remaining.min(buffer_size as u64) as usize).max(1);
+    let mut buf = vec![0u8; cap];
+    let mut needs_flush = false;
+    while remaining > 0 {
+        let to_read = (remaining.min(buf.len() as u64)) as usize;
+        let read_fut = poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(&mut buf[..to_read]);
+            let result = std::pin::Pin::new(&mut *reader).poll_read(cx, &mut read_buf);
+            if result.is_pending() {
+                totals.flush();
+                if needs_flush {
+                    match std::pin::Pin::new(&mut *writer).poll_flush(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => needs_flush = false,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err((true, err))),
+                    }
+                }
+                return Poll::Pending;
+            }
+            match result {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                Poll::Ready(Err(err)) => Poll::Ready(Err((false, err))),
+                Poll::Pending => unreachable!(),
+            }
+        });
+        #[cfg(target_os = "macos")]
+        let read_res = with_relay_read_retry(read_fut).await;
+        #[cfg(not(target_os = "macos"))]
+        let read_res = read_fut.await;
+        match read_res {
+            Ok(0) => {
+                totals.flush();
+                return HttpUploadOutcome::ClientAborted;
+            }
+            Ok(n) => {
+                if let Err(err) = totals.write_all(writer, &buf[..n]).await {
+                    debug!("http-forward body write failed: {err}");
+                    totals.flush();
+                    return HttpUploadOutcome::UpstreamFailed;
+                }
+                remaining -= n as u64;
+                needs_flush = true;
+            }
+            Err((true, err)) => {
+                debug!("http-forward flush failed: {err}");
+                totals.flush();
+                return HttpUploadOutcome::UpstreamFailed;
+            }
+            Err((false, err)) => {
+                debug!("http-forward body read failed: {err}");
+                totals.flush();
+                return HttpUploadOutcome::ClientAborted;
+            }
+        }
+    }
+    totals.flush();
+    if writer.flush().await.is_err() {
+        return HttpUploadOutcome::UpstreamFailed;
+    }
+    HttpUploadOutcome::Complete
+}
+
+struct ChunkedReader<'a, R> {
+    inner: &'a mut R,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl<'a, R: AsyncRead + Unpin> ChunkedReader<'a, R> {
+    fn new(inner: &'a mut R, buffer_size: usize) -> Self {
+        Self {
+            inner,
+            buf: vec![0u8; buffer_size.max(64)],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    async fn fill<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        totals: &mut RelayTotals,
+        needs_flush: &mut bool,
+    ) -> Result<usize, bool> {
+        if self.pos < self.filled {
+            return Ok(self.filled - self.pos);
+        }
+        self.pos = 0;
+        self.filled = 0;
+        let read_fut = poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(&mut self.buf);
+            let result = std::pin::Pin::new(&mut *self.inner).poll_read(cx, &mut read_buf);
+            if result.is_pending() {
+                totals.flush();
+                if *needs_flush {
+                    match std::pin::Pin::new(&mut *writer).poll_flush(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => *needs_flush = false,
+                        Poll::Ready(Err(_)) => return Poll::Ready(Err(true)),
+                    }
+                }
+                return Poll::Pending;
+            }
+            match result {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                Poll::Ready(Err(_)) => Poll::Ready(Err(false)),
+                Poll::Pending => unreachable!(),
+            }
+        });
+        #[cfg(target_os = "macos")]
+        let read_res = with_relay_read_retry(read_fut).await;
+        #[cfg(not(target_os = "macos"))]
+        let read_res = read_fut.await;
+        match read_res {
+            Ok(n) => {
+                self.filled = n;
+                Ok(n)
+            }
+            Err(upstream_err) => Err(upstream_err),
+        }
+    }
+}
+
+async fn read_crlf_line<R, W>(
+    br: &mut ChunkedReader<'_, R>,
+    writer: &mut W,
+    totals: &mut RelayTotals,
+    needs_flush: &mut bool,
+    max_len: usize,
+) -> Result<Vec<u8>, HttpUploadOutcome>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut line = Vec::new();
+    loop {
+        let avail = match br.fill(writer, totals, needs_flush).await {
+            Ok(0) => return Err(HttpUploadOutcome::ClientAborted),
+            Ok(n) => n,
+            Err(true) => return Err(HttpUploadOutcome::UpstreamFailed),
+            Err(false) => return Err(HttpUploadOutcome::ClientAborted),
+        };
+        let slice = &br.buf[br.pos..br.pos + avail];
+        if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+            if line.len() + nl > max_len + 1 {
+                return Err(HttpUploadOutcome::ClientAborted);
+            }
+            line.extend_from_slice(&slice[..nl]);
+            br.pos += nl + 1;
+            if line.pop() != Some(b'\r') {
+                return Err(HttpUploadOutcome::ClientAborted);
+            }
+            if line.len() > max_len || line.contains(&b'\r') || line.contains(&0) {
+                return Err(HttpUploadOutcome::ClientAborted);
+            }
+            return Ok(line);
+        }
+        if line.len() + avail > max_len + 1 {
+            return Err(HttpUploadOutcome::ClientAborted);
+        }
+        line.extend_from_slice(slice);
+        br.pos += avail;
+    }
+}
+
+fn parse_chunk_size(line: &[u8]) -> Option<u64> {
+    if line.iter().any(|&b| b == 0 || b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    let size_part = match text.split_once(';') {
+        Some((size, _ext)) => size.trim_end_matches([' ', '\t']),
+        None => text,
+    };
+    if size_part.is_empty() || !size_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(size_part, 16).ok()
+}
+
+async fn copy_chunked_http_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    buffer_size: usize,
+    totals: &mut RelayTotals,
+) -> HttpUploadOutcome
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    const MAX_CHUNK_LINE: usize = 8 * 1024;
+    const MAX_TRAILER_BYTES: usize = 8 * 1024;
+
+    let mut br = ChunkedReader::new(reader, buffer_size);
+    let mut needs_flush = false;
+    loop {
+        let line = match read_crlf_line(&mut br, writer, totals, &mut needs_flush, MAX_CHUNK_LINE).await {
+            Ok(line) => line,
+            Err(outcome) => {
+                totals.flush();
+                return outcome;
+            }
+        };
+        let Some(chunk_size) = parse_chunk_size(&line) else {
+            totals.flush();
+            return HttpUploadOutcome::ClientAborted;
+        };
+        if chunk_size == 0 {
+            if let Err(err) = totals.write_all(writer, b"0\r\n").await {
+                debug!("http-forward final chunk write failed: {err}");
+                totals.flush();
+                return HttpUploadOutcome::UpstreamFailed;
+            }
+            needs_flush = true;
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = match read_crlf_line(
+                    &mut br,
+                    writer,
+                    totals,
+                    &mut needs_flush,
+                    MAX_TRAILER_BYTES.saturating_sub(trailer_bytes),
+                )
+                .await
+                {
+                    Ok(line) => line,
+                    Err(outcome) => {
+                        totals.flush();
+                        return outcome;
+                    }
+                };
+                if trailer.is_empty() {
+                    if let Err(err) = totals.write_all(writer, b"\r\n").await {
+                        debug!("http-forward chunked end write failed: {err}");
+                        totals.flush();
+                        return HttpUploadOutcome::UpstreamFailed;
+                    }
+                    break;
+                }
+                trailer_bytes += trailer.len() + 2;
+                let Ok(text) = std::str::from_utf8(&trailer) else {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                };
+                let Some((name, value)) = text.split_once(':') else {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                };
+                let name = name.trim();
+                let value = value.trim();
+                if http::HeaderName::from_bytes(name.as_bytes()).is_err()
+                    || http::HeaderValue::from_str(value).is_err()
+                {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                }
+                let lower = name.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "keep-alive"
+                        | "te"
+                        | "trailer"
+                        | "upgrade"
+                ) || lower.starts_with("proxy-")
+                {
+                    continue;
+                }
+                let forwarded = format!("{lower}: {value}\r\n");
+                if let Err(err) = totals.write_all(writer, forwarded.as_bytes()).await {
+                    debug!("http-forward trailer write failed: {err}");
+                    totals.flush();
+                    return HttpUploadOutcome::UpstreamFailed;
+                }
+                needs_flush = true;
+            }
+            totals.flush();
+            if writer.flush().await.is_err() {
+                return HttpUploadOutcome::UpstreamFailed;
+            }
+            return HttpUploadOutcome::Complete;
+        }
+
+        let header = format!("{chunk_size:x}\r\n");
+        if let Err(err) = totals.write_all(writer, header.as_bytes()).await {
+            debug!("http-forward chunk header write failed: {err}");
+            totals.flush();
+            return HttpUploadOutcome::UpstreamFailed;
+        }
+        needs_flush = true;
+
+        let mut remaining = chunk_size;
+        while remaining > 0 {
+            let avail = match br.fill(writer, totals, &mut needs_flush).await {
+                Ok(0) => {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                }
+                Ok(n) => n,
+                Err(true) => {
+                    totals.flush();
+                    return HttpUploadOutcome::UpstreamFailed;
+                }
+                Err(false) => {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                }
+            };
+            let take = (remaining.min(avail as u64)) as usize;
+            let slice = &br.buf[br.pos..br.pos + take];
+            if let Err(err) = totals.write_all(writer, slice).await {
+                debug!("http-forward chunk data write failed: {err}");
+                totals.flush();
+                return HttpUploadOutcome::UpstreamFailed;
+            }
+            br.pos += take;
+            remaining -= take as u64;
+            needs_flush = true;
+        }
+
+        let mut crlf = [0u8; 2];
+        let mut got = 0;
+        while got < 2 {
+            let avail = match br.fill(writer, totals, &mut needs_flush).await {
+                Ok(0) => {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                }
+                Ok(n) => n,
+                Err(true) => {
+                    totals.flush();
+                    return HttpUploadOutcome::UpstreamFailed;
+                }
+                Err(false) => {
+                    totals.flush();
+                    return HttpUploadOutcome::ClientAborted;
+                }
+            };
+            let take = (2 - got).min(avail);
+            crlf[got..got + take].copy_from_slice(&br.buf[br.pos..br.pos + take]);
+            br.pos += take;
+            got += take;
+        }
+        if &crlf != b"\r\n" {
+            totals.flush();
+            return HttpUploadOutcome::ClientAborted;
+        }
+        if let Err(err) = totals.write_all(writer, b"\r\n").await {
+            debug!("http-forward chunk terminator write failed: {err}");
+            totals.flush();
+            return HttpUploadOutcome::UpstreamFailed;
+        }
+        needs_flush = true;
     }
 }
 
@@ -6434,6 +6944,79 @@ async fn half_closed_relay_tracks_partial_writes_until_the_peer_stalls() {
     assert!(started.elapsed().abs_diff(Duration::from_secs(3)) <= Duration::from_millis(1));
     assert_eq!(bytes.load(Ordering::Relaxed), 2);
     assert_eq!(total.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn chunked_http_body_streams_and_counts_bytes_without_shutdown() {
+    assert_eq!(parse_chunk_size(b"5"), Some(5));
+    assert_eq!(parse_chunk_size(b"0"), Some(0));
+    assert_eq!(parse_chunk_size(b"000"), Some(0));
+    assert_eq!(parse_chunk_size(b"1a ;ext=1"), Some(26));
+    assert_eq!(parse_chunk_size(b" 5"), None);
+    assert_eq!(parse_chunk_size(b"5 "), None);
+    assert_eq!(parse_chunk_size(b"zz"), None);
+
+    let (mut client, mut reader) = tokio::io::duplex(64);
+    let (mut writer, mut origin) = tokio::io::duplex(256);
+    let bytes = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let mut totals = RelayTotals::new(bytes.clone(), total.clone());
+    let forward = tokio::spawn(async move {
+        let outcome = copy_chunked_http_body(&mut reader, &mut writer, 64, &mut totals).await;
+        (outcome, writer)
+    });
+
+    client.write_all(b"5;ext=foo\r\nhello\r\n").await.unwrap();
+    let mut first = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(1), origin.read_exact(&mut first))
+        .await
+        .expect("first chunk flushes before second chunk arrives")
+        .unwrap();
+    assert_eq!(&first, b"5\r\nhello\r\n");
+
+    let large_payload = vec![b'a'; 150];
+    client
+        .write_all(format!("{:x}\r\n", large_payload.len()).as_bytes())
+        .await
+        .unwrap();
+    client.write_all(&large_payload).await.unwrap();
+    client
+        .write_all(b"\r\n0\r\nX-Check: ok\r\nProxy-Secret: drop\r\n\r\n")
+        .await
+        .unwrap();
+
+    let mut expected_rest = format!("{:x}\r\n", large_payload.len()).into_bytes();
+    expected_rest.extend_from_slice(&large_payload);
+    expected_rest.extend_from_slice(b"\r\n0\r\nx-check: ok\r\n\r\n");
+    let mut rest = vec![0u8; expected_rest.len()];
+    tokio::time::timeout(Duration::from_secs(1), origin.read_exact(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rest, expected_rest);
+
+    let (outcome, _kept_writer) = forward.await.unwrap();
+    assert_eq!(outcome, HttpUploadOutcome::Complete);
+    // Keeping writer open must not have sent EOF to origin.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), origin.read(&mut [0u8; 1]))
+            .await
+            .is_err(),
+        "chunked upload must not shutdown upstream"
+    );
+    let expected_total = (first.len() + expected_rest.len()) as u64;
+    assert_eq!(bytes.load(Ordering::Relaxed), expected_total);
+    assert_eq!(total.load(Ordering::Relaxed), expected_total);
+
+    // Malformed chunk framing fails as ClientAborted.
+    let mut bad = &b"not-hex\r\n"[..];
+    let mut sink = tokio::io::sink();
+    let mut totals = RelayTotals::new(Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    assert_eq!(
+        copy_chunked_http_body(&mut bad, &mut sink, 64, &mut totals).await,
+        HttpUploadOutcome::ClientAborted
+    );
 }
 
 #[cfg(test)]
