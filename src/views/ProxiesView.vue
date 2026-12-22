@@ -2671,7 +2671,7 @@ onBeforeUnmount(() => {
 /* ───────────── Page head ───────────── */
 .page.proxies .page-head {
   flex-wrap: nowrap;
-  align-items: flex-end;
+  align-items: center;
 }
 .page.proxies .page-head > div:first-child {
   min-width: 0;
@@ -2788,9 +2788,8 @@ onBeforeUnmount(() => {
   margin: 0 calc(var(--page-pad-x) * -1);
   padding: 6px var(--page-pad-x) 7px;
   border: 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--separator) 72%, transparent);
   /* Opaque rather than blurred: a backdrop filter would trap the phone filter sheet. */
-  background: color-mix(in srgb, var(--chrome) 78%, var(--surface));
+  background: var(--bg);
 }
 .shell.chrome-macos:not(.compact) .page.proxies .proxies-toolbar {
   padding-top: 12px;
@@ -3227,13 +3226,11 @@ onBeforeUnmount(() => {
   height: 32px;
   overflow: hidden;
   border-radius: 10px;
-  border: 1px solid var(--card-border-subtle);
-  background: var(--surface-2);
+  background: var(--control-track);
   color: var(--text-2);
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
 .page.proxies .group.open .group-head-icon {
-  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
@@ -3377,7 +3374,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   background: var(--sunken);
   color: var(--text-3);
-  font-family: var(--mono);
+  font-family: var(--font);
   font-size: 11.5px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
@@ -3686,8 +3683,8 @@ onBeforeUnmount(() => {
   padding: 0 10px 0 13px;
   border: 1px solid var(--card-border-subtle);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
-  box-shadow: var(--card-highlight);
+  background: var(--surface);
+  box-shadow: none;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
 }
@@ -3698,21 +3695,13 @@ onBeforeUnmount(() => {
   .page.proxies .node:hover:not(.selected):not(.locked) {
     background: var(--surface);
     border-color: var(--border-input);
-    box-shadow: var(--shadow-sm), var(--card-highlight);
-    transform: translateY(-1px);
+    box-shadow: var(--shadow-sm);
   }
 }
 .page.proxies .node.selected {
-  background: linear-gradient(
-    135deg,
-    color-mix(in srgb, var(--accent-soft) 90%, var(--surface)),
-    color-mix(in srgb, var(--accent-tint) 65%, var(--surface))
-  );
-  border-color: var(--accent-border);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent),
-    var(--shadow-sm),
-    var(--card-highlight);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 46%, transparent);
+  box-shadow: none;
 }
 .page.proxies .node.selected::before {
   content: '';

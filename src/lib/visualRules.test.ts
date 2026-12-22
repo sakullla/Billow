@@ -8,6 +8,7 @@ import {
   getVisualRuleGroups,
   getVisualRulePolicyTone,
   getVisualRuleTypeLabel,
+  ruleKindLabel,
   getVisualRuleTypeMeta,
   parseBatchVisualRules,
   prepareVisualRuleCandidate,
@@ -17,6 +18,16 @@ import {
 
 afterEach(() => {
   applyLocale('zh-CN')
+})
+
+describe('ruleKindLabel', () => {
+  it('names kernel rule kinds regardless of spelling and keeps unknown kinds verbatim', () => {
+    for (const kind of ['DomainSuffix', 'DOMAIN-SUFFIX', 'domain_suffix']) expect(ruleKindLabel(kind)).toBe('域名后缀')
+    expect(ruleKindLabel('GeoIP')).toBe('地区 GeoIP')
+    expect(ruleKindLabel('IPCIDR')).toBe('IP 网段')
+    expect(ruleKindLabel('Match')).toBe('兜底规则')
+    expect(ruleKindLabel('AND')).toBe('AND')
+  })
 })
 
 describe('visualRules metadata & grouping', () => {

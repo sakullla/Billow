@@ -24,6 +24,7 @@ import {
   processBasename,
   smartDecisionLabel,
 } from '../lib/format'
+import { ruleKindLabel } from '../lib/visualRules'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
@@ -731,7 +732,7 @@ const sortedRows = computed(() => {
     if (host && (row.host || '').trim() !== host) return false
     if (!tokens.length) return true
     return matchesTokens(
-      `${row.host} ${row.destination} ${row.process} ${row.rule} ${row.rule_payload} ${hopsOf(row).join(' ')} ${row.network} ${row.conn_type}`,
+      `${row.host} ${row.destination} ${row.process} ${row.rule} ${ruleKindLabel(row.rule)} ${row.rule_payload} ${hopsOf(row).join(' ')} ${row.network} ${row.conn_type}`,
       tokens,
     )
   })
@@ -3146,7 +3147,7 @@ function onMore(item: MenuItem) {
             </td>
             <td class="ellipsis" :title="row.rule_payload ? `${row.rule} ${row.rule_payload}` : row.rule">
               <span class="muted">
-                <HighlightText :text="row.rule" :query="query" />
+                <HighlightText :text="ruleKindLabel(row.rule)" :query="query" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="row.rule_payload" :query="query" /></span>
             </td>
             <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold /></td>
@@ -3240,7 +3241,7 @@ function onMore(item: MenuItem) {
               class="conn-rule-inline ellipsis muted"
               :title="row.rule_payload ? `${row.rule} (${row.rule_payload})` : row.rule"
             >
-              <HighlightText :text="row.rule" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="row.rule_payload" :query="query" /></span></template>
+              <HighlightText :text="ruleKindLabel(row.rule)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="row.rule_payload" :query="query" /></span></template>
             </span>
             <ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold />
           </div>

@@ -822,14 +822,6 @@ function consumeProfilesAction(request: ProfilesActionRequest | null) {
   }
 }
 
-watch(
-  () => store.profilesActionRequest.value,
-  (request) => {
-    if (request) consumeProfilesAction(request)
-  },
-  { immediate: true },
-)
-
 function hasOpenModal(): boolean {
   if (
     store.adding.value ||
@@ -1996,6 +1988,15 @@ const showRefreshBanner = computed(() => {
   if (store.busy.refreshAll) return true
   return !refreshBannerDismissed.value && done >= total
 })
+
+// Last in setup: an immediate request (palette or Rules → this page) touches refs declared all over this script.
+watch(
+  () => store.profilesActionRequest.value,
+  (request) => {
+    if (request) consumeProfilesAction(request)
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -3831,34 +3832,15 @@ textarea.pf-input {
 
 @media (hover: hover) {
   .card.profile:hover:not(.current) {
-    transform: translateY(-1px);
     border-color: var(--border-input);
-    box-shadow: var(--shadow-md), var(--card-highlight);
+    box-shadow: var(--shadow-sm);
   }
 }
 
 .card.profile.current {
-  background: linear-gradient(
-    158deg,
-    color-mix(in srgb, var(--accent-soft) 56%, var(--surface)) 0%,
-    var(--card-bg) 62%
-  );
-  border-color: var(--accent-border);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
-    var(--card-shadow),
-    var(--card-highlight);
-}
-
-.card.profile.current::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: var(--radius-card, 16px);
-  bottom: var(--radius-card, 16px);
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--accent);
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-tint);
 }
 
 .card.profile.failed:not(.current) {
@@ -3870,17 +3852,14 @@ textarea.pf-input {
   width: 36px;
   height: 36px;
   border-radius: 11px;
-  border: 1px solid var(--accent-border);
+  border: 0;
   background: var(--accent-soft);
   color: var(--accent-ink);
-  box-shadow: var(--card-highlight);
 }
 
 .profile:not(.current) .sub-icon {
-  border-color: var(--card-border-subtle);
-  background: var(--surface-2);
+  background: var(--control-track);
   color: var(--text-2);
-  box-shadow: none;
 }
 
 .profile .profile-name strong {
@@ -3933,20 +3912,11 @@ textarea.pf-input {
 .profile .usage {
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--card-border-subtle);
-  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
-}
-
-.card.profile.current .usage {
-  background: color-mix(in srgb, var(--surface) 64%, transparent);
-  border-color: color-mix(in srgb, var(--accent-border) 50%, var(--card-border-subtle));
+  gap: 8px;
 }
 
 .profile .usage-bar {
-  height: 7px;
+  height: 6px;
   border-radius: var(--radius-pill);
   background: var(--control-track);
 }

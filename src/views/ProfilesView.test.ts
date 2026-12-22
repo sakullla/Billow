@@ -429,10 +429,10 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head\)\s*\{[^}]*flex-wrap:\s*nowrap;/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/)
     expect(source).not.toMatch(/:global\(\.compact \.page\.profiles \.page-head > \.min0\)\s*\{[^}]*flex:\s*1 1 100%;/)
-    // Residual --hero-glow wash is removed; active cards use unified flagship border/accent bar & compliant mobile tools.
+    // Residual --hero-glow wash is removed; active cards use one accent outline & compliant mobile tools.
     expect(source).not.toContain('var(--hero-glow)')
     expect(sharedCss).not.toContain('var(--hero-glow)')
-    expect(source).toMatch(/\.card\.profile\.current::before\s*\{[^}]*top:\s*var\(--radius-card,\s*16px\);[^}]*bottom:\s*var\(--radius-card,\s*16px\);[^}]*background:\s*var\(--accent\);/)
+    expect(source).toMatch(/\.card\.profile\.current\s*\{[^}]*border-color:\s*color-mix\(in srgb, var\(--accent\)[^}]*box-shadow:\s*0 0 0 3px var\(--accent-tint\);/)
     expect(source).toMatch(/:global\(\.compact \.page\.profiles \.page-head \.head-actions \.btn\)\s*\{[^}]*min-width:\s*var\(--touch-min,\s*44px\);[^}]*min-height:\s*var\(--touch-min,\s*44px\);/)
     // Compact cards with a status badge hide the switch cue across all locales (including zh-CN); the badge-styled touch cue is gone, and compact header chrome stays tight with >=44px hit targets.
     expect(sharedCss).not.toContain('.profile-touch-cue')
@@ -588,6 +588,29 @@ describe('ProfilesView R3/R8 competitive parity: clipboard banner, menu actions,
     await flushPromises()
     expect(store.profilesActionRequest.value).toBeNull()
     expect(document.querySelector('[data-testid="composite-modal-form"]')).not.toBeNull()
+  })
+
+  it.each([
+    ['visual-rules', '[role="dialog"]'],
+    ['override-library', '[role="dialog"]'],
+    ['snapshots', '[data-testid="snapshots-modal"]'],
+    ['custom-nodes', '[role="dialog"]'],
+    ['composite', '[data-testid="composite-modal-form"]'],
+  ] as const)('opens %s when the request is already waiting before the page mounts (palette from another page)', async (action, selector) => {
+    vi.useFakeTimers()
+    const store = createStore(createDemoBackend())
+    store.start()
+    await settle(200)
+    store.openProfilesAction(action)
+    const wrapper = mount(ProfilesView, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    await vi.dynamicImportSettled()
+    await settle(200)
+    expect(store.profilesActionRequest.value).toBeNull()
+    expect(document.querySelector(selector)).not.toBeNull()
   })
 
   it('runs full override pipeline preview inside the inline override editor with stage switching and truncation notice', async () => {

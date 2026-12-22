@@ -1201,10 +1201,10 @@ describe('UI/UX polish', () => {
       await flushPromises()
       expect(writeText).toHaveBeenCalledWith(expect.stringContaining(','))
 
-      const kindTag = wrapper.findAll('[data-testid="rule-kind-tag"]').find((b) => b.text() === 'RuleSet')!
+      const kindTag = wrapper.findAll('[data-testid="rule-kind-tag"]').find((b) => b.text() === '规则集引用')!
       await kindTag.trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('[data-testid="rule-row"]').every((r) => r.text().includes('RuleSet'))).toBe(true)
+      expect(wrapper.findAll('[data-testid="rule-row"]').every((r) => r.text().includes('规则集引用'))).toBe(true)
 
       const jumpProvider = wrapper.find('[data-testid="rule-open-provider"]')
       expect(jumpProvider.exists()).toBe(true)

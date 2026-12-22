@@ -13,6 +13,7 @@ import SelectField from '../components/SelectField.vue'
 import Skeleton from '../components/Skeleton.vue'
 import { compareText, formatRelative } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
+import { ruleKindLabel } from '../lib/visualRules'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
@@ -143,7 +144,7 @@ const proxies = computed(() => countsOf(rules.value.map((rule) => rule.proxy)))
 
 const kindOptions = computed(() => [
   { value: 'all', get label() { return tr('全部类型') }, hint: String(rules.value.length) },
-  ...kinds.value.map(([name, count]) => ({ value: name, label: name, hint: String(count) })),
+  ...kinds.value.map(([name, count]) => ({ value: name, label: ruleKindLabel(name), hint: String(count) })),
 ])
 const proxyOptions = computed(() => [
   { value: 'all', get label() { return tr('全部策略') }, hint: String(proxies.value.length) },
@@ -170,7 +171,7 @@ const filtered = computed(() => {
     if (kind.value !== 'all' && rule.kind !== kind.value) return false
     if (proxy.value !== 'all' && rule.proxy !== proxy.value) return false
     if (!tokens.length) return true
-    return matchesTokens(`${rule.kind} ${rule.payload} ${rule.proxy}`, tokens)
+    return matchesTokens(`${rule.kind} ${ruleKindLabel(rule.kind)} ${rule.payload} ${rule.proxy}`, tokens)
   })
   if (sort.value === 'hits') {
     list.sort((a, b) => (b.rule.hit_count ?? -1) - (a.rule.hit_count ?? -1) || a.index - b.index)
@@ -1145,7 +1146,7 @@ function onMore(item: MenuItem) {
           <div class="rule-matcher-hit-main">
             <span class="tag accent">{{ tr('命中规则') }}</span>
             <span class="mono small muted">#{{ matchResult.matched.row_index + 1 }}</span>
-            <span class="tag">{{ matchResult.matched.kind }}</span>
+            <span class="tag" :title="matchResult.matched.kind">{{ ruleKindLabel(matchResult.matched.kind) }}</span>
             <span v-if="matchResult.matched.payload" class="mono ellipsis">{{ matchResult.matched.payload }}</span>
             <span class="muted" aria-hidden="true">→</span>
             <span class="rule-proxy" :data-policy="matchResult.matched.proxy.toUpperCase()">
@@ -1206,7 +1207,7 @@ function onMore(item: MenuItem) {
             >
               <div class="rule-matcher-item-main">
                 <span class="mono muted">#{{ item.row_index + 1 }}</span>
-                <span class="tag">{{ item.kind }}</span>
+                <span class="tag" :title="item.kind">{{ ruleKindLabel(item.kind) }}</span>
                 <span v-if="item.payload" class="mono ellipsis">{{ item.payload }}</span>
                 <span class="muted" aria-hidden="true">→</span>
                 <span class="mono">{{ item.proxy }}</span>
@@ -1236,7 +1237,7 @@ function onMore(item: MenuItem) {
               <div class="rule-matcher-item-body">
                 <div class="rule-matcher-item-main">
                   <span class="mono muted">#{{ item.row_index + 1 }}</span>
-                  <span class="tag">{{ item.kind }}</span>
+                  <span class="tag" :title="item.kind">{{ ruleKindLabel(item.kind) }}</span>
                   <span v-if="item.payload" class="mono ellipsis">{{ item.payload }}</span>
                   <span class="muted" aria-hidden="true">→</span>
                   <span class="mono">{{ item.proxy }}</span>
@@ -1433,7 +1434,7 @@ function onMore(item: MenuItem) {
             data-testid="rule-kind-tag"
             @click="kind = kind === rule.kind ? 'all' : rule.kind"
           >
-            <HighlightText :text="rule.kind" :query="query" />
+            <HighlightText :text="ruleKindLabel(rule.kind)" :query="query" />
           </button>
           <span v-if="rule.disabled" class="tag warn rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>

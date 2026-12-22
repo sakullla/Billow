@@ -1,4 +1,5 @@
 import { tr } from './i18n'
+import { normalizeRuleKind } from './rule-keys'
 import {
   formatVisualRuleLine,
   VISUAL_RULE_TYPES,
@@ -269,6 +270,21 @@ export function getVisualRuleTypeMeta(type: VisualRuleType): VisualRuleTypeMeta 
 
 export function getVisualRuleTypeLabel(type: VisualRuleType): string {
   return VISUAL_RULE_TYPE_META[type].label
+}
+
+const RULE_KIND_META = new Map(
+  VISUAL_RULE_TYPE_LIST.map((item) => [normalizeRuleKind(item.type), item] as const),
+)
+
+/**
+ * Readable name for a kernel rule kind (`DomainSuffix`, `IP-CIDR`, `GEOIP`…).
+ * Kinds without a translation (AND/OR/NOT, vendor types) keep the kernel spelling.
+ */
+export function ruleKindLabel(kind: string): string {
+  const key = normalizeRuleKind(kind)
+  if (key === 'match' || key === 'final') return tr('兜底规则')
+  if (key === 'ipcidr') return tr('IP 网段')
+  return RULE_KIND_META.get(key)?.label ?? kind
 }
 
 export function getVisualRulePolicyTone(policy: string, hasWarning = false): VisualRulePolicyTone {

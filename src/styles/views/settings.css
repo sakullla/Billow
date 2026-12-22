@@ -1,6 +1,6 @@
 /* ═══════════════════════════════════════════════════════════════════════════
    Settings & Tools Views — Unified Modern Flagship Workspace.
-   - Desktop: centered 780px single-column workspace with translucent frosted
+   - Desktop: centered 780px single-column workspace with a quiet underline
      horizontal category bar (preserving vDragScroll), unified search, and
      hairline-bordered grouped cards with zero duplicate titles.
    - Mobile: grouped list with theme-aware two-tone icons, single-line root rows, frosted single-title
@@ -30,7 +30,7 @@
   flex: none;
 }
 
-/* Desktop unified flagship frosted single-row scrollable category bar (vDragScroll + wheel + overflow edge cues) */
+/* Desktop underline single-row scrollable category bar (vDragScroll + wheel + overflow edge cues) */
 .settings-nav-shell {
   position: relative;
   min-width: 0;
@@ -39,23 +39,21 @@
 .settings-nav-shell::after {
   content: '';
   position: absolute;
-  top: 2px;
-  bottom: 2px;
-  width: 24px;
+  top: 0;
+  bottom: 1px;
+  width: 28px;
   pointer-events: none;
   z-index: 1;
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease);
 }
 .settings-nav-shell::before {
-  left: 2px;
-  border-radius: calc(var(--radius-card) - 2px) 0 0 calc(var(--radius-card) - 2px);
-  background: linear-gradient(to right, var(--surface) 0%, transparent 100%);
+  left: 0;
+  background: linear-gradient(to right, var(--bg) 0%, transparent 100%);
 }
 .settings-nav-shell::after {
-  right: 2px;
-  border-radius: 0 calc(var(--radius-card) - 2px) calc(var(--radius-card) - 2px) 0;
-  background: linear-gradient(to left, var(--surface) 0%, transparent 100%);
+  right: 0;
+  background: linear-gradient(to left, var(--bg) 0%, transparent 100%);
 }
 .settings-nav-shell.overflow-left::before {
   opacity: 0.9;
@@ -67,18 +65,12 @@
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: 20px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   touch-action: pan-x pan-y;
   scrollbar-width: none;
-  padding: 4px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--card-border);
-  background: var(--card-bg);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--card-shadow), var(--card-highlight);
+  box-shadow: inset 0 -1px 0 var(--separator);
 }
 .settings-nav-bar::-webkit-scrollbar {
   display: none;
@@ -90,10 +82,9 @@
   justify-content: center;
   gap: 7px;
   flex: 0 0 auto;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: var(--radius-control);
-  color: var(--text-2);
+  height: 40px;
+  padding: 0 2px;
+  color: var(--text-3);
   font-size: var(--text-md);
   font-weight: 540;
   text-align: center;
@@ -103,26 +94,33 @@
     color var(--dur-fast) var(--ease),
     box-shadow var(--dur-fast) var(--ease);
 }
-@media (max-width: 1440px) {
-  .settings-tab {
-    gap: 6px;
-    padding: 0 11px;
-  }
-}
 .settings-tab-label {
   min-width: 0;
 }
+.settings-tab::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: transparent;
+  transition: background var(--dur-fast) var(--ease);
+}
+.settings-tab.active::after {
+  background: var(--accent);
+}
+.settings-tab:focus-visible {
+  outline-offset: -3px;
+  border-radius: var(--radius-sm);
+}
 .settings-tab:hover:not(.active) {
-  background: var(--hover);
   color: var(--text);
 }
 .settings-tab.active {
-  background: color-mix(in srgb, var(--accent-soft) 88%, var(--surface));
-  color: var(--accent-ink);
+  color: var(--text);
   font-weight: 620;
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
-    var(--shadow-sm);
 }
 
 /* Unified Flagship Search Field */
@@ -543,8 +541,19 @@
   gap: 4px;
   padding: 3px;
   border-radius: calc(var(--radius-control) + 3px);
-  border: 1px solid var(--card-border-subtle);
+  border: 0;
   background: var(--control-track);
+}
+/* Desktop sub-tabs hug their labels; stretched segments read as three empty buttons. */
+.settings-desktop .settings-subtabs {
+  display: inline-flex;
+  align-self: flex-start;
+  max-width: 100%;
+}
+.settings-desktop .settings-subtab {
+  min-height: 30px;
+  padding: 0 14px;
+  font-size: var(--type-footnote);
 }
 .settings-subtab {
   display: flex;

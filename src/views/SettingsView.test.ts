@@ -1517,7 +1517,8 @@ describe('SettingsView & panes (T7)', () => {
     const settingsCss = readFileSync(join(__dirname, '..', 'styles', 'views', 'settings.css'), 'utf8')
 
     // Unified flagship horizontal category bar & tinted semantic category icons (no solid iOS/Android square override or legacy Fluent pivot).
-    expect(settingsCss).toMatch(/\.settings-nav-bar\s*\{[^}]*background:\s*var\(--card-bg\);[^}]*backdrop-filter:\s*var\(--glass-blur\)/s)
+    expect(settingsCss).toMatch(/\.settings-nav-bar\s*\{[^}]*box-shadow:\s*inset 0 -1px 0 var\(--separator\)/s)
+    expect(settingsCss).toMatch(/\.settings-tab\.active::after\s*\{[^}]*background:\s*var\(--accent\)/s)
     expect(settingsCss).not.toContain(":root[data-platform='windows'] .settings-nav-bar")
     expect(settingsCss).not.toContain('--cat-solid:')
 
@@ -2069,12 +2070,6 @@ describe('SettingsView & panes (T7)', () => {
     expect(css).toMatch(/\.settings-nav-bar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/s)
     expect(css).not.toMatch(/\.settings-nav-bar\s*\{[^}]*flex-wrap:\s*wrap;/s)
     expect(css).toMatch(/\.settings-nav-shell\.overflow-right::after/)
-
-    // Responsive 1440px .settings-tab override must appear after base .settings-tab so it is not overridden by cascade order.
-    const baseTabIdx = css.indexOf('\n.settings-tab {')
-    const mediaTabIdx = css.indexOf('@media (max-width: 1440px)')
-    expect(baseTabIdx).toBeGreaterThan(-1)
-    expect(mediaTabIdx).toBeGreaterThan(baseTabIdx)
 
     // Transitioning from compact -> desktop attaches ResizeObserver to navEl and refreshes overflow indicators.
     const observed: Element[] = []

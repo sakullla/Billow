@@ -48,6 +48,15 @@
   gap: 8px;
 }
 
+/* Scope and outbound filter the data (left); the view switch only changes presentation (right). */
+.shell:not(.compact) .conn-toolbar [data-testid='connection-view-mode'] {
+  order: 2;
+  margin-left: auto;
+}
+.shell:not(.compact) .main > .page:is(.connections, .logs, .rules) {
+  padding-bottom: var(--page-pad);
+}
+
 @media (max-width: 1180px) {
   .shell:not(.compact) .log-toolbar,
   .shell:not(.compact) .rule-toolbar {
@@ -845,13 +854,13 @@ html[data-col-resizing] * {
   gap: 10px;
   height: 50px;
   box-sizing: border-box;
-  padding: 0 14px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--separator);
   font-size: var(--text-md);
   transition: background var(--dur-fast) var(--ease);
 }
 .rule-row:hover {
-  background: var(--accent-tint);
+  background: var(--hover);
 }
 .rule-row:last-of-type {
   border-bottom: 0;
@@ -875,6 +884,10 @@ html[data-col-resizing] * {
 .compact .rule-kind-cell {
   display: contents;
 }
+.rule-kind-cell > .tag-btn:not(.accent):not(:hover) {
+  background: var(--control-track);
+  font-weight: 540;
+}
 .rule-head-main,
 .shell:not(.compact) .rule-payload {
   flex: 1 1 0;
@@ -896,6 +909,17 @@ html[data-col-resizing] * {
   width: var(--col-rule-proxy, 136px);
   max-width: var(--col-rule-proxy, 136px);
 }
+/* Small desktop windows: the policy is the answer, so it keeps its width and the last-hit time yields. */
+@media (max-width: 920px) {
+  .shell:not(.compact) .rule-head-proxy,
+  .shell:not(.compact) .rule-proxy {
+    flex-shrink: 0;
+    width: 104px;
+  }
+  .shell:not(.compact) .rule-last-hit {
+    display: none;
+  }
+}
 .rule-proxy {
   display: flex;
   flex-direction: column;
@@ -914,12 +938,10 @@ html[data-col-resizing] * {
   padding: 2px 9px;
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
   color: var(--accent-ink);
 }
 .rule-proxy[data-policy='DIRECT'] .rule-proxy-badge {
   background: var(--good-soft);
-  border-color: color-mix(in srgb, var(--good) 24%, transparent);
   color: var(--good-ink);
 }
 .rule-proxy[data-policy='REJECT'] .rule-proxy-badge,
@@ -1255,6 +1277,7 @@ html[data-col-resizing] * {
 }
 .provider-actions {
   display: flex;
+  align-items: center;
   gap: 2px;
   position: relative;
   z-index: 1;
@@ -1268,28 +1291,44 @@ html[data-col-resizing] * {
   height: 36px;
   border-radius: 10px;
   background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
   color: var(--text-2);
 }
 .provider-glyph.proxy {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .provider-glyph.rule {
   background: var(--tint-violet);
-  border-color: color-mix(in srgb, var(--tint-violet-ink) 22%, transparent);
   color: var(--tint-violet-ink);
 }
 .geo-glyph {
   background: var(--tint-cyan);
-  border-color: color-mix(in srgb, var(--tint-cyan-ink) 22%, transparent);
   color: var(--tint-cyan-ink);
 }
 .geo-glyph.warn {
   background: var(--fair-soft);
-  border-color: color-mix(in srgb, var(--fair) 26%, transparent);
   color: var(--fair-ink);
+}
+/* Quota aligns with the title text, not the glyph (glyph 36px + gap). */
+.compact-usage {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+  padding-left: calc(36px + var(--space-3));
+}
+.compact-usage .usage-bar {
+  flex: 0 1 260px;
+  min-width: 60px;
+}
+.compact-usage > .small {
+  flex: none;
+}
+.provider-chevron {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  color: var(--text-4);
 }
 .provider-meta {
   display: flex;

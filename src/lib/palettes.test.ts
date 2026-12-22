@@ -266,11 +266,10 @@ describe('palette metadata single source of truth', () => {
     expect(proxiesProfilesCss).not.toMatch(/\.profile:focus\s*\{/)
     expect(proxiesProfilesCss).toContain('.profile:focus-visible')
     expect(toolsCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
-    // Home card order comes from the template; wide windows place cards by grid area with auto 1fr rows.
+    // Home card order comes from the template; wide windows span the dashboard row over groups + info.
     expect(homeCss).not.toMatch(/display:\s*contents/)
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
-    expect(homeCss).toMatch(/grid-template-areas:\s*'connect groups'\s*'info groups'/)
-    expect(homeCss).toMatch(/grid-template-rows:\s*auto 1fr/)
+    expect(homeCss).toMatch(/grid-template-areas:\s*'connect connect'\s*'groups info'/)
   })
 
   it('keeps unified translucent glass secondary text AA-readable and feeds palette gradients to appearance previews', () => {
@@ -281,10 +280,10 @@ describe('palette metadata single source of truth', () => {
     const darkMedia = extractBlockTokens(tokensCss, ":root:not([data-theme='light'])")
     expect(darkMedia['--text-3']).toBe(dark['--text-3'])
     // Crisp porcelain light & obsidian dark neutral ladders + subtle top ambient accent glow.
-    expect(light['--surface-2']).toBe('#f3f6fb')
-    expect(light['--sunken']).toBe('#e9eef5')
-    expect(dark['--surface-2']).toBe('#202632')
-    expect(dark['--sunken']).toBe('#28303e')
+    expect(light['--surface-2']).toBe('#f4f5f8')
+    expect(light['--sunken']).toBe('#e9ebf0')
+    expect(dark['--surface-2']).toBe('#22252d')
+    expect(dark['--sunken']).toBe('#2b2f39')
     for (const [label, block] of [
       ['light', light],
       ['dark', dark],
@@ -437,12 +436,12 @@ describe('palette metadata single source of truth', () => {
     expect(getPlatformSurfaceBg('ios', true)).toBe('#000000')
     expect(getPlatformSurfaceBg('android', false)).toBe('#f2f2f7')
     expect(getPlatformSurfaceBg('android', true)).toBe('#000000')
-    expect(getPlatformSurfaceBg('macos', false)).toBe('#f8fafc')
-    expect(getPlatformSurfaceBg('macos', true)).toBe('#0b0e14')
-    expect(getPlatformSurfaceBg('windows', false)).toBe('#f8fafc')
-    expect(getPlatformSurfaceBg('windows', true)).toBe('#0b0e14')
-    expect(getPlatformSurfaceBg('linux', false)).toBe('#f8fafc')
-    expect(getPlatformSurfaceBg('linux', true)).toBe('#0b0e14')
+    expect(getPlatformSurfaceBg('macos', false)).toBe('#f8f9fb')
+    expect(getPlatformSurfaceBg('macos', true)).toBe('#0d0e12')
+    expect(getPlatformSurfaceBg('windows', false)).toBe('#f8f9fb')
+    expect(getPlatformSurfaceBg('windows', true)).toBe('#0d0e12')
+    expect(getPlatformSurfaceBg('linux', false)).toBe('#f8f9fb')
+    expect(getPlatformSurfaceBg('linux', true)).toBe('#0d0e12')
     expect(getPlatformSurfaceBg('unknown', false)).toBe(NEUTRAL_LIGHT.bg)
     expect(getPlatformSurfaceBg(null, true)).toBe(NEUTRAL_DARK.bg)
 

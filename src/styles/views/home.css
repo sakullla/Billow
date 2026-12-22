@@ -2,9 +2,8 @@
    Home View — Unified Modern Flagship Control Center.
    Single cross-platform visual language across macOS, Windows, Linux, iOS,
    and Android. Template order matches mobile order; wide desktop places
-   regions by grid area with grid-template-rows: auto 1fr and align-items:
-   start so Subscription/Info always sits directly beneath the primary column
-   with zero vertical blank gap when Proxy Groups expands.
+   regions by grid area so the dashboard row (control + telemetry + tools) spans the
+   full width and Proxy Groups / Overview share equal columns beneath it.
    Shared card frosted glass surfaces and solid fallbacks live in base.css.
    ═══════════════════════════════════════════════════════════════════════════ */
 
@@ -26,7 +25,7 @@
   border: 1px solid var(--card-border);
   border-radius: var(--radius-pill);
   background: var(--surface);
-  box-shadow: var(--card-shadow), var(--card-highlight);
+  box-shadow: none;
   color: var(--text-2);
   font: inherit;
   font-size: var(--type-footnote);
@@ -75,19 +74,28 @@
 .compact .home-grid {
   gap: var(--space-3);
 }
-@media (min-width: 1024px) {
+@media (min-width: 1000px) {
   .shell:not(.compact) .home-grid {
-    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-    grid-template-rows: auto 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas:
-      'connect groups'
-      'info groups';
-    gap: var(--space-4);
+      'connect connect'
+      'groups info';
+    gap: var(--space-5) var(--space-4);
     align-items: start;
   }
   .shell:not(.compact) .home-connect { grid-area: connect; }
   .shell:not(.compact) .home-groups { grid-area: groups; }
   .shell:not(.compact) .home-info { grid-area: info; }
+  /* Dashboard row: control center and live telemetry share one height; quick tools close the block. */
+  .shell:not(.compact) .home-connect {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-3) var(--space-4);
+  }
+  .shell:not(.compact) .home-connect > .home-tools-strip,
+  .shell:not(.compact) .home-connect:not(:has(> .home-telemetry)) > .home-control-center {
+    grid-column: 1 / -1;
+  }
 }
 
 /* ───────────── Primary Column Stack & Unified Flagship Panel ───────────── */
@@ -119,10 +127,7 @@
     box-shadow var(--dur-base) var(--ease);
 }
 .home-control-center.on:not(.bare) {
-  border-color: var(--accent-border);
-  box-shadow:
-    var(--card-shadow),
-    var(--card-highlight);
+  border-color: color-mix(in srgb, var(--good) 26%, var(--card-border));
 }
 .home-control-center.bare {
   border-color: color-mix(in srgb, var(--fair) 42%, var(--card-border));
@@ -154,8 +159,8 @@
 .home-control-center.on:not(.bare) .home-hero-band::before {
   background: linear-gradient(
     180deg,
-    color-mix(in srgb, var(--accent) 6.5%, transparent) 0%,
-    color-mix(in srgb, var(--accent) 1.5%, transparent) 48%,
+    color-mix(in srgb, var(--good) 6%, transparent) 0%,
+    color-mix(in srgb, var(--good) 1.5%, transparent) 52%,
     transparent 100%
   );
 }
@@ -194,9 +199,9 @@
 }
 .home-status-word {
   margin: 0;
-  font-size: 20px;
-  font-weight: 720;
-  letter-spacing: -0.024em;
+  font-size: 21px;
+  font-weight: 680;
+  letter-spacing: -0.02em;
   line-height: 1.2;
   color: var(--text);
 }
@@ -373,6 +378,7 @@
 
 /* Docked Controls inside Control Center (flush architectural bands, zero nested card clutter) */
 .home-controls-dock {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -445,9 +451,9 @@
 }
 
 .home-takeover-band {
+  flex: 1 1 auto;
   gap: 0;
   padding: 0;
-  background: color-mix(in srgb, var(--bg) 42%, var(--surface));
 }
 .home-takeover-hint {
   display: flex;
@@ -459,6 +465,7 @@
   font-weight: 580;
 }
 .home-takeover-grid {
+  flex: 1 1 auto;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0;
@@ -471,9 +478,10 @@
 .home-takeover-cell {
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 2px;
   min-width: 0;
-  padding: 11px 16px;
+  padding: 12px 16px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -492,10 +500,7 @@
   }
 }
 .home-takeover-cell:hover {
-  background: color-mix(in srgb, var(--surface) 64%, transparent);
-}
-.home-takeover-cell.active {
-  background: var(--surface);
+  background: var(--hover);
 }
 .home-takeover-cell.busy {
   cursor: progress;
@@ -513,9 +518,8 @@
   width: 26px;
   height: 26px;
   border-radius: 7px;
-  border: 1px solid var(--card-border-subtle);
-  background: var(--accent-tint);
-  color: color-mix(in srgb, var(--text-3) 60%, var(--accent-ink));
+  background: var(--control-track);
+  color: var(--text-3);
   transition:
     background var(--dur-fast) var(--ease),
     border-color var(--dur-fast) var(--ease),
@@ -523,7 +527,6 @@
 }
 .home-takeover-icon.active {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .home-takeover-title {
@@ -561,6 +564,15 @@
   flex: none;
   align-items: center;
   gap: 4px;
+}
+/* A clipped half sentence explains nothing: narrow two-column windows keep just the labelled switch. */
+@media (min-width: 1000px) and (max-width: 1199px) {
+  .shell:not(.compact) .home-mode-hint {
+    display: none;
+  }
+  .shell:not(.compact) .home-mode-seg {
+    flex: 1 1 auto;
+  }
 }
 /* Narrow two-column desktop (~1024–1200): keep 系统代理 / TUN 模式 readable instead of ellipsized (R10). */
 @media (min-width: 1024px) and (max-width: 1199px) {
@@ -626,7 +638,6 @@
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  border: 1px solid var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--accent-ink);
 }
@@ -718,6 +729,26 @@
   gap: 7px;
   padding: 10px 14px 11px;
 }
+.shell:not(.compact) .home-telemetry-live {
+  flex: 1 1 auto;
+  justify-content: space-between;
+}
+.home-telemetry-idle {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 112px;
+  padding: 16px;
+  border-top: 1px solid var(--separator);
+  color: var(--text-3);
+  font-size: var(--type-footnote);
+}
+.home-telemetry-idle .icon {
+  color: var(--text-4);
+}
 .home-rates {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -759,9 +790,9 @@
 }
 .home-rate-value {
   overflow: hidden;
-  font-size: 20px;
-  font-weight: 700;
-  letter-spacing: -0.024em;
+  font-size: 23px;
+  font-weight: 640;
+  letter-spacing: -0.025em;
   line-height: 1.16;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -787,10 +818,9 @@
 }
 .home-chart {
   min-width: 0;
-  padding: 4px 8px 5px;
-  border-radius: var(--radius-control);
+  padding: 4px 0 0;
   border: 0;
-  background: color-mix(in srgb, var(--bg) 36%, transparent);
+  background: transparent;
 }
 .home-chart .chart-wrap {
   gap: 2px;
@@ -802,6 +832,11 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-3);
   min-width: 0;
+}
+@media (min-width: 1000px) {
+  .shell:not(.compact) .home-tools-strip {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }
 .compact .home-tools-strip {
   gap: var(--space-2);
@@ -857,7 +892,6 @@
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  border: 1px solid var(--card-border-subtle);
   background: var(--surface-2);
   color: var(--text-2);
   transition:
@@ -867,17 +901,22 @@
 }
 .home-tool-icon[data-tone='cyan'] {
   background: var(--tint-cyan);
-  border-color: color-mix(in srgb, var(--tint-cyan-ink) 24%, transparent);
   color: var(--tint-cyan-ink);
 }
 .home-tool-icon[data-tone='violet'] {
   background: var(--tint-violet);
-  border-color: color-mix(in srgb, var(--tint-violet-ink) 24%, transparent);
   color: var(--tint-violet-ink);
+}
+.home-tool-icon[data-tone='amber'] {
+  background: var(--tint-amber);
+  color: var(--tint-amber-ink);
+}
+.home-tool-icon[data-tone='blue'] {
+  background: var(--tint-blue);
+  color: var(--tint-blue-ink);
 }
 .home-tool-icon.active {
   background: var(--accent-soft);
-  border-color: var(--accent-border);
   color: var(--accent-ink);
 }
 .home-tool-title {
@@ -933,7 +972,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: 24px;
+  min-height: 28px;
   padding: 0 4px 0 8px;
 }
 .compact .home-section-head {
@@ -1059,7 +1098,6 @@
   width: 32px;
   height: 32px;
   border-radius: 10px;
-  border: 1px solid var(--card-border-subtle);
   background: var(--accent-tint);
 }
 .home-groups .group-row-icon.has-icon {
@@ -1225,6 +1263,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.home-row-sub.wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 1.4;
+  white-space: normal;
+}
 .home-row-sub.text-error {
   color: var(--poor-ink);
 }
@@ -1382,6 +1427,22 @@
   pointer-events: none;
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, transparent) 0%, transparent 56%);
 }
+/* Desktop first run: the welcome content owns the workspace instead of a card stuck to the top edge. */
+.shell:not(.compact) .home-welcome {
+  justify-content: center;
+  min-height: calc(100vh - 116px);
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.shell:not(.compact) .home-welcome::before {
+  background: none;
+}
+.shell:not(.compact) .home-welcome.over {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
 .home-welcome.over {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-ring), var(--card-shadow);
@@ -1393,8 +1454,9 @@
   letter-spacing: -0.025em;
 }
 .home-welcome-sub {
-  max-width: 36ch;
+  max-width: 48ch;
   margin: 0;
+  text-wrap: balance;
   color: var(--text-3);
   font-size: var(--type-secondary);
 }
@@ -1425,8 +1487,9 @@
   background: color-mix(in srgb, var(--surface-2) 72%, transparent);
 }
 .home-welcome-hint {
-  max-width: 44ch;
+  max-width: 56ch;
   margin: 2px 0 0;
+  text-wrap: balance;
   color: var(--text-3);
   font-size: var(--type-caption);
 }

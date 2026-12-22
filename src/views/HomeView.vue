@@ -834,7 +834,7 @@ onBeforeUnmount(() => {
     </section>
 
     <template v-else>
-      <LargeTitleHeader title="Billow" class="home-title">
+      <LargeTitleHeader :title="compact ? 'Billow' : tr('首页')" class="home-title">
         <template #actions>
           <button
             v-if="desktop && !serverMode && snap.mixed_port"
@@ -1157,7 +1157,7 @@ onBeforeUnmount(() => {
                 <TrafficChart
                   :up="store.traffic.value.up"
                   :down="store.traffic.value.down"
-                  :height="compact ? 56 : 66"
+                  :height="compact ? 56 : 64"
                   scale="sqrt"
                   :samples="store.trafficSamples.value"
                   :live="{ up: snap.upload, down: snap.download }"
@@ -1171,6 +1171,11 @@ onBeforeUnmount(() => {
                   </template>
                 </TrafficChart>
               </div>
+            </div>
+            <!-- Desktop keeps the panel beside the control center, so an idle session says what will appear here. -->
+            <div v-else-if="!compact" class="home-telemetry-idle" data-testid="telemetry-idle">
+              <Icon name="activity" :size="20" :stroke="1.6" aria-hidden="true" />
+              <span>{{ tr('连接后显示实时速率与流量曲线') }}</span>
             </div>
           </section>
 
@@ -1215,6 +1220,42 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="home-tool-title">{{ tr('网络检测') }}</span>
                 <span class="home-tool-sub">{{ tr('服务可用性') }}</span>
+              </span>
+            </button>
+            <button
+              v-if="!compact"
+              type="button"
+              class="card home-panel home-tool-tile"
+              data-testid="home-tool-bandwidth"
+              @click="store.openBandwidthTest()"
+            >
+              <span class="home-tool-inner">
+                <span class="home-tool-top">
+                  <span class="home-tool-icon" data-tone="amber" aria-hidden="true">
+                    <Icon name="url-test" :size="15" />
+                  </span>
+                  <Icon name="chevron-right" :size="14" class="home-chevron" />
+                </span>
+                <span class="home-tool-title">{{ tr('带宽测速') }}</span>
+                <span class="home-tool-sub">{{ tr('下载与上传速度') }}</span>
+              </span>
+            </button>
+            <button
+              v-if="!compact"
+              type="button"
+              class="card home-panel home-tool-tile"
+              data-testid="home-tool-dns"
+              @click="store.openDnsQuery()"
+            >
+              <span class="home-tool-inner">
+                <span class="home-tool-top">
+                  <span class="home-tool-icon" data-tone="blue" aria-hidden="true">
+                    <Icon name="search" :size="15" />
+                  </span>
+                  <Icon name="chevron-right" :size="14" class="home-chevron" />
+                </span>
+                <span class="home-tool-title">{{ tr('DNS 查询') }}</span>
+                <span class="home-tool-sub">{{ tr('解析结果与出口') }}</span>
               </span>
             </button>
           </div>
@@ -1318,6 +1359,7 @@ onBeforeUnmount(() => {
         </section>
 
         <section class="home-section home-info">
+          <header v-if="!compact" class="home-section-head"><h2>{{ tr('概览') }}</h2></header>
           <div class="card home-list">
             <!-- Profile: name, freshness, quota and expiry; errors stay inline with their fix. -->
             <div
@@ -1514,7 +1556,7 @@ onBeforeUnmount(() => {
                   <span aria-hidden="true"> · </span>
                   <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
                 </span>
-                <span v-else class="home-row-sub">{{ t('exitIp.onDemandHint') }}</span>
+                <span v-else class="home-row-sub wrap">{{ t('exitIp.onDemandHint') }}</span>
               </span>
               <span class="home-row-value mono">
                 <span v-if="store.exitIpBusy.value" class="spinner xs" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />

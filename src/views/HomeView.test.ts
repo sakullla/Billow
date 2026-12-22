@@ -567,7 +567,8 @@ describe('HomeView one-screen layout (R3)', () => {
       expect(card().find(`[data-testid="${id}"]`).exists()).toBe(true)
     }
     expect(wrapper.find('[data-testid="mobile-profile-trigger"]').exists()).toBe(true)
-    expect(wrapper.find('.large-title-header h1').text()).toBe('Billow')
+    // The sidebar already carries the brand on desktop, so the page is titled by its place.
+    expect(wrapper.find('.large-title-header h1').text()).toBe('首页')
 
     // Mode: one tap on a segment; direct mode keeps the one-tap return to rule mode.
     const segment = (id: string) => card().find(`[data-testid="mode-segmented"] [data-value="${id}"]`)
@@ -618,7 +619,7 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(css).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
     // Desktop grid prevents giant vertical blank hole under connect when proxy groups expand.
-    expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-rows:\s*auto\s+1fr/s)
+    expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-areas:\s*'connect connect'\s*'groups info'/s)
     expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*align-items:\s*start/s)
   })
 
@@ -724,10 +725,11 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(telemetry.exists()).toBe(true)
     expect(telemetry.find('[data-testid="hero-node-pill"] .chain-box').exists()).toBe(true)
 
-    // 3. Compact 2-item Quick Action Strip: Connections+Runtime and Network Check only (no duplicate Exit IP tile).
+    // 3. Quick Action Strip: desktop adds bandwidth and DNS tools to Connections+Runtime and Network Check (no duplicate Exit IP tile).
     const strip = statusStack.find('[data-testid="home-quick-tools"]')
     expect(strip.exists()).toBe(true)
-    expect(strip.findAll('.home-tool-tile')).toHaveLength(2)
+    expect(strip.findAll('.home-tool-tile')).toHaveLength(4)
+    expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="home-tool-exit-ip"]').exists()).toBe(false)
 
     const connTile = strip.find('[data-testid="home-tool-connections"]')
@@ -744,6 +746,7 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     await settle(1500)
     expect(store.connected.value).toBe(true)
     expect(telemetry.find('[data-testid="rates"]').exists()).toBe(true)
+    expect(telemetry.find('[data-testid="telemetry-idle"]').exists()).toBe(false)
     expect(telemetry.find('[data-testid="traffic-card"]').exists()).toBe(true)
     expect(wrapper.findAll('[data-testid="runtime"]')).toHaveLength(1)
     expect(connTile.find('[data-testid="runtime"]').exists()).toBe(true)
@@ -765,6 +768,14 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     await checkTile.trigger('click')
     await flushPromises()
     expect(store.networkCheck.value?.tab).toBe('services')
+
+    // Tiles 3 and 4 open their dialogs in place.
+    store.closeNetworkCheck()
+    await strip.find('[data-testid="home-tool-dns"]').trigger('click')
+    expect(store.dnsQueryOpen.value).toBe(true)
+    await strip.find('[data-testid="home-tool-bandwidth"]').trigger('click')
+    expect(store.bandwidthTestRequest.value).not.toBeNull()
+    expect(store.page.value).toBe('home')
 
     // home.css abolishes wispy --hero-glow washes and scrolling backdrop-filter overhead,
     // honors >=44pt mobile touch targets, allows full-width wrapping Quick Action titles,

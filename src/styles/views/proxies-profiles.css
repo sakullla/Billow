@@ -290,8 +290,7 @@
 @media (hover: hover) {
   .profile:hover:not(.current) {
     border-color: var(--border-input);
-    box-shadow: var(--shadow-md), var(--card-highlight);
-    transform: translateY(-1px);
+    box-shadow: var(--shadow-sm);
   }
 }
 .profile:focus-visible {
@@ -300,16 +299,9 @@
 }
 .profile.current,
 .card.profile.active {
-  background: linear-gradient(
-    158deg,
-    color-mix(in srgb, var(--accent-soft) 56%, var(--surface)) 0%,
-    var(--card-bg) 62%
-  );
-  border-color: var(--accent-border);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent),
-    var(--card-shadow),
-    var(--card-highlight);
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow: 0 0 0 3px var(--accent-tint);
   cursor: default;
 }
 .profile.failed:not(.current) {

@@ -199,8 +199,9 @@ describe('design system & stylesheet guards', () => {
     expect(base).toMatch(/\.compact \.page\s*\{[^}]*padding-bottom:\s*calc\(var\(--dock-clearance\)/)
     expect(base).toMatch(/html\[data-keyboard\] \.compact \.tabbar\s*\{[^}]*display:\s*none/)
 
-    // Unified flagship controls: active sidebar indicator, unified switch geometry, and semantic icon pills.
-    expect(base).toMatch(/\.sidebar:not\(\.collapsed\) \.nav-item\.active::before\s*\{[^}]*width:\s*3px;[^}]*height:\s*16px;/)
+    // Unified flagship controls: neutral active sidebar item, floating workspace panel, unified switch geometry, and semantic icon pills.
+    expect(base).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\)/)
+    expect(base).toMatch(/\.shell:not\(\.compact\) \.main\s*\{[^}]*border-radius:\s*var\(--workspace-radius\)/)
     expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*44px;[^}]*height:\s*24px;/)
     expect(base).toMatch(/\.icon-pill,\s*\.srow-icon,\s*\.list-row-icon\s*\{/)
     expect(base).toMatch(/\.modal\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
