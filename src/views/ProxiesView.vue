@@ -3461,7 +3461,7 @@ onBeforeUnmount(() => {
   color: var(--accent-ink);
 }
 .page.proxies .group-pin {
-  color: var(--text-4);
+  color: var(--text-3);
   opacity: 0.45;
   transition: opacity var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
 }
