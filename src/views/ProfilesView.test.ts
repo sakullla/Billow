@@ -209,8 +209,8 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     await settle(1500)
   })
 
-  it('puts override library, visual rules and snapshots in the header tool area (desktop) and keeps them in the ··· menu', async () => {
-    const { wrapper } = await mountProfiles()
+  it('puts override library, visual rules and snapshots in the desktop header tool area without duplicating them or their badges in ···', async () => {
+    const { wrapper, store } = await mountProfiles()
     const tools = wrapper.find('[data-testid="profiles-tools"]')
     expect(tools.exists()).toBe(true)
     // The tools live in the page header, not in a floating strip under the cards.
@@ -227,16 +227,61 @@ describe('ProfilesView subscription cards, entries and edit groups (R5, R8)', ()
     for (const button of tools.findAll('button')) expect(button.classes()).not.toContain('primary')
     expect(wrapper.findAll('.page-head .btn.primary').map((item) => item.attributes('data-testid'))).toEqual(['add-profile'])
 
+    // Enabling visual rules shows count only on the header tool button, never duplicated on the ··· button.
+    const saveTask = store.saveVisualRules([
+      {
+        id: 'vr-dedupe-1',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_type: 'DOMAIN-SUFFIX',
+        value: 'dedupe.example',
+        policy: 'DIRECT',
+        no_resolve: false,
+        note: '',
+      },
+    ])
+    await settle(250)
+    await saveTask
+    expect(tools.get('[data-testid="profiles-tool-visual-rules"] .profiles-tool-count').text()).toBe('1')
+    expect(wrapper.find('[data-testid="profiles-more-badge"]').exists()).toBe(false)
+
     await tools.find('[data-testid="profiles-tool-snapshots"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(200)
     expect(document.querySelector('[data-testid="snapshots-modal"]')).not.toBeNull()
 
+    // Desktop ··· menu only hosts low-frequency actions without repeating the 3 header tools.
     await wrapper.find('[data-testid="profiles-more-trigger"]').trigger('click')
     await flushPromises()
-    expect(document.querySelector('[data-testid="open-override-library"]')?.textContent).toContain('覆写库')
-    expect(document.querySelector('[data-testid="open-visual-rules"]')?.textContent).toContain('分流规则')
-    expect(document.querySelector('[data-testid="open-snapshots"]')?.textContent).toContain('快照')
+    expect(document.querySelector('[data-testid="open-override-library"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-snapshots"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-create-composite"]')).not.toBeNull()
+  })
+
+  it('uses an adaptive single-card layout for 1 visible profile, readable labels at narrow desktop, and lightweight custom-nodes callout (R3)', async () => {
+    const { wrapper, store } = await mountProfiles()
+    expect(wrapper.get('.profile-grid').classes()).not.toContain('single')
+
+    // Keep only 1 profile visible -> .profile-grid switches to .single adaptive layout.
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      profiles: [{ ...store.snapshot.value.profiles[0]!, name: 'sub.124536.xyz' }],
+    }
+    await flushPromises()
+    expect(wrapper.get('.profile-grid').classes()).toContain('single')
+    expect(wrapper.get('.profile-name strong').text()).toBe('sub.124536.xyz')
+
+    // Empty custom-nodes callout omits redundant pill and heavy dashed border chrome.
+    const entry = wrapper.get('[data-testid="custom-nodes-entry"]')
+    expect(entry.find('.custom-stat-pill').exists()).toBe(false)
+
+    const source = readFileSync(resolve(process.cwd(), 'src/views/ProfilesView.vue'), 'utf8')
+    const sharedCss = readFileSync(resolve(process.cwd(), 'src/styles/views/proxies-profiles.css'), 'utf8')
+    expect(source).not.toMatch(/\.profiles-tool-label\s*\{[^}]*width:\s*1px/)
+    expect(sharedCss).toMatch(/\.profile-grid\s*\{[^}]*minmax\(360px,\s*1fr\)/s)
+    expect(sharedCss).toMatch(/\.profile-grid\.single\s*\{[^}]*minmax\(0,\s*560px\)/s)
+    expect(sharedCss).not.toMatch(/\.custom-nodes-entry\s*\{[^}]*border:\s*1px dashed/s)
   })
 
   it('names the card menu entries so own override and linked library are distinguishable, matching page-level names', async () => {

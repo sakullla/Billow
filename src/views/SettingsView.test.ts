@@ -35,7 +35,10 @@ describe('SettingsView & panes (T7)', () => {
       expect(kernel.text()).toContain('0.1.3')
       expect(kernel.text()).not.toContain('Mihomo')
 
-      await wrapper.get('[data-testid="open-about"]').trigger('click')
+      await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await flushPromises()
       const about = wrapper.get('[data-testid="settings-about"]')
       expect(about.text()).toContain('Billow Rust')
       expect(about.text()).toContain('0.1.3')
@@ -65,7 +68,10 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(wrapper.find('.settings-phone-head p').exists()).toBe(false)
 
-      await wrapper.get('[data-testid="open-about"]').trigger('click')
+      await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
+      await flushPromises()
       const versions = wrapper.get('[data-testid="settings-about"] .about-hero-versions').text()
       expect(versions).toBe('v0.1.5')
     } finally {
@@ -194,10 +200,12 @@ describe('SettingsView & panes (T7)', () => {
     try {
       store.start()
       await flushPromises()
-      await wrapper.get('[data-testid="open-about"]').trigger('click')
+      await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-about"]').trigger('click')
       await flushPromises()
 
-      // About is a single-purpose page now: version and updates without the backup list below it.
+      // About lives as its own sub-tab under 系统与关于, separate from Backup.
       expect(wrapper.findAll('.settings-pane').map((el) => el.attributes('data-pane'))).toEqual(['about'])
       expect(wrapper.find('[data-setting="backup-file"]').exists()).toBe(false)
 
@@ -844,7 +852,9 @@ describe('SettingsView & panes (T7)', () => {
     try {
       deskStore.start()
       await flushPromises()
-      await deskWrapper.get('[data-testid="open-about"]').trigger('click')
+      await deskWrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      await deskWrapper.get('[data-testid="subtab-about"]').trigger('click')
       await flushPromises()
 
       expect(deskWrapper.get('[data-testid="data-dir-row"]').attributes('data-setting')).toBe('data-dir')
@@ -900,7 +910,9 @@ describe('SettingsView & panes (T7)', () => {
       // AboutPane on Android shows copy-data-dir without desktop open-data-dir.
       await mobileWrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
-      await mobileWrapper.get('[data-testid="open-about"]').trigger('click')
+      await mobileWrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      await mobileWrapper.get('[data-testid="subtab-about"]').trigger('click')
       await flushPromises()
       expect(mobileWrapper.find('[data-testid="open-data-dir"]').exists()).toBe(false)
       expect(mobileWrapper.find('[data-testid="copy-data-dir"]').exists()).toBe(true)
@@ -910,7 +922,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('lists eight categories in a flat horizontal desktop bar, routes legacy tabs, and auto-expands collapsible advanced sections on search (R4, R7)', async () => {
+  it('lists consolidated categories in a single-row desktop bar (4 default / 5 with Tailscale), routes legacy tabs, and auto-expands collapsible advanced sections on search (R2, R4, R7, R8)', async () => {
     // Desktop: flat single-column workspace without inner sidebar or duplicate h2; legacy openSettings('behavior', ...) lands on 节点与测速; search unfolds <details>.
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
@@ -929,25 +941,45 @@ describe('SettingsView & panes (T7)', () => {
       expect(nav.element.tagName).toBe('NAV')
       expect(nav.classes()).toContain('settings-nav-bar')
       const desktopTabs = nav.findAll('.settings-tab').map((el) => el.attributes('data-value'))
-      expect(desktopTabs).toEqual(['general', 'appearance', 'proxy', 'network', 'tailscale', 'nodes', 'kernel', 'about'])
+      expect(desktopTabs).toEqual(['general', 'proxy', 'network', 'kernel'])
       expect(nav.findAll('.settings-tab').map((el) => el.text())).toEqual([
-        '通用', '外观与首页', '代理与接管', '网络与 DNS', 'Tailscale', '节点与测速', '内核与备份', '关于',
+        '通用', '代理与接管', '网络与节点', '系统与关于',
       ])
       expect(wrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="open-general"]').attributes('aria-current')).toBe('page')
       expect(nav.find('[data-testid="settings-overview"]').exists()).toBe(false)
 
-      // Consolidated Appearance & Home stacks both panes cleanly with non-duplicate stack headings.
-      await wrapper.get('[data-testid="open-appearance"]').trigger('click')
+      // Consolidated General category hosts Basics / Appearance / Home & Stats as level-2 sub-tabs.
+      expect(wrapper.findAll('[data-testid="settings-subtabs"] [role="tab"]').map((el) => el.attributes('data-subtab'))).toEqual([
+        'general', 'appearance', 'stats',
+      ])
+      await wrapper.get('[data-testid="subtab-appearance"]').trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('.settings-pane-block').map((el) => el.attributes('data-pane'))).toEqual(['appearance', 'stats'])
-      expect(wrapper.findAll('.settings-stack-head h3').map((el) => el.text())).toEqual(['外观', '首页与统计'])
+      expect(wrapper.find('[data-pane="appearance"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="subtab-stats"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-pane="stats"]').exists()).toBe(true)
 
-      // Single-section Nodes pane omits duplicate category headings.
-      await wrapper.get('[data-testid="open-nodes"]').trigger('click')
+      // Consolidated Network & Nodes category hosts Ports & LAN / DNS & Sniffing / Nodes & Speed Test.
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('[data-testid="settings-subtabs"] [role="tab"]').map((el) => el.attributes('data-subtab'))).toEqual([
+        'network', 'dns', 'nodes',
+      ])
+      await wrapper.get('[data-testid="subtab-nodes"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('.settings-category-head').exists()).toBe(false)
       expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('节点与测速')
+
+      // App update badge surfaces on both the top 系统与关于 tab and the 关于 sub-tab.
+      store.appUpdate.offer.value = { version: '9.9.9', notes: '', url: '', pubDate: null, asset: null } as never
+      await flushPromises()
+      expect(wrapper.get('[data-testid="open-kernel"]').text()).toContain('更新')
+      await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="pane-status-about"]').text()).toBe('更新')
+      store.appUpdate.offer.value = null
+      await flushPromises()
 
       await wrapper.get('[data-testid="open-general"]').trigger('click')
       await flushPromises()
@@ -956,13 +988,14 @@ describe('SettingsView & panes (T7)', () => {
       const general = wrapper.get('[data-testid="open-general"]').element as HTMLButtonElement
       general.focus()
       await nav.trigger('keydown', { key: 'ArrowRight' })
-      expect(document.activeElement).toBe(wrapper.get('[data-testid="open-appearance"]').element)
+      expect(document.activeElement).toBe(wrapper.get('[data-testid="open-proxy"]').element)
 
-      // Legacy deep link to 'behavior' activates the nodes category, one pane only.
+      // Legacy deep link to 'behavior' activates Network & Nodes -> Nodes sub-tab.
       store.openSettings('behavior', 'test-url')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-nodes"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="open-network"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="subtab-nodes"]').attributes('aria-selected')).toBe('true')
       expect(wrapper.findAll('.settings-pane').map((el) => el.attributes('data-pane'))).toEqual(['nodes'])
       expect(wrapper.get('[data-setting="test-url"]').classes()).toContain('srow-flash')
       expect(wrapper.find('[data-setting="sniffer"]').exists()).toBe(false)
@@ -986,7 +1019,7 @@ describe('SettingsView & panes (T7)', () => {
         expect(wrapper.get('[data-testid="behavior-advanced"] summary').text()).toContain('已自定义 1 项')
       })
 
-      // Sniffing lives on the DNS sub-tab inside 「网络与 DNS」, outside the DNS override dimming.
+      // Sniffing lives on the DNS sub-tab inside 「网络与节点」, outside the DNS override dimming.
       await search.setValue('域名嗅探')
       await wrapper.get('[data-result="sniffer"]').trigger('click')
       await new Promise((resolve) => requestAnimationFrame(resolve))
@@ -1033,18 +1066,19 @@ describe('SettingsView & panes (T7)', () => {
       expect(kernelAdv.open).toBe(true)
       expect(wrapper.get('[data-setting="kernel-reset"]').classes()).toContain('srow-flash')
 
-      // Theme and palette live under 外观与首页; an old ('general', 'palette') link still lands on the row.
+      // Theme and palette live under 通用 -> 外观; an old ('general', 'palette') link still lands on the row.
       store.openSettings('general', 'palette')
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
-      expect(wrapper.get('[data-testid="open-appearance"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="open-general"]').classes()).toContain('active')
+      expect(wrapper.get('[data-testid="subtab-appearance"]').attributes('aria-selected')).toBe('true')
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
     } finally {
       wrapper.unmount()
       store.stop()
     }
 
-    // Android keeps the Apps entry and groups Tools & Diagnostics under System.
+    // Android keeps the Apps entry, hides Tailscale when off, and groups Tools & Diagnostics under System.
     const androidBackend = createDemoBackend({ platform: 'android' })
     const androidStore = createStore(androidBackend)
     const androidWrapper = mount(SettingsView, {
@@ -1058,12 +1092,17 @@ describe('SettingsView & panes (T7)', () => {
       const groups = androidWrapper.findAll('section.sgroup[data-group]')
       expect(groups.map((group) => group.attributes('data-group'))).toEqual(['connection', 'app', 'system'])
       expect(groups.map((group) => group.findAll('[data-testid^="open-"]').map((row) => row.attributes('data-testid')))).toEqual([
-        ['open-network', 'open-apps', 'open-tailscale', 'open-nodes'],
-        ['open-general', 'open-appearance'],
-        ['open-kernel', 'open-tools', 'open-about'],
+        ['open-network', 'open-apps'],
+        ['open-general'],
+        ['open-kernel', 'open-tools'],
       ])
       expect(androidWrapper.find('[data-testid="open-proxy"]').exists()).toBe(false)
+      expect(androidWrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
       expect(androidWrapper.find('[data-testid="open-behavior"]').exists()).toBe(false)
+
+      await androidStore.setTailscaleFeatureEnabled(true, { silent: true })
+      await flushPromises()
+      expect(androidWrapper.find('[data-testid="open-tailscale"]').exists()).toBe(true)
     } finally {
       androidWrapper.unmount()
       androidStore.stop()
@@ -1283,12 +1322,9 @@ describe('SettingsView & panes (T7)', () => {
       // Grouped rows show live current values.
       const value = (id: string) => wrapper.get(`[data-testid="open-${id}"] .srow-value`).text()
       expect(value('network')).toBe('端口 7890')
-      expect(value('appearance')).toBe('自动')
-      expect(value('about')).toMatch(/^v\d/)
+      expect(value('general')).toBeTruthy()
+      expect(value('kernel')).toBeTruthy()
       expect(value('tools')).toBe('连接 · 诊断 · 统计')
-      store.setTheme('dark')
-      await flushPromises()
-      expect(value('appearance')).toBe('深色')
 
       // Drill into Tools & Diagnostics subpage; ToolsView lists all 9 grouped tools with live values and no duplicate Apps row.
       await wrapper.get('[data-testid="open-tools"]').trigger('click')
@@ -1331,8 +1367,8 @@ describe('SettingsView & panes (T7)', () => {
       await new Promise((resolve) => requestAnimationFrame(resolve))
       await flushPromises()
       expect(store.settingsTab.value).toBe('appearance')
-      expect(wrapper.get('.settings-subhead h1').text()).toBe('外观与首页')
-      expect(wrapper.findAll('.settings-pane .sgroup-head h3').map((el) => el.text())).not.toContain('外观与首页')
+      expect(wrapper.get('.settings-subhead h1').text()).toBe('通用')
+      expect(wrapper.get('[data-testid="subtab-appearance"]').attributes('aria-selected')).toBe('true')
       expect(wrapper.get('[data-setting="palette"]').classes()).toContain('srow-flash')
 
       // The VPN Kill Switch keeps its place in the Ports & LAN advanced fold (R10.1), with a plain name.
@@ -1508,7 +1544,9 @@ describe('SettingsView & panes (T7)', () => {
       iosStore.start()
       await flushPromises()
 
-      await wrapper.get('[data-testid="open-appearance"]').trigger('click')
+      await wrapper.get('[data-testid="open-general"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-appearance"]').trigger('click')
       await flushPromises()
       const chips = wrapper.findAll('[data-testid="palette-picker"] .palette-chip')
       expect(chips).toHaveLength(6)
@@ -1527,7 +1565,9 @@ describe('SettingsView & panes (T7)', () => {
       // NodesPane: both test-url and subscription-ua stack full-width cleanly; test-timeout stays compact short numeric; advanced fold exposes disclosure icon & customized cue.
       await wrapper.get('[data-testid="settings-back"]').trigger('click')
       await flushPromises()
-      await wrapper.get('[data-testid="open-nodes"]').trigger('click')
+      await wrapper.get('[data-testid="open-network"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="subtab-nodes"]').trigger('click')
       await flushPromises()
 
       const testUrlRow = wrapper.get('[data-setting="test-url"]')
@@ -1816,7 +1856,7 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('makes Tailscale its own category (two navigation levels) with a live stage pill, NetworkPane jump and search deep-linking (R6, R7)', async () => {
+  it('gates Tailscale behind an opt-in General -> Features toggle, redirects search when off, confirms deactivation, and provides a 2-level workspace when enabled (R6, R7, R8)', async () => {
     const backend = createDemoBackend({ os: 'macos' })
     const store = createStore(backend)
     const wrapper = mount(SettingsView, {
@@ -1828,11 +1868,31 @@ describe('SettingsView & panes (T7)', () => {
       store.start()
       await flushPromises()
 
-      // Network & DNS keeps only Ports & LAN and DNS & Sniffing.
+      // Default off: Tailscale category is hidden (4 desktop tabs), and General -> Features shows the toggle off.
+      expect(store.tailscaleFeatureEnabled.value).toBe(false)
+      expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="tailscale-feature-toggle"]').attributes('aria-checked')).toBe('false')
+
+      // Searching MagicDNS / Tailscale while disabled redirects to and flashes the tailscale-feature switch with guidance.
+      await wrapper.get('[data-testid="settings-search"]').setValue('MagicDNS')
+      await wrapper.get('[data-result="tailscale-routing"]').trigger('click')
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await flushPromises()
+      expect(store.settingsTab.value).toBe('general')
+      expect(wrapper.get('[data-setting="tailscale-feature"]').classes()).toContain('srow-flash')
+      expect(store.toasts.value.some((toast) => toast.text.includes('Tailscale'))).toBe(true)
+
+      // Enable Tailscale toggle -> 5th desktop tab appears immediately.
+      await wrapper.get('[data-testid="tailscale-feature-toggle"]').trigger('click')
+      await flushPromises()
+      expect(store.tailscaleFeatureEnabled.value).toBe(true)
+      expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(true)
+
+      // Network & Nodes keeps Ports & LAN, DNS & Sniffing, and Nodes & Speed Test.
       await wrapper.get('[data-testid="open-network"]').trigger('click')
       await flushPromises()
       const subtabs = wrapper.findAll('[data-testid="settings-subtabs"] [role="tab"]')
-      expect(subtabs.map((el) => el.attributes('data-subtab'))).toEqual(['network', 'dns'])
+      expect(subtabs.map((el) => el.attributes('data-subtab'))).toEqual(['network', 'dns', 'nodes'])
       expect(wrapper.find('[data-testid="pane-status-tailscale"]').exists()).toBe(false)
 
       // Lightweight entry in NetworkPane jumps to the Tailscale category: category → workspace, no sub-tab strip.
@@ -1866,7 +1926,7 @@ describe('SettingsView & panes (T7)', () => {
       store.snapshot.value = { ...store.snapshot.value, packet_tunnel: false }
       await flushPromises()
 
-      // Searching Tailscale / MagicDNS lands on the Tailscale category and flashes the row.
+      // Searching Tailscale / MagicDNS while enabled lands on the Tailscale category and flashes the row.
       for (const [term, id] of [['MagicDNS', 'tailscale-routing'], ['Tailscale', 'tailscale']] as const) {
         await wrapper.get('[data-testid="open-general"]').trigger('click')
         await flushPromises()
@@ -1888,6 +1948,24 @@ describe('SettingsView & panes (T7)', () => {
       await flushPromises()
       expect(store.settingsTab.value).toBe('tailscale')
       expect(wrapper.find('[data-testid="tailscale-coexistence-section"]').exists()).toBe(true)
+
+      // Turning Tailscale off with active config asks for confirmation, then disables active nodes/bypass while keeping local node data.
+      await wrapper.get('[data-testid="open-general"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="tailscale-feature-toggle"]').trigger('click')
+      await flushPromises()
+      const confirmBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="confirm-disable-tailscale"]')
+      expect(confirmBtn).not.toBeNull()
+      confirmBtn!.click()
+      await vi.waitFor(() => {
+        expect(store.tailscaleFeatureEnabled.value).toBe(false)
+        expect(store.busy['tailscale:feature']).toBeFalsy()
+        expect(store.snapshot.value.settings.system_proxy.tailscale_bypass || '').toBe('')
+        expect(store.snapshot.value.custom_nodes.nodes.every((n) => n.protocol !== 'tailscale' || !n.enabled)).toBe(true)
+      })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
+      expect(store.snapshot.value.custom_nodes.nodes.filter((n) => n.protocol === 'tailscale')).toHaveLength(1)
     } finally {
       wrapper.unmount()
       store.stop()
@@ -1986,8 +2064,10 @@ describe('SettingsView & panes (T7)', () => {
     }
   })
 
-  it('wraps the desktop category bar instead of clipping categories at 1024px or in English (R10)', () => {
+  it('keeps the desktop category bar single-row horizontally scrollable with overflow edge indicators (R2)', () => {
     const css = readFileSync(join(process.cwd(), 'src/styles/views/settings.css'), 'utf8')
-    expect(css).toMatch(/\.settings-nav-bar\s*\{\s*flex-wrap:\s*wrap;\s*\}/)
+    expect(css).toMatch(/\.settings-nav-bar\s*\{[^}]*flex-wrap:\s*nowrap;[^}]*overflow-x:\s*auto;/s)
+    expect(css).not.toMatch(/\.settings-nav-bar\s*\{[^}]*flex-wrap:\s*wrap;/s)
+    expect(css).toMatch(/\.settings-nav-shell\.overflow-right::after/)
   })
 })

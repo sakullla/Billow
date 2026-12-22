@@ -2656,4 +2656,88 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     expect(restored.custom_nodes.nodes.some((node) => node.enabled)).toBe(true)
     expect(restored.active_id).toBe(CUSTOM_PROFILE_ID)
   })
+
+  it('keeps Tailscale opt-in by default, preserves existing Tailscale setups, deactivates safely while keeping nodes, and auto-enables on new Tailscale node (R8)', async () => {
+    // 1. Fresh unconfigured store defaults to disabled and redirects openSettings('tailscale').
+    const { store } = setupLiveDemo(true)
+    const startP = store.start()
+    await vi.advanceTimersByTimeAsync(200)
+    await startP
+    expect(store.tailscaleFeatureEnabled.value).toBe(false)
+    store.openSettings('tailscale')
+    expect(store.settingsTab.value).toBe('general')
+    expect(store.settingsFocus.value).toBe('tailscale-feature')
+
+    // 2. Adding an enabled Tailscale custom node auto-enables the feature.
+    const importP = store.importCustomNodes('name: OfficeTS\ntype: tailscale\nhostname: billow\nauth-key: tskey-1\nudp: true')
+    await vi.advanceTimersByTimeAsync(200)
+    await importP
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('true')
+
+    // 3. Configure routing + bypass + cached status, then disable Tailscale: active config is turned off while local node data stays saved.
+    const saveP = store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.1.2' },
+      tailscale_routing: { ...store.snapshot.value.settings.tailscale_routing, enabled: true, node_name: 'OfficeTS' },
+    })
+    await vi.advanceTimersByTimeAsync(400)
+    await saveP
+    store.tailscaleStatuses.value = { OfficeTS: {} as never }
+    store.openSettings('tailscale')
+    expect(store.settingsTab.value).toBe('tailscale')
+
+    const disableP = store.setTailscaleFeatureEnabled(false)
+    await vi.advanceTimersByTimeAsync(400)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(200)
+    await flushPromises()
+    await disableP
+    expect(store.tailscaleFeatureEnabled.value).toBe(false)
+    expect(localStorage.getItem('billow.tailscale.enabled')).toBe('false')
+    expect(store.settingsTab.value).toBe('general')
+    expect(store.tailscaleStatuses.value).toEqual({})
+    expect(store.snapshot.value.settings.tailscale_routing.enabled).toBe(false)
+    expect(store.snapshot.value.settings.system_proxy.tailscale_bypass || '').toBe('')
+    const savedNode = store.snapshot.value.custom_nodes.nodes.find((n) => n.name === 'OfficeTS')
+    expect(savedNode).toBeTruthy()
+    expect(savedNode!.enabled).toBe(false)
+
+    // 4. Re-enabling that saved Tailscale custom node automatically re-enables the feature.
+    const reenableP = store.setCustomNodeEnabled(savedNode!.id, true)
+    await vi.advanceTimersByTimeAsync(200)
+    await reenableP
+    expect(store.tailscaleFeatureEnabled.value).toBe(true)
+
+    // 5. Existing-user preservation: when localStorage has no explicit preference, a snapshot with existing Tailscale config auto-preserves enabled=true.
+    localStorage.clear()
+    const legacy = setupLiveDemo(true)
+    const legacySnap = await legacy.backend.state()
+    vi.spyOn(legacy.backend, 'state').mockResolvedValue({
+      ...legacySnap,
+      settings: {
+        ...legacySnap.settings,
+        system_proxy: { ...legacySnap.settings.system_proxy, tailscale_bypass: 'network' },
+      },
+    })
+    const legacyStart = legacy.store.start()
+    await vi.advanceTimersByTimeAsync(200)
+    await legacyStart
+    expect(legacy.store.tailscaleFeatureEnabled.value).toBe(true)
+
+    // 6. Explicit disable in localStorage is respected even if local (disabled) Tailscale nodes exist in the snapshot.
+    localStorage.setItem('billow.tailscale.enabled', 'false')
+    const explicitOff = setupLiveDemo(true)
+    const offSnap = await explicitOff.backend.state()
+    vi.spyOn(explicitOff.backend, 'state').mockResolvedValue({
+      ...offSnap,
+      custom_nodes: {
+        ...offSnap.custom_nodes,
+        nodes: [{ ...savedNode!, enabled: false }],
+      },
+    })
+    const offStart = explicitOff.store.start()
+    await vi.advanceTimersByTimeAsync(200)
+    await offStart
+    expect(explicitOff.store.tailscaleFeatureEnabled.value).toBe(false)
+  })
 })

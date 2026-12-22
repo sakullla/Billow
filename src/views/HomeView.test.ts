@@ -1374,4 +1374,19 @@ describe('HomeView restrained Tailscale linkage (R7)', () => {
     expect(wrapper.get('[data-testid="home-tailscale-badge"]').classes()).toContain('warn')
     expect(wrapper.get('[data-testid="home-tailscale-summary"]').text()).toBe('Lab · 填写入网密钥')
   })
+
+  it('hides home-tailscale-row when the Tailscale feature toggle is disabled (R8)', async () => {
+    const { wrapper, store } = await mountHome()
+    const saveBypass = store.saveSettings({
+      system_proxy: { ...store.snapshot.value.settings.system_proxy, tailscale_bypass: '100.80.12.34' },
+    })
+    await settle(600)
+    await saveBypass
+    expect(wrapper.find('[data-testid="home-tailscale-row"]').exists()).toBe(true)
+
+    const disableP = store.setTailscaleFeatureEnabled(false, { silent: true })
+    await settle(600)
+    await disableP
+    expect(wrapper.find('[data-testid="home-tailscale-row"]').exists()).toBe(false)
+  })
 })

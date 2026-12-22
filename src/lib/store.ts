@@ -209,6 +209,9 @@ export interface TroubleshootingRequest {
 
 const CONFIG_TAB_KEY = 'billow.configTab'
 const CUSTOM_NODES_ENABLED_KEY = 'billow.customNodesEnabled'
+const TAILSCALE_ENABLED_KEY = 'billow.tailscale.enabled'
+const TAILSCALE_FOCUS_IDS = new Set(['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence'])
+
 export function readConfigTab(): ConfigViewTab {
   try {
     return localStorage.getItem(CONFIG_TAB_KEY) === 'yaml' ? 'yaml' : 'overview'
@@ -236,6 +239,40 @@ export function rememberCustomNodesEnabled(enabled: boolean) {
   } catch {
     /* storage unavailable */
   }
+}
+export function readTailscaleEnabledPreference(): boolean | null {
+  try {
+    const raw = localStorage.getItem(TAILSCALE_ENABLED_KEY)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    return null
+  } catch {
+    return null
+  }
+}
+export function readTailscaleEnabled(): boolean {
+  return readTailscaleEnabledPreference() === true
+}
+export function rememberTailscaleEnabled(enabled: boolean) {
+  try {
+    localStorage.setItem(TAILSCALE_ENABLED_KEY, enabled ? 'true' : 'false')
+  } catch {
+    /* storage unavailable */
+  }
+}
+export function hasConfiguredTailscale(snap: Snapshot): boolean {
+  return (
+    snap.custom_nodes.nodes.some((node) => node.protocol.toLowerCase() === 'tailscale') ||
+    Boolean(snap.settings.tailscale_routing?.enabled) ||
+    Boolean((snap.settings.system_proxy?.tailscale_bypass || '').trim())
+  )
+}
+export function hasActiveTailscaleConfig(snap: Snapshot): boolean {
+  return (
+    snap.custom_nodes.nodes.some((node) => node.protocol.toLowerCase() === 'tailscale' && node.enabled) ||
+    Boolean(snap.settings.tailscale_routing?.enabled) ||
+    Boolean((snap.settings.system_proxy?.tailscale_bypass || '').trim())
+  )
 }
 /** Desktop sidebar grouping; settings is pinned below both groups (R25). */
 export type PageGroup = 'core' | 'tools' | null
@@ -688,6 +725,9 @@ export function createStore(backend: Backend) {
   const customProfileActive = computed(() => snapshot.value.custom_profile_active)
   const customNodesFeatureEnabled = ref<boolean>(readCustomNodesEnabled())
   const customNodesVisible = computed(() => customNodesFeatureEnabled.value || customProfileActive.value)
+  let tailscalePreferenceExplicit = readTailscaleEnabledPreference() !== null
+  const tailscaleFeatureEnabled = ref<boolean>(readTailscaleEnabled())
+  const hasActiveTailscale = computed(() => hasActiveTailscaleConfig(snapshot.value))
   const landingPresets = computed(() => snapshot.value.landing_presets)
   const overrideLibrary = computed(() => snapshot.value.override_library)
   const visualRules = computed(() => snapshot.value.visual_rules)
@@ -1757,6 +1797,9 @@ export function createStore(backend: Backend) {
       prevActiveConnections = currentMap
     }
     snapshot.value = next
+    if (!tailscalePreferenceExplicit && !tailscaleFeatureEnabled.value && hasConfiguredTailscale(next)) {
+      tailscaleFeatureEnabled.value = true
+    }
     if (next.ios_engines) iosEngines.value = next.ios_engines
     if (next.platform === 'ios' && next.packet_session_state === 'connected'
       && !next.failure && lastActionError.value === '内核没有运行') {
@@ -2579,7 +2622,15 @@ export function createStore(backend: Backend) {
   }
 
   function openSettings(tab: SettingsTab, focus?: string) {
-    settingsTab.value = resolveSettingsTab(tab, focus)
+    const resolved = resolveSettingsTab(tab, focus)
+    if (!tailscaleFeatureEnabled.value && (resolved === 'tailscale' || (focus != null && TAILSCALE_FOCUS_IDS.has(focus)))) {
+      settingsTab.value = 'general'
+      settingsFocus.value = 'tailscale-feature'
+      toast(tr('请先在「通用 → 功能」开启 Tailscale'), 'info')
+      go('settings')
+      return
+    }
+    settingsTab.value = resolved
     settingsFocus.value = focus ?? null
     go('settings')
   }
@@ -3133,6 +3184,8 @@ export function createStore(backend: Backend) {
     customProfileActive,
     customNodesFeatureEnabled,
     customNodesVisible,
+    tailscaleFeatureEnabled,
+    hasActiveTailscale,
     landingPresets,
     isAndroid,
     isWindows,
@@ -3501,6 +3554,11 @@ export function createStore(backend: Backend) {
       if (result.imported.length > 0) {
         customNodesFeatureEnabled.value = true
         rememberCustomNodesEnabled(true)
+        if (result.imported.some((node) => node.protocol.toLowerCase() === 'tailscale' && node.enabled)) {
+          tailscalePreferenceExplicit = true
+          tailscaleFeatureEnabled.value = true
+          rememberTailscaleEnabled(true)
+        }
       }
       if (result.errors.length > 0) {
         toast(
@@ -3516,12 +3574,39 @@ export function createStore(backend: Backend) {
       if (backend.live) void backend.syncTray()
       return result
     },
-    saveCustomNode: (input: SaveCustomNodeInput) =>
-      act('customNodes:save', () => backend.saveCustomNode(input), tr('已保存自建节点')),
+    async saveCustomNode(input: SaveCustomNodeInput) {
+      const beforeEnabledTailscaleIds = new Set(
+        snapshot.value.custom_nodes.nodes
+          .filter((node) => node.protocol.toLowerCase() === 'tailscale' && node.enabled)
+          .map((node) => node.id),
+      )
+      const result = await act('customNodes:save', () => backend.saveCustomNode(input), tr('已保存自建节点'))
+      if (result) {
+        const addedOrEnabledTailscale = result.custom_nodes.nodes.some(
+          (node) => node.protocol.toLowerCase() === 'tailscale' && node.enabled && !beforeEnabledTailscaleIds.has(node.id),
+        )
+        if (addedOrEnabledTailscale && !tailscaleFeatureEnabled.value) {
+          tailscalePreferenceExplicit = true
+          tailscaleFeatureEnabled.value = true
+          rememberTailscaleEnabled(true)
+        }
+      }
+      return result
+    },
     deleteCustomNode: (id: string) =>
       act(`customNodes:delete:${id}`, () => backend.deleteCustomNode(id), tr('已删除自建节点')),
-    setCustomNodeEnabled: (id: string, enabled: boolean) =>
-      act(`customNodes:toggle:${id}`, () => backend.setCustomNodeEnabled(id, enabled)),
+    async setCustomNodeEnabled(id: string, enabled: boolean) {
+      const result = await act(`customNodes:toggle:${id}`, () => backend.setCustomNodeEnabled(id, enabled))
+      if (result && enabled) {
+        const target = result.custom_nodes.nodes.find((node) => node.id === id)
+        if (target && target.protocol.toLowerCase() === 'tailscale' && !tailscaleFeatureEnabled.value) {
+          tailscalePreferenceExplicit = true
+          tailscaleFeatureEnabled.value = true
+          rememberTailscaleEnabled(true)
+        }
+      }
+      return result
+    },
     setCustomNodesOverlay: (enabled: boolean) =>
       act(
         'customNodes:overlay',
@@ -3618,6 +3703,44 @@ export function createStore(backend: Backend) {
         }
       } else if (!options?.silent) {
         toast(tr('已开启自建节点与落地'), 'success')
+      }
+    },
+    async setTailscaleFeatureEnabled(enabled: boolean, options?: { silent?: boolean }) {
+      tailscalePreferenceExplicit = true
+      tailscaleFeatureEnabled.value = enabled
+      rememberTailscaleEnabled(enabled)
+      if (!enabled) {
+        busy['tailscale:feature'] = true
+        try {
+          const snap = snapshot.value
+          const needsRoutingReset = Boolean(snap.settings.tailscale_routing?.enabled)
+          const needsBypassReset = Boolean((snap.settings.system_proxy?.tailscale_bypass || '').trim())
+          if (needsRoutingReset || needsBypassReset) {
+            const nextSettings: KernelSettings = {
+              ...snap.settings,
+              ...(needsRoutingReset ? { tailscale_routing: { ...snap.settings.tailscale_routing, enabled: false } } : {}),
+              ...(needsBypassReset ? { system_proxy: { ...snap.settings.system_proxy, tailscale_bypass: '' } } : {}),
+            }
+            await act('settings', () => backend.saveSettings(nextSettings))
+          }
+          const enabledTailscaleNodes = snapshot.value.custom_nodes.nodes.filter(
+            (node) => node.protocol.toLowerCase() === 'tailscale' && node.enabled,
+          )
+          for (const node of enabledTailscaleNodes) {
+            await act(`customNodes:toggle:${node.id}`, () => backend.setCustomNodeEnabled(node.id, false))
+          }
+          tailscaleStatuses.value = {}
+          if (settingsTab.value === 'tailscale') {
+            settingsTab.value = 'general'
+          }
+        } finally {
+          delete busy['tailscale:feature']
+        }
+        if (!options?.silent) {
+          toast(tr('已关闭 Tailscale，可在「设置 → 通用」重新开启'), 'info')
+        }
+      } else if (!options?.silent) {
+        toast(tr('已开启 Tailscale'), 'success')
       }
     },
 

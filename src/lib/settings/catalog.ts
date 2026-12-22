@@ -3,13 +3,15 @@ import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
- * Settings information architecture (v6): eight cohesive categories across
- * desktop horizontal navigation and mobile grouped lists, owning all twelve
- * panes (`SETTINGS_PANES`) and every searchable row (`SETTINGS_INDEX`). Every
+ * Settings information architecture (v7): five cohesive categories across
+ * desktop single-row scrollable navigation and mobile grouped lists, owning all
+ * twelve panes (`SETTINGS_PANES`) and every searchable row (`SETTINGS_INDEX`).
+ * Tailscale is opt-in (default off, leaving 4 desktop tabs by default). Every
  * searchable row carries a stable id that the page renders as `data-setting`,
  * so search results, error banners and the effective-config viewer can all
- * jump to the exact row. Pane ids (`stats`, `tun`, `dns`, `tailscale`, `backup`)
- * and legacy tab names (`behavior`) stay accepted and resolve to their owning category.
+ * jump to the exact row. Pane ids (`appearance`, `stats`, `tun`, `dns`,
+ * `nodes`, `tailscale`, `backup`, `about`) and legacy tab names (`behavior`)
+ * stay accepted and resolve to their owning category.
  */
 
 export type CategoryId = Exclude<SettingsTab, 'home' | 'tools'>
@@ -32,6 +34,8 @@ export interface PlatformContext {
   autostartAvailable?: boolean
   /** Whether debug log level is currently active (gates `/debug/gc`); undefined keeps it searchable with prerequisite hint. */
   debugLogging?: boolean
+  /** Whether the opt-in Tailscale feature toggle is enabled (hides the Tailscale category when off). */
+  tailscaleEnabled?: boolean
 }
 
 /** A settings page the user picks in the menu. It shows one or more panes. */
@@ -65,7 +69,7 @@ const applePacketTunnel = (ctx: PlatformContext) => Boolean(ctx.ios || ctx.packe
 const tunEditable = (ctx: PlatformContext) => desktopTakeover(ctx) || applePacketTunnel(ctx)
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
-  { id: 'general', label: () => tr('通用'), description: () => tr('启动、窗口、语言与自动化') },
+  { id: 'general', label: () => tr('常规'), description: () => tr('启动、窗口、语言与自动化') },
   { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案') },
   { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察') },
   { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: (ctx) => !ctx.server && desktopTakeover(ctx) },
@@ -83,18 +87,10 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: 'general',
     label: () => tr('通用'),
-    description: (ctx) => (ctx?.android || ctx?.ios ? tr('启动、语言与 Wi-Fi 自动化') : tr('启动、窗口、快捷键与 Wi-Fi 自动化')),
+    description: (ctx) => (ctx?.android || ctx?.ios ? tr('启动、语言、外观与流量统计') : tr('启动、窗口、外观、功能与统计')),
     icon: 'sliders',
-    panes: ['general'],
-    group: 'app',
-  },
-  {
-    id: 'appearance',
-    label: () => tr('外观与首页'),
-    description: () => tr('主题配色、出口 IP 与流量统计'),
-    icon: 'sun',
-    panes: ['appearance', 'stats'],
-    layout: 'stack',
+    panes: ['general', 'appearance', 'stats'],
+    layout: 'tabs',
     group: 'app',
   },
   {
@@ -109,10 +105,10 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   },
   {
     id: 'network',
-    label: () => tr('网络与 DNS'),
-    description: () => tr('代理端口、局域网、DNS 与嗅探'),
+    label: () => tr('网络与节点'),
+    description: () => tr('代理端口、局域网、DNS、嗅探与测速'),
     icon: 'network',
-    panes: ['network', 'dns'],
+    panes: ['network', 'dns', 'nodes'],
     layout: 'tabs',
     group: 'connection',
   },
@@ -122,31 +118,16 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存'),
     icon: 'link',
     panes: ['tailscale'],
-    group: 'connection',
-  },
-  {
-    id: 'nodes',
-    label: () => tr('节点与测速'),
-    description: () => tr('节点切换、延迟测试与订阅'),
-    icon: 'zap',
-    panes: ['nodes'],
+    when: (ctx) => Boolean(ctx.tailscaleEnabled),
     group: 'connection',
   },
   {
     id: 'kernel',
-    label: () => tr('内核与备份'),
-    description: () => tr('内核版本、日志、备份与云同步'),
+    label: () => tr('系统与关于'),
+    description: () => tr('内核维护、备份同步、更新与数据目录'),
     icon: 'cpu',
-    panes: ['kernel', 'backup'],
+    panes: ['kernel', 'backup', 'about'],
     layout: 'tabs',
-    group: 'system',
-  },
-  {
-    id: 'about',
-    label: () => tr('关于'),
-    description: () => tr('版本、应用更新与数据目录'),
-    icon: 'info',
-    panes: ['about'],
     group: 'system',
   },
 ]
@@ -252,6 +233,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   { id: 'tray-speed', tab: 'general', title: () => tr('状态栏显示实时速率'), description: () => tr('连接后在 macOS 菜单栏显示简洁的实时下行与上行速率'), keywords: 'tray menu bar speed traffic macos 状态栏 菜单栏 速率 网速', when: mac },
   { id: 'custom-nodes', tab: 'general', title: () => tr('自建节点与落地'), description: () => tr('在配置页管理独立自建节点、链式代理与落地分流规则；关闭后隐藏入口并停止注入'), keywords: 'custom node chain landing 自建 节点 链式 落地 分流' },
+  {
+    id: 'tailscale-feature',
+    tab: 'general',
+    title: () => 'Tailscale',
+    description: () => tr('开启后显示 Tailscale 设置分类与首页状态入口，支持内置节点、托管分流与官方共存'),
+    keywords: 'tailscale tailnet magicdns ts.net feature toggle switch 共存 组网 开关 功能',
+  },
   // 系统代理
   { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理', when: desktopTakeover },
   { id: 'proxy-guard', tab: 'proxy', title: () => tr('系统代理守卫'), description: () => tr('定期核查系统代理是否被外部修改并自动恢复'), keywords: 'system proxy guard protect restore 守卫 守护 保护 恢复', when: desktopTakeover },
@@ -319,6 +307,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => 'Tailscale',
     description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存'),
     keywords: 'tailnet magicdns ts.net 100.64.0.0/10 vpn 共存 组网 旁路 软路由 headscale',
+    requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   {
     id: 'tailscale-routing',
@@ -326,6 +315,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('Tailnet 托管分流与 MagicDNS'),
     description: () => tr('一键托管 Tailnet 网段分流、子网路由与 MagicDNS 解析'),
     keywords: 'tailscale tailnet routing magicdns ts.net subnet nameserver-policy 托管 分流 子网 路由',
+    requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   {
     id: 'tailscale-peers',
@@ -333,6 +323,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('Tailscale 设备与 Peer 拓扑'),
     description: () => tr('查看本机 Tailnet 状态、Peer 路径、连通验证与退出重置'),
     keywords: 'tailscale peer topology ping derp p2p lan exit-node logout 拓扑 探活 连通 出口 退出',
+    requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   {
     id: 'tailscale-coexistence',
@@ -340,6 +331,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     title: () => tr('Tailscale 官方客户端共存'),
     description: () => tr('为本机或软路由配置绕过 Billow 的 Tailscale 地址范围'),
     keywords: 'tailscale coexistence official app 共存 官方客户端 旁路',
+    requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
   // 端口与局域网
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },

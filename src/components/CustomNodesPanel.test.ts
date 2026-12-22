@@ -81,11 +81,6 @@ async function click(selector: string) {
   await flushPromises()
 }
 
-async function openProfilesMoreItem(testId: string) {
-  await click('[data-testid="profiles-more-trigger"]')
-  await click(`[data-testid="${testId}"]`)
-}
-
 async function openCustomNodesMoreItem(testId: string) {
   await click('[data-testid="custom-nodes-more"]')
   await click(`[data-testid="${testId}"]`)
@@ -1468,7 +1463,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         ? { ...p, name: 'Sub.example.net', source: 'https://sub.example.net/path?token=private' }
         : p),
     }
-    await openProfilesMoreItem('open-override-library')
+    await click('[data-testid="profiles-tool-override-library"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     const picker = find('[data-testid="override-target-profile"]')
@@ -1484,7 +1479,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
   it('T7: manages OverrideLibraryModal local/remote overrides, remote JS SHA-256 confirmation, and profile binding', async () => {
     const { store } = await setupProfiles()
 
-    await openProfilesMoreItem('open-override-library')
+    await click('[data-testid="profiles-tool-override-library"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(find('[data-testid="override-library-modal"]')).toBeTruthy()
@@ -1623,7 +1618,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     }))
     expect(store.visualRules.value.rules.some((r) => r.value === 'snap-test.example')).toBe(true)
 
-    await openProfilesMoreItem('open-snapshots')
+    await click('[data-testid="profiles-tool-snapshots"]')
     await vi.dynamicImportSettled()
     await waitDemo(120)
     expect(find('[data-testid="snapshots-modal"]')).toBeTruthy()
@@ -1675,7 +1670,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     ]))
 
     // Open VisualRulesModal while p1 is active
-    await openProfilesMoreItem('open-visual-rules')
+    await click('[data-testid="profiles-tool-visual-rules"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
 
@@ -1770,7 +1765,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    await openProfilesMoreItem('open-visual-rules')
+    await click('[data-testid="profiles-tool-visual-rules"]')
     await vi.dynamicImportSettled()
     await waitDemo(100)
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).not.toBeNull()
@@ -1782,21 +1777,22 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     expect(document.querySelector('[data-testid="visual-rule-warning-0"]')).toBeNull()
   })
 
-  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards and propagates warning/count cues to overflow triggers', async () => {
+  it('T3: streamlines ProfilesView and CustomNodesPanel headers/cards without duplicating desktop tool badges on overflow triggers', async () => {
     const { store } = await setupProfiles()
 
-    // ProfilesView header converges to update-all + profiles-more-trigger + add-profile (no flat modal triggers)
+    // Desktop ProfilesView exposes the 3 named tools once in profiles-tools plus update-all, ··· and add-profile.
     const headActions = find('.page-head .head-actions')
+    expect(headActions.querySelector('[data-testid="profiles-tools"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="profiles-tool-override-library"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="profiles-tool-visual-rules"]')).not.toBeNull()
+    expect(headActions.querySelector('[data-testid="profiles-tool-snapshots"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="update-all-profiles"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="profiles-more-trigger"]')).not.toBeNull()
     expect(headActions.querySelector('[data-testid="add-profile"]')).not.toBeNull()
-    expect(headActions.querySelector('[data-testid="open-override-library"]')).toBeNull()
-    expect(headActions.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
-    expect(headActions.querySelector('[data-testid="open-snapshots"]')).toBeNull()
     expect(headActions.querySelector('[data-testid="profiles-qr-trigger"]')).toBeNull()
     expect(document.querySelector('form.quick-import')).toBeNull()
 
-    // Enabling a visual rule with missing policy surfaces both count badge and warning dot on profiles-more-trigger
+    // Enabling a visual rule with missing policy surfaces count & warning ONLY on profiles-tool-visual-rules (not duplicated on ···).
     await finishDemo(store.saveVisualRules([
       {
         id: '',
@@ -1809,15 +1805,17 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
         note: '',
       },
     ]))
-    expect(find('[data-testid="profiles-more-badge"]').textContent?.trim()).toBe('1')
-    expect(document.querySelector('[data-testid="profiles-more-warn-dot"]')).not.toBeNull()
+    const visualTool = find('[data-testid="profiles-tool-visual-rules"]')
+    expect(visualTool.classList.contains('warn')).toBe(true)
+    expect(visualTool.querySelector('.profiles-tool-count')?.textContent?.trim()).toBe('1')
+    expect(document.querySelector('[data-testid="profiles-more-badge"]')).toBeNull()
+    expect(document.querySelector('[data-testid="profiles-more-warn-dot"]')).toBeNull()
 
     await click('[data-testid="profiles-more-trigger"]')
-    const visualItem = find('[data-testid="open-visual-rules"]')
-    expect(visualItem.classList.contains('warn')).toBe(true)
-    expect(visualItem.textContent).toContain('1')
-    expect(document.querySelector('[data-testid="open-override-library"]')).not.toBeNull()
-    expect(document.querySelector('[data-testid="open-snapshots"]')).not.toBeNull()
+    expect(document.querySelector('[data-testid="open-visual-rules"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-override-library"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-snapshots"]')).toBeNull()
+    expect(document.querySelector('[data-testid="open-create-composite"]')).not.toBeNull()
     expect(document.querySelector('[data-menu-item="image"]')).not.toBeNull()
     // Close menu
     await click('[data-testid="profiles-more-trigger"]')

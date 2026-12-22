@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
 import { highlightTokens } from '../lib/search'
@@ -52,6 +52,7 @@ const platform = computed(() => ({
   edition: store.app.value?.edition ?? null,
   autostartAvailable: store.app.value ? store.app.value.autostart != null : undefined,
   debugLogging: (snap.value.settings.log_level ?? snap.value.config_values.log_level ?? 'info') === 'debug',
+  tailscaleEnabled: store.tailscaleFeatureEnabled.value,
 }))
 const categories = computed(() => visibleCategories(platform.value))
 const groups = computed(() => groupedCategories(platform.value))
@@ -214,6 +215,12 @@ function pick(entry: SettingsEntry) {
     store.openNetworkCheck(entry.opensNetworkCheck)
     return
   }
+  if (!store.tailscaleFeatureEnabled.value && entry.tab === 'tailscale') {
+    store.settingsTab.value = 'general'
+    store.settingsFocus.value = 'tailscale-feature'
+    store.toast(entry.requires?.hint() ?? tr('请先开启「Tailscale」'), 'info')
+    return
+  }
   store.settingsTab.value = entry.tab
   store.settingsFocus.value = entry.id
 }
@@ -231,8 +238,77 @@ function onSearchKey(event: KeyboardEvent) {
 
 const content = ref<HTMLElement | null>(null)
 
-// Desktop source list: arrow keys move between categories like a native sidebar.
+// Desktop single-row horizontal category bar: arrow keys, wheel scrolling, overflow fades & active-tab scrollIntoView.
 const navEl = ref<HTMLElement | null>(null)
+const navOverflowLeft = ref(false)
+const navOverflowRight = ref(false)
+let navResizeObserver: ResizeObserver | null = null
+
+function updateNavOverflow() {
+  const el = navEl.value
+  if (!el) {
+    navOverflowLeft.value = false
+    navOverflowRight.value = false
+    return
+  }
+  const maxScroll = el.scrollWidth - el.clientWidth
+  navOverflowLeft.value = el.scrollLeft > 2
+  navOverflowRight.value = maxScroll > 2 && el.scrollLeft < maxScroll - 2
+}
+
+function scrollActiveTabIntoView() {
+  const el = navEl.value
+  if (!el) return
+  const activeTab = el.querySelector<HTMLElement>('.settings-tab.active')
+  activeTab?.scrollIntoView?.({
+    block: 'nearest',
+    inline: 'nearest',
+    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+  })
+  updateNavOverflow()
+}
+
+function onNavWheel(event: WheelEvent) {
+  const el = navEl.value
+  if (!el || el.scrollWidth <= el.clientWidth + 1) return
+  const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
+  if (!delta) return
+  const maxScroll = el.scrollWidth - el.clientWidth
+  const next = Math.max(0, Math.min(maxScroll, el.scrollLeft + delta))
+  if (next !== el.scrollLeft) {
+    el.scrollLeft = next
+    updateNavOverflow()
+    event.preventDefault()
+  }
+}
+
+onMounted(() => {
+  updateNavOverflow()
+  if (typeof ResizeObserver !== 'undefined' && navEl.value) {
+    navResizeObserver = new ResizeObserver(() => updateNavOverflow())
+    navResizeObserver.observe(navEl.value)
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updateNavOverflow)
+  }
+})
+
+onBeforeUnmount(() => {
+  navResizeObserver?.disconnect()
+  navResizeObserver = null
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateNavOverflow)
+  }
+})
+
+watch(
+  [() => active.value.id, searching, () => categories.value.length, () => store.language.value],
+  () => {
+    void nextTick(scrollActiveTabIntoView)
+  },
+  { flush: 'post' },
+)
+
 function onNavKeydown(event: KeyboardEvent) {
   const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
   if (!keys.includes(event.key)) return
@@ -430,7 +506,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 <div class="srow-main">
                   <span class="srow-title">{{ category.label() }}</span>
                 </div>
-                <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+                <span v-if="category.id === 'kernel' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
                 <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
               </button>
@@ -601,46 +677,53 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </label>
     </header>
 
-    <nav
-      ref="navEl"
-      v-drag-scroll
-      class="settings-nav-bar"
-      :aria-label="tr('设置分类')"
-      data-testid="settings-tabs"
-      @keydown="onNavKeydown"
+    <div
+      class="settings-nav-shell"
+      :class="{ 'overflow-left': navOverflowLeft, 'overflow-right': navOverflowRight }"
     >
-      <template v-for="category in categories" :key="category.id">
-        <button
-          type="button"
-          class="settings-tab"
-          :class="{ active: !searching && active.id === category.id }"
-          :aria-current="!searching && active.id === category.id ? 'page' : undefined"
-          :data-value="category.id"
-          :data-testid="`open-${category.id}`"
-          @click="openCategory(category.id)"
-        >
-          <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
-          <span class="settings-tab-label">{{ category.label() }}</span>
-          <span v-if="category.id === 'about' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
-          <span
-            v-else-if="categoryState(category.id)"
-            class="settings-subtab-state"
-            :class="{ on: categoryState(category.id)!.on, warn: categoryState(category.id)!.warn }"
-            :data-testid="`pane-status-${category.id}`"
-          >{{ categoryState(category.id)!.label }}</span>
-        </button>
-        <button
-          v-if="category.id === 'network' && store.isAndroid.value"
-          type="button"
-          class="settings-tab"
-          data-testid="open-apps"
-          @click="store.go('apps')"
-        >
-          <Icon navigation name="apps" :size="17" />
-          <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
-        </button>
-      </template>
-    </nav>
+      <nav
+        ref="navEl"
+        v-drag-scroll
+        class="settings-nav-bar"
+        :aria-label="tr('设置分类')"
+        data-testid="settings-tabs"
+        @keydown="onNavKeydown"
+        @scroll.passive="updateNavOverflow"
+        @wheel="onNavWheel"
+      >
+        <template v-for="category in categories" :key="category.id">
+          <button
+            type="button"
+            class="settings-tab"
+            :class="{ active: !searching && active.id === category.id }"
+            :aria-current="!searching && active.id === category.id ? 'page' : undefined"
+            :data-value="category.id"
+            :data-testid="`open-${category.id}`"
+            @click="openCategory(category.id)"
+          >
+            <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
+            <span class="settings-tab-label">{{ category.label() }}</span>
+            <span v-if="category.id === 'kernel' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+            <span
+              v-else-if="categoryState(category.id)"
+              class="settings-subtab-state"
+              :class="{ on: categoryState(category.id)!.on, warn: categoryState(category.id)!.warn }"
+              :data-testid="`pane-status-${category.id}`"
+            >{{ categoryState(category.id)!.label }}</span>
+          </button>
+          <button
+            v-if="category.id === 'network' && store.isAndroid.value"
+            type="button"
+            class="settings-tab"
+            data-testid="open-apps"
+            @click="store.go('apps')"
+          >
+            <Icon navigation name="apps" :size="17" />
+            <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
+          </button>
+        </template>
+      </nav>
+    </div>
 
     <div ref="content" class="settings-content">
       <p v-if="store.settingsSaveError.value" class="field-error settings-save-error" role="alert" data-testid="settings-save-error">

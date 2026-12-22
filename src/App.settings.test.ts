@@ -42,7 +42,7 @@ describe('settings catalog', () => {
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'network', 'tailscale', 'nodes', 'kernel', 'about',
+      'general', 'proxy', 'network', 'tailscale', 'kernel',
     ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
@@ -87,7 +87,9 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="open-apps"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="open-tools"] .srow-value').text()).toBe('12 个活动连接')
-    await wrapper.get('[data-testid="open-about"]').trigger('click')
+    await wrapper.get('[data-testid="open-kernel"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="subtab-about"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="settings-about"]').text()).toContain('GPL-3.0')
   })
@@ -102,7 +104,7 @@ describe('settings page', () => {
     expect(wrapper.find('[data-setting="close-to-tray"]').exists()).toBe(true)
   })
 
-  it('opens on 通用 with a flat horizontal category bar, and switches consolidated multi-pane categories cleanly', async () => {
+  it('opens on 通用 with a 4-tab default single-row category bar, and switches consolidated multi-pane categories cleanly', async () => {
     const { wrapper } = await mountApp()
     storeOf(wrapper).go('settings')
     await flushPromises()
@@ -111,12 +113,15 @@ describe('settings page', () => {
     const tabs = wrapper.find('[data-testid="settings-tabs"]')
     expect(tabs.classes()).toContain('settings-nav-bar')
     expect(tabs.findAll('.settings-tab').map((item) => item.text())).toEqual([
-      '通用', '外观与首页', '代理与接管', '网络与 DNS', 'Tailscale', '节点与测速', '内核与备份', '关于',
+      '通用', '代理与接管', '网络与节点', '系统与关于',
     ])
     expect(tabs.find('[aria-current="page"]').attributes('data-value')).toBe('general')
-    await tabs.find('[data-value="appearance"]').trigger('click')
+    expect(wrapper.find('[data-testid="subtab-general"]').attributes('aria-selected')).toBe('true')
+    await wrapper.find('[data-testid="subtab-appearance"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-pane="appearance"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="subtab-stats"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-pane="stats"]').exists()).toBe(true)
     await tabs.find('[data-value="proxy"]').trigger('click')
     await flushPromises()
@@ -134,10 +139,9 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="subtab-dns"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="dns"] [data-testid="dns-settings"]').exists()).toBe(true)
-    // Nodes & speed test stays its own category.
-    expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
-    await tabs.find('[data-value="nodes"]').trigger('click')
+    await wrapper.find('[data-testid="subtab-nodes"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('[data-testid="subtab-nodes"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="nodes"] [data-setting="test-url"]').exists()).toBe(true)
     await tabs.find('[data-value="kernel"]').trigger('click')
     await flushPromises()
@@ -146,16 +150,34 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="subtab-backup"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="backup"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="subtab-about"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subtab-about"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-pane="about"]').exists()).toBe(true)
   })
 
-  it('reaches the Tailscale workspace in two levels from the palette, the category bar and the phone root (R6)', async () => {
+  it('redirects palette Tailscale jump to the feature toggle when off, and reaches Tailscale in two levels once enabled (R6, R8)', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
+    // Default off: palette jump lands on General -> Features and highlights tailscale-feature.
     await wrapper.get('[data-testid="open-palette"]').trigger('click')
     await settle(100)
     const item = document.body.querySelector<HTMLElement>('[data-command="setting:tailscale"]')
     expect(item).not.toBeNull()
     item!.click()
+    await settle(100)
+    expect(store.page.value).toBe('settings')
+    expect(store.settingsTab.value).toBe('general')
+    expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
+    expect(wrapper.get('[data-setting="tailscale-feature"]').classes()).toContain('srow-flash')
+
+    // Enable Tailscale toggle -> 5th desktop tab appears and palette opens Tailscale workspace in two levels.
+    await wrapper.get('[data-testid="tailscale-feature-toggle"]').trigger('click')
+    await settle(100)
+    expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="open-palette"]').trigger('click')
+    await settle(100)
+    document.body.querySelector<HTMLElement>('[data-command="setting:tailscale"]')!.click()
     await settle(100)
     expect(store.page.value).toBe('settings')
     expect(store.settingsTab.value).toBe('tailscale')
@@ -164,9 +186,14 @@ describe('settings page', () => {
     expect(wrapper.find('[data-pane="tailscale"] [data-testid="tailscale-workspace"]').exists()).toBe(true)
   })
 
-  it('shows the Tailscale stage label on the phone settings root and opens the workspace as one sub-page', async () => {
+  it('hides Tailscale on the phone settings root by default and shows its stage label once enabled', async () => {
     const { wrapper } = await mountApp({ platform: 'android' }, 390)
-    storeOf(wrapper).go('settings')
+    const store = storeOf(wrapper)
+    store.go('settings')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="open-tailscale"]').exists()).toBe(false)
+
+    await store.setTailscaleFeatureEnabled(true, { silent: true })
     await flushPromises()
     const row = wrapper.get('[data-testid="open-tailscale"]')
     expect(row.find('.srow-value').text()).toBe('未配置')
@@ -242,13 +269,13 @@ describe('settings page', () => {
     expect(wrapper.findAll('[data-testid="open-apps"]')).toHaveLength(1)
     expect(wrapper.find('[data-testid="open-network"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="open-tools"]').exists()).toBe(true)
-    expect(wrapper.findAll('.settings-root .nav-icon')).toHaveLength(9)
+    expect(wrapper.findAll('.settings-root .nav-icon')).toHaveLength(5)
     expect(wrapper.findAll('.tabbar .nav-icon')).toHaveLength(4)
     expect(wrapper.find('[data-group="system"] [data-testid="open-tools"]').exists()).toBe(true)
     expect(wrapper.find('.settings-root').text().match(/工具与诊断/g)).toHaveLength(1)
     expect(wrapper.find('.settings-foot').exists()).toBe(false)
-    // Seven mobile categories (Tailscale included) + per-app access row + Tools & Diagnostics entry, all clean single-line rows.
-    expect(wrapper.findAll('.srow-cat')).toHaveLength(9)
+    // Three default mobile categories (Tailscale off) + per-app access row + Tools & Diagnostics entry, all clean single-line rows.
+    expect(wrapper.findAll('.srow-cat')).toHaveLength(5)
     expect(wrapper.findAll('.settings-root .srow-cat .srow-desc')).toHaveLength(0)
     await wrapper.find('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
@@ -263,7 +290,7 @@ describe('settings page', () => {
     await flushPromises()
     expect(wrapper.find('[data-pane="network"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="subtab-dns"]').exists()).toBe(true)
-    expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subtab-nodes"]').exists()).toBe(true)
   })
 
   it('switches color palettes immediately, persists them across restarts, and resets to default sapphire', async () => {
@@ -316,24 +343,25 @@ describe('settings page', () => {
     const first = nav.find('[data-value="general"]').element as HTMLButtonElement
     first.focus()
     await nav.trigger('keydown', { key: 'ArrowRight' })
-    expect(document.activeElement).toBe(nav.find('[data-value="appearance"]').element)
+    expect(document.activeElement).toBe(nav.find('[data-value="proxy"]').element)
     await nav.trigger('keydown', { key: 'End' })
-    expect(document.activeElement).toBe(nav.find('[data-value="about"]').element)
+    expect(document.activeElement).toBe(nav.find('[data-value="kernel"]').element)
     // Focus alone does not switch the page; a click does.
-    expect(store.settingsTab.value).not.toBe('about')
-    await nav.find('[data-value="about"]').trigger('click')
+    expect(store.settingsTab.value).not.toBe('kernel')
+    await nav.find('[data-value="kernel"]').trigger('click')
     await flushPromises()
-    expect(store.settingsTab.value).toBe('about')
+    expect(store.settingsTab.value).toBe('kernel')
   })
 
-  it('R7: routes legacy openSettings("behavior", ...) into 节点与测速 and expands collapsed advanced sections on search', async () => {
+  it('R7: routes legacy openSettings("behavior", ...) into 网络与节点 -> 节点与测速 and expands collapsed advanced sections on search', async () => {
     const { wrapper } = await mountApp()
     const store = storeOf(wrapper)
 
-    // Legacy tab id 'behavior' resolves to the nodes category
+    // Legacy tab id 'behavior' resolves to the nodes sub-tab under network
     store.openSettings('behavior', 'test-url')
     await settle(100)
-    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('nodes')
+    expect(wrapper.find('[data-testid="settings-tabs"] [aria-current="page"]').attributes('data-value')).toBe('network')
+    expect(wrapper.find('[data-testid="subtab-nodes"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.find('[data-pane="nodes"]').exists()).toBe(true)
     expect(wrapper.find('[data-setting="test-url"]').classes()).toContain('srow-flash')
 

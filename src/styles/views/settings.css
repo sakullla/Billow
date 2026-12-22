@@ -30,9 +30,42 @@
   flex: none;
 }
 
-/* Desktop unified flagship frosted horizontal category bar (vDragScroll preserved) */
+/* Desktop unified flagship frosted single-row scrollable category bar (vDragScroll + wheel + overflow edge cues) */
+.settings-nav-shell {
+  position: relative;
+  min-width: 0;
+}
+.settings-nav-shell::before,
+.settings-nav-shell::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 24px;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease);
+}
+.settings-nav-shell::before {
+  left: 2px;
+  border-radius: calc(var(--radius-card) - 2px) 0 0 calc(var(--radius-card) - 2px);
+  background: linear-gradient(to right, var(--surface) 0%, transparent 100%);
+}
+.settings-nav-shell::after {
+  right: 2px;
+  border-radius: 0 calc(var(--radius-card) - 2px) calc(var(--radius-card) - 2px) 0;
+  background: linear-gradient(to left, var(--surface) 0%, transparent 100%);
+}
+.settings-nav-shell.overflow-left::before {
+  opacity: 0.9;
+}
+.settings-nav-shell.overflow-right::after {
+  opacity: 0.9;
+}
 .settings-nav-bar {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
   overflow-x: auto;
@@ -50,14 +83,10 @@
 .settings-nav-bar::-webkit-scrollbar {
   display: none;
 }
-/* Categories wrap instead of clipping off the edge (narrow windows, longer languages; R10). */
-.settings-nav-bar {
-  flex-wrap: wrap;
-}
 @media (max-width: 1440px) {
   .settings-tab {
-    gap: 5px;
-    padding: 0 9px;
+    gap: 6px;
+    padding: 0 11px;
   }
 }
 .settings-tab {
@@ -569,6 +598,10 @@
 .settings-subtab-state.warn {
   background: var(--fair-soft);
   color: var(--fair-ink);
+}
+.settings-subtab-state.accent {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
 }
 .settings-flat-stack {
   gap: 24px;

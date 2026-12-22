@@ -206,14 +206,18 @@ const qrBusy = ref(false)
 const qrFileInput = ref<HTMLInputElement | null>(null)
 const showClipboardScan = computed(() => !store.isAndroid.value && !store.isIos.value)
 
-const profilesMoreWarn = computed(
-  () =>
-    overrideLibraryAttention.value ||
-    store.visualRuleWarnings.value.length > 0 ||
-    failedSubscriptionIds.value.length > 0,
+const showToolsInHeader = computed(() => !props.compact && snap.value.profiles.length > 0)
+const profilesMoreWarn = computed(() =>
+  showToolsInHeader.value
+    ? failedSubscriptionIds.value.length > 0
+    : overrideLibraryAttention.value ||
+      store.visualRuleWarnings.value.length > 0 ||
+      failedSubscriptionIds.value.length > 0,
 )
-const profilesMoreBadgeCount = computed(
-  () => enabledOverrideLibraryCount.value + enabledVisualRulesCount.value,
+const profilesMoreBadgeCount = computed(() =>
+  showToolsInHeader.value
+    ? failedSubscriptionIds.value.length
+    : enabledOverrideLibraryCount.value + enabledVisualRulesCount.value,
 )
 const profilesMoreItems = computed<MenuItem[]>(() => {
   void moreMenuOpen.value
@@ -229,37 +233,40 @@ const profilesMoreItems = computed<MenuItem[]>(() => {
       testId: 'retry-failed-profiles',
     })
   }
-  items.push(
-    {
-      id: 'override-library',
-      label: tr('覆写库'),
-      icon: 'layers',
-      badge: enabledOverrideLibraryCount.value > 0 ? enabledOverrideLibraryCount.value : undefined,
-      warn: overrideLibraryAttention.value,
-      divider: hasRetry,
-      testId: 'open-override-library',
-    },
-    {
-      id: 'visual-rules',
-      label: tr('分流规则'),
-      icon: 'route',
-      badge: enabledVisualRulesCount.value > 0 ? enabledVisualRulesCount.value : undefined,
-      warn: store.visualRuleWarnings.value.length > 0,
-      testId: 'open-visual-rules',
-    },
-    {
-      id: 'snapshots',
-      label: tr('快照'),
-      icon: 'clock',
-      testId: 'open-snapshots',
-    },
-    {
-      id: 'create-composite',
-      label: tr('创建组合配置'),
-      icon: 'layers',
-      testId: 'open-create-composite',
-    },
-  )
+  if (!showToolsInHeader.value) {
+    items.push(
+      {
+        id: 'override-library',
+        label: tr('覆写库'),
+        icon: 'layers',
+        badge: enabledOverrideLibraryCount.value > 0 ? enabledOverrideLibraryCount.value : undefined,
+        warn: overrideLibraryAttention.value,
+        divider: hasRetry,
+        testId: 'open-override-library',
+      },
+      {
+        id: 'visual-rules',
+        label: tr('分流规则'),
+        icon: 'route',
+        badge: enabledVisualRulesCount.value > 0 ? enabledVisualRulesCount.value : undefined,
+        warn: store.visualRuleWarnings.value.length > 0,
+        testId: 'open-visual-rules',
+      },
+      {
+        id: 'snapshots',
+        label: tr('快照'),
+        icon: 'clock',
+        testId: 'open-snapshots',
+      },
+    )
+  }
+  items.push({
+    id: 'create-composite',
+    label: tr('创建组合配置'),
+    icon: 'layers',
+    divider: showToolsInHeader.value && hasRetry,
+    testId: 'open-create-composite',
+  })
   const hasCamera = canScanNativeQr() || store.isAndroid.value || store.isIos.value
   if (hasCamera) {
     items.push({
@@ -2021,9 +2028,9 @@ const showRefreshBanner = computed(() => {
         </p>
       </div>
       <div v-if="activeTab === 'profiles'" class="head-actions">
-        <!-- Page-level tools: secondary header buttons on desktop; on compact they live in the ··· menu (same names). -->
+        <!-- Page-level tools: visible with readable labels on desktop; on compact/empty they live in the ··· menu without duplication. -->
         <nav
-          v-if="!compact && snap.profiles.length"
+          v-if="showToolsInHeader"
           class="profiles-head-tools"
           :aria-label="tr('配置工具')"
           data-testid="profiles-tools"
@@ -2362,7 +2369,7 @@ const showRefreshBanner = computed(() => {
       </template>
     </EmptyState>
 
-    <div v-else-if="filteredProfiles.length" class="profile-grid">
+    <div v-else-if="filteredProfiles.length" class="profile-grid" :class="{ single: filteredProfiles.length === 1 }">
       <article
         v-for="profile in filteredProfiles"
         :key="profile.id"
@@ -2601,7 +2608,6 @@ const showRefreshBanner = computed(() => {
           <div class="custom-entry-body grow min0">
             <div class="custom-panel-title-row">
               <h2>{{ t('customNodes.title') }}</h2>
-              <span class="custom-stat-pill accent">{{ tr('链式落地 · 独立保存') }}</span>
             </div>
             <p class="muted small ellipsis">{{ t('customNodes.subtitle') }}</p>
           </div>
@@ -4034,16 +4040,14 @@ textarea.pf-input {
   color: var(--fair-ink, var(--fair));
 }
 
-/* Narrow desktop windows keep the header on one line: tools drop to icon + count (title keeps the name).
-   The tool buttons only render on desktop, so no compact qualifier is needed. */
+/* Keep tool labels readable on all desktop widths (1024px+); tighten spacing on narrower viewports instead of hiding text. */
 @media (max-width: 1100px) {
-  .profiles-tool-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
+  .profiles-head-tools {
+    gap: 4px;
+    padding-right: 6px;
+  }
+  .profiles-tool {
+    padding-inline: 8px;
   }
 }
 

@@ -173,6 +173,7 @@ const tailscaleEntry = computed<{
   tone: 'accent' | 'ok' | 'warn' | 'danger' | ''
   summary: string
 } | null>(() => {
+  if (!store.tailscaleFeatureEnabled.value) return null
   const s = snap.value
   const summary = tailscaleSummaryOf(store, serverMode.value)
   const enabledNodes = listTailscaleNodes(s).filter((item) => item.enabled)

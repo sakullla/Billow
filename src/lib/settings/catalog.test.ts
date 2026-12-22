@@ -12,12 +12,12 @@ import {
 } from './catalog'
 
 const CONTEXTS: Record<string, PlatformContext> = {
-  android: { android: true, windows: false, linux: false, mac: false, compact: true },
-  ios: { android: false, ios: true, windows: false, linux: false, mac: false, compact: true, edition: 'rust' },
-  macPacketTunnel: { android: false, packetTunnel: true, windows: false, linux: false, mac: true },
-  mac: { android: false, windows: false, linux: false, mac: true, debugLogging: false },
-  windows: { android: false, windows: true, linux: false, mac: false, autostartAvailable: false },
-  linuxRust: { android: false, windows: false, linux: true, mac: false, edition: 'rust', debugLogging: true },
+  android: { android: true, windows: false, linux: false, mac: false, compact: true, tailscaleEnabled: true },
+  ios: { android: false, ios: true, windows: false, linux: false, mac: false, compact: true, edition: 'rust', tailscaleEnabled: true },
+  macPacketTunnel: { android: false, packetTunnel: true, windows: false, linux: false, mac: true, tailscaleEnabled: true },
+  mac: { android: false, windows: false, linux: false, mac: true, debugLogging: false, tailscaleEnabled: true },
+  windows: { android: false, windows: true, linux: false, mac: false, autostartAvailable: false, tailscaleEnabled: true },
+  linuxRust: { android: false, windows: false, linux: true, mac: false, edition: 'rust', debugLogging: true, tailscaleEnabled: true },
 }
 
 const DESKTOP_TAKEOVER_ONLY = [
@@ -48,28 +48,45 @@ function reachable(id: string, ctx: PlatformContext): boolean {
   return !entry.when || entry.when(ctx)
 }
 
-describe('settings catalog (7-category consolidation)', () => {
-  it('has eight cohesive categories in three groups owning all twelve panes', () => {
+describe('settings catalog (5-category consolidation & opt-in Tailscale)', () => {
+  it('has five cohesive categories in three groups owning all twelve panes, hiding Tailscale when disabled', () => {
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'network', 'tailscale', 'nodes', 'kernel', 'about',
+      'general', 'proxy', 'network', 'tailscale', 'kernel',
     ])
     expect(SETTINGS_PANES).toHaveLength(12)
-    expect(SETTINGS_INDEX).toHaveLength(102)
-    // R6: Tailscale is its own category (category → workspace), so Network & DNS keeps two sub-tabs.
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'network')?.panes).toEqual(['network', 'dns'])
+    expect(SETTINGS_INDEX).toHaveLength(103)
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'general')?.panes).toEqual(['general', 'appearance', 'stats'])
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'proxy')?.panes).toEqual(['proxy', 'tun'])
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'network')?.panes).toEqual(['network', 'dns', 'nodes'])
     expect(SETTINGS_CATEGORIES.find((c) => c.id === 'tailscale')).toMatchObject({ panes: ['tailscale'], group: 'connection' })
+    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'kernel')?.panes).toEqual(['kernel', 'backup', 'about'])
+
+    // Default (Tailscale off): 4 desktop categories, 3 Android categories.
+    const desktopDefault = groupedCategories({ ...CONTEXTS.mac!, tailscaleEnabled: false })
+    expect(desktopDefault.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
+      ['connection', ['proxy', 'network']],
+      ['app', ['general']],
+      ['system', ['kernel']],
+    ])
+    const androidDefault = groupedCategories({ ...CONTEXTS.android!, tailscaleEnabled: false })
+    expect(androidDefault.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
+      ['connection', ['network']],
+      ['app', ['general']],
+      ['system', ['kernel']],
+    ])
+
+    // With Tailscale enabled: 5 desktop categories, 4 Android categories.
     const desktop = groupedCategories(CONTEXTS.mac!)
     expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['proxy', 'network', 'tailscale', 'nodes']],
-      ['app', ['general', 'appearance']],
-      ['system', ['kernel', 'about']],
+      ['connection', ['proxy', 'network', 'tailscale']],
+      ['app', ['general']],
+      ['system', ['kernel']],
     ])
-    // Mobile hides only the desktop takeover category (6 categories total).
     const android = groupedCategories(CONTEXTS.android!)
     expect(android.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['network', 'tailscale', 'nodes']],
-      ['app', ['general', 'appearance']],
-      ['system', ['kernel', 'about']],
+      ['connection', ['network', 'tailscale']],
+      ['app', ['general']],
+      ['system', ['kernel']],
     ])
   })
 
@@ -108,7 +125,7 @@ describe('settings catalog (7-category consolidation)', () => {
   })
 
   it('keeps the legacy behavior tab and old openSettings(tab, focus) callers landing on the right page', () => {
-    expect(categoryOf('behavior').id).toBe('nodes')
+    expect(categoryOf('behavior').id).toBe('network')
     expect(paneOf('behavior').id).toBe('nodes')
     expect(resolveSettingsTab('behavior')).toBe('nodes')
     // A focus id wins over an outdated tab.
@@ -123,12 +140,16 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(categoryOf('tailscale').id).toBe('tailscale')
     expect(resolveSettingsTab('backup', 'app-update')).toBe('about')
     expect(resolveSettingsTab('general', 'custom-nodes')).toBe('general')
+    expect(resolveSettingsTab('general', 'tailscale-feature')).toBe('general')
     expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
     expect(resolveSettingsTab('tun', 'kill-switch')).toBe('tun')
     expect(categoryOf(resolveSettingsTab('tun')).id).toBe('proxy')
-    expect(categoryOf('stats').id).toBe('appearance')
+    expect(categoryOf('appearance').id).toBe('general')
+    expect(categoryOf('stats').id).toBe('general')
     expect(categoryOf('dns').id).toBe('network')
+    expect(categoryOf('nodes').id).toBe('network')
     expect(categoryOf('backup').id).toBe('kernel')
+    expect(categoryOf('about').id).toBe('kernel')
   })
 
   it('finds rows by their new category name', () => {
@@ -148,17 +169,24 @@ describe('settings catalog (7-category consolidation)', () => {
     expect(ids('fallback-filter', CONTEXTS.mac)).toEqual(['dns-fallback-filter'])
     expect(ids('fake-ip-range6', CONTEXTS.mac)).toEqual(['dns-fake-ip-range6'])
     expect(ids('proxy-server-nameserver-policy', CONTEXTS.mac)).toEqual(['dns-proxy-nameserver-policy'])
-    // R1 / R3 / R4: Tailscale workspace entries are searchable across desktop and mobile.
-    expect(ids('tailscale', CONTEXTS.mac)).toEqual(
-      expect.arrayContaining(['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence']),
+    // R1 / R3 / R4 / R8: Tailscale feature toggle and workspace entries remain searchable even when Tailscale is disabled.
+    const disabledMac = { ...CONTEXTS.mac!, tailscaleEnabled: false }
+    expect(ids('tailscale', disabledMac)).toEqual(
+      expect.arrayContaining(['tailscale-feature', 'tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence']),
     )
-    expect(ids('MagicDNS', CONTEXTS.ios)).toEqual(expect.arrayContaining(['tailscale', 'tailscale-routing']))
+    expect(ids('MagicDNS', CONTEXTS.ios)).toEqual(expect.arrayContaining(['tailscale-feature', 'tailscale', 'tailscale-routing']))
     expect(ids('官方客户端共存', CONTEXTS.android)).toContain('tailscale-coexistence')
-    // R6: "Tailscale", "MagicDNS" and "共存" all land on the Tailscale category.
     for (const term of ['Tailscale', 'MagicDNS', '共存']) {
       const hits = searchSettings(term, CONTEXTS.mac!)
       expect(hits.length, term).toBeGreaterThan(0)
-      expect(hits.every((entry) => categoryOf(entry.tab).id === 'tailscale'), term).toBe(true)
+      expect(
+        hits.every((entry) => entry.id === 'tailscale-feature' || categoryOf(entry.tab).id === 'tailscale'),
+        term,
+      ).toBe(true)
+    }
+    for (const id of ['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence']) {
+      const entry = SETTINGS_INDEX.find((item) => item.id === id)!
+      expect(entry.requires?.setting).toBe('tailscale-feature')
     }
   })
 })

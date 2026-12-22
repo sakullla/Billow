@@ -3423,6 +3423,21 @@ export const UI_EN: Record<string, string> = {
   '设备密钥已过期，请重新授权或重置设备身份后再验证。': 'The device key has expired; re-authorize or reset device identity and try again.',
   '连通验证超时，请检查对端在线状态与网络连接后重试。': 'Connectivity check timed out; verify peer availability and network connectivity, then retry.',
   '连通验证失败，请检查节点在线状态、网络与控制面连接后重试。': 'Connectivity check failed; verify node status, network, and control server connectivity, then retry.',
+  // Settings 5-category consolidation & Tailscale opt-in feature toggle (R2, R8)
+  '常规': 'Basics',
+  '启动、语言、外观与流量统计': 'Startup, language, appearance and traffic stats',
+  '启动、窗口、外观、功能与统计': 'Startup, window, appearance, features and stats',
+  '网络与节点': 'Network & Nodes',
+  '代理端口、局域网、DNS、嗅探与测速': 'Proxy ports, LAN, DNS, sniffing and latency tests',
+  '系统与关于': 'System & About',
+  '内核维护、备份同步、更新与数据目录': 'Kernel, backup sync, updates and data directory',
+  '开启后显示 Tailscale 设置分类与首页状态入口，支持内置节点、托管分流与官方共存': 'Shows the Tailscale settings tab and Home status row for built-in nodes, managed routing and official client coexistence',
+  '请先开启「Tailscale」': 'Enable Tailscale first',
+  '请先在「通用 → 功能」开启 Tailscale': 'Enable Tailscale in General → Features first',
+  '关闭 Tailscale？': 'Disable Tailscale?',
+  '关闭后会停用已启用的 Tailscale 节点、托管分流与官方共存旁路，并隐藏设置与首页入口；本地节点数据会保留，随时可重新开启。': 'Disables active Tailscale nodes, managed routing and coexistence bypass, and hides Settings and Home entries; local node configs stay saved and can be re-enabled anytime.',
+  '已关闭 Tailscale，可在「设置 → 通用」重新开启': 'Tailscale disabled; re-enable it anytime in Settings → General',
+  '已开启 Tailscale': 'Tailscale enabled',
 }
 
 const featureMessages = import.meta.glob<Record<string, string>>('./*-messages.ts', {

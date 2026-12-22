@@ -34,6 +34,7 @@ const autoConnectDescription = computed(() => {
 })
 const desktopWindow = computed(() => Boolean(app.value && !isMobile.value && !serverMode.value))
 const confirmDisableCustomNodes = ref(false)
+const confirmDisableTailscale = ref(false)
 
 function onToggleCustomNodes(on: boolean) {
   if (on) {
@@ -51,6 +52,23 @@ function onToggleCustomNodes(on: boolean) {
 function confirmDisableCustomNodesAction() {
   confirmDisableCustomNodes.value = false
   void store.setCustomNodesFeatureEnabled(false)
+}
+
+function onToggleTailscale(on: boolean) {
+  if (on) {
+    void store.setTailscaleFeatureEnabled(true)
+    return
+  }
+  if (store.hasActiveTailscale.value) {
+    confirmDisableTailscale.value = true
+    return
+  }
+  void store.setTailscaleFeatureEnabled(false)
+}
+
+function confirmDisableTailscaleAction() {
+  confirmDisableTailscale.value = false
+  void store.setTailscaleFeatureEnabled(false)
 }
 </script>
 
@@ -163,6 +181,20 @@ function confirmDisableCustomNodesAction() {
         @update:model-value="onToggleCustomNodes"
       />
     </SettingsRow>
+    <SettingsRow
+      title="Tailscale"
+      :description="tr('开启后显示 Tailscale 设置分类与首页状态入口，支持内置节点、托管分流与官方共存')"
+      setting="tailscale-feature"
+      data-testid="tailscale-feature-setting"
+    >
+      <Toggle
+        :model-value="store.tailscaleFeatureEnabled.value"
+        :busy="Boolean(store.busy['tailscale:feature'])"
+        label="Tailscale"
+        data-testid="tailscale-feature-toggle"
+        @update:model-value="onToggleTailscale"
+      />
+    </SettingsRow>
   </SettingsSection>
 
   <Modal
@@ -184,6 +216,27 @@ function confirmDisableCustomNodesAction() {
         class="btn danger"
         data-testid="confirm-disable-custom-nodes"
         @click="confirmDisableCustomNodesAction"
+      >
+        {{ tr('确认关闭') }}
+      </button>
+    </template>
+  </Modal>
+
+  <Modal
+    :open="confirmDisableTailscale"
+    :title="tr('关闭 Tailscale？')"
+    @close="confirmDisableTailscale = false"
+  >
+    <p class="small">
+      {{ tr('关闭后会停用已启用的 Tailscale 节点、托管分流与官方共存旁路，并隐藏设置与首页入口；本地节点数据会保留，随时可重新开启。') }}
+    </p>
+    <template #footer>
+      <button type="button" class="btn ghost" @click="confirmDisableTailscale = false">{{ tr('取消') }}</button>
+      <button
+        type="button"
+        class="btn danger"
+        data-testid="confirm-disable-tailscale"
+        @click="confirmDisableTailscaleAction"
       >
         {{ tr('确认关闭') }}
       </button>
