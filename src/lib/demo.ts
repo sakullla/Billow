@@ -1695,7 +1695,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!(VISUAL_RULE_TYPES as readonly string[]).includes(ruleType)) {
         throw new Error(`不支持的规则类型：${ruleType}`)
       }
-      const value = raw.value.trim()
+      let value = raw.value.trim()
       const policy = raw.policy.trim()
       if (!value) throw new Error('规则匹配值不能为空')
       if (!policy) throw new Error('规则目标策略不能为空')
@@ -1705,14 +1705,25 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       ) {
         throw new Error(`无效的 CIDR：${value}`)
       }
-      if (ruleType === 'DST-PORT' && !isPortEntry(value)) {
-        throw new Error(`无效的端口表达式：${value}`)
+      if (ruleType === 'DST-PORT') {
+        const segments = value.split('/').map((s) => s.trim()).filter(Boolean)
+        if (!segments.length || !segments.every((seg) => isPortEntry(seg))) {
+          throw new Error(`无效的端口表达式：${value}`)
+        }
+        value = segments.join('/')
       }
-      if (ruleType === 'NETWORK' && !/^(tcp|udp)$/i.test(value)) {
-        throw new Error(`无效的网络协议：${value}（仅支持 tcp 或 udp）`)
+      if (ruleType === 'NETWORK') {
+        if (!/^(tcp|udp)$/i.test(value)) {
+          throw new Error(`无效的网络协议：${value}（仅支持 tcp 或 udp）`)
+        }
+        value = value.toLowerCase()
       }
-      if (ruleType === 'IP-ASN' && !/^\d+$/.test(value)) {
-        throw new Error(`无效的 ASN 编号：${value}`)
+      if (ruleType === 'IP-ASN') {
+        const digits = value.replace(/^as/i, '').trim()
+        if (!/^\d+$/.test(digits) || Number(digits) <= 0 || Number(digits) > 0xffffffff) {
+          throw new Error(`无效的 ASN 编号：${value}`)
+        }
+        value = String(Number(digits))
       }
       if (ruleType === 'DOMAIN-REGEX') {
         try {
@@ -1723,11 +1734,25 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       const scopeKey =
         raw.scope.kind === 'profile' ? `profile:${raw.scope.profile_id}` : 'global'
-      const dupKey = `${scopeKey}|${ruleType}|${value.toLowerCase()}`
+      const dedupVal =
+        ruleType === 'PROCESS-PATH'
+          ? value.replace(/\\/g, '/').toLowerCase()
+          : ruleType === 'DOMAIN-REGEX' ||
+              ruleType === 'IP-CIDR' ||
+              ruleType === 'IP-CIDR6' ||
+              ruleType === 'SRC-IP-CIDR' ||
+              ruleType === 'IP-ASN' ||
+              ruleType === 'DST-PORT'
+            ? value
+            : value.toLowerCase()
+      const dupKey = `${scopeKey}|${ruleType}|${dedupVal}`
       if (raw.enabled && seen.has(dupKey)) {
         throw new Error(`存在重复的启用规则：${ruleType},${value}`)
       }
       if (raw.enabled) seen.add(dupKey)
+      const cleanNote = Array.from(raw.note.trim().replace(/[\u0000-\u001f\u007f]/g, ''))
+        .slice(0, 120)
+        .join('')
       cleaned.push({
         id: raw.id.trim() || `vr${state.visual_rules.next_id++}`,
         enabled: raw.enabled !== false,
@@ -1739,7 +1764,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         value,
         policy,
         no_resolve: visualRuleSupportsNoResolve(ruleType) ? Boolean(raw.no_resolve) : false,
-        note: raw.note.trim(),
+        note: cleanNote,
         position: raw.position === 'before_match' ? 'before_match' : 'prepend',
       })
     }
@@ -1751,15 +1776,23 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     rulesList: readonly VisualRule[],
   ): VisualRulesPreview {
     const targets = validVisualRuleTargets(profileId)
-    const lines: string[] = []
-    const warnings: VisualRuleWarning[] = []
+    const profileScoped: VisualRule[] = []
+    const globalScoped: VisualRule[] = []
     for (const rule of rulesList) {
       if (!rule.enabled) continue
-      const applies =
-        rule.scope.kind === 'global' ||
-        (profileId !== null && rule.scope.kind === 'profile' && rule.scope.profile_id === profileId)
-      if (!applies) continue
-      if (!targets.has(rule.policy)) {
+      if (rule.scope.kind === 'global') {
+        globalScoped.push(rule)
+      } else if (profileId !== null && rule.scope.profile_id === profileId) {
+        profileScoped.push(rule)
+      }
+    }
+    const lines: string[] = []
+    const beforeMatchLines: string[] = []
+    const warnings: VisualRuleWarning[] = []
+    const emitted = new Set<string>()
+    for (const rule of [...profileScoped, ...globalScoped]) {
+      const policyOk = targets.has(rule.policy) || targets.has(rule.policy.toUpperCase())
+      if (!policyOk) {
         warnings.push({
           rule_id: rule.id,
           policy: rule.policy,
@@ -1767,9 +1800,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         })
         continue
       }
-      lines.push(formatVisualRuleLine(rule))
+      const line = formatVisualRuleLine(rule)
+      if (emitted.has(line)) continue
+      emitted.add(line)
+      lines.push(line)
+      if (rule.position === 'before_match') {
+        beforeMatchLines.push(line)
+      }
     }
-    return { lines, warnings }
+    return { lines, before_match_lines: beforeMatchLines, warnings }
   }
 
   function computeVisualRuleWarnings(

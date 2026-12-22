@@ -356,19 +356,19 @@ describe('VisualRulesModal R4 extensions (no-resolve, 6 new types, position & va
     document.querySelector<HTMLButtonElement>('[data-testid="visual-rules-add-toggle"]')!.click()
     await flushPromises()
 
-    // Select RULE-SET -> no-resolve toggle is available
+    // Select RULE-SET -> expand advanced options -> no-resolve toggle is available
     const typeTrigger = document.querySelector<HTMLButtonElement>('[data-testid="visual-rule-type"]')!
     typeTrigger.click()
     await flushPromises()
-    const pickOption = async (label: string) => {
-      const opt = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(
-        (el) => el.textContent?.trim() === label,
-      )
-      if (!opt) throw new Error(`missing option ${label}`)
+    const pickOption = async (type: string) => {
+      const opt = document.querySelector<HTMLElement>(`[role="option"][data-option-value="${type}"]`)
+      if (!opt) throw new Error(`missing option ${type}`)
       opt.click()
       await flushPromises()
     }
     await pickOption('RULE-SET')
+    document.querySelector<HTMLButtonElement>('[data-testid="visual-rule-advanced-toggle"]')!.click()
+    await flushPromises()
     expect(document.querySelector('[data-testid="visual-rule-no-resolve"]')).not.toBeNull()
 
     // Switch to DOMAIN-REGEX and test invalid regex rejection

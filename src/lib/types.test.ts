@@ -498,11 +498,14 @@ describe('settings for TUN routes, sniffing and extra listeners (R32–R34)', ()
     expect(preview.steps?.[0]?.skipped_reason).toBe('unconfirmed')
 
     const vrPreview = normalizeVisualRulesPreview({
-      lines: ['DOMAIN-SUFFIX,example.com,DIRECT'],
+      lines: ['DOMAIN-SUFFIX,example.com,DIRECT', 'DOMAIN-SUFFIX,fallback.example,DIRECT'],
+      before_match_lines: ['DOMAIN-SUFFIX,fallback.example,DIRECT'],
       warnings: [{ rule_id: 'vr2', policy: 'Missing', reason: 'missing' }],
     })
-    expect(vrPreview.lines).toEqual(['DOMAIN-SUFFIX,example.com,DIRECT'])
+    expect(vrPreview.lines).toEqual(['DOMAIN-SUFFIX,example.com,DIRECT', 'DOMAIN-SUFFIX,fallback.example,DIRECT'])
+    expect(vrPreview.before_match_lines).toEqual(['DOMAIN-SUFFIX,fallback.example,DIRECT'])
     expect(vrPreview.warnings).toHaveLength(1)
+    expect(normalizeVisualRulesPreview({ lines: ['DOMAIN,a.com,DIRECT'] }).before_match_lines).toEqual([])
 
     const meta = normalizeSnapshotMeta({
       id: 'snap-1',

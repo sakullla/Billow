@@ -716,6 +716,7 @@ export interface VisualRuleWarning {
 
 export interface VisualRulesPreview {
   lines: string[]
+  before_match_lines: string[]
   warnings: VisualRuleWarning[]
 }
 
@@ -3324,6 +3325,7 @@ export function normalizeVisualRulesPreview(raw: unknown): VisualRulesPreview {
   const value = obj(raw)
   return {
     lines: strings(value.lines),
+    before_match_lines: strings(value.before_match_lines),
     warnings: list(value.warnings)
       .map(normalizeVisualRuleWarning)
       .filter((item): item is VisualRuleWarning => item !== null),
