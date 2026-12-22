@@ -1161,7 +1161,7 @@ fn assert_resource_route(harness: &Harness, target: SocketAddr, accepted: &str, 
     assert_eq!(response.status, 200, "{}: {}", accepted, response.body);
     assert_eq!(response.body, "reload-route-marker");
     let response = send(blocked);
-    assert_eq!(response.status, 502, "{}: {}", blocked, response.body);
+    assert_eq!(response.status, 403, "{}: {}", blocked, response.body);
     let response = harness.authed("GET", "/providers/proxies/sample", "", SECRET);
     assert_eq!(response.json()["proxies"][0]["name"], format!("{accepted}-node"));
 }
@@ -3271,7 +3271,7 @@ rules: ['MATCH,COMPATIBLE']
     let send = || request(
         harness.kernel.listen_addr(), "GET", &format!("http://{}/marker", origin.addr), &[], "",
     );
-    assert_eq!(send().status, 502);
+    assert_eq!(send().status, 403);
     assert_eq!(receipts.load(Ordering::Relaxed), 0);
     let choose = |node: &str| {
         let body = serde_json::json!({ "name": node }).to_string();
