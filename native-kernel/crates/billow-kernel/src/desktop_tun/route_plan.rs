@@ -1411,10 +1411,20 @@ pub fn parse_linux_default(output: &str) -> Option<DefaultRoute> {
 
 /// During restart, the previous Wintun default may still outrank the uplink.
 pub(super) fn windows_outbound_route(output: &str, device: &str) -> Option<DefaultRoute> {
+    first_outbound_route(
+        output.lines().filter(|line| line.contains('|')).filter_map(parse_windows_default),
+        device,
+    )
+}
+
+/// The best-ranked route that does not leave through the TUN device itself.
+pub(super) fn first_outbound_route(
+    routes: impl IntoIterator<Item = DefaultRoute>,
+    device: &str,
+) -> Option<DefaultRoute> {
     let device = if device.is_empty() { "Billow" } else { device }.to_lowercase();
-    output.lines()
-        .filter(|line| line.contains('|'))
-        .filter_map(parse_windows_default)
+    routes
+        .into_iter()
         .find(|route| route.interface.to_lowercase() != device)
 }
 
@@ -1445,6 +1455,8 @@ mod tests {
         let routes = "Billow|198.18.0.2\r\n以太网 2|192.168.1.1\r\n";
         assert_eq!(windows_outbound_route(routes, "").unwrap().interface, "以太网 2");
         assert_eq!(windows_outbound_route("BÍLLOW|fd00::2", "Bíllow"), None);
+        let native = ["Billow", "WLAN"].map(|name| DefaultRoute { interface: name.into(), gateway: None });
+        assert_eq!(first_outbound_route(native, "").unwrap().interface, "WLAN");
         assert_eq!(windows_outbound_route("Custom|198.18.0.2\nLTE|fe80::1", "custom").unwrap().interface, "LTE");
     }
 

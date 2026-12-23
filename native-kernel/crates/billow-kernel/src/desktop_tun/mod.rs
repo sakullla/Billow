@@ -18,6 +18,8 @@ pub mod device;
 pub mod framing;
 pub mod pump;
 pub mod route_plan;
+#[cfg(windows)]
+mod windows_route;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -141,13 +143,13 @@ impl DesktopTun {
                 .to_string()
         })?;
         let physical = if tun.auto_detect_interface {
-            detect_default_route_for_device(platform, &tun.device)
+            wait_default_route(platform, &tun.device)
         } else {
             None
         };
         if tun.auto_detect_interface && physical.is_none() {
             if tun.auto_route {
-                return Err("desktop-tun: auto-detect-interface could not find the outbound interface for auto-route".to_string());
+                return Err("desktop-tun: auto-detect-interface could not find the outbound interface for auto-route (no connected network with a default route)".to_string());
             }
             tracing::warn!(
                 "desktop-tun: auto-detect-interface did not find a physical default route; kernel-originated sockets are not interface-bound"
@@ -1003,6 +1005,19 @@ pub fn detect_default_route(platform: Platform) -> Option<DefaultRoute> {
     detect_default_route_for_device(platform, "")
 }
 
+/// Start-up probe. On Windows the uplink may still be connecting right after
+/// logon or resume, so give it a few seconds before giving up.
+fn wait_default_route(platform: Platform, device: &str) -> Option<DefaultRoute> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let route = detect_default_route_for_device(platform, device);
+        if route.is_some() || platform != Platform::Windows || std::time::Instant::now() >= deadline {
+            return route;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 pub(crate) fn detect_default_route_for_device(platform: Platform, device: &str) -> Option<DefaultRoute> {
     match platform {
         Platform::Macos => route_output("/sbin/route", &["-n", "get", "default"])
@@ -1014,6 +1029,11 @@ pub(crate) fn detect_default_route_for_device(platform: Platform, device: &str) 
                     .and_then(|text| route_plan::parse_linux_default(&text))
             }),
         Platform::Windows => {
+            #[cfg(windows)]
+            match windows_route::default_routes() {
+                Ok(routes) => return route_plan::first_outbound_route(routes, device),
+                Err(error) => tracing::warn!(%error, "desktop-tun: native default-route query failed; falling back to PowerShell"),
+            }
             let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
                           $routes=Get-NetRoute -DestinationPrefix '0.0.0.0/0','::/0' -PolicyStore ActiveStore -ErrorAction SilentlyContinue; \
                           $routes | Where-Object { $_.State -ne 'Dead' } | Sort-Object @{Expression={ $_.AddressFamily -ne 'IPv4' }}, \
