@@ -194,7 +194,7 @@ describe('DnsQueryDialog', () => {
     const popover = find('[data-testid="select-popover"]')
     expect(popover).not.toBeNull()
     expect(popover!.hasAttribute('data-focus-portal')).toBe(true)
-    expect(document.activeElement).toBe(popover)
+    expect(popover!.contains(document.activeElement)).toBe(true)
 
     find('[data-option-value="AAAA"]')!.click()
     await flushPromises()
@@ -579,5 +579,87 @@ describe('DnsQueryDialog', () => {
     expect(compare).toHaveBeenCalledTimes(1)
 
     wrapper.unmount()
+  })
+
+  const answering = () => vi.fn(async (name: string, qtype: DnsQueryType): Promise<DnsQueryResult> => ({
+    name, qtype, status: 0, answers: [{ type: qtype, value: qtype === 'A' ? '192.0.2.1' : '2001:db8::1', ttl: 60 }], elapsed_ms: 3, error: null,
+  }))
+  async function pickType(value: string) {
+    find('[data-testid="dns-query-type"]')!.click()
+    await flushPromises()
+    find(`[data-option-value="${value}"]`)!.click()
+    await flushPromises()
+  }
+
+  it('takes the domain out of a pasted address and refuses IP addresses', async () => {
+    const query = answering()
+    mountDialog({ running: true, query })
+    await flushPromises()
+    await typeName('https://www.example.com/path?a=1')
+    await submit()
+    expect(query).toHaveBeenCalledWith('www.example.com', 'A')
+    expect((find('[data-testid="dns-query-name"]') as HTMLInputElement).value).toBe('www.example.com')
+
+    query.mockClear()
+    for (const address of ['1.1.1.1', 'https://8.8.8.8/dns-query', '2001:db8::1', '[::1]:53']) {
+      await typeName(address)
+      await submit()
+      expect(find('[data-testid="dns-query-input-error"]')!.textContent, address).toContain('IP 地址')
+    }
+    expect(query).not.toHaveBeenCalled()
+  })
+
+  it('queries again when the type or the mode changes', async () => {
+    const query = answering()
+    const compare = vi.fn(async (name: string, qtype: DnsQueryType) => {
+      const side = await answering()(name, qtype)
+      return { name, qtype, direct: side, proxy: side, direct_server: '223.5.5.5:53', differs: false, fake_ip_detected: false }
+    })
+    mount(DnsQueryDialog, { attachTo: body(), props: { running: true, query, compare } })
+    await flushPromises()
+    await pickType('MX')
+    expect(query).not.toHaveBeenCalled()
+    await pickType('A')
+    await typeName('example.com')
+    await submit()
+    await pickType('AAAA')
+    expect(query).toHaveBeenLastCalledWith('example.com', 'AAAA')
+    expect(find('[data-testid="dns-query-answer"]')!.textContent).toContain('2001:db8::1')
+    find('[data-testid="dns-query-mode"] [data-value="compare"]')!.click()
+    await flushPromises()
+    expect(compare).toHaveBeenCalledWith('example.com', 'AAAA', null)
+    expect(find('[data-testid="dns-compare-result"]')!.textContent).toContain('两边返回相同的记录')
+  })
+
+  it('asks for A and AAAA together and keeps one when the other fails', async () => {
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => {
+      if (qtype === 'AAAA') throw new Error('timed out')
+      return answering()(name, qtype)
+    })
+    mountDialog({ running: true, query })
+    await flushPromises()
+    await typeName('example.com')
+    await pickType('A+AAAA')
+    expect(query.mock.calls.map((call) => call[1])).toEqual(['A', 'AAAA'])
+    expect(find('[data-qtype="A"]')!.textContent).toContain('192.0.2.1')
+    expect(find('[data-qtype="AAAA"] [data-testid="dns-query-error"]')!.textContent).toContain('timed out')
+    expect(find('[data-testid="dns-history-item"]')!.textContent).toContain('A + AAAA')
+  })
+
+  it('copies a single value, explains FakeIP and starts with common domains', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const query = vi.fn(async (name: string, qtype: DnsQueryType) => ({
+      name, qtype, status: 0, answers: [{ type: 'A', value: '198.18.0.9', ttl: 1 }], elapsed_ms: 3, error: null,
+    }))
+    mountDialog({ running: true, query })
+    await flushPromises()
+    find('[data-testid="dns-suggestion"]')!.click()
+    await flushPromises()
+    expect(query).toHaveBeenCalledTimes(1)
+    expect(find('[data-testid="dns-fakeip-note"]')).not.toBeNull()
+    find('[data-testid="dns-copy-value"]')!.click()
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('198.18.0.9')
   })
 })

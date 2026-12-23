@@ -5,11 +5,16 @@ import {
   BANDWIDTH_HISTORY_LIMIT,
   bandwidthHistory,
   bandwidthUnit,
+  checkedServices,
   createToolSlot,
+  findServiceCheck,
+  lastLeakCheck,
   removeBandwidthResult,
+  saveServiceCheck,
+  serviceChecks,
   trafficPreferences,
 } from './toolResults'
-import { normalizeBandwidthTestResult, type BandwidthStopReason } from './types'
+import { PROBE_SERVICES, normalizeBandwidthTestResult, type BandwidthStopReason } from './types'
 
 const KEY = 'billow:tool-results:traffic-preferences'
 const DEFAULTS = { period: 'day', grouping: 'profile' }
@@ -19,6 +24,9 @@ afterEach(() => {
   trafficPreferences.clear()
   bandwidthHistory.clear()
   bandwidthUnit.clear()
+  serviceChecks.clear()
+  checkedServices.clear()
+  lastLeakCheck.clear()
   localStorage.clear()
 })
 
@@ -130,5 +138,43 @@ describe('speed test history', () => {
     const data = [null, 'x', { id: '1', at: 1 }, { ...good, id: '' }, good, good]
     localStorage.setItem('billow:tool-results:bandwidth-history', JSON.stringify({ version: 1, data }))
     expect(bandwidthHistory.read()).toEqual([good])
+  })
+})
+
+describe('network check results', () => {
+  const item = (id: string, at = 5) => ({ id, name: id, status: 'available' as const, region: 'HK', reason: null, elapsed_ms: 9, at, signature: 's' })
+  const record = (at: number, nodes: (string | null)[]) => ({
+    at, label: null, exit: { name: 'Proxy', ip: null }, runs: nodes.map((node) => ({ node, services: ['steam'], items: [item('steam')], error: null })),
+  })
+
+  it('remembers the chosen services and falls back to all of them', () => {
+    const all = PROBE_SERVICES.map((service) => service.id)
+    expect(checkedServices.read()).toEqual(all)
+    checkedServices.write(['steam', 'chatgpt', 'gone'])
+    expect(checkedServices.read()).toEqual(['chatgpt', 'steam'])
+    checkedServices.write([])
+    expect(checkedServices.read()).toEqual(all)
+  })
+
+  it('keeps one record per target, whatever the node order, and only the last few', () => {
+    saveServiceCheck(record(1, [null]))
+    saveServiceCheck(record(2, ['a', 'b']))
+    saveServiceCheck(record(3, ['b', 'a']))
+    expect(serviceChecks.read().map((row) => row.at)).toEqual([3, 1])
+    expect(findServiceCheck([])?.at).toBe(1)
+    expect(findServiceCheck(['a', 'b'])?.at).toBe(3)
+    expect(findServiceCheck(['a'])).toBeNull()
+    for (let at = 10; at < 20; at += 1) saveServiceCheck(record(at, [`n${at}`]))
+    expect(serviceChecks.read()).toHaveLength(5)
+  })
+
+  it('drops damaged rows and entries', () => {
+    const write = (name: string, data: unknown) => localStorage.setItem(`billow:tool-results:${name}`, JSON.stringify({ version: 1, data }))
+    write('service-checks', [null, { at: 1 }, { ...record(4, [null]), runs: [{ node: null, services: ['steam', 3], items: [item('steam'), { id: 'x' }, 'y'] }] }])
+    expect(serviceChecks.read()).toEqual([{ ...record(4, [null]) }])
+    write('leak-check', { at: 0, checks: [] })
+    expect(lastLeakCheck.read()).toBeNull()
+    write('leak-check', { at: 7, signature: 's', checks: [{ id: 'dns', status: 'safe', reason: 'dns_exit_side' }, { id: 'other' }] })
+    expect(lastLeakCheck.read()).toMatchObject({ at: 7, exit: null, checks: [{ id: 'dns', status: 'safe' }] })
   })
 })

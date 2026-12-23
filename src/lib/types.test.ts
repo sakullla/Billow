@@ -8,6 +8,7 @@ import {
   isCidrEntry,
   isPortEntry,
   isValidDnsName,
+  parseDnsInput,
   normalizeBackupDiffSummary,
   bandwidthCapability,
   normalizeBandwidthTestProgress,
@@ -314,6 +315,27 @@ describe('DNS query helpers', () => {
     }
     for (const bad of ['', '   ', 'not a domain', 'a..b', '-a.com', 'a-.com', '例子.com', `${'a'.repeat(64)}.com`, 'a/b', `${'a.'.repeat(127)}a`]) {
       expect(isValidDnsName(bad), bad).toBe(false)
+    }
+  })
+
+  it('reads a domain out of what people paste and names what is wrong', () => {
+    for (const [raw, name] of [
+      ['https://www.example.com/path?a=1', 'www.example.com'],
+      ['www.example.com/path', 'www.example.com'],
+      ['example.com:8443', 'example.com'],
+      [' Example.com. ', 'Example.com'],
+      ['wss://user:pw@chat.example.com/x', 'chat.example.com'],
+      ['中国.cn', 'xn--fiqs8s.cn'],
+      ['localhost', 'localhost'],
+      ['1.1.1.1.example', '1.1.1.1.example'],
+    ] as const) {
+      expect(parseDnsInput(raw), raw).toEqual({ name, problem: null })
+    }
+    for (const [raw, problem] of [
+      ['', 'empty'], ['  ', 'empty'], ['1.1.1.1', 'ip'], ['999.1.1.1', 'ip'], ['http://1.1.1.1:80/', 'ip'], ['10.0.0.0/8', 'ip'],
+      ['2001:db8::1', 'ip'], ['::1', 'ip'], ['[2001:db8::1]:53', 'ip'], ['http://[::1]/', 'ip'], ['not a domain', 'invalid'], ['a..b', 'invalid'],
+    ] as const) {
+      expect(parseDnsInput(raw), raw).toEqual({ name: null, problem })
     }
   })
 

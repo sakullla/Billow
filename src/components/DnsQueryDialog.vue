@@ -1,11 +1,14 @@
-<script setup lang="ts">import { locale, tr } from '../lib/i18n'
-
+<script setup lang="ts">
 import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { tr } from '../lib/i18n'
 import { STORE, type DnsHistoryItem } from '../lib/store'
 import {
+  DNS_ADDRESS_PAIR,
   DNS_QUERY_TYPES,
-  isValidDnsName,
+  dnsChoiceTypes,
+  parseDnsInput,
   type DnsCompareResult,
+  type DnsQueryChoice,
   type DnsQueryResult,
   type DnsQueryType,
 } from '../lib/types'
@@ -34,7 +37,6 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ close: []; testRule: [target: string] }>()
 const store = inject(STORE, null)
-const bi = (zh: string, en: string) => (locale.value === 'en' ? en : zh)
 
 const DNS_RCODES: Record<number, string> = {
   0: 'NOERROR',
@@ -45,30 +47,37 @@ const DNS_RCODES: Record<number, string> = {
   5: 'REFUSED',
 }
 
-function rcodeName(status: number | null): string | null {
-  if (status === null) return null
-  return DNS_RCODES[status] ?? null
-}
-
 function formatStatusMeta(status: number): string {
-  const label = rcodeName(status)
+  const label = DNS_RCODES[status]
   return label ? `${status} (${label})` : String(status)
 }
 
 type QueryMode = 'single' | 'compare'
+/** One record type of the last query. A and AAAA asked together are two, so either can fail alone. */
+interface Entry {
+  qtype: DnsQueryType
+  single: DnsQueryResult | null
+  compare: DnsCompareResult | null
+  failure: string | null
+}
+
 const MAX_LOCAL_HISTORY = 20
+const COMMON_NAMES = ['google.com', 'github.com', 'youtube.com', 'baidu.com']
 const localHistory = ref<DnsHistoryItem[]>([])
 const mode = ref<QueryMode>('single')
 const name = ref('')
-const qtype = ref<DnsQueryType>('A')
+const qtype = ref<DnsQueryChoice>('A')
 const directServer = ref('')
 const pending = ref(false)
+const cancelled = ref(false)
 const inputError = ref<string | null>(null)
-const result = ref<DnsQueryResult | null>(null)
-const compareResult = ref<DnsCompareResult | null>(null)
-const failure = ref<string | null>(null)
-const copied = ref(false)
-const historyOpen = ref(!props.compact)
+const entries = ref<Entry[]>([])
+/** The name the shown results belong to; the field may already hold another one. */
+const queriedName = ref('')
+const copied = ref('')
+/** `null` until the user folds or unfolds it: phones fold it once there is a result to show. */
+const historyChoice = ref<boolean | null>(null)
+const historyOpen = computed(() => historyChoice.value ?? !(props.compact && entries.value.length))
 const input = ref<HTMLInputElement | null>(null)
 let generation = 0
 let copyTimer: ReturnType<typeof setTimeout> | null = null
@@ -87,11 +96,10 @@ const prefillSource = computed(() => {
 function resetTransientState() {
   generation += 1
   pending.value = false
+  cancelled.value = false
   inputError.value = null
-  result.value = null
-  compareResult.value = null
-  failure.value = null
-  copied.value = false
+  entries.value = []
+  copied.value = ''
   if (copyTimer) {
     clearTimeout(copyTimer)
     copyTimer = null
@@ -116,35 +124,27 @@ watch(
   { immediate: true },
 )
 
-const typeOptions = DNS_QUERY_TYPES.map((type) => ({ value: type, label: type }))
+const choiceLabel = (choice: DnsQueryChoice) => (choice === DNS_ADDRESS_PAIR ? 'A + AAAA' : choice)
+const typeOptions = ['A', 'AAAA', DNS_ADDRESS_PAIR, ...DNS_QUERY_TYPES.filter((type) => type !== 'A' && type !== 'AAAA')].map(
+  (type) => ({ value: type, label: choiceLabel(type as DnsQueryChoice) }),
+)
 const blockedReason = computed(() => {
   if (mode.value === 'compare') return null
   return props.running ? null : tr('内核没有运行，连接后才能查询')
 })
-const canQuery = computed(() => {
-  if (pending.value) return false
-  if (mode.value === 'compare') return Boolean(compareFn.value)
-  return props.running
-})
+const available = computed(() => (mode.value === 'compare' ? Boolean(compareFn.value) : props.running))
 const history = computed<DnsHistoryItem[]>(() =>
   store ? store.dnsQueryHistory.value : localHistory.value,
 )
 
-function recordHistory(queryName: string, queryType: DnsQueryType) {
+function recordHistory(queryName: string, choice: DnsQueryChoice) {
   if (store) {
-    store.recordDnsHistory(queryName, queryType)
+    store.recordDnsHistory(queryName, choice)
     return
   }
-  const cleaned = queryName.trim().replace(/\.$/, '')
-  if (!cleaned) return
-  const key = `${cleaned.toLowerCase()}|${queryType}`
-  const filtered = localHistory.value.filter(
-    (item) => `${item.name.toLowerCase()}|${item.qtype}` !== key,
-  )
-  localHistory.value = [{ name: cleaned, qtype: queryType, time_ms: Date.now() }, ...filtered].slice(
-    0,
-    MAX_LOCAL_HISTORY,
-  )
+  const key = `${queryName.toLowerCase()}|${choice}`
+  const rest = localHistory.value.filter((item) => `${item.name.toLowerCase()}|${item.qtype}` !== key)
+  localHistory.value = [{ name: queryName, qtype: choice, time_ms: Date.now() }, ...rest].slice(0, MAX_LOCAL_HISTORY)
 }
 
 function clearHistory() {
@@ -152,78 +152,156 @@ function clearHistory() {
   else localHistory.value = []
 }
 
-function applyHistory(item: DnsHistoryItem) {
+function applyHistory(item: Pick<DnsHistoryItem, 'name' | 'qtype'>) {
   name.value = item.name
   qtype.value = item.qtype
   inputError.value = null
-  if (canQuery.value) void submit()
+  if (available.value) void run()
 }
 
-const ruleTestTarget = computed(() => {
-  const fromCompare = compareResult.value?.name?.trim().replace(/\.$/, '')
-  if (mode.value === 'compare' && fromCompare) return fromCompare
-  const fromResult = result.value?.name?.trim().replace(/\.$/, '')
-  if (fromResult) return fromResult
-  const raw = name.value.trim().replace(/\.$/, '')
-  return raw && isValidDnsName(raw) ? raw : ''
-})
-
-const directAnswerValues = computed(
-  () => new Set((compareResult.value?.direct.answers ?? []).map((item) => item.value.toLowerCase())),
-)
-const proxyAnswerValues = computed(
-  () => new Set((compareResult.value?.proxy.answers ?? []).map((item) => item.value.toLowerCase())),
-)
-
-function isDirectAnswerDiff(value: string): boolean {
-  if (!compareResult.value?.differs) return false
-  return !proxyAnswerValues.value.has(value.toLowerCase())
+async function run() {
+  if (!available.value) return
+  const parsed = parseDnsInput(name.value)
+  if (parsed.problem) {
+    inputError.value = {
+      empty: tr('请输入域名'),
+      ip: tr('这是 IP 地址，请输入域名'),
+      invalid: tr('域名格式无效，例如 example.com'),
+    }[parsed.problem]
+    return
+  }
+  const target = parsed.name
+  name.value = target
+  queriedName.value = target
+  inputError.value = null
+  cancelled.value = false
+  entries.value = []
+  pending.value = true
+  recordHistory(target, qtype.value)
+  const ticket = ++generation
+  const compare = mode.value === 'compare' ? compareFn.value : null
+  const server = directServer.value.trim() || null
+  const done = await Promise.all(
+    dnsChoiceTypes(qtype.value).map(async (type): Promise<Entry> => {
+      const entry: Entry = { qtype: type, single: null, compare: null, failure: null }
+      try {
+        if (compare) entry.compare = await compare(target, type, server)
+        else entry.single = await props.query(target, type)
+      } catch (error) {
+        entry.failure = error instanceof Error ? error.message : String(error)
+      }
+      return entry
+    }),
+  )
+  if (ticket !== generation) return
+  entries.value = done
+  pending.value = false
 }
 
-function isProxyAnswerDiff(value: string): boolean {
-  if (!compareResult.value?.differs) return false
-  return !directAnswerValues.value.has(value.toLowerCase())
+function submit() {
+  if (!pending.value) void run()
 }
 
-function formatCompareText(res: DnsCompareResult): string {
-  const lines = [
-    `${res.name || name.value.trim()} (${res.qtype || qtype.value}) · ${res.differs ? tr('存在差异') : tr('结果一致')}${res.fake_ip_detected ? ` · ${tr('命中 FakeIP')}` : ''}`,
-    `[${tr('直连解析')} · ${res.direct_server}]`,
-    formatResultText(res.direct),
-    `[${tr('代理 / 内核解析')}]`,
-    formatResultText(res.proxy),
-  ]
-  return lines.join('\n')
+function cancel() {
+  generation += 1
+  pending.value = false
+  cancelled.value = true
 }
 
-function formatResultText(res: DnsQueryResult): string {
-  const target = res.name || name.value.trim()
-  const type = res.qtype || qtype.value
+/** A new type or mode answers right away when a usable name is already there. */
+function rerun() {
+  entries.value = []
+  if (pending.value) cancel()
+  cancelled.value = false
+  if (!parseDnsInput(name.value).problem) void run()
+}
+
+function setType(value: string | number) {
+  if (value === qtype.value) return
+  qtype.value = String(value) as DnsQueryChoice
+  rerun()
+}
+
+watch(mode, rerun)
+
+// ── Results ──
+
+interface Pane {
+  id: 'single' | 'direct' | 'proxy'
+  title: string
+  server: string
+  result: DnsQueryResult
+}
+
+function panesOf(entry: Entry): Pane[] {
+  if (entry.compare) {
+    return [
+      { id: 'direct', title: tr('直连解析'), server: entry.compare.direct_server, result: entry.compare.direct },
+      { id: 'proxy', title: tr('代理 / 内核解析'), server: '', result: entry.compare.proxy },
+    ]
+  }
+  return entry.single ? [{ id: 'single', title: '', server: '', result: entry.single }] : []
+}
+
+const answerTestId = (pane: Pane) => (pane.id === 'single' ? 'dns-query-answer' : `dns-compare-${pane.id}-answer`)
+const noRecords = (result: DnsQueryResult) => !result.answers.length && (result.status === 0 || (result.status === null && !result.error))
+
+function isDiff(entry: Entry, pane: Pane, value: string): boolean {
+  if (!entry.compare?.differs) return false
+  const other = pane.id === 'direct' ? entry.compare.proxy : entry.compare.direct
+  return !other.answers.some((answer) => answer.value.toLowerCase() === value.toLowerCase())
+}
+
+/** 198.18.0.0/15 is the block kernels hand FakeIP addresses out of. */
+function hitsFakeIp(entry: Entry): boolean {
+  if (entry.compare) return entry.compare.fake_ip_detected
+  return Boolean(entry.single?.answers.some((answer) => answer.type === 'A' && /^198\.1[89]\./.test(answer.value)))
+}
+
+function compareReason(result: DnsCompareResult): string {
+  const direct = result.direct.answers.length > 0
+  const proxy = result.proxy.answers.length > 0
+  if (!direct && !proxy) return tr('两边都没有返回记录')
+  if (!direct) return tr('只有代理侧返回了记录')
+  if (!proxy) return tr('只有直连侧返回了记录')
+  if (result.fake_ip_detected) return tr('代理侧返回的是 FakeIP，地址不同属正常')
+  if (result.differs) return tr('两边地址不同。CDN 会按网络分配地址，不一定异常')
+  return tr('两边返回相同的记录')
+}
+
+const ruleTestTarget = computed(() => (entries.value.some((entry) => !entry.failure) ? queriedName.value : ''))
+
+function formatResultText(res: DnsQueryResult, type: DnsQueryType): string {
   const statusPart = res.status !== null && res.status !== 0 ? ` · RCODE ${formatStatusMeta(res.status)}` : ''
-  const lines = [`${target} (${type}) · ${res.elapsed_ms} ms${statusPart}`]
+  const lines = [`${res.name || queriedName.value} (${res.qtype || type}) · ${res.elapsed_ms} ms${statusPart}`]
   if (res.answers.length) {
-    for (const answer of res.answers) {
-      lines.push(`${answer.type}\t${answer.value}\tTTL ${answer.ttl}s`)
-    }
-  } else if (res.error) {
-    lines.push(res.error)
-  } else if (res.status === null || res.status === 0) {
+    for (const answer of res.answers) lines.push(`${answer.type}\t${answer.value}\tTTL ${answer.ttl}s`)
+  } else if (noRecords(res)) {
     lines.push(tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: type }))
+  } else if (res.error) {
+    lines.push(tr(res.error))
   }
   return lines.join('\n')
 }
 
-async function copyResults() {
-  const text =
-    mode.value === 'compare' && compareResult.value
-      ? formatCompareText(compareResult.value)
-      : result.value
-        ? formatResultText(result.value)
-        : null
-  if (!text) return
+function formatEntry(entry: Entry): string {
+  if (entry.failure) return `${queriedName.value} (${entry.qtype}) · ${tr(entry.failure)}`
+  if (entry.single) return formatResultText(entry.single, entry.qtype)
+  const res = entry.compare!
+  return [
+    `${res.name || queriedName.value} (${entry.qtype}) · ${res.differs ? tr('存在差异') : tr('结果一致')}${res.fake_ip_detected ? ` · ${tr('命中 FakeIP')}` : ''}`,
+    `[${tr('直连解析')} · ${res.direct_server}]`,
+    formatResultText(res.direct, entry.qtype),
+    `[${tr('代理 / 内核解析')}]`,
+    formatResultText(res.proxy, entry.qtype),
+  ].join('\n')
+}
+
+/** `key` names the button that turns into a check mark. */
+async function copy(text: string, key: string, message: string) {
   let ok = false
   if (store) {
-    ok = await store.copyText(text, tr('已复制 DNS 解析结果'))
+    ok = await store.copyText(text, message)
   } else {
     try {
       await navigator.clipboard?.writeText(text)
@@ -232,14 +310,15 @@ async function copyResults() {
       ok = false
     }
   }
-  if (ok) {
-    copied.value = true
-    if (copyTimer) clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => {
-      copied.value = false
-    }, 1800)
-  }
+  if (!ok) return
+  copied.value = key
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    copied.value = ''
+  }, 1800)
 }
+
+const copyResults = () => copy(entries.value.map(formatEntry).join('\n\n'), 'all', tr('已复制 DNS 解析结果'))
 
 function testInRules() {
   const target = ruleTestTarget.value
@@ -247,53 +326,6 @@ function testInRules() {
   emit('testRule', target)
   if (store) store.openRuleMatch({ target })
   emit('close')
-}
-
-function onInput() {
-  inputError.value = null
-}
-
-async function submit() {
-  if (!canQuery.value) return
-  const text = name.value.trim()
-  if (!text) {
-    inputError.value = tr('请输入域名')
-    return
-  }
-  if (!isValidDnsName(text)) {
-    inputError.value = tr('域名格式无效，例如 example.com')
-    return
-  }
-  inputError.value = null
-  failure.value = null
-  copied.value = false
-  pending.value = true
-  recordHistory(text, qtype.value)
-  const ticket = ++generation
-  try {
-    if (mode.value === 'compare' && compareFn.value) {
-      const answer = await compareFn.value(text, qtype.value, directServer.value.trim() || null)
-      if (ticket !== generation) return
-      compareResult.value = answer
-      result.value = null
-    } else {
-      const answer = await props.query(text, qtype.value)
-      if (ticket !== generation) return
-      result.value = answer
-      compareResult.value = null
-    }
-  } catch (error) {
-    if (ticket !== generation) return
-    result.value = null
-    compareResult.value = null
-    failure.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    if (ticket === generation) pending.value = false
-  }
-}
-
-function setType(value: string | number) {
-  qtype.value = String(value) as DnsQueryType
 }
 
 /** Guard auto-focus on touch/coarse pointers so mobile soft keyboard does not auto-pop. */
@@ -322,7 +354,7 @@ onBeforeUnmount(() => {
         :options="modeOptions"
         size="sm"
         block
-        :label="bi('查询模式', 'Query mode')"
+        :label="tr('查询模式')"
         data-testid="dns-query-mode"
       />
       <div class="dns-query-row" :class="{ compact }">
@@ -331,7 +363,7 @@ onBeforeUnmount(() => {
           v-model="name"
           class="input mono grow dns-query-input"
           type="text"
-          placeholder="example.com"
+          :placeholder="tr('域名或网址，例如 example.com')"
           spellcheck="false"
           autocomplete="off"
           autocapitalize="off"
@@ -339,7 +371,7 @@ onBeforeUnmount(() => {
           :aria-label="tr('域名')"
           :aria-invalid="inputError ? 'true' : undefined"
           data-testid="dns-query-name"
-          @input="onInput"
+          @input="inputError = null"
         />
         <div class="dns-query-controls">
           <SelectField
@@ -352,7 +384,7 @@ onBeforeUnmount(() => {
             data-testid="dns-query-type"
             @update:model-value="setType"
           />
-          <button type="submit" class="btn primary sm dns-query-submit" :disabled="!canQuery" data-testid="dns-query-submit">
+          <button type="submit" class="btn primary sm dns-query-submit" :disabled="!available || pending" data-testid="dns-query-submit">
             <Icon name="search" :size="14" />{{ pending ? tr('查询中') : tr('查询') }}
           </button>
         </div>
@@ -364,7 +396,7 @@ onBeforeUnmount(() => {
           type="text"
           spellcheck="false"
           autocomplete="off"
-          :placeholder="tr('直连上游（可选）') + ' · 223.5.5.5:53 / https://dns.alidns.com/dns-query'"
+          :placeholder="tr('直连上游（可选）') + ' · 223.5.5.5:53'"
           :aria-label="tr('直连上游（可选）')"
           data-testid="dns-direct-server"
         />
@@ -377,6 +409,114 @@ onBeforeUnmount(() => {
       </p>
     </form>
 
+    <p v-if="pending" class="dns-pending muted small" role="status" data-testid="dns-query-pending">
+      <span class="spinner xs" aria-hidden="true" />{{ tr('查询中') }}
+      <button type="button" class="link-btn" data-testid="dns-query-cancel" @click="cancel">{{ tr('取消') }}</button>
+    </p>
+    <p v-else-if="cancelled" class="dns-pending muted small" role="status" data-testid="dns-query-cancelled">{{ tr('已取消') }}</p>
+
+    <div v-if="entries.length" class="dns-results" aria-live="polite">
+      <div class="dns-result-bar">
+        <span class="dns-result-name mono">{{ queriedName }}</span>
+        <div class="dns-result-actions">
+          <button type="button" class="btn ghost sm" data-testid="dns-query-copy" @click="copyResults">
+            <Icon :name="copied === 'all' ? 'check' : 'copy'" :size="13" />{{ tr('复制结果') }}
+          </button>
+          <button v-if="ruleTestTarget" type="button" class="btn ghost sm" data-testid="dns-query-test-rule" @click="testInRules">
+            <Icon name="route" :size="13" />{{ tr('在规则页测试') }}
+          </button>
+        </div>
+      </div>
+
+      <section
+        v-for="entry in entries"
+        :key="entry.qtype"
+        class="dns-query-result"
+        :data-qtype="entry.qtype"
+        :data-testid="entry.failure ? 'dns-query-failed' : entry.compare ? 'dns-compare-result' : 'dns-query-result'"
+      >
+        <p v-if="entry.failure" class="field-error small" role="alert" data-testid="dns-query-error">
+          <Icon name="alert" :size="13" /> {{ entry.qtype }} · {{ tr(entry.failure) }}
+        </p>
+        <div v-else-if="entry.compare" class="dns-conclusion">
+          <span v-if="entry.compare.differs" class="tag warn sm" data-testid="dns-compare-differs">{{ tr('存在差异') }}</span>
+          <span v-else class="tag ok sm" data-testid="dns-compare-consistent">{{ tr('结果一致') }}</span>
+          <span v-if="entry.compare.fake_ip_detected" class="tag accent sm" data-testid="dns-compare-fakeip">{{ tr('命中 FakeIP') }}</span>
+          <span class="small">{{ entry.qtype }} · {{ compareReason(entry.compare) }}</span>
+        </div>
+        <p v-else-if="entry.single" class="muted small dns-meta" data-testid="dns-query-meta">
+          {{ entry.qtype }} {{ tr('· 耗时') }} {{ entry.single.elapsed_ms }} ms<template v-if="entry.single.status !== null && entry.single.status !== 0"> {{ tr('· 状态码') }} {{ formatStatusMeta(entry.single.status) }}</template>
+        </p>
+
+        <div :class="{ 'dns-compare-grid': entry.compare, compact }">
+          <div
+            v-for="pane in panesOf(entry)"
+            :key="pane.id"
+            :class="{ 'dns-compare-pane': entry.compare }"
+            :data-testid="entry.compare ? `dns-compare-${pane.id}` : undefined"
+          >
+            <header v-if="entry.compare" class="dns-compare-pane-head">
+              <strong class="small">{{ pane.title }}</strong>
+              <span v-if="pane.server" class="muted small mono ellipsis" :title="pane.server">{{ pane.server }}</span>
+              <span class="muted small mono dns-compare-ms">{{ pane.result.elapsed_ms }} ms</span>
+            </header>
+            <table v-if="pane.result.answers.length" class="dns-query-table small">
+              <thead>
+                <tr>
+                  <th>{{ tr('类型') }}</th>
+                  <th>{{ tr('值') }}</th>
+                  <th class="num">TTL</th>
+                  <th><span class="sr-only">{{ tr('复制') }}</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="(answer, index) in pane.result.answers"
+                  :key="index"
+                  :class="{ 'is-diff': isDiff(entry, pane, answer.value) }"
+                  :data-testid="answerTestId(pane)"
+                >
+                  <td class="mono">{{ answer.type }}</td>
+                  <td class="mono value">
+                    {{ answer.value }}
+                    <span v-if="isDiff(entry, pane, answer.value)" class="dns-only">{{ tr('仅此侧') }}</span>
+                  </td>
+                  <td class="mono num">{{ answer.ttl }} {{ tr('秒') }}</td>
+                  <td class="dns-copy">
+                    <button
+                      type="button"
+                      class="icon-btn"
+                      :aria-label="`${tr('复制')} ${answer.value}`"
+                      data-testid="dns-copy-value"
+                      @click="copy(answer.value, `${entry.qtype}-${pane.id}-${index}`, tr('已复制'))"
+                    >
+                      <Icon :name="copied === `${entry.qtype}-${pane.id}-${index}` ? 'check' : 'copy'" :size="13" />
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-else-if="pane.result.error && !noRecords(pane.result)" class="field-error small" role="alert" data-testid="dns-query-error">
+              <Icon name="alert" :size="13" /> {{ tr(pane.result.error) }}
+            </p>
+            <p v-else class="dns-query-empty muted small" data-testid="dns-query-empty">
+              <Icon name="info" :size="14" />
+              <span>
+                {{
+                  noRecords(pane.result)
+                    ? tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: entry.qtype })
+                    : tr('未返回记录（{0}）。', { 0: formatStatusMeta(pane.result.status ?? 0) })
+                }}
+              </span>
+            </p>
+          </div>
+        </div>
+        <p v-if="hitsFakeIp(entry)" class="muted small dns-note" data-testid="dns-fakeip-note">
+          {{ tr('FakeIP 是内核分配的虚拟地址，连接时再按域名解析真实地址，属正常现象。') }}
+        </p>
+      </section>
+    </div>
+
     <section v-if="history.length" class="dns-history" data-testid="dns-history">
       <div class="dns-history-head">
         <button
@@ -384,7 +524,7 @@ onBeforeUnmount(() => {
           class="dns-history-toggle muted small"
           :aria-expanded="historyOpen"
           data-testid="dns-history-toggle"
-          @click="historyOpen = !historyOpen"
+          @click="historyChoice = !historyOpen"
         >
           <Icon :name="historyOpen ? 'chevron-down' : 'chevron-right'" :size="13" />
           <span>{{ tr('最近查询历史') }}</span>
@@ -403,189 +543,24 @@ onBeforeUnmount(() => {
           data-testid="dns-history-item"
           @click="applyHistory(item)"
         >
-          <span class="mono">{{ item.name }}</span>
-          <span class="dns-history-type mono muted">{{ item.qtype }}</span>
+          <span class="mono ellipsis">{{ item.name }}</span>
+          <span class="dns-history-type mono muted">{{ choiceLabel(item.qtype) }}</span>
         </button>
       </div>
-      <p v-if="historyOpen" class="muted small dns-history-note">{{ tr('会话历史仅存于内存，重启后自动清空') }}</p>
+      <p v-if="historyOpen" class="muted small dns-note">{{ tr('会话历史仅存于内存，重启后自动清空') }}</p>
     </section>
-
-    <div v-if="failure" class="field-error small" role="alert" data-testid="dns-query-error">
-      <Icon name="alert" :size="13" /> {{ failure }}
-    </div>
-    <section
-      v-else-if="mode === 'compare' && compareResult"
-      class="dns-query-result"
-      aria-live="polite"
-      data-testid="dns-compare-result"
-    >
-      <div class="dns-result-bar">
-        <div class="dns-compare-badges">
-          <span class="muted small mono">{{ compareResult.name || name.trim() }} · {{ compareResult.qtype || qtype }}</span>
-          <span
-            v-if="compareResult.differs"
-            class="tag warn sm"
-            data-testid="dns-compare-differs"
-          >{{ tr('存在差异') }}</span>
-          <span
-            v-else
-            class="tag ok sm"
-            data-testid="dns-compare-consistent"
-          >{{ tr('结果一致') }}</span>
-          <span
-            v-if="compareResult.fake_ip_detected"
-            class="tag accent sm"
-            data-testid="dns-compare-fakeip"
-          >{{ tr('命中 FakeIP') }}</span>
-        </div>
-        <div class="dns-result-actions">
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="dns-query-copy"
-            @click="copyResults"
-          >
-            <Icon :name="copied ? 'check' : 'copy'" :size="13" />{{ tr('复制结果') }}
-          </button>
-          <button
-            v-if="ruleTestTarget"
-            type="button"
-            class="btn ghost sm"
-            data-testid="dns-query-test-rule"
-            @click="testInRules"
-          >
-            <Icon name="route" :size="13" />{{ tr('在规则页测试') }}
-          </button>
-        </div>
+    <section v-else-if="!entries.length && !pending && available" class="dns-history" data-testid="dns-suggestions">
+      <span class="muted small">{{ tr('常用域名') }}</span>
+      <div class="dns-history-list">
+        <button
+          v-for="item in COMMON_NAMES"
+          :key="item"
+          type="button"
+          class="chip dns-history-chip"
+          data-testid="dns-suggestion"
+          @click="applyHistory({ name: item, qtype })"
+        ><span class="mono">{{ item }}</span></button>
       </div>
-
-      <div class="dns-compare-grid" :class="{ compact }">
-        <div class="dns-compare-pane" data-testid="dns-compare-direct">
-          <header class="dns-compare-pane-head">
-            <strong class="small">{{ tr('直连解析') }}</strong>
-            <span class="muted small mono ellipsis" :title="compareResult.direct_server">{{ compareResult.direct_server }}</span>
-            <span class="muted small mono dns-compare-ms">{{ compareResult.direct.elapsed_ms }} ms</span>
-          </header>
-          <p v-if="compareResult.direct.error" class="field-error small" role="alert">
-            <Icon name="alert" :size="13" /> {{ compareResult.direct.error }}
-          </p>
-          <table v-else-if="compareResult.direct.answers.length" class="dns-query-table small">
-            <thead>
-              <tr>
-                <th>{{ tr('类型') }}</th>
-                <th>{{ tr('值') }}</th>
-                <th class="num">TTL</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(answer, index) in compareResult.direct.answers"
-                :key="index"
-                :class="{ 'is-diff': isDirectAnswerDiff(answer.value) }"
-                data-testid="dns-compare-direct-answer"
-              >
-                <td class="mono">{{ answer.type }}</td>
-                <td class="mono value">{{ answer.value }}</td>
-                <td class="mono num">{{ answer.ttl }} {{ tr('秒') }}</td>
-              </tr>
-            </tbody>
-          </table>
-          <p v-else class="dns-query-empty muted small">
-            <Icon name="info" :size="13" />
-            <span>{{ tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: compareResult.qtype || qtype }) }}</span>
-          </p>
-        </div>
-
-        <div class="dns-compare-pane" data-testid="dns-compare-proxy">
-          <header class="dns-compare-pane-head">
-            <strong class="small">{{ tr('代理 / 内核解析') }}</strong>
-            <span class="muted small mono dns-compare-ms">{{ compareResult.proxy.elapsed_ms }} ms</span>
-          </header>
-          <p v-if="compareResult.proxy.error" class="field-error small" role="alert">
-            <Icon name="alert" :size="13" /> {{ compareResult.proxy.error }}
-          </p>
-          <table v-else-if="compareResult.proxy.answers.length" class="dns-query-table small">
-            <thead>
-              <tr>
-                <th>{{ tr('类型') }}</th>
-                <th>{{ tr('值') }}</th>
-                <th class="num">TTL</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(answer, index) in compareResult.proxy.answers"
-                :key="index"
-                :class="{ 'is-diff': isProxyAnswerDiff(answer.value) }"
-                data-testid="dns-compare-proxy-answer"
-              >
-                <td class="mono">{{ answer.type }}</td>
-                <td class="mono value">{{ answer.value }}</td>
-                <td class="mono num">{{ answer.ttl }} {{ tr('秒') }}</td>
-              </tr>
-            </tbody>
-          </table>
-          <p v-else class="dns-query-empty muted small">
-            <Icon name="info" :size="13" />
-            <span>{{ tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: compareResult.qtype || qtype }) }}</span>
-          </p>
-        </div>
-      </div>
-    </section>
-    <section v-else-if="result" class="dns-query-result" aria-live="polite" data-testid="dns-query-result">
-      <div class="dns-result-bar">
-        <p class="muted small mono grow" data-testid="dns-query-meta">
-          {{ result.name || name.trim() }} · {{ result.qtype || qtype }} {{ tr('· 耗时') }} {{ result.elapsed_ms }} ms<template v-if="result.status !== null && result.status !== 0"> {{ tr('· 状态码') }} {{ formatStatusMeta(result.status) }}</template>
-        </p>
-        <div class="dns-result-actions">
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="dns-query-copy"
-            @click="copyResults"
-          >
-            <Icon :name="copied ? 'check' : 'copy'" :size="13" />{{ tr('复制结果') }}
-          </button>
-          <button
-            v-if="ruleTestTarget"
-            type="button"
-            class="btn ghost sm"
-            data-testid="dns-query-test-rule"
-            @click="testInRules"
-          >
-            <Icon name="route" :size="13" />{{ tr('在规则页测试') }}
-          </button>
-        </div>
-      </div>
-      <p v-if="result.error" class="field-error small" role="alert" data-testid="dns-query-error">
-        <Icon name="alert" :size="13" /> {{ result.error }}
-      </p>
-      <table v-if="result.answers.length" class="dns-query-table small">
-        <thead>
-          <tr>
-            <th>{{ tr('类型') }}</th>
-            <th>{{ tr('值') }}</th>
-            <th class="num">TTL</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="(answer, index) in result.answers" :key="index" data-testid="dns-query-answer">
-            <td class="mono">{{ answer.type }}</td>
-            <td class="mono value">{{ answer.value }}</td>
-            <td class="mono num">{{ answer.ttl }} {{ tr('秒') }}</td>
-          </tr>
-        </tbody>
-      </table>
-      <p v-else-if="!result.error" class="dns-query-empty muted small" data-testid="dns-query-empty">
-        <Icon name="info" :size="14" />
-        <span>
-          {{
-            result.status === null || result.status === 0
-              ? tr('查询成功（NOERROR），但没有返回 {0} 记录。', { 0: result.qtype || qtype })
-              : tr('未返回记录（{0}）。', { 0: formatStatusMeta(result.status) })
-          }}
-        </span>
-      </p>
     </section>
   </Modal>
 </template>
@@ -701,6 +676,10 @@ onBeforeUnmount(() => {
   font-size: max(var(--font-min), 11px);
 }
 
+.dns-history-head .link-btn {
+  font-size: var(--text-sm);
+}
+
 .dns-history-list {
   display: flex;
   flex-wrap: wrap;
@@ -719,8 +698,52 @@ onBeforeUnmount(() => {
   font-size: max(var(--font-min), 11px);
 }
 
-.dns-query-result {
+.dns-results {
   margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dns-result-name {
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dns-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+}
+
+.dns-conclusion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dns-meta,
+.dns-note {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.dns-only {
+  margin-left: 4px;
+  color: var(--fair-ink);
+  font-family: var(--font);
+  white-space: nowrap;
+}
+
+.dns-query-table .dns-copy {
+  width: 1%;
+  padding: 2px 6px 2px 0;
+}
+
+.dns-query-result {
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -802,18 +825,6 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.dns-history-note {
-  margin: 0;
-  font-size: max(var(--font-min), 11px);
-}
-
-.dns-compare-badges {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .dns-compare-grid {

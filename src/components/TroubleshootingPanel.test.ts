@@ -13,12 +13,20 @@ const click = async (id: string) => {
   await flushPromises()
 }
 
+const check = (id: string) => body().get(`[data-check="${id}"]`)
+
+function fastDns(backend: ReturnType<typeof createDemoBackend>) {
+  vi.spyOn(backend, 'dnsQuery').mockImplementation(async (name, qtype) => ({
+    name, qtype, status: 0, answers: [{ type: qtype, value: '192.0.2.1', ttl: 60 }], error: null, elapsed_ms: 4,
+  }))
+}
+
 function setup() {
   const backend = createDemoBackend()
   const store = createStore(backend)
   cleanups.push(() => store.stop())
   store.snapshot.value = {
-    ...store.snapshot.value, kernel_running: true, connected: true, connection_total: 7, system_proxy: true,
+    ...store.snapshot.value, kernel_running: true, connected: true, connection_total: 7, system_proxy: true, mode: 'rule',
     logs: [{ message: '/home/secret/client', time_ms: 0, level: 'error' }],
   }
   const mountTools = () => {
@@ -70,22 +78,26 @@ describe('guided connection checks', () => {
     expect(panel.find('[data-testid="trouble-tun"]').exists()).toBe(false)
   })
 
-  it('propagates cancellation to the exit-IP lookup and ignores a late result', async () => {
+  it('propagates cancellation to the exit-IP lookup, ignores a late result and keeps what was done', async () => {
     const { backend, mountTools } = setup()
+    fastDns(backend)
     let resolve!: (value: Awaited<ReturnType<typeof backend.exitIp>>) => void
     const lookup = vi.spyOn(backend, 'exitIp').mockReturnValue(new Promise((done) => { resolve = done }))
+    const service = vi.spyOn(backend, 'serviceProbe')
     mountTools()
     await click('tool-troubleshoot')
-    await click('trouble-step')
-    await click('trouble-exit')
+    await click('trouble-start')
     const signal = lookup.mock.calls[0]![0]!
     expect(signal.aborted).toBe(false)
     await click('trouble-cancel')
     expect(signal.aborted).toBe(true)
     resolve({ ip: '192.0.2.25', region: '', isp: '', service: '', time_ms: 0 })
     await flushPromises()
-    expect(body().text()).toContain('已取消')
+    expect(check('exit').text()).toContain('已取消')
+    expect(check('dns').attributes('data-status')).toBe('ok')
     expect(body().text()).not.toContain('192.0.2.25')
+    expect(service).not.toHaveBeenCalled()
+    expect(body().get('[data-testid="trouble-conclusion"]').text()).toContain('检查未完成')
   })
 
   it('does not probe on open, identifies hidden records and clears the search for Connections', async () => {
@@ -96,17 +108,18 @@ describe('guided connection checks', () => {
     store.diagnosticTarget.value = { kind: 'connection-search', query: 'private.test' }
     mountTools()
     await click('tool-troubleshoot')
-    expect(body().get('[data-testid="troubleshooting"]').text()).toContain('无法判断，筛选')
+    expect(check('records').text()).toContain('筛选或暂停')
+    expect(check('kernel').attributes('data-status')).toBe('ok')
     expect([dns, service, exit].every((spy) => !spy.mock.calls.length)).toBe(true)
     await click('trouble-connections')
     expect(store.diagnosticTarget.value).toBeNull()
     expect(store.page.value).toBe('connections')
   })
 
-  it('checks DNS and individual services on demand without copying domain, IP, logs or errors', async () => {
+  it('finishes every check with one click, summarizes it, copies no details and keeps it across a page jump', async () => {
     const { store, backend, mountTools } = setup()
     const copy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
-    vi.spyOn(backend, 'dnsQuery').mockRejectedValue(new Error('https://secret.test/?token=private'))
+    const dns = vi.spyOn(backend, 'dnsQuery').mockRejectedValue(new Error('https://secret.test/?token=private'))
     vi.spyOn(backend, 'exitIp').mockResolvedValue({ ip: '192.0.2.7', region: '', isp: '', service: '', time_ms: 0 })
     const service = vi.spyOn(backend, 'serviceProbe').mockResolvedValue([
       { id: 'a', name: 'A', status: 'available', reason: null, region: null, elapsed_ms: 3 },
@@ -115,47 +128,112 @@ describe('guided connection checks', () => {
     const before = store.snapshot.value
     const tools = mountTools()
     await click('tool-troubleshoot')
-    await click('trouble-step')
-    await body().get('[data-testid="trouble-domain"]').setValue('private.test')
-    await body().get('.checks form').trigger('submit')
-    await flushPromises()
-    expect(body().text()).toContain('DNS 查询失败')
-    await click('trouble-exit')
-    expect(body().text()).toContain('192.0.2.7')
-    await click('trouble-services')
+    await click('trouble-start')
+    expect(dns).toHaveBeenCalledWith('example.com', 'A')
     expect(service).toHaveBeenCalledWith(null, null, expect.any(Number))
-    expect(body().text()).toContain('B · 受限')
+    expect(check('dns').attributes('data-status')).toBe('fail')
+    expect(check('exit').text()).toContain('192.0.2.7')
+    expect(check('services').text()).toContain('1/2 项受限或不可用：B')
+    expect(body().get('[data-testid="trouble-conclusion"]').text()).toContain('DNS 设置')
+    // Problems come first and each row has at most one action.
+    const rows = body().findAll('[data-check]')
+    expect(rows.slice(0, 2).map((row) => row.attributes('data-status'))).toEqual(['fail', 'fail'])
+    expect(rows.every((row) => row.findAll('button').length <= 1)).toBe(true)
+
     await click('trouble-copy')
     const summary = copy.mock.calls[0]![0]
     expect(summary).toContain('7 个活动连接')
     expect(summary).toContain('DNS 查询失败')
     expect(summary).not.toMatch(/secret|192\.0|private|token|\/home/)
     expect(store.snapshot.value).toBe(before)
-    await click('trouble-rule')
-    expect(store.page.value).toBe('rules')
-    expect(store.diagnosticTarget.value).toMatchObject({ kind: 'rule-match', target: 'private.test' })
+
+    await click('trouble-dns')
+    expect(store.page.value).toBe('settings')
     tools.unmount()
     cleanups.pop()
     mountTools()
     await click('tool-troubleshoot')
-    expect(body().text()).toContain('B · 受限')
-    expect(body().text()).toContain('DNS 查询失败')
+    expect(check('services').text()).toContain('B')
+    expect(check('dns').text()).toContain('DNS 查询失败')
+  })
+
+  it('reads the connection rows for a pasted address and shows the rule and the real exit', async () => {
+    const { store, backend, mountTools } = setup()
+    fastDns(backend)
+    vi.spyOn(backend, 'exitIp').mockResolvedValue({ ip: '192.0.2.7', region: '', isp: '', service: '', time_ms: 0 })
+    vi.spyOn(backend, 'serviceProbe').mockResolvedValue([])
+    // The polled snapshot only has the count; the rows have to be asked for.
+    expect(store.snapshot.value.connections).toEqual([])
+    const read = vi.spyOn(backend, 'state').mockResolvedValue({
+      ...store.snapshot.value,
+      connections: [{
+        id: '1', host: 'www.private.test:443', outbound: '', network: 'tcp', conn_type: '', destination: '', source: '', process: '',
+        rule: 'DomainSuffix', rule_payload: 'private.test', chains: ['Tokyo', 'Proxy'], upload: 0, download: 0, start: '',
+      }],
+    })
+    const copy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
+    mountTools()
+    await click('tool-troubleshoot')
+    await body().get('[data-testid="trouble-domain"]').setValue('https://private.test/path')
+    await click('trouble-start')
+    expect(read).toHaveBeenCalledWith(true)
+    expect(check('route').text()).toContain('DomainSuffix,private.test')
+    expect(check('route').text()).toContain('Proxy → Tokyo')
+    expect(check('records').text()).toContain('1 个活动连接')
+    await click('trouble-copy')
+    expect(copy.mock.calls[0]![0]).not.toMatch(/private|Tokyo|Proxy|192\.0/)
+    await click('trouble-connections')
+    expect(store.diagnosticTarget.value).toEqual({ kind: 'connection-search', query: 'private.test' })
+  })
+
+  it('sends nothing while the kernel is down or the input is an address', async () => {
+    const { store, backend, mountTools } = setup()
+    const dns = vi.spyOn(backend, 'dnsQuery')
+    mountTools()
+    await click('tool-troubleshoot')
+    await body().get('[data-testid="trouble-domain"]').setValue('192.0.2.1')
+    await click('trouble-start')
+    expect(body().get('[data-testid="trouble-domain-error"]').text()).toContain('IP 地址')
+
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: false, connected: false }
+    await flushPromises()
+    expect(check('kernel').attributes('data-status')).toBe('fail')
+    expect(check('exit').text()).toContain('需要先连接')
+    expect(body().get('[data-testid="trouble-start"]').attributes('disabled')).toBeDefined()
+    await body().get('.checks form').trigger('submit')
+    await flushPromises()
+    expect(dns).not.toHaveBeenCalled()
+  })
+
+  it('stops when the connection drops midway and says why', async () => {
+    const { store, backend, mountTools } = setup()
+    fastDns(backend)
+    vi.spyOn(backend, 'exitIp').mockReturnValue(new Promise(() => {}))
+    mountTools()
+    await click('tool-troubleshoot')
+    await click('trouble-start')
+    store.snapshot.value = { ...store.snapshot.value, kernel_running: false, connected: false }
+    await flushPromises()
+    expect(body().find('[data-testid="trouble-cancel"]').exists()).toBe(false)
+    expect(body().get('[data-testid="trouble-interrupted"]').text()).toContain('连接中途断开')
+    expect(check('dns').attributes('data-status')).toBe('ok')
   })
 
   it('cancels the service scan and drops late results', async () => {
     const { backend, mountTools } = setup()
+    fastDns(backend)
+    vi.spyOn(backend, 'exitIp').mockResolvedValue({ ip: '192.0.2.7', region: '', isp: '', service: '', time_ms: 0 })
     let finish!: (rows: ServiceProbeResult[]) => void
     vi.spyOn(backend, 'serviceProbe').mockReturnValue(new Promise((resolve) => { finish = resolve }))
     const cancel = vi.spyOn(backend, 'cancelServiceProbe').mockResolvedValue(true)
     mountTools()
     await click('tool-troubleshoot')
-    await click('trouble-step')
-    await click('trouble-services')
+    await click('trouble-start')
     await click('trouble-cancel')
     expect(cancel).toHaveBeenCalledOnce()
-    finish([{ id: 'late', name: 'Late', status: 'available', reason: null, region: null, elapsed_ms: 8 }])
+    finish([{ id: 'late', name: 'Late', status: 'restricted', reason: null, region: null, elapsed_ms: 8 }])
     await flushPromises()
-    expect(body().text()).toContain('已取消')
+    expect(check('services').text()).toContain('已取消')
     expect(body().text()).not.toContain('Late')
   })
 })

@@ -34,6 +34,7 @@ import {
 import { entryById, SETTINGS_CATEGORIES, SETTINGS_TAB_ALIASES } from './settings/catalog'
 import { haptic } from './ui/haptics'
 import {
+  dnsHostOf,
   defaultSyncStatus,
   defaultWifiSceneStatus,
   emptySnapshot,
@@ -56,6 +57,7 @@ import {
   type DesktopProcessList,
   type DialerTarget,
   type DnsCompareResult,
+  type DnsQueryChoice,
   type DnsQueryType,
   type EnginesState,
   type FullOverridePreview,
@@ -405,7 +407,7 @@ export type DiagnosticTarget =
 /** One bounded in-memory DNS query history record for the current session (R8, R10). */
 export interface DnsHistoryItem {
   name: string
-  qtype: DnsQueryType
+  qtype: DnsQueryChoice
   time_ms: number
 }
 
@@ -450,20 +452,7 @@ function reuseEqual<T>(previous: T, incoming: T): T {
 }
 
 function normalizeDnsPrefill(raw?: string): string | null {
-  if (typeof raw !== 'string') return null
-  let text = raw.trim()
-  if (!text) return null
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
-    try {
-      text = new URL(text).hostname
-    } catch {
-      /* keep raw input if URL parsing fails */
-    }
-  } else if (!text.startsWith('[') && /^[^:\s]+:\d+$/.test(text)) {
-    text = text.slice(0, text.lastIndexOf(':'))
-  }
-  text = text.replace(/\.$/, '').trim()
-  return text || null
+  return typeof raw === 'string' ? dnsHostOf(raw) || null : null
 }
 
 /**
@@ -936,7 +925,7 @@ export function createStore(backend: Backend) {
     { flush: 'sync' },
   )
 
-  function recordDnsHistory(name: string, qtype: DnsQueryType) {
+  function recordDnsHistory(name: string, qtype: DnsQueryChoice) {
     const cleaned = name.trim().replace(/\.$/, '')
     if (!cleaned) return
     const key = `${cleaned.toLowerCase()}|${qtype}`
@@ -1853,7 +1842,8 @@ export function createStore(backend: Backend) {
     if (!next.connected) {
       prevActiveConnections.clear()
       if (closedConnections.value.length > 0) closedConnections.value = []
-    } else if (!next.connections_error) {
+    } else if (!next.connections_error && (next.connections.length > 0 || next.connection_total === 0)) {
+      // Pages other than Connections poll the count without the rows; that says nothing about which ones ended.
       const currentMap = new Map<string, ConnectionRow>()
       for (const row of next.connections) {
         currentMap.set(connectionKey(row), row)

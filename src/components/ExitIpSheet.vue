@@ -69,6 +69,12 @@ function requery() {
   void store.queryExitIp({ manual: true })
 }
 
+/** The other checks of this same exit; the sheet gives way to them. */
+function openTool(open: () => void) {
+  emit('close')
+  open()
+}
+
 function connectNow() {
   void store.connect()
 }
@@ -140,6 +146,14 @@ function connectNow() {
         <p v-if="store.exitIpError.value" class="field-error small exit-sheet-error" role="alert" data-testid="exit-ip-sheet-error">
           <Icon name="alert" :size="13" />{{ tr(store.exitIpError.value) }}
         </p>
+        <div class="exit-sheet-next">
+          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-check" @click="openTool(() => store.openNetworkCheck('services'))">
+            <Icon name="shield" :size="14" />{{ tr('网络检测') }}
+          </button>
+          <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-bandwidth" @click="openTool(() => store.openBandwidthTest())">
+            <Icon name="zap" :size="14" />{{ tr('带宽测速') }}
+          </button>
+        </div>
       </template>
     </div>
     <template v-if="connected" #footer>
@@ -304,6 +318,12 @@ function connectNow() {
   font-size: var(--type-caption);
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
+}
+.exit-sheet-next {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
 }
 .exit-sheet-loading {
   display: flex;

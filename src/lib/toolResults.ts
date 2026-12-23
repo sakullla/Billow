@@ -1,5 +1,14 @@
 import { ref } from 'vue'
-import { normalizeBandwidthTestResult, type BandwidthTestResult } from './types'
+import {
+  normalizeBandwidthTestResult,
+  normalizeLeakCheck,
+  normalizeServiceProbeResult,
+  PROBE_SERVICES,
+  type BandwidthTestResult,
+  type LeakCheck,
+  type LeakCheckId,
+  type ServiceProbeResult,
+} from './types'
 
 /**
  * Results and preferences of the tools, kept on this device only.
@@ -187,3 +196,108 @@ export function addBandwidthResult(
 export function removeBandwidthResult(id: string): void {
   bandwidthHistory.write(bandwidthHistory.read().filter((entry) => entry.id !== id))
 }
+
+// ── Network check ──
+
+/** Which services the user checks. An empty or unknown list means all of them. */
+export const checkedServices = createToolSlot<string[]>('checked-services', 1, (raw) => {
+  const known = PROBE_SERVICES.map((service) => service.id as string)
+  const chosen = known.filter((id) => Array.isArray(raw) && raw.includes(id))
+  return chosen.length ? chosen : known
+})
+
+/** Where the traffic left when a result was measured. */
+export interface CheckExit {
+  name: string
+  ip: string | null
+}
+
+/**
+ * One service verdict. Single services can be checked again, so each carries its
+ * own time and `signature`: the exit (or, for a node, the profile) it was measured on.
+ */
+export interface CheckedService extends ServiceProbeResult {
+  at: number
+  signature: string
+}
+
+export interface ServiceCheckRun {
+  /** `null`: the current exit. */
+  node: string | null
+  services: string[]
+  items: CheckedService[]
+  /** Message of the last failed request, as the backend sent it. */
+  error: string | null
+}
+
+export interface ServiceCheckRecord {
+  at: number
+  /** Group or node name shown as the target; `null` for the current exit. */
+  label: string | null
+  exit: CheckExit | null
+  runs: ServiceCheckRun[]
+}
+
+export interface LeakCheckRecord {
+  at: number
+  signature: string
+  exit: CheckExit | null
+  checks: LeakCheck[]
+}
+
+const LEAK_IDS: readonly LeakCheckId[] = ['dns', 'ipv6', 'webrtc']
+const SERVICE_RECORD_LIMIT = 5
+
+function parseExit(raw: unknown): CheckExit | null {
+  const name = isRecord(raw) ? text(raw.name) : null
+  return name && isRecord(raw) ? { name, ip: text(raw.ip) } : null
+}
+
+function parseRun(raw: unknown): ServiceCheckRun[] {
+  if (!isRecord(raw)) return []
+  const items = (Array.isArray(raw.items) ? raw.items : []).flatMap((item: unknown) => {
+    const result = normalizeServiceProbeResult(item)
+    if (!result || !isRecord(item) || !count(item.at)) return []
+    return [{ ...result, at: count(item.at), signature: text(item.signature) ?? '' }]
+  })
+  const services = (Array.isArray(raw.services) ? raw.services : []).filter((id): id is string => typeof id === 'string')
+  return [{ node: text(raw.node), services, items, error: text(raw.error) }]
+}
+
+/** The same nodes in any order are the same target. */
+export function checkTargetKey(nodes: readonly (string | null)[]): string {
+  return JSON.stringify(nodes.filter((node) => node !== null).sort())
+}
+
+const recordKey = (record: ServiceCheckRecord) => checkTargetKey(record.runs.map((run) => run.node))
+
+/** The latest service check of the last few targets, newest first. */
+export const serviceChecks = createToolSlot<ServiceCheckRecord[]>('service-checks', 1, (raw) =>
+  (Array.isArray(raw) ? raw : []).flatMap((item: unknown) => {
+    if (!isRecord(item)) return []
+    const runs = (Array.isArray(item.runs) ? item.runs : []).flatMap(parseRun)
+    const at = count(item.at)
+    return at && runs.length ? [{ at, label: text(item.label), exit: parseExit(item.exit), runs }] : []
+  }).slice(0, SERVICE_RECORD_LIMIT))
+
+export function saveServiceCheck(record: ServiceCheckRecord): void {
+  const key = recordKey(record)
+  serviceChecks.write([record, ...serviceChecks.read().filter((item) => recordKey(item) !== key)])
+}
+
+/** The last check of exactly these nodes; an empty list is the current exit. */
+export function findServiceCheck(nodes: readonly string[]): ServiceCheckRecord | null {
+  const key = checkTargetKey(nodes)
+  return serviceChecks.read().find((item) => recordKey(item) === key) ?? null
+}
+
+/** The latest leak check. It always measures the current exit. */
+export const lastLeakCheck = createToolSlot<LeakCheckRecord | null>('leak-check', 1, (raw) => {
+  if (!isRecord(raw) || !count(raw.at)) return null
+  const stored = Array.isArray(raw.checks) ? raw.checks.filter(isRecord) : []
+  const checks = LEAK_IDS.flatMap((id) => {
+    const check = stored.find((item) => item.id === id)
+    return check ? [normalizeLeakCheck(check, id)] : []
+  })
+  return checks.length ? { at: count(raw.at), signature: text(raw.signature) ?? '', exit: parseExit(raw.exit), checks } : null
+})

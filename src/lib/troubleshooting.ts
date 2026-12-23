@@ -1,6 +1,6 @@
 import { tr } from './i18n'
 import type { ConnectionReturnState } from './store'
-import type { DnsQueryResult, ProbeStatus, ServiceProbeResult, Snapshot } from './types'
+import type { ClosedConnectionRow, ConnectionRow, DnsQueryResult, NodeGroup, RuleMatchResult, ServiceProbeResult, Snapshot } from './types'
 
 export function hasConnectionFilter(saved: ConnectionReturnState | null) {
   return Boolean(saved && (saved.paused || saved.tab === 'closed' || saved.query.trim()
@@ -8,20 +8,21 @@ export function hasConnectionFilter(saved: ConnectionReturnState | null) {
     || saved.activeOnly || saved.quickProcess || saved.quickHost))
 }
 
-function connectionEvidence(snap: Snapshot, filtered: boolean) {
+function connectionEvidence(snap: Snapshot, filtered: boolean): { seen: boolean; text: string } {
+  const blind = (text: string) => ({ seen: false, text })
   if (snap.connections_error || snap.packet_controller_ready === false) {
-    return tr('无法判断，当前无法读取连接记录')
+    return blind(tr('当前无法读取连接记录'))
   }
-  if (filtered) return tr('无法判断，筛选或暂停可能隐藏记录')
+  if (filtered) return blind(tr('筛选或暂停可能隐藏记录'))
   const level = (snap.settings.log_level || snap.config_values.log_level || 'info').toLowerCase()
-  if (level === 'silent') return tr('无法判断，日志记录已关闭')
-  if (level === 'error' || level === 'warning') return tr('无法判断，当前日志级别会过滤普通请求')
-  if (!snap.connected || !snap.connection_total) return tr('无法判断，未看到活动连接。短连接可能已结束')
-  return tr('内核报告 {0} 个活动连接。请重现问题并核对目标请求', { 0: snap.connection_total })
+  if (level === 'silent') return blind(tr('日志记录已关闭，看不全连接'))
+  if (level === 'error' || level === 'warning') return blind(tr('当前日志级别会过滤普通请求'))
+  if (!snap.connected || !snap.connection_total) return blind(tr('未看到活动连接，短连接可能已结束'))
+  return { seen: true, text: tr('内核报告 {0} 个活动连接', { 0: snap.connection_total }) }
 }
 
 function takeoverEvidence(snap: Snapshot, isIos: boolean) {
-  if (snap.packet_session_state === 'unknown') return tr('无法判断，系统仍在确认 VPN 状态')
+  if (snap.packet_session_state === 'unknown') return tr('系统仍在确认 VPN 状态')
   if (snap.packet_tunnel || isIos) {
     return snap.packet_session_state === 'connected' || (snap.packet_session_state == null && snap.connected)
       ? tr('VPN 已连接') : tr('VPN 未开启')
@@ -33,23 +34,47 @@ function takeoverEvidence(snap: Snapshot, isIos: boolean) {
   return tr('系统代理和 TUN 均未开启，仅手动指定代理的应用可能经过内核')
 }
 
-function ruleEvidence(snap: Snapshot, filtered: boolean) {
-  if (snap.mode === 'direct') return tr('直连模式不分流')
-  if (snap.mode === 'global') return tr('全局模式不分流')
-  if (!filtered && snap.connected && !snap.connections_error && snap.packet_controller_ready !== false
-    && snap.connections.some((row) => row.rule)) {
-    return tr('已有连接命中规则，请在连接详情核对目标请求的规则与出口')
-  }
-  return tr('无法判断，请在连接详情核对目标请求的规则与出口')
+export type Probe = 'dns' | 'route' | 'exit' | 'services'
+export type CheckResult = 'failed' | 'cancelled' | 'ok' | 'empty' | 'missing' | 'unknown' | 'partial'
+
+/** Where the kernel sends the domain: the rule it matches and the node behind it. */
+export interface RouteFacts {
+  /** `connection`: read from a real connection. `rules`: worked out from the rule list. */
+  source: 'connection' | 'rules' | 'mode' | 'none'
+  rule: string
+  /** Policy group or built-in outbound, then the node it currently resolves to. */
+  via: string[]
+  /** Rules ahead of the match that cannot be decided without real traffic. */
+  uncertain: number
+  verdict: 'proxy' | 'direct' | 'reject' | 'unknown'
 }
 
-export type Probe = 'dns' | 'exit' | 'services'
-export type CheckResult = 'failed' | 'cancelled' | 'ok' | 'empty' | 'unknown' | 'partial'
-export type Findings = Partial<Record<Probe, CheckResult>>
+export interface RecentConnection {
+  open: number
+  closed: number
+  /** The connection rows could not be read. */
+  unreadable: boolean
+}
 
-export function dnsFinding(result: DnsQueryResult): CheckResult {
-  if (result.error || result.status !== 0) return 'failed'
-  return result.answers.some((answer) => answer.type === 'A') ? 'ok' : 'empty'
+/** What one run found. Holds domains and addresses: keep it in memory only. */
+export interface Findings {
+  dns?: CheckResult
+  addresses?: string[]
+  route?: CheckResult
+  routeFacts?: RouteFacts
+  recent?: RecentConnection
+  exit?: CheckResult
+  exitIp?: string
+  services?: CheckResult
+  serviceTotal?: number
+  serviceIssues?: string[]
+}
+
+export function dnsFinding(result: DnsQueryResult, type = 'A'): CheckResult {
+  if (result.answers.some((answer) => answer.type === type)) return 'ok'
+  if (result.status === 3) return 'missing'
+  // The kernel also reports "no such record" as an error, with a status of 0.
+  return result.status === 0 ? 'empty' : 'failed'
 }
 
 export function serviceFinding(results: ServiceProbeResult[]): CheckResult {
@@ -58,34 +83,287 @@ export function serviceFinding(results: ServiceProbeResult[]): CheckResult {
   return results.every((row) => row.status === 'available') ? 'ok' : 'partial'
 }
 
-export function serviceStatus(status: ProbeStatus) {
-  if (status === 'available') return tr('可用')
-  if (status === 'restricted') return tr('受限')
-  if (status === 'unavailable') return tr('不可用')
-  return tr('检测失败')
-}
-
-function resultLabel(result: CheckResult | undefined, success: string, failure: string) {
-  switch (result) {
-    case 'ok': return success
-    case 'failed': return failure
-    case 'cancelled': return tr('已取消')
-    case 'partial': return tr('部分服务受限、不可用或检测失败，请逐项核对')
-    case 'empty': return tr('未返回 A 记录，请核对域名或查询 AAAA 记录')
-    case 'unknown': return tr('无法判断，未返回检测结果')
-    default: return tr('尚未检测')
+/** Follow groups to the node in use. Ends at the last known name, also when groups loop. */
+export function resolveOutbound(catalog: readonly NodeGroup[], name: string): string[] {
+  const path = [name]
+  for (;;) {
+    const next = catalog.find((group) => group.name === path.at(-1))?.now
+    if (!next || path.includes(next)) return path
+    path.push(next)
   }
 }
 
-/** Only fixed labels and a count may reach the clipboard. Keep all request details outside this object. */
-export function troubleshootingEvidence(snap: Snapshot, filtered: boolean, findings: Findings, isIos = snap.platform === 'ios') {
+function verdictOf(outbound: string): RouteFacts['verdict'] {
+  const name = outbound.toUpperCase()
+  if (name === 'DIRECT') return 'direct'
+  return name.startsWith('REJECT') ? 'reject' : 'proxy'
+}
+
+const hostOf = (row: ConnectionRow) => row.host.trim().replace(/:\d+$/, '').replace(/\.$/, '').toLowerCase()
+
+/** Connections of the domain or its subdomains; open ones first, then the latest. */
+export function connectionsOf(domain: string, open: readonly ConnectionRow[], closed: readonly ClosedConnectionRow[]) {
+  const name = domain.toLowerCase()
+  const match = (row: ConnectionRow) => hostOf(row) === name || hostOf(row).endsWith(`.${name}`)
+  const latest = (a: ConnectionRow, b: ConnectionRow) => (Date.parse(b.start) || 0) - (Date.parse(a.start) || 0)
+  return { open: open.filter(match).sort(latest), closed: closed.filter(match) }
+}
+
+/** A real connection is the best evidence; the rule list is only an estimate. */
+export function routeFacts(snap: Snapshot, row: ConnectionRow | undefined, match: RuleMatchResult | null): RouteFacts {
+  if (row) {
+    const via = row.chains.length ? [...row.chains].reverse() : [row.outbound]
+    return {
+      source: 'connection',
+      rule: [row.rule, row.rule_payload].filter(Boolean).join(','),
+      via,
+      uncertain: 0,
+      verdict: verdictOf(via.at(-1)!),
+    }
+  }
+  if (snap.mode === 'direct') return { source: 'mode', rule: '', via: ['DIRECT'], uncertain: 0, verdict: 'direct' }
+  if (snap.mode === 'global') {
+    const via = resolveOutbound(snap.node_catalog, 'GLOBAL')
+    return { source: 'mode', rule: '', via, uncertain: 0, verdict: verdictOf(via.at(-1)!) }
+  }
+  const uncertain = match?.preceding_uncertain.length ?? 0
+  if (!match?.matched) return { source: 'none', rule: '', via: [], uncertain, verdict: 'unknown' }
+  const via = resolveOutbound(snap.node_catalog, match.matched.proxy)
   return {
-    kernel: snap.packet_session_state === 'unknown' ? tr('无法判断') : snap.kernel_running ? tr('内核运行中') : tr('内核未运行'),
-    takeover: takeoverEvidence(snap, isIos),
-    records: connectionEvidence(snap, filtered),
-    rules: ruleEvidence(snap, filtered),
-    dns: resultLabel(findings.dns, tr('DNS 返回了 A 记录'), tr('DNS 查询失败，请核对域名和 DNS 设置')),
-    exit: resultLabel(findings.exit, tr('已获取当前出口 IP'), tr('出口查询失败，请检查代理连接')),
-    services: resultLabel(findings.services, tr('受测服务均可用'), tr('服务检测失败，无法判断可用性')),
+    source: 'rules',
+    rule: [match.matched.kind, match.matched.payload].filter(Boolean).join(','),
+    via,
+    uncertain,
+    verdict: verdictOf(via.at(-1)!),
   }
+}
+
+// ── Assessment ──
+
+export type CheckId = 'kernel' | 'takeover' | 'dns' | 'route' | 'records' | 'exit' | 'services'
+export type CheckStatus = 'fail' | 'unknown' | 'running' | 'todo' | 'ok'
+export type FixId =
+  | 'logs' | 'tun' | 'apps' | 'mode' | 'nodes' | 'dns' | 'dns-query' | 'connections' | 'rules' | 'services'
+
+/** `safe` is the same sentence without domains, addresses, rules or node names; only it may be copied. */
+export interface Wording {
+  text: string
+  safe: string
+}
+
+export interface CheckItem extends Wording {
+  id: CheckId
+  title: string
+  status: CheckStatus
+  fix: FixId | null
+}
+
+export interface Conclusion extends Wording {
+  /** `warn`: the connection works, but not everything behind it does. */
+  status: CheckStatus | 'warn'
+}
+
+export interface AssessInput {
+  snap: Snapshot
+  isIos: boolean
+  /** The web panel's own host: clients point at its port, so nothing is taken over there. */
+  server: boolean
+  /** A saved filter or a pause may hide connection rows. */
+  filtered: boolean
+  findings: Findings
+  /** Domain of the last run; empty for a general check. */
+  domain: string
+  running: Probe | null
+  /** The connection changed after the findings were collected. */
+  stale: boolean
+}
+
+const HIDDEN = '•••'
+
+/** Values in `secret` never reach the safe wording. */
+function say(template: string, plain: Record<string, string | number> = {}, secret: Record<string, string> = {}): Wording {
+  const hidden = Object.fromEntries(Object.keys(secret).map((key) => [key, HIDDEN]))
+  return { text: tr(template, { ...plain, ...secret }), safe: tr(template, { ...plain, ...hidden }) }
+}
+
+const fixed = (text: string): Wording => ({ text, safe: text })
+
+type Judged = Wording & { status: CheckStatus; fix?: FixId | null }
+
+function judgeKernel(snap: Snapshot): Judged {
+  if (snap.packet_session_state === 'unknown') return { status: 'unknown', ...fixed(tr('系统仍在确认 VPN 状态')) }
+  if (!snap.kernel_running) return { status: 'fail', ...fixed(tr('内核未运行')), fix: 'logs' }
+  if (snap.packet_controller_ready === false) return { status: 'unknown', ...fixed(tr('内核正在启动，暂时读不到状态')) }
+  return { status: 'ok', ...fixed(tr('内核运行中')) }
+}
+
+function judgeTakeover({ snap, isIos, server }: AssessInput): Judged {
+  if (server) return { status: 'ok', ...fixed(tr('由各客户端指定代理地址')) }
+  const text = fixed(takeoverEvidence(snap, isIos))
+  if (snap.packet_session_state === 'unknown') return { status: 'unknown', ...text }
+  if (snap.packet_tunnel || isIos || snap.platform === 'android') {
+    const on = snap.platform === 'android'
+      ? snap.vpn
+      : snap.packet_session_state === 'connected' || (snap.packet_session_state == null && snap.connected)
+    // Per-app routing can still leave single apps out.
+    return { status: on ? 'ok' : 'fail', ...text, fix: on && snap.platform === 'android' ? 'apps' : null }
+  }
+  return snap.system_proxy || snap.tun ? { status: 'ok', ...text } : { status: 'fail', ...text, fix: 'tun' }
+}
+
+function judgeDns({ findings, domain }: AssessInput): Judged {
+  const name = domain || 'example.com'
+  switch (findings.dns) {
+    case 'ok': return {
+      status: 'ok',
+      ...say('{1} 解析到 {2}，共 {0} 个地址', { 0: findings.addresses?.length ?? 0 }, { 1: name, 2: findings.addresses?.[0] ?? '' }),
+    }
+    case 'missing': return { status: 'fail', ...say('{1} 不存在，请核对拼写', {}, { 1: name }), fix: 'dns-query' }
+    case 'empty': return { status: 'fail', ...say('{1} 没有 A 或 AAAA 记录', {}, { 1: name }), fix: 'dns-query' }
+    case 'failed': return { status: 'fail', ...fixed(tr('DNS 查询失败')), fix: 'dns' }
+    case 'cancelled': return { status: 'todo', ...fixed(tr('已取消')) }
+    default: return { status: 'todo', ...fixed('') }
+  }
+}
+
+function judgeRoute({ findings }: AssessInput): Judged {
+  if (findings.route === 'cancelled') return { status: 'todo', ...fixed(tr('已取消')) }
+  const facts = findings.routeFacts
+  if (findings.route === 'failed') return { status: 'unknown', ...fixed(tr('无法读取规则')), fix: 'rules' }
+  if (!facts) return { status: 'todo', ...fixed('') }
+  const secret = { 1: facts.rule, 2: facts.via.join(' → ') }
+  if (facts.source === 'none') return { status: 'unknown', ...fixed(tr('没有确定命中的规则')), fix: 'rules' }
+  if (facts.source === 'mode') {
+    return facts.verdict === 'direct'
+      ? { status: 'fail', ...fixed(tr('直连模式不分流')), fix: 'mode' }
+      : { status: 'ok', ...say('全局模式，出口 {2}', {}, { 2: secret[2] }) }
+  }
+  const wording = facts.source === 'connection'
+    ? say('最近一次连接命中 {1}，出口 {2}', {}, secret)
+    : facts.uncertain
+      ? say('可能命中 {1}，出口 {2}。前面有 {0} 条规则需实际连接才能判断', { 0: facts.uncertain }, secret)
+      : say('命中 {1}，出口 {2}', {}, secret)
+  if (facts.verdict === 'reject') return { status: 'fail', ...wording, fix: 'rules' }
+  return facts.uncertain ? { status: 'unknown', ...wording, fix: 'rules' } : { status: 'ok', ...wording, fix: facts.verdict === 'direct' ? 'rules' : null }
+}
+
+function judgeRecords({ snap, filtered, findings, domain }: AssessInput): Judged {
+  if (domain && findings.route !== undefined) {
+    const recent = findings.recent
+    if (recent?.unreadable) return { status: 'unknown', ...fixed(tr('当前无法读取连接记录')), fix: 'logs' }
+    if (recent && recent.open + recent.closed > 0) {
+      return {
+        status: 'ok',
+        ...say('该域名有 {0} 个活动连接，{1} 个刚关闭', { 0: recent.open, 1: recent.closed }),
+        fix: 'connections',
+      }
+    }
+    if (recent) return { status: 'unknown', ...fixed(tr('没有看到该域名的连接，请打开它后再检查一次')), fix: 'connections' }
+  }
+  const { seen, text } = connectionEvidence(snap, filtered)
+  return { status: seen ? 'ok' : 'unknown', ...fixed(text), fix: 'connections' }
+}
+
+function judgeExit({ findings }: AssessInput): Judged {
+  switch (findings.exit) {
+    case 'ok': return { status: 'ok', ...say('当前出口 {1}', {}, { 1: findings.exitIp ?? '' }) }
+    case 'failed': return { status: 'fail', ...fixed(tr('代理出口没有响应')), fix: 'nodes' }
+    case 'unknown': return { status: 'unknown', ...fixed(tr('没有返回检测结果')) }
+    case 'cancelled': return { status: 'todo', ...fixed(tr('已取消')) }
+    default: return { status: 'todo', ...fixed('') }
+  }
+}
+
+function judgeServices({ findings }: AssessInput): Judged {
+  const total = findings.serviceTotal ?? 0
+  const issues = findings.serviceIssues ?? []
+  switch (findings.services) {
+    case 'ok': return { status: 'ok', ...fixed(tr('{0} 项服务均可用', { 0: total })) }
+    case 'partial': return {
+      status: 'fail',
+      ...fixed(tr('{0}/{1} 项受限或不可用：{2}', { 0: issues.length, 1: total, 2: issues.join(tr('、')) })),
+      fix: 'services',
+    }
+    case 'failed': return { status: 'fail', ...fixed(tr('受测服务都没有响应')), fix: 'nodes' }
+    case 'unknown': return { status: 'unknown', ...fixed(tr('没有返回检测结果')) }
+    case 'cancelled': return { status: 'todo', ...fixed(tr('已取消')) }
+    default: return { status: 'todo', ...fixed('') }
+  }
+}
+
+/** The single most likely cause. Causes come before their consequences: kernel, takeover, exit, DNS, then the domain. */
+function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclusion {
+  const { snap, findings, domain, running, stale, server } = input
+  const result = (status: Conclusion['status'], wording: Wording): Conclusion => ({ status, ...wording })
+  if (items.kernel.status === 'fail') return result('fail', fixed(tr('内核未运行，应用流量不会经过代理。请先连接')))
+  if (items.kernel.status === 'unknown') return result('unknown', fixed(tr('内核状态还没确认，暂时无法判断，请稍后再试')))
+  if (items.takeover.status === 'fail') return result('fail', fixed(tr('没有接管系统流量，多数应用会直接联网')))
+  if (items.takeover.status === 'unknown') return result('unknown', fixed(tr('接管状态还没确认，暂时无法判断，请稍后再试')))
+  if (running) return result('running', fixed(tr('正在依次检查，可随时取消')))
+  if (stale) return result('unknown', fixed(tr('连接状态已变化，以下是之前的结果，请重新检查')))
+  if (snap.mode === 'direct') return result('fail', fixed(tr('当前是直连模式，流量不会经过代理')))
+  if (findings.exit === 'failed') return result('fail', fixed(tr('代理出口没有响应，最可能是当前节点不可用')))
+  if (findings.dns === 'failed') {
+    return result('fail', fixed(findings.exit === 'ok'
+      ? tr('出口正常但 DNS 查询失败，最可能是 DNS 设置有问题')
+      : tr('DNS 查询失败，最可能是 DNS 设置或当前节点有问题')))
+  }
+  if (findings.services === 'failed') return result('fail', fixed(tr('出口能连上，但受测服务都没有响应，建议更换节点')))
+  if (domain && findings.routeFacts?.verdict === 'reject') return result('fail', say('{1} 被规则拒绝，所以无法访问', {}, { 1: domain }))
+  if (findings.dns === 'missing') return result('fail', say('{1} 不存在，最可能是域名写错或已失效', {}, { 1: domain || 'example.com' }))
+  if (findings.dns === 'empty') return result('fail', say('{1} 没有可用的地址记录', {}, { 1: domain || 'example.com' }))
+  const probes = [findings.dns, findings.exit, findings.services, ...(domain ? [findings.route] : [])]
+  if (probes.every((item) => item === undefined)) {
+    return result('todo', fixed(server || snap.connected ? tr('内核与接管正常，可继续检查 DNS、出口和服务') : tr('还没有连接，连接后可继续检查')))
+  }
+  if (probes.some((item) => item === undefined || item === 'cancelled')) {
+    return result('unknown', fixed(tr('检查未完成，已完成的部分没有发现异常')))
+  }
+  if (domain && findings.routeFacts?.verdict === 'direct') {
+    return result('ok', say('代理正常。{1} 走直连，打不开时可改为走代理', {}, { 1: domain }))
+  }
+  if (domain && findings.routeFacts?.verdict !== 'proxy') {
+    return result('unknown', say('代理正常，但无法确定 {1} 走哪个出口。打开它后再检查一次', {}, { 1: domain }))
+  }
+  if (domain) return result('ok', say('代理与解析都正常。{1} 仍打不开时，可能是站点限制了当前节点', {}, { 1: domain }))
+  if (findings.services === 'partial') return result('warn', fixed(tr('连接正常，部分服务受限，多与节点所在地区有关')))
+  if (probes.includes('unknown')) return result('unknown', fixed(tr('证据不足，无法判断，请重新检查')))
+  if (!input.isIos && snap.platform !== 'android' && !server && snap.system_proxy && !snap.tun) {
+    return result('ok', fixed(tr('未发现问题。个别应用仍无法访问时，可能是它不遵循系统代理')))
+  }
+  return result('ok', fixed(tr('未发现问题')))
+}
+
+const RANK: Record<CheckStatus, number> = { fail: 0, unknown: 1, running: 2, todo: 2, ok: 2 }
+
+/** Turn the live state and the findings into rows, problems first, and one sentence. Reads only its input. */
+export function assess(input: AssessInput): { items: CheckItem[]; conclusion: Conclusion } {
+  const canProbe = input.snap.connected && input.snap.kernel_running
+  const row = (id: CheckId, title: string, judged: Judged): CheckItem => {
+    const base = { id, title, fix: null, ...judged }
+    if (input.running === id) return { ...base, status: 'running', ...fixed(tr('检测中…')), fix: null }
+    if (!canProbe && judged.status === 'todo') return { ...base, ...fixed(tr('需要先连接')) }
+    return base
+  }
+  const items: Record<CheckId, CheckItem> = {
+    kernel: row('kernel', tr('内核'), judgeKernel(input.snap)),
+    takeover: row('takeover', tr('流量接管'), judgeTakeover(input)),
+    dns: row('dns', tr('DNS 解析'), judgeDns(input)),
+    route: row('route', tr('规则与出口'), judgeRoute(input)),
+    records: row('records', tr('连接记录'), judgeRecords(input)),
+    exit: row('exit', tr('出口 IP'), judgeExit(input)),
+    services: row('services', tr('服务可用性'), judgeServices(input)),
+  }
+  const shown = Object.values(items).filter((item) => item.id !== 'route' || input.domain)
+  return {
+    items: shown.sort((a, b) => RANK[a.status] - RANK[b.status]),
+    conclusion: conclude(input, items),
+  }
+}
+
+export function checkStatusLabel(status: CheckStatus): string {
+  if (status === 'ok') return tr('通过')
+  if (status === 'fail') return tr('异常')
+  if (status === 'unknown') return tr('无法判断')
+  return status === 'running' ? tr('检测中…') : tr('未检查')
 }

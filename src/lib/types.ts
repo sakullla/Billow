@@ -968,6 +968,14 @@ export function normalizeConfigOverview(raw: unknown): ConfigOverview {
 export const DNS_QUERY_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'HTTPS'] as const
 export type DnsQueryType = (typeof DNS_QUERY_TYPES)[number]
 
+/** What the query tool lets the user pick: one record type, or both address types at once. */
+export const DNS_ADDRESS_PAIR = 'A+AAAA'
+export type DnsQueryChoice = DnsQueryType | typeof DNS_ADDRESS_PAIR
+
+export function dnsChoiceTypes(choice: DnsQueryChoice): DnsQueryType[] {
+  return choice === DNS_ADDRESS_PAIR ? ['A', 'AAAA'] : [choice]
+}
+
 export interface DnsAnswer {
   type: string
   value: string
@@ -1006,6 +1014,36 @@ export function isValidDnsName(raw: string): boolean {
   return name
     .split('.')
     .every((label) => label.length > 0 && label.length <= 63 && /^[A-Za-z0-9_-]+$/.test(label) && !label.startsWith('-') && !label.endsWith('-'))
+}
+
+/** The host in pasted text: `https://host/path`, `host/path` and `host:port` all give `host`. */
+export function dnsHostOf(raw: string): string {
+  let text = raw.trim()
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(text)?.[0]
+  if (scheme || /[/?#]|[^\x00-\x7f]/.test(text)) {
+    try {
+      // Only http(s) hosts are normalized by URL, so other schemes are read as http.
+      text = new URL(`http://${text.slice(scheme?.length ?? 0)}`).hostname
+    } catch {
+      /* Not an address: keep what was typed, so the form can say what is wrong. */
+    }
+  } else if (/^[^:\s[]+:\d+$/.test(text)) {
+    text = text.slice(0, text.lastIndexOf(':'))
+  }
+  return text.replace(/\.$/, '').trim()
+}
+
+export type DnsInput = { name: string; problem: null } | { name: null; problem: 'empty' | 'ip' | 'invalid' }
+
+/**
+ * Read a domain from what the user typed or pasted. `isValidDnsName` mirrors the
+ * backend and accepts dotted numbers, so addresses are told apart here.
+ */
+export function parseDnsInput(raw: string): DnsInput {
+  const name = dnsHostOf(raw)
+  if (!name) return { name: null, problem: 'empty' }
+  if (/^\d+(\.\d+){3}$/.test(name) || /^\[?[0-9a-f.]*:[0-9a-f:.]*(%\w+)?(\]|$)/i.test(name)) return { name: null, problem: 'ip' }
+  return isValidDnsName(name) ? { name, problem: null } : { name: null, problem: 'invalid' }
 }
 
 export function normalizeDnsQueryResult(raw: unknown): DnsQueryResult {

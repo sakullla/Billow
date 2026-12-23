@@ -5,12 +5,6 @@
    truncation. All design tokens come strictly from src/styles/tokens.css.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-.diag-section {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
 .diag-section-label {
   font-size: var(--text-xs);
   font-weight: 650;
@@ -41,88 +35,8 @@
 .netcheck {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
-}
-
-.diag-hero {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px;
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-shadow), var(--card-highlight);
-  min-width: 0;
-}
-.diag-hero-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-.diag-target {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1 1 200px;
-}
-.diag-target-icon {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 11px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
-  flex: none;
-}
-.diag-target-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-.diag-target-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--type-body);
-  font-weight: 650;
-  color: var(--text);
-  min-width: 0;
-}
-.diag-target-sub {
-  font-size: var(--text-xs);
-  color: var(--text-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.diag-target-pill {
-  flex: none;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
-  color: var(--text-2);
-  font-size: var(--text-xs);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.diag-hero-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-.diag-hero-actions .btn {
-  flex-shrink: 0;
 }
 
 /* Integrated Exit IP Summary Strip */
@@ -146,10 +60,9 @@
   min-width: 0;
   font-size: var(--text-sm);
 }
-.diag-exit-flag {
-  font-size: 15px;
-  line-height: 1;
-  flex: none;
+.diag-exit-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 .diag-exit-ip {
   font-family: var(--mono);
@@ -166,10 +79,6 @@
   white-space: nowrap;
   max-width: 100%;
 }
-.diag-exit-action {
-  flex: none;
-}
-
 /* Live Progress Bar */
 .diag-progress {
   display: flex;
@@ -214,50 +123,6 @@
   background: var(--poor);
 }
 
-/* Offline Hero Card */
-.diag-offline {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 28px 20px;
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
-  text-align: center;
-}
-.diag-offline-icon {
-  display: grid;
-  place-items: center;
-  width: 48px;
-  height: 48px;
-  border-radius: 14px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  color: var(--accent-ink);
-}
-.diag-offline-title {
-  font-size: var(--type-body);
-  font-weight: 640;
-  color: var(--text);
-}
-.diag-offline-desc {
-  max-width: 38ch;
-  font-size: var(--text-sm);
-  color: var(--text-3);
-  line-height: 1.5;
-}
-.diag-offline-actions {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 4px;
-}
-
 /* Pane Layout */
 .netcheck-pane {
   display: flex;
@@ -265,38 +130,60 @@
   gap: 12px;
   min-width: 0;
 }
-.netcheck-head {
+.netcheck-offline,
+.netcheck-summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  gap: 8px 12px;
   min-width: 0;
 }
-.netcheck-head .btn {
-  flex-shrink: 0;
+.netcheck-offline {
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+.netcheck-offline .icon {
+  flex: none;
+  color: var(--accent-ink);
+}
+.netcheck-summary strong {
+  font-size: var(--type-body);
+  font-weight: 660;
+  font-variant-numeric: tabular-nums;
+}
+.netcheck-meta {
+  margin: 0;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.netcheck-stale {
+  color: var(--fair-ink);
+}
+.netcheck-level {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.netcheck-level h3,
+.netcheck-level p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.netcheck-picker .link-btn {
+  min-height: 28px;
+  font-size: var(--text-sm);
+}
+.netcheck-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
 }
 
 /* Categorized Service Availability Matrix */
-.diag-service-picker {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border-radius: var(--radius-control);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border-subtle);
-}
-.diag-service-picker-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.diag-service-picker-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-}
 .diag-service-chips {
   display: flex;
   flex-wrap: wrap;
@@ -318,19 +205,6 @@
   flex-direction: column;
   gap: 8px;
   min-width: 0;
-}
-.diag-category-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 2px;
-}
-.diag-category-count {
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-3);
 }
 .diag-service-grid {
   display: grid;
@@ -458,56 +332,10 @@
   color: var(--text-3);
 }
 
-/* Multi-node Collapsible Cards */
-.diag-node-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-.diag-node-card {
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-card);
-  background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  overflow: hidden;
-  min-width: 0;
-}
-.diag-node-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 11px 14px;
-  text-align: left;
-  font-weight: 620;
-  font-size: var(--type-secondary);
-  color: var(--text);
-  transition: background var(--dur-fast) var(--ease);
-}
-.diag-node-head:hover {
-  background: var(--hover);
-}
-.diag-node-chevron {
-  color: var(--text-3);
-  flex: none;
-}
-.diag-node-summary {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.diag-node-body {
-  padding: 2px 12px 12px;
-}
-
 /* Progressive Leak Test Dashboard */
 .leak-verdict {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
   padding: 14px 16px;
   border-radius: var(--radius-card);
@@ -705,58 +533,11 @@
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding-top: 2px;
+  padding-top: 10px;
 }
-.diag-remedy-btn {
-  border: 1px solid var(--accent-border);
-  background: var(--accent-tint);
-  color: var(--accent-ink);
-}
-.diag-remedy-btn:hover {
-  background: var(--accent-soft);
-}
-
-/* Progressive Skeleton Bars */
-.diag-sk-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 2px 0;
-}
-.diag-sk-bar {
-  display: block;
-  height: 10px;
-  border-radius: var(--radius-pill);
-  background: var(--sunken);
-  animation: diag-shimmer 1.4s ease-in-out infinite;
-}
-.diag-sk-bar.w-70 {
-  width: 70%;
-}
-.diag-sk-bar.w-45 {
-  width: 45%;
-}
-.diag-sk-bar.pill {
-  width: 52px;
-  height: 18px;
-}
-
-@keyframes diag-shimmer {
-  0%,
-  100% {
-    opacity: 0.45;
-  }
-  50% {
-    opacity: 0.9;
-  }
-}
-
 /* ───────────── Responsive Narrow / 390px Guards ───────────── */
 
 @media (max-width: 600px) {
-  .diag-hero {
-    padding: 12px;
-  }
   .diag-service-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -766,9 +547,6 @@
   }
 }
 
-.compact .diag-hero {
-  padding: 12px;
-}
 .compact .diag-service-grid {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -780,9 +558,5 @@
 @media (prefers-reduced-motion: reduce) {
   .diag-progress-fill {
     transition: none;
-  }
-  .diag-sk-bar {
-    animation: none;
-    opacity: 0.6;
   }
 }

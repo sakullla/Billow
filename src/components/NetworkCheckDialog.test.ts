@@ -19,6 +19,8 @@ import {
   probeReasonLabel,
 } from '../lib/i18n/diagnostics'
 import { createStore, STORE, type Store } from '../lib/store'
+import type { ServiceProbeResult } from '../lib/types'
+import { closeTopLayer, layerDepth } from '../lib/ui/focus'
 
 const mounted: { unmount: () => void }[] = []
 const stores: Store[] = []
@@ -27,6 +29,7 @@ afterEach(() => {
   mounted.splice(0).forEach((wrapper) => wrapper.unmount())
   stores.splice(0).forEach((store) => store.stop())
   document.body.innerHTML = ''
+  localStorage.clear()
   applyLocale('zh-CN')
   vi.useRealTimers()
 })
@@ -99,6 +102,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     await settle(600)
     expect(body().querySelector('[data-testid="network-check-offline"]')!.textContent).toContain('连接后才能检测')
     expect((body().querySelector('[data-testid="network-check-run-services"]') as HTMLButtonElement).disabled).toBe(true)
+    expect(body().querySelector('[data-testid="network-check-connect"]')).not.toBeNull()
     expect(probe).not.toHaveBeenCalled()
     expect(leak).not.toHaveBeenCalled()
   })
@@ -138,9 +142,9 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(store.snapshot.value.node_catalog.map((group) => group.now)).toEqual(before)
     expect(body().querySelector('.modal')!.textContent).toContain('网络检测 · 节点选择')
     const groups = [...body().querySelectorAll('[data-testid="network-check-node"]')]
-    expect(groups.map((group) => group.getAttribute('data-node'))).toEqual(['日本 01', '美国 01'])
-    expect(groups[0]!.querySelector('[data-service="chatgpt"]')!.getAttribute('data-status')).toBe('available')
-    expect(groups[1]!.querySelector('[data-service="netflix"]')!.getAttribute('data-status')).toBe('available')
+    expect(groups.map((group) => group.getAttribute('data-node'))).toEqual(['美国 01', '日本 01'])
+    expect(groups[1]!.querySelector('[data-service="chatgpt"]')!.getAttribute('data-status')).toBe('available')
+    expect(groups[0]!.querySelector('[data-service="netflix"]')!.getAttribute('data-status')).toBe('available')
   })
 
   it('reports why a node check is unavailable while per-node checks are off', async () => {
@@ -161,7 +165,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(leak).toHaveBeenCalledWith(null, expect.any(Number))
     const verdict = body().querySelector('[data-testid="leak-verdict"]')!
     expect(verdict.getAttribute('data-status')).toBe('risk')
-    expect(verdict.textContent).toContain('2 项有风险')
+    expect(verdict.textContent).toContain('2 项有风险：DNS、WebRTC')
     const dns = body().querySelector('[data-check="dns"]')!
     expect(dns.getAttribute('data-status')).toBe('risk')
     expect(dns.querySelector('[data-testid="leak-status"]')!.textContent).toContain('有风险')
@@ -180,7 +184,10 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(webrtc.querySelector('[data-kind="stun_mapped"]')!.textContent).toContain('58.217.10.3')
     expect(body().textContent).not.toContain('按配置判断')
 
-    const suggestion = dns.querySelector<HTMLButtonElement>('[data-suggestion="tun"]')!
+    const suggestion = verdict.querySelector<HTMLButtonElement>('[data-testid="leak-main-fix"]')!
+    expect(suggestion.dataset.suggestion).toBe('tun')
+    expect(body().querySelectorAll('[data-suggestion]')).toHaveLength(1)
+    expect(body().querySelectorAll('.modal .btn.primary')).toHaveLength(1)
     expect(suggestion.textContent).toContain('启用 TUN')
     suggestion.click()
     await settle(0)
@@ -216,7 +223,9 @@ describe('NetworkCheckDialog (R1, R2)', () => {
       const webrtc = body().querySelector('[data-check="webrtc"]')!
       expect(webrtc.getAttribute('data-status')).toBe('risk')
       expect(webrtc.querySelector('[data-kind="webrtc_candidate"]')!.textContent).toContain('198.51.100.7')
-      expect(webrtc.querySelector('[data-suggestion="tun-strict-route"]')).not.toBeNull()
+      body().querySelector<HTMLButtonElement>('[data-testid="leak-more-fixes"]')!.click()
+      await settle(0)
+      expect(body().querySelector('[data-suggestion="tun-strict-route"]')).not.toBeNull()
     } finally {
       vi.unstubAllGlobals()
     }
@@ -267,7 +276,7 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(ipv6.getAttribute('data-status')).toBe('risk')
     expect(ipv6.textContent).toContain('VPN 没有接管')
     expect(ipv6.querySelector('[data-kind="ipv6_device"]')!.textContent).toContain('2408:8207:18a1::42')
-    expect(ipv6.querySelector('[data-suggestion="ipv6"]')).not.toBeNull()
+    expect(body().querySelector('[data-testid="leak-main-fix"]')!.getAttribute('data-suggestion')).toBe('ipv6')
     expect(body().querySelector('[data-suggestion="tun"]')).toBeNull()
     const webrtc = body().querySelector('[data-check="webrtc"]')!
     expect(webrtc.getAttribute('data-status')).toBe('safe')
@@ -343,7 +352,8 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     await settle(500)
     expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('available')
     expect(body().querySelector('[data-service="steam"]')!.querySelector('[data-testid="service-latency"]')!.textContent).toMatch(/\d+ ms/)
-    expect(body().querySelector('[data-testid="network-check-progress"]')!.textContent).toContain('9 / 9')
+    expect(body().querySelector('[data-testid="network-check-progress"]')).toBeNull()
+    expect(body().querySelector('[data-testid="network-check-summary"]')!.textContent).toContain('3/9 可用')
 
     body().querySelector<HTMLButtonElement>('[data-testid="network-check-refresh-exit-ip"]')!.click()
     await settle(400)
@@ -563,6 +573,8 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     await settle(700)
     probe.mockClear()
 
+    body().querySelector<HTMLButtonElement>('[data-testid="service-picker-toggle"]')!.click()
+    await settle(0)
     // Deselect all -> disables Start button and shows validation hint.
     body().querySelector<HTMLButtonElement>('[data-testid="service-deselect-all"]')!.click()
     await settle(20)
@@ -600,6 +612,210 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(report).toContain('[Service Availability]')
     expect(report).toContain('ChatGPT')
     expect(report).not.toMatch(/\/Users\/|C:\\Users\\|token=|AGE-SECRET-KEY/)
+  })
+})
+
+describe('single rechecks, saved results and node comparison (R7)', () => {
+  const $ = <T extends HTMLElement = HTMLElement>(id: string) => body().querySelector<T>(`[data-testid="${id}"]`)
+  const service = (id: string) => body().querySelector(`[data-service="${id}"]`)!
+  const verdict = (id: string, status: ServiceProbeResult['status'], reason: string | null = null): ServiceProbeResult =>
+    ({ id, name: id, status, reason, region: null, elapsed_ms: 10 })
+  async function press(id: string, ms = 0) {
+    $(id)!.click()
+    await settle(ms)
+  }
+
+  async function nodeSetup() {
+    const context = await setup()
+    void context.store.saveSettings({ node_probe: true })
+    await settle(600)
+    context.store.openNetworkCheck('services', { nodes: ['日本 01', '美国 01'], label: '节点选择' })
+    open(context.store)
+    await settle(1200)
+    return context
+  }
+
+  it('rechecks one service and leaves the others readable, also when the recheck fails', async () => {
+    const { backend, store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    const before = service('claude').textContent
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    await press('service-retest-tiktok', 10)
+    expect(probe).toHaveBeenCalledWith(null, ['tiktok'], expect.any(Number))
+    expect(service('tiktok').getAttribute('data-status')).toBe('pending')
+    expect(service('claude').textContent).toBe(before)
+    await settle(300)
+    expect(service('tiktok').getAttribute('data-status')).toBe('failed')
+
+    probe.mockRejectedValueOnce(new Error('network down'))
+    await press('service-retest-steam', 10)
+    expect($('network-check-error')!.textContent).toContain('network down')
+    expect(service('steam').getAttribute('data-status')).toBe('available')
+    expect(service('claude').textContent).toBe(before)
+  })
+
+  it('rechecks every failed service and nothing else', async () => {
+    const { backend, store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    const probe = vi.spyOn(backend, 'serviceProbe').mockResolvedValue([verdict('tiktok', 'available')])
+    expect($('network-check-retest-failed')!.textContent).toContain('1')
+    await press('network-check-retest-failed', 10)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(probe).toHaveBeenCalledWith(null, ['tiktok'], expect.any(Number))
+    expect(service('tiktok').getAttribute('data-status')).toBe('available')
+    // Nothing failed any more: no button that could send an empty list, which means "all".
+    expect($('network-check-retest-failed')).toBeNull()
+  })
+
+  it('keeps an earlier result when its recheck is cancelled', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    await press('service-retest-spotify', 10)
+    await press('network-check-cancel', 300)
+    expect(service('spotify').getAttribute('data-status')).toBe('available')
+  })
+
+  it('shows the last result on reopening without a request, marks it after a switch and remembers the services', async () => {
+    const { backend, store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    await press('service-picker-toggle')
+    await press('service-toggle-steam')
+    mounted.splice(0).forEach((wrapper) => wrapper.unmount())
+
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    expect(probe).not.toHaveBeenCalled()
+    expect($('network-check-summary')!.textContent).toContain('3/9 可用')
+    expect($('network-check-meta')!.textContent).toMatch(/\d{2}:\d{2}:\d{2} · 节点选择 · 香港 01/)
+    expect($('network-check-stale')).toBeNull()
+    expect($('service-picker-toggle')!.textContent).toContain('8/9')
+
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    expect(probe).not.toHaveBeenCalled()
+    expect($('network-check-stale')!.textContent).toContain('可能已过期')
+    // Only the service checked again counts as current.
+    await press('service-retest-claude', 300)
+    expect(service('claude').textContent).not.toContain('旧结果')
+    expect(service('gemini').textContent).toContain('旧结果')
+  })
+
+  it('stops when the connection drops and keeps what was finished', async () => {
+    const { backend, store } = await setup()
+    const cancel = vi.spyOn(backend, 'cancelServiceProbe')
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(130)
+    const running = store.snapshot.value
+    vi.spyOn(backend, 'state').mockResolvedValue({ ...running, connected: false, kernel_running: false })
+    store.snapshot.value = { ...running, connected: false, kernel_running: false }
+    await settle(300)
+    expect(cancel).toHaveBeenCalled()
+    expect($('network-check-offline')!.textContent).toContain('连接已断开')
+    expect(service('chatgpt').getAttribute('data-status')).toBe('unavailable')
+  })
+
+  it('keeps the finished part when closed midway', async () => {
+    const { backend, store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(130)
+    mounted.splice(0).forEach((wrapper) => wrapper.unmount())
+    await settle(300)
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    open(store)
+    await settle(300)
+    expect(probe).not.toHaveBeenCalled()
+    expect(service('chatgpt').getAttribute('data-status')).toBe('unavailable')
+    expect(service('steam').textContent).toContain('已取消')
+  })
+
+  it('offers a different main fix once TUN is on, and marks the old leak result', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(800)
+    expect($('leak-stale')).toBeNull()
+    store.snapshot.value = { ...store.snapshot.value, tun: true }
+    await settle(0)
+    expect($('leak-stale')).not.toBeNull()
+    expect($('leak-main-fix')!.dataset.suggestion).not.toBe('tun')
+  })
+
+  it('compares nodes, opens one and goes back one level at a time', async () => {
+    await nodeSetup()
+    const matrix = $('network-check-matrix')!
+    expect(matrix.querySelectorAll('thead th')).toHaveLength(10)
+    await press('matrix-sort-chatgpt')
+    expect(matrix.querySelector('tbody tr')!.querySelector('[data-service="chatgpt"]')!.getAttribute('data-status')).toBe('available')
+
+    const depth = layerDepth()
+    const opener = matrix.querySelector<HTMLElement>('[data-node="日本 01"] button')!
+    opener.focus()
+    opener.click()
+    await settle(0)
+    expect($('network-check-back')).not.toBeNull()
+    await press('network-check-pick')
+    expect(layerDepth()).toBe(depth + 2)
+    // The keyboard and the system back gesture both leave one page.
+    document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await settle(0)
+    expect($('network-check-pick')).not.toBeNull()
+    expect($('pick-apply')).toBeNull()
+    closeTopLayer()
+    await settle(0)
+    expect(layerDepth()).toBe(depth)
+    expect(document.activeElement).toBe(opener)
+    expect(matrix.querySelector('[data-testid="matrix-sort-chatgpt"]')!.classList.contains('active')).toBe(true)
+  })
+
+  it('rechecks only the services each node is missing', async () => {
+    const { backend } = await nodeSetup()
+    const group = vi.spyOn(backend, 'serviceProbeGroup')
+    const failed = [...body().querySelectorAll('[data-testid="network-check-node"]')].map((row) => ({
+      node: row.getAttribute('data-node'),
+      ids: [...row.querySelectorAll('[data-status="failed"]')].map((cell) => cell.getAttribute('data-service')),
+    }))
+    expect(failed.every((row) => row.ids.length > 0 && row.ids.length < 9)).toBe(true)
+    await press('network-check-retest-failed', 400)
+    for (const call of group.mock.calls) {
+      expect(call[1]!.length).toBeGreaterThan(0)
+      for (const node of call[0]) expect(failed.find((row) => row.node === node)!.ids).toEqual(call[1])
+    }
+    expect(group).toHaveBeenCalled()
+  })
+
+  it('selects a node only in manual groups, says what changes and reports a refusal', async () => {
+    const { backend, store } = await nodeSetup()
+    body().querySelector<HTMLElement>('[data-node="日本 01"] button')!.click()
+    await settle(0)
+    await press('network-check-pick')
+    const offered = [...body().querySelectorAll<HTMLInputElement>('input[name="pick-group"]')].map((input) => input.value)
+    const catalog = store.snapshot.value.node_catalog
+    expect(offered.length).toBeGreaterThan(0)
+    expect(offered.every((name) => catalog.find((group) => group.name === name)!.kind === 'manual')).toBe(true)
+    expect($('pick-impact')!.textContent).toContain('「节点选择」')
+    expect($('pick-impact')!.textContent).toContain('连接会断开')
+
+    const select = vi.spyOn(backend, 'selectNode').mockResolvedValueOnce({ ...store.snapshot.value, nodes_error: '没有这个节点' })
+    await press('pick-apply', 100)
+    expect($('pick-error')!.textContent).toContain('没有这个节点')
+    expect($('pick-apply')).not.toBeNull()
+
+    await press('pick-apply', 800)
+    expect(select).toHaveBeenLastCalledWith('节点选择', '日本 01')
+    expect($('pick-apply')).toBeNull()
+    expect(store.snapshot.value.node_catalog.find((group) => group.name === '节点选择')!.now).toBe('日本 01')
   })
 })
 

@@ -764,6 +764,38 @@ describe('store lifecycle', () => {
   })
 })
 
+describe('closed connections across pages', () => {
+  const row = (id: string) => ({
+    id, host: `${id}.example`, outbound: '节点选择', network: 'tcp', conn_type: '', destination: '', source: '',
+    process: '', rule: '', rule_payload: '', chains: [], upload: 0, download: 0, start: '',
+  })
+
+  it('does not call open connections closed when a poll away from the page only carries the count', async () => {
+    const { store, state } = setup()
+    const live = { ...emptySnapshot(), connected: true, kernel_running: true }
+    const details = { ...live, connections: [row('a'), row('b')], connection_total: 2 }
+    state.mockResolvedValue(details)
+    await store.start()
+    expect(store.snapshot.value.connections).toHaveLength(2)
+
+    // Pages other than Connections poll the count without the rows.
+    state.mockResolvedValue({ ...live, connections: [], connection_total: 2 })
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(store.snapshot.value.connections).toHaveLength(0)
+    expect(store.closedConnections.value).toEqual([])
+
+    // Back with rows: only the connection that really ended is listed.
+    state.mockResolvedValue({ ...details, connections: [row('b')], connection_total: 1 })
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(store.closedConnections.value.map((item) => item.id)).toEqual(['a'])
+
+    // A count of zero does mean that everything ended.
+    state.mockResolvedValue({ ...live, connections: [], connection_total: 0 })
+    await vi.advanceTimersByTimeAsync(3100)
+    expect(store.closedConnections.value.map((item) => item.id)).toEqual(['b', 'a'])
+  })
+})
+
 describe('traffic history reads', () => {
   it('coalesces rapid range changes and discards the superseded result', async () => {
     const { store, backend } = setup()
