@@ -19,6 +19,7 @@ import {
   probeReasonLabel,
 } from '../lib/i18n/diagnostics'
 import { createStore, STORE, type Store } from '../lib/store'
+import { findServiceCheck } from '../lib/toolResults'
 import type { ServiceProbeResult } from '../lib/types'
 import { closeTopLayer, layerDepth } from '../lib/ui/focus'
 
@@ -612,6 +613,8 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(report).toContain('[Service Availability]')
     expect(report).toContain('ChatGPT')
     expect(report).not.toMatch(/\/Users\/|C:\\Users\\|token=|AGE-SECRET-KEY/)
+    // The report names the exit and nodes, so the message must not call it redacted.
+    expect(copySpy.mock.calls[0]![1]).toBe('已复制检测报告，内含出口 IP 和节点名')
   })
 })
 
@@ -708,6 +711,60 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     await press('service-retest-claude', 300)
     expect(service('claude').textContent).not.toContain('旧结果')
     expect(service('gemini').textContent).toContain('旧结果')
+  })
+
+  it('keeps the time and exit of each result when one service is checked again elsewhere', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    const before = $('network-check-meta')!.textContent!.trim()
+    expect(before).toContain('香港 01')
+    const at = findServiceCheck([])!.runs[0]!.items.find((item) => item.id === 'claude')!.at
+
+    vi.setSystemTime(Date.now() + 3_600_000)
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    await press('service-retest-steam', 600)
+    const meta = $('network-check-meta')!.textContent!
+    expect(meta).toMatch(/\d{2}:\d{2}:\d{2} 至 \d{2}:\d{2}:\d{2} 分次检测 · 经过 2 个出口/)
+    expect(service('claude').textContent).toContain('香港 01')
+    expect(service('claude').textContent).toContain('旧结果')
+    expect(service('steam').textContent).toContain('日本 01')
+    expect(service('steam').textContent).not.toContain('旧结果')
+    const items = findServiceCheck([])!.runs[0]!.items
+    expect(items.find((item) => item.id === 'claude')).toMatchObject({ at, exit: { name: '节点选择 · 香港 01' } })
+    expect(items.find((item) => item.id === 'steam')).toMatchObject({ exit: { name: '节点选择 · 日本 01' } })
+  })
+
+  it('keeps the old time and shows the failure when a whole recheck fails', async () => {
+    const { backend, store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    const before = $('network-check-meta')!.textContent
+    const saved = findServiceCheck([])!.at
+    vi.setSystemTime(Date.now() + 3_600_000)
+    vi.spyOn(backend, 'serviceProbe').mockRejectedValue(new Error('boom'))
+    await press('network-check-run-services', 50)
+    expect($('network-check-error')!.textContent).toContain('boom')
+    expect($('network-check-summary')!.textContent).toContain('3/9 可用')
+    expect($('network-check-meta')!.textContent).toBe(before)
+    expect(findServiceCheck([])!.at).toBe(saved)
+  })
+
+  it('saves a run under its own target when another one is requested midway', async () => {
+    const { store } = await setup()
+    void store.saveSettings({ node_probe: true })
+    await settle(600)
+    store.openNetworkCheck('services', { nodes: ['日本 01', '美国 01'], label: '节点选择' })
+    open(store)
+    await settle(150)
+    expect($('network-check-cancel')).not.toBeNull()
+    store.openNetworkCheck('services', { nodes: ['香港 01'], label: '香港 01' })
+    await settle(2000)
+    expect(findServiceCheck(['日本 01', '美国 01'])?.label).toBe('节点选择')
+    expect(findServiceCheck(['香港 01'])?.label).toBe('香港 01')
   })
 
   it('stops when the connection drops and keeps what was finished', async () => {

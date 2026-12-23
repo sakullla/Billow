@@ -8,6 +8,8 @@ import {
   routeFacts,
   serviceFinding,
   type CheckId,
+  type CheckResult,
+  type CheckStatus,
   type Findings,
 } from './troubleshooting'
 
@@ -115,12 +117,73 @@ describe('troubleshooting conclusion', () => {
     ] as Findings[]) {
       const { items, conclusion } = judge({}, findings, { domain })
       const safe = [conclusion, ...items].map((row) => row.safe).join('\n')
-      expect(safe).not.toMatch(/secret|192\.0|Tokyo|Proxy|DomainSuffix/)
+      expect(safe).not.toMatch(/secret|192\.0|Tokyo|Proxy|DOMAIN-SUFFIX/)
     }
   })
 })
 
+describe('conclusion against the checks', () => {
+  // Best to worst. A sentence may sound worse than the rows below it, never better.
+  const MOOD: Record<CheckStatus, number> = { ok: 0, todo: 1, running: 1, warn: 2, unknown: 3, fail: 4 }
+  const facts = { source: 'rules', rule: 'MATCH', via: ['Proxy', 'Tokyo'], uncertain: 0, verdict: 'proxy' } as const
+  const routes: [string, Findings][] = [
+    ['proxy', { route: 'ok', routeFacts: { ...facts, via: [...facts.via] } }],
+    ['direct', { route: 'ok', routeFacts: { ...facts, via: ['DIRECT'], verdict: 'direct' } }],
+    ['reject', { route: 'ok', routeFacts: { ...facts, via: ['REJECT'], verdict: 'reject' } }],
+    ['uncertain proxy', { route: 'ok', routeFacts: { ...facts, via: [...facts.via], uncertain: 2 } }],
+    ['uncertain direct', { route: 'ok', routeFacts: { ...facts, via: ['DIRECT'], uncertain: 1, verdict: 'direct' } }],
+    ['no match', { route: 'ok', routeFacts: { ...facts, source: 'none', via: [], verdict: 'unknown' } }],
+    ['global direct', { route: 'ok', routeFacts: { ...facts, source: 'mode', via: ['GLOBAL', 'DIRECT'], verdict: 'direct' } }],
+    ['global reject', { route: 'ok', routeFacts: { ...facts, source: 'mode', via: ['GLOBAL', 'REJECT'], verdict: 'reject' } }],
+    ['unreadable', { route: 'failed' }],
+    ['cancelled', { route: 'cancelled' }],
+  ]
+  const dns: CheckResult[] = ['ok', 'failed', 'missing', 'empty', 'cancelled']
+  const exit: CheckResult[] = ['ok', 'failed', 'unknown', 'cancelled']
+  const services: CheckResult[] = ['ok', 'failed', 'partial', 'unknown', 'cancelled']
+  const issues = { serviceTotal: 9, serviceIssues: ['Netflix'], exitIp: '192.0.2.9', addresses: ['192.0.2.1'] }
+
+  it.each([['', [['none', {}]] as [string, Findings][]], ['secret.test', routes]])('is never more optimistic than the worst check (domain: "%s")', (domain, cases) => {
+    for (const [name, route] of cases) for (const d of dns) for (const e of exit) for (const s of services) {
+      const { conclusion, items } = judge({ tun: true }, { ...issues, ...route, dns: d, exit: e, services: s }, { domain })
+      const related = items.filter((item) => item.id !== 'records')
+      const worst = Math.max(...related.map((item) => MOOD[item.status]))
+      const label = `${name} dns=${d} exit=${e} services=${s}: ${conclusion.text}`
+      expect(MOOD[conclusion.status], label).toBeGreaterThanOrEqual(worst)
+      // Good words need a passed check behind them, and limited services are always mentioned unless a failure explains more.
+      if (/代理正常|连接正常|出口正常|出口能连上|都正常/.test(conclusion.text)) expect(e, label).toBe('ok')
+      if (/没有发现异常|未发现问题/.test(conclusion.text)) expect(worst, label).toBeLessThanOrEqual(MOOD.todo)
+      if (s === 'partial' && conclusion.status !== 'fail' && worst < MOOD.fail
+        && !conclusion.text.includes('无法判断的项目')) expect(conclusion.text, label).toContain('服务受限')
+    }
+  })
+
+  it.each([
+    ['', {}, 'partial', 'ok', 'warn', '部分服务受限'],
+    ['secret.test', routes[0]![1], 'partial', 'ok', 'warn', '部分服务受限'],
+    ['secret.test', routes[1]![1], 'partial', 'ok', 'warn', '走直连'],
+    ['secret.test', routes[0]![1], 'unknown', 'unknown', 'unknown', '证据不足'],
+    ['secret.test', routes[1]![1], 'unknown', 'ok', 'unknown', '证据不足'],
+    ['secret.test', routes[3]![1], 'ok', 'ok', 'unknown', '无法确定 secret.test'],
+    ['secret.test', routes[0]![1], 'ok', 'ok', 'ok', '都正常'],
+  ] as [string, Findings, CheckResult, CheckResult, CheckStatus, string][])('domain "%s", %o, services %s, exit %s: %s', (domain, route, s, e, status, text) => {
+    const { conclusion } = judge({ tun: true }, { ...issues, ...route, dns: 'ok', exit: e, services: s }, { domain })
+    expect(conclusion.status).toBe(status)
+    expect(conclusion.text).toContain(text)
+  })
+})
+
 describe('route of a domain', () => {
+  it('spells rules as in the config, whatever the kernel reports', () => {
+    const live = { ...snap, node_catalog: catalog }
+    const rule = (kind: string, payload: string) => routeFacts(live, connection('a.test', { rule: kind, rule_payload: payload }), null).rule
+    expect(rule('DomainSuffix', 'a.test')).toBe('DOMAIN-SUFFIX,a.test')
+    expect(rule('Match', '')).toBe('MATCH')
+    expect(rule('IPCIDR', '2001:db8::/32')).toBe('IP-CIDR6,2001:db8::/32')
+    expect(rule('AND', '((DomainSuffix,a.test) && (Network,tcp))')).toBe('AND,((DOMAIN-SUFFIX,a.test),(NETWORK,tcp))')
+    expect(routeFacts(live, undefined, match('Proxy')).rule).toBe('DOMAIN-SUFFIX,secret.test')
+  })
+
   it('follows groups to the node and survives a loop', () => {
     expect(resolveOutbound(catalog, 'Proxy')).toEqual(['Proxy', 'Auto', 'Tokyo'])
     expect(resolveOutbound(catalog, 'Loop')).toEqual(['Loop'])

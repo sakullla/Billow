@@ -142,9 +142,9 @@ describe('speed test history', () => {
 })
 
 describe('network check results', () => {
-  const item = (id: string, at = 5) => ({ id, name: id, status: 'available' as const, region: 'HK', reason: null, elapsed_ms: 9, at, signature: 's' })
+  const item = (id: string, at = 5) => ({ id, name: id, status: 'available' as const, region: 'HK', reason: null, elapsed_ms: 9, at, signature: 's', exit: { name: 'Proxy', ip: null } })
   const record = (at: number, nodes: (string | null)[]) => ({
-    at, label: null, exit: { name: 'Proxy', ip: null }, runs: nodes.map((node) => ({ node, services: ['steam'], items: [item('steam')], error: null })),
+    at, label: null, exit: { name: 'Proxy', ip: null }, runs: nodes.map((node) => ({ node, services: ['steam'], items: [item('steam', at)], error: null })),
   })
 
   it('remembers the chosen services and falls back to all of them', () => {
@@ -168,9 +168,37 @@ describe('network check results', () => {
     expect(serviceChecks.read()).toHaveLength(5)
   })
 
+  it('takes the time and exit of a record from its newest result, not from the last request', () => {
+    const run = { node: null, services: ['steam', 'claude'], items: [item('steam', 5), { ...item('claude', 9), exit: { name: 'Auto', ip: '192.0.2.1' } }], error: 'boom' }
+    saveServiceCheck({ at: 500, label: null, runs: [run] })
+    expect(findServiceCheck([])).toMatchObject({ at: 9, exit: { name: 'Auto', ip: '192.0.2.1' } })
+    saveServiceCheck({ at: 600, label: null, runs: [{ ...run, items: [] }] })
+    expect(findServiceCheck([])).toMatchObject({ at: 600, exit: null, runs: [{ error: 'boom' }] })
+  })
+
+  it('reads the first format, giving its exit only to results of that request', () => {
+    const hour = 3_600_000
+    const old = (id: string, at: number, signature: string) => {
+      const { exit: _exit, ...rest } = item(id, at)
+      return { ...rest, signature }
+    }
+    const read = (at: number, items: unknown[], error: string | null = null) => {
+      const data = [{ at, label: null, exit: { name: 'Auto', ip: null }, runs: [{ node: null, services: ['steam', 'claude'], items, error }] }]
+      localStorage.setItem('billow:tool-results:service-checks', JSON.stringify({ version: 1, data }))
+      const record = findServiceCheck([])!
+      return { at: record.at, exits: record.runs[0]!.items.map((row) => row.exit?.name ?? null) }
+    }
+    const t = 10 * hour
+    expect(read(t + 5, [old('steam', t, 'a'), old('claude', t + 1, 'a')])).toEqual({ at: t + 1, exits: ['Auto', 'Auto'] })
+    // One service was checked again later on another exit: the first exit is lost, not replaced.
+    expect(read(t + 5, [old('steam', t - hour, 'a'), old('claude', t, 'b')])).toEqual({ at: t, exits: [null, 'Auto'] })
+    expect(read(t + 5, [old('steam', t, 'a'), old('claude', t, 'a')], 'boom').exits).toEqual([null, null])
+    expect(read(t + hour, [old('steam', t, 'a'), old('claude', t, 'a')])).toEqual({ at: t, exits: [null, null] })
+  })
+
   it('drops damaged rows and entries', () => {
     const write = (name: string, data: unknown) => localStorage.setItem(`billow:tool-results:${name}`, JSON.stringify({ version: 1, data }))
-    write('service-checks', [null, { at: 1 }, { ...record(4, [null]), runs: [{ node: null, services: ['steam', 3], items: [item('steam'), { id: 'x' }, 'y'] }] }])
+    write('service-checks', [null, { at: 1 }, { ...record(4, [null]), runs: [{ node: null, services: ['steam', 3], items: [item('steam', 4), { id: 'x' }, 'y'] }] }])
     expect(serviceChecks.read()).toEqual([{ ...record(4, [null]) }])
     write('leak-check', { at: 0, checks: [] })
     expect(lastLeakCheck.read()).toBeNull()

@@ -631,6 +631,37 @@ describe('DnsQueryDialog', () => {
     expect(find('[data-testid="dns-compare-result"]')!.textContent).toContain('两边返回相同的记录')
   })
 
+  it.each([
+    ['failed', 'failed', '查询失败', '两边都查询失败', 'danger'],
+    ['failed', 'empty', '无法对照', '直连侧查询失败', 'warn'],
+    ['empty', 'failed', '无法对照', '代理侧查询失败', 'warn'],
+    ['failed', 'answers', '存在差异', '直连侧查询失败，只有代理侧返回了记录', 'warn'],
+    ['missing', 'missing', '结果一致', '两边都返回域名不存在', ''],
+    ['empty', 'empty', '结果一致', '两边都没有返回记录', 'ok'],
+  ] as const)('concludes a comparison of %s and %s without calling a failure a match', async (left, right, label, reason, tone) => {
+    const sides = {
+      answers: { status: 0, answers: [{ type: 'A', value: '192.0.2.1', ttl: 60 }], error: null },
+      empty: { status: 0, answers: [], error: '没有找到 A 记录' },
+      missing: { status: 3, answers: [], error: '没有找到记录（NXDOMAIN）' },
+      failed: { status: null, answers: [], error: 'timed out' },
+    }
+    const side = (kind: keyof typeof sides) => ({ name: 'example.com', qtype: 'A', elapsed_ms: 3, ...sides[kind] })
+    // The backend only compares records and whether there is an error text.
+    const differs = (left as string === 'answers') !== (right as string === 'answers')
+    const compare = vi.fn(async (name: string, qtype: DnsQueryType) => (
+      { name, qtype, direct: side(left), proxy: side(right), direct_server: '223.5.5.5:53', differs, fake_ip_detected: false }))
+    mount(DnsQueryDialog, { attachTo: body(), props: { running: true, query: answering(), compare } })
+    await flushPromises()
+    find('[data-testid="dns-query-mode"] [data-value="compare"]')!.click()
+    await typeName('example.com')
+    await submit()
+    const conclusion = find('.dns-conclusion')!
+    const tag = conclusion.querySelector('.tag')!
+    expect(tag.textContent).toBe(label)
+    expect(conclusion.textContent).toContain(reason)
+    expect(['ok', 'warn', 'danger'].filter((name) => tag.classList.contains(name))).toEqual(tone ? [tone] : [])
+  })
+
   it('asks for A and AAAA together and keeps one when the other fails', async () => {
     const query = vi.fn(async (name: string, qtype: DnsQueryType) => {
       if (qtype === 'AAAA') throw new Error('timed out')

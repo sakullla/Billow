@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { tr } from '../../lib/i18n'
 import { probeElapsedLabel, probeReasonLabel, probeStatusLabel } from '../../lib/i18n/diagnostics'
 import Icon from '../Icon.vue'
-import { serviceGroups, serviceName, type ServiceRun } from './services'
+import { resultOrigin, serviceGroups, serviceName, type ServiceRun } from './services'
 
 /** Every service of one exit or node, with its own recheck button. */
 const props = defineProps<{
@@ -12,8 +12,20 @@ const props = defineProps<{
   locked: boolean
   /** Ids measured on an earlier exit. */
   stale: readonly string[]
+  /** The results come from separate checks, so each names its time and exit. */
+  mixed: boolean
 }>()
 const emit = defineEmits<{ retest: [id: string] }>()
+
+function noteOf(id: string): string {
+  const item = props.run.items[id]
+  if (!item) return ''
+  return [
+    probeReasonLabel(item.reason),
+    props.stale.includes(id) ? tr('旧结果') : '',
+    props.mixed ? resultOrigin(item, props.run.node) : '',
+  ].filter(Boolean).join(' · ')
+}
 
 const groups = computed(() => serviceGroups(props.run).map((group) => {
   const services = group.ids.map((id) => ({
@@ -21,6 +33,7 @@ const groups = computed(() => serviceGroups(props.run).map((group) => {
     name: props.run.items[id]?.name ?? serviceName(id),
     pending: props.run.pending.includes(id),
     result: props.run.items[id] ?? null,
+    note: noteOf(id),
   }))
   return { ...group, services }
 }))
@@ -68,9 +81,7 @@ const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : ''
               ><Icon name="refresh" :size="13" /></button>
             </div>
           </div>
-          <span v-if="!svc.pending && (svc.result?.reason || stale.includes(svc.id))" class="diag-service-reason">
-            {{ [probeReasonLabel(svc.result?.reason), stale.includes(svc.id) ? tr('旧结果') : ''].filter(Boolean).join(' · ') }}
-          </span>
+          <span v-if="!svc.pending && svc.note" class="diag-service-reason">{{ svc.note }}</span>
         </li>
       </ul>
     </div>

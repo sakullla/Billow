@@ -214,12 +214,17 @@ export interface CheckExit {
 
 /**
  * One service verdict. Single services can be checked again, so each carries its
- * own time and `signature`: the exit (or, for a node, the profile) it was measured on.
+ * own time, exit and `signature`: the exit (or, for a node, the profile) it was measured on.
  */
 export interface CheckedService extends ServiceProbeResult {
   at: number
   signature: string
+  /** `null` for a node, and when an older version did not record it. */
+  exit: CheckExit | null
 }
+
+/** A cancelled check only marks an empty slot: it measured nothing. */
+export const isMeasured = (item: ServiceProbeResult) => item.reason !== 'cancelled'
 
 export interface ServiceCheckRun {
   /** `null`: the current exit. */
@@ -231,6 +236,7 @@ export interface ServiceCheckRun {
 }
 
 export interface ServiceCheckRecord {
+  /** Time and exit of the newest result. Without any result: when the check was tried. */
   at: number
   /** Group or node name shown as the target; `null` for the current exit. */
   label: string | null
@@ -258,7 +264,7 @@ function parseRun(raw: unknown): ServiceCheckRun[] {
   const items = (Array.isArray(raw.items) ? raw.items : []).flatMap((item: unknown) => {
     const result = normalizeServiceProbeResult(item)
     if (!result || !isRecord(item) || !count(item.at)) return []
-    return [{ ...result, at: count(item.at), signature: text(item.signature) ?? '' }]
+    return [{ ...result, at: count(item.at), signature: text(item.signature) ?? '', exit: parseExit(item.exit) }]
   })
   const services = (Array.isArray(raw.services) ? raw.services : []).filter((id): id is string => typeof id === 'string')
   return [{ node: text(raw.node), services, items, error: text(raw.error) }]
@@ -269,7 +275,29 @@ export function checkTargetKey(nodes: readonly (string | null)[]): string {
   return JSON.stringify(nodes.filter((node) => node !== null).sort())
 }
 
-const recordKey = (record: ServiceCheckRecord) => checkTargetKey(record.runs.map((run) => run.node))
+const recordKey = (record: Pick<ServiceCheckRecord, 'runs'>) => checkTargetKey(record.runs.map((run) => run.node))
+
+/**
+ * Entries of the first format kept one exit per record, that of the last request.
+ * It belongs to the results of that request only, and to none when it failed.
+ */
+const LEGACY_REQUEST_MS = 60_000
+function adoptLegacyExit(raw: Record<string, unknown>, runs: ServiceCheckRun[]) {
+  const hasExit = (item: unknown) => isRecord(item) && 'exit' in item
+  const rawRuns = (Array.isArray(raw.runs) ? raw.runs : []).filter(isRecord)
+  if (rawRuns.some((run) => Array.isArray(run.items) && run.items.some(hasExit))) return
+  const exit = parseExit(raw.exit)
+  const last = newestResult(runs)
+  if (!exit || !last || runs.some((run) => run.error) || count(raw.at) - last.at > LEGACY_REQUEST_MS) return
+  for (const item of runs.flatMap((run) => (run.node === null ? run.items : []))) {
+    if (item.signature === last.signature && last.at - item.at <= LEGACY_REQUEST_MS) item.exit = exit
+  }
+}
+
+function newestResult(runs: readonly ServiceCheckRun[]): CheckedService | null {
+  const measured = runs.flatMap((run) => run.items).filter(isMeasured)
+  return measured.reduce<CheckedService | null>((last, item) => (last && last.at >= item.at ? last : item), null)
+}
 
 /** The latest service check of the last few targets, newest first. */
 export const serviceChecks = createToolSlot<ServiceCheckRecord[]>('service-checks', 1, (raw) =>
@@ -277,12 +305,16 @@ export const serviceChecks = createToolSlot<ServiceCheckRecord[]>('service-check
     if (!isRecord(item)) return []
     const runs = (Array.isArray(item.runs) ? item.runs : []).flatMap(parseRun)
     const at = count(item.at)
-    return at && runs.length ? [{ at, label: text(item.label), exit: parseExit(item.exit), runs }] : []
+    if (!at || !runs.length) return []
+    adoptLegacyExit(item, runs)
+    const last = newestResult(runs)
+    return [{ at: last?.at ?? at, label: text(item.label), exit: last?.exit ?? null, runs }]
   }).slice(0, SERVICE_RECORD_LIMIT))
 
-export function saveServiceCheck(record: ServiceCheckRecord): void {
+/** `at` only counts while there is no result; see `ServiceCheckRecord`. */
+export function saveServiceCheck(record: Omit<ServiceCheckRecord, 'exit'>): void {
   const key = recordKey(record)
-  serviceChecks.write([record, ...serviceChecks.read().filter((item) => recordKey(item) !== key)])
+  serviceChecks.write([{ ...record, exit: null }, ...serviceChecks.read().filter((item) => recordKey(item) !== key)])
 }
 
 /** The last check of exactly these nodes; an empty list is the current exit. */

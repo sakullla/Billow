@@ -13,13 +13,14 @@ import {
   ALL_SERVICE_IDS,
   failedServices,
   fromStored,
+  measuredText,
   mergeResult,
+  provenance,
   runStats,
   toStored,
   verdictText,
   type ServiceRun,
 } from './network-check/services'
-import { formatClock, formatRelative } from '../lib/format'
 import { tr } from '../lib/i18n'
 import {
   leakCheckLabel,
@@ -31,7 +32,7 @@ import {
 } from '../lib/i18n/diagnostics'
 import type { PlatformContext } from '../lib/settings/catalog'
 import { useStore, type NetworkCheckTab } from '../lib/store'
-import { checkedServices, findServiceCheck, lastLeakCheck, saveServiceCheck, type CheckExit } from '../lib/toolResults'
+import { checkedServices, findServiceCheck, isMeasured, lastLeakCheck, saveServiceCheck, type CheckExit } from '../lib/toolResults'
 import { PROBE_SERVICES, type ExitIpInfo, type LeakCheck, type LeakCheckId } from '../lib/types'
 
 /**
@@ -88,8 +89,8 @@ function toggleService(id: string) {
 // ── Service checks ──
 
 const serviceRuns = ref<ServiceRun[]>([])
-const serviceAt = ref(0)
-const serviceExit = ref<CheckExit | null>(null)
+/** Label of the target `serviceRuns` belongs to. The request may already name the next one while a run settles. */
+let serviceLabel: string | null = null
 const serviceRunning = ref(false)
 let serviceStop = false
 let fullCheckStop = false
@@ -111,19 +112,20 @@ function currentExit(): CheckExit {
   return { name: activeExitLabel.value, ip: store.exitIpStale.value ? null : store.exitIp.value?.ip ?? null }
 }
 
+/** A node is its own exit. */
+const exitOf = (node: string | null) => (node === null ? currentExit() : null)
+
 function restoreServices() {
   const saved = findServiceCheck(nodes.value)
   serviceRuns.value = saved ? saved.runs.map(fromStored) : []
-  serviceAt.value = saved?.at ?? 0
-  serviceExit.value = saved?.exit ?? null
+  serviceLabel = request.value?.label ?? null
 }
 
 function saveServices() {
   const runs = serviceRuns.value
-  const measured = runs.some((run) => run.error || Object.values(run.items).some((item) => item.reason !== 'cancelled'))
+  const measured = runs.some((run) => run.error || Object.values(run.items).some(isMeasured))
   if (!measured) return
-  serviceAt.value = Date.now()
-  saveServiceCheck({ at: serviceAt.value, label: request.value?.label ?? null, exit: serviceExit.value, runs: runs.map(toStored) })
+  saveServiceCheck({ at: Date.now(), label: serviceLabel, runs: runs.map(toStored) })
 }
 
 /** Whatever did not get an answer reads as cancelled, unless an earlier result is still there. */
@@ -132,7 +134,7 @@ function settlePending(reason: string) {
     for (const id of run.pending) {
       const name = PROBE_SERVICES.find((service) => service.id === id)?.name ?? id
       if (run.error) continue
-      mergeResult(run, { id, name, status: 'failed', region: null, reason, elapsed_ms: 0 }, Date.now(), signatureOf(run.node))
+      mergeResult(run, { id, name, status: 'failed', region: null, reason, elapsed_ms: 0 }, Date.now(), signatureOf(run.node), exitOf(run.node))
     }
     run.pending = []
   }
@@ -146,7 +148,7 @@ interface Batch {
 /** One backend call. Results arrive one by one and are merged, so other rows stay as they are. */
 async function runBatch(batch: Batch) {
   const byNode = new Map(serviceRuns.value.map((run) => [run.node, run]))
-  const signatures = new Map(batch.nodes.map((node) => [node, signatureOf(node)]))
+  const origins = new Map(batch.nodes.map((node) => [node, { signature: signatureOf(node), exit: exitOf(node) }]))
   // An empty list would mean every service, so it never gets this far.
   const services = batch.services.length === ALL_SERVICE_IDS.length ? null : batch.services
   const runId = store.nextProbeRunId()
@@ -154,7 +156,8 @@ async function runBatch(batch: Batch) {
     const run = byNode.get(node)
     if (!run || disposed) return
     run.error = null
-    mergeResult(run, result, Date.now(), signatures.get(node) ?? '')
+    const origin = origins.get(node)
+    mergeResult(run, result, Date.now(), origin?.signature ?? '', origin?.exit ?? null)
   }
   const fail = (node: string | null, message: string) => {
     const run = byNode.get(node)
@@ -201,7 +204,6 @@ async function runBatches(batches: Batch[]) {
         if (batch.nodes.includes(run.node)) run.pending = [...batch.services]
       }
     }
-    serviceExit.value = currentExit()
     for (const batch of wanted) {
       if (serviceStop || disposed) break
       await runBatch(batch)
@@ -474,13 +476,6 @@ async function refreshExitIp() {
   if (!disposed && fresh) leakExitIp.value = null
 }
 
-/** `12:30:05 · Group · Node`; older results say how long ago instead. */
-function measured(at: number, exit: CheckExit | null): string {
-  if (!at) return ''
-  const time = Date.now() - at < 12 * 3_600_000 ? formatClock(at) : formatRelative(at)
-  return [time, exit?.name, exit?.ip].filter(Boolean).join(' · ')
-}
-
 /** Only while something runs; the finished result has its own line. */
 const progress = computed(() => {
   if (!running.value) return null
@@ -521,13 +516,15 @@ function buildRedactedReport(): string {
   }
 
   if (serviceRuns.value.length) {
-    lines.push('', `[Service Availability]${serviceAt.value ? ` ${new Date(serviceAt.value).toISOString()}` : ''}`)
+    lines.push('', '[Service Availability]')
     for (const run of serviceRuns.value) {
       lines.push(run.node ? `Node: ${redactDiagnosticText(run.node)}` : 'Current exit')
       if (run.error) lines.push(`  Error: ${redactDiagnosticText(tr(run.error))}`)
       for (const id of run.services) {
         const item = run.items[id]
-        if (item) lines.push(`  - ${item.name}: ${redactDiagnosticText(verdictText(item))}`)
+        if (!item) continue
+        const origin = isMeasured(item) ? [new Date(item.at).toISOString(), item.exit?.name, item.exit?.ip].filter(Boolean).join(' · ') : ''
+        lines.push(`  - ${item.name}: ${redactDiagnosticText([verdictText(item), origin].filter(Boolean).join(' — '))}`)
       }
     }
   }
@@ -551,7 +548,7 @@ function buildRedactedReport(): string {
 
 async function copyRedactedReport() {
   if (!hasReportData.value) return
-  await store.copyText(buildRedactedReport(), tr('已复制脱敏诊断报告'))
+  await store.copyText(buildRedactedReport(), tr('已复制检测报告，内含出口 IP 和节点名'))
 }
 
 const tabs = computed(() => [
@@ -569,6 +566,7 @@ const shownRuns = computed(() => (level.value ? serviceRuns.value.filter((run) =
 /** A single target shows its services directly; several show the matrix first. */
 const gridRun = computed(() => (level.value || nodes.value.length < 2 ? shownRuns.value[0] ?? null : null))
 const summary = computed(() => total(shownRuns.value))
+const origin = computed(() => provenance(shownRuns.value))
 const failedCount = computed(() => shownRuns.value.reduce((sum, run) => sum + failedServices(run).length, 0))
 const shownError = computed(() => {
   const errors = shownRuns.value.flatMap((run) => (run.error ? [run.error] : []))
@@ -755,8 +753,8 @@ onBeforeUnmount(() => {
             <div class="min0 grow">
               <strong v-if="!shownError || summary.done">{{ tr('{0}/{1} 可用', { 0: summary.available, 1: summary.total }) }}</strong>
               <strong v-else>{{ tr('检测失败') }}</strong>
-              <p class="netcheck-meta small" data-testid="network-check-meta">
-                {{ measured(serviceAt, nodes.length ? null : serviceExit) }}<span v-if="servicesStale" class="netcheck-stale" data-testid="network-check-stale"> · {{ nodes.length ? tr('配置已变化，结果可能已过期') : tr('出口已变化，结果可能已过期') }}</span>
+              <p v-if="origin.text" class="netcheck-meta small" data-testid="network-check-meta">
+                {{ origin.text }}<span v-if="servicesStale" class="netcheck-stale" data-testid="network-check-stale"> · {{ nodes.length ? tr('配置已变化，结果可能已过期') : tr('出口已变化，结果可能已过期') }}</span>
               </p>
             </div>
             <button
@@ -810,6 +808,7 @@ onBeforeUnmount(() => {
             :run="gridRun"
             :locked="!connected || running"
             :stale="staleServices(gridRun)"
+            :mixed="origin.mixed"
             :data-node="gridRun.node ?? undefined"
             data-testid="network-check-grid"
             @retest="retest(gridRun, $event)"
@@ -826,7 +825,7 @@ onBeforeUnmount(() => {
             :verdict="leakVerdict"
             :checks="leakChecksMap"
             :active="activeLeakPhase"
-            :meta="leakRunning ? '' : measured(leakAt, leakExit)"
+            :meta="leakRunning ? '' : measuredText(leakAt, leakExit)"
             :stale="leakStale"
             :fixes="fixes"
             @fix="openFix"

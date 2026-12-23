@@ -367,6 +367,8 @@ function copy() {
 .fail .state {
   color: var(--poor-ink);
 }
+.warn .mark,
+.warn .state,
 .unknown .mark,
 .unknown .state {
   color: var(--fair-ink);

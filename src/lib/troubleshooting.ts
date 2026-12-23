@@ -1,3 +1,4 @@
+import { ruleKindLabel, rulePayloadLabel } from './clashKeywords'
 import { tr } from './i18n'
 import type { ConnectionReturnState } from './store'
 import type { ClosedConnectionRow, ConnectionRow, DnsQueryResult, NodeGroup, RuleMatchResult, ServiceProbeResult, Snapshot } from './types'
@@ -109,13 +110,17 @@ export function connectionsOf(domain: string, open: readonly ConnectionRow[], cl
   return { open: open.filter(match).sort(latest), closed: closed.filter(match) }
 }
 
+/** `DOMAIN-SUFFIX,example.com`, spelled as in the config like on the Rules and Connections pages. */
+const ruleText = (kind: string, payload: string) =>
+  [ruleKindLabel(kind, payload), rulePayloadLabel(kind, payload)].filter(Boolean).join(',')
+
 /** A real connection is the best evidence; the rule list is only an estimate. */
 export function routeFacts(snap: Snapshot, row: ConnectionRow | undefined, match: RuleMatchResult | null): RouteFacts {
   if (row) {
     const via = row.chains.length ? [...row.chains].reverse() : [row.outbound]
     return {
       source: 'connection',
-      rule: [row.rule, row.rule_payload].filter(Boolean).join(','),
+      rule: ruleText(row.rule, row.rule_payload),
       via,
       uncertain: 0,
       verdict: verdictOf(via.at(-1)!),
@@ -131,7 +136,7 @@ export function routeFacts(snap: Snapshot, row: ConnectionRow | undefined, match
   const via = resolveOutbound(snap.node_catalog, match.matched.proxy)
   return {
     source: 'rules',
-    rule: [match.matched.kind, match.matched.payload].filter(Boolean).join(','),
+    rule: ruleText(match.matched.kind, match.matched.payload),
     via,
     uncertain,
     verdict: verdictOf(via.at(-1)!),
@@ -141,7 +146,8 @@ export function routeFacts(snap: Snapshot, row: ConnectionRow | undefined, match
 // ── Assessment ──
 
 export type CheckId = 'kernel' | 'takeover' | 'dns' | 'route' | 'records' | 'exit' | 'services'
-export type CheckStatus = 'fail' | 'unknown' | 'running' | 'todo' | 'ok'
+/** `warn`: it works, but only in part. */
+export type CheckStatus = 'fail' | 'warn' | 'unknown' | 'running' | 'todo' | 'ok'
 export type FixId =
   | 'logs' | 'tun' | 'apps' | 'mode' | 'nodes' | 'dns' | 'dns-query' | 'connections' | 'rules' | 'services'
 
@@ -159,8 +165,7 @@ export interface CheckItem extends Wording {
 }
 
 export interface Conclusion extends Wording {
-  /** `warn`: the connection works, but not everything behind it does. */
-  status: CheckStatus | 'warn'
+  status: CheckStatus
 }
 
 export interface AssessInput {
@@ -234,9 +239,10 @@ function judgeRoute({ findings }: AssessInput): Judged {
   const secret = { 1: facts.rule, 2: facts.via.join(' → ') }
   if (facts.source === 'none') return { status: 'unknown', ...fixed(tr('没有确定命中的规则')), fix: 'rules' }
   if (facts.source === 'mode') {
-    return facts.verdict === 'direct'
-      ? { status: 'fail', ...fixed(tr('直连模式不分流')), fix: 'mode' }
-      : { status: 'ok', ...say('全局模式，出口 {2}', {}, { 2: secret[2] }) }
+    // Global mode starts at its own group, which may itself be set to DIRECT or REJECT.
+    if (facts.via.length === 1 && facts.verdict === 'direct') return { status: 'fail', ...fixed(tr('直连模式不分流')), fix: 'mode' }
+    const wording = say('全局模式，出口 {2}', {}, { 2: secret[2] })
+    return facts.verdict === 'reject' ? { status: 'fail', ...wording, fix: 'nodes' } : { status: 'ok', ...wording }
   }
   const wording = facts.source === 'connection'
     ? say('最近一次连接命中 {1}，出口 {2}', {}, secret)
@@ -280,7 +286,7 @@ function judgeServices({ findings }: AssessInput): Judged {
   switch (findings.services) {
     case 'ok': return { status: 'ok', ...fixed(tr('{0} 项服务均可用', { 0: total })) }
     case 'partial': return {
-      status: 'fail',
+      status: 'warn',
       ...fixed(tr('{0}/{1} 项受限或不可用：{2}', { 0: issues.length, 1: total, 2: issues.join(tr('、')) })),
       fix: 'services',
     }
@@ -291,7 +297,11 @@ function judgeServices({ findings }: AssessInput): Judged {
   }
 }
 
-/** The single most likely cause. Causes come before their consequences: kernel, takeover, exit, DNS, then the domain. */
+/**
+ * The single most likely cause. Causes come before their consequences: kernel, takeover, exit, DNS, then the domain.
+ * After a definite failure comes missing evidence, then limited services, and only then good news, so the
+ * sentence never sounds better than the worst probe. `records` is left out: seeing no connection is no fault.
+ */
 function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclusion {
   const { snap, findings, domain, running, stale, server } = input
   const result = (status: Conclusion['status'], wording: Wording): Conclusion => ({ status, ...wording })
@@ -308,7 +318,11 @@ function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclu
       ? tr('出口正常但 DNS 查询失败，最可能是 DNS 设置有问题')
       : tr('DNS 查询失败，最可能是 DNS 设置或当前节点有问题')))
   }
-  if (findings.services === 'failed') return result('fail', fixed(tr('出口能连上，但受测服务都没有响应，建议更换节点')))
+  if (findings.services === 'failed') {
+    return result('fail', fixed(findings.exit === 'ok'
+      ? tr('出口能连上，但受测服务都没有响应，建议更换节点')
+      : tr('受测服务都没有响应，建议更换节点后重新检查')))
+  }
   if (domain && findings.routeFacts?.verdict === 'reject') return result('fail', say('{1} 被规则拒绝，所以无法访问', {}, { 1: domain }))
   if (findings.dns === 'missing') return result('fail', say('{1} 不存在，最可能是域名写错或已失效', {}, { 1: domain || 'example.com' }))
   if (findings.dns === 'empty') return result('fail', say('{1} 没有可用的地址记录', {}, { 1: domain || 'example.com' }))
@@ -316,25 +330,39 @@ function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclu
   if (probes.every((item) => item === undefined)) {
     return result('todo', fixed(server || snap.connected ? tr('内核与接管正常，可继续检查 DNS、出口和服务') : tr('还没有连接，连接后可继续检查')))
   }
+  const limited = findings.services === 'partial'
+  const unsure = items.dns.status === 'unknown' || items.exit.status === 'unknown' || items.services.status === 'unknown'
+  const routeUnsure = Boolean(domain) && items.route.status === 'unknown'
   if (probes.some((item) => item === undefined || item === 'cancelled')) {
+    if (unsure || routeUnsure) return result('unknown', fixed(tr('检查未完成，已完成的部分也有无法判断的项目')))
+    if (limited) return result('unknown', fixed(tr('检查未完成，已发现部分服务受限')))
     return result('unknown', fixed(tr('检查未完成，已完成的部分没有发现异常')))
   }
-  if (domain && findings.routeFacts?.verdict === 'direct') {
-    return result('ok', say('代理正常。{1} 走直连，打不开时可改为走代理', {}, { 1: domain }))
+  if (unsure) {
+    return result('unknown', fixed(limited
+      ? tr('证据不足，无法判断，另有部分服务受限。请重新检查')
+      : tr('证据不足，无法判断，请重新检查')))
   }
-  if (domain && findings.routeFacts?.verdict !== 'proxy') {
-    return result('unknown', say('代理正常，但无法确定 {1} 走哪个出口。打开它后再检查一次', {}, { 1: domain }))
+  if (routeUnsure) {
+    return result('unknown', limited
+      ? say('部分服务受限，且无法确定 {1} 走哪个出口。打开它后再检查一次', {}, { 1: domain })
+      : say('代理正常，但无法确定 {1} 走哪个出口。打开它后再检查一次', {}, { 1: domain }))
   }
+  const direct = Boolean(domain) && findings.routeFacts?.verdict === 'direct'
+  if (limited) {
+    if (direct) return result('warn', say('部分服务受限。{1} 走直连，不受当前节点影响，打不开时可改为走代理', {}, { 1: domain }))
+    if (domain) return result('warn', say('连接正常，但部分服务受限。{1} 打不开时，可能也是站点限制了当前节点', {}, { 1: domain }))
+    return result('warn', fixed(tr('连接正常，部分服务受限，多与节点所在地区有关')))
+  }
+  if (direct) return result('ok', say('代理正常。{1} 走直连，打不开时可改为走代理', {}, { 1: domain }))
   if (domain) return result('ok', say('代理与解析都正常。{1} 仍打不开时，可能是站点限制了当前节点', {}, { 1: domain }))
-  if (findings.services === 'partial') return result('warn', fixed(tr('连接正常，部分服务受限，多与节点所在地区有关')))
-  if (probes.includes('unknown')) return result('unknown', fixed(tr('证据不足，无法判断，请重新检查')))
   if (!input.isIos && snap.platform !== 'android' && !server && snap.system_proxy && !snap.tun) {
     return result('ok', fixed(tr('未发现问题。个别应用仍无法访问时，可能是它不遵循系统代理')))
   }
   return result('ok', fixed(tr('未发现问题')))
 }
 
-const RANK: Record<CheckStatus, number> = { fail: 0, unknown: 1, running: 2, todo: 2, ok: 2 }
+const RANK: Record<CheckStatus, number> = { fail: 0, warn: 1, unknown: 2, running: 3, todo: 3, ok: 3 }
 
 /** Turn the live state and the findings into rows, problems first, and one sentence. Reads only its input. */
 export function assess(input: AssessInput): { items: CheckItem[]; conclusion: Conclusion } {
@@ -364,6 +392,7 @@ export function assess(input: AssessInput): { items: CheckItem[]; conclusion: Co
 export function checkStatusLabel(status: CheckStatus): string {
   if (status === 'ok') return tr('通过')
   if (status === 'fail') return tr('异常')
+  if (status === 'warn') return tr('部分受限')
   if (status === 'unknown') return tr('无法判断')
   return status === 'running' ? tr('检测中…') : tr('未检查')
 }

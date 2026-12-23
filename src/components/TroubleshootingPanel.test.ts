@@ -137,7 +137,7 @@ describe('guided connection checks', () => {
     expect(body().get('[data-testid="trouble-conclusion"]').text()).toContain('DNS 设置')
     // Problems come first and each row has at most one action.
     const rows = body().findAll('[data-check]')
-    expect(rows.slice(0, 2).map((row) => row.attributes('data-status'))).toEqual(['fail', 'fail'])
+    expect(rows.slice(0, 2).map((row) => row.attributes('data-status'))).toEqual(['fail', 'warn'])
     expect(rows.every((row) => row.findAll('button').length <= 1)).toBe(true)
 
     await click('trouble-copy')
@@ -177,7 +177,7 @@ describe('guided connection checks', () => {
     await body().get('[data-testid="trouble-domain"]').setValue('https://private.test/path')
     await click('trouble-start')
     expect(read).toHaveBeenCalledWith(true)
-    expect(check('route').text()).toContain('DomainSuffix,private.test')
+    expect(check('route').text()).toContain('DOMAIN-SUFFIX,private.test')
     expect(check('route').text()).toContain('Proxy → Tokyo')
     expect(check('records').text()).toContain('1 个活动连接')
     await click('trouble-copy')

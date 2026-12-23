@@ -59,8 +59,8 @@ function cell(run: ServiceRun, id: string) {
             <th scope="row" class="node">
               <button type="button" :data-page-link="run.node" data-testid="matrix-open" @click="emit('open', run.node!)">
                 <span class="name">{{ run.node }}</span>
-                <span v-if="run.error && !stats.done" class="count poor">{{ tr('检测失败') }}</span>
-                <span v-else class="count">{{ tr('{0}/{1} 可用', { 0: stats.available, 1: stats.total }) }}</span>
+                <span v-if="run.error" class="count poor">{{ tr('检测失败') }}</span>
+                <span v-if="!run.error || stats.done" class="count">{{ tr('{0}/{1} 可用', { 0: stats.available, 1: stats.total }) }}</span>
               </button>
             </th>
             <td

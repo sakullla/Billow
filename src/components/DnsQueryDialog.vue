@@ -258,9 +258,33 @@ function hitsFakeIp(entry: Entry): boolean {
   return Boolean(entry.single?.answers.some((answer) => answer.type === 'A' && /^198\.1[89]\./.test(answer.value)))
 }
 
+type Side = 'answers' | 'empty' | 'missing' | 'failed'
+
+/** Whether a side answered at all: an empty answer and NXDOMAIN (3) are answers, a refusal or a timeout is not. */
+function sideOf(result: DnsQueryResult): Side {
+  if (result.answers.length) return 'answers'
+  if (result.status === 3) return 'missing'
+  return noRecords(result) ? 'empty' : 'failed'
+}
+
+/** Two sides without records count as equal in the backend, also when one or both never answered. */
+function compareVerdict(result: DnsCompareResult): { tone: string; label: string; testid: string } {
+  const sides = [sideOf(result.direct), sideOf(result.proxy)]
+  if (sides.every((side) => side === 'failed')) return { tone: 'danger', label: tr('查询失败'), testid: 'dns-compare-failed' }
+  if (result.differs) return { tone: 'warn', label: tr('存在差异'), testid: 'dns-compare-differs' }
+  if (sides.includes('failed')) return { tone: 'warn', label: tr('无法对照'), testid: 'dns-compare-failed' }
+  if (sides[0] !== sides[1]) return { tone: 'warn', label: tr('存在差异'), testid: 'dns-compare-differs' }
+  return { tone: sides[0] === 'missing' ? '' : 'ok', label: tr('结果一致'), testid: 'dns-compare-consistent' }
+}
+
 function compareReason(result: DnsCompareResult): string {
-  const direct = result.direct.answers.length > 0
-  const proxy = result.proxy.answers.length > 0
+  const sides = [sideOf(result.direct), sideOf(result.proxy)]
+  const direct = sides[0] === 'answers'
+  const proxy = sides[1] === 'answers'
+  if (sides.every((side) => side === 'failed')) return tr('两边都查询失败')
+  if (sides.every((side) => side === 'missing')) return tr('两边都返回域名不存在')
+  if (sides[0] === 'failed') return proxy ? tr('直连侧查询失败，只有代理侧返回了记录') : tr('直连侧查询失败')
+  if (sides[1] === 'failed') return direct ? tr('代理侧查询失败，只有直连侧返回了记录') : tr('代理侧查询失败')
   if (!direct && !proxy) return tr('两边都没有返回记录')
   if (!direct) return tr('只有代理侧返回了记录')
   if (!proxy) return tr('只有直连侧返回了记录')
@@ -289,7 +313,7 @@ function formatEntry(entry: Entry): string {
   if (entry.single) return formatResultText(entry.single, entry.qtype)
   const res = entry.compare!
   return [
-    `${res.name || queriedName.value} (${entry.qtype}) · ${res.differs ? tr('存在差异') : tr('结果一致')}${res.fake_ip_detected ? ` · ${tr('命中 FakeIP')}` : ''}`,
+    `${res.name || queriedName.value} (${entry.qtype}) · ${compareVerdict(res).label} · ${compareReason(res)}${res.fake_ip_detected ? ` · ${tr('命中 FakeIP')}` : ''}`,
     `[${tr('直连解析')} · ${res.direct_server}]`,
     formatResultText(res.direct, entry.qtype),
     `[${tr('代理 / 内核解析')}]`,
@@ -439,8 +463,7 @@ onBeforeUnmount(() => {
           <Icon name="alert" :size="13" /> {{ entry.qtype }} · {{ tr(entry.failure) }}
         </p>
         <div v-else-if="entry.compare" class="dns-conclusion">
-          <span v-if="entry.compare.differs" class="tag warn sm" data-testid="dns-compare-differs">{{ tr('存在差异') }}</span>
-          <span v-else class="tag ok sm" data-testid="dns-compare-consistent">{{ tr('结果一致') }}</span>
+          <span class="tag sm" :class="compareVerdict(entry.compare).tone" :data-testid="compareVerdict(entry.compare).testid">{{ compareVerdict(entry.compare).label }}</span>
           <span v-if="entry.compare.fake_ip_detected" class="tag accent sm" data-testid="dns-compare-fakeip">{{ tr('命中 FakeIP') }}</span>
           <span class="small">{{ entry.qtype }} · {{ compareReason(entry.compare) }}</span>
         </div>
