@@ -6,7 +6,7 @@ import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { getFocusable, useFocusTrap } from '../lib/ui/focus'
 import { getShortcut, pageShortcutCombo, shortcutKeyLabel } from '../lib/ui/shortcuts'
 import { PAGES } from '../lib/store'
-import type { NodeGroup, ProfileItem } from '../lib/types'
+import { DEFAULT_BANDWIDTH_MAX_BYTES, type NodeGroup, type ProfileItem } from '../lib/types'
 import Icon from './Icon.vue'
 
 export interface PalettePage {
@@ -260,9 +260,12 @@ const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'traffic-stats',
     get label() { return t('traffic.title') },
-    icon: 'activity',
+    icon: 'bar-chart',
     get hint() { return t('settings.traffic.title') },
   },
+  { id: 'traffic-day', get label() { return tr('流量统计：今天') }, icon: 'bar-chart' },
+  { id: 'traffic-week', get label() { return tr('流量统计：本周') }, icon: 'bar-chart' },
+  { id: 'traffic-month', get label() { return tr('流量统计：本月') }, icon: 'bar-chart' },
   // On-demand exit IP sheet regardless of auto_exit_ip (R7); offline it explains and offers to connect.
   {
     id: 'query-exit-ip',
@@ -276,9 +279,19 @@ const defaultActions = computed<PaletteAction[]>(() => [
   {
     id: 'bandwidth-test',
     get label() { return tr('打开带宽测速') },
-    icon: 'activity',
-    hint: props.connected ? tr('带宽测速') : tr('未连接'),
+    icon: 'url-test',
+    hint: tr('下载与上传速度'),
   },
+  {
+    id: 'bandwidth-start',
+    get label() { return tr('开始带宽测速') },
+    icon: 'url-test',
+    hint: tr('当前出口，最多消耗 {0}', { 0: `${DEFAULT_BANDWIDTH_MAX_BYTES / 1024 / 1024} MB` }),
+    disabled: !props.connected,
+    reason: !props.connected ? tr('连接后可测速') : undefined,
+  },
+  // Offline it still opens: kernel and takeover are judged without a connection.
+  { id: 'troubleshooting', get label() { return tr('一键排障') }, icon: 'activity', get hint() { return tr('检查接管、DNS、出口与服务') } },
   { id: 'toggle-theme', get label() { return tr('切换主题') }, icon: 'moon' },
   { id: 'cycle-palette', get label() { return tr('切换配色方案') }, icon: 'sparkles' },
   { id: 'open-logs', get label() { return tr('打开日志') }, icon: 'terminal' },

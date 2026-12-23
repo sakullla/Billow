@@ -130,6 +130,112 @@ describe('R42 language setting', () => {
     await settle(40)
   })
 
+  it('keeps the tool dialogs free of untranslated text in every state', async () => {
+    localStorage.clear()
+    const wrapper = await mountApp(createDemoBackend({ latin: true, systemLocale: 'en', traffic: 'history' }))
+    const store = (wrapper.vm as unknown as { store: any }).store
+    const click = async (id: string, ms = 200) => {
+      const target = document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+      expect(target, id).not.toBeNull()
+      target!.click()
+      await settle(ms)
+    }
+    const show = async (label: string, open: () => void, ms = 200) => {
+      open()
+      await vi.dynamicImportSettled()
+      await settle(ms)
+      expect(document.body.querySelector('.modal'), label).not.toBeNull()
+      expectEnglish(label)
+    }
+    const close = async () => {
+      document.body.querySelector<HTMLElement>('.modal-close, .modal-head .icon-btn')?.click()
+      await settle(400)
+      expect(document.body.querySelector('.modal')).toBeNull()
+    }
+    const tools: [string, () => void][] = [
+      ['speed test', () => store.openBandwidthTest()],
+      ['service check', () => store.openNetworkCheck('services')],
+      ['leak check', () => store.openNetworkCheck('leak')],
+      ['exit IP', () => store.openExitIpSheet()],
+      ['troubleshooting', () => store.openTroubleshooting()],
+      ['DNS query', () => store.openDnsQuery()],
+    ]
+    for (const [name, open] of tools) {
+      await show(`${name}, disconnected`, open)
+      await close()
+    }
+
+    void store.connect()
+    await settle(1500)
+    await store.setTrafficInsights(true)
+    for (const period of ['day', 'week', 'month']) {
+      await show(`traffic stats, ${period}`, () => store.openTrafficStats(period), 600)
+      await close()
+    }
+    await show('traffic stats, apps', () => store.openTrafficStats(), 600)
+    document.body.querySelector<HTMLElement>('[data-testid="traffic-grouping"] [data-value="app"]')!.click()
+    await settle(300)
+    expectEnglish('traffic stats by app')
+    document.body.querySelector<HTMLElement>('.traffic-stats tr[data-key] button')!.click()
+    await settle(500)
+    expectEnglish('traffic detail')
+    await close()
+
+    await show('speed test, running', () => store.openBandwidthTest({ start: true }), 100)
+    await settle(1500)
+    expectEnglish('speed test, finished')
+    await click('bandwidth-options-toggle')
+    await click('bandwidth-open-history')
+    expectEnglish('speed test history')
+    await close()
+
+    await show('service check, finished', () => store.openNetworkCheck('services'), 1200)
+    await close()
+    await show('leak check, finished', () => store.openNetworkCheck('leak'), 4000)
+    await close()
+    await show('node check while it is off', () => store.openNetworkCheck('services', { nodes: ['Japan 01'], label: 'Japan 01' }))
+    await close()
+    await show('exit IP, found', () => store.openExitIpSheet(), 800)
+    await close()
+    await show('troubleshooting, finished', () => store.openTroubleshooting({ start: true }), 2500)
+    await close()
+    await show('DNS query, answered', () => store.openDnsQuery('example.com'))
+    await click('dns-query-submit')
+    expectEnglish('DNS answer')
+    await close()
+
+    // The entries now carry their last result.
+    store.go('home')
+    await settle(200)
+    expect(document.body.querySelector('[data-testid="home-bandwidth-recent"]')!.textContent).toContain('Mbps')
+    expectEnglish('home with last results')
+  })
+
+  it.each(['fail', 'upload-fail'] as const)('keeps failing tools free of untranslated text (speed test: %s)', async (bandwidth) => {
+    localStorage.clear()
+    const wrapper = await mountApp(createDemoBackend({ latin: true, systemLocale: 'en', traffic: 'fail', bandwidth, diagnostics: 'fail' }))
+    const store = (wrapper.vm as unknown as { store: any }).store
+    void store.connect()
+    await settle(1500)
+    const failures: [string, () => void][] = [
+      ['speed test', () => store.openBandwidthTest({ start: true })],
+      ['service check', () => store.openNetworkCheck('services')],
+      ['leak check', () => store.openNetworkCheck('leak')],
+      ['exit IP', () => store.openExitIpSheet()],
+      ['troubleshooting', () => store.openTroubleshooting({ start: true })],
+      ['traffic stats', () => store.openTrafficStats()],
+    ]
+    for (const [name, open] of failures) {
+      open()
+      await vi.dynamicImportSettled()
+      await settle(4000)
+      expect(document.body.querySelector('.modal'), name).not.toBeNull()
+      expectEnglish(`${name}, failed`)
+      document.body.querySelector<HTMLElement>('.modal-close, .modal-head .icon-btn')?.click()
+      await settle(400)
+    }
+  })
+
   it('keeps the Windows service mode pane free of untranslated text', async () => {
     const wrapper = await mountApp(createDemoBackend({ latin: true, systemLocale: 'en', os: 'windows' }))
     const store = (wrapper.vm as unknown as { store: any }).store

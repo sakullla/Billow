@@ -22,6 +22,9 @@ export default {
   'FakeIP 是内核分配的虚拟地址，连接时再按域名解析真实地址，属正常现象。': 'A FakeIP is a virtual address from the kernel. The real one is resolved when connecting, so this is normal.',
   '常用域名': 'Common domains',
 
+  '直连侧返回域名不存在，代理侧没有返回记录': 'The direct side says the domain does not exist; the proxy side returned no records',
+  '代理侧返回域名不存在，直连侧没有返回记录': 'The proxy side says the domain does not exist; the direct side returned no records',
+
   // Shared
   '：': ': ',
   '、': ', ',
@@ -51,7 +54,6 @@ export default {
   '重测失败项（{0}）': 'Recheck failed ({0})',
   '重新检测 {0}': 'Recheck {0}',
   '旧结果': 'Earlier result',
-  '前往设置': 'Open settings',
   '检测的服务（{0}/{1}）': 'Services to check ({0}/{1})',
   '复制报告': 'Copy report',
   '已复制检测报告，内含出口 IP 和节点名': 'Check report copied. It includes the exit IP and node names',

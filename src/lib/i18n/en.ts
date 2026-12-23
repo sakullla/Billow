@@ -163,7 +163,7 @@ export const EN: Partial<Record<MessageKey, string>> = {
   'exitIp.retry': 'Retry',
   'exitIp.querying': 'Querying…',
   'exitIp.refresh': 'Refresh',
-  'exitIp.changed': 'May have changed',
+  'exitIp.changed': 'Outdated',
   'exitIp.offline': 'Connect to query the exit IP',
   'exitIp.region': 'Region: {region}',
   'exitIp.isp': 'ISP: {isp}',

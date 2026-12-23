@@ -977,20 +977,22 @@ function runMobileSheetAction(action: 'pick' | 'unfix' | 'test' | 'probe' | 'ban
   else if (action === 'open-auto') openAuto(node.name)
 }
 
-/** 检测服务可用性 (R1): only while per-node checks are allowed; needs a running kernel. */
-function probeMenuItem(divider = false): MenuItem {
+/** Said at the entry; the dialogs behind it explain it in full and lead to the setting. */
+const probeOffNote = computed(() => (kernelRunning.value && !nodeProbe.value ? tr('按节点检测未开启') : undefined))
+
+/** 检测服务可用性 (R1): needs a running kernel. */
+function probeMenuItem(): MenuItem {
   return {
     id: 'probe',
     label: tr('检测服务可用性'),
     icon: 'globe',
     disabled: !kernelRunning.value,
     reason: !kernelRunning.value ? tr('未连接') : undefined,
-    divider,
     testId: 'probe-service',
   }
 }
 
-/** Group headers only get a menu while per-node checks are on; otherwise the browser default stays. */
+/** Its only entry is the check, so with per-node checks off the browser default stays. */
 function openGroupContextMenu(event: MouseEvent, group: NodeGroup) {
   if (!nodeProbe.value || isTouchOrCompact() || !probeTargets(group).length) return
   event.preventDefault()
@@ -1075,14 +1077,16 @@ function openNodeContextMenu(event: MouseEvent, group: NodeGroup, node: NodeItem
     })
     items.push({
       id: 'bandwidth',
-      label: tr('单节点带宽测速'),
-      icon: 'activity',
+      label: tr('带宽测速'),
+      icon: 'url-test',
       disabled: !kernelRunning.value,
       reason: !kernelRunning.value ? tr('未连接') : undefined,
+      // Heads this entry and the check below it.
+      groupLabel: probeOffNote.value,
       testId: 'node-bandwidth-test',
     })
   }
-  if (nodeProbe.value && isFilterableProxyNode(node)) items.push(probeMenuItem(true))
+  if (isFilterableProxyNode(node)) items.push(probeMenuItem())
   ctxMenu.value = { x: event.clientX, y: event.clientY, items, group, node }
 }
 
@@ -1388,10 +1392,11 @@ const proxiesMoreItems = computed<MenuItem[]>(() => {
     })
   }
   // Phones have no right-click menus, so the group check sits here (R1).
-  const probeGroup = props.compact && nodeProbe.value ? currentManualGroup() : null
+  const probeGroup = props.compact ? currentManualGroup() : null
   if (probeGroup && probeTargets(probeGroup).length) {
     items.push({
       ...probeMenuItem(),
+      groupLabel: probeOffNote.value,
       label: tr('检测「{0}」服务可用性', { 0: probeGroup.name }),
     })
   }
@@ -2585,14 +2590,14 @@ onBeforeUnmount(() => {
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"
           type="button"
           class="mobile-node-action"
-          :disabled="!kernelRunning || !nodeProbe"
+          :disabled="!kernelRunning"
           data-testid="mobile-sheet-probe"
           @click="runMobileSheetAction('probe')"
         >
           <Icon name="globe" :size="16" />
-          <span class="grow">{{ tr('单节点解锁检测') }}</span>
+          <span class="grow">{{ tr('检测服务可用性') }}</span>
           <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
-          <span v-else-if="!nodeProbe" class="muted small">{{ tr('当前不可用') }}</span>
+          <span v-else-if="probeOffNote" class="muted small">{{ probeOffNote }}</span>
         </button>
         <button
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"
@@ -2602,9 +2607,10 @@ onBeforeUnmount(() => {
           data-testid="mobile-sheet-bandwidth"
           @click="runMobileSheetAction('bandwidth')"
         >
-          <Icon name="activity" :size="16" />
-          <span class="grow">{{ tr('单节点带宽测速') }}</span>
+          <Icon name="url-test" :size="16" />
+          <span class="grow">{{ tr('带宽测速') }}</span>
           <span v-if="!kernelRunning" class="muted small">{{ tr('未连接') }}</span>
+          <span v-else-if="probeOffNote" class="muted small">{{ probeOffNote }}</span>
         </button>
         <button
           v-if="isFilterableProxyNode(mobileSheetTarget.node)"

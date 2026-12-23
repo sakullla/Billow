@@ -14,6 +14,7 @@ import {
 } from '../lib/types'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import ConnectButton from './network-check/ConnectButton.vue'
 import Segmented from './Segmented.vue'
 import SelectField from './SelectField.vue'
 
@@ -285,6 +286,9 @@ function compareReason(result: DnsCompareResult): string {
   if (sides.every((side) => side === 'missing')) return tr('两边都返回域名不存在')
   if (sides[0] === 'failed') return proxy ? tr('直连侧查询失败，只有代理侧返回了记录') : tr('直连侧查询失败')
   if (sides[1] === 'failed') return direct ? tr('代理侧查询失败，只有直连侧返回了记录') : tr('代理侧查询失败')
+  if (!direct && !proxy && sides[0] !== sides[1]) {
+    return sides[0] === 'missing' ? tr('直连侧返回域名不存在，代理侧没有返回记录') : tr('代理侧返回域名不存在，直连侧没有返回记录')
+  }
   if (!direct && !proxy) return tr('两边都没有返回记录')
   if (!direct) return tr('只有代理侧返回了记录')
   if (!proxy) return tr('只有直连侧返回了记录')
@@ -408,7 +412,7 @@ onBeforeUnmount(() => {
             data-testid="dns-query-type"
             @update:model-value="setType"
           />
-          <button type="submit" class="btn primary sm dns-query-submit" :disabled="!available || pending" data-testid="dns-query-submit">
+          <button type="submit" class="btn sm dns-query-submit" :class="{ primary: !blockedReason }" :disabled="!available || pending" data-testid="dns-query-submit">
             <Icon name="search" :size="14" />{{ pending ? tr('查询中') : tr('查询') }}
           </button>
         </div>
@@ -425,9 +429,10 @@ onBeforeUnmount(() => {
           data-testid="dns-direct-server"
         />
       </div>
-      <p v-if="blockedReason" class="muted small" role="status" data-testid="dns-query-blocked">
-        <Icon name="info" :size="13" /> {{ blockedReason }}
-      </p>
+      <div v-if="blockedReason" class="dns-blocked">
+        <p class="muted small" role="status" data-testid="dns-query-blocked"><Icon name="info" :size="13" /> {{ blockedReason }}</p>
+        <ConnectButton v-if="store" class="sm" data-testid="dns-query-connect" @leave="emit('close')" />
+      </div>
       <p v-if="inputError" class="field-error small" role="alert" data-testid="dns-query-input-error">
         <Icon name="alert" :size="13" /> {{ inputError }}
       </p>
@@ -599,6 +604,21 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.dns-blocked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.dns-blocked p {
+  margin: 0;
+}
+
+.dns-blocked .btn {
+  flex: none;
 }
 
 .dns-query-controls {

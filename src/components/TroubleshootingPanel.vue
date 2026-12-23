@@ -50,6 +50,8 @@ import { parseDnsInput } from '../lib/types'
 import { useServerMode } from '../lib/webSession'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import ConnectButton from './network-check/ConnectButton.vue'
+import { useRunFocus } from './network-check/keepFocus'
 
 /**
  * Connection troubleshooting (R8). Kernel and takeover are judged from the live
@@ -61,6 +63,8 @@ const server = useServerMode()
 const snap = store.snapshot
 const state = progressOf(store)
 const opened = ref(false)
+const root = ref<HTMLElement | null>(null)
+useRunFocus(root, () => state.running !== null)
 const inputError = ref('')
 
 const session = computed(() => JSON.stringify([
@@ -81,9 +85,11 @@ const report = computed(() => assess({
   stale: hasFindings.value && state.session !== session.value,
 }))
 
-function open() {
+/** With `run`, the click that opened it also starts the check. */
+function open(run = false) {
   inputError.value = ''
   opened.value = true
+  if (run) void start()
 }
 defineExpose({ open })
 
@@ -233,7 +239,7 @@ function copy() {
 
 <template>
   <Modal :open="opened" :title="tr('连接排障')" detent="medium" @close="close">
-    <div class="checks" data-testid="troubleshooting">
+    <div ref="root" class="checks" data-testid="troubleshooting">
       <div class="conclusion" :class="report.conclusion.status" :data-status="report.conclusion.status" role="status" data-testid="trouble-conclusion">
         <span v-if="state.running" class="spinner sm" aria-hidden="true" />
         <Icon v-else :name="ICONS[report.conclusion.status]" :size="18" />
@@ -273,14 +279,9 @@ function copy() {
     </div>
     <template #footer>
       <button type="button" class="btn ghost" data-testid="trouble-copy" @click="copy">{{ tr('复制脱敏摘要') }}</button>
-      <button v-if="state.running" type="button" class="btn" data-testid="trouble-cancel" @click="cancel">{{ tr('取消检测') }}</button>
-      <button
-        v-else-if="!snap.connected && store.hasProfiles.value" type="button" class="btn primary" data-testid="trouble-connect"
-        :disabled="store.connecting.value" @click="store.connect()"
-      >
-        <span v-if="store.connecting.value" class="spinner sm" aria-hidden="true" />{{ tr('连接代理') }}
-      </button>
-      <button v-else type="button" class="btn primary" data-testid="trouble-start" :disabled="!canProbe" @click="start">
+      <button v-if="state.running" type="button" class="btn" data-run-button data-testid="trouble-cancel" @click="cancel"><Icon name="stop" :size="14" />{{ tr('取消检查') }}</button>
+      <ConnectButton v-else-if="!snap.connected" data-testid="trouble-connect" @leave="close" />
+      <button v-else type="button" class="btn primary" data-run-button data-testid="trouble-start" :disabled="!canProbe" @click="start">
         {{ hasFindings ? tr('重新检查') : tr('开始检查') }}
       </button>
     </template>

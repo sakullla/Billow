@@ -127,14 +127,14 @@ watch(
   { immediate: true },
 )
 const troubleshootingMounted = ref(false)
-const troubleshootingRef = ref<{ open: () => void } | null>(null)
+const troubleshootingRef = ref<{ open: (run?: boolean) => void } | null>(null)
 watch(
   () => store.troubleshootingRequest.value,
   (req) => {
     if (!req) return
     troubleshootingMounted.value = true
     if (troubleshootingRef.value) {
-      troubleshootingRef.value.open()
+      troubleshootingRef.value.open(req.start)
       store.clearTroubleshooting()
     }
   },
@@ -142,7 +142,7 @@ watch(
 )
 watch(troubleshootingRef, (panel) => {
   if (panel && store.troubleshootingRequest.value) {
-    panel.open()
+    panel.open(store.troubleshootingRequest.value.start)
     store.clearTroubleshooting()
   }
 })
@@ -519,6 +519,13 @@ function onPaletteAction(id: string) {
         store.openTrafficStats()
       })
       break
+    case 'traffic-day':
+    case 'traffic-week':
+    case 'traffic-month':
+      void nextTick(() => {
+        store.openTrafficStats(id.slice('traffic-'.length))
+      })
+      break
     case 'service-check':
       void nextTick(() => {
         store.openNetworkCheck('services')
@@ -534,9 +541,14 @@ function onPaletteAction(id: string) {
         store.openBandwidthTest()
       })
       break
+    case 'bandwidth-start':
+      void nextTick(() => {
+        store.openBandwidthTest({ start: true })
+      })
+      break
     case 'troubleshooting':
       void nextTick(() => {
-        store.openTroubleshooting()
+        store.openTroubleshooting({ start: true })
       })
       break
     case 'visual-rules':

@@ -9,6 +9,7 @@ import ProxiesView from '../views/ProxiesView.vue'
 import ProxyNodeGrid, { NODE_ROW } from './ProxyNodeGrid.vue'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import NetworkCheckDialog from './NetworkCheckDialog.vue'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -774,8 +775,8 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
     return wrapper.findAll('[data-group-card="节点选择"] .node[data-node]').map((el) => el.attributes('data-node') ?? '')
   }
 
-  it('renders no new marks, filters or menu entries while every preference is off', async () => {
-    const { wrapper } = await mountWith()
+  it('renders no new marks, filters or group menu while every preference is off, and explains the node check', async () => {
+    const { wrapper, store, backend } = await mountWith()
     expect(wrapper.find('[data-testid^="node-insecure-"]').exists()).toBe(false)
     await wrapper.find('[data-testid="toggle-proxy-filters"]').trigger('click')
     await flushPromises()
@@ -785,7 +786,23 @@ describe('ProxiesView insecure marks, auto-hidden nodes and per-node checks (R1,
 
     await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
     await flushPromises()
-    expect(document.querySelector('[data-testid="context-menu"] [data-menu-item="probe"]')).toBeNull()
+    const probe = document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="probe"]')!
+    expect(document.querySelector('[data-testid="context-menu"]')!.textContent).toContain('按节点检测未开启带宽测速检测服务可用性')
+    const requests = [vi.spyOn(backend, 'serviceProbe'), vi.spyOn(backend, 'serviceProbeGroup')]
+    probe.click()
+    await flushPromises()
+    expect(store.networkCheck.value).toMatchObject({ nodes: ['日本 01'] })
+    const dialog = mount(NetworkCheckDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    await flushPromises()
+    expect(document.querySelector('[data-testid="network-check-probe-off"]')!.textContent).toContain('允许按节点检测')
+    document.querySelector<HTMLElement>('[data-testid="network-check-enable-probe"]')!.click()
+    await flushPromises()
+    expect(store.settingsTab.value).toBe('nodes')
+    for (const request of requests) expect(request).not.toHaveBeenCalled()
+    dialog.unmount()
+
+    await wrapper.find('[data-node="日本 01"]').trigger('contextmenu')
+    await flushPromises()
     document.querySelector<HTMLElement>('[data-testid="context-menu"] [data-menu-item="copy"]')?.click()
     await flushPromises()
 

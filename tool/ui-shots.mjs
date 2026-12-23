@@ -19,7 +19,14 @@
 // Each run also prints pages or open dialogs that scroll horizontally. `--check` adds
 // overlapping siblings, one shared title edge on desktop, 12px whole-pixel type on low-DPI
 // desktops, and virtual rows that match their density. `--screens all` includes every
-// settings pane and the common dialogs.
+// settings pane, the common dialogs and the tool states below.
+//
+// Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
+// page: home-recent, tools-recent, traffic-month, traffic-detail, traffic-return,
+// bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
+// node-matrix, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail.
+// `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
+// scroll position or focus. They need a connection, so `--offline` skips them.
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
@@ -74,6 +81,35 @@ const EXTRA_SCREENS = [
   'conn-detail',
 ]
 
+/** States of the tools, each on a fresh page with the demo flags it needs. */
+const TOOL_STATES = {
+  'home-recent': '',
+  'tools-recent': '',
+  'traffic-month': 'traffic',
+  'traffic-detail': 'traffic',
+  'traffic-return': 'traffic-busy',
+  'bandwidth-running': 'bandwidth-slow',
+  'bandwidth-done': '',
+  'bandwidth-upload-fail': 'bandwidth-upload-fail',
+  'bandwidth-history': '',
+  'service-check': '',
+  'node-matrix': '',
+  troubleshoot: '',
+  'troubleshoot-fail': 'diagnostics-fail',
+  'service-check-fail': 'diagnostics-fail',
+  'leak-fail': 'diagnostics-fail',
+  'exit-ip-fail': 'diagnostics-fail',
+}
+
+/** What must be on screen without scrolling (`--check`). */
+const FIRST_SCREEN = {
+  bandwidth: ['bandwidth-target', 'bandwidth-start'],
+  'bandwidth-running': ['bandwidth-phase', 'bandwidth-stop', 'bandwidth-download-rate'],
+  'bandwidth-done': ['bandwidth-target', 'bandwidth-start', 'bandwidth-download-rate', 'bandwidth-upload-rate'],
+  'network-check': ['leak-verdict'],
+  'troubleshoot-fail': ['trouble-conclusion', 'trouble-start'],
+}
+
 function isDesktopForm(form) {
   return form === 'macos' || form === 'windows'
 }
@@ -106,7 +142,7 @@ function parseArgs(argv) {
     else if (key === '--help' || key === '-h') {
       console.log('Usage: node tool/ui-shots.mjs [--run name] [--url http://host:port] [--only v1,v2] [--screens s1,s2] [--demo empty,many,long] [--lang en] [--viewport 1024x700] [--offline] [--bottom] [--dpr 1] [--density compact] [--check] [--no-shots]')
       console.log(`Variants: ${Object.keys(VARIANTS).join(', ')}`)
-      console.log(`Screens: ${SCREENS.join(', ')}\nWith --screens all: ${EXTRA_SCREENS.join(', ')}`)
+      console.log(`Screens: ${SCREENS.join(', ')}\nWith --screens all: ${EXTRA_SCREENS.join(', ')}\nWith --screens all or tool-states: ${Object.keys(TOOL_STATES).join(', ')}`)
       process.exit(0)
     } else continue
     index += 1
@@ -336,7 +372,11 @@ async function auditLayout(page) {
         const size = parseFloat(style.fontSize)
         if (text && root.hasAttribute('data-low-dpi') && (size < 12 || size % 1)) small.add(`${name(el)} ${size}px`)
         // Single-line controls and the home tool cards must not cut their label.
-        if ((text || el.matches('.home-tool-sub')) && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-tool-title, .home-tool-sub, h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
+        // Last results stay on one line, clear of the chevron.
+        if (el.matches('.srow-desc[data-testid$="-recent"]') && el.getBoundingClientRect().height > parseFloat(style.lineHeight) * 1.5) {
+          found.push(`wrapped summary "${el.textContent.trim()}"`)
+        }
+        if ((text || el.matches('.home-tool-sub')) && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-tool-title, .home-tool-sub, .home-row-sub[data-testid="exit-ip-query"], h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
           found.push(`cut label ${name(el)} "${el.textContent.trim().slice(0, 20)}"`)
         }
         if (!/flex|grid|block/.test(style.display)) continue
@@ -469,6 +509,184 @@ const SCREEN_ACTIONS = {
   },
 }
 
+const byId = (id) => `[data-testid="${id}"]`
+
+/** Click through the DOM: Playwright would scroll the element into view first. */
+async function press(page, id, value) {
+  const selector = value ? `${byId(id)} [data-value="${value}"]` : byId(id)
+  await page.waitForSelector(selector, { timeout: 5000 })
+  await page.evaluate((target) => document.querySelector(target).click(), selector)
+  await settle(page, 300)
+}
+
+async function runSpeedTest(page) {
+  await withStore(page, (store) => store.openBandwidthTest({ start: true }))
+  await page.waitForSelector(byId('bandwidth-status'), { timeout: 15000 })
+}
+
+async function runServiceCheck(page) {
+  await withStore(page, (store) => store.openNetworkCheck('services'))
+  await page.waitForSelector(byId('network-check-summary'), { timeout: 15000 })
+}
+
+async function runLeakCheck(page) {
+  await withStore(page, (store) => store.openNetworkCheck('leak'))
+  await page.waitForSelector(byId('leak-meta'), { timeout: 15000 })
+}
+
+async function runTroubleshooting(page) {
+  await withStore(page, (store) => store.openTroubleshooting({ start: true }))
+  await page.waitForSelector(`${byId('trouble-conclusion')}:not([data-status="running"])`, { timeout: 15000 })
+  await page.waitForSelector(byId('trouble-start'), { timeout: 15000 })
+}
+
+/** One result per tool on the current exit, then another exit so that they are outdated. */
+async function leaveResults(page) {
+  await runSpeedTest(page)
+  await withStore(page, (store) => store.closeBandwidthTest())
+  await runServiceCheck(page)
+  await runLeakCheck(page)
+  await withStore(page, async (store) => {
+    store.closeNetworkCheck()
+    const group = store.nodeCatalog.value.find((item) => item.kind === 'manual' && item.now)
+    const other = group?.nodes.find((node) => node.name !== group.now && node.node_type !== 'direct')
+    if (other) await store.selectNode(group.name, other.name)
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+  await settle(page, 600)
+}
+
+async function openTraffic(page, period, grouping) {
+  await withStore(page, async (store, value) => {
+    if (!store.app.value.traffic_insights) await store.setTrafficInsights(true)
+    store.openTrafficStats(value)
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  }, period)
+  await press(page, 'traffic-grouping', grouping)
+  await page.waitForSelector('.traffic-stats tr[data-key]', { timeout: 5000 })
+  await settle(page, 400)
+}
+
+/** Clicks the fully visible row nearest to the middle of the dialog; returns its key. */
+function openMiddleRow(page) {
+  return page.evaluate(() => {
+    const body = document.querySelector('.modal-body').getBoundingClientRect()
+    const level = [...document.querySelectorAll('[data-level]')].at(-1)
+    const middle = body.top + body.height / 2
+    const row = [...level.querySelectorAll('tr[data-key].openable')]
+      .map((item) => [item, item.getBoundingClientRect()])
+      .filter(([, box]) => box.top >= body.top && box.bottom <= body.bottom)
+      .sort((a, b) => Math.abs(a[1].top - middle) - Math.abs(b[1].top - middle))[0]?.[0]
+    row?.querySelector('button').click()
+    return row?.dataset.key ?? null
+  })
+}
+
+/** A long ranking, a row, and back: the scroll position and the focus have to return (R3). */
+async function checkTrafficReturn(page) {
+  const found = []
+  const state = () => page.evaluate(() => ({
+    top: document.querySelector('.modal-body').scrollTop,
+    focus: document.activeElement?.closest('tr')?.dataset.key ?? null,
+    open: document.querySelectorAll('[data-testid="traffic-detail"]').length,
+  }))
+  for (const grouping of ['app', 'domain']) {
+    await press(page, 'traffic-grouping', grouping)
+    await press(page, 'traffic-show-all')
+    const max = await page.evaluate(() => {
+      const body = document.querySelector('.modal-body')
+      return body.scrollHeight - body.clientHeight
+    })
+    for (const [index, share] of [0.25, 0.5, 0.8, 1].entries()) {
+      await page.evaluate((top) => { document.querySelector('.modal-body').scrollTop = top }, Math.round(max * share))
+      await settle(page, 200)
+      const before = await state()
+      const key = await openMiddleRow(page)
+      await settle(page, 250)
+      const inside = await state()
+      const how = index % 2 ? 'back button' : 'Escape'
+      if (index % 2) await press(page, 'traffic-back')
+      else await page.keyboard.press('Escape')
+      await settle(page, 250)
+      const after = await state()
+      const at = `${grouping} list at ${Math.round(before.top)}px, ${how}`
+      if (!key || inside.open !== 1 || after.open !== 0) found.push(`traffic return: ${at}: the detail did not open and close`)
+      else {
+        if (Math.abs(after.top - before.top) >= 1) found.push(`traffic return: ${at}: scrolled to ${Math.round(after.top)}px`)
+        if (after.focus !== key) found.push(`traffic return: ${at}: focus on ${after.focus ?? 'no row'} instead of ${key}`)
+      }
+    }
+  }
+  return found
+}
+
+Object.assign(SCREEN_ACTIONS, {
+  'home-recent': async (page) => {
+    await leaveResults(page)
+    await withStore(page, (store) => store.go('home'))
+  },
+  'tools-recent': async (page) => {
+    await leaveResults(page)
+    await withStore(page, (store) => store.openSettings('tools'))
+  },
+  'traffic-month': (page) => openTraffic(page, 'month', 'app'),
+  'traffic-detail': async (page) => {
+    await openTraffic(page, 'month', 'app')
+    await page.evaluate(() => document.querySelector('.traffic-stats tr[data-key].openable button').click())
+    await page.waitForSelector(byId('traffic-detail'), { timeout: 5000 })
+    await settle(page, 500)
+  },
+  'traffic-return': async (page) => {
+    await openTraffic(page, 'month', 'app')
+    return checkTrafficReturn(page)
+  },
+  'bandwidth-running': async (page) => {
+    await withStore(page, (store) => store.openBandwidthTest({ start: true }))
+    await settle(page, 2800)
+  },
+  'bandwidth-done': runSpeedTest,
+  'bandwidth-upload-fail': runSpeedTest,
+  'bandwidth-history': async (page) => {
+    for (let run = 0; run < 2; run += 1) {
+      await runSpeedTest(page)
+      await withStore(page, (store) => store.closeBandwidthTest())
+      await settle(page, 300)
+    }
+    await withStore(page, (store) => store.openBandwidthTest())
+    await press(page, 'bandwidth-open-history')
+  },
+  'service-check': runServiceCheck,
+  'node-matrix': async (page) => {
+    await withStore(page, async (store) => {
+      await store.saveSettings({ node_probe: true })
+      const group = store.nodeCatalog.value.find((item) => item.kind === 'manual')
+      const nodes = group.nodes.map((node) => node.name).filter((name) => /\d/.test(name)).slice(0, 5)
+      store.openNetworkCheck('services', { nodes, label: group.name })
+      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+    })
+    await page.waitForSelector(byId('network-check-summary'), { timeout: 15000 })
+  },
+  troubleshoot: runTroubleshooting,
+  'troubleshoot-fail': runTroubleshooting,
+  'service-check-fail': runServiceCheck,
+  'leak-fail': runLeakCheck,
+  'exit-ip-fail': async (page) => {
+    await withStore(page, (store) => store.openExitIpSheet())
+    await page.waitForSelector(byId('exit-ip-sheet-error'), { timeout: 5000 })
+  },
+})
+
+/** Elements of `FIRST_SCREEN` that are missing or below the fold. */
+async function belowFold(page, ids) {
+  return page.evaluate((wanted) => wanted.flatMap((id) => {
+    const el = document.querySelector(`[data-testid="${id}"]`)
+    if (!el) return [`missing ${id}`]
+    const box = el.getBoundingClientRect()
+    const frame = (el.closest('.modal-body') ?? el.closest('.modal') ?? document.documentElement).getBoundingClientRect()
+    return box.top < frame.top - 1 || box.bottom > frame.bottom + 1 ? [`${id} needs scrolling`] : []
+  }), ids)
+}
+
 async function openByClick(page, trigger, opened, position) {
   await page.waitForSelector(trigger, { timeout: 5000 })
   await page.locator(trigger).first().click(position ? { position } : {})
@@ -488,22 +706,40 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
   if (args.density) await page.addInitScript((value) => localStorage.setItem('billow.density', value), args.density)
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
-  await page.goto(pageUrl(baseUrl, variant.form, args.demo), { waitUntil: 'domcontentloaded' })
-  await page.waitForSelector('.shell .main', { timeout: 20000 })
-  await settle(page, 600)
-  await withStore(page, async (store, { theme, lang, offline }) => {
-    await store.setTheme?.(theme)
-    if (lang) await store.setLanguage?.(lang)
-    if (!offline && !store.snapshot.value.connected) await store.connect()
-  }, { theme: variant.theme, lang: args.lang, offline: Boolean(args.offline) })
-  await settle(page, 1800)
+  const load = async (demo) => {
+    await page.goto(pageUrl(baseUrl, variant.form, demo), { waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.shell .main', { timeout: 20000 })
+    await settle(page, 600)
+    await withStore(page, async (store, { theme, lang, offline }) => {
+      await store.setTheme?.(theme)
+      if (lang) await store.setLanguage?.(lang)
+      if (!offline && !store.snapshot.value.connected) await store.connect()
+    }, { theme: variant.theme, lang: args.lang, offline: Boolean(args.offline) })
+    await settle(page, 1800)
+  }
+  await load(args.demo)
+  let used = false
   const written = []
   const overflow = []
   const lefts = new Map()
   for (const screen of screens) {
+    const state = TOOL_STATES[screen]
+    if (state !== undefined && args.offline) {
+      console.warn(`${screen} needs a connection; skipped`)
+      continue
+    }
+    // Tool states start without earlier results and leave none for the next screen.
+    if (state !== undefined || used) {
+      await page.evaluate(() => {
+        for (const key of Object.keys(localStorage)) if (key.startsWith('billow:tool-results:')) localStorage.removeItem(key)
+      })
+      await load([args.demo, state].filter(Boolean).join(','))
+    }
+    used = state !== undefined
     await resetOverlays(page)
     await applyForm(page, variant)
-    await SCREEN_ACTIONS[screen](page, variant)
+    const reported = await SCREEN_ACTIONS[screen](page, variant)
+    if (args.check && Array.isArray(reported)) overflow.push(...reported.map((item) => `${screen}: ${item}`))
     await scrollTop(page)
     await settle(page)
     if (args.bottom) {
@@ -517,7 +753,7 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     }
     if (args.check) {
       const { found, left } = await auditLayout(page)
-      for (const item of found) overflow.push(`${screen}: ${item}`)
+      for (const item of [...found, ...await belowFold(page, args.offline ? [] : FIRST_SCREEN[screen] ?? [])]) overflow.push(`${screen}: ${item}`)
       if (left != null && isDesktopForm(variant.form)) lefts.set(left, [...(lefts.get(left) ?? []), screen])
     }
     for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)
@@ -535,7 +771,8 @@ async function main() {
     if (!VARIANTS[name]) console.warn(`Unknown variant ${name}; skipped`)
     return Boolean(VARIANTS[name])
   })
-  const wanted = args.screens?.includes('all') ? [...SCREENS, ...EXTRA_SCREENS] : args.screens ?? SCREENS
+  const wanted = args.screens?.includes('all') ? [...SCREENS, ...EXTRA_SCREENS, ...Object.keys(TOOL_STATES)]
+    : (args.screens ?? SCREENS).flatMap((name) => (name === 'tool-states' ? Object.keys(TOOL_STATES) : [name]))
   const screens = wanted.filter((name) => {
     if (!SCREEN_ACTIONS[name]) console.warn(`Unknown screen ${name}; skipped`)
     return Boolean(SCREEN_ACTIONS[name])

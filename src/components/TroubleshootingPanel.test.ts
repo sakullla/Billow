@@ -199,7 +199,9 @@ describe('guided connection checks', () => {
     await flushPromises()
     expect(check('kernel').attributes('data-status')).toBe('fail')
     expect(check('exit').text()).toContain('需要先连接')
-    expect(body().get('[data-testid="trouble-start"]').attributes('disabled')).toBeDefined()
+    // Without a connection the way out takes the place of the start button.
+    expect(body().find('[data-testid="trouble-start"]').exists()).toBe(false)
+    expect(body().get('[data-testid="trouble-connect"]').text()).toBe('添加配置')
     await body().get('.checks form').trigger('submit')
     await flushPromises()
     expect(dns).not.toHaveBeenCalled()

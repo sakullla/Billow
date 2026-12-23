@@ -130,6 +130,8 @@ export interface BandwidthHistoryEntry {
   download_only: boolean
   max_bytes: number
   max_duration_ms: number
+  /** What the result depends on: the exit in use or, for a node, the profile that defines it. */
+  signature?: string
   /** `result.url` has no query or fragment. */
   result: BandwidthTestResult
 }
@@ -167,6 +169,7 @@ function parseHistoryEntry(raw: unknown): BandwidthHistoryEntry | null {
     download_only: raw.download_only === true,
     max_bytes: count(raw.max_bytes),
     max_duration_ms: count(raw.max_duration_ms),
+    signature: text(raw.signature) ?? '',
     result: { ...result, url: publicAddress(result.url) },
   }
 }
@@ -221,6 +224,8 @@ export interface CheckedService extends ServiceProbeResult {
   signature: string
   /** `null` for a node, and when an older version did not record it. */
   exit: CheckExit | null
+  /** Shared by the results of one run, however long it took. Missing in older entries. */
+  batch?: number
 }
 
 /** A cancelled check only marks an empty slot: it measured nothing. */
@@ -264,7 +269,7 @@ function parseRun(raw: unknown): ServiceCheckRun[] {
   const items = (Array.isArray(raw.items) ? raw.items : []).flatMap((item: unknown) => {
     const result = normalizeServiceProbeResult(item)
     if (!result || !isRecord(item) || !count(item.at)) return []
-    return [{ ...result, at: count(item.at), signature: text(item.signature) ?? '', exit: parseExit(item.exit) }]
+    return [{ ...result, at: count(item.at), signature: text(item.signature) ?? '', exit: parseExit(item.exit), ...(count(item.batch) ? { batch: count(item.batch) } : {}) }]
   })
   const services = (Array.isArray(raw.services) ? raw.services : []).filter((id): id is string => typeof id === 'string')
   return [{ node: text(raw.node), services, items, error: text(raw.error) }]

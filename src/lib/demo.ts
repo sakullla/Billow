@@ -258,6 +258,8 @@ interface DemoOptions {
    * (`bandwidth-upload-fail`), or every phase failing (`bandwidth-fail`).
    */
   bandwidth?: 'slow' | 'upload-fail' | 'fail'
+  /** The proxy answers nothing: DNS, exit IP, service and leak checks all fail (`?demo=diagnostics-fail`). */
+  diagnostics?: 'fail'
 }
 
 const DEMO_HOURLY_DAYS = 7
@@ -540,6 +542,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const leakTestListeners = new Set<(event: LeakTestItemEvent) => void>()
   /** On-demand bandwidth test cancel flag & listeners (R8). */
   const bandwidthScenario = options.bandwidth
+  const diagnosticsFail = options.diagnostics === 'fail'
   let bandwidthCancel: { cancelled: boolean; wake?: () => void } | null = null
   const bandwidthProgressListeners = new Set<(event: BandwidthTestProgress) => void>()
   /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
@@ -2467,6 +2470,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   ): ServiceProbeResult {
     const base = { id: service.id, name: service.name, elapsed_ms: elapsed }
     if (cancelled) return { ...base, status: 'failed', region: null, reason: 'cancelled' }
+    if (diagnosticsFail) return { ...base, status: 'failed', region: null, reason: 'timeout' }
     const ai = ['chatgpt', 'claude', 'gemini'].includes(service.id)
     if (ai && region === 'HK') return { ...base, status: 'unavailable', region, reason: 'unsupported_region' }
     if (service.id === 'netflix' && region !== 'US') return { ...base, status: 'restricted', region, reason: 'originals_only' }
@@ -2486,6 +2490,13 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       ({ id, status, reason, evidence: [], suggestions: [], ...extra })
     if (cancelled) {
       return { dns: check('dns', 'incomplete', 'cancelled'), ipv6: check('ipv6', 'incomplete', 'cancelled'), webrtc: check('webrtc', 'incomplete', 'cancelled') }
+    }
+    if (diagnosticsFail) {
+      return {
+        dns: check('dns', 'incomplete', 'timeout'),
+        ipv6: check('ipv6', 'incomplete', 'request_failed'),
+        webrtc: check('webrtc', 'incomplete', 'webrtc_no_response'),
+      }
     }
     const exit = '203.0.113.42'
     const exitRow = { kind: 'exit', value: exit, label: 'JP · AS2516 KDDI' }
@@ -3248,6 +3259,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async exitIp() {
       if (!state.connected) throw new Error(translate(locale.value, 'exitIp.offline'))
       await wait(320)
+      if (diagnosticsFail) throw new Error('请求超时')
       const node = catalog().find((group) => group.name === '节点选择')?.now ?? ''
       const region = node.split(' ')[0] ?? ''
       const result: ExitIpInfo = {
@@ -3593,7 +3605,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           emitLeak({ run_id: resolvedRunId, phase: 'webrtc', check: webrtc })
           return { dns, ipv6, webrtc }
         }
-        emitLeak({ run_id: resolvedRunId, phase: 'exit_ip', exit_ip: demoLeakExitIp() })
+        emitLeak({ run_id: resolvedRunId, phase: 'exit_ip', exit_ip: diagnosticsFail ? null : demoLeakExitIp() })
 
         await waitCancelable(120, flag)
         if (flag.cancelled) {
@@ -5514,6 +5526,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       if (!DNS_QUERY_TYPES.includes(qtype)) return { ...result, error: '不支持的记录类型' }
       await wait(80)
       if (!state.kernel_running) return { ...result, error: '内核没有运行' }
+      if (diagnosticsFail) return { ...result, elapsed_ms: 5000, error: 'DNS 查询失败（请求超时）' }
       const host = name.trim().replace(/\.$/, '').toLowerCase()
       if (host.endsWith('.invalid')) return { ...result, name: host, status: 3, elapsed_ms: 31, error: '没有找到记录（NXDOMAIN）' }
       const answers = DEMO_DNS_ANSWERS[qtype] ?? []
@@ -5534,6 +5547,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       await wait(90)
       const serverLabel = directServer?.trim() || '223.5.5.5:53'
+      if (diagnosticsFail) {
+        const failed: DnsQueryResult = { name: cleanName, qtype, status: null, answers: [], elapsed_ms: 5000, error: 'DNS 查询失败（请求超时）' }
+        return { name: cleanName, qtype, direct: failed, proxy: failed, direct_server: serverLabel, differs: false, fake_ip_detected: false }
+      }
       const baseAnswers = (DEMO_DNS_ANSWERS[qtype] ?? []).map((a) => ({ ...a }))
       const direct: DnsQueryResult = cleanName.endsWith('.invalid')
         ? { name: cleanName, qtype, status: 3, answers: [], elapsed_ms: 19, error: '没有找到记录（NXDOMAIN）' }

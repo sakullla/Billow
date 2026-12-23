@@ -12,6 +12,7 @@ import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import TrafficChart from '../components/TrafficChart.vue'
 import TroubleshootingPanel from '../components/TroubleshootingPanel.vue'
+import { useRecentResults } from '../components/network-check/recent'
 import {
   daysLeft,
   delayText,
@@ -82,6 +83,7 @@ const MODES: { id: Mode; label: string; hint: string; icon: string }[] = [
 /** Desktop lists up to 5 groups before the expand row; compact keeps a focused 3 + "查看全部" (R3). */
 const HOME_GROUP_LIMIT = 5
 const MOBILE_HOME_GROUP_LIMIT = 3
+const { bandwidth, services } = useRecentResults(store)
 const homeGroupLimit = computed(() => (props.compact ? MOBILE_HOME_GROUP_LIMIT : HOME_GROUP_LIMIT))
 /** Read the label getters on every render so a language switch relabels the mode control. */
 const modeOptions = computed(() => MODES.map(({ id, label, icon }) => ({ id, label, icon })))
@@ -1218,8 +1220,8 @@ onBeforeUnmount(() => {
                   </span>
                   <Icon name="chevron-right" :size="14" class="home-chevron" />
                 </span>
-                <span class="home-tool-title">{{ tr('网络检测') }}</span>
-                <span class="home-tool-sub">{{ tr('服务可用性') }}</span>
+                <span class="home-tool-title">{{ tr('网络检测') }}<span v-if="services?.tag" class="tag sm" :class="services.tag.tone" :title="services.tag.title" data-testid="home-service-tag">{{ services.tag.text }}</span></span>
+                <span class="home-tool-sub home-tool-recent" data-testid="home-service-recent">{{ services?.text ?? tr('服务可用性') }}</span>
               </span>
             </button>
             <button
@@ -1236,8 +1238,8 @@ onBeforeUnmount(() => {
                   </span>
                   <Icon name="chevron-right" :size="14" class="home-chevron" />
                 </span>
-                <span class="home-tool-title">{{ tr('带宽测速') }}</span>
-                <span class="home-tool-sub">{{ tr('下载与上传速度') }}</span>
+                <span class="home-tool-title">{{ tr('带宽测速') }}<span v-if="bandwidth?.tag" class="tag sm" :class="bandwidth.tag.tone" :title="bandwidth.tag.title" data-testid="home-bandwidth-tag">{{ bandwidth.tag.text }}</span></span>
+                <span class="home-tool-sub home-tool-recent" data-testid="home-bandwidth-recent">{{ bandwidth?.text ?? tr('下载与上传速度') }}</span>
               </span>
             </button>
             <button
@@ -1505,7 +1507,7 @@ onBeforeUnmount(() => {
               <span class="list-row-icon" data-tone="cyan" aria-hidden="true"><Icon name="activity" :size="15" /></span>
               <span class="home-row-main">
                 <span class="home-row-title">{{ tr('连接排障') }}</span>
-                <span class="home-row-sub">{{ tr('检查流量接管与转发') }}</span>
+                <span class="home-row-sub">{{ tr('检查接管、DNS、出口与服务') }}</span>
               </span>
               <Icon name="chevron-right" :size="14" class="home-chevron" />
             </button>
@@ -1556,12 +1558,11 @@ onBeforeUnmount(() => {
                   <span aria-hidden="true"> · </span>
                   <span data-testid="exit-ip-isp" :title="t('exitIp.isp', { isp: store.exitIp.value.isp || '—' })">{{ store.exitIp.value.isp || '—' }}</span>
                 </span>
-                <span v-else class="home-row-sub wrap">{{ t('exitIp.onDemandHint') }}</span>
+                <span v-else class="home-row-sub" data-testid="exit-ip-query">{{ tr('查看 IP、地区与运营商') }}</span>
               </span>
               <span class="home-row-value mono">
                 <span v-if="store.exitIpBusy.value" class="spinner xs" role="status" :aria-label="t('exitIp.querying')" data-testid="exit-ip-busy" />
                 <span v-else-if="store.exitIp.value" data-testid="exit-ip-value">{{ store.exitIp.value.ip }}</span>
-                <span v-else-if="snap.connected" class="home-row-action" data-testid="exit-ip-query">{{ t('exitIp.query') }}</span>
               </span>
               <Icon name="chevron-right" :size="16" class="home-chevron" />
             </button>

@@ -6,6 +6,7 @@ import { formatClock } from '../lib/format'
 import { useStore } from '../lib/store'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import ConnectButton from './network-check/ConnectButton.vue'
 
 /**
  * In-place exit IP sheet (R7). Opens over the current page from Tools, the
@@ -74,10 +75,6 @@ function openTool(open: () => void) {
   emit('close')
   open()
 }
-
-function connectNow() {
-  void store.connect()
-}
 </script>
 
 <template>
@@ -87,18 +84,7 @@ function connectNow() {
         <div class="exit-sheet-offline" data-testid="exit-ip-sheet-offline">
           <span class="exit-sheet-offline-icon" aria-hidden="true"><Icon name="globe" :size="22" /></span>
           <p class="exit-sheet-offline-text">{{ t('exitIp.offline') }}</p>
-          <button
-            v-if="store.hasProfiles.value"
-            type="button"
-            class="btn primary"
-            :disabled="store.connecting.value"
-            data-testid="exit-ip-sheet-connect"
-            @click="connectNow"
-          >
-            <span v-if="store.connecting.value" class="spinner sm" aria-hidden="true" />
-            <Icon v-else name="power" :size="15" />
-            {{ tr('连接代理') }}
-          </button>
+          <ConnectButton data-testid="exit-ip-sheet-connect" @leave="emit('close')" />
         </div>
       </template>
       <template v-else>
@@ -130,7 +116,7 @@ function connectNow() {
             >{{ chip.text }}</span>
           </div>
           <p v-if="store.exitIpStale.value" class="exit-sheet-stale" data-testid="exit-ip-sheet-stale">
-            <Icon name="alert" :size="13" /> {{ tr('节点或模式已切换，结果可能已变化') }}
+            <Icon name="alert" :size="13" /> {{ tr('出口已变化，结果可能已过期') }}
           </p>
           <p class="exit-sheet-meta" data-testid="exit-ip-sheet-meta">{{ metaText }}</p>
         </div>
@@ -151,7 +137,7 @@ function connectNow() {
             <Icon name="shield" :size="14" />{{ tr('网络检测') }}
           </button>
           <button type="button" class="btn ghost sm" data-testid="exit-ip-sheet-bandwidth" @click="openTool(() => store.openBandwidthTest())">
-            <Icon name="zap" :size="14" />{{ tr('带宽测速') }}
+            <Icon name="url-test" :size="14" />{{ tr('带宽测速') }}
           </button>
         </div>
       </template>
@@ -176,7 +162,7 @@ function connectNow() {
       >
         <span v-if="store.exitIpBusy.value" class="spinner sm" aria-hidden="true" />
         <Icon v-else name="refresh" :size="15" />
-        {{ store.exitIpBusy.value ? t('exitIp.querying') : store.exitIpError.value && !info ? t('exitIp.retry') : tr('重新查询') }}
+        {{ store.exitIpBusy.value ? t('exitIp.querying') : info ? tr('重新查询') : store.exitIpError.value ? t('exitIp.retry') : t('exitIp.query') }}
       </button>
     </template>
   </Modal>

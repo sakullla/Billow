@@ -30,20 +30,21 @@ export function sortServices(ids: Iterable<string>): string[] {
  * Take one result. A cancelled check measured nothing, so it only fills an empty
  * slot and never replaces an earlier result.
  */
-export function mergeResult(run: ServiceRun, result: ServiceProbeResult, at: number, signature: string, exit: CheckExit | null) {
+export function mergeResult(run: ServiceRun, result: ServiceProbeResult, at: number, signature: string, exit: CheckExit | null, batch = 0) {
   run.pending = run.pending.filter((id) => id !== result.id)
   if (!isMeasured(result) && run.items[result.id]) return
-  run.items = { ...run.items, [result.id]: { ...result, at, signature, exit } }
+  run.items = { ...run.items, [result.id]: { ...result, at, signature, exit, batch } }
 }
 
 // ── When and through which exit ──
 
-/** Results further apart than this come from separate checks. */
+/** Results of different runs less than this apart still read as one check. */
 const ONE_CHECK_MS = 60_000
 
-const clock = (at: number) => (Date.now() - at < 12 * 3_600_000 ? formatClock(at) : formatRelative(at))
+/** The time of day while it is unambiguous; older results say how long ago instead. */
+export const clock = (at: number) => (Date.now() - at < 12 * 3_600_000 ? formatClock(at) : formatRelative(at))
 
-/** `12:30:05 · Group · Node · IP`; older results say how long ago instead. */
+/** `12:30:05 · Group · Node · IP` */
 export function measuredText(at: number, exit: CheckExit | null): string {
   return at ? [clock(at), exit?.name, exit?.ip].filter(Boolean).join(' · ') : ''
 }
@@ -61,7 +62,9 @@ export function provenance(runs: readonly ServiceRun[]): { text: string; mixed: 
   const names = new Set(perExit.map((item) => item.exit?.name ?? ''))
   const ips = new Set(perExit.map((item) => item.exit?.ip ?? ''))
   const known = [...names].filter(Boolean)
-  const apart = last - first > ONE_CHECK_MS
+  // One run over many nodes can take minutes, so only different runs count as separate checks.
+  const batches = new Set(items.map((item) => item.batch ?? 0))
+  const apart = last - first > ONE_CHECK_MS && (batches.size > 1 || batches.has(0))
   const mixed = apart || names.size > 1
   const time = mixed && clock(first) !== clock(last) ? tr('{0} 至 {1} 分次检测', { 0: clock(first), 1: clock(last) }) : clock(last)
   const exits = known.length > 1 ? [tr('经过 {0} 个出口，见各项说明', { 0: known.length })] : known

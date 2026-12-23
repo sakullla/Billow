@@ -22,6 +22,8 @@ import { createStore, STORE, type Store } from '../lib/store'
 import { findServiceCheck } from '../lib/toolResults'
 import type { ServiceProbeResult } from '../lib/types'
 import { closeTopLayer, layerDepth } from '../lib/ui/focus'
+import { formatClock } from '../lib/format'
+import { provenance, type ServiceRun } from './network-check/services'
 
 const mounted: { unmount: () => void }[] = []
 const stores: Store[] = []
@@ -149,11 +151,14 @@ describe('NetworkCheckDialog (R1, R2)', () => {
   })
 
   it('reports why a node check is unavailable while per-node checks are off', async () => {
-    const { store } = await setup()
+    const { backend, store } = await setup()
+    const probe = vi.spyOn(backend, 'serviceProbe')
     store.openNetworkCheck('services', { nodes: ['日本 01'] })
     open(store)
     await settle(600)
-    expect(body().querySelector('[data-testid="network-check-error"]')!.textContent).toContain('允许按节点检测')
+    expect(body().querySelector('[data-testid="network-check-probe-off"]')!.textContent).toContain('允许按节点检测')
+    expect(body().querySelector('[data-testid="network-check-run-services"]')).toBeNull()
+    expect(probe).not.toHaveBeenCalled()
   })
 
   it('shows the measured verdict, the evidence behind each item and links to the suggested settings', async () => {
@@ -735,6 +740,44 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     const items = findServiceCheck([])!.runs[0]!.items
     expect(items.find((item) => item.id === 'claude')).toMatchObject({ at, exit: { name: '节点选择 · 香港 01' } })
     expect(items.find((item) => item.id === 'steam')).toMatchObject({ exit: { name: '节点选择 · 日本 01' } })
+  })
+
+  it('reads one long run as one check, and separate runs as separate ones', () => {
+    const at = Date.now()
+    const item = (id: string, time: number, batch?: number) =>
+      ({ ...verdict(id, 'available'), at: time, signature: 'node:a', exit: null, batch })
+    const run = (node: string, ...items: ReturnType<typeof item>[]): ServiceRun =>
+      ({ node, services: items.map(({ id }) => id), items: Object.fromEntries(items.map((entry) => [entry.id, entry])), pending: [], error: null })
+    const long = [run('A', item('claude', at - 95_000, 7)), run('B', item('claude', at, 7))]
+    expect(provenance(long)).toEqual({ text: formatClock(at), mixed: false })
+    expect(provenance([long[0]!, run('B', item('claude', at, 8))]).text).toContain('分次检测')
+    // Entries from before runs were told apart still go by the time.
+    expect(provenance([run('A', item('claude', at - 95_000)), run('B', item('claude', at))]).mixed).toBe(true)
+  })
+
+  it('keeps the keyboard focus in the dialog when a run starts, is cancelled and ends', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    $('network-check-run-services')!.focus()
+    await press('network-check-run-services', 50)
+    expect(document.activeElement).toBe($('network-check-cancel'))
+    await press('network-check-cancel', 300)
+    expect(document.activeElement).toBe($('network-check-run-services'))
+    // A single recheck disables its own button for a moment and gives the focus back.
+    $('service-retest-tiktok')!.focus()
+    await press('service-retest-tiktok', 500)
+    expect(document.activeElement).toBe($('service-retest-tiktok'))
+  })
+
+  it('offers the speed test for the same target', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(700)
+    await press('network-check-bandwidth')
+    expect(store.bandwidthTestRequest.value).toMatchObject({ node: null, start: false })
   })
 
   it('keeps the old time and shows the failure when a whole recheck fails', async () => {

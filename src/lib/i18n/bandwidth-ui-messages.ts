@@ -62,7 +62,7 @@ export default {
   '有效样本不足': 'not enough valid samples',
   '未完成，仅供参考': 'Incomplete, for reference only',
   '未测': 'Not tested',
-  '正在停止…': 'Stopping…',
+  '正在取消…': 'Cancelling…',
   '正在测上传': 'Testing upload',
   '正在测下载': 'Testing download',
   '正在测延迟': 'Testing latency',

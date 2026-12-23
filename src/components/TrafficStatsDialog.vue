@@ -63,7 +63,7 @@ const INSIGHT_DAYS = 30
 
 const root = ref<HTMLElement | null>(null)
 const preferences = trafficPreferences.read()
-const kind = ref<TrafficPeriodKind>(preferences.period)
+const kind = ref<TrafficPeriodKind>(store.trafficStatsPeriod.value ?? preferences.period)
 const grouping = ref<TrafficStatsGrouping>(preferences.grouping)
 function remember() {
   trafficPreferences.write({ period: kind.value, grouping: grouping.value })
@@ -620,6 +620,7 @@ function refresh() {
 let timer: ReturnType<typeof setInterval> | undefined
 
 onMounted(() => {
+  if (store.trafficStatsPeriod.value) remember()
   void load()
   timer = setInterval(refresh, REFRESH_MS)
   document.addEventListener('visibilitychange', refresh)

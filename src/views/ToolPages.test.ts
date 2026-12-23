@@ -6,6 +6,8 @@ import type { Component } from 'vue'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
+import { addBandwidthResult, lastLeakCheck, saveServiceCheck } from '../lib/toolResults'
+import { normalizeBandwidthTestResult } from '../lib/types'
 import AppsView from './AppsView.vue'
 import ConnectionsView from './ConnectionsView.vue'
 import LogsView from './LogsView.vue'
@@ -187,6 +189,48 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     await btn.trigger('click')
     await flushPromises()
     expect(store.bandwidthTestRequest.value).toMatchObject({ node: null })
+  })
+
+  it('puts troubleshooting first and shows the last results with their time, without a request (R10)', async () => {
+    const { wrapper, store, backend } = await mountPage(ToolsView, { connected: true, compact: true })
+    expect(wrapper.findAll('[data-testid="tool-grid"] .srow-title')[0]!.text()).toBe('连接排障')
+    const requests = (['bandwidthTest', 'serviceProbe', 'serviceProbeGroup', 'leakTest', 'exitIp'] as const).map((name) => vi.spyOn(backend, name))
+    const row = (id: string) => wrapper.get(`[data-testid="tool-${id}-recent"]`).text().replace(/\u00a0/g, ' ')
+    expect(row('bandwidth')).toBe('下载与上传速度')
+
+    const signature = store.exitIpSignature.value
+    const at = Date.now() - 5 * 60_000
+    addBandwidthResult({
+      node: null, label: null, source_id: 'cloudflare', download_only: false, max_bytes: 1, max_duration_ms: 1, signature,
+      result: normalizeBandwidthTestResult({
+        url: 'https://speed.cloudflare.com/__down', bytes_received: 9, avg_bps: 12_500_000, stop_reason: 'max_bytes', download_stop_reason: 'max_bytes',
+        upload: { bytes_sent: 9, elapsed_ms: 1, avg_bps: 2_500_000, peak_bps: 2_500_000, stop_reason: 'max_bytes' },
+      }),
+    }, at)
+    const item = (id: string, status: 'available' | 'failed', reason: string | null = null) =>
+      ({ id, name: id, status, region: null, reason, elapsed_ms: 1, at, signature, exit: null })
+    const run = (...items: ReturnType<typeof item>[]) => ({ node: null, services: ['claude', 'steam'], items, error: null })
+    saveServiceCheck({ at, label: null, runs: [run(item('claude', 'available'), item('steam', 'failed', 'timeout'))] })
+    lastLeakCheck.write({
+      at, signature: 'another exit', exit: null,
+      checks: (['dns', 'ipv6', 'webrtc'] as const).map((id) => ({ id, status: id === 'dns' ? 'risk' : 'safe', reason: '', evidence: [], suggestions: [] })),
+    })
+    await flushPromises()
+    expect(row('bandwidth')).toBe('↓ 100 ↑ 20.0 Mbps · 5 分钟前')
+    expect(row('service')).toBe('1/2 可用 · 5 分钟前')
+    expect(row('leak')).toBe('1 项有风险 · 5 分钟前')
+    expect(wrapper.find('[data-testid="tool-bandwidth-tag"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="tool-leak-tag"]').text()).toBe('可能已过期')
+
+    // An unfinished check has no score to show.
+    saveServiceCheck({ at, label: null, runs: [run(item('claude', 'available'), item('steam', 'failed', 'cancelled'))] })
+    await flushPromises()
+    expect(row('service')).toBe('检测未完成 · 5 分钟前')
+
+    await store.selectNode('节点选择', '日本 01')
+    await settle(50)
+    for (const id of ['bandwidth', 'service', 'leak']) expect(wrapper.get(`[data-testid="tool-${id}-tag"]`).text(), id).toBe('可能已过期')
+    for (const request of requests) expect(request).not.toHaveBeenCalled()
   })
 })
 

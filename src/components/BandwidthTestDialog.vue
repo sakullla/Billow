@@ -6,13 +6,15 @@ const stoppedByClosing = sharedRef(false)
 </script>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import BandwidthCompare from './bandwidth/BandwidthCompare.vue'
 import BandwidthFiguresPanel from './bandwidth/BandwidthFiguresPanel.vue'
 import BandwidthHistory from './bandwidth/BandwidthHistory.vue'
 import PageHead from './bandwidth/PageHead.vue'
 import RateCurve, { type RateSample } from './bandwidth/RateCurve.vue'
 import { useDialogPages } from './bandwidth/pages'
+import { outdated, resultSignature } from './network-check/recent'
+import { clock } from './network-check/services'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
@@ -32,7 +34,7 @@ import {
   targetName,
   type BandwidthRun,
 } from '../lib/bandwidthSummary'
-import { formatRelative, isInfoNode } from '../lib/format'
+import { isInfoNode } from '../lib/format'
 import { tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
@@ -210,7 +212,7 @@ const percent = computed(() => {
   return Math.round(((done + phaseShare(event)) / phases.value.length) * 100)
 })
 const phaseText = computed(() => {
-  if (stopping.value) return tr('正在停止…')
+  if (stopping.value) return tr('正在取消…')
   const phase = progress.value?.phase
   if (!phase) return tr('正在连接测速源…')
   const name = { latency: tr('正在测延迟'), download: tr('正在测下载'), upload: tr('正在测上传') }[phase]
@@ -248,6 +250,7 @@ async function start() {
     download_only: downloadOnly.value,
     max_bytes: Number(maxBytesKey.value),
     max_duration_ms: Number(maxDurationKey.value),
+    signature: resultSignature(store, target.value || null),
   }
   const custom = plan.source_id === 'custom'
   const runId = store.nextBandwidthRunId()
@@ -285,13 +288,9 @@ async function start() {
   }
 
   const at = Date.now()
-  if (disposed) {
-    // It finished before the stop from closing reached it: that is a result after all.
-    if (result && record({ ...plan, at, result })) stoppedByClosing.value = false
-    return
-  }
-  if (activeRunId !== runId) return
-  if (connectionLost || (error && stopping.value)) {
+  // Closing cancelled it, even when it finished before the cancel got there.
+  if (disposed || activeRunId !== runId) return
+  if (connectionLost || stopping.value) {
     result = result ? { ...result, stop_reason: 'cancelled' } : partialResult()
     error = null
   }
@@ -340,8 +339,12 @@ watch(
     pages.leaveAll()
     target.value = request.value?.node ?? ''
     targetLabel.value = request.value?.label ?? null
+    if (request.value?.start) void start()
   },
 )
+onMounted(() => {
+  if (request.value?.start) void start()
+})
 
 onBeforeUnmount(() => {
   disposed = true
@@ -383,12 +386,27 @@ function runStatus(run: BandwidthRun) {
   }[id]
 }
 const runMeta = (run: Plan & { at?: number }) =>
-  [...(run.at ? [formatRelative(run.at)] : []), targetName(run), sourceName(run.source_id)].join(' · ')
+  [...(run.at ? [clock(run.at)] : []), targetName(run), sourceName(run.source_id)].join(' · ')
 const shownMeta = computed(() => {
   if (live.value) return runMeta(live.value)
   if (outcome.value) return runMeta(outcome.value.plan)
   return shownRun.value ? `${tr('上次结果')} · ${runMeta(shownRun.value)}` : ''
 })
+
+/** A saved result of another exit, or of a node from another profile. */
+const shownStale = computed(() => {
+  const run = running.value || outcome.value ? null : shownRun.value
+  if (!run || !outdated(store, run.signature, resultSignature(store, run.node))) return ''
+  return run.node ? tr('配置已变化，结果可能已过期') : tr('出口已变化，结果可能已过期')
+})
+
+/** The service check of the same target; this dialog gives way to it. */
+function openServiceCheck() {
+  const node = target.value
+  const label = targetLabel.value ?? node
+  emit('close')
+  store.openNetworkCheck('services', node ? { nodes: [node], label } : undefined)
+}
 
 /** The source did not deliver: offer another one right there. */
 const failure = computed(() => {
@@ -413,8 +431,8 @@ function focusStart() {
   void nextTick(() => root.value?.querySelector<HTMLElement>('[data-page-home]')?.focus({ preventScroll: true }))
 }
 const startLabel = computed(() => {
-  if (stopping.value) return tr('正在停止…')
-  if (running.value) return tr('停止测速')
+  if (stopping.value) return tr('正在取消…')
+  if (running.value) return tr('取消测速')
   if (status.value?.id === 'failed') return tr('重试')
   return outcome.value ? tr('重新测速') : tr('开始测速')
 })
@@ -564,7 +582,7 @@ function clearHistory() {
               <div class="bw-result-state">
                 <span v-if="running" class="bw-phase" data-testid="bandwidth-phase"><span class="spinner xs" aria-hidden="true" />{{ phaseText }}</span>
                 <span v-else-if="status" class="tag" :class="status.tone" data-testid="bandwidth-status" :data-state="status.id">{{ status.text }}</span>
-                <span class="small muted" data-testid="bandwidth-result-meta">{{ shownMeta }}</span>
+                <span class="small muted" data-testid="bandwidth-result-meta">{{ shownMeta }}<span v-if="shownStale" class="netcheck-stale" data-testid="bandwidth-stale"> · {{ shownStale }}</span></span>
               </div>
               <div class="bw-result-tools">
                 <button v-if="!running && shownRun" type="button" class="icon-btn" :aria-label="tr('复制结果')" :title="tr('复制结果')" data-testid="bandwidth-copy" @click="copyRun(shownRun)">
@@ -660,6 +678,11 @@ function clearHistory() {
           >
             <span>{{ tr('历史记录') }}</span>
             <span class="small muted bw-row-value">{{ tr('{0} 条', { 0: history.length }) }}</span>
+            <Icon name="chevron-right" :size="15" />
+          </button>
+          <button type="button" class="bw-row" :disabled="running" data-testid="bandwidth-open-check" @click="openServiceCheck">
+            <span>{{ tr('服务可用性检测') }}</span>
+            <span class="small muted bw-row-value ellipsis">{{ target ? targetLabel ?? target : tr('当前出口') }}</span>
             <Icon name="chevron-right" :size="15" />
           </button>
         </div>
@@ -877,7 +900,7 @@ function clearHistory() {
   text-align: right;
 }
 
-.bw-row:last-child:not(:first-child) {
+.bw-more > .bw-row:not(:first-child) {
   border-top: 1px solid var(--separator);
 }
 

@@ -6,9 +6,12 @@ import Segmented from './Segmented.vue'
 import { useDialogPages } from './bandwidth/pages'
 import LeakReport from './network-check/LeakReport.vue'
 import NodeMatrix from './network-check/NodeMatrix.vue'
+import ConnectButton from './network-check/ConnectButton.vue'
 import PickNode from './network-check/PickNode.vue'
 import ServiceGrid from './network-check/ServiceGrid.vue'
 import { LEAK_ORDER, leakFixes, leakVerdictOf, type LeakFix, type LeakVerdict } from './network-check/leak'
+import { useRunFocus } from './network-check/keepFocus'
+import { leakSignature, resultSignature } from './network-check/recent'
 import {
   ALL_SERVICE_IDS,
   failedServices,
@@ -68,6 +71,9 @@ let disposed = false
 /** The connection dropped while something ran. */
 const interrupted = ref(false)
 
+/** Nodes can only be checked through the per-node listener; without it no request is sent. */
+const probeOff = computed(() => nodes.value.length > 0 && !snap.value.settings.node_probe)
+
 // ── Service selection ──
 
 const selectedServiceIds = ref<string[]>(checkedServices.read())
@@ -98,8 +104,7 @@ const fullCheckRunning = ref(false)
 let activeOffService: (() => void) | null = null
 let activeOffLeak: (() => void) | null = null
 
-/** What a result depends on: the exit in use, or for a node the profile that defines it. */
-const signatureOf = (node: string | null) => (node === null ? store.exitIpSignature.value : `node:${snap.value.active_id ?? ''}`)
+const signatureOf = (node: string | null) => resultSignature(store, node)
 
 function staleServices(run: ServiceRun): string[] {
   if (!connected.value) return []
@@ -146,7 +151,7 @@ interface Batch {
 }
 
 /** One backend call. Results arrive one by one and are merged, so other rows stay as they are. */
-async function runBatch(batch: Batch) {
+async function runBatch(batch: Batch, started: number) {
   const byNode = new Map(serviceRuns.value.map((run) => [run.node, run]))
   const origins = new Map(batch.nodes.map((node) => [node, { signature: signatureOf(node), exit: exitOf(node) }]))
   // An empty list would mean every service, so it never gets this far.
@@ -157,7 +162,7 @@ async function runBatch(batch: Batch) {
     if (!run || disposed) return
     run.error = null
     const origin = origins.get(node)
-    mergeResult(run, result, Date.now(), origin?.signature ?? '', origin?.exit ?? null)
+    mergeResult(run, result, Date.now(), origin?.signature ?? '', origin?.exit ?? null, started)
   }
   const fail = (node: string | null, message: string) => {
     const run = byNode.get(node)
@@ -186,12 +191,13 @@ async function runBatch(batch: Batch) {
 }
 
 async function runBatches(batches: Batch[]) {
-  if (serviceRunning.value || !connected.value) return
+  if (serviceRunning.value || !connected.value || probeOff.value) return
   const wanted = batches.filter((batch) => batch.nodes.length && batch.services.length)
   if (!wanted.length) return
   serviceRunning.value = true
   serviceStop = false
   interrupted.value = false
+  const started = Date.now()
   try {
     if (leakRunning.value) {
       const pending = current
@@ -206,7 +212,7 @@ async function runBatches(batches: Batch[]) {
     }
     for (const batch of wanted) {
       if (serviceStop || disposed) break
-      await runBatch(batch)
+      await runBatch(batch, started)
     }
   } finally {
     // An unmounted dialog has saved what it had already.
@@ -220,7 +226,7 @@ async function runBatches(batches: Batch[]) {
 
 /** Check the selected services on every target. Earlier results give way as the new ones arrive. */
 function runServices() {
-  if (serviceRunning.value || noServicesSelected.value) return Promise.resolve()
+  if (serviceRunning.value || noServicesSelected.value || probeOff.value) return Promise.resolve()
   const services = [...selectedServiceIds.value]
   const targets: (string | null)[] = nodes.value.length ? [...nodes.value] : [null]
   const before = new Map(serviceRuns.value.map((run) => [run.node, run]))
@@ -275,17 +281,15 @@ const leakError = ref<string | null>(null)
 const leakRunning = ref(false)
 const leakAt = ref(0)
 const leakExit = ref<CheckExit | null>(null)
-const leakSignature = ref('')
+const leakMeasuredOn = ref('')
 /** Set by cancel; WebRTC gathering happens before any backend call, so cancelling must stop it locally. */
 let leakStop = false
 /** Ends an in-flight WebRTC gathering early. */
 let stopGathering: (() => void) | null = null
 
 const leakChecks = computed(() => LEAK_ORDER.flatMap((id) => leakChecksMap.value[id] ?? []))
-/** Taking over traffic differently changes what can leak, not only the exit. */
-const leakSignatureNow = computed(() =>
-  [store.exitIpSignature.value, snap.value.tun, snap.value.system_proxy].join('|'))
-const leakStale = computed(() => connected.value && !leakRunning.value && leakSignature.value !== leakSignatureNow.value)
+const leakSignatureNow = computed(() => leakSignature(store))
+const leakStale = computed(() => connected.value && !leakRunning.value && leakMeasuredOn.value !== leakSignatureNow.value)
 
 function restoreLeak() {
   const saved = lastLeakCheck.read()
@@ -293,7 +297,7 @@ function restoreLeak() {
   leakStarted.value = Boolean(saved)
   leakAt.value = saved?.at ?? 0
   leakExit.value = saved?.exit ?? null
-  leakSignature.value = saved?.signature ?? ''
+  leakMeasuredOn.value = saved?.signature ?? ''
 }
 
 /** Store a finished or partly finished test. One without any result leaves the previous one in place. */
@@ -302,7 +306,7 @@ function saveLeak(): boolean {
     leakChecksMap.value[id] ?? { id, status: 'incomplete', reason: 'cancelled', evidence: [], suggestions: [] })
   if (checks.every((check) => check.reason === 'cancelled')) return false
   leakAt.value = Date.now()
-  lastLeakCheck.write({ at: leakAt.value, signature: leakSignature.value, exit: leakExit.value, checks })
+  lastLeakCheck.write({ at: leakAt.value, signature: leakMeasuredOn.value, exit: leakExit.value, checks })
   return true
 }
 
@@ -374,7 +378,7 @@ async function runLeak() {
     leakExitPending.value = true
     leakStarted.value = true
     leakAt.value = 0
-    leakSignature.value = leakSignatureNow.value
+    leakMeasuredOn.value = leakSignatureNow.value
     leakExit.value = currentExit()
 
     let candidates: string[] | null = null
@@ -573,11 +577,18 @@ const shownError = computed(() => {
   return errors.length && (gridRun.value || errors.length === shownRuns.value.length) ? errors[0]! : null
 })
 const pickable = computed(() => level.value?.node ?? (nodes.value.length === 1 ? nodes.value[0]! : null))
-const probeOff = computed(() => nodes.value.length > 0 && !snap.value.settings.node_probe)
+/** What the speed test would measure: the same exit or node. A group has no single one. */
+const speedTarget = computed(() => pickable.value ?? (nodes.value.length ? undefined : null))
+function openSpeedTest() {
+  const node = speedTarget.value
+  close()
+  store.openBandwidthTest({ node, label: node })
+}
 
 // ── Lifecycle & full check ──
 
 const running = computed(() => serviceRunning.value || leakRunning.value || fullCheckRunning.value)
+useRunFocus(root, () => running.value)
 let current: Promise<void> | null = null
 
 function track(task: Promise<void>) {
@@ -738,6 +749,11 @@ onBeforeUnmount(() => {
           <span class="grow min0">{{ interrupted ? tr('连接已断开，检测已停止，已完成的结果保留在下方') : tr('还没有连接，连接后才能检测') }}</span>
         </div>
 
+        <div v-else-if="probeOff" class="netcheck-offline" role="status" data-testid="network-check-probe-off">
+          <Icon name="info" :size="18" />
+          <span class="grow min0">{{ tr('检测指定节点需要先开启「允许按节点检测」，重新连接后生效，不会改变当前选择') }}</span>
+        </div>
+
         <div v-if="progress" class="diag-progress" data-testid="network-check-progress">
           <div class="diag-progress-meta">
             <span class="ellipsis">{{ progress.label }}</span>
@@ -769,14 +785,16 @@ onBeforeUnmount(() => {
 
           <p v-if="shownError" class="field-error small" role="alert" data-testid="network-check-error">
             <Icon name="alert" :size="13" />{{ tr(shownError) }}
-            <button v-if="probeOff" type="button" class="link-btn" data-testid="network-check-enable-probe" @click="openFix({ id: 'node-probe', tab: 'nodes', title: '' })">{{ tr('前往设置') }}</button>
           </p>
 
-          <div v-if="!level" class="netcheck-picker" data-testid="network-check-service-picker">
-            <button type="button" class="link-btn small" :aria-expanded="pickerOpen || noServicesSelected" data-page-home data-testid="service-picker-toggle" @click="pickerOpen = !pickerOpen">
-              {{ tr('检测的服务（{0}/{1}）', { 0: selectedServiceIds.length, 1: ALL_SERVICE_IDS.length }) }}
-            </button>
-            <template v-if="pickerOpen || noServicesSelected">
+          <div v-if="!level || speedTarget" class="netcheck-picker" data-testid="network-check-service-picker">
+            <div class="netcheck-bar">
+              <button v-if="!level" type="button" class="link-btn small" :aria-expanded="pickerOpen || noServicesSelected" data-page-home data-testid="service-picker-toggle" @click="pickerOpen = !pickerOpen">
+                {{ tr('检测的服务（{0}/{1}）', { 0: selectedServiceIds.length, 1: ALL_SERVICE_IDS.length }) }}
+              </button>
+              <button v-if="speedTarget !== undefined" type="button" class="link-btn small" :disabled="running" data-testid="network-check-bandwidth" @click="openSpeedTest">{{ speedTarget ? tr('测速该节点') : tr('带宽测速') }}</button>
+            </div>
+            <template v-if="!level && (pickerOpen || noServicesSelected)">
               <div class="diag-service-chips">
                 <button
                   v-for="svc in PROBE_SERVICES"
@@ -806,7 +824,7 @@ onBeforeUnmount(() => {
           <ServiceGrid
             v-if="gridRun && (!gridRun.error || Object.keys(gridRun.items).length)"
             :run="gridRun"
-            :locked="!connected || running"
+            :locked="!connected || running || probeOff"
             :stale="staleServices(gridRun)"
             :mixed="origin.mixed"
             :data-node="gridRun.node ?? undefined"
@@ -846,18 +864,26 @@ onBeforeUnmount(() => {
         data-testid="network-check-run-all"
         @click="runAll"
       >{{ tr('全面体检') }}</button>
-      <button v-if="pickable && !running" type="button" class="btn" :class="level ? 'primary' : 'ghost'" data-testid="network-check-pick" @click="pages.open({ kind: 'pick', node: pickable })">
+      <button v-if="pickable && !running" type="button" class="btn" :class="level && !probeOff ? 'primary' : 'ghost'" data-testid="network-check-pick" @click="pages.open({ kind: 'pick', node: pickable })">
         {{ tr('选用该节点') }}
       </button>
-      <button v-if="running" type="button" class="btn" data-testid="network-check-cancel" @click="cancelActive">
-        <Icon name="stop" :size="14" />{{ tr('取消') }}
+      <button v-if="running" type="button" class="btn" data-run-button data-testid="network-check-cancel" @click="cancelActive">
+        <Icon name="stop" :size="14" />{{ tr('取消检测') }}
       </button>
+      <button
+        v-else-if="connected && probeOff"
+        type="button"
+        class="btn primary"
+        data-testid="network-check-enable-probe"
+        @click="openFix({ id: 'node-probe', tab: 'nodes', title: '' })"
+      >{{ tr('去开启') }}</button>
       <button
         v-else-if="!level && (tab === 'services' || nodes.length)"
         type="button"
         class="btn"
         :class="connected ? 'primary' : 'ghost'"
         :disabled="!connected || noServicesSelected"
+        data-run-button
         data-testid="network-check-run-services"
         @click="start('services')"
       >{{ serviceRuns.length ? tr('重新检测') : tr('开始检测') }}</button>
@@ -867,19 +893,11 @@ onBeforeUnmount(() => {
         class="btn"
         :class="fixes.length || !connected ? 'ghost' : 'primary'"
         :disabled="!connected"
+        data-run-button
         data-testid="network-check-run-leak"
         @click="start('leak')"
       >{{ leakStarted || leakError ? tr('重新检测') : tr('开始检测') }}</button>
-      <button
-        v-if="!connected && store.hasProfiles.value"
-        type="button"
-        class="btn primary"
-        :disabled="store.connecting.value"
-        data-testid="network-check-connect"
-        @click="store.connect()"
-      >
-        <span v-if="store.connecting.value" class="spinner sm" aria-hidden="true" />{{ tr('立即连接') }}
-      </button>
+      <ConnectButton v-if="!connected" data-testid="network-check-connect" @leave="close" />
     </template>
   </Modal>
 </template>

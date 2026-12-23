@@ -1464,7 +1464,7 @@ export function createWebBackend(options?: WebBackendOptions): Backend {
   })
 }
 
-/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). Speed test: `bandwidth-slow` (stays long enough in each phase to look at), `bandwidth-upload-fail` and `bandwidth-fail`. */
+/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). Speed test: `bandwidth-slow` (stays long enough in each phase to look at), `bandwidth-upload-fail` and `bandwidth-fail`. Diagnostics: `diagnostics-fail` (DNS, exit, services and leak checks get no answer). */
 export function demoOptionsFromUrl(search?: string) {
   const rawSearch = search ?? (typeof window !== 'undefined' ? window.location.search : '')
   if (search === undefined && typeof window === 'undefined') return {}
@@ -1490,6 +1490,7 @@ export function demoOptionsFromUrl(search?: string) {
     traffic: (['fail', 'busy'] as const).find((name) => flags.includes(`traffic-${name}`))
       ?? (flags.includes('traffic') ? ('history' as const) : undefined),
     bandwidth: (['slow', 'upload-fail', 'fail'] as const).find((name) => flags.includes(`bandwidth-${name}`)),
+    diagnostics: flags.includes('diagnostics-fail') ? ('fail' as const) : undefined,
   }
 }
 

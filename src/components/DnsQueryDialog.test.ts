@@ -637,6 +637,8 @@ describe('DnsQueryDialog', () => {
     ['empty', 'failed', '无法对照', '代理侧查询失败', 'warn'],
     ['failed', 'answers', '存在差异', '直连侧查询失败，只有代理侧返回了记录', 'warn'],
     ['missing', 'missing', '结果一致', '两边都返回域名不存在', ''],
+    ['missing', 'empty', '存在差异', '直连侧返回域名不存在，代理侧没有返回记录', 'warn'],
+    ['empty', 'missing', '存在差异', '代理侧返回域名不存在，直连侧没有返回记录', 'warn'],
     ['empty', 'empty', '结果一致', '两边都没有返回记录', 'ok'],
   ] as const)('concludes a comparison of %s and %s without calling a failure a match', async (left, right, label, reason, tone) => {
     const sides = {

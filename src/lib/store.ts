@@ -203,13 +203,18 @@ export interface BandwidthTestRequest {
   id: number
   node: string | null
   label: string | null
+  /** Start right away: the user chose "start", not just "open". */
+  start: boolean
 }
 
 /** Cross-page launch signal for the Troubleshooting panel (R3). */
 export interface TroubleshootingRequest {
   id: number
+  /** Run the whole check right away. */
+  start: boolean
 }
 
+const BANDWIDTH_CANCEL_RETRY_MS = 200
 const CONFIG_TAB_KEY = 'billow.configTab'
 const CUSTOM_NODES_ENABLED_KEY = 'billow.customNodesEnabled'
 const TAILSCALE_ENABLED_KEY = 'billow.tailscale.enabled'
@@ -607,6 +612,8 @@ export function createStore(backend: Backend) {
   const exitIpElapsed = ref<number | null>(null)
   /** Traffic stats dialog and its last read (R43). */
   const trafficStatsOpen = ref(false)
+  /** The period it was asked to open with, instead of the last used one. */
+  const trafficStatsPeriod = ref<'day' | 'week' | 'month' | null>(null)
   /** In-place exit IP sheet; opening it never changes the current page (R7). */
   const exitIpSheetOpen = ref(false)
   const trafficStats = shallowRef<TrafficHistoryView | null>(null)
@@ -1213,8 +1220,9 @@ export function createStore(backend: Backend) {
     }
   }
 
-  /** Open the dialog; it reads the rows itself on mount (R43). */
-  function openTrafficStats() {
+  /** Open the dialog; it reads the rows itself on mount (R43). Also used as a plain click handler. */
+  function openTrafficStats(period?: unknown) {
+    trafficStatsPeriod.value = period === 'day' || period === 'week' || period === 'month' ? period : null
     trafficStatsOpen.value = true
   }
 
@@ -1261,6 +1269,8 @@ export function createStore(backend: Backend) {
   let retiredLeakTestRunId = 0
   let activeBandwidthRunId: number | null = null
   let retiredBandwidthRunId = 0
+  /** The latest speed test until the backend has answered it. */
+  let bandwidthRun: { sent: boolean; cancelled: boolean; settled: boolean; done: Promise<void> } | null = null
   const serviceProbeSubscribers = new Set<(event: ServiceProbeItemEvent) => void>()
   const leakTestSubscribers = new Set<(event: LeakTestItemEvent) => void>()
   const bandwidthProgressSubscribers = new Set<(event: BandwidthTestProgress) => void>()
@@ -1293,12 +1303,13 @@ export function createStore(backend: Backend) {
   }
 
   /** Open the lazily loaded BandwidthTestDialog for the current exit or a specific node (R8). */
-  function openBandwidthTest(target?: { node?: string | null; label?: string | null }) {
+  function openBandwidthTest(target?: { node?: string | null; label?: string | null; start?: boolean }) {
     const node = target?.node?.trim() || null
     bandwidthTestRequest.value = {
       id: ++bandwidthRequestSeq,
       node,
       label: target?.label?.trim() || node,
+      start: target?.start === true,
     }
   }
 
@@ -1307,8 +1318,8 @@ export function createStore(backend: Backend) {
   }
 
   /** Open the Troubleshooting panel from tray navigation or global commands (R3). */
-  function openTroubleshooting() {
-    troubleshootingRequest.value = { id: ++troubleshootingRequestSeq }
+  function openTroubleshooting(options?: { start?: boolean }) {
+    troubleshootingRequest.value = { id: ++troubleshootingRequestSeq, start: options?.start === true }
   }
 
   function clearTroubleshooting() {
@@ -1355,9 +1366,21 @@ export function createStore(backend: Backend) {
       }
       activeBandwidthRunId = runId
     }
+    const previous = bandwidthRun
+    let settle = () => {}
+    const run = { sent: false, cancelled: false, settled: false, done: new Promise<void>((resolve) => { settle = resolve }) }
+    bandwidthRun = run
     try {
+      // The backend cancels whatever it has registered, so a run that is still being
+      // cancelled has to be over before the next one may register.
+      if (previous?.cancelled && !previous.settled) await previous.done
+      if (run.cancelled) throw new Error('已取消')
+      run.sent = true
       return await backend.bandwidthTest(options)
     } finally {
+      run.settled = true
+      settle()
+      if (bandwidthRun === run) bandwidthRun = null
       if (runId != null && activeBandwidthRunId === runId) {
         retiredBandwidthRunId = Math.max(retiredBandwidthRunId, runId)
         activeBandwidthRunId = null
@@ -1370,7 +1393,26 @@ export function createStore(backend: Backend) {
       retiredBandwidthRunId = Math.max(retiredBandwidthRunId, activeBandwidthRunId)
       activeBandwidthRunId = null
     }
+    const run = bandwidthRun
+    if (run) {
+      if (run.cancelled) return Promise.resolve(true)
+      run.cancelled = true
+      if (!run.sent) return Promise.resolve(true)
+      void repeatBandwidthCancel(run)
+    }
     return backend.cancelBandwidthTest().catch(() => false)
+  }
+
+  /**
+   * The backend registers a run a moment after it was asked for, and a cancel in
+   * between hits nothing. So the cancel is sent again until the run is over.
+   */
+  async function repeatBandwidthCancel(run: NonNullable<typeof bandwidthRun>) {
+    for (;;) {
+      await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, BANDWIDTH_CANCEL_RETRY_MS))])
+      if (run.settled) return
+      await backend.cancelBandwidthTest().catch(() => false)
+    }
   }
 
   /**
@@ -3954,6 +3996,7 @@ export function createStore(backend: Backend) {
     closeExitIpSheet,
     /** Traffic stats dialog, recording switch and clear-all (R43). */
     trafficStatsOpen,
+    trafficStatsPeriod,
     trafficStats,
     trafficStatsBusy,
     trafficStatsError,

@@ -40,7 +40,7 @@ async function setup(connect = true, options: Parameters<typeof createDemoBacken
   return { backend, store }
 }
 
-async function openDialog(store: Store, target?: { node?: string | null; label?: string | null }) {
+async function openDialog(store: Store, target?: Parameters<Store['openBandwidthTest']>[0]) {
   store.openBandwidthTest(target)
   const wrapper = mount(BandwidthTestDialog, {
     attachTo: document.body,
@@ -140,7 +140,7 @@ describe('BandwidthTestDialog', () => {
     mounted.pop()
     await openDialog(store)
     expect(text('bandwidth-download-rate')).toBe('12.5')
-    expect(text('bandwidth-result-meta')).toContain('上次结果 · 1 分钟前 · 当前出口')
+    expect(text('bandwidth-result-meta')).toMatch(/上次结果 · \d{2}:\d{2}:\d{2} · 当前出口/)
   })
 
   it('keeps the download and names the reason when the upload fails', async () => {
@@ -216,6 +216,88 @@ describe('BandwidthTestDialog', () => {
     mounted.pop()
     await openDialog(store)
     expect(el('bandwidth-closed-early')).toBeNull()
+  })
+
+  /** The backend knows nothing of a run for its first 500 ms, so a cancel in that time hits nothing. */
+  function registerLate(backend: ReturnType<typeof createDemoBackend>) {
+    const run = backend.bandwidthTest.bind(backend)
+    return {
+      run: vi.spyOn(backend, 'bandwidthTest').mockImplementation(async (options) => {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        return run(options)
+      }),
+      cancel: vi.spyOn(backend, 'cancelBandwidthTest'),
+    }
+  }
+
+  it('cancels a run that the backend registers only after the cancel', async () => {
+    const { backend, store } = await setup(true, { bandwidth: 'slow' })
+    const { cancel } = registerLate(backend)
+    await openDialog(store)
+    await click('bandwidth-start')
+    await settle(80)
+    await click('bandwidth-stop')
+    expect(text('bandwidth-stop')).toBe('正在取消…')
+    expect(await cancel.mock.results[0]!.value).toBe(false)
+    await settle(800)
+    expect(el('bandwidth-status')!.dataset.state).toBe('cancelled')
+    expect(el<HTMLButtonElement>('bandwidth-start')!.disabled).toBe(false)
+    expect(bandwidthHistory.read()).toHaveLength(0)
+    // Over means over: nothing keeps cancelling, so the next run is left alone.
+    const sent = cancel.mock.calls.length
+    await settle(2000)
+    expect(cancel).toHaveBeenCalledTimes(sent)
+  })
+
+  it('cancels a late registered run after closing, and a new run waits until it is over', async () => {
+    const { backend, store } = await setup(true)
+    const { run, cancel } = registerLate(backend)
+    const wrapper = await openDialog(store)
+    await click('bandwidth-start')
+    wrapper.unmount()
+    mounted.pop()
+    await openDialog(store)
+    await click('bandwidth-start')
+    expect(run).toHaveBeenCalledTimes(1)
+    await settle(700)
+    expect(await cancel.mock.results.at(-1)!.value).toBe(true)
+    expect(run).toHaveBeenCalledTimes(2)
+    await settle(1500)
+    expect(el('bandwidth-status')!.dataset.state).toBe('complete')
+    expect(bandwidthHistory.read()).toHaveLength(1)
+  })
+
+  it('keeps a run that finished before the cancel out of the history', async () => {
+    const { backend, store } = await setup()
+    vi.spyOn(backend, 'cancelBandwidthTest').mockResolvedValue(false)
+    await openDialog(store)
+    await click('bandwidth-start')
+    await click('bandwidth-stop')
+    await settle(1500)
+    expect(el('bandwidth-status')!.dataset.state).toBe('cancelled')
+    expect(bandwidthHistory.read()).toHaveLength(0)
+  })
+
+  it('starts by itself only when asked to, and marks a saved result of another exit', async () => {
+    const { backend, store } = await setup()
+    const run = vi.spyOn(backend, 'bandwidthTest')
+    const first = await openDialog(store, { start: true })
+    await settle(800)
+    expect(run).toHaveBeenCalledTimes(1)
+    first.unmount()
+    mounted.pop()
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    await openDialog(store)
+    expect(text('bandwidth-stale')).toContain('出口已变化')
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens the service check for the same target', async () => {
+    const { store } = await setup()
+    await openDialog(store, { node: '日本 01', label: '日本 01' })
+    await click('bandwidth-open-check')
+    expect(store.networkCheck.value).toMatchObject({ tab: 'services', nodes: ['日本 01'], label: '日本 01' })
   })
 
   it('explains the missing connection, keeps the last result and offers to connect', async () => {

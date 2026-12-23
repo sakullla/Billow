@@ -625,6 +625,11 @@ describe('CommandPalette', () => {
       'rule-matcher',
       'test-active-group',
       'bandwidth-test',
+      'bandwidth-start',
+      'troubleshooting',
+      'traffic-day',
+      'traffic-week',
+      'traffic-month',
     ]
     for (const actionId of expectedActions) {
       const opt = option(`action:${actionId}`)
@@ -651,6 +656,8 @@ describe('CommandPalette', () => {
     const offlineTestGroup = option('action:test-active-group')
     expect(offlineTestGroup?.getAttribute('aria-disabled')).toBe('true')
     expect(offlineTestGroup?.textContent).toContain('连接后可测速')
+    expect(option('action:bandwidth-start')?.getAttribute('aria-disabled')).toBe('true')
+    expect(option('action:troubleshooting')?.getAttribute('aria-disabled')).not.toBe('true')
     offline.wrapper.unmount()
   })
 })
@@ -673,6 +680,62 @@ describe('App command palette Ctrl+K toggle', () => {
       input!.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
       await settle()
       expect(document.body.querySelector('.palette')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts a speed test, the whole troubleshooting and a traffic period from the palette (R10)', async () => {
+    vi.useFakeTimers()
+    localStorage.clear()
+    const backend = createDemoBackend({ traffic: 'history' })
+    const wrapper = mount(App, { props: { backend }, attachTo: document.body })
+    const run = async (id: string, ms = 100) => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+      await settle()
+      option(`action:${id}`)!.click()
+      await vi.advanceTimersByTimeAsync(ms)
+      await vi.dynamicImportSettled()
+      await vi.advanceTimersByTimeAsync(ms)
+      await settle()
+    }
+    const find = (id: string) => document.body.querySelector<HTMLElement>(`[data-testid="${id}"]`)
+    const escape = async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await vi.advanceTimersByTimeAsync(400)
+      await settle()
+    }
+    try {
+      await vi.advanceTimersByTimeAsync(100)
+      await settle()
+      await wrapper.find('[data-testid="power"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(1500)
+      await settle()
+
+      const speed = vi.spyOn(backend, 'bandwidthTest')
+      await run('bandwidth-test')
+      expect(find('bandwidth-start')).not.toBeNull()
+      expect(speed).not.toHaveBeenCalled()
+      await escape()
+      await run('bandwidth-start')
+      expect(speed).toHaveBeenCalledTimes(1)
+      await escape()
+
+      const dns = vi.spyOn(backend, 'dnsQuery')
+      await run('troubleshooting')
+      expect(find('troubleshooting')).not.toBeNull()
+      expect(dns).toHaveBeenCalledTimes(1)
+      await escape()
+
+      await run('traffic-week')
+      expect(find('traffic-period-title')!.textContent).toBe('本周')
+      await escape()
+      await run('traffic-month')
+      expect(find('traffic-period-title')!.textContent).toBe('本月')
+      await escape()
+      await run('traffic-day')
+      expect(find('traffic-period-title')!.textContent).toBe('今天')
     } finally {
       wrapper.unmount()
       vi.useRealTimers()

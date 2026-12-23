@@ -159,7 +159,7 @@ export const ZH_CN = {
   'exitIp.retry': '重试',
   'exitIp.querying': '查询中…',
   'exitIp.refresh': '刷新',
-  'exitIp.changed': '可能已变化',
+  'exitIp.changed': '可能已过期',
   'exitIp.offline': '连接后才能查询出口 IP',
   'exitIp.region': '地区：{region}',
   'exitIp.isp': '运营商：{isp}',

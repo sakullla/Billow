@@ -182,6 +182,13 @@
   align-items: flex-start;
   gap: 8px;
 }
+.netcheck-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-self: stretch;
+  justify-content: space-between;
+  gap: 0 16px;
+}
 
 /* Categorized Service Availability Matrix */
 .diag-service-chips {

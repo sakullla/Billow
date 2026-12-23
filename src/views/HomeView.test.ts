@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
+import BandwidthTestDialog from '../components/BandwidthTestDialog.vue'
 import HomeView from './HomeView.vue'
 import ProfilesView from './ProfilesView.vue'
 
@@ -798,6 +799,30 @@ describe('HomeView Native Control Center & strict deduplication (R3, R6)', () =>
     expect(connTile.find('.home-tool-inner > .home-tool-title').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-head').exists()).toBe(true)
     expect(controlCenter.find('.home-takeover-cell > .home-takeover-sub').exists()).toBe(true)
+  })
+
+  it('shows the speed test that just finished on its card, and what the card is for before that (R10)', async () => {
+    const { wrapper, store, backend } = await mountHome()
+    void store.connect()
+    await settle(1500)
+    const requests = (['bandwidthTest', 'serviceProbe', 'exitIp'] as const).map((name) => vi.spyOn(backend, name))
+    const card = (id: string) => wrapper.get(`[data-testid="home-${id}-recent"]`).text().replace(/\u00a0/g, ' ')
+    expect(card('bandwidth')).toBe('下载与上传速度')
+    expect(card('service')).toBe('服务可用性')
+    await settle(1000)
+    for (const request of requests) expect(request).not.toHaveBeenCalled()
+
+    store.openBandwidthTest({ start: true })
+    const dialog = mount(BandwidthTestDialog, { attachTo: document.body, global: { provide: { [STORE]: store } } })
+    cleanups.push(() => dialog.unmount())
+    await settle(1500)
+    expect(card('bandwidth')).toMatch(/^↓ [\d.,]+ ↑ [\d.,]+ Mbps · 刚刚$/)
+    // The card keeps up with the clock by itself.
+    await settle(3 * 60_000)
+    expect(card('bandwidth')).toContain('3 分钟前')
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    expect(wrapper.get('[data-testid="home-bandwidth-tag"]').text()).toBe('可能已过期')
   })
 
   it('localizes the 2-tile Quick Action strip cleanly in English across disconnected and connected states', async () => {

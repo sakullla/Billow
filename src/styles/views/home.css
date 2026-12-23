@@ -944,6 +944,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* The tag is taller than the line; it must not push the title off its neighbours' baseline. */
+.home-tool-title .tag {
+  margin: -4px 0 -4px 6px;
+}
+.home-tool-title:has(.tag) {
+  overflow: visible;
+}
 .compact .home-tool-title {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -969,6 +976,9 @@
   font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.home-tool-recent {
+  white-space: normal;
 }
 
 /* Desktop: icon beside the text keeps the tools short. Two by two until four English labels fit
@@ -1342,13 +1352,6 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.home-row-sub.wrap {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-height: 1.4;
-  white-space: normal;
-}
 .home-row-sub.text-error {
   color: var(--poor-ink);
 }
@@ -1362,11 +1365,6 @@
   font-size: var(--type-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-.home-row-action {
-  color: var(--accent-ink);
-  font-family: var(--font);
-  font-weight: 580;
 }
 .home-row-trailing {
   display: inline-flex;

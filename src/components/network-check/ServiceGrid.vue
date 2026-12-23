@@ -62,7 +62,7 @@ const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : ''
               <template v-else-if="svc.result">
                 <span v-if="svc.result.region" class="diag-region-pill" data-testid="service-region">{{ svc.result.region }}</span>
                 <span
-                  v-if="svc.result.elapsed_ms > 0"
+                  v-if="svc.result.elapsed_ms > 0 && svc.result.status !== 'failed'"
                   class="diag-latency"
                   :class="latencyTone(svc.result.elapsed_ms)"
                   data-testid="service-latency"
