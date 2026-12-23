@@ -948,6 +948,7 @@ describe('demo traffic scenarios', () => {
     expect(app.apps).toEqual([])
     for (const rows of [app.domains, app.nodes, app.daily]) expect(bytes(rows)).toBe(app.upload + app.download)
     expect(app.nodes.map((row) => row.name)).toContain('*direct*')
+    expect(app.folded_kinds).toEqual([])
     const linked = await backend.trafficInsights('custom', '2026-12-04', '2026-12-24')
     expect(bytes(linked.apps.filter((row) => row.name === 'Google Chrome'))).toBe(app.upload + app.download)
 
@@ -955,6 +956,32 @@ describe('demo traffic scenarios', () => {
     expect((await backend.trafficDetail('app', 'Google Chrome')).links_since).toBeNull()
     expect((await backend.trafficInsights('30d')).apps).toEqual([])
     expect((await backend.trafficHistory('30d')).entries.length).toBeGreaterThan(0)
+  })
+
+  it('tells folded domains and nodes from ones without traffic when busy', async () => {
+    const backend = createDemoBackend({ traffic: 'busy' })
+    const range = ['custom', '2026-12-20', '2026-12-24'] as const
+    const read = async (kind: 'app' | 'domain' | 'node', name: string) => {
+      const view = await backend.trafficDetail(kind, name, range[1], range[2])
+      return { ...view, total: view.upload + view.download }
+    }
+    const listed = await backend.trafficInsights(...range)
+    // Still ranked, but its links went to 其他.
+    expect(listed.domains.map((row) => row.name)).toContain('site-300.example')
+    const domain = await read('domain', 'site-300.example')
+    expect(domain).toMatchObject({ total: 0, folded_kinds: ['app', 'domain', 'node'] })
+    expect(domain.daily.every((day) => day.recorded)).toBe(true)
+    expect((await read('domain', 'site-010.example')).total).toBeGreaterThan(0)
+
+    const nodes = [...new Set((await backend.trafficHistory(...range)).entries.filter((row) => !row.direct).map((row) => row.node))]
+    const totals = await Promise.all(nodes.map(async (name) => (await read('node', name)).total))
+    expect(totals.filter((total) => total === 0)).toHaveLength(1)
+
+    // Folding moves bytes between names, never out of the total.
+    const app = await read('app', 'App 001')
+    expect(app.total).toBe(bytes(listed.apps.filter((row) => row.name === 'App 001')))
+    for (const rows of [app.domains, app.nodes, app.daily]) expect(bytes(rows)).toBe(app.total)
+    expect(app.domains.at(-1)?.name).toBe('*other*')
   })
 
   it('reaches the recorded limits when busy and rejects every read when failing', async () => {

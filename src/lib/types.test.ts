@@ -1062,6 +1062,7 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
       to: '2026-12-20',
       retention_days: 30,
       links_since: '2026-12-20',
+      folded_kinds: ['node', 'domain', 'group', 1],
       upload: 1,
       download: 2,
       direct: 3,
@@ -1069,12 +1070,13 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
       apps: [{ name: 'curl', upload: 1, download: 2, direct: 3 }, { upload: 4 }],
     })
     expect(detail).toMatchObject({ kind: 'node', links_since: '2026-12-20', proxy: 0, direct: 3, domains: [], nodes: [] })
+    expect(detail.folded_kinds).toEqual(['domain', 'node'])
     expect(detail.daily).toEqual([
       { date: '2026-12-19', upload: 0, download: 0, recorded: false },
       { date: '2026-12-20', upload: 1, download: 2, recorded: true },
     ])
     expect(detail.apps).toEqual([{ name: 'curl', upload: 1, download: 2, proxy: 0, direct: 3 }])
-    expect(normalizeTrafficDetail(null)).toMatchObject({ links_since: null, daily: [], apps: [] })
+    expect(normalizeTrafficDetail(null)).toMatchObject({ links_since: null, folded_kinds: [], daily: [], apps: [] })
     expect(
       normalizeNodeServiceProbeResults([{ node: 'JP 01', results: [{ id: 'chatgpt', name: 'ChatGPT', status: 'available', elapsed_ms: 80 }] }]),
     ).toMatchObject([{ node: 'JP 01', error: null }])

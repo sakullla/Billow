@@ -500,6 +500,7 @@ fn traffic_rpcs_share_the_app_contract_and_restores_apply_the_switches() {
     let found = detail();
     assert_eq!(found["enabled"], true);
     assert_eq!(found["links_since"], today);
+    assert_eq!(found["folded_kinds"], serde_json::json!([]));
     assert_eq!(found["domains"][0]["name"], "secret.example");
     assert_eq!(found["nodes"][0]["proxy"], 7);
     let (status, _, _) = http_request(addr, "POST", "/api/rpc/traffic_detail", &[], r#"{"kind":"nope","name":"x"}"#);
@@ -546,5 +547,39 @@ fn traffic_rpcs_share_the_app_contract_and_restores_apply_the_switches() {
     for name in ["traffic-history.json", "traffic-insights.json", "traffic-links.json"] {
         let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert!(!text.contains(&today), "{name}: {text}");
+    }
+}
+
+#[test]
+fn resolving_a_sync_conflict_applies_the_traffic_switches_at_once() {
+    let switches = |addr: SocketAddr| {
+        let history = rpc(addr, "traffic_history", Value::Null)["enabled"].clone();
+        let insights = rpc(addr, "traffic_detail", serde_json::json!({"kind":"app","name":"x"}))["enabled"].clone();
+        (history, insights)
+    };
+    let (dav, _files) = start_dav();
+    let account = serde_json::json!({"url":format!("http://{dav}"),"username":"u","password":"p"});
+    let source = tempfile::tempdir().unwrap();
+    let (_source_guard, source_addr) = start_panel(source.path(), &[]);
+    rpc(source_addr, "set_traffic_history", serde_json::json!({"enabled":true}));
+    rpc(source_addr, "set_traffic_insights", serde_json::json!({"enabled":true}));
+    rpc(source_addr, "set_webdav_settings", account.clone());
+    let synced = rpc(source_addr, "trigger_webdav_sync", Value::Null);
+    assert_eq!(synced["last_error"], Value::Null, "{synced}");
+
+    let merge = serde_json::json!({"merge_by_category":{"categories":{"app_settings":"remote"}}});
+    for resolution in [serde_json::json!("use_remote"), merge] {
+        // Local data that was never synced makes the first cycle stop at a conflict.
+        let dir = tempfile::tempdir().unwrap();
+        let (_guard, addr) = start_panel(dir.path(), &[]);
+        rpc(addr, "import_custom_nodes", serde_json::json!({"raw":"trojan://secret@example.com:443#Local"}));
+        rpc(addr, "set_webdav_settings", account.clone());
+        let paused = rpc(addr, "trigger_webdav_sync", Value::Null);
+        assert_eq!(paused["phase"], "conflict", "{paused}");
+        assert_eq!(switches(addr), (Value::Bool(false), Value::Bool(false)), "a paused sync changes nothing");
+
+        let resolved = rpc(addr, "resolve_webdav_sync_conflict", serde_json::json!({"resolution":resolution}));
+        assert_eq!(resolved["conflict"], Value::Null, "{resolved}");
+        assert_eq!(switches(addr), (Value::Bool(true), Value::Bool(true)), "{resolution}");
     }
 }

@@ -1506,6 +1506,13 @@ export interface TrafficDetailView {
   retention_days: number
   /** Earliest date with link data, whatever the range; null when there is none. */
   links_since: string | null
+  /**
+   * Dimensions that lost rows to `*other*` at the daily limit on any date of the range.
+   * When it includes `kind`, traffic of `name` may sit in `*other*`: its totals can be too
+   * low, and zero does not mean no traffic. The related lists have their own length limit,
+   * so they can end in `*other*` while this is empty.
+   */
+  folded_kinds: TrafficDetailKind[]
   upload: number
   download: number
   proxy: number
@@ -1527,6 +1534,7 @@ export function normalizeTrafficDetail(raw: unknown): TrafficDetailView {
     to: str(value.to),
     retention_days: num(value.retention_days) ?? 30,
     links_since: optStr(value.links_since),
+    folded_kinds: (['app', 'domain', 'node'] as const).filter((item) => list(value.folded_kinds).includes(item)),
     upload: num(value.upload) ?? 0,
     download: num(value.download) ?? 0,
     proxy: num(value.proxy) ?? 0,

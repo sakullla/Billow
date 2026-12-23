@@ -112,6 +112,10 @@ pub struct TrafficDetailView {
     pub retention_days: i64,
     /// The earliest date with link data in the file, whatever the range.
     pub links_since: Option<String>,
+    /// The dimensions that lost rows to [`OTHER`] at the daily limit on any date
+    /// of the range. When this holds `kind`, traffic of `name` may sit in
+    /// [`OTHER`], so its totals can be too low and zero does not mean no traffic.
+    pub folded_kinds: Vec<LinkKind>,
     #[serde(flatten)]
     pub totals: InsightTotals,
     pub daily: Vec<DetailDay>,
@@ -255,6 +259,7 @@ impl TrafficLinks {
             to: to.to_owned(),
             retention_days: RETENTION_DAYS,
             links_since: self.days.keys().next().cloned(),
+            folded_kinds: Vec::new(),
             totals: InsightTotals::default(),
             daily: Vec::new(),
             apps: Vec::new(),
@@ -267,11 +272,20 @@ impl TrafficLinks {
         let mut apps = BTreeMap::new();
         let mut domains = BTreeMap::new();
         let mut nodes = BTreeMap::new();
+        let mut folded = [false; 3];
         for date in (from..=to).map(date_from_days) {
             let day = self.days.get(&date);
             let mut sum = Bytes::default();
             for (app, domain, node, bytes) in day.into_iter().flat_map(|day| link_rows(&day.links)) {
                 let node_name = node.unwrap_or(DIRECT);
+                // `fold_day` gives up a row's domain before its node or app, and no
+                // host is called `*other*`. So the stored rows alone tell a folded
+                // day, and an app or node that merely has that name is not one.
+                if domain == OTHER {
+                    folded[0] |= app == OTHER;
+                    folded[1] = true;
+                    folded[2] |= node == Some(OTHER);
+                }
                 let own = match kind {
                     LinkKind::App => app,
                     LinkKind::Domain => domain,
@@ -305,6 +319,11 @@ impl TrafficLinks {
                 recorded: day.is_some(),
             });
         }
+        view.folded_kinds = [LinkKind::App, LinkKind::Domain, LinkKind::Node]
+            .into_iter()
+            .zip(folded)
+            .filter_map(|(kind, folded)| folded.then_some(kind))
+            .collect();
         let related = |mut rows: BTreeMap<String, InsightTotals>| {
             compact(&mut rows, MAX_RELATED);
             sorted_rows(rows)
@@ -538,6 +557,51 @@ mod tests {
         assert_eq!(by(&apps, direct), by(&original, direct));
         assert_eq!(by(&apps, all), by(&original, all));
         assert!(!fold_day(&mut apps, 3));
+    }
+
+    #[test]
+    fn details_tell_folded_items_from_items_without_traffic() {
+        use LinkKind::{App, Domain, Node};
+        const DOMAINS: &str = "2026-12-20";
+        const NODES: &str = "2026-12-21";
+        const APPS: &str = "2026-12-22";
+        const QUIET: &str = "2026-12-23";
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = links(&dir);
+        let over = MAX_ROWS + 200;
+        for date in [DOMAINS, NODES, APPS, QUIET] {
+            first.record(date, Some("tiny-app"), Some("tiny.com"), "tiny-node", false, 1, 0);
+        }
+        for index in 0..over {
+            let (app, node) = (format!("app{}", index / 40), format!("n{}", index % 40));
+            first.record(DOMAINS, Some("Chrome"), Some(&format!("d{index}.com")), "HK", false, 0, 100);
+            first.record(NODES, Some(&app), Some("a.com"), &node, false, 0, 100);
+            first.record(APPS, Some(&format!("app{index}")), Some("a.com"), "", true, 0, 100);
+        }
+        // Names a user can really have are not a sign of folding.
+        first.record(QUIET, Some(OTHER), Some("a.com"), OTHER, false, 1, 1);
+        assert!(first.detail(Domain, "tiny.com", DOMAINS, DOMAINS).folded_kinds.is_empty());
+        first.prune(TODAY);
+        first.save_if_dirty();
+
+        // The answer comes from the stored rows, so a restart does not change it.
+        for links in [&mut first, &mut links(&dir)] {
+            let mut read = |kind, name: &str, from: &str, to: &str| {
+                let view = links.detail(kind, name, from, to);
+                (view.totals.upload + view.totals.download, view.folded_kinds)
+            };
+            assert_eq!(read(Domain, "tiny.com", DOMAINS, DOMAINS), (0, vec![Domain]));
+            assert_eq!(read(Node, "tiny-node", DOMAINS, DOMAINS), (1, vec![Domain]), "nodes stay exact");
+            assert_eq!(read(Node, "tiny-node", NODES, NODES), (0, vec![Domain, Node]));
+            assert_eq!(read(App, "tiny-app", NODES, NODES), (1, vec![Domain, Node]));
+            assert_eq!(read(App, "tiny-app", APPS, APPS).0, 0);
+            assert!(read(App, "tiny-app", APPS, APPS).1.contains(&App));
+            // No folding inside the range: zero really is no traffic.
+            assert_eq!(read(Domain, "gone.com", QUIET, TODAY), (0, vec![]));
+            assert_eq!(read(Domain, "tiny.com", DOMAINS, TODAY), (1, vec![App, Domain, Node]));
+        }
+        let json = serde_json::to_value(first.detail(Node, "tiny-node", NODES, NODES)).unwrap();
+        assert_eq!(json["folded_kinds"], serde_json::json!(["domain", "node"]));
     }
 
     #[test]

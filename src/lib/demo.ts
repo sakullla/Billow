@@ -256,6 +256,8 @@ const DEMO_HOURLY_DAYS = 7
 const DEMO_INSIGHT_DAYS = 30
 /** Links started later than the insights, as after an update, so older dates have none. */
 const DEMO_LINK_DAYS = 21
+/** Busy domains sorting after this one are folded into 其他 in the links. */
+const DEMO_FOLDED_AFTER = 'site-280.example'
 const DEMO_TRAFFIC_ERROR = '流量统计没有读取'
 
 /** One app × domain × route bucket of a demo day. */
@@ -2283,6 +2285,18 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
+  /**
+   * The rows the links kept. The busy scenario folds its smallest domains, one whole node
+   * and the tail of the apps like the daily limit does, while the insights still list them.
+   */
+  function keptLink(row: DemoTrafficRow): DemoTrafficRow {
+    if (options.traffic !== 'busy') return row
+    const app = row.app === INSIGHT_OTHER
+    const node = !row.direct && row.node === names[names.length - 1]
+    if (!app && !node && !(row.domain > DEMO_FOLDED_AFTER)) return row
+    return { ...row, domain: INSIGHT_OTHER, node: node ? INSIGHT_OTHER : row.node }
+  }
+
   function trafficDetailView(
     kind: TrafficDetailKind,
     name: string,
@@ -2299,9 +2313,17 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const wanted = options.latin ? [name, delatinName(name)] : [name]
     const matched: DemoTrafficRow[] = []
     const daily: TrafficDetailView['daily'] = []
+    const folded = new Set<TrafficDetailKind>()
     for (let date = bounds.from; date <= bounds.to; date = shiftDateKey(date, 1)) {
       const recorded = hasLinks(date)
-      const rows = recorded ? trafficLinks.get(date)!.filter((row) => wanted.includes(names[kind](row))) : []
+      const kept = recorded ? trafficLinks.get(date)!.map(keptLink) : []
+      for (const row of options.traffic === 'busy' ? kept : []) {
+        if (row.domain !== INSIGHT_OTHER) continue
+        folded.add('domain')
+        if (row.app === INSIGHT_OTHER) folded.add('app')
+        if (row.node === INSIGHT_OTHER) folded.add('node')
+      }
+      const rows = kept.filter((row) => wanted.includes(names[kind](row)))
       matched.push(...rows)
       daily.push({
         date,
@@ -2321,6 +2343,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       to: bounds.to,
       retention_days: DEMO_INSIGHT_DAYS,
       links_since: [...trafficLinks.keys()].filter(hasLinks).sort()[0] ?? null,
+      folded_kinds: (['app', 'domain', 'node'] as const).filter((item) => folded.has(item)),
       upload: sum('upload'),
       download: sum('download'),
       proxy: sum('upload', false) + sum('download', false),
