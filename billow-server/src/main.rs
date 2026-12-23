@@ -46,6 +46,8 @@ mod takeover;
 mod traffic_history;
 #[path = "../../src-tauri/src/traffic_insights.rs"]
 mod traffic_insights;
+#[path = "../../src-tauri/src/traffic_links.rs"]
+mod traffic_links;
 #[path = "../../src-tauri/src/visual_rules.rs"]
 mod visual_rules;
 

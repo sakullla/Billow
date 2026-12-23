@@ -93,6 +93,8 @@ import {
   type ThemePreference,
   type LanguagePreference,
   type AppMode,
+  type TrafficDetailKind,
+  type TrafficDetailView,
   type TrafficHistoryView,
   type TrafficRange,
   type InsightsView,
@@ -638,6 +640,15 @@ export function createStore(backend: Backend) {
   const killSwitchBlock = ref<{ blocking: boolean; reason: string | null }>({ blocking: false, reason: null })
   /** App / domain rows of the stats dialog (R7); read only while insights are on. */
   const trafficInsights = shallowRef<InsightsView | null>(null)
+  const trafficInsightsBusy = ref(false)
+  const trafficInsightsError = ref<string | null>(null)
+  /** The drill-down on screen; a failed read keeps the previous one next to the reason. */
+  const trafficDetail = shallowRef<TrafficDetailView | null>(null)
+  const trafficDetailBusy = ref(false)
+  const trafficDetailError = ref<string | null>(null)
+  /** Only the newest request may write its result; clearing and closing count as newer. */
+  let trafficInsightsSeq = 0
+  let trafficDetailSeq = 0
   let pendingTrafficStats: typeof trafficStatsRange.value | null = null
   let trafficStatsLoad: Promise<TrafficHistoryView | undefined> | null = null
   const loaded = ref(false)
@@ -1203,6 +1214,8 @@ export function createStore(backend: Backend) {
     trafficStats.value = null
     trafficStatsError.value = null
     trafficStatsBusy.value = false
+    resetTrafficInsights(null)
+    closeTrafficDetail()
   }
 
   function refreshOpenTrafficStats() {
@@ -1230,6 +1243,10 @@ export function createStore(backend: Backend) {
   async function clearTrafficHistory() {
     try {
       await backend.clearTrafficHistory()
+      // The backend drops the insights and links folded from the history too.
+      if (trafficInsights.value) resetTrafficInsights(EMPTY_INSIGHTS())
+      else resetTrafficInsights(null)
+      closeTrafficDetail()
       await refreshOpenTrafficStats()
       toast(t('traffic.cleared'), 'success')
     } catch (error) {
@@ -1560,7 +1577,20 @@ export function createStore(backend: Backend) {
   /** Per-app / per-domain recording (R7); it rides on the traffic history recorder. */
   async function setTrafficInsights(enabled: boolean) {
     if (!(await setAppPreference('pref:insights', () => backend.setTrafficInsights(enabled)))) return
-    if (!enabled) trafficInsights.value = null
+    if (!enabled) {
+      resetTrafficInsights(null)
+      closeTrafficDetail()
+    }
+  }
+
+  const EMPTY_INSIGHTS = (): InsightsView => ({ apps: [], domains: [], proxy: 0, direct: 0 })
+
+  /** Replace the insight rows and drop any read still in flight. */
+  function resetTrafficInsights(view: InsightsView | null) {
+    trafficInsightsSeq += 1
+    trafficInsights.value = view
+    trafficInsightsBusy.value = false
+    trafficInsightsError.value = null
   }
 
   /** Today's usage card on Home (R7). */
@@ -1568,31 +1598,79 @@ export function createStore(backend: Backend) {
     await setAppPreference('pref:todayUsage', () => backend.setHomeTodayUsage(enabled))
   }
 
-  /** App and domain rows for a range (R7); nothing is read while insights are off. */
+  /**
+   * App and domain rows for a range (R7); nothing is read while insights are off.
+   * Resolves to null when a newer read or a clear replaced this one.
+   */
   async function loadTrafficInsights(
     range: TrafficRange = trafficStatsRange.value.range,
     from: string | null = trafficStatsRange.value.from,
     to: string | null = trafficStatsRange.value.to,
   ): Promise<InsightsView | null> {
     if (!app.value?.traffic_insights) {
-      trafficInsights.value = null
+      resetTrafficInsights(null)
       return null
     }
+    const seq = ++trafficInsightsSeq
+    trafficInsightsBusy.value = true
     try {
       const view = await backend.trafficInsights(range, from, to)
-      if (!stopped) trafficInsights.value = view
+      if (stopped || seq !== trafficInsightsSeq) return null
+      trafficInsights.value = view
+      trafficInsightsError.value = null
       return view
     } catch (error) {
-      toast(error instanceof Error ? error.message : String(error), 'error')
+      if (stopped || seq !== trafficInsightsSeq) return null
+      const reason = error instanceof Error ? error.message : String(error)
+      // A periodic refresh that keeps failing for the same reason says so once.
+      if (trafficInsightsError.value !== reason) toast(reason, 'error')
+      trafficInsightsError.value = reason
       return null
+    } finally {
+      if (seq === trafficInsightsSeq) trafficInsightsBusy.value = false
     }
   }
 
-  /** 清除洞察数据: only the insight rows; the traffic history stays (R7). */
+  /**
+   * Read one app, domain or node. The previous detail stays until the new one
+   * arrives, and also when the read fails. Resolves to null when superseded.
+   */
+  async function loadTrafficDetail(
+    kind: TrafficDetailKind,
+    name: string,
+    from: string | null = null,
+    to: string | null = null,
+  ): Promise<TrafficDetailView | null> {
+    const seq = ++trafficDetailSeq
+    trafficDetailBusy.value = true
+    trafficDetailError.value = null
+    try {
+      const view = await backend.trafficDetail(kind, name, from, to)
+      if (stopped || seq !== trafficDetailSeq) return null
+      trafficDetail.value = view
+      return view
+    } catch (error) {
+      if (stopped || seq !== trafficDetailSeq) return null
+      trafficDetailError.value = error instanceof Error ? error.message : String(error)
+      return null
+    } finally {
+      if (seq === trafficDetailSeq) trafficDetailBusy.value = false
+    }
+  }
+
+  function closeTrafficDetail() {
+    trafficDetailSeq += 1
+    trafficDetail.value = null
+    trafficDetailBusy.value = false
+    trafficDetailError.value = null
+  }
+
+  /** 清除洞察数据: the insight rows and their links; the traffic history stays (R7). */
   async function clearTrafficInsights() {
     try {
       await backend.clearTrafficInsights()
-      trafficInsights.value = app.value?.traffic_insights ? { apps: [], domains: [], proxy: 0, direct: 0 } : null
+      resetTrafficInsights(app.value?.traffic_insights ? EMPTY_INSIGHTS() : null)
+      closeTrafficDetail()
       toast(tr('已清除洞察数据'), 'success')
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), 'error')
@@ -2613,7 +2691,8 @@ export function createStore(backend: Backend) {
     profilesActionRequest.value = null
     rulesMatcherRequest.value = null
     bandwidthTestRequest.value = null
-    trafficInsights.value = null
+    resetTrafficInsights(null)
+    closeTrafficDetail()
     toastTimers.forEach((timer) => clearTimeout(timer))
     toastTimers.clear()
     toastMeta.clear()
@@ -3917,7 +3996,15 @@ export function createStore(backend: Backend) {
     setTrafficInsights,
     setHomeTodayUsage,
     trafficInsights,
+    trafficInsightsBusy,
+    trafficInsightsError,
     loadTrafficInsights,
+    /** App / domain / node drill-down of the traffic stats. */
+    trafficDetail,
+    trafficDetailBusy,
+    trafficDetailError,
+    loadTrafficDetail,
+    closeTrafficDetail,
     clearTrafficInsights,
     /** Kill Switch (R5). */
     killSwitch,

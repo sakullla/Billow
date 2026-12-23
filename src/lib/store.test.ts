@@ -4,6 +4,7 @@ import { defineComponent, effectScope, provide } from 'vue'
 import App from '../App.vue'
 import {
   createBackend,
+  demoOptionsFromUrl,
   normalizeBackupWritePassphrase,
   normalizeNodeTest,
   normalizeRemoteBackup,
@@ -29,6 +30,8 @@ import {
   normalizeExitIp,
   normalizeSnapshot,
   type Snapshot,
+  type InsightsView,
+  type TrafficDetailView,
   type TrafficHistoryView,
 } from './types'
 
@@ -810,6 +813,159 @@ describe('traffic history reads', () => {
     expect(await inFlight).toBeUndefined()
     expect(store.trafficStats.value).toBeNull()
     expect(store.trafficStatsRange.value.range).toBe('7d')
+  })
+})
+
+describe('traffic insights and detail reads', () => {
+  const insights = (name: string): InsightsView => ({
+    apps: [{ name, upload: 1, download: 1, proxy: 2, direct: 0 }],
+    domains: [],
+    proxy: 2,
+    direct: 0,
+  })
+
+  async function withInsights() {
+    const { store, backend } = setup()
+    store.app.value = { ...(await backend.appInfo()), traffic_history: true, traffic_insights: true }
+    return { store, backend }
+  }
+
+  it('never lets an older insights response replace a newer one or a clear', async () => {
+    const { store, backend } = await withInsights()
+    const first = deferred<InsightsView>()
+    const second = deferred<InsightsView>()
+    const third = deferred<InsightsView>()
+    vi.spyOn(backend, 'trafficInsights')
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise)
+
+    const old = store.loadTrafficInsights('today')
+    const latest = store.loadTrafficInsights('7d')
+    second.resolve(insights('new'))
+    expect((await latest)?.apps[0]?.name).toBe('new')
+    first.resolve(insights('old'))
+    expect(await old).toBeNull()
+    expect(store.trafficInsights.value?.apps[0]?.name).toBe('new')
+    expect(store.trafficInsightsBusy.value).toBe(false)
+
+    const beforeClear = store.loadTrafficInsights('today')
+    await store.clearTrafficInsights()
+    third.resolve(insights('cleared'))
+    expect(await beforeClear).toBeNull()
+    expect(store.trafficInsights.value?.apps).toEqual([])
+  })
+
+  it('keeps the rows on a failed refresh and reports a repeated reason once', async () => {
+    const { store, backend } = await withInsights()
+    const read = vi.spyOn(backend, 'trafficInsights').mockResolvedValue(insights('kept'))
+    await store.loadTrafficInsights('today')
+    read.mockRejectedValue(new Error('offline'))
+    await store.loadTrafficInsights('today')
+    await store.loadTrafficInsights('today')
+    expect(store.trafficInsights.value?.apps[0]?.name).toBe('kept')
+    expect(store.trafficInsightsError.value).toBe('offline')
+    expect(store.toasts.value.filter((item) => item.text.includes('offline'))).toHaveLength(1)
+    read.mockResolvedValue(insights('back'))
+    await store.loadTrafficInsights('today')
+    expect(store.trafficInsightsError.value).toBeNull()
+  })
+
+  it('shows only the newest detail, keeps it on failure and drops it on close', async () => {
+    const { store, backend } = await withInsights()
+    const detail = async (name: string) => ({ ...(await backend.trafficDetail('app', name)), name })
+    const [a, b] = [await detail('a'), await detail('b')]
+    const slow = deferred<TrafficDetailView>()
+    const late = deferred<TrafficDetailView>()
+    const read = vi.spyOn(backend, 'trafficDetail')
+      .mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce(b)
+      .mockRejectedValueOnce(new Error('busy'))
+      .mockReturnValueOnce(late.promise)
+
+    const first = store.loadTrafficDetail('app', 'a', '2026-12-01', '2026-12-02')
+    await store.loadTrafficDetail('domain', 'b')
+    slow.resolve(a)
+    expect(await first).toBeNull()
+    expect(store.trafficDetail.value).toBe(b)
+    expect(read.mock.calls).toEqual([['app', 'a', '2026-12-01', '2026-12-02'], ['domain', 'b', null, null]])
+
+    expect(await store.loadTrafficDetail('node', 'c')).toBeNull()
+    expect(store.trafficDetail.value).toBe(b)
+    expect(store.trafficDetailError.value).toBe('busy')
+
+    const pending = store.loadTrafficDetail('node', 'd')
+    expect(store.trafficDetailBusy.value).toBe(true)
+    store.closeTrafficDetail()
+    late.resolve(a)
+    expect(await pending).toBeNull()
+    expect(store.trafficDetail.value).toBeNull()
+    expect(store.trafficDetailBusy.value).toBe(false)
+  })
+})
+
+describe('demo traffic scenarios', () => {
+  type Sized = { upload: number; download: number }
+  const bytes = (rows: Sized[]) => rows.reduce((sum, row) => sum + row.upload + row.download, 0)
+
+  beforeEach(() => {
+    vi.setSystemTime(new Date(2026, 11, 24, 15, 30))
+  })
+
+  it('selects the scenario from the page address and leaves the default alone', async () => {
+    expect(demoOptionsFromUrl('?demo=latin').traffic).toBeUndefined()
+    expect(demoOptionsFromUrl('?demo=traffic').traffic).toBe('history')
+    expect(demoOptionsFromUrl('?demo=ios,traffic-busy').traffic).toBe('busy')
+    expect(demoOptionsFromUrl('?demo=traffic-fail').traffic).toBe('fail')
+    const plain = createDemoBackend()
+    expect(await plain.trafficHistory('30d')).toMatchObject({ enabled: false, entries: [], recorded_since: null })
+    expect((await plain.trafficDetail('app', 'Google Chrome')).links_since).toBeNull()
+  })
+
+  it('serves days, hours, insights and links that agree with each other', async () => {
+    const backend = createDemoBackend({ traffic: 'history' })
+    expect(await backend.appInfo()).toMatchObject({ traffic_history: true, traffic_insights: true })
+    const month = await backend.trafficHistory('30d')
+    expect(new Set(month.entries.map((row) => row.date)).size).toBe(30)
+    expect(month.recorded_since).toBe('2026-10-11')
+    expect(month.hourly_available).toBe(false)
+
+    for (const date of ['2026-12-24', '2026-12-20']) {
+      const day = await backend.trafficHistory('custom', date, date)
+      expect(day.hourly_available, date).toBe(true)
+      expect(bytes(day.hourly!), date).toBe(bytes(day.entries))
+      expect(bytes((await backend.trafficInsights('custom', date, date)).apps), date).toBe(bytes(day.entries))
+    }
+    const today = await backend.trafficHistory('today')
+    expect(today.hourly!.slice(16).every((slot) => slot.download === 0)).toBe(true)
+    const old = await backend.trafficHistory('custom', '2026-12-10', '2026-12-10')
+    expect(old).toMatchObject({ hourly_available: false, hourly: [] })
+    expect(old.entries.length).toBeGreaterThan(0)
+
+    const app = await backend.trafficDetail('app', 'Google Chrome', '2026-12-01', '2026-12-24')
+    expect(app.links_since).toBe('2026-12-04')
+    expect(app.daily.map((item) => item.recorded).indexOf(true)).toBe(3)
+    expect(app.apps).toEqual([])
+    for (const rows of [app.domains, app.nodes, app.daily]) expect(bytes(rows)).toBe(app.upload + app.download)
+    expect(app.nodes.map((row) => row.name)).toContain('*direct*')
+    const linked = await backend.trafficInsights('custom', '2026-12-04', '2026-12-24')
+    expect(bytes(linked.apps.filter((row) => row.name === 'Google Chrome'))).toBe(app.upload + app.download)
+
+    await backend.clearTrafficInsights()
+    expect((await backend.trafficDetail('app', 'Google Chrome')).links_since).toBeNull()
+    expect((await backend.trafficInsights('30d')).apps).toEqual([])
+    expect((await backend.trafficHistory('30d')).entries.length).toBeGreaterThan(0)
+  })
+
+  it('reaches the recorded limits when busy and rejects every read when failing', async () => {
+    const busy = await createDemoBackend({ traffic: 'busy' }).trafficInsights('30d')
+    expect(busy.apps).toHaveLength(101)
+    expect(busy.domains).toHaveLength(301)
+    expect(busy.apps[100]!.name).toBe('*other*')
+    const failing = createDemoBackend({ traffic: 'fail' })
+    await expect(failing.trafficHistory('today')).rejects.toThrow('流量统计没有读取')
+    await expect(failing.trafficInsights('today')).rejects.toThrow()
+    await expect(failing.trafficDetail('app', 'x')).rejects.toThrow()
   })
 })
 

@@ -1,6 +1,8 @@
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -421,5 +423,128 @@ fn shutdown_completes_with_browser_event_stream_open() {
         }
         assert!(Instant::now() < deadline, "SSE blocked shutdown");
         std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// A WebDAV folder in memory, enough for one sync cycle.
+fn start_dav() -> (SocketAddr, Arc<Mutex<BTreeMap<String, String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let files = Arc::new(Mutex::new(BTreeMap::new()));
+    let shared = files.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut length) = (String::new(), 0);
+            reader.read_line(&mut line).unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut parts = line.split_whitespace();
+            let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").to_string());
+            let mut files = shared.lock().unwrap();
+            let (status, reply) = match method {
+                "PUT" => {
+                    files.insert(path, String::from_utf8(body).unwrap());
+                    ("201 Created", String::new())
+                }
+                "GET" => match files.get(&path) {
+                    Some(text) => ("200 OK", text.clone()),
+                    None => ("404 Not Found", String::new()),
+                },
+                "PROPFIND" => ("207 Multi-Status", r#"<d:multistatus xmlns:d="DAV:"/>"#.to_string()),
+                _ => ("201 Created", String::new()),
+            };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+            let _ = stream.write_all(format!("{head}{reply}").as_bytes());
+        }
+    });
+    (addr, files)
+}
+
+#[test]
+fn traffic_rpcs_share_the_app_contract_and_restores_apply_the_switches() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: String| std::fs::write(dir.path().join(name), text).unwrap();
+    let (_guard, addr) = start_panel(dir.path(), &[]);
+    let today = rpc(addr, "traffic_history", Value::Null)["today"].as_str().unwrap().to_string();
+    write("traffic-history.json", format!(
+        r#"{{"version":2,"days":{{"{today}":[{{"profile":"A","group":"G","node":"HK","upload":3,"download":4}}]}},"hourly":{{"{today} 00":{{"upload":3,"download":4}}}}}}"#
+    ));
+    write("traffic-insights.json", format!(
+        r#"{{"version":1,"days":{{"{today}":{{"apps":{{"secret-app":{{"upload":3,"download":4,"proxy":7,"direct":0}}}},"domains":{{}}}}}}}}"#
+    ));
+    write("traffic-links.json", format!(
+        r#"{{"version":1,"days":{{"{today}":{{"secret-app":{{"secret.example":{{"nodes":{{"HK":[3,4]}}}}}}}}}}}}"#
+    ));
+    let detail_args = serde_json::json!({"kind":"app","name":"secret-app","from":today,"to":today});
+    let detail = || rpc(addr, "traffic_detail", detail_args.clone());
+
+    rpc(addr, "set_traffic_history", serde_json::json!({"enabled":true}));
+    rpc(addr, "set_traffic_insights", serde_json::json!({"enabled":true}));
+    let view = rpc(addr, "traffic_history", serde_json::json!({"range":"custom","from":today,"to":today}));
+    assert_eq!(view["hourly_available"], true);
+    assert_eq!(view["hourly"].as_array().unwrap().len(), 24);
+    assert_eq!(view["hourly_today"][0]["download"], 4);
+    assert_eq!(view["recorded_since"], today);
+    let found = detail();
+    assert_eq!(found["enabled"], true);
+    assert_eq!(found["links_since"], today);
+    assert_eq!(found["domains"][0]["name"], "secret.example");
+    assert_eq!(found["nodes"][0]["proxy"], 7);
+    let (status, _, _) = http_request(addr, "POST", "/api/rpc/traffic_detail", &[], r#"{"kind":"nope","name":"x"}"#);
+    assert_eq!(status, 400);
+
+    // The backup and the synced revision carry the switches, never the rows.
+    let exported = rpc(addr, "export_backup", Value::Null);
+    let backup = std::fs::read_to_string(exported.as_str().unwrap()).unwrap();
+    let (dav, files) = start_dav();
+    let account = serde_json::json!({"url":format!("http://{dav}"),"username":"u","password":"p"});
+    rpc(addr, "set_webdav_settings", account.clone());
+    let synced = rpc(addr, "trigger_webdav_sync", Value::Null);
+    assert_eq!(synced["last_error"], Value::Null, "{synced}");
+    let uploaded: Vec<String> = files.lock().unwrap().values().cloned().collect();
+    assert_eq!(uploaded.len(), 2, "one revision and its pointer");
+    for text in uploaded.iter().chain([&backup]) {
+        assert!(!text.contains("secret") && !text.contains("traffic-links"), "{text}");
+    }
+
+    // Restoring a backup resumes recording without a restart.
+    rpc(addr, "set_traffic_insights", serde_json::json!({"enabled":false}));
+    rpc(addr, "set_traffic_history", serde_json::json!({"enabled":false}));
+    assert_eq!(detail()["enabled"], false);
+    rpc(addr, "restore_backup_text", serde_json::json!({"text":backup}));
+    assert_eq!(rpc(addr, "traffic_history", Value::Null)["enabled"], true);
+    assert_eq!(detail()["enabled"], true);
+
+    // So does a pulled revision on another machine.
+    let other = tempfile::tempdir().unwrap();
+    let (_other_guard, other_addr) = start_panel(other.path(), &[]);
+    rpc(other_addr, "set_webdav_settings", account);
+    assert_eq!(rpc(other_addr, "traffic_detail", detail_args.clone())["enabled"], false);
+    let pulled = rpc(other_addr, "trigger_webdav_sync", Value::Null);
+    assert_eq!(pulled["last_error"], Value::Null, "{pulled}");
+    let pulled = rpc(other_addr, "traffic_detail", detail_args.clone());
+    assert_eq!(pulled["enabled"], true);
+    assert_eq!(pulled["links_since"], Value::Null);
+
+    // Clearing the insights drops the links; clearing the history drops all three.
+    rpc(addr, "clear_traffic_insights", Value::Null);
+    assert_eq!(detail()["links_since"], Value::Null);
+    assert_eq!(rpc(addr, "traffic_history", Value::Null)["entries"].as_array().unwrap().len(), 1);
+    rpc(addr, "clear_traffic_history", Value::Null);
+    for name in ["traffic-history.json", "traffic-insights.json", "traffic-links.json"] {
+        let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert!(!text.contains(&today), "{name}: {text}");
     }
 }

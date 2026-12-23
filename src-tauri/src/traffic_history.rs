@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::{civil_from_days, ConnectionTraffic, TrafficTotals};
 use crate::traffic_insights::{InsightsView, TrafficInsights};
+use crate::traffic_links::{LinkKind, TrafficDetailView, TrafficLinks};
 
 /// Records older than this many days (including today) are removed.
 pub const RETENTION_DAYS: i64 = 90;
@@ -69,8 +70,8 @@ pub struct HourlyTrafficPoint {
     pub download: u64,
 }
 
-/// Full stats view including today's 24 hourly slots (R8).
-#[allow(dead_code)]
+/// Full stats view including today's 24 hourly slots (R8). The app and
+/// billow-server both return exactly this shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrafficHistoryView {
     pub enabled: bool,
@@ -80,6 +81,13 @@ pub struct TrafficHistoryView {
     pub to: String,
     pub entries: Vec<DatedTrafficEntry>,
     pub hourly_today: Vec<HourlyTrafficPoint>,
+    /// The 24 slots of a single-day range; empty for longer ranges and for days
+    /// without hourly data.
+    pub hourly: Vec<HourlyTrafficPoint>,
+    /// Tells "no hourly data for this day" apart from 24 slots of zero traffic.
+    pub hourly_available: bool,
+    /// The earliest date with history, so earlier days are not read as zero.
+    pub recorded_since: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -296,6 +304,8 @@ pub struct TrafficHistory {
     dirty: bool,
     /// Per-app / per-domain insights folded from the same samples (R7).
     insights: TrafficInsights,
+    /// App × domain × node links, switched and cleared together with the insights.
+    links: TrafficLinks,
 }
 
 impl TrafficHistory {
@@ -311,8 +321,10 @@ impl TrafficHistory {
 
     pub fn new(path: PathBuf) -> Self {
         let insights = TrafficInsights::new(path.with_file_name("traffic-insights.json"));
+        let links = TrafficLinks::new(path.with_file_name("traffic-links.json"));
         Self {
             insights,
+            links,
             path,
             enabled: false,
             loaded: false,
@@ -431,6 +443,7 @@ impl TrafficHistory {
         if !self.enabled {
             self.insights.release_if_idle();
         }
+        self.release_idle_links();
     }
 
     /// Reflect the stored insights switch (R7). Insights are only recorded
@@ -438,6 +451,20 @@ impl TrafficHistory {
     pub fn set_insights_enabled(&mut self, enabled: bool) {
         self.insights.set_enabled(enabled);
         self.sync_meta_decoding();
+        if !enabled {
+            self.links.save_if_dirty();
+        }
+        self.release_idle_links();
+    }
+
+    fn records_links(&self) -> bool {
+        self.enabled && self.insights.enabled()
+    }
+
+    fn release_idle_links(&mut self) {
+        if !self.records_links() {
+            self.links.release();
+        }
     }
 
     pub fn insights_enabled(&self) -> bool {
@@ -447,7 +474,7 @@ impl TrafficHistory {
     /// The recorder decodes host and process only while both switches are on (R7, R9).
     fn sync_meta_decoding(&self) {
         crate::diagnostics::TRAFFIC_META.store(
-            self.enabled && self.insights.enabled(),
+            self.records_links(),
             std::sync::atomic::Ordering::Relaxed,
         );
     }
@@ -457,9 +484,38 @@ impl TrafficHistory {
         self.insights.view(from, to)
     }
 
-    /// "Clear insights data": the history rows stay (R7).
+    /// One app, domain or node with its trend and related rows.
+    pub fn detail(
+        &mut self,
+        kind: LinkKind,
+        name: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        today: &str,
+    ) -> TrafficDetailView {
+        let (start, end) = range_bounds("custom", from, to, today);
+        self.links.load_if_needed();
+        self.links.prune(today);
+        let mut view = self.links.detail(kind, name, &start, &end);
+        view.enabled = self.records_links();
+        if !view.enabled {
+            self.links.save_if_dirty();
+            self.links.release();
+        }
+        view
+    }
+
+    /// "Clear insights data": the links go too, the history rows stay (R7).
     pub fn clear_insights(&mut self) {
         self.insights.clear();
+        self.links.clear();
+        self.release_idle_links();
+    }
+
+    /// "Clear history": the insights and links folded from it go too.
+    pub fn clear_all(&mut self) {
+        self.clear();
+        self.clear_insights();
     }
 
     /// Reserve a sample before querying the controller. A later checkpoint
@@ -711,14 +767,10 @@ impl TrafficHistory {
             hour_download = hour_download.saturating_add(download);
             if self.insights.enabled() {
                 let meta = connection.meta.as_ref();
-                self.insights.record(
-                    date,
-                    meta.and_then(|meta| meta.process.as_deref()),
-                    meta.and_then(|meta| meta.host.as_deref()),
-                    direct,
-                    upload,
-                    download,
-                );
+                let app = meta.and_then(|meta| meta.process.as_deref());
+                let host = meta.and_then(|meta| meta.host.as_deref());
+                self.insights.record(date, app, host, direct, upload, download);
+                self.links.record(date, app, host, node, direct, upload, download);
             }
             if totals.is_none() {
                 if let Some(aggregate) = &mut self.aggregate {
@@ -764,6 +816,8 @@ impl TrafficHistory {
             self.save_if_dirty();
             self.insights.prune(date);
             self.insights.save_if_dirty();
+            self.links.prune(date);
+            self.links.save_if_dirty();
         }
     }
 
@@ -810,8 +864,23 @@ impl TrafficHistory {
         self.release_if_idle();
     }
 
+    /// Whether the hourly slots of `date` mean something. Outside the hourly
+    /// window, or for a day recorded before hourly buckets existed, they do not.
+    fn has_hourly(&self, date: &str, today: &str) -> bool {
+        let (Some(day), Some(today)) = (parse_date(date), parse_date(today)) else {
+            return false;
+        };
+        if day <= today - HOURLY_RETENTION_DAYS {
+            return false;
+        }
+        let recorded = (0u8..24).any(|hour| self.hourly.contains_key(&format_hour_key(date, hour)));
+        recorded
+            || !self.days.get(date).is_some_and(|buckets| {
+                day_entries(buckets).any(|entry| entry.upload > 0 || entry.download > 0)
+            })
+    }
+
     /// Always returns 24 local-hour slots (`0..24`) for `date` (`YYYY-MM-DD`).
-    #[allow(dead_code)]
     pub fn hourly_for_date(&self, date: &str) -> Vec<HourlyTrafficPoint> {
         let normalized = parse_date(date).map(date_from_days);
         (0u8..24)
@@ -831,8 +900,7 @@ impl TrafficHistory {
     }
 
     /// Build a complete [`TrafficHistoryView`] for the requested range, including
-    /// today's 24 hourly buckets (`hourly_today`).
-    #[allow(dead_code)]
+    /// today's 24 hourly buckets (`hourly_today`) and those of a single-day range.
     pub fn view(
         &mut self,
         range: &str,
@@ -846,6 +914,9 @@ impl TrafficHistory {
         let enabled = self.enabled;
         let entries = self.entries(&start, &end);
         let hourly_today = self.hourly_for_date(today);
+        let hourly_available = start == end && self.has_hourly(&start, today);
+        let hourly = if hourly_available { self.hourly_for_date(&start) } else { Vec::new() };
+        let recorded_since = self.days.keys().next().cloned();
         if !enabled {
             self.save_if_dirty();
             self.release_if_idle();
@@ -858,6 +929,9 @@ impl TrafficHistory {
             to: end,
             entries,
             hourly_today,
+            hourly,
+            hourly_available,
+            recorded_since,
         }
     }
 
@@ -924,6 +998,7 @@ impl TrafficHistory {
 
     pub fn save_if_dirty(&mut self) {
         self.insights.save_if_dirty();
+        self.links.save_if_dirty();
         if !self.dirty {
             return;
         }
@@ -1289,6 +1364,121 @@ mod tests {
         history.set_insights_enabled(false);
         assert!(history.record(date, "A", &[row("c1", 40, 60)]));
         assert!(history.insights(date, date).apps.is_empty());
+    }
+
+    #[test]
+    fn links_follow_both_switches_and_match_the_insights() {
+        let mut history = temporary_history("links");
+        let path = history.path().to_path_buf();
+        let links_path = path.with_file_name("traffic-links.json");
+        let date = "2026-12-10";
+        let row = |id: &str, bytes| {
+            with_meta(connection(id, &["HK", "Proxy"], bytes, 2 * bytes), Some("curl"), Some("api.github.com"))
+        };
+        let direct = |id: &str, bytes| with_meta(connection(id, &["DIRECT"], bytes, bytes), Some("curl"), None);
+        let detail = |history: &mut TrafficHistory| {
+            history.detail(LinkKind::App, "curl", Some(date), Some(date), date)
+        };
+
+        // The history alone, or the insights alone, record no links.
+        history.set_enabled(true);
+        history.record(date, "A", &[row("c1", 0)]);
+        history.record(date, "A", &[row("c1", 10)]);
+        history.set_enabled(false);
+        history.set_insights_enabled(true);
+        assert!(!history.record(date, "A", &[row("c1", 20)]));
+        let empty = detail(&mut history);
+        assert!(!empty.enabled && empty.links_since.is_none() && !empty.daily[0].recorded);
+        assert!(!links_path.exists());
+
+        history.set_enabled(true);
+        history.record(date, "A", &[row("c1", 20)]);
+        assert!(history.record(date, "A", &[row("c1", 30), direct("c2", 4)]));
+        let view = detail(&mut history);
+        assert!(view.enabled);
+        assert_eq!((view.totals.upload, view.totals.download), (14, 24));
+        assert_eq!(history.insights(date, date).apps[0].totals, view.totals);
+        let nodes: Vec<_> = view.nodes.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(nodes, ["HK", crate::traffic_links::DIRECT]);
+        let domains: Vec<_> = view.domains.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(domains, ["github.com", crate::traffic_links::UNKNOWN]);
+
+        // Off keeps the rows readable from disk; clearing works while off.
+        history.set_insights_enabled(false);
+        assert!(history.record(date, "A", &[row("c1", 90)]));
+        let kept = detail(&mut history);
+        assert!(!kept.enabled);
+        assert_eq!(kept.totals, view.totals);
+        history.clear_insights();
+        assert!(detail(&mut history).links_since.is_none());
+        assert!(!history.entries(date, date).is_empty(), "the history stays");
+
+        history.set_insights_enabled(true);
+        assert!(history.record(date, "A", &[row("c1", 95)]));
+        history.clear_all();
+        assert!(history.entries(date, date).is_empty());
+        assert!(history.insights(date, date).apps.is_empty());
+        assert!(detail(&mut history).links_since.is_none());
+        assert!(!fs::read_to_string(&links_path).unwrap().contains("curl"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn files_from_before_links_stay_complete_whatever_the_links_file_holds() {
+        for links in [None, Some("{broken"), Some(r#"{"version":7,"days":{}}"#)] {
+            let path = temporary_history("links-upgrade").path().to_path_buf();
+            let dir = path.parent().unwrap().to_path_buf();
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(&path, r#"{"version":2,"days":{"2026-12-10":[{"profile":"A","group":"G","node":"HK","upload":3,"download":4}]}}"#).unwrap();
+            let insights = r#"{"version":1,"days":{"2026-12-10":{"apps":{"curl":{"upload":3,"download":4,"proxy":7,"direct":0}},"domains":{}}}}"#;
+            fs::write(dir.join("traffic-insights.json"), insights).unwrap();
+            if let Some(links) = links {
+                fs::write(dir.join("traffic-links.json"), links).unwrap();
+            }
+            let mut history = TrafficHistory::new(path);
+            history.set_enabled(true);
+            history.set_insights_enabled(true);
+            let detail = history.detail(LinkKind::App, "curl", Some("2026-12-10"), None, "2026-12-11");
+            assert_eq!(detail.links_since, None);
+            assert!(detail.daily.iter().all(|day| !day.recorded));
+            assert_eq!(history.daily("2026-12-10", "2026-12-10"), vec![("2026-12-10".into(), 3, 4)]);
+            assert_eq!(history.insights("2026-12-10", "2026-12-10").apps[0].name, "curl");
+            history.save_if_dirty();
+            let text = fs::read_to_string(dir.join("traffic-insights.json")).unwrap();
+            assert!(text.contains(r#""version":1"#), "{text}");
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn a_single_day_carries_its_hours_and_says_when_there_are_none() {
+        let mut history = temporary_history("hourly-day");
+        history.set_enabled(true);
+        let today = "2026-12-20";
+        history.record_at_hour("2026-12-08", 1, "A", &[connection("s", &["X"], 0, 0)]);
+        history.record_at_hour("2026-12-08", 1, "A", &[connection("a", &["X"], 1, 1)]);
+        history.record_at_hour("2026-12-18", 9, "A", &[connection("b", &["X"], 5, 7)]);
+        let day = |history: &mut TrafficHistory, date: &str| history.view("custom", Some(date), Some(date), today);
+
+        let recorded = day(&mut history, "2026-12-18");
+        assert!(recorded.hourly_available);
+        assert_eq!(recorded.hourly.len(), 24);
+        assert_eq!(recorded.hourly[9], HourlyTrafficPoint { hour: 9, upload: 5, download: 7 });
+        assert_eq!(recorded.hourly_today.len(), 24);
+        assert_eq!(recorded.recorded_since.as_deref(), Some("2026-12-08"));
+        // A quiet day inside the window is a real zero.
+        let quiet = day(&mut history, "2026-12-14");
+        assert!(quiet.hourly_available && quiet.hourly.len() == 24);
+        // Past the hourly window there is nothing to show.
+        for date in ["2026-12-13", "2026-12-08"] {
+            let old = day(&mut history, date);
+            assert!(!old.hourly_available && old.hourly.is_empty(), "{date}");
+        }
+        // Daily rows without hourly buckets come from an older version.
+        history.hourly.clear();
+        assert!(!day(&mut history, "2026-12-18").hourly_available);
+        let week = history.view("7d", None, None, today);
+        assert!(!week.hourly_available && week.hourly.is_empty());
     }
 
     #[test]

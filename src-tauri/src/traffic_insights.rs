@@ -44,7 +44,7 @@ pub struct InsightTotals {
 }
 
 impl InsightTotals {
-    fn add(&mut self, other: &InsightTotals) {
+    pub(crate) fn add(&mut self, other: &InsightTotals) {
         self.upload = self.upload.saturating_add(other.upload);
         self.download = self.download.saturating_add(other.download);
         self.proxy = self.proxy.saturating_add(other.proxy);
@@ -304,7 +304,7 @@ fn add_bucket(map: &mut BTreeMap<String, InsightTotals>, name: &str, delta: &Ins
 
 /// Keep the `limit` largest entries and sum the rest into [`OTHER`]. Returns
 /// whether anything was folded.
-fn compact(map: &mut BTreeMap<String, InsightTotals>, limit: usize) -> bool {
+pub(crate) fn compact(map: &mut BTreeMap<String, InsightTotals>, limit: usize) -> bool {
     let named = map.len() - usize::from(map.contains_key(OTHER));
     if named <= limit {
         return false;
@@ -323,7 +323,7 @@ fn compact(map: &mut BTreeMap<String, InsightTotals>, limit: usize) -> bool {
     true
 }
 
-fn sorted_rows(map: BTreeMap<String, InsightTotals>) -> Vec<InsightRow> {
+pub(crate) fn sorted_rows(map: BTreeMap<String, InsightTotals>) -> Vec<InsightRow> {
     let mut rows: Vec<InsightRow> = map.into_iter().map(|(name, totals)| InsightRow { name, totals }).collect();
     rows.sort_by(|left, right| {
         // "Other" always goes last, whatever its size.

@@ -394,3 +394,18 @@ describe('createWebBackend', () => {
     expect(es.closed).toBe(true)
   })
 })
+
+describe('traffic RPCs on billow-server', () => {
+  it('posts the detail request and normalizes the shared view', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse({ enabled: true, kind: 'domain', name: 'a.com', links_since: '2026-12-20', upload: 1, daily: [], apps: [{ name: 'curl', upload: 1 }] }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const view = await createWebBackend().trafficDetail('domain', 'a.com', '2026-12-19')
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(url).toBe('/api/rpc/traffic_detail')
+    expect(JSON.parse(String(init?.body))).toEqual({ kind: 'domain', name: 'a.com', from: '2026-12-19', to: null })
+    expect(view).toMatchObject({ kind: 'domain', links_since: '2026-12-20', download: 0, nodes: [] })
+    expect(view.apps[0]).toEqual({ name: 'curl', upload: 1, download: 0, proxy: 0, direct: 0 })
+  })
+})

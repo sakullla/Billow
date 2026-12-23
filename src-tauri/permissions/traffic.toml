@@ -24,6 +24,11 @@ description = "Enables the traffic_insights command without any pre-configured s
 commands.allow = ["traffic_insights"]
 
 [[permission]]
+identifier = "allow-traffic-detail"
+description = "Enables the traffic_detail command without any pre-configured scope."
+commands.allow = ["traffic_detail"]
+
+[[permission]]
 identifier = "allow-clear-traffic-insights"
 description = "Enables the clear_traffic_insights command without any pre-configured scope."
 commands.allow = ["clear_traffic_insights"]

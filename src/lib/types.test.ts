@@ -32,6 +32,7 @@ import {
   normalizeSnapshotDiffView,
   normalizeSnapshotMeta,
   normalizeSyncStatus,
+  normalizeTrafficDetail,
   normalizeTrafficHistory,
   normalizeVisualRulesPreview,
   normalizeWifiSceneStatus,
@@ -1039,6 +1040,41 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
     })
     expect(traffic.hourly_today).toHaveLength(24)
     expect(traffic.hourly_today?.[9]).toEqual({ hour: 9, upload: 100, download: 500 })
+    // Missing hours are unavailable, not 24 slots of zero.
+    expect(traffic).toMatchObject({ hourly: [], hourly_available: false, recorded_since: null })
+    const day = normalizeTrafficHistory({
+      today: '2026-12-20',
+      from: '2026-12-18',
+      to: '2026-12-18',
+      hourly: [{ hour: 3, upload: 1, download: 2 }, { hour: 24, upload: 9, download: 9 }],
+      hourly_available: true,
+      recorded_since: '2026-12-01',
+    })
+    expect(day.hourly).toHaveLength(24)
+    expect(day.hourly?.[3]).toEqual({ hour: 3, upload: 1, download: 2 })
+    expect(day).toMatchObject({ hourly_available: true, recorded_since: '2026-12-01' })
+
+    const detail = normalizeTrafficDetail({
+      enabled: true,
+      kind: 'node',
+      name: '*direct*',
+      from: '2026-12-19',
+      to: '2026-12-20',
+      retention_days: 30,
+      links_since: '2026-12-20',
+      upload: 1,
+      download: 2,
+      direct: 3,
+      daily: [{ date: '2026-12-19', recorded: false }, { date: '2026-12-20', upload: 1, download: 2, recorded: true }, null],
+      apps: [{ name: 'curl', upload: 1, download: 2, direct: 3 }, { upload: 4 }],
+    })
+    expect(detail).toMatchObject({ kind: 'node', links_since: '2026-12-20', proxy: 0, direct: 3, domains: [], nodes: [] })
+    expect(detail.daily).toEqual([
+      { date: '2026-12-19', upload: 0, download: 0, recorded: false },
+      { date: '2026-12-20', upload: 1, download: 2, recorded: true },
+    ])
+    expect(detail.apps).toEqual([{ name: 'curl', upload: 1, download: 2, proxy: 0, direct: 3 }])
+    expect(normalizeTrafficDetail(null)).toMatchObject({ links_since: null, daily: [], apps: [] })
     expect(
       normalizeNodeServiceProbeResults([{ node: 'JP 01', results: [{ id: 'chatgpt', name: 'ChatGPT', status: 'available', elapsed_ms: 80 }] }]),
     ).toMatchObject([{ node: 'JP 01', error: null }])

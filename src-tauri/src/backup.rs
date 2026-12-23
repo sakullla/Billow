@@ -1947,6 +1947,7 @@ mod tests {
         // Device-local switches and insight rows never enter a backup.
         assert!(!text.contains("node_probe") && !text.contains("kill_switch"), "{text}");
         assert!(!text.contains("traffic-insights"), "{text}");
+        assert!(!text.contains("traffic-links") && !text.contains("\"days\""), "{text}");
         let parsed = parse(&text).unwrap();
         assert_eq!(parsed, file);
         assert_eq!(parsed.profiles.profiles[0].hide_threshold, 5);
@@ -1992,6 +1993,7 @@ mod tests {
             "\"height\"",
             "\"last_entry\"",
             "traffic-history",
+            "traffic-links",
             "\"entries\"",
         ] {
             assert!(!text.contains(absent), "{absent} must not be in a backup:\n{text}");

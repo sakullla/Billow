@@ -16,8 +16,11 @@ import {
   DEFAULT_BANDWIDTH_MAX_DURATION_MS,
   DEFAULT_LANDING_PRESETS,
   DNS_QUERY_TYPES,
+  INSIGHT_OTHER,
+  INSIGHT_UNKNOWN_APP,
   LANDING_GROUP_NAME,
   RUNTIME_LOG_LEVELS,
+  TRAFFIC_DIRECT,
   VISUAL_RULE_TYPES,
   defaultLandingPresets,
   defaultTailscaleRoutingState,
@@ -67,6 +70,7 @@ import {
   type ExitIpInfo,
   type FullOverridePreview,
   type HourlyTrafficPoint,
+  type InsightRow,
   type InsightsView,
   type KillSwitchEvent,
   type LeakCheck,
@@ -129,6 +133,8 @@ import {
   type TailscaleStatus,
   type ThemePreference,
   type TrafficHistoryEntry,
+  type TrafficDetailKind,
+  type TrafficDetailView,
   type TrafficHistoryView,
   type TrafficRange,
   type UwpApp,
@@ -239,6 +245,84 @@ interface DemoOptions {
   packetTunnel?: boolean
   /** Override Linux system proxy environment capability & WM guidance (R6). */
   linuxSystemProxy?: LinuxSystemProxyStatus | null
+  /**
+   * Traffic stats with recorded data (`?demo=traffic`), at the size limits
+   * (`traffic-busy`), or with every read failing (`traffic-fail`).
+   */
+  traffic?: 'history' | 'busy' | 'fail'
+}
+
+const DEMO_HOURLY_DAYS = 7
+const DEMO_INSIGHT_DAYS = 30
+/** Links started later than the insights, as after an update, so older dates have none. */
+const DEMO_LINK_DAYS = 21
+const DEMO_TRAFFIC_ERROR = '流量统计没有读取'
+
+/** One app × domain × route bucket of a demo day. */
+interface DemoTrafficRow {
+  profile: string
+  app: string
+  domain: string
+  group: string
+  node: string
+  direct: boolean
+  upload: number
+  download: number
+}
+
+/** app, domain, group (empty: direct), daily download in MB */
+const DEMO_USAGE: [string, string, string, number][] = [
+  ['Google Chrome', 'youtube.com', '流媒体', 1450],
+  ['Google Chrome', 'google.com', '节点选择', 210],
+  ['Google Chrome', 'github.com', '节点选择', 160],
+  ['Google Chrome', 'bilibili.com', '', 620],
+  ['Google Chrome', '*other*', '节点选择', 90],
+  ['Safari', 'netflix.com', '流媒体', 880],
+  ['Safari', 'wikipedia.org', '节点选择', 45],
+  ['Safari', 'apple.com', '', 130],
+  ['Telegram', 'telegram.org', '节点选择', 240],
+  ['Telegram', '*unknown*', '节点选择', 75],
+  ['Code', 'github.com', '节点选择', 95],
+  ['Code', 'openai.com', 'OpenAI', 38],
+  ['Discord', 'discord.com', '节点选择', 150],
+  ['微信', 'qq.com', '', 180],
+  ['node', 'npmjs.org', '节点选择', 60],
+  ['curl', 'example.com', '', 4],
+  ['*unknown*', 'icloud.com', '', 110],
+  ['*unknown*', '*unknown*', '节点选择', 22],
+]
+
+/** Share of a day's traffic per local hour: quiet nights, a busy evening. */
+const DEMO_HOUR_WEIGHTS = [2, 1, 0, 0, 0, 0, 1, 3, 6, 9, 8, 7, 9, 7, 6, 7, 8, 9, 11, 15, 19, 21, 16, 8]
+
+/** A repeatable 0..1 value, so screenshots of the same day look the same. */
+function demoNoise(...seed: number[]): number {
+  let hash = 2166136261
+  for (const value of seed) hash = Math.imul(hash ^ (value + 0x9e37), 16777619)
+  hash = Math.imul(hash ^ (hash >>> 15), 2246822519)
+  return ((hash ^ (hash >>> 13)) >>> 0) / 4294967296
+}
+
+/** The rows of the day `age` days ago; `share` is how much of the day has passed. */
+function demoTrafficRows(age: number, share: number, nodes: readonly string[], busy: boolean): DemoTrafficRow[] {
+  const profile = age > 45 ? '备用机场' : '星河云'
+  const usage: [string, string, string, number][] = busy
+    ? Array.from({ length: 900 }, (_, index) => [
+        index % 101 === 100 ? '*other*' : `App ${String((index % 101) + 1).padStart(3, '0')}`,
+        index % 301 === 300 ? '*other*' : `site-${String((index % 301) + 1).padStart(3, '0')}.example`,
+        ['节点选择', '流媒体', 'OpenAI', ''][index % 4]!,
+        900 / (1 + (index % 101)) + 300 / (1 + (index % 301)),
+      ])
+    : DEMO_USAGE
+  // Weekday swings and quiet days keep the bars from looking flat.
+  const level = 0.45 + demoNoise(age, 7) * 0.9
+  return usage.flatMap(([app, domain, group, megabytes], index) => {
+    const direct = group === ''
+    const node = direct ? '' : nodes[Math.floor(demoNoise(age, index, 3) * (busy ? nodes.length : 4))]!
+    const download = Math.round(megabytes * 1e6 * level * (0.4 + demoNoise(age, index) * 1.2) * share)
+    const upload = Math.round(download * (0.03 + demoNoise(index, 11) * 0.12))
+    return download > 0 ? [{ profile, app, domain, group, node, direct, upload, download }] : []
+  })
 }
 
 /** Fixed `/dns/query` answers the demo returns per record type (R31). */
@@ -650,6 +734,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const trafficDays = new Map<string, Map<string, TrafficHistoryEntry>>()
   const trafficHourly = new Map<string, { upload: number; download: number }>()
   const trafficBaselines = new Map<string, { upload: number; download: number }>()
+  /** App × domain × route rows by date: the drill-down, and the insights of a traffic scenario. */
+  const trafficLinks = new Map<string, DemoTrafficRow[]>()
+  const linksFrom = shiftDateKey(localDateKey(), -(DEMO_LINK_DAYS - 1))
+  if (options.traffic) seedTraffic(options.traffic === 'busy')
   const DIRECT_POLICIES = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE'])
 
   const groupsDef = (): { name: string; type: string; proxies: string[] }[] => [
@@ -2072,35 +2160,175 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       if (!upload && !download) continue
       const direct = DIRECT_POLICIES.has(node.toUpperCase()) || DIRECT_POLICIES.has(group.toUpperCase())
-      const rowGroup = direct ? '' : group || node
-      const rowNode = direct ? '' : node
-      const key = `${profile}\u001f${rowGroup}\u001f${rowNode}\u001f${direct ? 1 : 0}`
-      let day = trafficDays.get(date)
-      if (!day) {
-        day = new Map()
-        trafficDays.set(date, day)
-      }
-      const entry = day.get(key) ?? {
-        date,
+      const sample = {
         profile,
-        group: rowGroup,
-        node: rowNode,
+        app: row.process || '*unknown*',
+        domain: row.host.split('.').slice(-2).join('.') || '*unknown*',
+        group: direct ? '' : group || node,
+        node: direct ? '' : node,
         direct,
-        upload: 0,
-        download: 0,
+        upload,
+        download,
       }
-      entry.upload += upload
-      entry.download += download
-      day.set(key, entry)
-      const hour = String(new Date().getHours()).padStart(2, '0')
-      const hourKey = `${date} ${hour}`
-      const hourBucket = trafficHourly.get(hourKey) ?? { upload: 0, download: 0 }
-      hourBucket.upload += upload
-      hourBucket.download += download
-      trafficHourly.set(hourKey, hourBucket)
+      addTraffic(date, sample)
+      addTrafficHour(date, new Date().getHours(), upload, download)
+      if (app.traffic_insights) addTrafficLink(date, sample)
     }
     for (const id of [...trafficBaselines.keys()]) {
       if (!seen.has(id)) trafficBaselines.delete(id)
+    }
+  }
+
+  function addTraffic(date: string, row: DemoTrafficRow) {
+    const { profile, group, node, direct } = row
+    const key = `${profile}\u001f${group}\u001f${node}\u001f${direct ? 1 : 0}`
+    let day = trafficDays.get(date)
+    if (!day) {
+      day = new Map()
+      trafficDays.set(date, day)
+    }
+    const entry = day.get(key) ?? { date, profile, group, node, direct, upload: 0, download: 0 }
+    entry.upload += row.upload
+    entry.download += row.download
+    day.set(key, entry)
+  }
+
+  function addTrafficHour(date: string, hour: number, upload: number, download: number) {
+    const key = `${date} ${String(hour).padStart(2, '0')}`
+    const bucket = trafficHourly.get(key) ?? { upload: 0, download: 0 }
+    bucket.upload += upload
+    bucket.download += download
+    trafficHourly.set(key, bucket)
+  }
+
+  function addTrafficLink(date: string, row: DemoTrafficRow) {
+    const rows = trafficLinks.get(date) ?? []
+    const known = rows.find(
+      (item) => item.app === row.app && item.domain === row.domain && item.node === row.node && item.direct === row.direct,
+    )
+    if (known) {
+      known.upload += row.upload
+      known.download += row.download
+    } else {
+      rows.push({ ...row })
+    }
+    trafficLinks.set(date, rows)
+  }
+
+  /** Fill the history, hours and links of a traffic scenario; every view adds up to the same bytes. */
+  function seedTraffic(busy: boolean) {
+    trafficRecording = true
+    trafficSeed = true
+    app = { ...app, traffic_history: true, traffic_insights: true }
+    const today = localDateKey()
+    const hour = new Date().getHours()
+    const all = DEMO_HOUR_WEIGHTS.reduce((sum, weight) => sum + weight, 0)
+    for (let age = 0; age < (busy ? 90 : 75); age += 1) {
+      const date = shiftDateKey(today, -age)
+      const weights = age === 0 ? DEMO_HOUR_WEIGHTS.slice(0, hour + 1) : DEMO_HOUR_WEIGHTS
+      const passed = weights.reduce((sum, weight) => sum + weight, 0)
+      const rows = demoTrafficRows(age, passed / all, names, busy)
+      let upload = 0
+      let download = 0
+      for (const row of rows) {
+        addTraffic(date, row)
+        upload += row.upload
+        download += row.download
+      }
+      if (age < DEMO_INSIGHT_DAYS) trafficLinks.set(date, rows)
+      if (age >= DEMO_HOURLY_DAYS) continue
+      // Differences of running totals keep the hours equal to the day.
+      let weight = 0
+      let done = { upload: 0, download: 0 }
+      weights.forEach((value, index) => {
+        weight += value
+        const next = {
+          upload: Math.round((upload * weight) / passed),
+          download: Math.round((download * weight) / passed),
+        }
+        addTrafficHour(date, index, next.upload - done.upload, next.download - done.download)
+        done = next
+      })
+    }
+  }
+
+  /** Sum rows by name, largest first with 其他 last, like the backend. */
+  function rankTraffic(rows: DemoTrafficRow[], name: (row: DemoTrafficRow) => string): InsightRow[] {
+    const totals = new Map<string, InsightRow>()
+    for (const row of rows) {
+      const key = name(row)
+      const total = totals.get(key) ?? { name: key, upload: 0, download: 0, proxy: 0, direct: 0 }
+      total.upload += row.upload
+      total.download += row.download
+      total[row.direct ? 'direct' : 'proxy'] += row.upload + row.download
+      totals.set(key, total)
+    }
+    return [...totals.values()].sort(
+      (left, right) =>
+        Number(left.name === INSIGHT_OTHER) - Number(right.name === INSIGHT_OTHER) ||
+        right.upload + right.download - (left.upload + left.download),
+    )
+  }
+
+  function trafficInsightsView(range: TrafficRange, from?: string | null, to?: string | null): InsightsView {
+    const bounds = trafficBounds(range, from, to)
+    const rows = [...trafficLinks].flatMap(([date, day]) => (date >= bounds.from && date <= bounds.to ? day : []))
+    const apps = rankTraffic(rows, (row) => row.app)
+    return {
+      apps,
+      // Connections without a host only skip the domain side.
+      domains: rankTraffic(rows.filter((row) => row.domain !== INSIGHT_UNKNOWN_APP), (row) => row.domain),
+      proxy: apps.reduce((sum, row) => sum + row.proxy, 0),
+      direct: apps.reduce((sum, row) => sum + row.direct, 0),
+    }
+  }
+
+  function trafficDetailView(
+    kind: TrafficDetailKind,
+    name: string,
+    from?: string | null,
+    to?: string | null,
+  ): TrafficDetailView {
+    const bounds = trafficBounds('custom', from, to)
+    const hasLinks = (date: string) => (options.traffic === 'busy' || date >= linksFrom) && trafficLinks.has(date)
+    const names: Record<TrafficDetailKind, (row: DemoTrafficRow) => string> = {
+      app: (row) => row.app,
+      domain: (row) => row.domain,
+      node: (row) => (row.direct ? TRAFFIC_DIRECT : row.node),
+    }
+    const wanted = options.latin ? [name, delatinName(name)] : [name]
+    const matched: DemoTrafficRow[] = []
+    const daily: TrafficDetailView['daily'] = []
+    for (let date = bounds.from; date <= bounds.to; date = shiftDateKey(date, 1)) {
+      const recorded = hasLinks(date)
+      const rows = recorded ? trafficLinks.get(date)!.filter((row) => wanted.includes(names[kind](row))) : []
+      matched.push(...rows)
+      daily.push({
+        date,
+        upload: rows.reduce((sum, row) => sum + row.upload, 0),
+        download: rows.reduce((sum, row) => sum + row.download, 0),
+        recorded,
+      })
+    }
+    const sum = (key: 'upload' | 'download', direct?: boolean) =>
+      matched.reduce((total, row) => total + (direct === undefined || row.direct === direct ? row[key] : 0), 0)
+    const related = (other: TrafficDetailKind) => (other === kind ? [] : rankTraffic(matched, names[other]))
+    return {
+      enabled: trafficRecording && Boolean(app.traffic_insights),
+      kind,
+      name,
+      from: bounds.from,
+      to: bounds.to,
+      retention_days: DEMO_INSIGHT_DAYS,
+      links_since: [...trafficLinks.keys()].filter(hasLinks).sort()[0] ?? null,
+      upload: sum('upload'),
+      download: sum('download'),
+      proxy: sum('upload', false) + sum('download', false),
+      direct: sum('upload', true) + sum('download', true),
+      daily,
+      apps: related('app'),
+      domains: related('domain'),
+      nodes: related('node'),
     }
   }
 
@@ -2139,10 +2367,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         right.date.localeCompare(left.date) ||
         right.upload + right.download - (left.upload + left.download),
     )
-    const hourly_today: HourlyTrafficPoint[] = Array.from({ length: 24 }, (_, hour) => {
-      const bucket = trafficHourly.get(`${bounds.today} ${String(hour).padStart(2, '0')}`)
+    const hoursOf = (date: string): HourlyTrafficPoint[] => Array.from({ length: 24 }, (_, hour) => {
+      const bucket = trafficHourly.get(`${date} ${String(hour).padStart(2, '0')}`)
       return { hour, upload: bucket?.upload ?? 0, download: bucket?.download ?? 0 }
     })
+    const hourlyAvailable =
+      bounds.from === bounds.to && bounds.from > shiftDateKey(bounds.today, -DEMO_HOURLY_DAYS)
     return {
       enabled: trafficRecording,
       retention_days: TRAFFIC_RETENTION_DAYS,
@@ -2150,7 +2380,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       from: bounds.from,
       to: bounds.to,
       entries,
-      hourly_today,
+      hourly_today: hoursOf(bounds.today),
+      hourly: hourlyAvailable ? hoursOf(bounds.from) : [],
+      hourly_available: hourlyAvailable,
+      recorded_since: [...trafficDays.keys()].sort()[0] ?? null,
     }
   }
 
@@ -3008,6 +3241,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       return app
     },
     async trafficHistory(range, from, to) {
+      if (options.traffic === 'fail') throw new Error(DEMO_TRAFFIC_ERROR)
       const view = trafficHistoryView(range, from, to)
       return options.latin ? latinize(view) : view
     },
@@ -3025,6 +3259,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async clearTrafficHistory() {
       // Clearing the history removes the insight rows too.
       insightsCleared = true
+      trafficLinks.clear()
       trafficDays.clear()
       trafficHourly.clear()
       trafficBaselines.clear()
@@ -3321,7 +3556,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       app = { ...app, home_today_usage: enabled }
       return app
     },
-    async trafficInsights() {
+    async trafficInsights(range, from, to) {
+      if (options.traffic === 'fail') throw new Error(DEMO_TRAFFIC_ERROR)
+      if (options.traffic) {
+        const recorded = trafficInsightsView(range, from, to)
+        return options.latin ? latinize(recorded) : recorded
+      }
       const view: InsightsView = { apps: [], domains: [], proxy: 0, direct: 0 }
       if (insightsCleared || !app.traffic_insights) return view
       const row = (name: string, download: number, direct = 0) => ({
@@ -3339,8 +3579,14 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       }
       return view
     },
+    async trafficDetail(kind, name, from, to) {
+      if (options.traffic === 'fail') throw new Error(DEMO_TRAFFIC_ERROR)
+      const view = trafficDetailView(kind, name, from, to)
+      return options.latin ? latinize(view) : view
+    },
     async clearTrafficInsights() {
       insightsCleared = true
+      trafficLinks.clear()
     },
     async killSwitchStatus() {
       return {

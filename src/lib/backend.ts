@@ -31,6 +31,7 @@ import {
   normalizeTailscaleLogoutResult,
   normalizeTailscalePingResult,
   normalizeTailscaleStatus,
+  normalizeTrafficDetail,
   normalizeTrafficHistory,
   normalizeInsights,
   normalizeKillSwitchEvent,
@@ -107,6 +108,8 @@ import {
   type TailscalePingResult,
   type TailscaleStatus,
   type ThemePreference,
+  type TrafficDetailKind,
+  type TrafficDetailView,
   type TrafficHistoryView,
   type TrafficRange,
   type InsightsView,
@@ -373,7 +376,7 @@ export interface Backend {
   trafficHistory(range: TrafficRange, from?: string | null, to?: string | null): Promise<TrafficHistoryView>
   /** Turn traffic recording on or off (R43); off keeps the existing rows. */
   setTrafficRecording(enabled: boolean): Promise<AppInfo>
-  /** Delete every recorded row; recording may continue afterwards. */
+  /** Delete every recorded row, insights and links included; recording may continue afterwards. */
   clearTrafficHistory(): Promise<void>
   /** Export traffic stats CSV/JSON to a native file (returns saved path) or null in browser/demo mode (R8). */
   exportTrafficStats(filename: string, content: string): Promise<string | null>
@@ -414,7 +417,14 @@ export interface Backend {
   setHomeTodayUsage(enabled: boolean): Promise<AppInfo>
   /** App and domain rows for a range (R7). */
   trafficInsights(range: TrafficRange, from?: string | null, to?: string | null): Promise<InsightsView>
-  /** Delete the insight rows only; the traffic history stays. */
+  /** One app, domain or node: totals, daily trend and the related rows of the other two kinds. */
+  trafficDetail(
+    kind: TrafficDetailKind,
+    name: string,
+    from?: string | null,
+    to?: string | null,
+  ): Promise<TrafficDetailView>
+  /** Delete the insight rows and their links; the traffic history stays. */
   clearTrafficInsights(): Promise<void>
   /** Kill Switch preference, platform support and current block (R5). */
   killSwitchStatus(): Promise<KillSwitchStatus>
@@ -1148,6 +1158,10 @@ function createRpcBackend(transport: RpcTransport): Backend {
       normalizeInsights(
         await call<unknown>('traffic_insights', { range, from: from ?? null, to: to ?? null }),
       ),
+    trafficDetail: async (kind, name, from, to) =>
+      normalizeTrafficDetail(
+        await call<unknown>('traffic_detail', { kind, name, from: from ?? null, to: to ?? null }),
+      ),
     clearTrafficInsights: () => call<void>('clear_traffic_insights'),
     killSwitchStatus: async () => normalizeKillSwitchStatus(await call<unknown>('kill_switch_status')),
     setKillSwitch: (enabled, allowLan) =>
@@ -1449,7 +1463,7 @@ export function createWebBackend(options?: WebBackendOptions): Backend {
   })
 }
 
-/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. */
+/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). */
 export function demoOptionsFromUrl(search?: string) {
   const rawSearch = search ?? (typeof window !== 'undefined' ? window.location.search : '')
   if (search === undefined && typeof window === 'undefined') return {}
@@ -1472,6 +1486,8 @@ export function demoOptionsFromUrl(search?: string) {
     longNames: flags.includes('long'),
     big: flags.includes('big'),
     latin: flags.includes('latin'),
+    traffic: (['fail', 'busy'] as const).find((name) => flags.includes(`traffic-${name}`))
+      ?? (flags.includes('traffic') ? ('history' as const) : undefined),
   }
 }
 

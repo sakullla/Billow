@@ -1460,22 +1460,87 @@ export interface InsightsView {
   direct: number
 }
 
+function insightRows(input: unknown): InsightRow[] {
+  return list(input).flatMap((item) => {
+    const row = obj(item)
+    const name = str(row.name)
+    if (!name) return []
+    return [{
+      name,
+      upload: num(row.upload) ?? 0,
+      download: num(row.download) ?? 0,
+      proxy: num(row.proxy) ?? 0,
+      direct: num(row.direct) ?? 0,
+    }]
+  })
+}
+
 export function normalizeInsights(raw: unknown): InsightsView {
   const value = obj(raw)
-  const rows = (input: unknown) =>
-    list(input).flatMap((item) => {
-      const row = obj(item)
-      const name = str(row.name)
-      if (!name) return []
-      return [{
-        name,
-        upload: num(row.upload) ?? 0,
-        download: num(row.download) ?? 0,
-        proxy: num(row.proxy) ?? 0,
-        direct: num(row.direct) ?? 0,
-      } satisfies InsightRow]
-    })
-  return { apps: rows(value.apps), domains: rows(value.domains), proxy: num(value.proxy) ?? 0, direct: num(value.direct) ?? 0 }
+  return { apps: insightRows(value.apps), domains: insightRows(value.domains), proxy: num(value.proxy) ?? 0, direct: num(value.direct) ?? 0 }
+}
+
+// ── Traffic drill-down ──
+
+/** The node name standing for direct traffic; `*other*` and `*unknown*` work as in the insights. */
+export const TRAFFIC_DIRECT = '*direct*'
+
+export type TrafficDetailKind = 'app' | 'domain' | 'node'
+
+/** One date of the detail trend; `recorded` is false when the date has no link data at all. */
+export interface TrafficDetailDay {
+  date: string
+  upload: number
+  download: number
+  recorded: boolean
+}
+
+/** One app, domain or node over a range. The list of its own kind is always empty. */
+export interface TrafficDetailView {
+  /** Whether links are being recorded right now. */
+  enabled: boolean
+  kind: TrafficDetailKind
+  name: string
+  from: string
+  to: string
+  retention_days: number
+  /** Earliest date with link data, whatever the range; null when there is none. */
+  links_since: string | null
+  upload: number
+  download: number
+  proxy: number
+  direct: number
+  daily: TrafficDetailDay[]
+  apps: InsightRow[]
+  domains: InsightRow[]
+  nodes: InsightRow[]
+}
+
+export function normalizeTrafficDetail(raw: unknown): TrafficDetailView {
+  const value = obj(raw)
+  const kind = str(value.kind)
+  return {
+    enabled: Boolean(value.enabled),
+    kind: kind === 'domain' || kind === 'node' ? kind : 'app',
+    name: str(value.name),
+    from: str(value.from),
+    to: str(value.to),
+    retention_days: num(value.retention_days) ?? 30,
+    links_since: optStr(value.links_since),
+    upload: num(value.upload) ?? 0,
+    download: num(value.download) ?? 0,
+    proxy: num(value.proxy) ?? 0,
+    direct: num(value.direct) ?? 0,
+    daily: list(value.daily).flatMap((item) => {
+      const day = obj(item)
+      const date = str(day.date)
+      if (!date) return []
+      return [{ date, upload: num(day.upload) ?? 0, download: num(day.download) ?? 0, recorded: Boolean(day.recorded) }]
+    }),
+    apps: insightRows(value.apps),
+    domains: insightRows(value.domains),
+    nodes: insightRows(value.nodes),
+  }
 }
 
 // ── Kill Switch (R5) ──
@@ -1976,6 +2041,12 @@ export interface TrafficHistoryView {
   to: string
   entries: TrafficHistoryEntry[]
   hourly_today?: HourlyTrafficPoint[]
+  /** The 24 slots of a single-day range; empty unless `hourly_available`. */
+  hourly?: HourlyTrafficPoint[]
+  /** False when the day has no hourly data, which is not the same as zero traffic. */
+  hourly_available?: boolean
+  /** Earliest date with history; null before anything was recorded. */
+  recorded_since?: string | null
 }
 
 /** Local `YYYY-MM-DD`; a traffic day is the user's calendar day. */
@@ -2015,24 +2086,24 @@ export function normalizeTrafficHistory(raw: unknown): TrafficHistoryView {
       download: count(item.download),
     })
   }
-  const hourlyMap = new Map<number, HourlyTrafficPoint>()
-  const rawHourly = Array.isArray(value.hourly_today) ? value.hourly_today : []
-  for (const row of rawHourly) {
-    if (!row || typeof row !== 'object') continue
-    const item = row as Record<string, unknown>
-    const hour = typeof item.hour === 'number' && Number.isInteger(item.hour) && item.hour >= 0 && item.hour <= 23
-      ? item.hour
-      : null
-    if (hour === null) continue
-    hourlyMap.set(hour, {
-      hour,
-      upload: count(item.upload),
-      download: count(item.download),
-    })
+  const hours = (input: unknown): HourlyTrafficPoint[] => {
+    const hourlyMap = new Map<number, HourlyTrafficPoint>()
+    for (const row of Array.isArray(input) ? input : []) {
+      if (!row || typeof row !== 'object') continue
+      const item = row as Record<string, unknown>
+      const hour = typeof item.hour === 'number' && Number.isInteger(item.hour) && item.hour >= 0 && item.hour <= 23
+        ? item.hour
+        : null
+      if (hour === null) continue
+      hourlyMap.set(hour, {
+        hour,
+        upload: count(item.upload),
+        download: count(item.download),
+      })
+    }
+    return Array.from({ length: 24 }, (_, hour) => hourlyMap.get(hour) ?? { hour, upload: 0, download: 0 })
   }
-  const hourly_today: HourlyTrafficPoint[] = Array.from({ length: 24 }, (_, hour) =>
-    hourlyMap.get(hour) ?? { hour, upload: 0, download: 0 },
-  )
+  const hourlyAvailable = value.hourly_available === true
   return {
     enabled: Boolean(value.enabled),
     retention_days: count(value.retention_days) || 90,
@@ -2040,7 +2111,10 @@ export function normalizeTrafficHistory(raw: unknown): TrafficHistoryView {
     from: text(value.from) || today,
     to: text(value.to) || today,
     entries,
-    hourly_today,
+    hourly_today: hours(value.hourly_today),
+    hourly: hourlyAvailable ? hours(value.hourly) : [],
+    hourly_available: hourlyAvailable,
+    recorded_since: text(value.recorded_since) || null,
   }
 }
 

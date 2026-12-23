@@ -29,6 +29,7 @@ mod takeover;
 mod tray;
 mod traffic_history;
 mod traffic_insights;
+mod traffic_links;
 mod resources;
 mod visual_rules;
 mod wifi_scene;
@@ -5543,22 +5544,11 @@ fn traffic_insights(
     state.history.insights(&start, &end)
 }
 
-/// "清除洞察数据": the history rows stay (R7).
+/// "清除洞察数据": the links go too, the history rows stay (R7).
 #[tauri::command(async)]
 fn clear_traffic_insights(app: AppHandle) {
     let store = app.state::<TrafficStore>();
     store.lock().history.clear_insights();
-}
-
-/// One stats read: the switch, the retained window and the aggregated rows.
-#[derive(serde::Serialize)]
-struct TrafficHistoryView {
-    enabled: bool,
-    retention_days: i64,
-    today: String,
-    from: String,
-    to: String,
-    entries: Vec<traffic_history::DatedTrafficEntry>,
 }
 
 /// Rows for the selected range. The dialog groups them by profile, group or node;
@@ -5569,33 +5559,26 @@ fn traffic_history(
     range: String,
     from: Option<String>,
     to: Option<String>,
-) -> TrafficHistoryView {
+) -> traffic_history::TrafficHistoryView {
     let today = traffic_history::today();
-    let (start, end) = traffic_history::range_bounds(&range, from.as_deref(), to.as_deref(), &today);
-    let (enabled, entries) = {
-        let store = app.state::<TrafficStore>();
-        let mut state = store.lock();
-        let history = &mut state.history;
-        // The stats view is the one place that always sees the clock, so expired
-        // days are dropped here even while recording is off.
-        history.load_if_needed();
-        history.prune(&today);
-        let enabled = history.enabled();
-        let entries = history.entries(&start, &end);
-        if !enabled {
-            history.save_if_dirty();
-            history.release_if_idle();
-        }
-        (enabled, entries)
-    };
-    TrafficHistoryView {
-        enabled,
-        retention_days: traffic_history::RETENTION_DAYS,
-        today,
-        from: start,
-        to: end,
-        entries,
-    }
+    let store = app.state::<TrafficStore>();
+    let mut state = store.lock();
+    state.history.view(&range, from.as_deref(), to.as_deref(), &today)
+}
+
+/// One app, domain or node with its daily trend and related rows.
+#[tauri::command(async)]
+fn traffic_detail(
+    app: AppHandle,
+    kind: traffic_links::LinkKind,
+    name: String,
+    from: Option<String>,
+    to: Option<String>,
+) -> traffic_links::TrafficDetailView {
+    let today = traffic_history::today();
+    let store = app.state::<TrafficStore>();
+    let mut state = store.lock();
+    state.history.detail(kind, &name, from.as_deref(), to.as_deref(), &today)
 }
 
 /// Turn recording on or off (R43). Off keeps the recorded rows on disk.
@@ -5625,13 +5608,11 @@ fn set_traffic_history(app: AppHandle, enabled: bool) -> AppInfo {
     app_info(app)
 }
 
-/// Clearing the history also clears the insights folded from it (R7).
+/// Clearing the history also clears the insights and links folded from it (R7).
 #[tauri::command(async)]
 fn clear_traffic_history(app: AppHandle) {
     let store = app.state::<TrafficStore>();
-    let mut state = store.lock();
-    state.history.clear();
-    state.history.clear_insights();
+    store.lock().history.clear_all();
 }
 
 const MAX_TRAFFIC_EXPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -9518,6 +9499,7 @@ pub fn run() {
             set_traffic_history,
             clear_traffic_history,
             traffic_insights,
+            traffic_detail,
             clear_traffic_insights,
             set_exit_ip_details,
             set_insecure_node_marks,

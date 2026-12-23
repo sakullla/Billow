@@ -22,6 +22,7 @@
     "allow-set-traffic-history",
     "allow-clear-traffic-history",
     "allow-traffic-insights",
+    "allow-traffic-detail",
     "allow-clear-traffic-insights",
     "allow-set-traffic-insights",
     "allow-set-home-today-usage",

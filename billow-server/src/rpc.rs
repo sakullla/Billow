@@ -357,6 +357,20 @@ impl ServerState {
         write_shell_state(&self.data_dir.join("shell.json"), state)
     }
 
+    /// Adopt the settings a restore or sync brought in. The recorder follows the
+    /// restored switches at once instead of after the next start.
+    fn apply_restored_shell(&self, restored: ShellState) {
+        let (history, insights) = (restored.traffic_history, restored.traffic_insights);
+        {
+            let mut state = self.shell.lock().unwrap_or_else(|p| p.into_inner());
+            *state = restored;
+            let _ = self.persist_shell(&state);
+        }
+        let mut traffic = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+        traffic.set_enabled(history);
+        traffic.set_insights_enabled(insights);
+    }
+
     fn kernel_home_path(&self) -> PathBuf {
         self.data_dir.join("runtime")
     }
@@ -2127,7 +2141,7 @@ impl ServerState {
                 self.traffic
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .clear();
+                    .clear_all();
                 Ok(json!(null))
             }
             "traffic_insights" => {
@@ -2142,6 +2156,14 @@ impl ServerState {
                     .unwrap_or_else(|p| p.into_inner())
                     .insights(&start, &end);
                 to_json(view)
+            }
+            "traffic_detail" => {
+                let kind = parse_field(&args, &["kind"])?;
+                let name = req_str(&args, &["name"])?;
+                let from = opt_str(&args, &["from"]);
+                let to = opt_str(&args, &["to"]);
+                let mut history = self.traffic.lock().unwrap_or_else(|p| p.into_inner());
+                to_json(history.detail(kind, name, from, to, &crate::traffic_history::today()))
             }
             "clear_traffic_insights" => {
                 self.traffic
@@ -2251,11 +2273,7 @@ impl ServerState {
                     let Session { book, runtime, .. } = &mut *s;
                     book.restore_backup(merged.profiles, &client, runtime)?
                 };
-                {
-                    let mut st = self.shell.lock().unwrap_or_else(|p| p.into_inner());
-                    *st = shell_after;
-                    let _ = self.persist_shell(&st);
-                }
+                self.apply_restored_shell(shell_after);
                 self.emit_snapshot(&snap);
                 to_json(snap)
             }
@@ -2447,11 +2465,7 @@ impl ServerState {
                         let Session { book, runtime, .. } = &mut *s;
                         book.restore_backup(merged.profiles, &client, runtime)?
                     };
-                    {
-                        let mut sh = self.shell.lock().unwrap_or_else(|p| p.into_inner());
-                        *sh = shell_after;
-                        let _ = self.persist_shell(&sh);
-                    }
+                    self.apply_restored_shell(shell_after);
                     self.emit_snapshot(&snap);
                     Ok(backup::canonical_content_hash(&self.current_backup_file()))
                 };
@@ -2507,11 +2521,7 @@ impl ServerState {
                         let Session { book, runtime, .. } = &mut *s;
                         book.restore_backup(merged.profiles, &client, runtime)?
                     };
-                    {
-                        let mut sh = self.shell.lock().unwrap_or_else(|p| p.into_inner());
-                        *sh = shell_after;
-                        let _ = self.persist_shell(&sh);
-                    }
+                    self.apply_restored_shell(shell_after);
                     self.emit_snapshot(&snap);
                     Ok(backup::canonical_content_hash(&self.current_backup_file()))
                 };
