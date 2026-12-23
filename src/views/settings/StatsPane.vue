@@ -122,7 +122,7 @@ function queryExitIpNow() {
         <SettingsRow
           v-if="app.traffic_history"
           :title="tr('流量洞察')"
-          :description="tr('额外按应用和域名统计用量与代理占比，只保存在本机')"
+          :description="tr('按应用、域名和节点统计用量，并记录三者的关联；仅存于本机，保留 30 天')"
           setting="traffic-insights"
           data-testid="traffic-insights-setting"
         >

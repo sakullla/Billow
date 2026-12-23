@@ -1210,6 +1210,8 @@ describe('SettingsView & panes (T7)', () => {
       await store.setTrafficRecording(true)
       await flushPromises()
       expect(toggle('traffic-insights-toggle')).toBe('false')
+      const insights = wrapper.get('[data-testid="traffic-insights-setting"]').text()
+      for (const part of ['应用、域名和节点', '关联', '仅存于本机', '保留 30 天']) expect(insights).toContain(part)
       expect(toggle('home-today-usage-toggle')).toBe('false')
       await wrapper.get('[data-testid="traffic-insights-toggle"]').trigger('click')
       await flushPromises()

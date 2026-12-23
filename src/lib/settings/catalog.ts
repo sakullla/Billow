@@ -508,8 +508,8 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     id: 'traffic-insights',
     tab: 'stats',
     title: () => tr('流量洞察'),
-    description: () => tr('额外按应用和域名统计用量与代理占比，只保存在本机'),
-    keywords: 'insights app domain top ranking proxy ratio 洞察 应用 域名 排行 占比',
+    description: () => tr('按应用、域名和节点统计用量，并记录三者的关联；仅存于本机，保留 30 天'),
+    keywords: 'insights app domain node link top ranking proxy ratio 洞察 应用 域名 节点 关联 排行 占比',
     requires: { setting: 'traffic-history', hint: () => tr('请先开启「流量历史」') },
   },
   {

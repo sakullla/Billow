@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import DailyBars from './DailyBars.vue'
 import EmptyState from './EmptyState.vue'
 import Icon from './Icon.vue'
@@ -7,358 +7,526 @@ import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
 import Toggle from './Toggle.vue'
+import TrafficDetail from './traffic/TrafficDetail.vue'
+import TrafficRanking from './traffic/TrafficRanking.vue'
+import TrafficSummary, { type SummaryChange } from './traffic/TrafficSummary.vue'
+import {
+  clockLabel,
+  comparisonGapLabel,
+  comparisonLabel,
+  dayLabel,
+  daySlots,
+  fullDayLabel,
+  hourSlots,
+  hourTitle,
+  periodTitle,
+  spanLabel,
+} from './traffic/labels'
+import { historyRows, insightRowsOf, sortRows, sumUsage, type TrafficRow, type TrafficSort, type TrafficTarget, type Usage } from './traffic/rows'
 import { formatBytes } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { insightNameLabel } from '../lib/i18n/diagnostics'
 import { useStore } from '../lib/store'
-import { useVirtualList } from '../lib/ui/virtual'
+import { trafficPreferences, type TrafficPeriodKind, type TrafficStatsGrouping } from '../lib/toolResults'
+import { trafficCsv, trafficExportName, trafficJson, type TrafficExport } from '../lib/trafficExport'
 import {
-  INSIGHT_OTHER,
-  INSIGHT_UNKNOWN_APP,
-  localDateKey,
-  shiftDateKey,
-  type InsightRow,
-  type TrafficGrouping,
-  type TrafficRange,
-} from '../lib/types'
+  addDays,
+  clipSpan,
+  includesDay,
+  isDateKey,
+  oldestDay,
+  pageAnchor,
+  periodSpan,
+  planComparison,
+  relativeChange,
+  sameSpan,
+  spanLength,
+  type DateSpan,
+} from '../lib/trafficPeriods'
+import { INSIGHT_UNKNOWN_APP, localDateKey, type HourlyTrafficPoint, type TrafficHistoryView } from '../lib/types'
+import { layerDepth, registerLayer } from '../lib/ui/focus'
+import { useServerMode } from '../lib/webSession'
 
 /**
- * Traffic stats (R43): the switch state, today / 7 / 30 / custom ranges inside
- * the retention window (full-width segments), grouping by profile, group,
- * node, app or domain (one scrolling pill row that keeps the choice in view),
- * the total with its share per row, and daily bars. Export and clearing sit in
- * the ··· menu; clearing always asks first. With nothing to show the dialog
- * says why and offers the switch that fixes it.
+ * Traffic stats (R1-R3, R43): browse days, weeks and months, pick a column to
+ * narrow everything below to that day, and drill into a row. Whatever is on
+ * screen stays until the next range has arrived. Drill-downs are layers of the
+ * same dialog, so Escape and the system back gesture leave them one at a time.
  */
 const emit = defineEmits<{ close: [] }>()
 const store = useStore()
+const serverMode = useServerMode()
 
-/** App and domain groupings exist only while traffic insights are on (R7). */
-type StatsGrouping = TrafficGrouping | 'app' | 'domain'
-const grouping = ref<StatsGrouping>('profile')
-const insightsOn = computed(() => Boolean(store.app.value?.traffic_insights))
-const insights = computed(() => (insightsOn.value ? store.trafficInsights.value : null))
-const range = ref<TrafficRange>(store.trafficStatsRange.value.range)
-const from = ref(store.trafficStatsRange.value.from ?? '')
-const to = ref(store.trafficStatsRange.value.to ?? '')
-const confirmingClear = ref<false | 'all' | 'insights'>(false)
-const moreOpen = ref(false)
-const moreAnchor = ref<HTMLElement | null>(null)
+/** How often the running period is read again while the dialog is visible. */
+const REFRESH_MS = 10_000
+const INSIGHT_DAYS = 30
 
-const view = computed(() => store.trafficStats.value)
-const busy = computed(() => store.trafficStatsBusy.value)
-const enabled = computed(() => view.value?.enabled ?? false)
-const retention = computed(() => view.value?.retention_days ?? 90)
-const today = computed(() => view.value?.today ?? localDateKey())
-const minDate = computed(() => shiftDateKey(today.value, -(retention.value - 1)))
+const root = ref<HTMLElement | null>(null)
+const preferences = trafficPreferences.read()
+const kind = ref<TrafficPeriodKind>(preferences.period)
+const grouping = ref<TrafficStatsGrouping>(preferences.grouping)
+function remember() {
+  trafficPreferences.write({ period: kind.value, grouping: grouping.value })
+}
 
-const rangeOptions = computed(() => [
-  { id: 'today' as TrafficRange, label: t('traffic.range.today') },
-  { id: '7d' as TrafficRange, label: t('traffic.range.7d') },
-  { id: '30d' as TrafficRange, label: t('traffic.range.30d') },
-  { id: 'custom' as TrafficRange, label: t('traffic.range.custom') },
+// ── Period ──
+/** The backend's calendar day; it wins over this clock once a range has been read. */
+const today = ref(localDateKey())
+const anchor = ref(today.value)
+const custom = ref<DateSpan>({ from: addDays(today.value, -6), to: today.value })
+/** The dates were typed in, so they no longer move along with today. */
+const customChosen = ref(false)
+
+const latest = computed(() => store.trafficStats.value)
+const retention = computed(() => latest.value?.retention_days ?? 90)
+const oldest = computed(() => oldestDay(today.value, retention.value))
+/** The calendar period, with days still to come. */
+const period = computed<DateSpan>(() => (kind.value === 'custom' ? custom.value : periodSpan(kind.value, anchor.value)))
+/** The part of it that can hold data; this is what gets requested. */
+const wanted = computed(() => clipSpan(period.value, oldest.value, today.value))
+const running = computed(() => includesDay(period.value, today.value))
+const previousAnchor = computed(() => pageAnchor(period.value, -1, oldest.value, today.value))
+const nextAnchor = computed(() => pageAnchor(period.value, 1, oldest.value, today.value))
+
+/** What is on screen: always one period together with its own rows. */
+interface Shown {
+  kind: TrafficPeriodKind
+  period: DateSpan
+  span: DateSpan
+  today: string
+  view: TrafficHistoryView
+}
+const shown = shallowRef<Shown | null>(null)
+const revision = ref(0)
+const stale = computed(() => Boolean(shown.value && !sameSpan(shown.value.period, period.value)))
+const loadError = ref<string | null>(null)
+let closed = false
+
+const periodOptions = computed(() => [
+  { id: 'day' as const, label: tr('日') },
+  { id: 'week' as const, label: tr('周') },
+  { id: 'month' as const, label: tr('月') },
+  { id: 'custom' as const, label: t('traffic.range.custom') },
 ])
-
-const groupingOptions = computed(() => [
-  { id: 'profile' as StatsGrouping, label: t('traffic.group.profile') },
-  { id: 'group' as StatsGrouping, label: t('traffic.group.group') },
-  { id: 'node' as StatsGrouping, label: t('traffic.group.node') },
-  ...(insightsOn.value
-    ? [
-        { id: 'app' as StatsGrouping, label: tr('按应用') },
-        { id: 'domain' as StatsGrouping, label: tr('按域名') },
-      ]
-    : []),
-])
-const insightGrouping = computed(() => grouping.value === 'app' || grouping.value === 'domain')
-
-watch(insightsOn, (on) => {
-  if (on) {
-    void loadInsights()
-  } else if (insightGrouping.value) {
-    grouping.value = 'profile'
-  }
+const title = computed(() => periodTitle(kind.value, period.value, today.value))
+const subtitle = computed(() => {
+  const dates = spanLabel(period.value, today.value)
+  return dates === title.value ? '' : dates
 })
+const pageLabels = computed(() => ({
+  day: [tr('前一天'), tr('后一天'), tr('回到今天')],
+  week: [tr('前一周'), tr('后一周'), tr('回到本周')],
+  month: [tr('前一个月'), tr('后一个月'), tr('回到本月')],
+  custom: ['', '', ''],
+})[kind.value])
 
-function insightRow(kind: 'app' | 'domain', item: InsightRow): GroupRow {
-  return {
-    key: `${kind}:${item.name}`,
-    label: insightNameLabel(item.name),
-    folded: item.name === INSIGHT_OTHER || item.name === INSIGHT_UNKNOWN_APP,
-    upload: item.upload,
-    download: item.download,
+/** Take over a fresh read, unless a newer range has been asked for since. */
+function accept(view: TrafficHistoryView | null) {
+  if (!view || closed) return
+  if (view.today !== today.value) {
+    // Midnight passed, or the server lives in another time zone.
+    const following = kind.value !== 'custom' && running.value
+    today.value = view.today
+    if (following || anchor.value > view.today) anchor.value = view.today
+    if (!customChosen.value) custom.value = { from: addDays(view.today, -6), to: view.today }
   }
-}
-
-/** Proxy vs direct share of the insight rows in this range (R7). */
-const proxyShare = computed(() => {
-  const current = insights.value
-  if (!current) return null
-  const total = current.proxy + current.direct
-  if (total <= 0) return null
-  const proxy = Math.round((current.proxy / total) * 100)
-  return { proxy, direct: 100 - proxy, proxyBytes: current.proxy, directBytes: current.direct }
-})
-const hasUnknownApp = computed(
-  () => grouping.value === 'app' && (insights.value?.apps ?? []).some((item) => item.name === INSIGHT_UNKNOWN_APP),
-)
-
-interface GroupRow {
-  key: string
-  label: string
-  /** 其他 / 未知应用 buckets read quieter than named rows. */
-  folded?: boolean
-  profileId?: string
-  upload: number
-  download: number
-}
-
-/**
- * Group by captured profile identity or route label. DIRECT/REJECT shares a
- * dedicated row in every grouping.
- */
-const rows = computed<GroupRow[]>(() => {
-  const mode = grouping.value
-  if (mode === 'app' || mode === 'domain') {
-    const source = mode === 'app' ? insights.value?.apps : insights.value?.domains
-    return (source ?? [])
-      .map((item) => insightRow(mode, item))
-      .filter((row) => row.upload > 0 || row.download > 0)
-      .sort((left, right) => right.upload + right.download - (left.upload + left.download))
-  }
-  const groups = new Map<string, GroupRow>()
-  for (const entry of view.value?.entries ?? []) {
-    let label: string
-    let key: string
-    let profileId: string | undefined
-    if (entry.direct) {
-      label = t('traffic.direct')
-      key = 'direct'
-    } else if (mode === 'profile') {
-      label = entry.profile || t('traffic.unknown')
-      profileId = entry.profile_id
-      key = profileId
-        ? `profile-id:${JSON.stringify([profileId, entry.profile])}`
-        : `profile:${entry.profile}`
-    } else {
-      const name = mode === 'group' ? entry.group : entry.node
-      label = name || t('traffic.unknown')
-      key = `${mode}:${name}`
-    }
-    const row = groups.get(key) ?? { key, label, profileId, upload: 0, download: 0 }
-    row.upload += entry.upload
-    row.download += entry.download
-    groups.set(key, row)
-  }
-  const result = [...groups.values()].filter((row) => row.upload > 0 || row.download > 0)
-  if (mode === 'profile') {
-    const counts = new Map<string, number>()
-    for (const row of result) counts.set(row.label, (counts.get(row.label) ?? 0) + 1)
-    for (const row of result) {
-      if (row.key !== 'direct' && (counts.get(row.label) ?? 0) > 1) {
-        row.label = `${row.label} (${row.profileId || t('traffic.legacyProfile')})`
-      }
-    }
-  }
-  return result.sort((left, right) => right.upload + right.download - (left.upload + left.download))
-})
-
-const tableBody = ref<HTMLTableSectionElement | null>(null)
-const rowHeight = ref(44)
-const windowed = computed(() => rows.value.length > 80)
-const list = useVirtualList(computed(() => rows.value.length), () => rowHeight.value)
-const visibleRows = computed(() => windowed.value
-  ? rows.value.slice(list.window.value.start, list.window.value.end)
-  : rows.value)
-
-watch([tableBody, rows], ([body], _, onCleanup) => {
-  if (!body || !windowed.value) return
-  const scroller = body.closest<HTMLElement>('.modal-body')
-  if (!scroller) return
-  let contentTop = 0
-  const onScroll = () => list.measure(scroller, contentTop)
-  const measure = () => {
-    const row = body.querySelector<HTMLElement>('tr[data-key]')
-    const height = row?.getBoundingClientRect().height
-    if (height) rowHeight.value = height
-    const top = body.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-    contentTop = scroller.scrollTop + top - scroller.clientTop
-    onScroll()
-  }
-  measure()
-  scroller.addEventListener('scroll', onScroll, { passive: true })
-  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
-  observer?.observe(scroller)
-  observer?.observe(body)
-  onCleanup(() => {
-    observer?.disconnect()
-    scroller.removeEventListener('scroll', onScroll)
-  })
-}, { flush: 'post' })
-
-const totals = computed(() =>
-  rows.value.reduce((sum, row) => {
-    sum.upload += row.upload
-    sum.download += row.download
-    return sum
-  }, { upload: 0, download: 0 }),
-)
-
-/** Width of each row's share bar, relative to the largest row so small rows stay visible. */
-const topRow = computed(() => {
-  const first = rows.value[0]
-  return first ? Math.max(1, first.upload + first.download) : 1
-})
-/** Share of the range total, shown beside each row. */
-function rowPercent(row: GroupRow): string {
-  const total = totals.value.upload + totals.value.download
-  if (total <= 0) return '0%'
-  const share = ((row.upload + row.download) / total) * 100
-  return share > 0 && share < 1 ? '<1%' : `${Math.round(share)}%`
-}
-function rowShare(row: GroupRow): string {
-  return `${Math.max(1.5, ((row.upload + row.download) / topRow.value) * 100)}%`
-}
-
-const groupingLabel = computed(
-  () => groupingOptions.value.find((option) => option.id === grouping.value)?.label ?? '',
-)
-
-/** Every day of the range, including empty ones, so the bar chart keeps its axis. */
-const days = computed<{ date: string; upload: number; download: number }[]>(() => {
-  const current = view.value
-  if (!current) return []
-  const sums = new Map<string, { upload: number; download: number }>()
-  for (const entry of current.entries) {
-    const sum = sums.get(entry.date) ?? { upload: 0, download: 0 }
-    sum.upload += entry.upload
-    sum.download += entry.download
-    sums.set(entry.date, sum)
-  }
-  const out: { date: string; upload: number; download: number }[] = []
-  let date = current.from
-  for (let guard = 0; date <= current.to && guard < 400; guard += 1) {
-    const sum = sums.get(date)
-    out.push({ date, upload: sum?.upload ?? 0, download: sum?.download ?? 0 })
-    date = shiftDateKey(date, 1)
-  }
-  return out
-})
-
-/** A one-day range has nothing to compare day-over-day, so multi-day uses daily bars and today uses 24-hour bars (R43, R8). */
-const showsDaily = computed(
-  () => days.value.length > 1 && days.value.some((day) => day.upload > 0 || day.download > 0),
-)
-
-const hourlyToday = computed(() => view.value?.hourly_today ?? [])
-const showsHourly = computed(
-  () =>
-    !showsDaily.value &&
-    range.value === 'today' &&
-    hourlyToday.value.some((point) => point.upload > 0 || point.download > 0),
-)
-
-function loadInsights(): Promise<unknown> {
-  if (!insightsOn.value) return Promise.resolve(null)
-  return store.loadTrafficInsights(range.value, from.value || null, to.value || null)
-}
-
-function load(): Promise<unknown> {
-  // Insight rows are read only while insights are on, so the dialog keeps its single request otherwise.
-  void loadInsights()
-  return store.loadTrafficStats(range.value, from.value || null, to.value || null)
-}
-
-async function chooseRange(next: TrafficRange) {
-  range.value = next
-  if (next === 'custom') {
-    from.value = from.value || view.value?.from || minDate.value
-    to.value = to.value || view.value?.to || today.value
-    if (from.value !== to.value) await load()
+  // A new day moved the range after it was requested: the rows on their way are for the old one.
+  if (!sameSpan(requested, wanted.value) && !sameSpan(view, wanted.value)) {
+    void load()
     return
   }
-  from.value = ''
-  to.value = ''
-  await load()
+  const changed = !sameSpan(shown.value?.period, period.value)
+  shown.value = { kind: kind.value, period: period.value, span: wanted.value, today: today.value, view }
+  if (changed) {
+    focusDay.value = null
+    focusHour.value = null
+  }
+  revision.value += 1
+  loadError.value = null
+  void loadInsights()
+  void loadBaseline()
+}
+watch(latest, accept, { flush: 'sync' })
+
+let loadSeq = 0
+let requested: DateSpan | null = null
+async function load() {
+  const seq = ++loadSeq
+  requested = wanted.value
+  const { from, to } = requested
+  const isToday = from === today.value && to === today.value
+  await store.loadTrafficStats(isToday ? 'today' : 'custom', isToday ? null : from, isToday ? null : to)
+  if (seq === loadSeq && !closed) loadError.value = store.trafficStatsError.value
 }
 
-function applyCustom() {
-  if (range.value !== 'custom') return
+function choosePeriod(next: TrafficPeriodKind) {
+  if (next === kind.value) return
+  const day = focusDay.value ?? wanted.value.to
+  if (next === 'custom') {
+    custom.value = { ...wanted.value }
+    customChosen.value = false
+  } else if (running.value && !focusDay.value) {
+    anchor.value = today.value
+  } else {
+    anchor.value = day
+  }
+  kind.value = next
+  remember()
   void load()
 }
 
-function enable() {
-  void store.setTrafficRecording(true)
+function page(to: string | null) {
+  if (!to) return
+  anchor.value = to
+  void load()
 }
 
-function enableInsights() {
-  void store.setTrafficInsights(true)
+/** The 24 hours of the selected day, as a period of its own. */
+function openDay() {
+  if (!focusDay.value) return
+  anchor.value = focusDay.value
+  kind.value = 'day'
+  void load()
 }
 
-const hasInsightsData = computed(
-  () =>
-    Boolean(
-      insightsOn.value &&
-        insights.value &&
-        (insights.value.apps.length > 0 || insights.value.domains.length > 0),
-    ),
+function setCustom(end: 'from' | 'to', value: string) {
+  if (!isDateKey(value)) return
+  const next = clipSpan({ from: value, to: value }, oldest.value, today.value).from
+  const { from, to } = custom.value
+  custom.value = end === 'from'
+    ? { from: next, to: next > to ? next : to }
+    : { from: next < from ? next : from, to: next }
+  customChosen.value = true
+  void load()
+}
+
+// ── Selection ──
+const focusDay = ref<string | null>(null)
+const focusHour = ref<number | null>(null)
+/** What the summary, the rankings and the export cover. */
+const scope = computed<DateSpan>(() =>
+  focusDay.value ? { from: focusDay.value, to: focusDay.value } : shown.value?.span ?? wanted.value,
 )
-
-/** Export and clearing live behind ···; clearing opens a confirmation first. */
-const moreItems = computed<MenuItem[]>(() => {
-  const hasEntries = Boolean(view.value?.entries.length)
-  const canExport = hasEntries || hasInsightsData.value
-  const items: MenuItem[] = [
-    { id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !canExport || busy.value, testId: 'traffic-export-csv' },
-    { id: 'export-json', label: t('traffic.exportJson'), icon: 'download', disabled: !canExport || busy.value, testId: 'traffic-export-json' },
-  ]
-  if (insightsOn.value) {
-    items.push({ id: 'clear-insights', label: tr('清除洞察数据'), icon: 'trash', divider: true, disabled: busy.value, testId: 'traffic-clear-insights' })
-  }
-  items.push({ id: 'clear', label: t('traffic.clear'), icon: 'trash', danger: true, divider: !insightsOn.value, disabled: !hasEntries || busy.value, testId: 'traffic-clear' })
-  return items
+const shownToday = computed(() => shown.value?.today ?? today.value)
+const recordedSince = computed(() => {
+  const view = shown.value?.view
+  if (!view) return null
+  // Older backends do not say; the oldest row on screen is the best known answer.
+  return view.recorded_since ?? view.entries.reduce<string | null>((first, { date }) => (!first || date < first ? date : first), null)
 })
 
+function selectDay(key: string) {
+  focusDay.value = focusDay.value === key ? null : key
+  void loadInsights()
+}
+function selectHour(key: string) {
+  focusHour.value = focusHour.value === Number(key) ? null : Number(key)
+}
+function resetSelection() {
+  focusHour.value = null
+  if (!focusDay.value) return
+  focusDay.value = null
+  void loadInsights()
+}
+
+const scopeEntries = computed(() => {
+  const entries = shown.value?.view.entries ?? []
+  return focusDay.value ? entries.filter((entry) => entry.date === focusDay.value) : entries
+})
+const scopeUsage = computed(() => sumUsage(scopeEntries.value))
+const scopeBytes = computed(() => scopeUsage.value.upload + scopeUsage.value.download)
+
+// ── Charts ──
+const multiDay = computed(() => Boolean(shown.value && spanLength(shown.value.period) > 1))
+const dayUsage = computed(() => {
+  const days = new Map<string, Usage>()
+  for (const entry of shown.value?.view.entries ?? []) {
+    const day = days.get(entry.date) ?? { upload: 0, download: 0 }
+    day.upload += entry.upload
+    day.download += entry.download
+    days.set(entry.date, day)
+  }
+  return days
+})
+const daily = computed(() => {
+  const current = shown.value
+  if (!current || !multiDay.value) return []
+  const since = recordedSince.value
+  return daySlots(current.period, current.today, dayUsage.value, (date) => Boolean(since && date >= since && date >= current.span.from))
+})
+/** Null when the day has no hourly data, which is not a day without traffic. */
+const hours = computed<HourlyTrafficPoint[] | null>(() => {
+  const current = shown.value
+  if (!current || multiDay.value) return null
+  const { view } = current
+  if (view.hourly_available) return view.hourly ?? null
+  const older = current.span.to === current.today ? view.hourly_today : undefined
+  return older?.some((point) => point.upload + point.download > 0) ? older : null
+})
+const hourly = computed(() => {
+  const isToday = shown.value?.span.to === localDateKey() && shownToday.value === localDateKey()
+  return hours.value ? hourSlots(hours.value, isToday ? new Date().getHours() : null) : []
+})
+const focusedHour = computed(() => (focusHour.value === null ? null : hourly.value[focusHour.value] ?? null))
+
+// ── Change against the previous period ──
+const plan = computed(() => {
+  const current = shown.value
+  if (!current || focusDay.value) return null
+  return planComparison(current.kind, current.period, {
+    today: current.today,
+    hour: finishedHours(),
+    oldest: oldest.value,
+    recordedSince: recordedSince.value,
+  })
+})
+/** Hours of today that are over. A server elsewhere is only trusted up to its latest traffic. */
+function finishedHours(): number {
+  void revision.value
+  if (shownToday.value !== localDateKey()) return 0
+  const hour = new Date().getHours()
+  if (!serverMode.value) return hour
+  const last = (hours.value ?? []).reduce((max, point) => (point.upload + point.download > 0 ? point.hour : max), 0)
+  return Math.min(hour, last)
+}
+const baseline = shallowRef<{ span: DateSpan; view: TrafficHistoryView } | null>(null)
+let baselineSeq = 0
+/** Finished days do not change, so one read per span is enough. */
+async function loadBaseline() {
+  const current = plan.value
+  if (!current || typeof current === 'string' || sameSpan(baseline.value?.span, current.previous)) return
+  const seq = ++baselineSeq
+  const { from, to } = current.previous
+  try {
+    const view = await store.backend.trafficHistory('custom', from, to)
+    if (seq === baselineSeq && !closed) baseline.value = { span: current.previous, view }
+  } catch {
+    // The period itself is on screen; only the comparison stays out until the next refresh.
+  }
+}
+
+const change = computed<SummaryChange | null>(() => {
+  const current = plan.value
+  const on = shown.value
+  if (!current || !on || focusHour.value !== null) return null
+  if (typeof current === 'string') return { label: comparisonGapLabel(current, on.kind), change: null }
+  if (!sameSpan(baseline.value?.span, current.previous)) return { label: comparisonLabel(on.kind, current, spanLength(on.period)), change: null }
+  const before = baseline.value!.view
+  let earlier: number
+  let now: number
+  if (current.basis === 'hours') {
+    const until = current.untilHour ?? 0
+    const bytesUntil = (points: readonly HourlyTrafficPoint[]) =>
+      points.reduce((sum, point) => (point.hour < until ? sum + point.upload + point.download : sum), 0)
+    if (!hours.value || !before.hourly_available) return { label: comparisonGapLabel('no-history', on.kind), change: null }
+    now = bytesUntil(hours.value)
+    earlier = bytesUntil(before.hourly ?? [])
+  } else {
+    const inside = sumUsage(on.view.entries.filter((entry) => includesDay(current.current, entry.date)))
+    const past = sumUsage(before.entries)
+    now = inside.upload + inside.download
+    earlier = past.upload + past.download
+  }
+  const difference = relativeChange(now, earlier)
+  if (difference === null) return { label: comparisonGapLabel('no-history', on.kind), change: null }
+  const detail = current.basis === 'hours'
+    ? tr('截至 {0}，昨天为 {1}', { 0: clockLabel(current.untilHour ?? 0), 1: formatBytes(earlier) })
+    : current.basis === 'days'
+      ? tr('截至昨日，{0}为 {1}', { 0: spanLabel(current.previous, on.today), 1: formatBytes(earlier) })
+      : tr('{0}为 {1}', { 0: spanLabel(current.previous, on.today), 1: formatBytes(earlier) })
+  return { label: comparisonLabel(on.kind, current, spanLength(on.period)), change: difference, detail }
+})
+
+// ── Rankings ──
+const insightsOn = computed(() => Boolean(store.app.value?.traffic_insights))
+const insights = computed(() => (insightsOn.value ? store.trafficInsights.value : null))
+/** The range the insight rows on screen belong to. */
+const insightsSpan = shallowRef<DateSpan | null>(null)
+const insightsStale = computed(() => insightsOn.value && !sameSpan(insightsSpan.value, scope.value))
+async function loadInsights() {
+  if (!insightsOn.value || !shown.value) return
+  const { from, to } = scope.value
+  const isToday = from === shownToday.value
+  const view = await store.loadTrafficInsights(isToday ? 'today' : 'custom', isToday ? null : from, isToday ? null : to)
+  if (view) insightsSpan.value = { from, to }
+}
+watch(insightsOn, () => {
+  insightsSpan.value = null
+  void loadInsights()
+})
+
+const groupingOptions = computed(() => [
+  { id: 'profile' as const, label: t('traffic.group.profile') },
+  { id: 'group' as const, label: t('traffic.group.group') },
+  { id: 'node' as const, label: t('traffic.group.node') },
+  { id: 'app' as const, label: tr('按应用') },
+  { id: 'domain' as const, label: tr('按域名') },
+])
+const groupingLabel = computed(() => groupingOptions.value.find((option) => option.id === grouping.value)?.label ?? '')
+const insightKind = computed(() => (grouping.value === 'app' || grouping.value === 'domain' ? grouping.value : null))
+const query = ref('')
+const sort = ref<TrafficSort>('total')
+const route = ref<'all' | 'proxy' | 'direct'>('all')
+const routeOptions = computed(() => [
+  { id: 'all' as const, label: tr('全部') },
+  { id: 'proxy' as const, label: tr('经代理') },
+  { id: 'direct' as const, label: tr('直连') },
+])
+function chooseGrouping(next: TrafficStatsGrouping) {
+  if (next === grouping.value) return
+  grouping.value = next
+  query.value = ''
+  remember()
+}
+
+const insightItems = computed(() =>
+  insightKind.value ? (insightKind.value === 'app' ? insights.value?.apps : insights.value?.domains) ?? [] : [],
+)
+const rows = computed<TrafficRow[]>(() =>
+  grouping.value === 'app' || grouping.value === 'domain'
+    ? insightRowsOf(insightItems.value, grouping.value, route.value)
+    : historyRows(scopeEntries.value, grouping.value),
+)
+/** Insights read a moment later than the history can be slightly ahead of it. */
+const whole = computed(() => {
+  const listed = sumUsage(insightItems.value)
+  return Math.max(scopeBytes.value, listed.upload + listed.download)
+})
+const uncounted = computed(() => {
+  if (!insightItems.value.length || insightsStale.value) return 0
+  const listed = sumUsage(insightItems.value)
+  const missing = scopeBytes.value - listed.upload - listed.download
+  return missing > scopeBytes.value * 0.005 ? missing : 0
+})
+const insightsExpired = computed(() => scope.value.to < addDays(shownToday.value, 1 - INSIGHT_DAYS))
+const hasUnknownApp = computed(() => grouping.value === 'app' && insightItems.value.some((item) => item.name === INSIGHT_UNKNOWN_APP))
+const routeShare = computed(() => {
+  let direct = 0
+  for (const entry of scopeEntries.value) if (entry.direct) direct += entry.upload + entry.download
+  return { proxy: scopeBytes.value - direct, direct }
+})
+
+// ── Drill-down ──
+interface Level {
+  id: number
+  target: TrafficTarget
+  release: () => void
+  /** Layers open right after this one, to tell when something sits on top of it. */
+  depth: number
+  /** Where the page below was left. */
+  scroll: number
+  rowKey: string
+}
+const levels = ref<Level[]>([])
+let nextLevel = 0
+const scroller = () => root.value?.closest<HTMLElement>('.modal-body') ?? null
+const topPage = () => root.value?.querySelector<HTMLElement>(`[data-level="${levels.value.at(-1)?.id ?? 'root'}"]`) ?? null
+
+async function openRow(row: TrafficRow) {
+  if (!row.target) return
+  const release = registerLayer(back)
+  levels.value.push({
+    id: ++nextLevel,
+    target: row.target,
+    release,
+    depth: layerDepth(),
+    scroll: scroller()?.scrollTop ?? 0,
+    rowKey: row.key,
+  })
+  await nextTick()
+  const body = scroller()
+  if (body) body.scrollTop = 0
+  topPage()?.querySelector<HTMLElement>('[data-traffic-back]')?.focus({ preventScroll: true })
+}
+
+async function back() {
+  const level = levels.value.pop()
+  if (!level) return
+  level.release()
+  await nextTick()
+  const body = scroller()
+  if (body) {
+    body.scrollTop = level.scroll
+    // Windowed rows follow the scroll position before one of them can take the focus.
+    body.dispatchEvent(new Event('scroll'))
+    await nextTick()
+  }
+  const row = [...(topPage()?.querySelectorAll<HTMLElement>('tr[data-key]') ?? [])].find((item) => item.dataset.key === level.rowKey)
+  row?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true })
+}
+
+function leaveAll() {
+  for (const level of levels.value.splice(0)) level.release()
+}
+
+/** Ahead of the dialog's own Escape, which would close everything at once. */
+function onEscape(event: KeyboardEvent) {
+  const level = levels.value.at(-1)
+  if (event.key !== 'Escape' || event.isComposing || !level || layerDepth() > level.depth) return
+  const field = event.target
+  if (field instanceof HTMLInputElement && field.matches('[data-traffic-search]') && field.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  void back()
+}
+
+/** Clearing and switching insights off leave nothing to look into. */
+watch(insightsOn, (on) => {
+  if (!on) leaveAll()
+})
+
+// ── Recording ──
+const enabled = computed(() => latest.value?.enabled ?? false)
+const recordingBusy = ref(false)
+async function enable() {
+  recordingBusy.value = true
+  await store.setTrafficRecording(true)
+  recordingBusy.value = false
+}
+/** Insights are fed by the history recorder, so it is switched on along with them. */
+async function enableInsights() {
+  if (!enabled.value) await enable()
+  if (enabled.value) await store.setTrafficInsights(true)
+}
+
+// ── Menu, clearing and export ──
+const moreOpen = ref(false)
+const moreAnchor = ref<HTMLElement | null>(null)
+const confirmingClear = ref<false | 'all' | 'insights'>(false)
+const busy = computed(() => store.trafficStatsBusy.value)
+const canExport = computed(() =>
+  Boolean(shown.value && !stale.value && !insightsStale.value && (scopeEntries.value.length || insights.value?.apps.length || insights.value?.domains.length)),
+)
+const moreItems = computed<MenuItem[]>(() => [
+  {
+    id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !canExport.value, testId: 'traffic-export-csv',
+    groupLabel: tr('导出范围：{0}', { 0: spanLabel(scope.value, shownToday.value) }),
+  },
+  { id: 'export-json', label: t('traffic.exportJson'), icon: 'download', disabled: !canExport.value, testId: 'traffic-export-json' },
+  { id: 'clear-insights', label: tr('清除洞察数据'), icon: 'trash', divider: true, testId: 'traffic-clear-insights' },
+  { id: 'clear', label: t('traffic.clear'), icon: 'trash', danger: true, disabled: !recordedSince.value, testId: 'traffic-clear' },
+])
 function onMore(item: MenuItem) {
   moreOpen.value = false
-  if (item.id === 'export-csv') void exportCsv()
-  else if (item.id === 'export-json') void exportJson()
+  if (item.id === 'export-csv') void exportStats('csv')
+  else if (item.id === 'export-json') void exportStats('json')
   else if (item.id === 'clear-insights') confirmingClear.value = 'insights'
   else if (item.id === 'clear') confirmingClear.value = 'all'
 }
 
 async function clearAll() {
   confirmingClear.value = false
+  baselineSeq += 1
+  baseline.value = null
   await store.clearTrafficHistory()
-  if (insightsOn.value) void loadInsights()
 }
-
 async function clearInsights() {
   confirmingClear.value = false
   await store.clearTrafficInsights()
 }
 
-function escapeCsvCell(value: string | number | boolean): string {
-  let text = String(value)
-  // Guard against spreadsheet formula injection (=, +, -, @, tab, CR) even after leading whitespace.
-  if (/^[\t\r ]*[=+\-@\t\r]/.test(text)) {
-    text = `'${text}`
-  }
-  if (/[",\r\n]/.test(text)) {
-    return `"${text.replace(/"/g, '""')}"`
-  }
-  return text
-}
-
-function exportFilename(ext: 'csv' | 'json'): string {
-  const current = view.value
-  const span = current ? (current.from === current.to ? current.from : `${current.from}_${current.to}`) : today.value
-  return `billow-traffic-${span}.${ext}`
-}
-
-const pendingRevokes = new Map<ReturnType<typeof setTimeout>, string>()
 const REVOKE_DELAY_MS = 1000
-
+const pendingRevokes = new Map<ReturnType<typeof setTimeout>, string>()
 function flushPendingRevokes() {
   for (const [timer, url] of pendingRevokes) {
     clearTimeout(timer)
@@ -366,834 +534,505 @@ function flushPendingRevokes() {
   }
   pendingRevokes.clear()
 }
-
-function triggerBrowserDownload(content: string, mime: string, filename: string) {
-  const blob = new Blob([content], { type: mime })
-  const url = URL.createObjectURL(blob)
-  let clicked = false
+function downloadInBrowser(content: string, mime: string, filename: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.style.display = 'none'
+  document.body.appendChild(link)
   try {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename
-    link.style.display = 'none'
-    document.body.appendChild(link)
     link.click()
-    link.remove()
-    clicked = true
   } finally {
-    if (clicked) {
-      const timer = setTimeout(() => {
-        pendingRevokes.delete(timer)
-        URL.revokeObjectURL(url)
-      }, REVOKE_DELAY_MS)
-      pendingRevokes.set(timer, url)
-    } else {
+    link.remove()
+    // Revoking right away can cancel a download that has not started yet.
+    const timer = setTimeout(() => {
+      pendingRevokes.delete(timer)
       URL.revokeObjectURL(url)
-    }
+    }, REVOKE_DELAY_MS)
+    pendingRevokes.set(timer, url)
   }
 }
-
-async function exportFile(content: string, mime: string, filename: string) {
+async function exportStats(format: 'csv' | 'json') {
+  if (!shown.value || !canExport.value) return
+  const span = scope.value
+  const data: TrafficExport = {
+    span,
+    period: shown.value.kind,
+    grouping: grouping.value,
+    entries: scopeEntries.value,
+    grouped: sortRows(rows.value, 'total').map((row) => ({ label: row.label, upload: row.upload ?? 0, download: row.download ?? 0 })),
+    daily: [...dayUsage.value]
+      .filter(([date]) => includesDay(span, date))
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([date, usage]) => ({ date, ...usage })),
+    hourly: hours.value,
+    isToday: span.from === shownToday.value,
+    insights: insights.value && (insights.value.apps.length || insights.value.domains.length) ? insights.value : null,
+    insightLabel: insightNameLabel,
+  }
+  if (insightKind.value && route.value !== 'all') {
+    // The split per route is not recorded; the file lists the same apps and domains in full.
+    data.grouped = sortRows(insightRowsOf(insightItems.value, insightKind.value), 'total')
+      .map((row) => ({ label: row.label, upload: row.upload ?? 0, download: row.download ?? 0 }))
+  }
+  const [content, mime] = format === 'csv'
+    ? [trafficCsv(data), 'text/csv;charset=utf-8']
+    : [trafficJson(data), 'application/json;charset=utf-8']
+  const filename = trafficExportName(span, format)
   try {
     const savedPath = await store.exportTrafficStats(filename, content)
-    if (savedPath) {
-      store.toast(tr('已导出到 {0}', { 0: savedPath }), 'success')
-      return
-    }
-    triggerBrowserDownload(content, mime, filename)
-    store.toast(t('traffic.exported'), 'success')
+    if (!savedPath) downloadInBrowser(content, mime, filename)
+    store.toast(savedPath ? tr('已导出到 {0}', { 0: savedPath }) : t('traffic.exported'), 'success')
   } catch (error) {
-    store.toast(
-      tr('导出失败：{0}', { 0: error instanceof Error ? error.message : String(error) }),
-      'error',
-    )
+    store.toast(tr('导出失败：{0}', { 0: error instanceof Error ? error.message : String(error) }), 'error')
   }
 }
 
-async function exportCsv() {
-  const current = view.value
-  if (!current || (!current.entries.length && !hasInsightsData.value)) return
-  const header = ['date', 'profile', 'group', 'node', 'direct', 'download', 'upload', 'total']
-  const lines = [
-    header.join(','),
-    ...current.entries.map((entry) =>
-      [
-        entry.date,
-        entry.profile,
-        entry.group,
-        entry.node,
-        entry.direct ? 'true' : 'false',
-        entry.download,
-        entry.upload,
-        entry.download + entry.upload,
-      ]
-        .map(escapeCsvCell)
-        .join(','),
-    ),
-  ]
-  if (insightsOn.value && insights.value) {
-    if (insights.value.apps.length) {
-      lines.push('')
-      lines.push('insight_kind,name,download,upload,total,proxy,direct')
-      for (const item of insights.value.apps) {
-        lines.push(
-          [
-            'app',
-            insightNameLabel(item.name),
-            item.download,
-            item.upload,
-            item.download + item.upload,
-            item.proxy,
-            item.direct,
-          ]
-            .map(escapeCsvCell)
-            .join(','),
-        )
-      }
-    }
-    if (insights.value.domains.length) {
-      if (!insights.value.apps.length) {
-        lines.push('')
-        lines.push('insight_kind,name,download,upload,total,proxy,direct')
-      }
-      for (const item of insights.value.domains) {
-        lines.push(
-          [
-            'domain',
-            insightNameLabel(item.name),
-            item.download,
-            item.upload,
-            item.download + item.upload,
-            item.proxy,
-            item.direct,
-          ]
-            .map(escapeCsvCell)
-            .join(','),
-        )
-      }
-    }
-  }
-  await exportFile(`\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8', exportFilename('csv'))
+// ── Keeping the running period current ──
+let clockDay = localDateKey()
+function refresh() {
+  if (document.hidden || busy.value) return
+  const day = localDateKey()
+  if (!running.value && day === clockDay) return
+  clockDay = day
+  void load()
 }
-
-async function exportJson() {
-  const current = view.value
-  if (!current || (!current.entries.length && !hasInsightsData.value)) return
-  const payload = {
-    exported_at: new Date().toISOString(),
-    range: range.value,
-    from: current.from,
-    to: current.to,
-    grouping: grouping.value,
-    totals: {
-      download: totals.value.download,
-      upload: totals.value.upload,
-      total: totals.value.download + totals.value.upload,
-    },
-    grouped: rows.value.map((row) => ({
-      label: row.label,
-      download: row.download,
-      upload: row.upload,
-      total: row.download + row.upload,
-    })),
-    daily: days.value,
-    ...(showsHourly.value ? { hourly_today: hourlyToday.value } : {}),
-    entries: current.entries,
-    ...(hasInsightsData.value && insights.value
-      ? {
-          insights: {
-            proxy: insights.value.proxy,
-            direct: insights.value.direct,
-            apps: insights.value.apps.map((item) => ({
-              name: insightNameLabel(item.name),
-              raw_name: item.name,
-              download: item.download,
-              upload: item.upload,
-              total: item.download + item.upload,
-              proxy: item.proxy,
-              direct: item.direct,
-            })),
-            domains: insights.value.domains.map((item) => ({
-              name: insightNameLabel(item.name),
-              raw_name: item.name,
-              download: item.download,
-              upload: item.upload,
-              total: item.download + item.upload,
-              proxy: item.proxy,
-              direct: item.direct,
-            })),
-          },
-        }
-      : {}),
-  }
-  await exportFile(JSON.stringify(payload, null, 2), 'application/json;charset=utf-8', exportFilename('json'))
-}
+let timer: ReturnType<typeof setInterval> | undefined
 
 onMounted(() => {
   void load()
+  timer = setInterval(refresh, REFRESH_MS)
+  document.addEventListener('visibilitychange', refresh)
+  document.addEventListener('keydown', onEscape, true)
 })
 onBeforeUnmount(() => {
+  closed = true
+  clearInterval(timer)
+  document.removeEventListener('visibilitychange', refresh)
+  document.removeEventListener('keydown', onEscape, true)
+  leaveAll()
   flushPendingRevokes()
   store.releaseTrafficStats()
 })
 </script>
 
-
 <template>
-  <Modal :title="t('traffic.title')" wide detent="medium" @close="emit('close')">
-    <div class="traffic-stats" data-testid="traffic-stats">
-      <p v-if="store.trafficStatsError.value" class="field-error small" role="alert" data-testid="traffic-error">
-        <Icon name="alert" :size="13" />
-        {{ t('traffic.loadError', { reason: store.trafficStatsError.value }) }}
-      </p>
-
-      <!-- Nothing recorded yet: only the switch is offered (R43). -->
-      <template v-if="view && (enabled || view.entries.length)">
-        <!-- Recording is off but earlier rows exist: they stay readable and clearable. -->
-        <div v-if="!enabled" class="traffic-off-banner" data-testid="traffic-off">
-          <Icon name="pause" :size="15" class="muted" />
-          <span class="grow min0 small">
-            <strong>{{ t('traffic.off') }}</strong>
-            <span class="muted"> · {{ t('traffic.offShort') }}</span>
-          </span>
-          <button type="button" class="btn ghost sm accent-text" :disabled="busy" data-testid="traffic-enable" @click="enable">
-            {{ t('traffic.enable') }}
-          </button>
-        </div>
-
-        <Segmented
-          class="traffic-range"
-          :model-value="range"
-          :options="rangeOptions"
-          :label="t('traffic.rangeLabel')"
-          size="sm"
-          block
-          data-testid="traffic-range"
-          @update:model-value="chooseRange"
-        />
-
-        <div class="traffic-dims">
-          <Segmented
-            class="traffic-grouping"
-            :model-value="grouping"
-            :options="groupingOptions"
-            :label="t('traffic.groupingLabel')"
-            size="sm"
-            scrollable
-            data-testid="traffic-grouping"
-            @update:model-value="(value) => (grouping = value)"
-          />
-          <div ref="moreAnchor" class="menu-anchor">
-            <button
-              type="button"
-              class="icon-btn sm"
-              aria-haspopup="menu"
-              :aria-expanded="moreOpen"
-              :aria-label="tr('更多操作')"
-              :title="tr('更多操作')"
-              data-testid="traffic-more"
-              @click="moreOpen = !moreOpen"
-            >
-              <Icon name="more" :size="16" />
-            </button>
-            <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
-          </div>
-        </div>
-
-        <div v-if="range === 'custom'" class="traffic-dates" data-testid="traffic-custom">
-          <input
-            v-model="from"
-            class="input"
-            type="date"
-            :min="minDate"
-            :max="to || today"
-            :aria-label="t('traffic.from')"
-            data-testid="traffic-from"
-            @change="applyCustom"
-          />
-          <span class="muted" aria-hidden="true">–</span>
-          <input
-            v-model="to"
-            class="input"
-            type="date"
-            :min="from || minDate"
-            :max="today"
-            :aria-label="t('traffic.to')"
-            data-testid="traffic-to"
-            @change="applyCustom"
-          />
-        </div>
-
-        <template v-if="rows.length">
-          <div class="traffic-summary" data-testid="traffic-totals">
-            <div class="traffic-summary-main">
-              <span class="muted small">{{ t('traffic.total') }}</span>
-              <strong class="traffic-summary-value" data-testid="traffic-total-all">{{ formatBytes(totals.upload + totals.download) }}</strong>
-            </div>
-            <div class="traffic-summary-split small">
-              <Icon name="down" :size="12" class="traffic-icon down" aria-hidden="true" />
-              <span class="muted">{{ t('traffic.download') }}</span>
-              <span class="mono" data-testid="traffic-total-download">{{ formatBytes(totals.download) }}</span>
-              <Icon name="up" :size="12" class="traffic-icon up" aria-hidden="true" />
-              <span class="muted">{{ t('traffic.upload') }}</span>
-              <span class="mono" data-testid="traffic-total-upload">{{ formatBytes(totals.upload) }}</span>
-            </div>
-          </div>
-
-          <div v-if="proxyShare" class="traffic-proxy-share small" data-testid="traffic-proxy-share">
-            <span class="traffic-proxy-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="proxyShare.proxy" :aria-label="tr('代理占比')">
-              <span :style="{ width: `${proxyShare.proxy}%` }" />
-            </span>
-            <span class="traffic-proxy-legend">
-              <span><span class="traffic-dot proxy" aria-hidden="true" />{{ tr('代理 {0}%', { 0: proxyShare.proxy }) }} <span class="muted mono">{{ formatBytes(proxyShare.proxyBytes) }}</span></span>
-              <span><span class="traffic-dot direct" aria-hidden="true" />{{ tr('直连 {0}%', { 0: proxyShare.direct }) }} <span class="muted mono">{{ formatBytes(proxyShare.directBytes) }}</span></span>
-            </span>
-          </div>
-
-          <DailyBars v-if="showsDaily" :days="days" />
-          <div v-else-if="showsHourly" class="traffic-hourly-wrap" data-testid="traffic-hourly-section">
-            <div class="small muted">{{ tr('今日 24 小时趋势') }}</div>
-            <DailyBars mode="hourly" :hourly="hourlyToday" />
-          </div>
-
-          <p v-if="hasUnknownApp" class="muted small traffic-insight-note" data-testid="traffic-unknown-app-note">
-            <Icon name="info" :size="13" />
-            <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
-          </p>
-
-          <table class="traffic-table small" :aria-rowcount="rows.length + 1">
-            <thead>
-              <tr>
-                <th>{{ groupingLabel }}</th>
-                <th class="num">{{ t('traffic.download') }}</th>
-                <th class="num">{{ t('traffic.upload') }}</th>
-                <th class="num">{{ t('traffic.total') }}</th>
-              </tr>
-            </thead>
-            <tbody ref="tableBody">
-              <tr v-if="windowed && list.offset.value" class="traffic-spacer-row" aria-hidden="true">
-                <td class="traffic-spacer" colspan="4" :style="{ height: list.offset.value + 'px' }" />
-              </tr>
-              <tr v-for="(row, index) in visibleRows" :key="row.key" data-testid="traffic-row" :data-key="row.key"
-                :aria-rowindex="(windowed ? list.window.value.start : 0) + index + 2">
-                <td class="traffic-label">
-                  <span class="traffic-label-line">
-                    <span class="traffic-label-text" :class="{ muted: row.key === 'direct' || row.folded }" :title="row.label">{{ row.label }}</span>
-                    <span class="traffic-percent mono" data-testid="traffic-row-percent">{{ rowPercent(row) }}</span>
-                  </span>
-                  <span class="traffic-share" aria-hidden="true"><span :style="{ width: rowShare(row) }" /></span>
-                </td>
-                <td class="num mono" :data-label="t('traffic.download')">{{ formatBytes(row.download) }}</td>
-                <td class="num mono" :data-label="t('traffic.upload')">{{ formatBytes(row.upload) }}</td>
-                <td class="num mono strong" :data-label="t('traffic.total')">{{ formatBytes(row.upload + row.download) }}</td>
-              </tr>
-              <tr v-if="windowed && list.tail.value" class="traffic-spacer-row" aria-hidden="true">
-                <td class="traffic-spacer" colspan="4" :style="{ height: list.tail.value + 'px' }" />
-              </tr>
-            </tbody>
-          </table>
-        </template>
-
-        <EmptyState
-          v-else
-          compact
-          icon="activity"
-          :title="t('traffic.empty')"
-          :description="insightGrouping ? tr('开启流量洞察后产生的连接会按应用和域名汇总') : enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
-          data-testid="traffic-empty"
-        >
-          <template v-if="!enabled || !insightsOn" #action>
-            <button v-if="!enabled" type="button" class="btn primary sm" :disabled="busy" data-testid="traffic-empty-enable" @click="enable">
-              {{ t('traffic.enable') }}
-            </button>
-            <button
-              v-else
-              type="button"
-              class="btn ghost sm"
-              :disabled="Boolean(store.busy['pref:insights'])"
-              data-testid="traffic-enable-insights"
-              @click="enableInsights"
-            >
-              <Icon name="sparkles" :size="14" />{{ tr('开启流量洞察，按应用和域名统计') }}
-            </button>
-          </template>
-        </EmptyState>
-
-        <!-- Insights extras (R7): the Home card switch lives with the data it shows. -->
-        <div v-if="insightsOn" class="traffic-insight-row small" data-testid="traffic-home-usage-row">
-          <span class="grow min0">{{ tr('在首页显示今日用量') }}</span>
-          <Toggle
-            :model-value="Boolean(store.app.value?.home_today_usage)"
-            :busy="Boolean(store.busy['pref:todayUsage'])"
-            :label="tr('在首页显示今日用量')"
-            data-testid="traffic-home-usage-toggle"
-            @update:model-value="store.setHomeTodayUsage"
-          />
-        </div>
-
-        <p class="traffic-footnote muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</p>
-      </template>
-
-      <!-- Fresh install (or a cleared view while recording is off): how to start. -->
-      <EmptyState
-        v-else-if="view"
-        icon="activity"
-        :title="t('traffic.off')"
-        :description="t('traffic.offDetail')"
-        data-testid="traffic-off"
-      >
+  <Modal :title="t('traffic.title')" wide detent="tall" @close="emit('close')">
+    <div ref="root" class="traffic-stats" data-testid="traffic-stats">
+      <EmptyState v-if="!shown && loadError" variant="error" :title="tr('没有读到流量统计')" :description="tr(loadError)" data-testid="traffic-error">
         <template #action>
-          <button type="button" class="btn primary sm" :disabled="busy" data-testid="traffic-enable" @click="enable">
-            {{ t('traffic.enable') }}
-          </button>
+          <button type="button" class="btn primary sm" :disabled="busy" data-testid="traffic-retry" @click="load">{{ tr('重试') }}</button>
+        </template>
+      </EmptyState>
+      <EmptyState v-else-if="!shown" variant="loading" compact :title="t('traffic.loading')" description="" data-testid="traffic-loading" />
+
+      <!-- Never recorded, or cleared while recording is off: how to start. -->
+      <EmptyState v-else-if="!enabled && !recordedSince" icon="activity" :title="t('traffic.off')" :description="t('traffic.offDetail')" data-testid="traffic-off">
+        <template #action>
+          <button type="button" class="btn primary sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
         </template>
       </EmptyState>
 
-      <EmptyState v-else variant="loading" compact :title="t('traffic.loading')" description="" data-testid="traffic-loading" />
-    </div>
+      <template v-else>
+        <div v-show="!levels.length" class="traffic-page" data-level="root">
+          <!-- Recording is off but earlier rows exist: they stay readable and clearable. -->
+          <div v-if="!enabled" class="traffic-banner small" data-testid="traffic-off">
+            <Icon name="pause" :size="15" class="muted" />
+            <span class="grow min0"><strong>{{ t('traffic.off') }}</strong><span class="muted"> · {{ t('traffic.offShort') }}</span></span>
+            <button type="button" class="btn ghost sm" :disabled="recordingBusy" data-testid="traffic-enable" @click="enable">{{ t('traffic.enable') }}</button>
+          </div>
+          <div v-if="loadError" class="traffic-banner error small" role="alert" data-testid="traffic-error">
+            <Icon name="alert" :size="15" />
+            <span class="grow min0">
+              {{ t('traffic.loadError', { reason: tr(loadError) }) }}
+              <template v-if="stale"> · {{ tr('仍显示{0}的内容', { 0: periodTitle(shown.kind, shown.period, shown.today) }) }}</template>
+            </span>
+            <button type="button" class="btn ghost sm" :disabled="busy" data-testid="traffic-retry" @click="load">{{ tr('重试') }}</button>
+          </div>
 
+          <div class="traffic-nav">
+            <Segmented
+              class="traffic-kind"
+              :model-value="kind"
+              :options="periodOptions"
+              :label="t('traffic.rangeLabel')"
+              size="sm"
+              block
+              data-testid="traffic-range"
+              @update:model-value="choosePeriod"
+            />
+            <div class="traffic-pager">
+              <template v-if="kind !== 'custom'">
+                <button type="button" class="icon-btn" :disabled="!previousAnchor" :aria-label="pageLabels[0]" :title="pageLabels[0]" data-testid="traffic-prev" @click="page(previousAnchor)">
+                  <Icon name="chevron-left" :size="17" />
+                </button>
+                <div class="traffic-period" aria-live="polite">
+                  <strong data-testid="traffic-period-title">{{ title }}</strong>
+                  <span v-if="subtitle" class="muted">{{ subtitle }}</span>
+                </div>
+                <button type="button" class="icon-btn" :disabled="!nextAnchor" :aria-label="pageLabels[1]" :title="pageLabels[1]" data-testid="traffic-next" @click="page(nextAnchor)">
+                  <Icon name="chevron-right" :size="17" />
+                </button>
+                <button v-if="!running" type="button" class="btn ghost sm" data-testid="traffic-current" @click="page(today)">{{ pageLabels[2] }}</button>
+              </template>
+              <div v-else class="traffic-dates" data-testid="traffic-custom">
+                <input class="input" type="date" :value="custom.from" :min="oldest" :max="today" :aria-label="t('traffic.from')" data-testid="traffic-from" @change="setCustom('from', ($event.target as HTMLInputElement).value)" />
+                <span class="muted" aria-hidden="true">–</span>
+                <input class="input" type="date" :value="custom.to" :min="oldest" :max="today" :aria-label="t('traffic.to')" data-testid="traffic-to" @change="setCustom('to', ($event.target as HTMLInputElement).value)" />
+              </div>
+              <div ref="moreAnchor" class="menu-anchor traffic-more">
+                <button type="button" class="icon-btn" aria-haspopup="menu" :aria-expanded="moreOpen" :aria-label="tr('更多操作')" :title="tr('更多操作')" data-testid="traffic-more" @click="moreOpen = !moreOpen">
+                  <Icon name="more" :size="16" />
+                </button>
+                <Menu :open="moreOpen" :items="moreItems" :label="tr('更多操作')" :anchor="moreAnchor" @select="onMore" @close="moreOpen = false" />
+              </div>
+            </div>
+          </div>
+
+          <div class="traffic-content" :class="{ stale }" :aria-busy="stale">
+            <EmptyState
+              v-if="!shown.view.entries.length"
+              compact
+              icon="activity"
+              :title="t('traffic.empty')"
+              :description="recordedSince && shown.span.to < recordedSince
+                ? tr('从{0}开始记录，更早的流量没有数据', { 0: dayLabel(recordedSince, shown.today) })
+                : enabled ? t('traffic.emptyDetail') : t('traffic.offShort')"
+              data-testid="traffic-empty"
+            />
+            <div v-else class="traffic-overview">
+              <TrafficSummary
+                :title="focusedHour ? hourTitle(focusHour!) : focusDay ? fullDayLabel(focusDay, shown.today) : periodTitle(shown.kind, shown.period, shown.today)"
+                :usage="focusedHour ?? scopeUsage"
+                :change="change"
+                :route="focusedHour ? null : routeShare"
+                :reset-label="focusedHour ? tr('看全天') : focusDay ? tr('看整个周期') : null"
+                @reset="resetSelection"
+              />
+              <div class="traffic-chart">
+                <DailyBars v-if="multiDay" :slots="daily" :label="t('traffic.daily')" :selected="focusDay" selectable @select="selectDay" />
+                <DailyBars
+                  v-else-if="hours"
+                  mode="hourly"
+                  :slots="hourly"
+                  :label="tr('24 小时流量')"
+                  :selected="focusHour === null ? null : String(focusHour)"
+                  selectable
+                  @select="selectHour"
+                />
+                <p v-else class="traffic-no-hours muted small" data-testid="traffic-no-hours">
+                  <Icon name="clock" :size="15" /><span>{{ tr('这一天没有小时数据，小时数据只保留最近 7 天') }}</span>
+                </p>
+                <p v-if="multiDay || hours" class="traffic-chart-hint muted small">
+                  <span v-if="focusedHour" data-testid="traffic-hour-note">{{ tr('排行没有小时数据，以下仍为全天') }}</span>
+                  <template v-else-if="hours">{{ tr('点选某一小时，只看该小时的汇总') }}</template>
+                  <button v-else-if="focusDay" type="button" class="link-btn" data-testid="traffic-open-day" @click="openDay">{{ tr('查看这一天的 24 小时') }}</button>
+                  <template v-else>{{ tr('点选某一天，只看当天的汇总与排行') }}</template>
+                </p>
+              </div>
+            </div>
+
+            <div class="traffic-ranks">
+              <Segmented
+                class="traffic-grouping"
+                :model-value="grouping"
+                :options="groupingOptions"
+                :label="t('traffic.groupingLabel')"
+                size="sm"
+                scrollable
+                data-testid="traffic-grouping"
+                @update:model-value="chooseGrouping"
+              />
+
+              <EmptyState
+                v-if="insightKind && !insightsOn"
+                compact
+                icon="sparkles"
+                :title="tr('流量洞察未开启')"
+                :description="tr('开启后按应用、域名和节点统计用量，并记录三者的关联，例如某个应用访问了哪些域名、经过哪个节点。数据仅存于本机，保留 30 天，不进入备份与同步。')"
+                data-testid="traffic-insights-off"
+              >
+                <template #action>
+                  <button type="button" class="btn primary sm" :disabled="recordingBusy || Boolean(store.busy['pref:insights'])" data-testid="traffic-enable-insights" @click="enableInsights">{{ tr('开启流量洞察') }}</button>
+                </template>
+              </EmptyState>
+              <EmptyState v-else-if="insightKind && !insights && !store.trafficInsightsError.value" variant="loading" compact :title="t('traffic.loading')" description="" />
+              <div v-else-if="insightKind && store.trafficInsightsError.value && !insightItems.length" class="traffic-banner error small" role="alert" data-testid="traffic-insights-error">
+                <Icon name="alert" :size="15" />
+                <span class="grow min0">{{ t('traffic.loadError', { reason: tr(store.trafficInsightsError.value) }) }}</span>
+                <button type="button" class="btn ghost sm" @click="loadInsights">{{ tr('重试') }}</button>
+              </div>
+              <template v-else-if="insightKind ? insightItems.length : rows.length">
+                <TrafficRanking
+                  :key="grouping"
+                  v-model:query="query"
+                  v-model:sort="sort"
+                  :class="{ stale: insightKind && insightsStale }"
+                  :rows="rows"
+                  :whole="whole"
+                  :label="groupingLabel"
+                  :column="tr('名称')"
+                  :active="!levels.length"
+                  @open="openRow"
+                >
+                  <template v-if="insightKind" #filters>
+                    <Segmented v-model="route" :options="routeOptions" :label="tr('按线路筛选')" size="sm" data-testid="traffic-route" />
+                  </template>
+                </TrafficRanking>
+                <p v-if="!rows.length" class="muted small" data-testid="traffic-route-empty">
+                  {{ route === 'direct' ? tr('这个范围内没有直连流量') : tr('这个范围内没有代理流量') }}
+                </p>
+                <p v-if="insightKind && uncounted" class="traffic-note muted small" data-testid="traffic-uncounted">
+                  <Icon name="info" :size="13" />
+                  <span>{{ grouping === 'app' ? tr('另有 {0} 没有应用记录，例如开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) : tr('另有 {0} 没有域名记录，例如直接访问 IP 的连接或开启流量洞察之前的流量', { 0: formatBytes(uncounted) }) }}</span>
+                </p>
+                <p v-if="hasUnknownApp" class="traffic-note muted small" data-testid="traffic-unknown-app-note">
+                  <Icon name="info" :size="13" />
+                  <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
+                </p>
+              </template>
+              <p v-else-if="insightKind || shown.view.entries.length" class="traffic-note muted small" data-testid="traffic-rank-empty">
+                <Icon name="info" :size="13" />
+                <span>{{ insightKind && insightsExpired
+                  ? tr('应用与域名数据只保留最近 30 天，这段时间已超出范围')
+                  : insightKind && scopeBytes ? tr('这段时间没有应用与域名记录，开启流量洞察后产生的连接才会计入') : t('traffic.empty') }}</span>
+              </p>
+            </div>
+          </div>
+
+          <!-- The Home card switch lives with the data it shows (R7). -->
+          <div v-if="insightsOn" class="traffic-home small" data-testid="traffic-home-usage-row">
+            <span class="grow min0">{{ tr('在首页显示今日用量') }}</span>
+            <Toggle
+              :model-value="Boolean(store.app.value?.home_today_usage)"
+              :busy="Boolean(store.busy['pref:todayUsage'])"
+              :label="tr('在首页显示今日用量')"
+              data-testid="traffic-home-usage-toggle"
+              @update:model-value="store.setHomeTodayUsage"
+            />
+          </div>
+          <p class="muted small" data-testid="traffic-retention">{{ t('settings.traffic.retention', { days: retention }) }}</p>
+        </div>
+
+        <TrafficDetail
+          v-for="(level, index) in levels"
+          v-show="index === levels.length - 1"
+          :key="level.id"
+          :data-level="level.id"
+          :target="level.target"
+          :scope="scope"
+          :today="shown.today"
+          :entries="scopeEntries"
+          :insights="insightsStale ? null : insights"
+          :insights-on="insightsOn"
+          :recorded-since="recordedSince"
+          :active="index === levels.length - 1"
+          :revision="revision"
+          @back="back"
+          @open="openRow"
+          @enable="enableInsights"
+          @leave="emit('close')"
+        />
+      </template>
+    </div>
   </Modal>
 
   <Modal :open="confirmingClear === 'all'" :title="t('traffic.clear')" detent="auto" @close="confirmingClear = false">
-    <p class="small" data-testid="traffic-clear-confirm-box">{{ t('traffic.clearConfirm') }}</p>
+    <p class="small" data-testid="traffic-clear-confirm-box">{{ tr('将清除全部日期的流量历史，以及流量洞察的应用、域名和关联记录，不限于当前查看的范围。清除后无法恢复。') }}</p>
     <template #footer>
-      <button type="button" class="btn ghost" data-testid="traffic-clear-cancel" @click="confirmingClear = false">
-        {{ t('traffic.clearCancel') }}
-      </button>
-      <button type="button" class="btn danger" data-testid="traffic-clear-confirm" @click="clearAll">
-        {{ t('traffic.clearConfirmAction') }}
-      </button>
+      <button type="button" class="btn ghost" data-testid="traffic-clear-cancel" @click="confirmingClear = false">{{ t('traffic.clearCancel') }}</button>
+      <button type="button" class="btn danger" data-testid="traffic-clear-confirm" @click="clearAll">{{ t('traffic.clearConfirmAction') }}</button>
     </template>
   </Modal>
 
   <Modal :open="confirmingClear === 'insights'" :title="tr('清除洞察数据')" detent="auto" @close="confirmingClear = false">
-    <p class="small" data-testid="traffic-clear-insights-box">{{ tr('只清除应用与域名数据，流量历史保留。确定清除？') }}</p>
+    <p class="small" data-testid="traffic-clear-insights-box">{{ tr('将清除全部日期的应用、域名及其与节点的关联记录，流量历史保留。清除后无法恢复。') }}</p>
     <template #footer>
-      <button type="button" class="btn ghost" data-testid="traffic-clear-insights-cancel" @click="confirmingClear = false">
-        {{ t('traffic.clearCancel') }}
-      </button>
-      <button type="button" class="btn danger" data-testid="traffic-clear-insights-confirm" @click="clearInsights">
-        {{ t('traffic.clearConfirmAction') }}
-      </button>
+      <button type="button" class="btn ghost" data-testid="traffic-clear-insights-cancel" @click="confirmingClear = false">{{ t('traffic.clearCancel') }}</button>
+      <button type="button" class="btn danger" data-testid="traffic-clear-insights-confirm" @click="clearInsights">{{ t('traffic.clearConfirmAction') }}</button>
     </template>
   </Modal>
 </template>
 
 <style scoped>
+/* The dialog is the measure, not the window: a wide sheet on a phone in landscape gets columns too. */
 .traffic-stats {
+  container: traffic / inline-size;
+  min-width: 0;
+}
+
+.traffic-page,
+.traffic-content,
+.traffic-ranks {
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-width: 0;
 }
 
-.traffic-off-banner {
+.traffic-ranks {
+  gap: 10px;
+}
+
+.traffic-page p {
+  margin: 0;
+}
+
+.traffic-banner {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 8px 8px 13px;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
   background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
 }
 
-.accent-text {
-  color: var(--accent-ink);
+.traffic-banner.error {
+  background: var(--poor-soft);
+  color: var(--poor-ink);
 }
 
-.traffic-range {
-  width: 100%;
-  min-width: 0;
+.traffic-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.traffic-range :deep(.segment) {
-  padding-inline: 6px;
-}
-
-/* Dimensions scroll sideways in one row, so every choice stays reachable at 390px; ··· stays pinned at the end. */
-.traffic-dims {
+.traffic-pager {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: -4px;
-  min-width: 0;
+  gap: 4px;
+  min-height: 40px;
 }
 
-.traffic-grouping {
-  flex: 1;
-  min-width: 0;
-}
-
-.traffic-footnote {
-  margin: 0;
-}
-
-.traffic-label-line {
+.traffic-period {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  flex-direction: column;
+  align-items: center;
   min-width: 0;
-}
-
-.traffic-label-line .traffic-label-text {
   flex: 1;
-  min-width: 0;
+  line-height: 1.3;
+  text-align: center;
+  white-space: nowrap;
 }
 
-.traffic-percent {
-  flex: none;
-  color: var(--text-3);
+.traffic-period .muted {
   font-size: var(--text-xs);
+}
+
+.traffic-more {
+  margin-left: auto;
 }
 
 .traffic-dates {
   display: flex;
-  flex-wrap: wrap;
+  flex: 1;
   align-items: center;
   gap: 8px;
-  margin-top: -6px;
+  min-width: 0;
 }
 
 .traffic-dates .input {
+  flex: 1 1 0;
   width: auto;
   min-width: 0;
-  flex: 1 1 130px;
 }
 
-.traffic-summary {
+/* Old content stays readable while the next range is on its way. */
+.stale {
+  opacity: 0.55;
+}
+
+.traffic-overview {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 8px 20px;
-  padding: 14px 16px;
+  flex-direction: column;
+  gap: 14px;
+  padding: 10px 14px 12px;
+  border: 1px solid var(--card-border);
   border-radius: var(--radius-card);
   background: var(--surface-2);
-  border: 1px solid var(--card-border);
-  box-shadow: var(--card-highlight);
+}
+
+.traffic-chart {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
   min-width: 0;
 }
 
-.traffic-summary-main {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.traffic-summary-value {
-  font-size: var(--text-2xl);
-  font-weight: 700;
-  line-height: 1.1;
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
-}
-
-.traffic-summary-split {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 6px;
-  padding-bottom: 3px;
-}
-
-.traffic-summary-split .mono {
-  margin-right: 10px;
-  color: var(--text);
-}
-
-.traffic-summary-split .mono:last-child {
-  margin-right: 0;
-}
-
-.traffic-icon {
-  flex: none;
-}
-
-.traffic-icon.down {
-  color: var(--data-down);
-}
-
-.traffic-icon.up {
-  color: var(--data-up);
-}
-
-.traffic-table {
-  width: 100%;
-  border-collapse: collapse;
-  table-layout: fixed;
-}
-
-.traffic-table th,
-.traffic-table td {
-  padding: 8px 6px;
-  text-align: left;
-  border-bottom: 1px solid var(--border);
-}
-
-.traffic-table th:first-child,
-.traffic-table td:first-child {
-  padding-left: 0;
-}
-
-.traffic-table td.traffic-spacer {
-  padding: 0;
-  border: 0;
-}
-
-.traffic-table th:last-child,
-.traffic-table td:last-child {
-  padding-right: 0;
-}
-
-.traffic-table tbody tr:last-child td {
-  border-bottom: 0;
-}
-
-.traffic-table th {
-  font-weight: 600;
-  color: var(--text-3);
-  font-size: var(--text-xs);
-  letter-spacing: 0.02em;
-}
-
-.traffic-table th:first-child {
-  width: 46%;
-}
-
-.traffic-table .num {
+.traffic-chart-hint {
+  min-height: 18px;
   text-align: right;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
 }
 
-.traffic-table .num.strong {
-  color: var(--text);
-  font-weight: 600;
-}
-
-.traffic-label {
-  min-width: 0;
-}
-
-.traffic-label-text {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 560;
-}
-
-.traffic-share {
-  display: block;
-  height: 4px;
-  margin-top: 5px;
-  border-radius: var(--radius-pill);
-  background: var(--control-track);
-  overflow: hidden;
-}
-
-.traffic-share > span {
-  display: block;
-  height: 100%;
-  border-radius: var(--radius-pill);
-  background: var(--data-down);
-  opacity: 0.78;
-}
-
-.traffic-proxy-share {
+.traffic-no-hours {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.traffic-proxy-bar {
-  display: block;
-  height: 7px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in srgb, var(--data-up) 45%, var(--control-track));
-  overflow: hidden;
-}
-
-.traffic-proxy-bar > span {
-  display: block;
-  height: 100%;
-  background: var(--data-down);
-}
-
-.traffic-proxy-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-}
-
-.traffic-proxy-legend > span {
-  display: inline-flex;
+  flex: 1;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  gap: 7px;
+  min-height: 60px;
 }
 
-.traffic-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+.traffic-grouping {
+  align-self: flex-start;
 }
 
-.traffic-dot.proxy {
-  background: var(--data-down);
-}
-
-.traffic-dot.direct {
-  background: color-mix(in srgb, var(--data-up) 45%, var(--sunken));
-}
-
-.traffic-insight-note {
+.traffic-note {
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  margin: 0;
 }
 
-.traffic-insight-row {
+.traffic-note > .icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.traffic-home {
   display: flex;
   align-items: center;
   gap: 12px;
   padding-top: 12px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--separator);
 }
 
-/* Below 560px (and compact sheets), stack each table row into a 2-row compact grid so 375px never clips figures. */
-@media (max-width: 560px) {
-  .traffic-table {
-    display: block;
-    table-layout: auto;
+@container traffic (min-width: 600px) {
+  .traffic-nav {
+    flex-direction: row;
+    align-items: center;
+    gap: 14px;
   }
-  .traffic-table thead {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
+
+  .traffic-kind {
+    flex: 0 0 250px;
+    width: 250px;
   }
-  .traffic-table tbody {
-    display: block;
-    width: 100%;
-  }
-  .traffic-table tbody tr[data-key] {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 6px 8px;
-    padding: 10px 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .traffic-table tbody tr[data-key]:last-child {
-    border-bottom: 0;
-  }
-  .traffic-table tbody tr[data-key] td {
-    padding: 0;
-    border: 0;
-  }
-  .traffic-table tbody tr[data-key] td.traffic-label {
-    grid-column: 1 / -1;
-  }
-  .traffic-table tbody tr[data-key] td.num {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
+
+  .traffic-pager {
+    flex: 1;
     min-width: 0;
-    text-align: left;
-    font-size: var(--text-xs);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
-  .traffic-table tbody tr[data-key] td.num::before {
-    content: attr(data-label);
-    font-family: var(--font);
-    font-size: max(var(--font-min), 11px);
-    font-weight: 500;
-    color: var(--text-3);
-  }
-  .traffic-table tbody tr.traffic-spacer-row {
-    display: block;
-  }
-  .traffic-table td.traffic-spacer {
-    display: block;
-    width: 100%;
-  }
-}
 
-:global(.compact .traffic-table) {
-  display: block;
-  table-layout: auto;
-}
-:global(.compact .traffic-table thead) {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-  border: 0;
-}
-:global(.compact .traffic-table tbody) {
-  display: block;
-  width: 100%;
-}
-:global(.compact .traffic-table tbody tr[data-key]) {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px 8px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--border);
-}
-:global(.compact .traffic-table tbody tr[data-key]:last-child) {
-  border-bottom: 0;
-}
-:global(.compact .traffic-table tbody tr[data-key] td) {
-  padding: 0;
-  border: 0;
-}
-:global(.compact .traffic-table tbody tr[data-key] td.traffic-label) {
-  grid-column: 1 / -1;
-}
-:global(.compact .traffic-table tbody tr[data-key] td.num) {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  min-width: 0;
-  text-align: left;
-  font-size: var(--text-xs);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-:global(.compact .traffic-table tbody tr[data-key] td.num::before) {
-  content: attr(data-label);
-  font-family: var(--font);
-  font-size: max(var(--font-min), 11px);
-  font-weight: 500;
-  color: var(--text-3);
-}
-:global(.compact .traffic-table tbody tr.traffic-spacer-row) {
-  display: block;
-}
-:global(.compact .traffic-table td.traffic-spacer) {
-  display: block;
-  width: 100%;
-}
-.traffic-hourly-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  .traffic-period {
+    flex: none;
+    min-width: 150px;
+  }
+
+  .traffic-dates .input {
+    flex: 0 1 160px;
+  }
+
+  .traffic-overview {
+    flex-direction: row;
+    gap: 22px;
+  }
+
+  .traffic-overview > :first-child {
+    flex: 0 0 216px;
+  }
 }
 </style>

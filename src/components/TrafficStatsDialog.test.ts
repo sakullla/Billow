@@ -1,13 +1,21 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h, provide } from 'vue'
 import { createDemoBackend } from '../lib/demo'
+import { trafficPreferences } from '../lib/toolResults'
+import { closeTopLayer } from '../lib/ui/focus'
 import { createStore, STORE } from '../lib/store'
 import type { Backend } from '../lib/backend'
 import { normalizeTrafficHistory, type TrafficHistoryEntry, type TrafficHistoryView } from '../lib/types'
 import TrafficStatsDialog from './TrafficStatsDialog.vue'
 
 const cleanups: (() => void)[] = []
+beforeEach(() => {
+  localStorage.clear()
+  trafficPreferences.clear()
+  // The day the fixtures call today. Only the date is fixed; timers stay real.
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date(2026, 10, 20, 15, 30) })
+})
 afterEach(() => {
   cleanups.splice(0).forEach((stop) => stop())
   document.body.innerHTML = ''
@@ -93,6 +101,11 @@ async function menu(testid: string) {
   await click(testid)
 }
 
+async function choose(testid: string, value: string) {
+  find(`[data-testid="${testid}"] [data-value="${value}"]`).click()
+  await flushPromises()
+}
+
 describe('TrafficStatsDialog (R43)', () => {
   it('windows a large node breakdown and keeps the last row and full totals accessible', async () => {
     const entries = Array.from({ length: 5000 }, (_, i) => ({
@@ -100,10 +113,12 @@ describe('TrafficStatsDialog (R43)', () => {
     }))
     await setup(view({ entries }))
     const total = find('[data-testid="traffic-total-all"]').textContent
-    find('[data-testid="traffic-grouping"] [data-value="node"]').click()
-    await flushPromises()
+    await choose('traffic-grouping', 'node')
 
     const rendered = () => [...document.querySelectorAll<HTMLElement>('[data-testid="traffic-row"]')]
+    // The first rows only, until the rest is asked for.
+    expect(rendered()).toHaveLength(10)
+    await click('traffic-show-all')
     expect(rendered().length).toBeLessThan(80)
     expect(rendered()[0]!.dataset.key).toBe('node:Node 4999')
     expect(find('.traffic-table').getAttribute('aria-rowcount')).toBe('5001')
@@ -135,7 +150,8 @@ describe('TrafficStatsDialog (R43)', () => {
   })
 
   it('keeps earlier rows readable and clearable after recording is turned off', async () => {
-    const { cleared } = await setup(view({ enabled: false, from: '2026-11-14' }))
+    const { cleared } = await setup(view({ enabled: false }))
+    await choose('traffic-range', 'week')
     // The off banner names the switch, but the rows are still there (R43).
     expect(find('[data-testid="traffic-off"]').textContent).toContain('未开启流量记录')
     expect(document.querySelectorAll('[data-testid="traffic-row"]').length).toBe(3)
@@ -159,7 +175,8 @@ describe('TrafficStatsDialog (R43)', () => {
       { ...ENTRIES[1]!, profile: 'direct', group: 'direct', node: 'direct' },
       ENTRIES[2]!,
     ]
-    await setup(normalizeTrafficHistory(view({ from: '2026-11-14', entries })))
+    await setup(normalizeTrafficHistory(view({ entries })))
+    await choose('traffic-range', 'week')
     const profileRows = () => [...document.querySelectorAll<HTMLTableRowElement>('[data-testid="traffic-row"]')]
     expect(profileRows()).toHaveLength(5)
     for (const [label, download] of [
@@ -198,18 +215,20 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(find('[data-testid="traffic-total-all"]').textContent).toContain('638 B')
   })
 
-  it('skips the daily chart for a one-day range, where there is nothing to compare', async () => {
+  it('says when a single day has no hourly data instead of drawing zeros', async () => {
     await setup(view())
     expect(document.querySelectorAll('[data-testid="traffic-row"]').length).toBe(3)
     expect(document.querySelector('[data-testid="traffic-daily-bars"]')).toBeNull()
+    expect(document.querySelector('[data-testid="traffic-hourly-bars"]')).toBeNull()
+    expect(find('[data-testid="traffic-no-hours"]').textContent).toContain('没有小时数据')
   })
 
   it('switches ranges, keeps custom inside the retention window and clears everything', async () => {
     const { calls, cleared } = await setup(view())
 
-    find('[data-testid="traffic-range"] [data-value="7d"]').click()
-    await flushPromises()
-    expect(calls.at(-1)?.range).toBe('7d')
+    expect(calls[0]).toEqual({ range: 'today', from: null, to: null })
+    await choose('traffic-range', 'week')
+    expect(calls).toContainEqual({ range: 'custom', from: '2026-11-16', to: '2026-11-20' })
 
     find('[data-testid="traffic-range"] [data-value="custom"]').click()
     await flushPromises()
@@ -223,7 +242,7 @@ describe('TrafficStatsDialog (R43)', () => {
     from.dispatchEvent(new Event('input', { bubbles: true }))
     from.dispatchEvent(new Event('change', { bubbles: true }))
     await flushPromises()
-    expect(calls.at(-1)).toMatchObject({ range: 'custom', from: '2026-11-01' })
+    expect(calls).toContainEqual({ range: 'custom', from: '2026-11-01', to: '2026-11-20' })
 
     // Clear-all asks first, then empties the view.
     expect(document.querySelector('[data-testid="traffic-clear-confirm"]')).toBeNull()
@@ -334,7 +353,7 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(find('[data-testid="traffic-range"]').classList).toContain('block')
     const grouping = find('[data-testid="traffic-grouping"]')
     expect(grouping.classList).toContain('scrollable')
-    expect([...grouping.querySelectorAll('[data-value]')].map((el) => el.getAttribute('data-value'))).toEqual(['profile', 'group', 'node'])
+    expect([...grouping.querySelectorAll('[data-value]')].map((el) => el.getAttribute('data-value'))).toEqual(['profile', 'group', 'node', 'app', 'domain'])
     // The selected grouping is scrolled into view inside its row.
     Object.defineProperty(grouping, 'clientWidth', { configurable: true, value: 120 })
     const node = grouping.querySelector<HTMLElement>('[data-value="node"]')!
@@ -348,7 +367,7 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(document.querySelector('[data-testid="traffic-clear"]')).toBeNull()
     await click('traffic-more')
     expect([...document.querySelectorAll('.menu [data-menu-item]')].map((el) => el.getAttribute('data-menu-item'))).toEqual([
-      'export-csv', 'export-json', 'clear',
+      'export-csv', 'export-json', 'clear-insights', 'clear',
     ])
     await click('traffic-clear')
     // Clearing asks in its own dialog first.
@@ -368,14 +387,16 @@ describe('TrafficStatsDialog (R43)', () => {
     expect(percents).toEqual(['57%', '29%', '14%'])
   })
 
-  it('explains an empty range and offers to turn insights on (R7)', async () => {
-    const { store } = await setup(view({ entries: [] }))
+  it('keeps app and domain visible while insights are off, explains them and turns them on (R2)', async () => {
+    const { store } = await setup(view())
     const info = await createDemoBackend().appInfo()
     store.app.value = { ...info, traffic_history: true, traffic_insights: false }
-    await flushPromises()
-    expect(find('[data-testid="traffic-empty"]').textContent).toContain('没有记录')
+    await choose('traffic-grouping', 'app')
+    const text = find('[data-testid="traffic-insights-off"]').textContent
+    for (const part of ['应用、域名和节点', '关联', '仅存于本机', '30 天', '不进入备份与同步']) expect(text).toContain(part)
     await click('traffic-enable-insights')
     expect(store.app.value?.traffic_insights).toBe(true)
+    expect(document.querySelector('[data-testid="traffic-insights-off"]')).toBeNull()
   })
 
   it('exposes data-label metadata on numeric cells for narrow 375px compact stacked layout', async () => {
@@ -473,12 +494,14 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     return { ...ctx, insightCalls, clearedInsights }
   }
 
-  it('keeps the dialog unchanged and reads no insights while insights are off', async () => {
+  it('reads no insights while they are off, but still offers to clear earlier ones', async () => {
     const { insightCalls } = await setupInsights(false)
     const options = [...document.querySelectorAll('[data-testid="traffic-grouping"] [data-value]')].map((el) => el.getAttribute('data-value'))
-    expect(options).toEqual(['profile', 'group', 'node'])
-    expect(document.querySelector('[data-testid="traffic-proxy-share"]')).toBeNull()
-    expect(document.querySelector('[data-testid="traffic-clear-insights"]')).toBeNull()
+    expect(options).toEqual(['profile', 'group', 'node', 'app', 'domain'])
+    // The share comes from the history itself, so it needs no insights.
+    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 86%')
+    await click('traffic-more')
+    expect(find('[data-testid="traffic-clear-insights"]').getAttribute('aria-disabled')).not.toBe('true')
     expect(document.querySelector('[data-testid="traffic-home-usage-row"]')).toBeNull()
     expect(insightCalls).not.toHaveBeenCalled()
   })
@@ -488,8 +511,8 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     expect(insightCalls).toHaveBeenCalled()
     const options = [...document.querySelectorAll('[data-testid="traffic-grouping"] [data-value]')].map((el) => el.getAttribute('data-value'))
     expect(options).toEqual(['profile', 'group', 'node', 'app', 'domain'])
-    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 88%')
-    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('直连 12%')
+    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('代理 86%')
+    expect(find('[data-testid="traffic-proxy-share"]').textContent).toContain('直连 14%')
 
     find('[data-testid="traffic-grouping"] [data-value="app"]').click()
     await flushPromises()
@@ -509,11 +532,10 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     expect(cleared).not.toHaveBeenCalled()
     expect(document.querySelectorAll('[data-testid="traffic-row"]')).toHaveLength(0)
 
-    // Turning insights off falls back to a history grouping.
+    // Turning insights off explains the grouping instead of leaving it.
     store.app.value = { ...store.app.value!, traffic_insights: false }
     await flushPromises()
-    expect(document.querySelector('[data-testid="traffic-grouping"] [data-value="domain"]')).toBeNull()
-    expect(document.querySelectorAll('[data-testid="traffic-row"]').length).toBeGreaterThan(0)
+    expect(find('[data-testid="traffic-insights-off"]')).toBeTruthy()
   })
 
   it('offers the Home today-usage switch beside the insights', async () => {
@@ -560,5 +582,341 @@ describe('TrafficStatsDialog traffic insights (R7, R9)', () => {
     expect(parsed.hourly_today).toHaveLength(24)
     expect(parsed.insights.apps.map((a: { name: string }) => a.name)).toContain('Google Chrome')
     expect(parsed.insights.domains.map((d: { name: string }) => d.name)).toContain('youtube.com')
+  })
+})
+
+describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
+  async function setupDemo(traffic: 'history' | 'busy' = 'history', change: (backend: Backend) => void = () => undefined) {
+    const backend = createDemoBackend({ traffic })
+    change(backend)
+    const store = createStore(backend)
+    store.app.value = await backend.appInfo()
+    const close = vi.fn(() => {
+      store.trafficStatsOpen.value = false
+    })
+    store.openTrafficStats()
+    const Harness = defineComponent({
+      setup() {
+        provide(STORE, store)
+        return () => (store.trafficStatsOpen.value ? h(TrafficStatsDialog, { onClose: close }) : null)
+      },
+    })
+    const wrapper = mount(Harness, { attachTo: document.body })
+    await flushPromises()
+    cleanups.push(() => {
+      wrapper.unmount()
+      store.stop()
+    })
+    return { store, backend, close }
+  }
+  const text = (testid: string) => find(`[data-testid="${testid}"]`).textContent!.trim()
+  const has = (testid: string) => document.querySelector(`[data-testid="${testid}"]`) !== null
+  const rows = () => [...document.querySelectorAll<HTMLElement>('[data-level="root"] [data-testid="traffic-row"]')]
+  const bar = (key: string) => find<HTMLButtonElement>(`[data-slot="${key}"]`)
+  const press = async (key: string, target: EventTarget = document.activeElement ?? document) => {
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+    await flushPromises()
+  }
+  const openRow = async (key: string) => {
+    const pages = [...document.querySelectorAll<HTMLElement>('[data-level]')]
+    const row = [...pages.at(-1)!.querySelectorAll<HTMLElement>('[data-testid="traffic-row"]')].find((item) => item.dataset.key === key)
+    if (!row) throw new Error(`missing row ${key}`)
+    row.querySelector('button')!.click()
+    await flushPromises()
+  }
+  const search = async (value: string) => {
+    const input = find<HTMLInputElement>('[data-level="root"] [data-testid="traffic-search"]')
+    input.value = value
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await flushPromises()
+  }
+
+  it('pages between periods, keeps title and totals together and stops at both ends', async () => {
+    await setupDemo()
+    await choose('traffic-range', 'week')
+    expect(text('traffic-period-title')).toBe('本周')
+    expect(find<HTMLButtonElement>('[data-testid="traffic-next"]').disabled).toBe(true)
+    const thisWeek = text('traffic-total-all')
+    await click('traffic-prev')
+    expect(text('traffic-period-title')).toBe('上周')
+    expect(text('traffic-total-all')).not.toBe(thisWeek)
+    expect(document.querySelectorAll('[data-testid="traffic-daily-bar"]')).toHaveLength(7)
+    await click('traffic-next')
+    expect(text('traffic-total-all')).toBe(thisWeek)
+
+    await choose('traffic-range', 'month')
+    // 2026-08-23 is the oldest of the 90 days, so August is the last page.
+    for (let page = 0; page < 3; page += 1) await click('traffic-prev')
+    expect(text('traffic-period-title')).toBe('8 月')
+    expect(find<HTMLButtonElement>('[data-testid="traffic-prev"]').disabled).toBe(true)
+    await click('traffic-current')
+    expect(text('traffic-period-title')).toBe('本月')
+  })
+
+  it('states what a running period is compared with, and why nothing is shown otherwise', async () => {
+    const { backend } = await setupDemo()
+    const hours = async (day: string) => (await backend.trafficHistory('custom', day, day)).hourly!
+      .filter((point) => point.hour < 15).reduce((sum, point) => sum + point.upload + point.download, 0)
+    const ratio = Math.round(Math.abs((await hours('2026-11-20')) / (await hours('2026-11-19')) - 1) * 100)
+    expect(text('traffic-change')).toContain('较昨天同一时段')
+    expect(text('traffic-change')).toContain('截至 15:00')
+    expect(text('traffic-change-value')).toContain(`${ratio}%`)
+
+    await choose('traffic-range', 'week')
+    expect(text('traffic-change')).toContain('较上周同期')
+    expect(text('traffic-change')).toContain('截至昨日')
+    expect(text('traffic-change')).toContain('11月9日 – 11月12日')
+
+    // October has 31 days and September 30.
+    await choose('traffic-range', 'month')
+    await click('traffic-prev')
+    expect(has('traffic-change-value')).toBe(false)
+    expect(text('traffic-change')).toContain('天数不同')
+  })
+
+  it('narrows totals and rankings to a chosen day and back', async () => {
+    const { backend } = await setupDemo()
+    await choose('traffic-range', 'week')
+    const week = text('traffic-total-all')
+    bar('2026-11-18').click()
+    await flushPromises()
+    const day = await backend.trafficHistory('custom', '2026-11-18', '2026-11-18')
+    const bytes = day.entries.reduce((sum, entry) => sum + entry.upload + entry.download, 0)
+    const { formatBytes } = await import('../lib/format')
+    expect(text('traffic-total-all')).toBe(formatBytes(bytes))
+    expect(bar('2026-11-18').getAttribute('aria-pressed')).toBe('true')
+    expect(text('traffic-scope')).toContain('11月18日')
+    // Shares of the ranking refer to the day as well.
+    expect(rows().map((row) => Number.parseInt(row.querySelector('[data-testid="traffic-row-percent"]')!.textContent!)).reduce((a, b) => a + b)).toBe(100)
+    await choose('traffic-grouping', 'app')
+    const insights = await backend.trafficInsights('custom', '2026-11-18', '2026-11-18')
+    expect(rows()[0]!.textContent).toContain(formatBytes(insights.apps[0]!.upload + insights.apps[0]!.download))
+
+    await click('traffic-scope-reset')
+    expect(text('traffic-total-all')).toBe(week)
+    bar('2026-11-18').click()
+    await flushPromises()
+    bar('2026-11-18').click()
+    await flushPromises()
+    expect(text('traffic-total-all')).toBe(week)
+
+    // The same day as a period of its own shows its hours.
+    bar('2026-11-18').click()
+    await flushPromises()
+    await click('traffic-open-day')
+    expect(document.querySelectorAll('[data-testid="traffic-hourly-bar"]')).toHaveLength(24)
+  })
+
+  it('narrows only the totals to a chosen hour and says the ranking stays', async () => {
+    await setupDemo()
+    const before = rows().map((row) => row.textContent)
+    const total = text('traffic-total-all')
+    bar('9').click()
+    await flushPromises()
+    expect(text('traffic-scope')).toBe('09:00 – 10:00')
+    expect(text('traffic-total-all')).not.toBe(total)
+    expect(text('traffic-hour-note')).toContain('仍为全天')
+    expect(rows().map((row) => row.textContent)).toEqual(before)
+    await click('traffic-scope-reset')
+    expect(text('traffic-total-all')).toBe(total)
+  })
+
+  it('searches, sorts and filters by route without changing the totals', async () => {
+    await setupDemo()
+    await choose('traffic-range', 'week')
+    await choose('traffic-grouping', 'app')
+    const total = text('traffic-total-all')
+    const cell = (row: HTMLElement, index: number) => (row as HTMLTableRowElement).cells[index]!.textContent!
+    const { formatBytes } = await import('../lib/format')
+    const view = await createDemoBackend({ traffic: 'history' }).trafficInsights('custom', '2026-11-16', '2026-11-20')
+    await choose('traffic-sort', 'upload')
+    expect(rows().map((row) => cell(row, 2))).toEqual(
+      [...view.apps].sort((a, b) => b.upload - a.upload).map((item) => formatBytes(item.upload)).slice(0, rows().length),
+    )
+    await choose('traffic-route', 'direct')
+    expect(rows().map((row) => row.dataset.key)).not.toContain('app:Telegram')
+    expect(rows().map((row) => row.dataset.key)).toContain('app:微信')
+    // Down and up are not recorded per route.
+    expect(has('traffic-sort')).toBe(false)
+    await choose('traffic-route', 'all')
+
+    await search('chrome')
+    expect(text('traffic-match-count')).toBe('匹配 1 项')
+    await search('nothing like it')
+    expect(has('traffic-no-match')).toBe(true)
+    await click('traffic-no-match-clear')
+    expect(rows().length).toBeGreaterThan(5)
+    expect(text('traffic-total-all')).toBe(total)
+  })
+
+  it('restores the period kind and grouping, but not the date', async () => {
+    const { store } = await setupDemo()
+    await choose('traffic-range', 'week')
+    await choose('traffic-grouping', 'node')
+    await click('traffic-prev')
+    store.trafficStatsOpen.value = false
+    await flushPromises()
+    store.openTrafficStats()
+    await flushPromises()
+    expect(text('traffic-period-title')).toBe('本周')
+    expect(find('[data-testid="traffic-grouping"] [data-value="node"]').getAttribute('aria-checked')).toBe('true')
+  })
+
+  it('drills from app to domain and returns one level at a time with search, scroll and focus', async () => {
+    const { close, backend } = await setupDemo()
+    await choose('traffic-range', 'month')
+    await choose('traffic-grouping', 'app')
+    await search('o')
+    const scroller = find('.modal-body')
+    scroller.scrollTop = 180
+    await openRow('app:Google Chrome')
+    expect(scroller.scrollTop).toBe(0)
+    expect(text('traffic-detail-title')).toBe('Google Chrome')
+    expect(document.activeElement).toBe(find('[data-testid="traffic-back"]'))
+    // Links began on 2026-10-31, so the whole month has them; the domains add up to the app.
+    const detail = await backend.trafficDetail('app', 'Google Chrome', '2026-11-01', '2026-11-20')
+    expect(detail.domains.reduce((sum, row) => sum + row.upload + row.download, 0)).toBe(detail.upload + detail.download)
+    expect(has('traffic-links-note')).toBe(false)
+
+    await openRow('domain:youtube.com')
+    const titles = () => [...document.querySelectorAll('[data-testid="traffic-detail-title"]')].map((item) => item.textContent)
+    expect(titles()).toEqual(['Google Chrome', 'youtube.com'])
+    await press('Escape')
+    expect(titles()).toEqual(['Google Chrome'])
+    expect((document.activeElement?.closest('tr') as HTMLElement).dataset.key).toBe('domain:youtube.com')
+    // The system back gesture closes the top layer.
+    expect(closeTopLayer()).toBe(true)
+    await flushPromises()
+    expect(titles()).toEqual([])
+    expect(scroller.scrollTop).toBe(180)
+    expect(find<HTMLInputElement>('[data-testid="traffic-search"]').value).toBe('o')
+    expect((document.activeElement?.closest('tr') as HTMLElement).dataset.key).toBe('app:Google Chrome')
+    expect(close).not.toHaveBeenCalled()
+    await press('Escape')
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it('lists groups and nodes of a profile and explains dates without links', async () => {
+    await setupDemo()
+    await choose('traffic-range', 'month')
+    await click('traffic-prev')
+    await openRow('profile:星河云')
+    expect(has('traffic-related-group')).toBe(true)
+    expect(has('traffic-related-node')).toBe(true)
+    const node = find('[data-testid="traffic-related-node"] [data-testid="traffic-row"]').dataset.key!
+    await openRow(node)
+    // Usage comes from the history, while the links only start on the last day of October.
+    const top = [...document.querySelectorAll<HTMLElement>('[data-testid="traffic-detail"]')].at(-1)!
+    expect(top.querySelector('[data-testid="traffic-detail-total"]')!.textContent).toMatch(/GB|MB/)
+    expect(top.querySelector('[data-testid="traffic-links-note"]')!.textContent).toContain('10月31日之前没有关联数据')
+  })
+
+  it('says when details were folded into 其他 instead of showing zero', async () => {
+    await setupDemo('busy')
+    await choose('traffic-grouping', 'domain')
+    await search('site-290')
+    await openRow('domain:site-290.example')
+    expect(text('traffic-folded-note')).toContain('不代表没有流量')
+    expect(text('traffic-detail-total')).not.toBe('0 B')
+    await press('Escape')
+    // Direct traffic is never folded away.
+    await choose('traffic-grouping', 'node')
+    await openRow('direct')
+    expect(has('traffic-folded-note')).toBe(false)
+  })
+
+  it('leaves for connections and rule matching from a domain', async () => {
+    const { store, close } = await setupDemo()
+    await choose('traffic-grouping', 'domain')
+    await openRow('domain:youtube.com')
+    await click('traffic-detail-rules')
+    expect(store.page.value).toBe('rules')
+    expect(store.diagnosticTarget.value).toMatchObject({ kind: 'rule-match', target: 'youtube.com' })
+    expect(close).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the old period on screen when the next one fails, and retries', async () => {
+    let failing = false
+    await setupDemo('history', (backend) => {
+      const read = backend.trafficHistory
+      backend.trafficHistory = async (...args) => {
+        if (failing) throw new Error('磁盘忙')
+        return read(...args)
+      }
+    })
+    const total = text('traffic-total-all')
+    failing = true
+    await click('traffic-prev')
+    expect(text('traffic-error')).toContain('磁盘忙')
+    expect(text('traffic-error')).toContain('仍显示今天的内容')
+    expect(text('traffic-total-all')).toBe(total)
+    failing = false
+    await click('traffic-retry')
+    expect(has('traffic-error')).toBe(false)
+    expect(text('traffic-period-title')).toBe('昨天')
+    expect(text('traffic-total-all')).not.toBe(total)
+  })
+
+  it('refreshes the running period without losing the selection, and rolls over at midnight', async () => {
+    vi.useFakeTimers({ now: new Date(2026, 10, 20, 23, 59, 30) })
+    const reads = vi.fn()
+    const { store } = await setupDemo('history', (backend) => {
+      const read = backend.trafficHistory
+      backend.trafficHistory = async (...args) => {
+        reads(...args)
+        return read(...args)
+      }
+    })
+    const scroller = find('.modal-body')
+    scroller.scrollTop = 120
+    bar('9').click()
+    await flushPromises()
+    reads.mockClear()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(reads).toHaveBeenCalledWith('today', null, null)
+    expect(text('traffic-scope')).toBe('09:00 – 10:00')
+    expect(scroller.scrollTop).toBe(120)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(store.trafficStats.value?.today).toBe('2026-11-21')
+    expect(text('traffic-period-title')).toBe('今天')
+    expect(document.querySelector('.traffic-period')!.textContent).toContain('11月21日')
+    expect(has('traffic-empty')).toBe(true)
+
+    // A finished period is left alone.
+    await click('traffic-prev')
+    reads.mockClear()
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(reads).not.toHaveBeenCalled()
+  })
+
+  it('exports exactly the chosen day and names the range in the menu', async () => {
+    const exported: { filename: string; content: string }[] = []
+    await setupDemo('history', (backend) => {
+      backend.exportTrafficStats = async (filename, content) => {
+        exported.push({ filename, content })
+        return `/tmp/${filename}`
+      }
+    })
+    await choose('traffic-range', 'week')
+    bar('2026-11-18').click()
+    await flushPromises()
+    await click('traffic-more')
+    expect(find('.menu').textContent).toContain('导出范围：11月18日')
+    await click('traffic-export-json')
+    expect(exported[0]!.filename).toBe('billow-traffic-2026-11-18.json')
+    const parsed = JSON.parse(exported[0]!.content)
+    expect(new Set(parsed.entries.map((entry: { date: string }) => entry.date))).toEqual(new Set(['2026-11-18']))
+    expect(parsed.daily.map((day: { date: string }) => day.date)).toEqual(['2026-11-18'])
+  })
+
+  it('windows 300 domains once expanded', async () => {
+    await setupDemo('busy')
+    await choose('traffic-range', 'month')
+    await choose('traffic-grouping', 'domain')
+    expect(rows()).toHaveLength(10)
+    await click('traffic-show-all')
+    expect(rows().length).toBeLessThan(60)
+    expect(Number(find('.traffic-table').getAttribute('aria-rowcount'))).toBeGreaterThan(290)
   })
 })

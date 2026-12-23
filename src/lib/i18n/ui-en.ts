@@ -2943,7 +2943,6 @@ export const UI_EN: Record<string, string> = {
   '出口 IP 详情': 'Exit IP details',
   '查询出口 IP 时额外显示机构、IP 类型、风险与国旗（多一次第三方查询）': 'Also shows the organisation, IP type, risk and flag when looking up the exit IP (one extra third-party lookup)',
   '流量洞察': 'Traffic insights',
-  '额外按应用和域名统计用量与代理占比，只保存在本机': 'Also counts usage and proxy share per app and domain, stored only on this device',
   '首页今日用量': 'Today\'s usage on Home',
   '在首页显示今天的上传与下载用量': 'Shows today\'s upload and download on Home',
   '服务可用性检测': 'Service availability check',
@@ -2966,11 +2965,8 @@ export const UI_EN: Record<string, string> = {
   // Page integration of diagnostics, protection and insights (R1, R3, R4, R6, R7).
   '代理 {0}%': 'Proxy {0}%',
   '直连 {0}%': 'Direct {0}%',
-  '代理占比': 'Proxy share',
   '代理 {0}% · 直连 {1}%': 'Proxy {0}% · Direct {1}%',
-  '只清除应用与域名数据，流量历史保留。确定清除？': 'Only the app and domain data is cleared; the traffic history stays. Clear it?',
   '在首页显示今日用量': 'Show today\'s usage on Home',
-  '开启流量洞察后产生的连接会按应用和域名汇总': 'Connections made after turning on traffic insights are summed up by app and domain',
   '无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息': 'Connections without a known process count as “Unknown app”: Mihomo depends on the find-process-mode setting, and iOS and the macOS VPN extension cannot read process info',
   '清除洞察数据': 'Clear insight data',
   '今天还没有记录到流量': 'No traffic recorded today yet',
@@ -3027,7 +3023,6 @@ export const UI_EN: Record<string, string> = {
   // T2
   '运行信息': 'Runtime',
   // T5
-  '开启流量洞察，按应用和域名统计': 'Turn on traffic insights to count by app and domain',
   '出口 IP、流量历史与洞察': 'Exit IP, traffic history and insights',
   '节点切换、延迟测试与订阅': 'Node switching, latency tests and subscriptions',
   'DNS 与嗅探': 'DNS & Sniffing',
