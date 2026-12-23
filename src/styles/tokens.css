@@ -192,11 +192,21 @@
   --srow-pad-y: 11px;
   --list-row-pad-y: 9px;
   --row-pad-x: 16px;
+  --menu-item-h: 36px;
+  --tab-h: 40px;
+  --group-gap: 20px;
+  /* Taken off literal paddings and heights in tighter tiers: calc(11px - 2 * var(--tighten)). */
+  --tighten: 0px;
+  --node-min: 220px;
+  --profile-min: 360px;
   /* Virtualized rows: keep in sync with DENSITY_ROWS in src/lib/ui/density.ts. */
   --rule-row-h: 50px;
   --conn-row-h: 40px;
 
-  --content-max: 1120px;
+  /* Card pages stop growing here and stay left-aligned; table pages always fill the panel. */
+  --content-max: 2000px;
+  /* Longest settings row that still reads as one line from label to control. */
+  --settings-col-max: 880px;
 
   /* ── Radii (Desktop Workbench Default) ── */
   --radius-xs: 6px;
@@ -672,6 +682,12 @@
   --srow-pad-y: 9px;
   --list-row-pad-y: 8px;
   --row-pad-x: 15px;
+  --menu-item-h: 34px;
+  --tab-h: 37px;
+  --group-gap: 17px;
+  --tighten: 1px;
+  --node-min: 210px;
+  --profile-min: 345px;
   --rule-row-h: 45px;
   --conn-row-h: 38px;
 }
@@ -716,6 +732,12 @@
   --srow-pad-y: 7px;
   --list-row-pad-y: 7px;
   --row-pad-x: 14px;
+  --menu-item-h: 32px;
+  --tab-h: 34px;
+  --group-gap: 14px;
+  --tighten: 2px;
+  --node-min: 200px;
+  --profile-min: 330px;
   --rule-row-h: 40px;
   --conn-row-h: 36px;
 }

@@ -12,7 +12,14 @@
 //   --viewport 1024x700      # override the variant viewport
 //   --offline                # keep the kernel stopped instead of connecting first
 //   --bottom                 # scroll the page to the bottom before each shot
-// Each run also prints pages or open dialogs that scroll horizontally.
+//   --dpr 1                  # device pixel ratio (1 = 100% scaling)
+//   --density compact        # fix the interface density instead of automatic
+//   --check                  # audit layout and exit 1 on findings
+//   --no-shots               # audit without writing screenshots
+// Each run also prints pages or open dialogs that scroll horizontally. `--check` adds
+// overlapping siblings, one shared title edge on desktop, 12px whole-pixel type on low-DPI
+// desktops, and virtual rows that match their density. `--screens all` includes every
+// settings pane and the common dialogs.
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
@@ -53,12 +60,26 @@ const SCREENS = [
   'tailscale',
 ]
 
+/** Settings panes and dialogs on top of SCREENS; used by `--screens all`. */
+const PANES = ['general', 'appearance', 'stats', 'proxy', 'tun', 'network', 'dns', 'nodes', 'kernel', 'backup', 'about']
+const EXTRA_SCREENS = [
+  ...PANES.map((pane) => `pane-${pane}`),
+  'visual-rules',
+  'node-picker',
+  'dns-query',
+  'bandwidth',
+  'add-profile',
+  'palette',
+  'menu',
+  'conn-detail',
+]
+
 function isDesktopForm(form) {
   return form === 'macos' || form === 'windows'
 }
 
 function parseArgs(argv) {
-  const args = { run: null, url: null, only: null, screens: null, port: 0, demo: null, lang: null, viewport: null, offline: false, bottom: false }
+  const args = { run: null, url: null, only: null, screens: null, port: 0, demo: null, lang: null, viewport: null, offline: false, bottom: false, dpr: null, density: null, check: false, shots: true }
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index]
     const value = argv[index + 1]
@@ -73,14 +94,19 @@ function parseArgs(argv) {
       const [width, height] = String(value).split('x').map(Number)
       if (!width || !height) throw new Error(`--viewport expects WIDTHxHEIGHT, got ${value}`)
       args.viewport = { width, height }
-    } else if (key === '--offline' || key === '--bottom') {
+    } else if (key === '--dpr') args.dpr = Number(value)
+    else if (key === '--density') args.density = value
+    else if (key === '--no-shots') {
+      args.shots = false
+      continue
+    } else if (key === '--offline' || key === '--bottom' || key === '--check') {
       args[key.slice(2)] = true
       continue
     }
     else if (key === '--help' || key === '-h') {
-      console.log('Usage: node tool/ui-shots.mjs [--run name] [--url http://host:port] [--only v1,v2] [--screens s1,s2] [--demo empty,many,long] [--lang en] [--viewport 1024x700] [--offline] [--bottom]')
+      console.log('Usage: node tool/ui-shots.mjs [--run name] [--url http://host:port] [--only v1,v2] [--screens s1,s2] [--demo empty,many,long] [--lang en] [--viewport 1024x700] [--offline] [--bottom] [--dpr 1] [--density compact] [--check] [--no-shots]')
       console.log(`Variants: ${Object.keys(VARIANTS).join(', ')}`)
-      console.log(`Screens: ${SCREENS.join(', ')}`)
+      console.log(`Screens: ${SCREENS.join(', ')}\nWith --screens all: ${EXTRA_SCREENS.join(', ')}`)
       process.exit(0)
     } else continue
     index += 1
@@ -171,7 +197,12 @@ function pageUrl(base, form, demo) {
 
 function contextOptions(variant, args = {}) {
   const options = variantContextOptions(variant, args.lang)
-  return args.viewport ? { ...options, viewport: args.viewport } : options
+  // `screen` follows the viewport, as with a maximized window; automatic density reads both.
+  return {
+    ...options,
+    ...(args.viewport ? { viewport: args.viewport, screen: args.viewport } : {}),
+    ...(args.dpr ? { deviceScaleFactor: args.dpr } : {}),
+  }
 }
 
 function variantContextOptions(variant, lang) {
@@ -287,6 +318,68 @@ async function horizontalOverflow(page) {
   })
 }
 
+/** Layout findings on the current screen (see `--check`), plus the title's left edge. */
+async function auditLayout(page) {
+  return page.evaluate(() => {
+    const found = []
+    const root = document.documentElement
+    const main = document.querySelector('.main')
+    const visible = (el) => el.checkVisibility?.({ checkOpacity: false, checkVisibilityCSS: true }) !== false
+    const name = (el) => `${el.tagName.toLowerCase()}${typeof el.className === 'string' && el.className ? `.${el.className.trim().split(/\s+/).slice(0, 2).join('.')}` : ''}`
+    const roots = [main, ...document.querySelectorAll('.modal, .palette, .menu')].filter(Boolean)
+    const small = new Set()
+    for (const scope of roots) {
+      for (const el of scope.querySelectorAll('*')) {
+        if (el.closest('svg, .sr-only, .cm-editor') || !visible(el)) continue
+        const style = getComputedStyle(el)
+        const text = [...el.childNodes].some((node) => node.nodeType === 3 && node.data.trim())
+        const size = parseFloat(style.fontSize)
+        if (text && root.hasAttribute('data-low-dpi') && (size < 12 || size % 1)) small.add(`${name(el)} ${size}px`)
+        // Single-line controls must not cut their label.
+        if (text && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
+          found.push(`cut label ${name(el)} "${el.textContent.trim().slice(0, 20)}"`)
+        }
+        if (!/flex|grid|block/.test(style.display)) continue
+        const items = [...el.children].filter((child) => {
+          const own = getComputedStyle(child)
+          return !/absolute|fixed|sticky/.test(own.position) && own.display !== 'contents' && own.display !== 'inline'
+            && own.visibility !== 'hidden' && parseFloat(own.marginTop) >= 0 && parseFloat(own.marginLeft) >= 0 && !child.matches('.sr-only') && visible(child)
+        }).slice(0, 60)
+        const boxes = items.map((child) => child.getBoundingClientRect())
+        for (let i = 1; i < items.length; i += 1) {
+          for (let j = 0; j < i; j += 1) {
+            const [a, b] = [boxes[j], boxes[i]]
+            if (!a.width || !a.height || !b.width || !b.height) continue
+            const x = Math.min(a.right, b.right) - Math.max(a.left, b.left)
+            const y = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
+            if (x > 1.5 && y > 1.5) found.push(`overlap ${name(items[j])} / ${name(items[i])} ${Math.round(x)}x${Math.round(y)}`)
+          }
+        }
+      }
+    }
+    // Content that sticks out of the panel is clipped by .main and never shows up as a scrollbar.
+    if (main) {
+      const edge = main.getBoundingClientRect().right
+      for (const el of main.querySelectorAll('.page > *, .card, .sgroup-card, .page-toolbar > *, .head-actions > *')) {
+        const box = el.getBoundingClientRect()
+        if (box.width && visible(el) && box.right > edge + 1) found.push(`past panel ${name(el)} by ${Math.round(box.right - edge)}px`)
+      }
+    }
+    for (const size of small) found.push(`small type ${size}`)
+    // Virtual rows render at exactly the pitch the script uses.
+    for (const [selector, token] of [['.rule-row', '--rule-row-h'], ['.conn-table tbody tr:not(.v-spacer)', '--conn-row-h']]) {
+      if (!root.hasAttribute('data-density')) break
+      const want = parseFloat(getComputedStyle(root).getPropertyValue(token))
+      for (const row of document.querySelectorAll(selector)) {
+        const height = row.getBoundingClientRect().height
+        if (Math.abs(height - want) > 0.6) { found.push(`${selector} ${height}px, expected ${want}px`); break }
+      }
+    }
+    const title = main && [...main.querySelectorAll('h1')].find((el) => !el.matches('.sr-only') && visible(el))
+    return { found: [...new Set(found)], left: title ? Math.round(title.getBoundingClientRect().left * 10) / 10 : null }
+  })
+}
+
 async function goToolPage(page, variant, target) {
   await withStore(
     page,
@@ -330,7 +423,57 @@ const SCREEN_ACTIONS = {
     await withStore(page, (store) => store.openExitIpSheet())
     await settle(page, 900)
   },
-  tailscale: (page) => withStore(page, (store) => store.openSettings('tailscale')),
+  tailscale: (page) => withStore(page, async (store) => {
+    await store.setTailscaleFeatureEnabled(true, { silent: true })
+    store.openSettings('tailscale')
+  }),
+  ...Object.fromEntries(PANES.map((pane) => [
+    `pane-${pane}`,
+    (page) => withStore(page, (store, id) => store.openSettings(id), pane),
+  ])),
+  'visual-rules': async (page, variant) => {
+    await goToolPage(page, variant, 'rules')
+    await openByClick(page, '[data-testid="open-visual-rules"]', '.modal')
+  },
+  'node-picker': async (page) => {
+    await withStore(page, (store) => store.go('home'))
+    await openByClick(page, '[data-testid="hero-node-pill"]', '.modal')
+  },
+  'dns-query': async (page) => {
+    await withStore(page, (store) => store.go('home'))
+    await withStore(page, (store) => store.openDnsQuery())
+    await settle(page, 600)
+  },
+  bandwidth: async (page) => {
+    await withStore(page, (store) => store.go('home'))
+    await withStore(page, (store) => store.openBandwidthTest())
+    await settle(page, 600)
+  },
+  'add-profile': async (page) => {
+    await withStore(page, (store) => store.go('profiles'))
+    await openByClick(page, '[data-testid="add-profile"]', '.modal')
+  },
+  palette: async (page) => {
+    await withStore(page, (store) => store.go('home'))
+    await page.keyboard.press('ControlOrMeta+k')
+    await settle(page, 400)
+  },
+  menu: async (page, variant) => {
+    await goToolPage(page, variant, 'rules')
+    await openByClick(page, '[data-testid="page-toolbar-more"]', '.menu')
+  },
+  'conn-detail': async (page, variant) => {
+    await goToolPage(page, variant, 'connections')
+    // Near the left edge: the middle of a row is the chain's own popover.
+    await openByClick(page, '[data-testid="connection-row"]', '.modal', { x: 90, y: 14 })
+  },
+}
+
+async function openByClick(page, trigger, opened, position) {
+  await page.waitForSelector(trigger, { timeout: 5000 })
+  await page.locator(trigger).first().click(position ? { position } : {})
+  await page.waitForSelector(opened, { timeout: 5000 })
+  await settle(page, 400)
 }
 
 async function shootVariant(browser, baseUrl, name, variant, screens, outDir, args = {}) {
@@ -342,6 +485,7 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
     if (url.startsWith(localOrigin)) return route.continue()
     return route.abort()
   })
+  if (args.density) await page.addInitScript((value) => localStorage.setItem('billow.density', value), args.density)
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
   await page.goto(pageUrl(baseUrl, variant.form, args.demo), { waitUntil: 'domcontentloaded' })
@@ -355,6 +499,7 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
   await settle(page, 1800)
   const written = []
   const overflow = []
+  const lefts = new Map()
   for (const screen of screens) {
     await resetOverlays(page)
     await applyForm(page, variant)
@@ -365,15 +510,23 @@ async function shootVariant(browser, baseUrl, name, variant, screens, outDir, ar
       await scrollBottom(page)
       await settle(page, 250)
     }
-    const file = join(outDir, `${name}-${screen}.png`)
-    await page.screenshot({ path: file })
-    written.push(file)
+    if (args.shots) {
+      const file = join(outDir, `${name}-${screen}.png`)
+      await page.screenshot({ path: file })
+      written.push(file)
+    }
+    if (args.check) {
+      const { found, left } = await auditLayout(page)
+      for (const item of found) overflow.push(`${screen}: ${item}`)
+      if (left != null && isDesktopForm(variant.form)) lefts.set(left, [...(lefts.get(left) ?? []), screen])
+    }
     for (const item of await horizontalOverflow(page)) overflow.push(`${screen}: ${item}`)
   }
   await context.close()
+  if (lefts.size > 1) overflow.push(`title edge differs: ${[...lefts].map(([left, names]) => `${left}px ${names.join('/')}`).join('; ')}`)
   if (errors.length) console.warn(`[${name}] page errors:\n  ${errors.join('\n  ')}`)
-  if (overflow.length) console.warn(`[${name}] horizontal overflow:\n  ${overflow.join('\n  ')}`)
-  return written
+  if (overflow.length) console.warn(`[${name}] layout findings:\n  ${overflow.join('\n  ')}`)
+  return { written, findings: errors.length + overflow.length }
 }
 
 async function main() {
@@ -382,12 +535,13 @@ async function main() {
     if (!VARIANTS[name]) console.warn(`Unknown variant ${name}; skipped`)
     return Boolean(VARIANTS[name])
   })
-  const screens = (args.screens ?? SCREENS).filter((name) => {
+  const wanted = args.screens?.includes('all') ? [...SCREENS, ...EXTRA_SCREENS] : args.screens ?? SCREENS
+  const screens = wanted.filter((name) => {
     if (!SCREEN_ACTIONS[name]) console.warn(`Unknown screen ${name}; skipped`)
     return Boolean(SCREEN_ACTIONS[name])
   })
   const outDir = join(ROOT, '.ui-shots', args.run ?? runName())
-  mkdirSync(outDir, { recursive: true })
+  if (args.shots) mkdirSync(outDir, { recursive: true })
 
   const { chromium } = await import('playwright-core')
   const executablePath = findBrowser()
@@ -395,17 +549,23 @@ async function main() {
   const baseUrl = args.url ?? server.url
   const browser = await chromium.launch({ executablePath, headless: true })
   let count = 0
+  let findings = 0
   try {
     for (const name of variants) {
-      const files = await shootVariant(browser, baseUrl, name, VARIANTS[name], screens, outDir, args)
-      count += files.length
-      console.log(`${name}: ${files.length} screenshots`)
+      const result = await shootVariant(browser, baseUrl, name, VARIANTS[name], screens, outDir, args)
+      count += result.written.length
+      findings += result.findings
+      console.log(`${name}: ${screens.length} screens, ${result.written.length} screenshots`)
     }
   } finally {
     await browser.close()
     await server?.close()
   }
-  console.log(`Wrote ${count} screenshots to ${outDir}`)
+  if (args.shots) console.log(`Wrote ${count} screenshots to ${outDir}`)
+  if (args.check) {
+    console.log(findings ? `Layout check: ${findings} findings` : 'Layout check passed')
+    if (findings) process.exitCode = 1
+  }
 }
 
 main().catch((error) => {

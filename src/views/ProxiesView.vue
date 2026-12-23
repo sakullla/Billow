@@ -2689,8 +2689,8 @@ onBeforeUnmount(() => {
 }
 .page.proxies .head-actions .menu-trigger {
   position: relative;
-  width: 34px;
-  height: 34px;
+  width: var(--icon-btn);
+  height: var(--icon-btn);
   border: 1px solid var(--card-border);
   border-radius: var(--radius-pill);
   background: var(--card-bg);
@@ -2815,7 +2815,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   background: var(--sunken);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .toolbar-count {
@@ -2838,9 +2838,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 36px;
-  min-height: 36px;
-  min-width: 36px;
+  height: var(--control-h);
+  min-height: var(--control-h);
+  min-width: var(--control-h);
   padding: 0 11px;
   border: 1px solid var(--card-border);
   border-radius: var(--radius-control);
@@ -2870,7 +2870,7 @@ onBeforeUnmount(() => {
 }
 .page.proxies .proxies-toolbar .options-btn,
 .page.proxies .proxies-toolbar .locate-btn {
-  width: 36px;
+  width: var(--control-h);
   padding: 0;
 }
 .page.proxies .proxies-toolbar .filter-drawer-toggle:hover:not(:disabled),
@@ -2891,7 +2891,7 @@ onBeforeUnmount(() => {
 }
 @media (max-width: 900px) {
   .page.proxies .proxies-toolbar .filter-drawer-toggle {
-    width: 36px;
+    width: var(--control-h);
     padding: 0;
   }
   .page.proxies .filter-toggle-label {
@@ -2911,7 +2911,7 @@ onBeforeUnmount(() => {
   flex: none;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: var(--segment-h-sm);
   padding: 0 9px 0 11px;
   border-radius: var(--radius-pill);
   font-size: var(--type-caption);
@@ -3022,7 +3022,7 @@ onBeforeUnmount(() => {
   flex: none;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: var(--segment-h-sm);
   padding: 0 11px;
   border-radius: var(--radius-pill);
   font-size: var(--type-caption);
@@ -3033,7 +3033,7 @@ onBeforeUnmount(() => {
   padding: 0 12px;
 }
 :is(.page.proxies, .proxy-filter-drawer.sheet) .proxy-quick-count {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-variant-numeric: tabular-nums;
   opacity: 0.72;
 }
@@ -3138,7 +3138,7 @@ onBeforeUnmount(() => {
   text-overflow: ellipsis;
 }
 .page.proxies .group-pill-count {
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-variant-numeric: tabular-nums;
   opacity: 0.68;
 }
@@ -3200,7 +3200,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 11px;
   min-width: 0;
-  min-height: 46px;
+  min-height: calc(46px - 2 * var(--tighten));
   padding: 4px 8px;
   border: 0;
   border-radius: var(--radius-control);
@@ -3266,7 +3266,7 @@ onBeforeUnmount(() => {
   flex: none;
   height: 18px;
   padding: 0 6px;
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
 }
 .page.proxies .tag.group-kind {
   background: var(--sunken);
@@ -3277,7 +3277,7 @@ onBeforeUnmount(() => {
 .page.proxies .group-tested {
   flex: none;
   color: var(--text-3);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-variant-numeric: tabular-nums;
 }
 .page.proxies .group-count {
@@ -3285,7 +3285,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   background: var(--sunken);
   color: var(--text-3);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 600;
 }
 .page.proxies .group-count + .group-health::before {
@@ -3350,7 +3350,7 @@ onBeforeUnmount(() => {
   max-width: 100%;
   container-type: normal;
 }
-@media (max-width: 1040px) {
+@container main (max-width: 810px) {
   .page.proxies .group-tested {
     display: none;
   }
@@ -3375,7 +3375,7 @@ onBeforeUnmount(() => {
   background: var(--sunken);
   color: var(--text-3);
   font-family: var(--font);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   box-shadow: none;
@@ -3385,7 +3385,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   height: 22px;
   padding: 0 8px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 .page.proxies :is(.group-delay, .node .delay).good {
   background: var(--good-soft);
@@ -3449,8 +3449,8 @@ onBeforeUnmount(() => {
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 34px;
-  height: 34px;
+  width: var(--icon-btn);
+  height: var(--icon-btn);
   border-radius: var(--radius-control);
   color: var(--text-3);
 }
@@ -3639,7 +3639,7 @@ onBeforeUnmount(() => {
   height: 26px;
   min-height: 26px;
   padding: 0 9px;
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   max-width: 100%;
   white-space: nowrap;
 }
@@ -3652,8 +3652,8 @@ onBeforeUnmount(() => {
 /* ───────────── Nodes (strictly synced with ProxyNodeGrid NODE_ROW height) ───────────── */
 .page.proxies .nodes {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  padding: 12px 14px 14px;
+  grid-template-columns: repeat(auto-fill, minmax(var(--node-min), 1fr));
+  padding: calc(12px - 2 * var(--tighten)) 14px calc(14px - 2 * var(--tighten));
   border: 0;
   background: transparent;
 }
@@ -3837,7 +3837,7 @@ onBeforeUnmount(() => {
   border-radius: 5px;
   background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text-3);
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-weight: 600;
   vertical-align: 1px;
 }
@@ -3920,7 +3920,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   height: 22px;
   padding: 0 6px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 
 /* Row accessories: favourite star, insecure mark, nested-group link, switching state. */
@@ -4023,7 +4023,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   background: var(--accent-soft);
   color: var(--accent-ink);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 600;
 }
 

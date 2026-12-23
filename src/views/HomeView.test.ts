@@ -616,11 +616,15 @@ describe('HomeView one-screen layout (R3)', () => {
     expect(order).toEqual(['home-status', 'groups-card', 'home-info'])
     const { readFileSync } = await import('node:fs')
     const css = readFileSync(`${process.cwd()}/src/styles/views/home.css`, 'utf8')
-    expect(css).not.toMatch(/display:\s*contents/)
+    // Only the wide panel layouts may lift cards out of their wrappers; elsewhere the template order is the layout.
+    const narrow = css.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')
+    expect(narrow).not.toMatch(/display:\s*contents/)
     expect(css).not.toMatch(/(^|[;{\s])order:/m)
+    expect(css).toMatch(/@container main \(min-width: 900px\) \{\s*\.shell:not\(\.compact\) \.home-grid/)
+    expect(css).toMatch(/@container main \(min-width: 1400px\) \{[^@]*'control telemetry groups'\s*'tools info groups'/)
     // Desktop grid prevents giant vertical blank hole under connect when proxy groups expand.
     expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*grid-template-areas:\s*'connect connect'\s*'groups info'/s)
-    expect(css).toMatch(/\.shell:not\(\.compact\)\s+\.home-grid\s*\{[^}]*align-items:\s*start/s)
+    expect(css).toMatch(/\n\.home-grid\s*\{[^}]*align-items:\s*start/s)
   })
 
   it('lists at most five groups on Home and expands the rest in place', async () => {

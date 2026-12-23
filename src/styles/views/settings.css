@@ -1,6 +1,6 @@
 /* ═══════════════════════════════════════════════════════════════════════════
    Settings & Tools Views — Unified Modern Flagship Workspace.
-   - Desktop: 780px workspace with a quiet underline category bar
+   - Desktop: one readable column, or two named columns on wide panels, under a quiet underline category bar
      (ScrollTabs), unified search, and
      hairline-bordered grouped cards with zero duplicate titles.
    - Mobile: grouped list with theme-aware two-tone icons, single-line root rows, frosted single-title
@@ -10,11 +10,6 @@
      stacked inputs on desktop and mobile, and cleanly proportioned compact
      inline numeric fields.
    ═══════════════════════════════════════════════════════════════════════════ */
-
-.page.settings.settings-desktop,
-.shell:not(.compact) .page.settings.settings-desktop {
-  max-width: 780px;
-}
 
 .settings-head {
   align-items: center;
@@ -41,7 +36,7 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 40px;
+  height: var(--tab-h);
   padding: 0 2px;
   color: var(--text-3);
   font-size: var(--text-md);
@@ -84,7 +79,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 36px;
+  height: var(--search-h);
   padding: 0 10px 0 12px;
   border-radius: var(--radius-control);
   border: 1px solid var(--card-border);
@@ -150,7 +145,7 @@
 .settings-content {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: var(--group-gap);
   width: 100%;
   min-width: 0;
 }
@@ -173,7 +168,7 @@
 .settings-pane {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: var(--group-gap);
   min-width: 0;
 }
 .settings-pane-foot {
@@ -201,8 +196,35 @@
   text-align: center;
   color: var(--text-3);
 }
-.pane-root {
+.pane-root,
+.settings-cols,
+.settings-col {
   display: contents;
+}
+/* One column keeps labels near their controls; the category bar still spans the page. */
+.settings-desktop .settings-pane,
+.settings-desktop .settings-results,
+.settings-desktop .settings-save-error {
+  max-width: var(--settings-col-max);
+}
+/* Wide panels: each pane names its two columns, so opening a fold only moves its own column. */
+@container main (min-width: 1200px) {
+  .settings-desktop .settings-pane:has(.settings-cols) {
+    max-width: none;
+  }
+  .settings-desktop .settings-cols {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--group-gap) 20px;
+    align-items: start;
+  }
+  .settings-desktop .settings-col {
+    display: flex;
+    flex-direction: column;
+    gap: var(--group-gap);
+    min-width: 0;
+    max-width: var(--settings-col-max);
+  }
 }
 
 /* Settings rows & unified input controls */
@@ -299,7 +321,7 @@
 
 /* Desktop settings input widths & stacked full-width behavior */
 .srow-input {
-  height: 34px;
+  height: var(--input-h-sm);
   width: 220px;
   padding: 0 11px;
 }
@@ -339,9 +361,9 @@
 
 /* Master switch row & ambient active emphasis */
 .srow-master {
-  min-height: 64px;
-  padding-top: 14px;
-  padding-bottom: 14px;
+  min-height: calc(var(--row-min-h) + 16px);
+  padding-top: calc(14px - 2 * var(--tighten));
+  padding-bottom: calc(14px - 2 * var(--tighten));
 }
 .srow-master .srow-title {
   font-size: var(--text-lg);
@@ -506,7 +528,7 @@
   flex: 1 0 auto;
 }
 .settings-desktop .settings-subtab {
-  min-height: 30px;
+  min-height: var(--segment-h);
   padding: 0 14px;
   font-size: var(--type-footnote);
 }
@@ -569,7 +591,7 @@
 
 /* Kernel, About, LAN, Wi-Fi, Sync & DataDir */
 .kernel-hero {
-  min-height: 68px;
+  min-height: calc(var(--row-min-h) + 20px);
 }
 .kernel-mark {
   display: grid;
@@ -722,7 +744,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: var(--segment-h-sm);
   padding: 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--card-border);
@@ -812,7 +834,7 @@ button.copy-chip:hover {
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  height: 28px;
+  height: var(--segment-h-sm);
   padding: 0 6px 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--card-border);
@@ -1445,7 +1467,7 @@ button.copy-chip:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: var(--segment-h-sm);
   padding: 0 10px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--card-border);

@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { createStore, STORE } from '../lib/store'
+import { DENSITY_ROWS } from '../lib/ui/density'
 import type { ConnectionRow, FullOverridePreview } from '../lib/types'
 import OverrideLibraryModal from '../components/OverrideLibraryModal.vue'
 import VisualRulesModal from '../components/VisualRulesModal.vue'
@@ -19,29 +20,37 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+/**
+ * `store.start()` polls the demo backend a second later. On a busy machine that lands
+ * mid-test and replaces the fixture with the demo's own connections, so polls must
+ * return the snapshot the test set up.
+ */
+function pollFixture(backend: ReturnType<typeof createDemoBackend>, store: ReturnType<typeof createStore>) {
+  vi.spyOn(backend, 'state').mockImplementation(async () => store.snapshot.value)
+}
+
 // The desktop connection tables are virtualized at a fixed pitch. If live content
 // (stacked ↓/↑ speeds) can grow a row past it, scrollHeight changes on every poll
 // and the list jumps while the user scrolls.
 describe('ConnectionsView desktop row pitch', () => {
   const source = readFileSync(join(__dirname, 'ConnectionsView.vue'), 'utf8')
-  const pitch = Number(/const TABLE_ROW = (\d+)/.exec(source)?.[1])
 
-  it('pins every data row and cell to the virtual TABLE_ROW height', () => {
-    expect(pitch).toBeGreaterThan(0)
+  it('pins every data row and cell to the density row height the script uses', () => {
     const row = /\.conn-table tbody tr:not\(\.v-spacer\) \{([^}]*)\}/.exec(source)?.[1] ?? ''
     const cell = /\.conn-table tbody tr:not\(\.v-spacer\) > td \{([^}]*)\}/.exec(source)?.[1] ?? ''
-    expect(row).toContain(`height: ${pitch}px`)
-    expect(cell).toContain(`height: ${pitch}px`)
-    expect(cell).toContain(`max-height: ${pitch}px`)
+    expect(source).toContain('const tableRow = () => densityRows.value.connection')
+    expect(row).toContain('height: var(--conn-row-h)')
+    expect(cell).toContain('height: var(--conn-row-h)')
+    expect(cell).toContain('max-height: var(--conn-row-h)')
     expect(cell).toMatch(/padding-top: 0/)
     expect(cell).toMatch(/padding-bottom: 0/)
   })
 
-  it('keeps the stacked dual speed within the fixed row', () => {
+  it('keeps the stacked dual speed within the tightest row, at the low-DPI minimum size', () => {
     const dual = /\.conn-speed-dual \{([^}]*)\}/.exec(source)?.[1] ?? ''
-    const fontSize = Number(/font-size: ([\d.]+)px/.exec(dual)?.[1])
+    expect(dual).toContain('font-size: max(var(--font-min), 11px)')
     const lineHeight = Number(/line-height: ([\d.]+);/.exec(dual)?.[1])
-    expect(fontSize * lineHeight * 2).toBeLessThan(pitch - 8)
+    expect(12 * lineHeight * 2).toBeLessThan(DENSITY_ROWS.compact.connection - 8)
   })
 
   it('pins aggregate cards to the virtual AGG_CARD_ROW height', () => {
@@ -61,9 +70,9 @@ describe('tool view virtualization pitch & layout alignment', () => {
   const resourcesSource = readFileSync(join(__dirname, 'ResourcesView.vue'), 'utf8')
   const overrideSource = readFileSync(join(__dirname, '../components/OverrideLibraryModal.vue'), 'utf8')
 
-  it('aligns RulesView desktop ROW_HEIGHT (50px) and AppsView APP_ROW (72px) with tools.css', () => {
-    expect(rulesSource).toMatch(/const ROW_HEIGHT = computed\(\(\) => \(props\.compact \? 92 : 50\)\)/)
-    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*50px;/)
+  it('aligns RulesView desktop ROW_HEIGHT (density) and AppsView APP_ROW (72px) with tools.css', () => {
+    expect(rulesSource).toContain('const ROW_HEIGHT = computed(() => (props.compact ? 92 : densityRows.value.rule))')
+    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
     expect(appsSource).toMatch(/const APP_ROW = 72\b/)
     expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
   })
@@ -143,6 +152,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
       connections: customConnections,
       connection_total: customConnections.length,
     }
+    pollFixture(backend, store)
 
     const wrapper = mount(ConnectionsView, {
       attachTo: document.body,
@@ -212,6 +222,7 @@ describe('ConnectionsView quick-add rules, >500 search & export (R1)', () => {
       connections: bigList,
       connection_total: 600,
     }
+    pollFixture(backend, store)
 
     const exportSpy = vi.spyOn(backend, 'exportConnections').mockResolvedValue('/tmp/exported.csv')
     const wrapper = mount(ConnectionsView, {
@@ -284,6 +295,7 @@ describe('RulesView enhanced matcher & dual-edition hit counts (R4, R5)', () => 
       ...store.snapshot.value,
       running_engine: 'rust',
     }
+    pollFixture(backend, store)
     const matchSpy = vi.spyOn(backend, 'matchRule')
 
     store.openRulesMatcher({ target: 'site.fakeip.test', srcIp: '192.168.1.9', network: 'udp' })

@@ -1299,7 +1299,7 @@ async function confirmDelete() {
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid transparent;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 620;
   font-variant-numeric: tabular-nums;
   line-height: 1.3;

@@ -202,7 +202,7 @@ describe('palette metadata single source of truth', () => {
     const diagnosticsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/diagnostics.css'), 'utf8')
 
     // No other stylesheet redefines the base tokens.
-    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|control-h(-sm)?|input-h(-sm)?|toggle-[whk][a-z]*|rule-row-h|conn-row-h|font-min|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
+    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|control-h(-sm)?|input-h(-sm)?|toggle-[whk][a-z]*|rule-row-h|conn-row-h|menu-item-h|tab-h|group-gap|tighten|node-min|profile-min|content-max|font-min|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
     for (const [label, css] of [
       ['palettes.css', palettesCss],
       ['base.css', baseCss],
@@ -267,7 +267,7 @@ describe('palette metadata single source of truth', () => {
     expect(proxiesProfilesCss).toContain('.profile:focus-visible')
     expect(toolsCss).not.toMatch(/\.conn-list \.conn\s*\{[^}]*(?<!min-)height:\s*92px/)
     // Home card order comes from the template; wide windows span the dashboard row over groups + info.
-    expect(homeCss).not.toMatch(/display:\s*contents/)
+    expect(homeCss.replace(/@container main[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/g, '')).not.toMatch(/display:\s*contents/)
     expect(homeCss).not.toMatch(/(^|[;{\s])order:/m)
     expect(homeCss).toMatch(/grid-template-areas:\s*'connect connect'\s*'groups info'/)
   })

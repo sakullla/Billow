@@ -1,4 +1,4 @@
-import { computed, ref, watch, type Ref } from 'vue'
+import { computed, onScopeDispose, ref, watch, type Ref } from 'vue'
 
 /**
  * Fixed-row-height windowing shared by the connection table, the phone
@@ -30,10 +30,42 @@ export function listContentTop(list: HTMLElement, viewport: HTMLElement): number
   return layoutTop(list) - layoutTop(viewport) - viewport.clientTop
 }
 
+/**
+ * Keep a list steady while the window or density changes: a new row pitch keeps
+ * the same row at the top (not the same pixel offset), and a resized container
+ * is measured again without waiting for a scroll.
+ */
+export function followScroller(
+  scroller: Ref<HTMLElement | null>,
+  pitch: () => number,
+  scrollTop: Ref<number>,
+  measured: Ref<number>,
+) {
+  // After the DOM update, so the spacers already carry the new content height.
+  watch(pitch, (next, previous) => {
+    const el = scroller.value
+    if (!el || !(previous > 0) || scrollTop.value <= 0) return
+    el.scrollTop = (scrollTop.value / previous) * next
+    scrollTop.value = el.scrollTop
+  }, { flush: 'post' })
+
+  if (typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(() => {
+    const height = scroller.value?.clientHeight ?? 0
+    if (height > 0) measured.value = height
+  })
+  watch(scroller, (el, previous) => {
+    if (previous) observer.unobserve(previous)
+    if (el) observer.observe(el)
+  }, { immediate: true, flush: 'post' })
+  onScopeDispose(() => observer.disconnect())
+}
+
 export function useVirtualList(
   count: Ref<number>,
   rowHeight: number | (() => number),
   overscan = 6,
+  scroller?: Ref<HTMLElement | null>,
 ) {
   const stride = typeof rowHeight === 'function' ? rowHeight : () => rowHeight
   const scrollTop = ref(0)
@@ -90,6 +122,8 @@ export function useVirtualList(
     scrollTop.value = 0
     if (el) el.scrollTop = 0
   }
+
+  if (scroller) followScroller(scroller, stride, scrollTop, measured)
 
   return { window, offset, tail, onScroll, measure, reset, scrollTop }
 }

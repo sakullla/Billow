@@ -736,6 +736,6 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   background: var(--sunken);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 </style>

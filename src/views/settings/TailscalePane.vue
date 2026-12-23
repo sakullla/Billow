@@ -1204,886 +1204,891 @@ void props
 
     <!-- ═══════════════════ Built-in Node Mode ═══════════════════ -->
     <template v-if="mode === 'outbound'">
-      <!-- 4A. Node Management & Stage-by-Stage Readiness -->
-      <SettingsSection :title="tr('内置节点')" data-testid="tailscale-nodes-section">
-        <template v-if="allNodes.length" #action>
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="busy"
-            data-testid="tailscale-create-node"
-            @click="openCreateNode"
-          >
-            <Icon name="plus" :size="14" />
-            <span>{{ tr('新建节点') }}</span>
-          </button>
-        </template>
-
-        <!-- Empty state: the hero carries the single 新建 action; manual YAML setup is folded away. -->
-        <div v-if="!allNodes.length" class="srow srow-info tail-empty-block" data-testid="tailscale-empty-node">
-          <div class="tail-empty-content">
-            <p class="tail-empty-title">{{ tr('在 Billow 内直接接入 Tailnet') }}</p>
-            <p class="muted small">
-              {{
-                isRustEngine
-                  ? tr('可视化填写设备名与选项即可创建，支持浏览器交互授权、Headscale、前置代理与跨网 P2P 直连。')
-                  : tr('可视化填写设备名与入网密钥（auth-key）即可创建，无需手写 YAML。')
-              }}
-            </p>
-            <div v-if="canQuickAdd" class="tail-inline-actions">
+      <div class="settings-cols">
+        <div class="settings-col">
+          <!-- 4A. Node Management & Stage-by-Stage Readiness -->
+          <SettingsSection :title="tr('内置节点')" data-testid="tailscale-nodes-section">
+            <template v-if="allNodes.length" #action>
               <button
                 type="button"
                 class="btn ghost sm"
-                :disabled="busy || quickAddBusy"
-                data-testid="tailscale-add"
-                @click="quickAddNode"
+                :disabled="busy"
+                data-testid="tailscale-create-node"
+                @click="openCreateNode"
               >
-                {{ tr('快速添加默认节点') }}
+                <Icon name="plus" :size="14" />
+                <span>{{ tr('新建节点') }}</span>
               </button>
+            </template>
+
+            <!-- Empty state: the hero carries the single 新建 action; manual YAML setup is folded away. -->
+            <div v-if="!allNodes.length" class="srow srow-info tail-empty-block" data-testid="tailscale-empty-node">
+              <div class="tail-empty-content">
+                <p class="tail-empty-title">{{ tr('在 Billow 内直接接入 Tailnet') }}</p>
+                <p class="muted small">
+                  {{
+                    isRustEngine
+                      ? tr('可视化填写设备名与选项即可创建，支持浏览器交互授权、Headscale、前置代理与跨网 P2P 直连。')
+                      : tr('可视化填写设备名与入网密钥（auth-key）即可创建，无需手写 YAML。')
+                  }}
+                </p>
+                <div v-if="canQuickAdd" class="tail-inline-actions">
+                  <button
+                    type="button"
+                    class="btn ghost sm"
+                    :disabled="busy || quickAddBusy"
+                    data-testid="tailscale-add"
+                    @click="quickAddNode"
+                  >
+                    {{ tr('快速添加默认节点') }}
+                  </button>
+                </div>
+                <details class="tail-template-fold" data-testid="tailscale-manual-setup">
+                  <summary>{{ tr('手动配置') }}</summary>
+                  <ol class="tail-steps">
+                    <li>{{ tr('创建 Tailscale 节点（可视化表单，零 YAML）') }}</li>
+                    <li>{{ tr('启用节点并叠加到当前订阅或使用纯自建配置') }}</li>
+                    <li>{{ tr('启动内核并完成授权或入网密钥验证') }}</li>
+                    <li>{{ tr('开启下方一键托管 Tailnet 分流与 MagicDNS') }}</li>
+                  </ol>
+                  <div class="tail-inline-actions">
+                    <button
+                      type="button"
+                      class="btn ghost sm"
+                      data-testid="tailscale-copy-template"
+                      @click="copyTemplate"
+                    >
+                      <Icon name="copy" :size="14" />
+                      <span>{{ tr('复制节点模板') }}</span>
+                    </button>
+                  </div>
+                  <pre class="tail-template mono">{{ NODE_TEMPLATE }}</pre>
+                  <p class="tail-note"><Icon name="lock" :size="13" /> {{ tr('请勿分享填好密钥的配置。') }}</p>
+                </details>
+              </div>
             </div>
-            <details class="tail-template-fold" data-testid="tailscale-manual-setup">
-              <summary>{{ tr('手动配置') }}</summary>
-              <ol class="tail-steps">
-                <li>{{ tr('创建 Tailscale 节点（可视化表单，零 YAML）') }}</li>
-                <li>{{ tr('启用节点并叠加到当前订阅或使用纯自建配置') }}</li>
-                <li>{{ tr('启动内核并完成授权或入网密钥验证') }}</li>
-                <li>{{ tr('开启下方一键托管 Tailnet 分流与 MagicDNS') }}</li>
-              </ol>
+
+            <!-- Existing Node(s) Selector & In-Place Edit -->
+            <template v-else-if="selectedEntry">
+              <div class="srow tail-node-bar" data-testid="tailscale-selected-node">
+                <div class="srow-main">
+                  <div class="tail-node-head">
+                    <SelectField
+                      v-if="allNodes.length > 1"
+                      :model-value="selectedEntry.name"
+                      :options="nodeSelectOptions"
+                      :sheet="compact"
+                      size="sm"
+                      :disabled="loginBusy"
+                      :label="tr('选择 Tailscale 节点')"
+                      data-testid="tailscale-node-select"
+                      @update:model-value="selectedName = String($event)"
+                    />
+                    <span v-else class="srow-title tail-node-name">{{ selectedEntry.name }}</span>
+                    <span v-if="!selectedEntry.enabled" class="tail-pill tone-warn">{{ tr('已停用') }}</span>
+                    <span
+                      v-else-if="selectedEntry.customNode && selectedEntry.customNode.dialer.kind !== 'direct'"
+                      class="tail-pill tone-accent"
+                    >
+                      {{ tr('前置代理') }}
+                    </span>
+                  </div>
+                  <span class="srow-desc">
+                    <template v-if="selectedEntry.meta">
+                      {{ selectedEntry.meta.hostname || 'billow' }}
+                      <template v-if="selectedEntry.meta.controlHost"> · {{ selectedEntry.meta.controlHost }}</template>
+                      · {{ selectedEntry.meta.hasAuthKey ? tr('密钥认证') : tr('浏览器授权') }}
+                    </template>
+                    <template v-else>{{ tr('来自当前订阅配置') }}</template>
+                  </span>
+                </div>
+                <div class="tail-inline-actions">
+                  <button
+                    v-if="selectedEntry.customNode"
+                    type="button"
+                    class="btn ghost sm"
+                    :disabled="busy"
+                    data-testid="tailscale-edit-node"
+                    @click="openEditNode(selectedEntry.customNode)"
+                  >
+                    <Icon name="edit" :size="14" />
+                    <span>{{ tr('编辑') }}</span>
+                  </button>
+                </div>
+              </div>
+
+              <!-- Readiness checklist: explains where the node stands; the hero owns the next step. -->
+              <div
+                v-if="stageSteps.length"
+                class="srow srow-info tail-stage-card"
+                data-testid="tailscale-stage-checklist"
+              >
+                <div class="srow-main">
+                  <span class="srow-title">{{ tr('接入进度') }}</span>
+                  <ol class="tail-stage-steps">
+                    <li
+                      v-for="step in stageSteps"
+                      :key="step.id"
+                      :class="step.state"
+                      :data-step="step.id"
+                      :aria-current="step.state === 'current' ? 'step' : undefined"
+                    >
+                      <span class="tail-stage-mark" aria-hidden="true">
+                        <Icon v-if="step.state === 'done'" name="check" :size="12" :stroke="2.4" />
+                      </span>
+                      <span>{{ step.label }}</span>
+                    </li>
+                  </ol>
+                </div>
+                <button
+                  v-if="builtInStage.detail === 'no-profile'"
+                  type="button"
+                  class="btn ghost sm"
+                  data-testid="tailscale-go-profiles"
+                  @click="store.go('profiles')"
+                >
+                  {{ tr('前往配置页') }}
+                </button>
+              </div>
+
+              <!-- Rust interactive browser login & session connect flow -->
+              <div
+                v-if="showAuthBlock"
+                class="srow srow-info tail-auth-card"
+                data-testid="tailscale-login"
+              >
+                <div class="tail-auth-body">
+                  <div class="tail-auth-head">
+                    <strong>
+                      {{
+                        liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle' || liveStatus?.phase === 'connecting'
+                          ? tr('连接 Tailnet')
+                          : tr('设备授权')
+                      }}
+                    </strong>
+                    <span class="mono small muted">{{ runtimeNodeName }}</span>
+                  </div>
+                  <p v-if="snap.packet_controller_ready === false" class="muted small" role="status">
+                    {{ tr('正在等待 VPN 扩展的控制器就绪…') }}
+                  </p>
+                  <template v-else-if="login?.status === 'pending'">
+                    <p class="muted small">{{ tr('请核对登录网站，授权完成后回到这里确认。') }}</p>
+                    <div class="tail-origin-row">
+                      <Icon name="lock" :size="13" />
+                      <b class="mono" data-testid="tailscale-login-origin">{{ login.origin }}</b>
+                    </div>
+                    <div class="tail-inline-actions">
+                      <button
+                        class="btn sm"
+                        type="button"
+                        data-testid="tailscale-open"
+                        :disabled="loginBusy"
+                        @click="authorize('open')"
+                      >
+                        <Icon name="external" :size="13" />
+                        <span>{{ tr('打开浏览器') }}</span>
+                      </button>
+                      <button
+                        class="btn tonal sm"
+                        type="button"
+                        data-testid="tailscale-check"
+                        :disabled="loginBusy"
+                        @click="authorize('check')"
+                      >
+                        {{ tr('确认授权') }}
+                      </button>
+                    </div>
+                  </template>
+                  <template v-else-if="liveStatus?.phase === 'connecting'">
+                    <p class="muted small" role="status">
+                      {{ tr('正在建立 Tailnet 会话并同步网络映射…') }}
+                    </p>
+                    <div class="tail-inline-actions">
+                      <button
+                        class="btn ghost sm"
+                        type="button"
+                        :disabled="statusBusy"
+                        @click="refreshStatus(true)"
+                      >
+                        {{ tr('刷新状态') }}
+                      </button>
+                    </div>
+                  </template>
+                  <template v-else-if="liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle'">
+                    <p class="muted small" role="status">
+                      {{
+                        liveStatus.phase === 'authorized'
+                          ? tr('设备已获授权并保留本地凭据，但当前会话尚未启动。点击立即复用凭据建立连接并同步本机 IP 与 Peer 列表。')
+                          : selectedEntry?.meta?.hasAuthKey
+                            ? tr('已配置入网密钥（auth-key），点击下方按钮立即连接 Tailnet 并同步本机 IP 与 Peer 列表。')
+                            : tr('当前节点尚未建立会话，点击下方按钮立即连接 Tailnet。')
+                      }}
+                    </p>
+                    <div class="tail-inline-actions">
+                      <button
+                        class="btn tonal sm"
+                        type="button"
+                        data-testid="tailscale-connect"
+                        :disabled="loginBusy"
+                        @click="authorize('start')"
+                      >
+                        {{ tr('连接 Tailnet') }}
+                      </button>
+                      <button
+                        class="btn ghost sm"
+                        type="button"
+                        :disabled="statusBusy"
+                        @click="refreshStatus(true)"
+                      >
+                        {{ tr('刷新状态') }}
+                      </button>
+                    </div>
+                  </template>
+                  <p v-else-if="login?.status === 'authorized'" class="tail-ok-text small" role="status">
+                    {{ tr('设备已获授权，可以验证连接了。') }}
+                  </p>
+                  <div v-else class="tail-inline-actions">
+                    <button
+                      class="btn tonal sm"
+                      type="button"
+                      data-testid="tailscale-start"
+                      :disabled="loginBusy"
+                      @click="authorize('start')"
+                    >
+                      {{ tr('登录或检查授权') }}
+                    </button>
+                  </div>
+                  <p v-if="loginBusy" class="muted small" role="status">{{ tr('正在联系控制服务器…') }}</p>
+                  <p v-if="loginError" class="field-error small" role="alert" data-testid="tailscale-login-error">
+                    <Icon name="alert" :size="13" /><span>{{ loginError }}</span>
+                  </p>
+                </div>
+              </div>
+            </template>
+          </SettingsSection>
+
+          <!-- 4B. Rust Live Self-Node Status & Identity Control -->
+          <SettingsSection
+            v-if="isRustEngine && runtimeNodeName && snap.kernel_running"
+            :title="tr('本机设备状态')"
+            data-testid="tailscale-self-status"
+          >
+            <template #action>
               <div class="tail-inline-actions">
                 <button
                   type="button"
                   class="btn ghost sm"
-                  data-testid="tailscale-copy-template"
-                  @click="copyTemplate"
+                  :disabled="statusBusy || snap.packet_controller_ready === false"
+                  data-testid="tailscale-refresh-status"
+                  @click="refreshStatus(true)"
                 >
-                  <Icon name="copy" :size="14" />
-                  <span>{{ tr('复制节点模板') }}</span>
+                  <Icon name="refresh" :size="13" :class="{ spin: statusBusy }" />
+                  <span>{{ tr('刷新') }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm tail-danger-text"
+                  :disabled="logoutBusy || snap.packet_controller_ready === false"
+                  data-testid="tailscale-logout-open"
+                  @click="logoutError = ''; logoutConfirmOpen = true"
+                >
+                  <Icon name="log-out" :size="13" />
+                  <span>{{ tr('退出重置') }}</span>
                 </button>
               </div>
-              <pre class="tail-template mono">{{ NODE_TEMPLATE }}</pre>
-              <p class="tail-note"><Icon name="lock" :size="13" /> {{ tr('请勿分享填好密钥的配置。') }}</p>
-            </details>
-          </div>
-        </div>
+            </template>
 
-        <!-- Existing Node(s) Selector & In-Place Edit -->
-        <template v-else-if="selectedEntry">
-          <div class="srow tail-node-bar" data-testid="tailscale-selected-node">
-            <div class="srow-main">
-              <div class="tail-node-head">
-                <SelectField
-                  v-if="allNodes.length > 1"
-                  :model-value="selectedEntry.name"
-                  :options="nodeSelectOptions"
-                  :sheet="compact"
-                  size="sm"
-                  :disabled="loginBusy"
-                  :label="tr('选择 Tailscale 节点')"
-                  data-testid="tailscale-node-select"
-                  @update:model-value="selectedName = String($event)"
-                />
-                <span v-else class="srow-title tail-node-name">{{ selectedEntry.name }}</span>
-                <span v-if="!selectedEntry.enabled" class="tail-pill tone-warn">{{ tr('已停用') }}</span>
-                <span
-                  v-else-if="selectedEntry.customNode && selectedEntry.customNode.dialer.kind !== 'direct'"
-                  class="tail-pill tone-accent"
-                >
-                  {{ tr('前置代理') }}
-                </span>
+            <div v-if="statusError" class="srow srow-info">
+              <div class="srow-main">
+                <p class="field-error small" role="alert" data-testid="tailscale-status-error">
+                  <Icon name="alert" :size="13" /><span>{{ statusError }}</span>
+                </p>
               </div>
-              <span class="srow-desc">
-                <template v-if="selectedEntry.meta">
-                  {{ selectedEntry.meta.hostname || 'billow' }}
-                  <template v-if="selectedEntry.meta.controlHost"> · {{ selectedEntry.meta.controlHost }}</template>
-                  · {{ selectedEntry.meta.hasAuthKey ? tr('密钥认证') : tr('浏览器授权') }}
-                </template>
-                <template v-else>{{ tr('来自当前订阅配置') }}</template>
-              </span>
-            </div>
-            <div class="tail-inline-actions">
-              <button
-                v-if="selectedEntry.customNode"
-                type="button"
-                class="btn ghost sm"
-                :disabled="busy"
-                data-testid="tailscale-edit-node"
-                @click="openEditNode(selectedEntry.customNode)"
-              >
-                <Icon name="edit" :size="14" />
-                <span>{{ tr('编辑') }}</span>
+              <button type="button" class="btn ghost sm" :disabled="statusBusy" @click="refreshStatus(true)">
+                {{ tr('重试') }}
               </button>
             </div>
-          </div>
 
-          <!-- Readiness checklist: explains where the node stands; the hero owns the next step. -->
-          <div
-            v-if="stageSteps.length"
-            class="srow srow-info tail-stage-card"
-            data-testid="tailscale-stage-checklist"
-          >
-            <div class="srow-main">
-              <span class="srow-title">{{ tr('接入进度') }}</span>
-              <ol class="tail-stage-steps">
-                <li
-                  v-for="step in stageSteps"
-                  :key="step.id"
-                  :class="step.state"
-                  :data-step="step.id"
-                  :aria-current="step.state === 'current' ? 'step' : undefined"
-                >
-                  <span class="tail-stage-mark" aria-hidden="true">
-                    <Icon v-if="step.state === 'done'" name="check" :size="12" :stroke="2.4" />
+            <div v-else-if="liveStatus" class="srow srow-info tail-self-grid-wrap">
+              <div class="tail-self-grid">
+                <div class="tail-kv">
+                  <span class="tail-kv-label">{{ tr('连接阶段') }}</span>
+                  <span class="tail-kv-val">
+                    <span class="tail-pill" :class="`tone-${selfPhaseLabel.tone}`" data-testid="tailscale-phase">
+                      {{ selfPhaseLabel.text }}
+                    </span>
+                    <span v-if="liveStatus.self_node.via_dialer_proxy" class="tail-pill tone-accent">
+                      {{ tr('经前置代理') }}
+                    </span>
                   </span>
-                  <span>{{ step.label }}</span>
-                </li>
-              </ol>
-            </div>
-            <button
-              v-if="builtInStage.detail === 'no-profile'"
-              type="button"
-              class="btn ghost sm"
-              data-testid="tailscale-go-profiles"
-              @click="store.go('profiles')"
-            >
-              {{ tr('前往配置页') }}
-            </button>
-          </div>
-
-          <!-- Rust interactive browser login & session connect flow -->
-          <div
-            v-if="showAuthBlock"
-            class="srow srow-info tail-auth-card"
-            data-testid="tailscale-login"
-          >
-            <div class="tail-auth-body">
-              <div class="tail-auth-head">
-                <strong>
-                  {{
-                    liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle' || liveStatus?.phase === 'connecting'
-                      ? tr('连接 Tailnet')
-                      : tr('设备授权')
-                  }}
-                </strong>
-                <span class="mono small muted">{{ runtimeNodeName }}</span>
-              </div>
-              <p v-if="snap.packet_controller_ready === false" class="muted small" role="status">
-                {{ tr('正在等待 VPN 扩展的控制器就绪…') }}
-              </p>
-              <template v-else-if="login?.status === 'pending'">
-                <p class="muted small">{{ tr('请核对登录网站，授权完成后回到这里确认。') }}</p>
-                <div class="tail-origin-row">
-                  <Icon name="lock" :size="13" />
-                  <b class="mono" data-testid="tailscale-login-origin">{{ login.origin }}</b>
                 </div>
-                <div class="tail-inline-actions">
-                  <button
-                    class="btn sm"
-                    type="button"
-                    data-testid="tailscale-open"
-                    :disabled="loginBusy"
-                    @click="authorize('open')"
-                  >
-                    <Icon name="external" :size="13" />
-                    <span>{{ tr('打开浏览器') }}</span>
-                  </button>
-                  <button
-                    class="btn tonal sm"
-                    type="button"
-                    data-testid="tailscale-check"
-                    :disabled="loginBusy"
-                    @click="authorize('check')"
-                  >
-                    {{ tr('确认授权') }}
-                  </button>
+
+                <div class="tail-kv">
+                  <span class="tail-kv-label">{{ tr('设备主机名') }}</span>
+                  <span class="tail-kv-val mono">{{ liveStatus.self_node.hostname || '—' }}</span>
                 </div>
-              </template>
-              <template v-else-if="liveStatus?.phase === 'connecting'">
-                <p class="muted small" role="status">
-                  {{ tr('正在建立 Tailnet 会话并同步网络映射…') }}
-                </p>
-                <div class="tail-inline-actions">
-                  <button
-                    class="btn ghost sm"
-                    type="button"
-                    :disabled="statusBusy"
-                    @click="refreshStatus(true)"
-                  >
-                    {{ tr('刷新状态') }}
-                  </button>
-                </div>
-              </template>
-              <template v-else-if="liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle'">
-                <p class="muted small" role="status">
-                  {{
-                    liveStatus.phase === 'authorized'
-                      ? tr('设备已获授权并保留本地凭据，但当前会话尚未启动。点击立即复用凭据建立连接并同步本机 IP 与 Peer 列表。')
-                      : selectedEntry?.meta?.hasAuthKey
-                        ? tr('已配置入网密钥（auth-key），点击下方按钮立即连接 Tailnet 并同步本机 IP 与 Peer 列表。')
-                        : tr('当前节点尚未建立会话，点击下方按钮立即连接 Tailnet。')
-                  }}
-                </p>
-                <div class="tail-inline-actions">
-                  <button
-                    class="btn tonal sm"
-                    type="button"
-                    data-testid="tailscale-connect"
-                    :disabled="loginBusy"
-                    @click="authorize('start')"
-                  >
-                    {{ tr('连接 Tailnet') }}
-                  </button>
-                  <button
-                    class="btn ghost sm"
-                    type="button"
-                    :disabled="statusBusy"
-                    @click="refreshStatus(true)"
-                  >
-                    {{ tr('刷新状态') }}
-                  </button>
-                </div>
-              </template>
-              <p v-else-if="login?.status === 'authorized'" class="tail-ok-text small" role="status">
-                {{ tr('设备已获授权，可以验证连接了。') }}
-              </p>
-              <div v-else class="tail-inline-actions">
-                <button
-                  class="btn tonal sm"
-                  type="button"
-                  data-testid="tailscale-start"
-                  :disabled="loginBusy"
-                  @click="authorize('start')"
-                >
-                  {{ tr('登录或检查授权') }}
-                </button>
-              </div>
-              <p v-if="loginBusy" class="muted small" role="status">{{ tr('正在联系控制服务器…') }}</p>
-              <p v-if="loginError" class="field-error small" role="alert" data-testid="tailscale-login-error">
-                <Icon name="alert" :size="13" /><span>{{ loginError }}</span>
-              </p>
-            </div>
-          </div>
-        </template>
-      </SettingsSection>
 
-      <!-- 4B. Rust Live Self-Node Status & Identity Control -->
-      <SettingsSection
-        v-if="isRustEngine && runtimeNodeName && snap.kernel_running"
-        :title="tr('本机设备状态')"
-        data-testid="tailscale-self-status"
-      >
-        <template #action>
-          <div class="tail-inline-actions">
-            <button
-              type="button"
-              class="btn ghost sm"
-              :disabled="statusBusy || snap.packet_controller_ready === false"
-              data-testid="tailscale-refresh-status"
-              @click="refreshStatus(true)"
-            >
-              <Icon name="refresh" :size="13" :class="{ spin: statusBusy }" />
-              <span>{{ tr('刷新') }}</span>
-            </button>
-            <button
-              type="button"
-              class="btn ghost sm tail-danger-text"
-              :disabled="logoutBusy || snap.packet_controller_ready === false"
-              data-testid="tailscale-logout-open"
-              @click="logoutError = ''; logoutConfirmOpen = true"
-            >
-              <Icon name="log-out" :size="13" />
-              <span>{{ tr('退出重置') }}</span>
-            </button>
-          </div>
-        </template>
-
-        <div v-if="statusError" class="srow srow-info">
-          <div class="srow-main">
-            <p class="field-error small" role="alert" data-testid="tailscale-status-error">
-              <Icon name="alert" :size="13" /><span>{{ statusError }}</span>
-            </p>
-          </div>
-          <button type="button" class="btn ghost sm" :disabled="statusBusy" @click="refreshStatus(true)">
-            {{ tr('重试') }}
-          </button>
-        </div>
-
-        <div v-else-if="liveStatus" class="srow srow-info tail-self-grid-wrap">
-          <div class="tail-self-grid">
-            <div class="tail-kv">
-              <span class="tail-kv-label">{{ tr('连接阶段') }}</span>
-              <span class="tail-kv-val">
-                <span class="tail-pill" :class="`tone-${selfPhaseLabel.tone}`" data-testid="tailscale-phase">
-                  {{ selfPhaseLabel.text }}
-                </span>
-                <span v-if="liveStatus.self_node.via_dialer_proxy" class="tail-pill tone-accent">
-                  {{ tr('经前置代理') }}
-                </span>
-              </span>
-            </div>
-
-            <div class="tail-kv">
-              <span class="tail-kv-label">{{ tr('设备主机名') }}</span>
-              <span class="tail-kv-val mono">{{ liveStatus.self_node.hostname || '—' }}</span>
-            </div>
-
-            <div v-if="liveStatus.self_node.ips.length" class="tail-kv tail-kv-wide">
-              <span class="tail-kv-label">{{ tr('Tailnet 地址') }}</span>
-              <span class="tail-kv-val tail-chips">
-                <button
-                  v-for="ip in liveStatus.self_node.ips"
-                  :key="ip"
-                  type="button"
-                  class="copy-chip mono"
-                  :title="tr('复制')"
-                  data-testid="tailscale-self-ip"
-                  @click="store.copyText(ip, tr('已复制 Tailnet 地址'))"
-                >
-                  <span>{{ ip }}</span>
-                  <Icon name="copy" :size="11" />
-                </button>
-              </span>
-            </div>
-
-            <div v-if="liveStatus.self_node.dns_name" class="tail-kv tail-kv-wide">
-              <span class="tail-kv-label">MagicDNS</span>
-              <span class="tail-kv-val tail-chips">
-                <button
-                  type="button"
-                  class="copy-chip mono"
-                  data-testid="tailscale-self-dns"
-                  @click="store.copyText(cleanDnsName(liveStatus.self_node.dns_name), tr('已复制 MagicDNS 域名'))"
-                >
-                  <span>{{ cleanDnsName(liveStatus.self_node.dns_name) }}</span>
-                  <Icon name="copy" :size="11" />
-                </button>
-              </span>
-            </div>
-
-            <div v-if="liveStatus.self_node.tailnet" class="tail-kv">
-              <span class="tail-kv-label">Tailnet</span>
-              <span class="tail-kv-val mono">{{ liveStatus.self_node.tailnet }}</span>
-            </div>
-
-            <div v-if="liveStatus.self_node.home_derp_id != null" class="tail-kv">
-              <span class="tail-kv-label">{{ tr('主 DERP 区域') }}</span>
-              <span class="tail-kv-val">
-                {{ liveStatus.self_node.home_derp_name || liveStatus.self_node.home_derp_code || `#${liveStatus.self_node.home_derp_id}` }}
-                <span v-if="liveStatus.self_node.home_derp_code" class="muted mono small">
-                  ({{ liveStatus.self_node.home_derp_code.toUpperCase() }})
-                </span>
-              </span>
-            </div>
-
-            <div class="tail-kv">
-              <span class="tail-kv-label">{{ tr('活动出口节点') }}</span>
-              <span class="tail-kv-val">
-                <template v-if="liveStatus.exit_node.active_peer_name">
-                  <span class="mono">{{ liveStatus.exit_node.active_peer_name }}</span>
-                  <span v-if="liveStatus.exit_node.allow_lan_access" class="tail-pill tone-neutral">
-                    {{ tr('允许局域网') }}
+                <div v-if="liveStatus.self_node.ips.length" class="tail-kv tail-kv-wide">
+                  <span class="tail-kv-label">{{ tr('Tailnet 地址') }}</span>
+                  <span class="tail-kv-val tail-chips">
+                    <button
+                      v-for="ip in liveStatus.self_node.ips"
+                      :key="ip"
+                      type="button"
+                      class="copy-chip mono"
+                      :title="tr('复制')"
+                      data-testid="tailscale-self-ip"
+                      @click="store.copyText(ip, tr('已复制 Tailnet 地址'))"
+                    >
+                      <span>{{ ip }}</span>
+                      <Icon name="copy" :size="11" />
+                    </button>
                   </span>
-                </template>
-                <span v-else-if="liveStatus.exit_node.configured" class="muted mono">
-                  {{ liveStatus.exit_node.configured }}
-                </span>
-                <span v-else class="muted">{{ tr('未启用') }}</span>
-              </span>
-            </div>
+                </div>
 
-            <div v-if="liveStatus.self_node.key_expiry" class="tail-kv">
-              <span class="tail-kv-label">{{ tr('密钥到期') }}</span>
-              <span class="tail-kv-val mono">{{ liveStatus.self_node.key_expiry }}</span>
-            </div>
-          </div>
+                <div v-if="liveStatus.self_node.dns_name" class="tail-kv tail-kv-wide">
+                  <span class="tail-kv-label">MagicDNS</span>
+                  <span class="tail-kv-val tail-chips">
+                    <button
+                      type="button"
+                      class="copy-chip mono"
+                      data-testid="tailscale-self-dns"
+                      @click="store.copyText(cleanDnsName(liveStatus.self_node.dns_name), tr('已复制 MagicDNS 域名'))"
+                    >
+                      <span>{{ cleanDnsName(liveStatus.self_node.dns_name) }}</span>
+                      <Icon name="copy" :size="11" />
+                    </button>
+                  </span>
+                </div>
 
-          <p v-if="liveStatus.last_error" class="field-error small" role="alert">
-            <Icon name="alert" :size="13" /><span>{{ liveStatus.last_error }}</span>
-          </p>
-        </div>
+                <div v-if="liveStatus.self_node.tailnet" class="tail-kv">
+                  <span class="tail-kv-label">Tailnet</span>
+                  <span class="tail-kv-val mono">{{ liveStatus.self_node.tailnet }}</span>
+                </div>
 
-        <div v-else class="srow srow-info">
-          <span class="muted small">{{ statusBusy ? tr('正在读取 Tailscale 状态…') : tr('点击刷新读取实时设备状态。') }}</span>
-        </div>
-      </SettingsSection>
+                <div v-if="liveStatus.self_node.home_derp_id != null" class="tail-kv">
+                  <span class="tail-kv-label">{{ tr('主 DERP 区域') }}</span>
+                  <span class="tail-kv-val">
+                    {{ liveStatus.self_node.home_derp_name || liveStatus.self_node.home_derp_code || `#${liveStatus.self_node.home_derp_id}` }}
+                    <span v-if="liveStatus.self_node.home_derp_code" class="muted mono small">
+                      ({{ liveStatus.self_node.home_derp_code.toUpperCase() }})
+                    </span>
+                  </span>
+                </div>
 
-      <!-- 4C. Managed Tailnet Routing & MagicDNS (R3 — Rust & Mihomo) -->
-      <SettingsSection
-        :title="tr('托管 Tailnet 分流与 MagicDNS')"
-        :description="tr('运行时可逆注入分流规则与 nameserver-policy，不修改订阅或已有自定义规则')"
-        data-setting="tailscale-routing"
-        data-testid="tailscale-routing-section"
-      >
-        <SettingsRow
-          :title="tr('启用托管 Tailnet 分流')"
-          :description="
-            routingUnavailable
-              ? tr('需要先新建一个 Tailscale 节点，托管分流与 MagicDNS 会指向该节点。')
-              : tr('自动将 Tailnet 流量与 MagicDNS 域名解析指向所选节点')
-          "
-          :badge="routing.enabled ? tr('已启用') : undefined"
-          :disabled="routingUnavailable"
-          data-testid="tailscale-routing-row"
-        >
-          <Toggle
-            :model-value="routing.enabled"
-            :disabled="routingUnavailable"
-            :busy="busy"
-            :label="tr('启用托管 Tailnet 分流')"
-            data-testid="tailscale-routing-toggle"
-            @update:model-value="toggleRoutingEnabled"
-          />
-        </SettingsRow>
+                <div class="tail-kv">
+                  <span class="tail-kv-label">{{ tr('活动出口节点') }}</span>
+                  <span class="tail-kv-val">
+                    <template v-if="liveStatus.exit_node.active_peer_name">
+                      <span class="mono">{{ liveStatus.exit_node.active_peer_name }}</span>
+                      <span v-if="liveStatus.exit_node.allow_lan_access" class="tail-pill tone-neutral">
+                        {{ tr('允许局域网') }}
+                      </span>
+                    </template>
+                    <span v-else-if="liveStatus.exit_node.configured" class="muted mono">
+                      {{ liveStatus.exit_node.configured }}
+                    </span>
+                    <span v-else class="muted">{{ tr('未启用') }}</span>
+                  </span>
+                </div>
 
-        <!-- Runtime injection diagnostic banner -->
-        <div
-          v-if="routingStatusBanner"
-          class="srow srow-info tail-routing-status"
-          :class="`tone-${routingStatusBanner.tone}`"
-          data-testid="tailscale-routing-status"
-        >
-          <div class="srow-main">
-            <span class="small">{{ routingStatusBanner.text }}</span>
-          </div>
-          <button
-            v-if="routingStatusBanner.action"
-            type="button"
-            class="btn sm"
-            :class="routingStatusBanner.tone === 'warn' ? 'tonal' : 'ghost'"
-            :disabled="busy"
-            data-testid="tailscale-routing-fix"
-            @click="runRoutingFix(routingStatusBanner.action)"
-          >
-            {{
-              routingStatusBanner.action === 'enable-node'
-                ? tr('启用节点')
-                : routingStatusBanner.action === 'overlay'
-                  ? tr('叠加到当前订阅')
-                  : routingStatusBanner.action === 'standalone'
-                    ? tr('使用纯自建模式')
-                    : routingStatusBanner.action === 'dns'
-                      ? tr('前往 DNS 设置')
-                      : routingStatusBanner.action === 'rule-mode'
-                        ? tr('切换为规则模式')
-                        : tr('清理重叠共存规则')
-            }}
-          </button>
-        </div>
-
-        <template v-if="routing.enabled">
-          <SettingsRow
-            v-if="routingBindOptions.length"
-            :title="tr('绑定节点')"
-            :description="tr('托管规则与 MagicDNS 均指向该节点；节点重命名时自动同步')"
-          >
-            <SelectField
-              :model-value="routing.node_name"
-              :options="routingBindOptions"
-              :sheet="compact"
-              size="sm"
-              :disabled="busy"
-              :label="tr('绑定节点')"
-              data-testid="tailscale-routing-node"
-              @update:model-value="patchRouting({ node_name: String($event) })"
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            :title="tr('目标流量范围')"
-            :description="
-              routing.scope === 'network'
-                ? tr('路由整个 Tailnet 地址段（100.64.0.0/10 与 fd7a:115c:a1e0::/48）')
-                : tr('仅路由下方指定的 IP 或子网，避免与运营商 CGNAT 地址冲突')
-            "
-            :stacked="compact"
-          >
-            <Segmented
-              :model-value="routing.scope"
-              :options="routingScopeOptions"
-              size="sm"
-              :disabled="busy"
-              :label="tr('目标流量范围')"
-              data-testid="tailscale-routing-scope"
-              @update:model-value="patchRouting({ scope: $event as TailscaleRoutingScope })"
-            />
-          </SettingsRow>
-
-          <!-- Approved Peer Subnets Quick-Toggle (R3) -->
-          <div v-if="approvedSubnets.length" class="srow srow-info tail-subnets-row" data-testid="tailscale-approved-subnets">
-            <div class="srow-main">
-              <span class="srow-title">{{ tr('快捷勾选已批准子网路由') }}</span>
-              <span class="srow-desc">{{ tr('检测到 Peer 通告的子网路由，点击即可加入或移出托管分流') }}</span>
-              <div class="tail-chips tail-mt-6">
-                <button
-                  v-for="cidr in approvedSubnets"
-                  :key="cidr"
-                  type="button"
-                  class="tail-subnet-chip mono"
-                  :class="{ active: routing.routes.includes(cidr) }"
-                  :aria-pressed="routing.routes.includes(cidr)"
-                  :disabled="busy"
-                  :data-subnet="cidr"
-                  data-testid="tailscale-subnet-chip"
-                  @click="toggleSubnetRoute(cidr)"
-                >
-                  <Icon :name="routing.routes.includes(cidr) ? 'check' : 'plus'" :size="12" />
-                  <span>{{ cidr }}</span>
-                </button>
+                <div v-if="liveStatus.self_node.key_expiry" class="tail-kv">
+                  <span class="tail-kv-label">{{ tr('密钥到期') }}</span>
+                  <span class="tail-kv-val mono">{{ liveStatus.self_node.key_expiry }}</span>
+                </div>
               </div>
-            </div>
-          </div>
 
-          <!-- Custom IP / CIDR Routes -->
-          <div class="srow srow-info tail-routes-editor">
-            <div class="srow-main">
-              <span class="srow-title">
-                {{ routing.scope === 'custom' ? tr('指定 Tailscale IP / 子网') : tr('附加子网路由（可选）') }}
-              </span>
-              <span class="srow-desc">{{ tr('支持 IPv4、IPv6 或 CIDR，如 100.64.0.21 或 10.10.0.0/24') }}</span>
-              <div v-if="routing.routes.length" class="tail-chips tail-mt-6" data-testid="tailscale-route-chips">
-                <span v-for="item in routing.routes" :key="item" class="wifi-ssid-chip mono">
-                  <span>{{ item }}</span>
-                  <button
-                    type="button"
-                    class="icon-btn xs"
-                    :disabled="busy"
-                    :aria-label="tr('移除 {0}', { 0: item })"
-                    :data-remove-route="item"
-                    @click="removeCustomRoute(item)"
-                  >
-                    <Icon name="x" :size="11" />
-                  </button>
-                </span>
-              </div>
-              <form class="tail-inline-form tail-mt-8" @submit.prevent="addCustomRoutes">
-                <input
-                  v-model="routeInput"
-                  class="input sm mono"
-                  spellcheck="false"
-                  autocomplete="off"
-                  :disabled="busy"
-                  :placeholder="tr('输入 IP 或网段，例如 10.10.0.0/24')"
-                  :aria-label="tr('添加 Tailnet IP 或子网')"
-                  :aria-invalid="routeError ? 'true' : undefined"
-                  data-testid="tailscale-route-input"
-                  @input="routeError = ''"
-                />
-                <button
-                  type="submit"
-                  class="btn sm"
-                  :disabled="busy || !routeInput.trim()"
-                  data-testid="tailscale-route-add"
-                >
-                  {{ tr('添加') }}
-                </button>
-              </form>
-              <p v-if="routeError" class="field-error small tail-mt-6" role="alert" data-testid="tailscale-route-error">
-                <Icon name="alert" :size="13" /><span>{{ routeError }}</span>
+              <p v-if="liveStatus.last_error" class="field-error small" role="alert">
+                <Icon name="alert" :size="13" /><span>{{ liveStatus.last_error }}</span>
               </p>
             </div>
-          </div>
 
-          <SettingsRow
-            :title="tr('托管 MagicDNS 解析')"
-            :description="tr('将 +.ts.net 与自定义 Tailnet 后缀指向 tailscale:// 节点上游并同步域名分流')"
-          >
-            <Toggle
-              :model-value="routing.magic_dns"
-              :busy="busy"
-              :label="tr('托管 MagicDNS 解析')"
-              data-testid="tailscale-routing-magicdns"
-              @update:model-value="patchRouting({ magic_dns: $event })"
-            />
-          </SettingsRow>
-
-          <SettingsRow
-            v-if="routing.magic_dns"
-            nested
-            :title="tr('Tailnet 自定义后缀域名')"
-            :description="tr('可选，例如 tail12345.ts.net 或 Headscale 自定义基础域名')"
-            stacked
-          >
-            <div class="tail-domain-control">
-              <div class="inline-field full-width">
-                <input
-                  v-model="domainDraft"
-                  class="input sm mono srow-input full"
-                  spellcheck="false"
-                  autocomplete="off"
-                  :disabled="busy"
-                  :placeholder="detectedTailnetDomain || 'tail12345.ts.net'"
-                  :aria-label="tr('Tailnet 自定义后缀域名')"
-                  :aria-invalid="domainError ? 'true' : undefined"
-                  :aria-describedby="domainError ? 'tailscale-domain-error' : undefined"
-                  data-testid="tailscale-routing-domain"
-                  @focus="domainFocused = true"
-                  @input="domainError = ''"
-                  @blur="commitTailnetDomain"
-                  @keydown.enter.prevent="commitTailnetDomain"
-                />
-                <button
-                  v-if="domainError"
-                  type="button"
-                  class="btn sm"
-                  :disabled="busy"
-                  data-testid="tailscale-domain-retry"
-                  @mousedown.prevent
-                  @click="commitTailnetDomain"
-                >
-                  {{ tr('重试') }}
-                </button>
-                <button
-                  v-if="detectedTailnetDomain && detectedTailnetDomain !== routing.tailnet_domain"
-                  type="button"
-                  class="btn ghost sm"
-                  :disabled="busy"
-                  data-testid="tailscale-fill-domain"
-                  @mousedown.prevent
-                  @click="domainDraft = detectedTailnetDomain; commitTailnetDomain()"
-                >
-                  {{ tr('填入 {0}', { 0: detectedTailnetDomain }) }}
-                </button>
-              </div>
-              <p
-                v-if="domainError"
-                id="tailscale-domain-error"
-                class="field-error small tail-mt-6"
-                role="alert"
-                data-testid="tailscale-domain-error"
-              >
-                <Icon name="alert" :size="13" /><span>{{ domainError }}</span>
-              </p>
+            <div v-else class="srow srow-info">
+              <span class="muted small">{{ statusBusy ? tr('正在读取 Tailscale 状态…') : tr('点击刷新读取实时设备状态。') }}</span>
             </div>
-          </SettingsRow>
-
-          <!-- Reversible rules & DNS policy preview -->
-          <div class="srow srow-info tail-preview-block" data-testid="tailscale-routing-preview">
-            <div class="tail-preview-inner">
-              <div class="tail-preview-head">
-                <strong>{{ tr('生效规则与 DNS 策略预览') }}</strong>
-                <span class="muted small">{{ routingPreview.live ? tr('运行中注入') : tr('预览') }}</span>
-              </div>
-              <div v-if="routingPreview.rules.length" class="tail-preview-group">
-                <span class="tail-preview-label">rules</span>
-                <code v-for="line in routingPreview.rules" :key="line" class="mono tail-preview-line">{{ line }}</code>
-              </div>
-              <div v-if="routingPreview.dns.length" class="tail-preview-group">
-                <span class="tail-preview-label">dns.nameserver-policy</span>
-                <code v-for="line in routingPreview.dns" :key="line" class="mono tail-preview-line">{{ line }}</code>
-              </div>
-              <p v-if="!routingPreview.rules.length && !routingPreview.dns.length" class="muted small">
-                {{ tr('请至少添加一条 IP / 子网路由或开启 MagicDNS。') }}
-              </p>
-            </div>
-          </div>
-        </template>
-      </SettingsSection>
-
-      <!-- 4D. Rust Peer Topology & In-Place Connectivity Verification (R4) -->
-      <SettingsSection
-        v-if="isRustEngine"
-        :title="tr('Peer 拓扑与连通验证')"
-        :description="tr('查看 Tailnet 设备直连或中继路径，支持搜索筛选、设出口与就地测通')"
-        data-setting="tailscale-peers"
-        data-testid="tailscale-peers-section"
-      >
-        <!-- In-place Connectivity Probe -->
-        <div class="srow srow-info tail-ping-wrap" data-testid="tailscale-ping-box">
-          <div class="srow-main">
-            <span class="srow-title">{{ tr('就地连通验证') }}</span>
-            <span class="srow-desc">{{ tr('输入 Tailscale IP、设备名或 MagicDNS 域名，立即验证可达性与实际路径') }}</span>
-            <form class="tail-inline-form tail-mt-8" @submit.prevent="runPing()">
-              <input
-                v-model="pingTarget"
-                class="input sm mono"
-                spellcheck="false"
-                autocomplete="off"
-                :disabled="!snap.kernel_running || !runtimeNodeName || pingBusy"
-                :placeholder="tr('例如 100.64.0.21 或 office-nas.tail.ts.net')"
-                :aria-label="tr('连通验证目标')"
-                data-testid="tailscale-ping-input"
+          </SettingsSection>
+        </div>
+        <div class="settings-col">
+          <!-- 4C. Managed Tailnet Routing & MagicDNS (R3 — Rust & Mihomo) -->
+          <SettingsSection
+            :title="tr('托管 Tailnet 分流与 MagicDNS')"
+            :description="tr('运行时可逆注入分流规则与 nameserver-policy，不修改订阅或已有自定义规则')"
+            data-setting="tailscale-routing"
+            data-testid="tailscale-routing-section"
+          >
+            <SettingsRow
+              :title="tr('启用托管 Tailnet 分流')"
+              :description="
+                routingUnavailable
+                  ? tr('需要先新建一个 Tailscale 节点，托管分流与 MagicDNS 会指向该节点。')
+                  : tr('自动将 Tailnet 流量与 MagicDNS 域名解析指向所选节点')
+              "
+              :badge="routing.enabled ? tr('已启用') : undefined"
+              :disabled="routingUnavailable"
+              data-testid="tailscale-routing-row"
+            >
+              <Toggle
+                :model-value="routing.enabled"
+                :disabled="routingUnavailable"
+                :busy="busy"
+                :label="tr('启用托管 Tailnet 分流')"
+                data-testid="tailscale-routing-toggle"
+                @update:model-value="toggleRoutingEnabled"
               />
-              <button
-                type="submit"
-                class="btn tonal sm"
-                :disabled="!snap.kernel_running || !runtimeNodeName || pingBusy || !pingTarget.trim()"
-                data-testid="tailscale-ping-submit"
-              >
-                <span v-if="pingBusy" class="spinner xs" aria-hidden="true" />
-                <span>{{ pingBusy ? tr('验证中…') : tr('连通验证') }}</span>
-              </button>
-            </form>
+            </SettingsRow>
+
+            <!-- Runtime injection diagnostic banner -->
             <div
-              v-if="pingResult?.ok"
-              class="tail-ping-result ok tail-mt-8"
-              role="status"
-              data-testid="tailscale-ping-result"
+              v-if="routingStatusBanner"
+              class="srow srow-info tail-routing-status"
+              :class="`tone-${routingStatusBanner.tone}`"
+              data-testid="tailscale-routing-status"
             >
-              <Icon name="check-circle" :size="14" />
-              <span class="mono">{{ pingResult.resolved_ip || pingResult.target }}</span>
-              <span class="tail-pill" :class="`tone-${peerPathMeta(pingResult.path).tone}`">
-                {{ peerPathMeta(pingResult.path).label }}
-              </span>
-              <span v-if="pingResult.latency_ms != null" class="mono">
-                {{ pingResult.latency_ms }} ms
-              </span>
-            </div>
-            <p
-              v-else-if="pingError"
-              class="field-error small tail-mt-8"
-              role="alert"
-              data-testid="tailscale-ping-error"
-            >
-              <Icon name="alert" :size="13" /><span>{{ pingError }}</span>
-            </p>
-          </div>
-        </div>
-
-        <!-- Peer list toolbar & rows -->
-        <template v-if="liveStatus && liveStatus.peers.length">
-          <div class="srow srow-info tail-peer-toolbar">
-            <label class="settings-search tail-peer-search">
-              <Icon name="search" :size="14" />
-              <input
-                v-model="peerQuery"
-                type="search"
-                :placeholder="tr('搜索设备名、IP、MagicDNS 或子网')"
-                :aria-label="tr('搜索 Peer 设备')"
-                data-testid="tailscale-peer-search"
-              />
-              <button
-                v-if="peerQuery"
-                type="button"
-                class="icon-btn xs"
-                :aria-label="tr('清空搜索')"
-                @click.prevent="peerQuery = ''"
-              >
-                <Icon name="x" :size="12" />
-              </button>
-            </label>
-            <Segmented
-              v-model="peerFilter"
-              :options="peerFilterOptions"
-              size="sm"
-              :label="tr('筛选 Peer')"
-              data-testid="tailscale-peer-filter"
-            />
-          </div>
-
-          <div v-if="!filteredPeers.length" class="srow srow-info">
-            <span class="muted small">{{ tr('当前筛选条件下没有匹配的设备。') }}</span>
-          </div>
-
-          <div
-            v-for="peer in filteredPeers"
-            :key="peer.name"
-            class="srow tail-peer-row"
-            :class="{ offline: !peer.online }"
-            :data-peer="peer.name"
-            data-testid="tailscale-peer-row"
-          >
-            <div class="tail-peer-main">
-              <div class="tail-peer-head">
-                <span class="tail-dot" :class="{ online: peer.online }" aria-hidden="true" />
-                <span class="tail-peer-name">{{ peer.name }}</span>
-                <span
-                  class="tail-pill"
-                  :class="`tone-${peerPathMeta(peer.path).tone}`"
-                  data-testid="tailscale-peer-path"
-                >
-                  {{ peerPathMeta(peer.path).label }}
-                </span>
-                <span v-if="peer.rtt_ms != null" class="muted small mono">{{ peer.rtt_ms }} ms</span>
-                <span v-if="peer.is_active_exit" class="tail-pill tone-good">{{ tr('当前出口') }}</span>
-                <span v-else-if="peer.is_exit_node" class="tail-pill tone-accent">{{ tr('可用出口') }}</span>
+              <div class="srow-main">
+                <span class="small">{{ routingStatusBanner.text }}</span>
               </div>
-
-              <div class="tail-chips tail-mt-4">
-                <button
-                  v-for="ip in peer.ips"
-                  :key="ip"
-                  type="button"
-                  class="copy-chip mono"
-                  :title="tr('复制 IP')"
-                  data-testid="tailscale-copy-ip"
-                  @click="store.copyText(ip, tr('已复制设备 IP'))"
-                >
-                  <span>{{ ip }}</span>
-                  <Icon name="copy" :size="11" />
-                </button>
-                <button
-                  v-if="peer.dns_name"
-                  type="button"
-                  class="copy-chip mono"
-                  :title="tr('复制 MagicDNS 域名')"
-                  data-testid="tailscale-copy-dns"
-                  @click="store.copyText(cleanDnsName(peer.dns_name), tr('已复制 MagicDNS 域名'))"
-                >
-                  <span>{{ cleanDnsName(peer.dns_name) }}</span>
-                  <Icon name="copy" :size="11" />
-                </button>
-              </div>
-
-              <div v-if="peer.advertised_routes.length" class="tail-chips tail-mt-4">
-                <button
-                  v-for="cidr in peer.advertised_routes"
-                  :key="cidr"
-                  type="button"
-                  class="tail-subnet-chip mono"
-                  :class="{ active: routing.routes.includes(cidr) }"
-                  :disabled="busy || !routing.enabled"
-                  :title="routing.enabled ? tr('点击切换是否加入托管分流') : tr('开启托管分流后可一键勾选')"
-                  @click="routing.enabled && toggleSubnetRoute(cidr)"
-                >
-                  <Icon :name="routing.routes.includes(cidr) ? 'check' : 'route'" :size="11" />
-                  <span>{{ cidr }}</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="tail-peer-actions">
               <button
-                type="button"
-                class="btn ghost sm"
-                :disabled="pingBusy"
-                :data-peer-ping="peer.name"
-                data-testid="tailscale-ping-peer"
-                @click="runPing(peer.ips[0] || peer.name)"
-              >
-                <span v-if="pingBusy && pingTargetBusy === (peer.ips[0] || peer.name)" class="spinner xs" aria-hidden="true" />
-                <span>{{ tr('测通') }}</span>
-              </button>
-              <button
-                v-if="peer.is_exit_node && selectedEntry?.customNode"
+                v-if="routingStatusBanner.action"
                 type="button"
                 class="btn sm"
-                :class="peer.is_active_exit ? 'ghost' : 'tonal'"
-                :disabled="Boolean(exitNodeBusy) || busy"
-                :data-peer-exit="peer.name"
-                data-testid="tailscale-set-exit"
-                @click="togglePeerExitNode(peer)"
+                :class="routingStatusBanner.tone === 'warn' ? 'tonal' : 'ghost'"
+                :disabled="busy"
+                data-testid="tailscale-routing-fix"
+                @click="runRoutingFix(routingStatusBanner.action)"
               >
-                {{ peer.is_active_exit ? tr('取消出口') : tr('设为出口') }}
+                {{
+                  routingStatusBanner.action === 'enable-node'
+                    ? tr('启用节点')
+                    : routingStatusBanner.action === 'overlay'
+                      ? tr('叠加到当前订阅')
+                      : routingStatusBanner.action === 'standalone'
+                        ? tr('使用纯自建模式')
+                        : routingStatusBanner.action === 'dns'
+                          ? tr('前往 DNS 设置')
+                          : routingStatusBanner.action === 'rule-mode'
+                            ? tr('切换为规则模式')
+                            : tr('清理重叠共存规则')
+                }}
               </button>
             </div>
-          </div>
-        </template>
 
-        <div v-else class="srow srow-info">
-          <span class="muted small">
-            {{
-              !snap.kernel_running
-                ? tr('启动 Rust 内核并完成授权后，这里会列出 Tailnet 中的全部设备与传输路径。')
-                : liveStatus?.phase === 'online'
-                  ? tr('当前 Tailnet 中暂无其他设备。')
-                  : liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle'
-                    ? tr('点击上方「连接 Tailnet」建立会话后，Peer 拓扑列表会自动显示在这里。')
-                    : liveStatus?.phase === 'connecting'
-                      ? tr('正在同步网络映射与 Peer 拓扑…')
-                      : tr('完成设备授权并上线后，Peer 拓扑列表会自动显示在这里。')
-            }}
-          </span>
+            <template v-if="routing.enabled">
+              <SettingsRow
+                v-if="routingBindOptions.length"
+                :title="tr('绑定节点')"
+                :description="tr('托管规则与 MagicDNS 均指向该节点；节点重命名时自动同步')"
+              >
+                <SelectField
+                  :model-value="routing.node_name"
+                  :options="routingBindOptions"
+                  :sheet="compact"
+                  size="sm"
+                  :disabled="busy"
+                  :label="tr('绑定节点')"
+                  data-testid="tailscale-routing-node"
+                  @update:model-value="patchRouting({ node_name: String($event) })"
+                />
+              </SettingsRow>
+
+              <SettingsRow
+                :title="tr('目标流量范围')"
+                :description="
+                  routing.scope === 'network'
+                    ? tr('路由整个 Tailnet 地址段（100.64.0.0/10 与 fd7a:115c:a1e0::/48）')
+                    : tr('仅路由下方指定的 IP 或子网，避免与运营商 CGNAT 地址冲突')
+                "
+                :stacked="compact"
+              >
+                <Segmented
+                  :model-value="routing.scope"
+                  :options="routingScopeOptions"
+                  size="sm"
+                  :disabled="busy"
+                  :label="tr('目标流量范围')"
+                  data-testid="tailscale-routing-scope"
+                  @update:model-value="patchRouting({ scope: $event as TailscaleRoutingScope })"
+                />
+              </SettingsRow>
+
+              <!-- Approved Peer Subnets Quick-Toggle (R3) -->
+              <div v-if="approvedSubnets.length" class="srow srow-info tail-subnets-row" data-testid="tailscale-approved-subnets">
+                <div class="srow-main">
+                  <span class="srow-title">{{ tr('快捷勾选已批准子网路由') }}</span>
+                  <span class="srow-desc">{{ tr('检测到 Peer 通告的子网路由，点击即可加入或移出托管分流') }}</span>
+                  <div class="tail-chips tail-mt-6">
+                    <button
+                      v-for="cidr in approvedSubnets"
+                      :key="cidr"
+                      type="button"
+                      class="tail-subnet-chip mono"
+                      :class="{ active: routing.routes.includes(cidr) }"
+                      :aria-pressed="routing.routes.includes(cidr)"
+                      :disabled="busy"
+                      :data-subnet="cidr"
+                      data-testid="tailscale-subnet-chip"
+                      @click="toggleSubnetRoute(cidr)"
+                    >
+                      <Icon :name="routing.routes.includes(cidr) ? 'check' : 'plus'" :size="12" />
+                      <span>{{ cidr }}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Custom IP / CIDR Routes -->
+              <div class="srow srow-info tail-routes-editor">
+                <div class="srow-main">
+                  <span class="srow-title">
+                    {{ routing.scope === 'custom' ? tr('指定 Tailscale IP / 子网') : tr('附加子网路由（可选）') }}
+                  </span>
+                  <span class="srow-desc">{{ tr('支持 IPv4、IPv6 或 CIDR，如 100.64.0.21 或 10.10.0.0/24') }}</span>
+                  <div v-if="routing.routes.length" class="tail-chips tail-mt-6" data-testid="tailscale-route-chips">
+                    <span v-for="item in routing.routes" :key="item" class="wifi-ssid-chip mono">
+                      <span>{{ item }}</span>
+                      <button
+                        type="button"
+                        class="icon-btn xs"
+                        :disabled="busy"
+                        :aria-label="tr('移除 {0}', { 0: item })"
+                        :data-remove-route="item"
+                        @click="removeCustomRoute(item)"
+                      >
+                        <Icon name="x" :size="11" />
+                      </button>
+                    </span>
+                  </div>
+                  <form class="tail-inline-form tail-mt-8" @submit.prevent="addCustomRoutes">
+                    <input
+                      v-model="routeInput"
+                      class="input sm mono"
+                      spellcheck="false"
+                      autocomplete="off"
+                      :disabled="busy"
+                      :placeholder="tr('输入 IP 或网段，例如 10.10.0.0/24')"
+                      :aria-label="tr('添加 Tailnet IP 或子网')"
+                      :aria-invalid="routeError ? 'true' : undefined"
+                      data-testid="tailscale-route-input"
+                      @input="routeError = ''"
+                    />
+                    <button
+                      type="submit"
+                      class="btn sm"
+                      :disabled="busy || !routeInput.trim()"
+                      data-testid="tailscale-route-add"
+                    >
+                      {{ tr('添加') }}
+                    </button>
+                  </form>
+                  <p v-if="routeError" class="field-error small tail-mt-6" role="alert" data-testid="tailscale-route-error">
+                    <Icon name="alert" :size="13" /><span>{{ routeError }}</span>
+                  </p>
+                </div>
+              </div>
+
+              <SettingsRow
+                :title="tr('托管 MagicDNS 解析')"
+                :description="tr('将 +.ts.net 与自定义 Tailnet 后缀指向 tailscale:// 节点上游并同步域名分流')"
+              >
+                <Toggle
+                  :model-value="routing.magic_dns"
+                  :busy="busy"
+                  :label="tr('托管 MagicDNS 解析')"
+                  data-testid="tailscale-routing-magicdns"
+                  @update:model-value="patchRouting({ magic_dns: $event })"
+                />
+              </SettingsRow>
+
+              <SettingsRow
+                v-if="routing.magic_dns"
+                nested
+                :title="tr('Tailnet 自定义后缀域名')"
+                :description="tr('可选，例如 tail12345.ts.net 或 Headscale 自定义基础域名')"
+                stacked
+              >
+                <div class="tail-domain-control">
+                  <div class="inline-field full-width">
+                    <input
+                      v-model="domainDraft"
+                      class="input sm mono srow-input full"
+                      spellcheck="false"
+                      autocomplete="off"
+                      :disabled="busy"
+                      :placeholder="detectedTailnetDomain || 'tail12345.ts.net'"
+                      :aria-label="tr('Tailnet 自定义后缀域名')"
+                      :aria-invalid="domainError ? 'true' : undefined"
+                      :aria-describedby="domainError ? 'tailscale-domain-error' : undefined"
+                      data-testid="tailscale-routing-domain"
+                      @focus="domainFocused = true"
+                      @input="domainError = ''"
+                      @blur="commitTailnetDomain"
+                      @keydown.enter.prevent="commitTailnetDomain"
+                    />
+                    <button
+                      v-if="domainError"
+                      type="button"
+                      class="btn sm"
+                      :disabled="busy"
+                      data-testid="tailscale-domain-retry"
+                      @mousedown.prevent
+                      @click="commitTailnetDomain"
+                    >
+                      {{ tr('重试') }}
+                    </button>
+                    <button
+                      v-if="detectedTailnetDomain && detectedTailnetDomain !== routing.tailnet_domain"
+                      type="button"
+                      class="btn ghost sm"
+                      :disabled="busy"
+                      data-testid="tailscale-fill-domain"
+                      @mousedown.prevent
+                      @click="domainDraft = detectedTailnetDomain; commitTailnetDomain()"
+                    >
+                      {{ tr('填入 {0}', { 0: detectedTailnetDomain }) }}
+                    </button>
+                  </div>
+                  <p
+                    v-if="domainError"
+                    id="tailscale-domain-error"
+                    class="field-error small tail-mt-6"
+                    role="alert"
+                    data-testid="tailscale-domain-error"
+                  >
+                    <Icon name="alert" :size="13" /><span>{{ domainError }}</span>
+                  </p>
+                </div>
+              </SettingsRow>
+
+              <!-- Reversible rules & DNS policy preview -->
+              <div class="srow srow-info tail-preview-block" data-testid="tailscale-routing-preview">
+                <div class="tail-preview-inner">
+                  <div class="tail-preview-head">
+                    <strong>{{ tr('生效规则与 DNS 策略预览') }}</strong>
+                    <span class="muted small">{{ routingPreview.live ? tr('运行中注入') : tr('预览') }}</span>
+                  </div>
+                  <div v-if="routingPreview.rules.length" class="tail-preview-group">
+                    <span class="tail-preview-label">rules</span>
+                    <code v-for="line in routingPreview.rules" :key="line" class="mono tail-preview-line">{{ line }}</code>
+                  </div>
+                  <div v-if="routingPreview.dns.length" class="tail-preview-group">
+                    <span class="tail-preview-label">dns.nameserver-policy</span>
+                    <code v-for="line in routingPreview.dns" :key="line" class="mono tail-preview-line">{{ line }}</code>
+                  </div>
+                  <p v-if="!routingPreview.rules.length && !routingPreview.dns.length" class="muted small">
+                    {{ tr('请至少添加一条 IP / 子网路由或开启 MagicDNS。') }}
+                  </p>
+                </div>
+              </div>
+            </template>
+          </SettingsSection>
+
+          <!-- 4D. Rust Peer Topology & In-Place Connectivity Verification (R4) -->
+          <SettingsSection
+            v-if="isRustEngine"
+            :title="tr('Peer 拓扑与连通验证')"
+            :description="tr('查看 Tailnet 设备直连或中继路径，支持搜索筛选、设出口与就地测通')"
+            data-setting="tailscale-peers"
+            data-testid="tailscale-peers-section"
+          >
+            <!-- In-place Connectivity Probe -->
+            <div class="srow srow-info tail-ping-wrap" data-testid="tailscale-ping-box">
+              <div class="srow-main">
+                <span class="srow-title">{{ tr('就地连通验证') }}</span>
+                <span class="srow-desc">{{ tr('输入 Tailscale IP、设备名或 MagicDNS 域名，立即验证可达性与实际路径') }}</span>
+                <form class="tail-inline-form tail-mt-8" @submit.prevent="runPing()">
+                  <input
+                    v-model="pingTarget"
+                    class="input sm mono"
+                    spellcheck="false"
+                    autocomplete="off"
+                    :disabled="!snap.kernel_running || !runtimeNodeName || pingBusy"
+                    :placeholder="tr('例如 100.64.0.21 或 office-nas.tail.ts.net')"
+                    :aria-label="tr('连通验证目标')"
+                    data-testid="tailscale-ping-input"
+                  />
+                  <button
+                    type="submit"
+                    class="btn tonal sm"
+                    :disabled="!snap.kernel_running || !runtimeNodeName || pingBusy || !pingTarget.trim()"
+                    data-testid="tailscale-ping-submit"
+                  >
+                    <span v-if="pingBusy" class="spinner xs" aria-hidden="true" />
+                    <span>{{ pingBusy ? tr('验证中…') : tr('连通验证') }}</span>
+                  </button>
+                </form>
+                <div
+                  v-if="pingResult?.ok"
+                  class="tail-ping-result ok tail-mt-8"
+                  role="status"
+                  data-testid="tailscale-ping-result"
+                >
+                  <Icon name="check-circle" :size="14" />
+                  <span class="mono">{{ pingResult.resolved_ip || pingResult.target }}</span>
+                  <span class="tail-pill" :class="`tone-${peerPathMeta(pingResult.path).tone}`">
+                    {{ peerPathMeta(pingResult.path).label }}
+                  </span>
+                  <span v-if="pingResult.latency_ms != null" class="mono">
+                    {{ pingResult.latency_ms }} ms
+                  </span>
+                </div>
+                <p
+                  v-else-if="pingError"
+                  class="field-error small tail-mt-8"
+                  role="alert"
+                  data-testid="tailscale-ping-error"
+                >
+                  <Icon name="alert" :size="13" /><span>{{ pingError }}</span>
+                </p>
+              </div>
+            </div>
+
+            <!-- Peer list toolbar & rows -->
+            <template v-if="liveStatus && liveStatus.peers.length">
+              <div class="srow srow-info tail-peer-toolbar">
+                <label class="settings-search tail-peer-search">
+                  <Icon name="search" :size="14" />
+                  <input
+                    v-model="peerQuery"
+                    type="search"
+                    :placeholder="tr('搜索设备名、IP、MagicDNS 或子网')"
+                    :aria-label="tr('搜索 Peer 设备')"
+                    data-testid="tailscale-peer-search"
+                  />
+                  <button
+                    v-if="peerQuery"
+                    type="button"
+                    class="icon-btn xs"
+                    :aria-label="tr('清空搜索')"
+                    @click.prevent="peerQuery = ''"
+                  >
+                    <Icon name="x" :size="12" />
+                  </button>
+                </label>
+                <Segmented
+                  v-model="peerFilter"
+                  :options="peerFilterOptions"
+                  size="sm"
+                  :label="tr('筛选 Peer')"
+                  data-testid="tailscale-peer-filter"
+                />
+              </div>
+
+              <div v-if="!filteredPeers.length" class="srow srow-info">
+                <span class="muted small">{{ tr('当前筛选条件下没有匹配的设备。') }}</span>
+              </div>
+
+              <div
+                v-for="peer in filteredPeers"
+                :key="peer.name"
+                class="srow tail-peer-row"
+                :class="{ offline: !peer.online }"
+                :data-peer="peer.name"
+                data-testid="tailscale-peer-row"
+              >
+                <div class="tail-peer-main">
+                  <div class="tail-peer-head">
+                    <span class="tail-dot" :class="{ online: peer.online }" aria-hidden="true" />
+                    <span class="tail-peer-name">{{ peer.name }}</span>
+                    <span
+                      class="tail-pill"
+                      :class="`tone-${peerPathMeta(peer.path).tone}`"
+                      data-testid="tailscale-peer-path"
+                    >
+                      {{ peerPathMeta(peer.path).label }}
+                    </span>
+                    <span v-if="peer.rtt_ms != null" class="muted small mono">{{ peer.rtt_ms }} ms</span>
+                    <span v-if="peer.is_active_exit" class="tail-pill tone-good">{{ tr('当前出口') }}</span>
+                    <span v-else-if="peer.is_exit_node" class="tail-pill tone-accent">{{ tr('可用出口') }}</span>
+                  </div>
+
+                  <div class="tail-chips tail-mt-4">
+                    <button
+                      v-for="ip in peer.ips"
+                      :key="ip"
+                      type="button"
+                      class="copy-chip mono"
+                      :title="tr('复制 IP')"
+                      data-testid="tailscale-copy-ip"
+                      @click="store.copyText(ip, tr('已复制设备 IP'))"
+                    >
+                      <span>{{ ip }}</span>
+                      <Icon name="copy" :size="11" />
+                    </button>
+                    <button
+                      v-if="peer.dns_name"
+                      type="button"
+                      class="copy-chip mono"
+                      :title="tr('复制 MagicDNS 域名')"
+                      data-testid="tailscale-copy-dns"
+                      @click="store.copyText(cleanDnsName(peer.dns_name), tr('已复制 MagicDNS 域名'))"
+                    >
+                      <span>{{ cleanDnsName(peer.dns_name) }}</span>
+                      <Icon name="copy" :size="11" />
+                    </button>
+                  </div>
+
+                  <div v-if="peer.advertised_routes.length" class="tail-chips tail-mt-4">
+                    <button
+                      v-for="cidr in peer.advertised_routes"
+                      :key="cidr"
+                      type="button"
+                      class="tail-subnet-chip mono"
+                      :class="{ active: routing.routes.includes(cidr) }"
+                      :disabled="busy || !routing.enabled"
+                      :title="routing.enabled ? tr('点击切换是否加入托管分流') : tr('开启托管分流后可一键勾选')"
+                      @click="routing.enabled && toggleSubnetRoute(cidr)"
+                    >
+                      <Icon :name="routing.routes.includes(cidr) ? 'check' : 'route'" :size="11" />
+                      <span>{{ cidr }}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="tail-peer-actions">
+                  <button
+                    type="button"
+                    class="btn ghost sm"
+                    :disabled="pingBusy"
+                    :data-peer-ping="peer.name"
+                    data-testid="tailscale-ping-peer"
+                    @click="runPing(peer.ips[0] || peer.name)"
+                  >
+                    <span v-if="pingBusy && pingTargetBusy === (peer.ips[0] || peer.name)" class="spinner xs" aria-hidden="true" />
+                    <span>{{ tr('测通') }}</span>
+                  </button>
+                  <button
+                    v-if="peer.is_exit_node && selectedEntry?.customNode"
+                    type="button"
+                    class="btn sm"
+                    :class="peer.is_active_exit ? 'ghost' : 'tonal'"
+                    :disabled="Boolean(exitNodeBusy) || busy"
+                    :data-peer-exit="peer.name"
+                    data-testid="tailscale-set-exit"
+                    @click="togglePeerExitNode(peer)"
+                  >
+                    {{ peer.is_active_exit ? tr('取消出口') : tr('设为出口') }}
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <div v-else class="srow srow-info">
+              <span class="muted small">
+                {{
+                  !snap.kernel_running
+                    ? tr('启动 Rust 内核并完成授权后，这里会列出 Tailnet 中的全部设备与传输路径。')
+                    : liveStatus?.phase === 'online'
+                      ? tr('当前 Tailnet 中暂无其他设备。')
+                      : liveStatus?.phase === 'authorized' || liveStatus?.phase === 'idle'
+                        ? tr('点击上方「连接 Tailnet」建立会话后，Peer 拓扑列表会自动显示在这里。')
+                        : liveStatus?.phase === 'connecting'
+                          ? tr('正在同步网络映射与 Peer 拓扑…')
+                          : tr('完成设备授权并上线后，Peer 拓扑列表会自动显示在这里。')
+                }}
+              </span>
+            </div>
+          </SettingsSection>
         </div>
-      </SettingsSection>
+      </div>
     </template>
 
     <!-- ═══════════════════ Official Client Coexistence Mode ═══════════════════ -->

@@ -14,8 +14,8 @@
 }
 .options-btn {
   position: relative;
-  width: 38px;
-  height: 38px;
+  width: var(--input-h);
+  height: var(--input-h);
   border: 1px solid var(--card-border);
   background: var(--card-bg);
   box-shadow: var(--card-highlight);
@@ -94,7 +94,7 @@
   height: 30px;
   padding: 0 10px;
   justify-content: center;
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-weight: 640;
 }
 .compact .group-fastest .icon {
@@ -104,7 +104,7 @@
   display: inline;
 }
 .hide-failed-chip {
-  height: 30px;
+  height: var(--chip-h);
   padding: 0 11px;
 }
 .compact .hide-failed-chip {
@@ -134,7 +134,7 @@
   padding: 0 5px;
   border-radius: 6px;
   background: var(--sunken);
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-weight: 600;
   color: var(--text-2);
   white-space: nowrap;
@@ -170,7 +170,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px 14px;
-  margin-bottom: 14px;
+  margin-bottom: var(--row-gap);
 }
 .profiles-nav-row:not(:has(.profiles-tabs)) {
   justify-content: flex-start;
@@ -188,7 +188,7 @@
 }
 .profiles-search {
   width: min(290px, 100%);
-  height: 36px;
+  height: var(--search-h);
 }
 .compact .profiles-nav-row {
   flex-direction: column;
@@ -219,7 +219,7 @@
   align-items: center;
   justify-content: center;
   gap: 7px;
-  height: 32px;
+  height: var(--control-h-sm);
   padding: 0 14px;
   border-radius: calc(var(--radius-control) - 2px);
   border: 1px solid transparent;
@@ -244,7 +244,7 @@
   box-shadow: var(--segment-active-shadow);
 }
 .profiles-tab-count {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 620;
   font-variant-numeric: tabular-nums;
   padding: 1px 6px;
@@ -260,12 +260,16 @@
 
 .profile-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(var(--profile-min), 1fr));
   align-items: stretch;
-  gap: 14px;
+  gap: var(--row-gap);
 }
 .profile-grid.single {
-  grid-template-columns: minmax(0, 560px);
+  grid-template-columns: minmax(0, 1fr);
+}
+/* The quota line stays readable instead of spanning the whole panel. */
+.profile-grid.single .usage {
+  max-width: 720px;
 }
 @media (max-width: 420px) {
   .profile-grid {
@@ -420,7 +424,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  min-height: 38px;
+  min-height: var(--input-h);
   padding: 4px 6px 4px var(--space-3);
   border-radius: var(--radius-control);
   border: 1px solid color-mix(in srgb, var(--good) 24%, var(--card-border));
@@ -497,7 +501,7 @@
   margin-top: 8px;
 }
 .custom-proto-mini {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 600;
   padding: 2px 7px;
   border-radius: var(--radius-pill);
@@ -563,7 +567,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
+  height: var(--chip-h);
   padding: 0 11px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--card-border);
@@ -616,7 +620,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   padding: 2px 8px;
@@ -643,7 +647,7 @@
   flex: none;
 }
 .custom-hero-actions .btn.sm {
-  height: 32px;
+  height: var(--control-h-sm);
   padding: 0 12px;
   font-size: var(--text-xs);
   gap: 5px;
@@ -659,7 +663,7 @@
   color: var(--text);
 }
 .custom-node-search {
-  height: 36px;
+  height: var(--search-h);
   border-radius: var(--radius-control);
 }
 .custom-node-empty-filter {
@@ -767,13 +771,13 @@
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-variant-numeric: tabular-nums;
 }
 .custom-node-note-tag {
   flex: 0 1 auto;
   max-width: 150px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 560;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
@@ -791,7 +795,7 @@
 }
 .custom-proto-chip {
   flex: none;
-  font-size: 10px;
+  font-size: max(var(--font-min), 10px);
   font-weight: 700;
   letter-spacing: 0.02em;
   padding: 2px 6px;
@@ -845,7 +849,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 600;
   padding: 2px 7px;
   border-radius: var(--radius-pill);
@@ -901,9 +905,9 @@
   border: 1px solid var(--card-border);
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-weight: 600;
-  min-height: 28px;
+  min-height: var(--segment-h-sm);
   padding: 0 10px;
   border-radius: var(--radius-pill);
   transition: border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);

@@ -16,6 +16,7 @@ import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
+import { densityRows } from '../lib/ui/density'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
 import type { RuleMatchResult, RuleRow } from '../lib/types'
 
@@ -52,7 +53,7 @@ function onVisualRulesSaved() {
 
 type SortKey = 'order' | 'hits'
 
-const ROW_HEIGHT = computed(() => (props.compact ? 92 : 50))
+const ROW_HEIGHT = computed(() => (props.compact ? 92 : densityRows.value.rule))
 
 const ruleCols = useColumnResize('rules', [
   { id: 'kind', defaultWidth: 148, minWidth: 80, maxWidth: 260 },
@@ -189,6 +190,7 @@ const virtual = useDynamicVirtualList(
   {
     estimateHeight: () => ROW_HEIGHT.value,
     overscan: 8,
+    scroller,
     keyOf: (i) => {
       const entry = filtered.value[i]
       return entry ? (entry.rule.key ?? `i${entry.index}`) : i
@@ -1799,7 +1801,7 @@ function onMore(item: MenuItem) {
   height: 18px;
   padding: 0 5px;
   border-radius: var(--radius-pill);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-variant-numeric: tabular-nums;
   background: var(--accent-soft);
   color: var(--accent-ink);

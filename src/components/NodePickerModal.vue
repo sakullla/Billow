@@ -1447,7 +1447,7 @@ function onSearchKeydown(event: KeyboardEvent) {
 }
 
 .node-picker-chip-count {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-variant-numeric: tabular-nums;
   opacity: 0.72;
 }
@@ -1535,7 +1535,7 @@ function onSearchKeydown(event: KeyboardEvent) {
   padding: 0 9px;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-weight: 640;
   font-variant-numeric: tabular-nums;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);

@@ -2008,10 +2008,12 @@ watch(
     @drop.prevent="onPageDrop"
     @paste="onPagePaste"
   >
-    <div v-if="pageDragging" class="drop-banner" aria-hidden="true">
-      <Icon name="download" :size="16" />
-      <span>{{ tr('释放即可导入 YAML 配置文件') }}</span>
-    </div>
+    <Teleport to="body">
+      <div v-if="pageDragging" class="drop-banner" aria-hidden="true">
+        <Icon name="download" :size="16" />
+        <span>{{ tr('释放即可导入 YAML 配置文件') }}</span>
+      </div>
+    </Teleport>
     <header class="page-head">
       <div class="min0">
         <h1>{{ tr('配置') }}</h1>
@@ -3670,7 +3672,7 @@ watch(
 .pf-input {
   width: 100%;
   min-width: 0;
-  height: 30px;
+  height: var(--chip-h);
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -3815,13 +3817,13 @@ textarea.pf-input {
 
 /* ── Subscription cards (Unified Modern Flagship elevated cards) ── */
 .profile-grid {
-  gap: 14px;
+  gap: var(--row-gap);
 }
 
 .card.profile {
   position: relative;
-  gap: 13px;
-  padding: 16px 17px;
+  gap: calc(13px - var(--tighten));
+  padding: calc(16px - 2 * var(--tighten)) 17px;
   border: 1px solid var(--card-border);
   border-radius: var(--radius-card, 16px);
   background: var(--card-bg);
@@ -3881,8 +3883,8 @@ textarea.pf-input {
 .profile-head .icon-btn {
   position: relative;
   flex: none;
-  width: 34px;
-  height: 34px;
+  width: var(--icon-btn);
+  height: var(--icon-btn);
   border-radius: var(--radius-control);
   color: var(--text-2);
 }
@@ -4429,7 +4431,7 @@ textarea.pf-input {
 }
 
 .pipeline-stage-delta {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   opacity: 0.85;
 }
 

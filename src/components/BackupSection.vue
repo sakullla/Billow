@@ -1280,651 +1280,656 @@ function backupTitle(item: RemoteBackup): string {
 </script>
 
 <template>
-  <SettingsSection :title="t('backup.local.title')" data-testid="backup-settings">
-    <SettingsRow :title="t('backup.export')" :description="t('backup.local.detail')" setting="backup-file">
-      <button
-        type="button"
-        class="btn sm backup-row-btn"
-        data-testid="backup-export"
-        :disabled="exporting"
-        @click="onExport"
-      >
-        <span v-if="exporting" class="spinner xs" aria-hidden="true" />
-        <Icon v-else name="download" :size="15" />{{ exporting ? t('backup.exporting') : t('backup.exportShort') }}
-      </button>
-    </SettingsRow>
-    <SettingsRow :title="t('backup.importTitle')" :description="t('backup.importDetail')">
-      <button
-        type="button"
-        class="btn sm backup-row-btn"
-        data-testid="backup-import"
-        :disabled="restoring"
-        @click="pickFile"
-      >
-        <Icon name="upload" :size="15" />{{ t('backup.importShort') }}
-      </button>
-    </SettingsRow>
-    <SettingsRow
-      :title="t('backup.encrypt.toggle')"
-      :description="t('backup.encrypt.hint')"
-      data-testid="backup-encrypt-row"
-    >
-      <Toggle
-        :model-value="encryptEnabled"
-        :label="t('backup.encrypt.toggle')"
-        data-testid="backup-encrypt-toggle"
-        @update:model-value="onToggleEncrypt"
-      />
-    </SettingsRow>
-    <div v-if="encryptEnabled" class="srow srow-form backup-grid backup-encrypt-form" data-testid="backup-encrypt-fields">
-      <label class="field">
-        <span>{{ t('backup.encrypt.passphrase') }}</span>
-        <div class="input-with-action">
-          <input
-            ref="passphraseInputEl"
-            v-model="encryptPassphrase"
-            class="input"
-            :type="showEncryptPassphrase ? 'text' : 'password'"
-            autocomplete="new-password"
-            :placeholder="t('backup.encrypt.passphrasePlaceholder')"
-            data-testid="backup-passphrase"
-            @input="clearEncryptErrors"
+  <div class="settings-cols">
+    <div class="settings-col">
+      <SettingsSection :title="t('backup.local.title')" data-testid="backup-settings">
+        <SettingsRow :title="t('backup.export')" :description="t('backup.local.detail')" setting="backup-file">
+          <button
+            type="button"
+            class="btn sm backup-row-btn"
+            data-testid="backup-export"
+            :disabled="exporting"
+            @click="onExport"
+          >
+            <span v-if="exporting" class="spinner xs" aria-hidden="true" />
+            <Icon v-else name="download" :size="15" />{{ exporting ? t('backup.exporting') : t('backup.exportShort') }}
+          </button>
+        </SettingsRow>
+        <SettingsRow :title="t('backup.importTitle')" :description="t('backup.importDetail')">
+          <button
+            type="button"
+            class="btn sm backup-row-btn"
+            data-testid="backup-import"
+            :disabled="restoring"
+            @click="pickFile"
+          >
+            <Icon name="upload" :size="15" />{{ t('backup.importShort') }}
+          </button>
+        </SettingsRow>
+        <SettingsRow
+          :title="t('backup.encrypt.toggle')"
+          :description="t('backup.encrypt.hint')"
+          data-testid="backup-encrypt-row"
+        >
+          <Toggle
+            :model-value="encryptEnabled"
+            :label="t('backup.encrypt.toggle')"
+            data-testid="backup-encrypt-toggle"
+            @update:model-value="onToggleEncrypt"
           />
-          <button
-            type="button"
-            class="icon-btn xs"
-            :title="showEncryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-            :aria-label="showEncryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-            :aria-pressed="showEncryptPassphrase"
-            data-testid="backup-toggle-passphrase"
-            @click="showEncryptPassphrase = !showEncryptPassphrase"
-          >
-            <Icon :name="showEncryptPassphrase ? 'eye-off' : 'eye'" :size="15" />
-          </button>
-        </div>
-      </label>
-      <label class="field">
-        <span>{{ t('backup.encrypt.confirm') }}</span>
-        <input
-          v-model="encryptConfirm"
-          class="input"
-          :type="showEncryptPassphrase ? 'text' : 'password'"
-          autocomplete="new-password"
-          :placeholder="t('backup.encrypt.confirmPlaceholder')"
-          data-testid="backup-passphrase-confirm"
-          @input="clearEncryptErrors"
-        />
-      </label>
-      <p
-        v-if="encryptError || encryptValidationError"
-        class="field-error small backup-note backup-toolbar"
-        role="alert"
-        data-testid="backup-encrypt-error"
-      >
-        <Icon name="alert" :size="14" /><span>{{ encryptError || encryptValidationError }}</span>
-      </p>
-    </div>
-    <div v-if="exported || localError" class="srow srow-info backup-feedback-row">
-      <div v-if="exported" class="backup-banner ok small" data-testid="backup-exported">
-        <Icon name="check" :size="14" />
-        <span class="ellipsis" :title="exported">{{ t('backup.exported', { path: exported }) }}</span>
-        <button
-          type="button"
-          class="icon-btn xs"
-          :title="copiedPath ? t('backup.pathCopied') : t('backup.copyPath')"
-          :aria-label="t('backup.copyPath')"
-          data-testid="backup-copy-path"
-          @click="copyExportedPath"
-        >
-          <Icon :name="copiedPath ? 'check' : 'copy'" :size="13" />
-        </button>
-      </div>
-      <p v-if="localError" class="field-error small backup-note" role="alert" data-testid="backup-error">
-        <Icon name="alert" :size="14" /><span>{{ localError }}</span>
-      </p>
-    </div>
-    <template #footnote>
-      <span class="backup-note" data-testid="backup-warning">
-        <Icon name="shield" :size="13" /><span>{{ t('backup.warning') }}</span>
-      </span>
-    </template>
-  </SettingsSection>
-  <input
-    ref="fileInput"
-    class="sr-only"
-    type="file"
-    accept="application/json,.json"
-    tabindex="-1"
-    aria-hidden="true"
-    data-testid="backup-file"
-    @change="onFile"
-  />
-
-  <SettingsSection title="WebDAV" :description="t('backup.webdav.detail')" data-testid="backup-webdav">
-    <template #action>
-      <span
-        class="tag backup-status"
-        :class="available ? 'ok' : ''"
-        aria-live="polite"
-        data-testid="webdav-status"
-      >{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
-    </template>
-
-    <!-- Verified & collapsed: compact account summary + primary upload action above the fold. -->
-    <div v-if="available && !editingAccount" class="srow backup-account-bar" data-setting="webdav" data-testid="webdav-summary">
-      <span class="backup-row-icon accent" aria-hidden="true"><Icon name="globe" :size="15" /></span>
-      <div class="srow-main">
-        <span class="srow-title ellipsis" :title="savedAccount.url">{{ endpointLabel }}</span>
-        <span v-if="savedAccount.username" class="srow-desc ellipsis">{{ savedAccount.username }}</span>
-      </div>
-      <div class="backup-summary-actions">
-        <button
-          type="button"
-          class="btn sm"
-          data-testid="webdav-details"
-          @click="openAccountDetails"
-        >
-          <Icon name="info" :size="14" />{{ t('backup.webdav.details') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          data-testid="webdav-edit"
-          @click="startEditAccount"
-        >
-          <Icon name="edit" :size="14" />{{ t('backup.webdav.edit') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm primary"
-          data-testid="webdav-upload"
-          :disabled="uploading"
-          @click="onUpload"
-        >
-          <span v-if="uploading" class="spinner xs" aria-hidden="true" />
-          <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload') }}
-        </button>
-      </div>
-    </div>
-
-    <!-- Account form: open by default until verified, or when user chooses to edit (draft until tested). -->
-    <form v-else class="srow srow-form backup-grid" data-setting="webdav" @submit.prevent="onTest">
-      <label class="field backup-url">
-        <span>{{ t('backup.webdav.url') }}</span>
-        <input
-          v-model.trim="form.url"
-          class="input"
-          type="url"
-          inputmode="url"
-          spellcheck="false"
-          autocomplete="off"
-          autocapitalize="off"
-          :placeholder="t('backup.webdav.urlPlaceholder')"
-          data-testid="webdav-url"
-          @input="testError = null"
-        />
-      </label>
-      <label class="field">
-        <span>{{ t('backup.webdav.username') }}</span>
-        <input
-          v-model.trim="form.username"
-          class="input"
-          type="text"
-          spellcheck="false"
-          autocomplete="username"
-          autocapitalize="off"
-          data-testid="webdav-username"
-          @input="testError = null"
-        />
-      </label>
-      <label class="field">
-        <span>{{ t('backup.webdav.password') }}</span>
-        <div class="input-with-action">
-          <input
-            v-model="form.password"
-            class="input"
-            :type="showPassword ? 'text' : 'password'"
-            autocomplete="current-password"
-            data-testid="webdav-password"
-            @input="testError = null"
-          />
-          <button
-            type="button"
-            class="icon-btn xs"
-            :title="showPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-            :aria-label="showPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-            :aria-pressed="showPassword"
-            data-testid="webdav-toggle-password"
-            @click="showPassword = !showPassword"
-          >
-            <Icon :name="showPassword ? 'eye-off' : 'eye'" :size="15" />
-          </button>
-        </div>
-      </label>
-      <div class="backup-toolbar">
-        <div class="grow min0" aria-live="polite">
-          <p v-if="testError" class="field-error small" role="alert" data-testid="webdav-error">
-            <Icon name="alert" :size="14" /><span>{{ testError }}</span>
-          </p>
-          <p v-else-if="uploaded" class="backup-note ok small" data-testid="webdav-uploaded">
-            <Icon name="check" :size="14" /><span class="ellipsis">{{ t('backup.webdav.uploaded', { name: uploaded }) }}</span>
-          </p>
-          <p v-else-if="available && draftDirty" class="muted small">{{ tr('账号已修改，点击「测试连接」验证并保存，或取消修改') }}</p>
-          <p v-else-if="!available" class="muted small">{{ t('backup.webdav.needTest') }}</p>
-        </div>
-        <div class="backup-actions">
-          <button
-            v-if="hasAccount"
-            type="button"
-            class="btn ghost sm danger-text"
-            data-testid="webdav-clear"
-            @click="askClearAccount"
-          >
-            <Icon name="trash" :size="14" />{{ t('backup.webdav.clear') }}
-          </button>
-          <button
-            v-if="available"
-            type="button"
-            class="btn ghost sm"
-            data-testid="webdav-collapse"
-            @click="cancelEditAccount"
-          >
-            {{ draftDirty ? tr('取消修改') : t('backup.webdav.done') }}
-          </button>
-          <button
-            type="button"
-            class="btn sm"
-            data-testid="webdav-test"
-            :disabled="testing || !canTest"
-            @click="onTest"
-          >
-            <span v-if="testing" class="spinner xs" aria-hidden="true" />
-            {{ testing ? t('backup.webdav.testing') : t('backup.webdav.test') }}
-          </button>
-          <button
-            type="button"
-            class="btn sm"
-            :class="{ primary: available && !draftDirty }"
-            data-testid="webdav-upload"
-            :disabled="!available || draftDirty || uploading"
-            @click="onUpload"
-          >
-            <span v-if="uploading" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload') }}
-          </button>
-        </div>
-      </div>
-    </form>
-
-    <!-- Inline status banner when summary bar is collapsed and user uploads or hits an error. -->
-    <div v-if="available && !editingAccount && (testError || uploaded)" class="srow srow-info backup-feedback-row" aria-live="polite">
-      <p v-if="testError" class="field-error small backup-note" role="alert" data-testid="webdav-error">
-        <Icon name="alert" :size="14" /><span>{{ testError }}</span>
-      </p>
-      <div v-else-if="uploaded" class="backup-banner ok small" data-testid="webdav-uploaded">
-        <Icon name="check" :size="14" />
-        <span class="ellipsis" :title="uploaded">{{ t('backup.webdav.uploaded', { name: uploaded }) }}</span>
-      </div>
-    </div>
-
-    <div v-if="available && !encryptEnabled" class="srow srow-info backup-feedback-row">
-      <p class="backup-note warn small" data-testid="webdav-plain-warning">
-        <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }}</span>
-      </p>
-    </div>
-    <div v-else-if="available && encryptEnabled" class="srow srow-info backup-feedback-row" data-testid="webdav-encrypt-status">
-      <div v-if="webdavEncryptError || encryptValidationError" class="backup-encrypt-inline">
-        <p class="field-error small backup-note grow" role="alert" data-testid="webdav-encrypt-error">
-          <Icon name="alert" :size="14" /><span>{{ webdavEncryptError || encryptValidationError }}</span>
-        </p>
-        <button type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
-          {{ tr('填写口令') }}
-        </button>
-      </div>
-      <div v-else class="backup-encrypt-inline">
-        <p class="backup-note small muted grow">
-          <Icon name="lock" :size="14" />
-          <span>{{ encryptPassphraseReady ? tr('已开启备份加密，上传时将使用上方口令加密') : tr('已开启备份加密，请先在上方填写并确认口令') }}</span>
-        </p>
-        <button v-if="!encryptPassphraseReady" type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
-          {{ tr('填写口令') }}
-        </button>
-      </div>
-    </div>
-
-    <!-- Cloud backups only appear once the account works; restoring always asks first. -->
-    <template v-if="available || listed">
-      <div class="srow backup-cloud-head">
-        <div class="srow-main">
-          <span class="srow-title">
-            {{ t('backup.webdav.list') }}
-            <span v-if="listed && remote.length" class="backup-count">{{ remote.length }}</span>
-          </span>
-        </div>
-        <button
-          v-if="listed && remote.length"
-          type="button"
-          class="icon-btn sm danger-text"
-          data-testid="webdav-delete-all"
-          :disabled="!available || listing"
-          :title="t('backup.webdav.deleteAll')"
-          :aria-label="t('backup.webdav.deleteAll')"
-          @click="askDeleteAll"
-        >
-          <Icon name="trash" :size="14" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm"
-          data-testid="webdav-refresh"
-          :disabled="!available || listing"
-          :title="t('backup.webdav.refresh')"
-          :aria-label="t('backup.webdav.refresh')"
-          @click="refreshList"
-        >
-          <Icon name="refresh" :size="14" :class="{ spin: listing }" />
-        </button>
-      </div>
-      <p v-if="listError" class="srow field-error small" role="alert" data-testid="webdav-list-error">
-        <Icon name="alert" :size="14" /><span>{{ listError }}</span>
-      </p>
-      <div v-if="listing && !remote.length" class="srow muted small backup-loading" data-testid="webdav-loading">
-        <span class="spinner xs" aria-hidden="true" />
-        <span>{{ t('backup.webdav.loading') }}</span>
-      </div>
-      <ul v-else-if="listed" class="backup-list" data-testid="webdav-list">
-        <li v-if="!remote.length" class="srow backup-empty">
-          <div class="srow-main">
-            <span class="muted small">{{ t('backup.webdav.empty') }}</span>
-            <span class="backup-empty-hint">{{ t('backup.webdav.emptyHint') }}</span>
-          </div>
-        </li>
-        <li v-for="(item, index) in remote" :key="item.name" class="srow backup-row" data-testid="webdav-item">
-          <div class="backup-row-head">
-            <span class="backup-row-icon" :class="{ latest: index === 0 }" aria-hidden="true">
-              <Icon :name="isRemoteEncrypted(item) ? 'lock' : 'file'" :size="15" />
-            </span>
-            <div class="srow-main">
-              <span class="srow-title backup-item-title" :title="item.name">
-                <span class="ellipsis">{{ backupTitle(item) }}</span>
-                <span v-if="index === 0" class="srow-badge">{{ t('backup.webdav.latest') }}</span>
-                <span v-if="isRemoteEncrypted(item)" class="srow-badge accent" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
-              </span>
-              <span class="srow-desc backup-item-meta" :title="item.name">
-                <template v-if="item.modified">
-                  <span>{{ formatModified(item.modified) }}</span>
-                  <span v-if="!compact && formatExactTime(item.modified)" class="backup-item-exact"> · {{ formatExactTime(item.modified) }}</span>
-                </template>
-                <template v-if="item.size != null">
-                  <template v-if="item.modified"> · </template>{{ formatSize(item.size) }}
-                </template>
-              </span>
-            </div>
-          </div>
-          <div class="backup-row-actions">
-            <div class="backup-row-tools">
+        </SettingsRow>
+        <div v-if="encryptEnabled" class="srow srow-form backup-grid backup-encrypt-form" data-testid="backup-encrypt-fields">
+          <label class="field">
+            <span>{{ t('backup.encrypt.passphrase') }}</span>
+            <div class="input-with-action">
+              <input
+                ref="passphraseInputEl"
+                v-model="encryptPassphrase"
+                class="input"
+                :type="showEncryptPassphrase ? 'text' : 'password'"
+                autocomplete="new-password"
+                :placeholder="t('backup.encrypt.passphrasePlaceholder')"
+                data-testid="backup-passphrase"
+                @input="clearEncryptErrors"
+              />
               <button
                 type="button"
-                class="icon-btn sm"
-                data-testid="webdav-item-details"
-                :title="t('backup.webdav.backupDetails')"
-                :aria-label="t('backup.webdav.backupDetails')"
-                @click="openBackupDetails(item)"
+                class="icon-btn xs"
+                :title="showEncryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                :aria-label="showEncryptPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                :aria-pressed="showEncryptPassphrase"
+                data-testid="backup-toggle-passphrase"
+                @click="showEncryptPassphrase = !showEncryptPassphrase"
               >
-                <Icon name="info" :size="14" />
-              </button>
-              <button
-                type="button"
-                class="icon-btn sm danger-text"
-                data-testid="webdav-item-delete"
-                :title="t('backup.webdav.deleteBackup')"
-                :aria-label="t('backup.webdav.deleteBackup')"
-                @click="askDeleteBackup(item)"
-              >
-                <Icon name="trash" :size="14" />
+                <Icon :name="showEncryptPassphrase ? 'eye-off' : 'eye'" :size="15" />
               </button>
             </div>
+          </label>
+          <label class="field">
+            <span>{{ t('backup.encrypt.confirm') }}</span>
+            <input
+              v-model="encryptConfirm"
+              class="input"
+              :type="showEncryptPassphrase ? 'text' : 'password'"
+              autocomplete="new-password"
+              :placeholder="t('backup.encrypt.confirmPlaceholder')"
+              data-testid="backup-passphrase-confirm"
+              @input="clearEncryptErrors"
+            />
+          </label>
+          <p
+            v-if="encryptError || encryptValidationError"
+            class="field-error small backup-note backup-toolbar"
+            role="alert"
+            data-testid="backup-encrypt-error"
+          >
+            <Icon name="alert" :size="14" /><span>{{ encryptError || encryptValidationError }}</span>
+          </p>
+        </div>
+        <div v-if="exported || localError" class="srow srow-info backup-feedback-row">
+          <div v-if="exported" class="backup-banner ok small" data-testid="backup-exported">
+            <Icon name="check" :size="14" />
+            <span class="ellipsis" :title="exported">{{ t('backup.exported', { path: exported }) }}</span>
             <button
               type="button"
-              class="btn sm backup-row-btn"
-              data-testid="webdav-restore"
-              :disabled="probingRestoreName === item.name || restoring"
-              @click="askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size, encrypted: isRemoteEncrypted(item) })"
+              class="icon-btn xs"
+              :title="copiedPath ? t('backup.pathCopied') : t('backup.copyPath')"
+              :aria-label="t('backup.copyPath')"
+              data-testid="backup-copy-path"
+              @click="copyExportedPath"
             >
-              <span v-if="probingRestoreName === item.name" class="spinner xs" aria-hidden="true" />
-              {{ t('backup.webdav.restore') }}
+              <Icon :name="copiedPath ? 'check' : 'copy'" :size="13" />
             </button>
           </div>
-        </li>
-      </ul>
-    </template>
-  </SettingsSection>
-
-  <SettingsSection
-    :title="tr('WebDAV 自动云同步')"
-    :description="tr('定时双向同步配置、覆写库、规则与收藏，双端冲突自动暂停保护')"
-    data-testid="webdav-auto-sync-section"
-  >
-    <template #action>
-      <span
-        class="tag backup-status"
-        :class="syncPhaseClass"
-        aria-live="polite"
-        data-testid="webdav-sync-phase"
-      >{{ syncPhaseLabel }}</span>
-    </template>
-
-    <SettingsRow
-      :title="tr('启用 WebDAV 自动同步')"
-      :description="syncMasterDescription"
-      setting="webdav-auto-sync"
-      data-testid="webdav-auto-sync-row"
-    >
-      <Toggle
-        :model-value="sync.enabled"
-        :disabled="(!available && !sync.enabled) || syncBusy"
-        :busy="syncBusy"
-        :label="tr('启用 WebDAV 自动同步')"
-        data-testid="webdav-sync-toggle"
-        @update:model-value="onToggleAutoSync"
-      />
-    </SettingsRow>
-
-    <div
-      v-if="sync.phase === 'conflict' && sync.conflict"
-      class="srow srow-info backup-feedback-row"
-      data-testid="webdav-sync-conflict-banner"
-    >
-      <div class="backup-encrypt-inline">
-        <p class="backup-note warn small grow" role="alert">
-          <Icon name="alert" :size="14" />
-          <span>{{ tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: sync.conflict.remote_device || tr('其他设备'), 1: sync.conflict.remote_rev }) }}</span>
-        </p>
-        <button
-          type="button"
-          class="btn primary sm"
-          data-testid="webdav-sync-open-conflict"
-          @click="openConflictModal"
-        >
-          {{ tr('解决冲突') }}
-        </button>
-      </div>
-    </div>
-
-    <div v-else-if="sync.last_error" class="srow srow-info backup-feedback-row">
-      <p class="field-error small backup-note" role="alert" data-testid="webdav-sync-error">
-        <Icon name="alert" :size="14" /><span>{{ sync.last_error }}</span>
-      </p>
-    </div>
-
-    <template v-if="sync.enabled">
-      <SettingsRow
-        :title="tr('立即双向同步')"
-        :description="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('立即比对本机与云端状态并执行同步')"
-        data-testid="webdav-sync-actions-row"
-      >
-        <div class="backup-summary-actions">
-          <button
-            v-if="sync.phase === 'conflict' && sync.conflict"
-            type="button"
-            class="btn sm"
-            data-testid="webdav-sync-resolve-btn"
-            @click="openConflictModal"
-          >
-            {{ tr('处理冲突') }}
-          </button>
-          <button
-            type="button"
-            class="btn sm primary"
-            :disabled="!available || syncBusy"
-            data-testid="webdav-sync-now"
-            @click="onTriggerSyncNow"
-          >
-            <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="refresh" :size="14" />{{ syncBusy ? tr('同步中…') : tr('立即同步') }}
-          </button>
+          <p v-if="localError" class="field-error small backup-note" role="alert" data-testid="backup-error">
+            <Icon name="alert" :size="14" /><span>{{ localError }}</span>
+          </p>
         </div>
-      </SettingsRow>
-
-      <details
-        class="sync-options-fold"
-        :class="{ customized: sync.encrypted || !sync.secret_store_available }"
-        data-testid="webdav-sync-options"
-        :open="syncOptionsOpen"
-        @toggle="onSyncOptionsToggle"
-      >
-        <summary
-          class="srow srow-nav sgroup-fold-summary"
-          data-testid="webdav-sync-options-summary"
-          @click="onSyncOptionsSummaryClick"
-        >
-          <span class="sgroup-fold-icon" aria-hidden="true">
-            <Icon name="sliders" :size="15" />
+        <template #footnote>
+          <span class="backup-note" data-testid="backup-warning">
+            <Icon name="shield" :size="13" /><span>{{ t('backup.warning') }}</span>
           </span>
+        </template>
+      </SettingsSection>
+      <input
+        ref="fileInput"
+        class="sr-only"
+        type="file"
+        accept="application/json,.json"
+        tabindex="-1"
+        aria-hidden="true"
+        data-testid="backup-file"
+        @change="onFile"
+      />
+    </div>
+    <div class="settings-col">
+      <SettingsSection title="WebDAV" :description="t('backup.webdav.detail')" data-testid="backup-webdav">
+        <template #action>
+          <span
+            class="tag backup-status"
+            :class="available ? 'ok' : ''"
+            aria-live="polite"
+            data-testid="webdav-status"
+          >{{ available ? t('backup.webdav.available') : t('backup.webdav.unavailable') }}</span>
+        </template>
+
+        <!-- Verified & collapsed: compact account summary + primary upload action above the fold. -->
+        <div v-if="available && !editingAccount" class="srow backup-account-bar" data-setting="webdav" data-testid="webdav-summary">
+          <span class="backup-row-icon accent" aria-hidden="true"><Icon name="globe" :size="15" /></span>
           <div class="srow-main">
-            <span class="srow-title">{{ tr('同步选项') }}</span>
-            <span class="srow-desc">{{ syncOptionsSummary }}</span>
+            <span class="srow-title ellipsis" :title="savedAccount.url">{{ endpointLabel }}</span>
+            <span v-if="savedAccount.username" class="srow-desc ellipsis">{{ savedAccount.username }}</span>
           </div>
-          <span class="sgroup-fold-indicator" aria-hidden="true">
-            <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />
-          </span>
-        </summary>
-
-        <SettingsRow
-          :title="tr('检查周期')"
-          :description="tr('后台定期检查云端更新的时间间隔')"
-          data-testid="webdav-sync-interval-row"
-        >
-          <SelectField
-            :model-value="String(sync.interval_mins || 15)"
-            :options="SYNC_INTERVALS"
-            :sheet="compact"
-            size="sm"
-            :disabled="syncBusy"
-            :label="tr('检查周期')"
-            data-testid="webdav-sync-interval"
-            @update:model-value="onChangeSyncInterval"
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          :title="tr('云端保留份数')"
-          :description="tr('自动同步副本保留上限（3–30 份），超限自动清理最旧副本，不影响手动备份')"
-          data-testid="webdav-sync-max-row"
-        >
-          <input
-            v-model="syncMaxRemoteDraft"
-            class="input sm mono srow-input short"
-            type="number"
-            min="3"
-            max="30"
-            inputmode="numeric"
-            :disabled="syncBusy"
-            :aria-label="tr('云端保留份数')"
-            data-testid="webdav-sync-max-remote"
-            @change="commitSyncMaxRemote"
-            @blur="commitSyncMaxRemote"
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          :title="tr('加密自动同步')"
-          :description="secretStoreDescription"
-          :badge="secretStoreBadge"
-          :stacked="compact"
-          data-testid="webdav-sync-encrypt-row"
-        >
-          <template #below>
-            <p
-              v-if="!sync.secret_store_available"
-              class="backup-note warn small sync-sub-note"
-              data-testid="webdav-sync-no-keystore"
+          <div class="backup-summary-actions">
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="webdav-details"
+              @click="openAccountDetails"
             >
-              <Icon name="alert" :size="13" />
-              <span>{{ tr('当前系统无可用安全凭据库，Billow 拒绝明文保存同步口令；请使用手动加密备份。') }}</span>
+              <Icon name="info" :size="14" />{{ t('backup.webdav.details') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="webdav-edit"
+              @click="startEditAccount"
+            >
+              <Icon name="edit" :size="14" />{{ t('backup.webdav.edit') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm primary"
+              data-testid="webdav-upload"
+              :disabled="uploading"
+              @click="onUpload"
+            >
+              <span v-if="uploading" class="spinner xs" aria-hidden="true" />
+              <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload') }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Account form: open by default until verified, or when user chooses to edit (draft until tested). -->
+        <form v-else class="srow srow-form backup-grid" data-setting="webdav" @submit.prevent="onTest">
+          <label class="field backup-url">
+            <span>{{ t('backup.webdav.url') }}</span>
+            <input
+              v-model.trim="form.url"
+              class="input"
+              type="url"
+              inputmode="url"
+              spellcheck="false"
+              autocomplete="off"
+              autocapitalize="off"
+              :placeholder="t('backup.webdav.urlPlaceholder')"
+              data-testid="webdav-url"
+              @input="testError = null"
+            />
+          </label>
+          <label class="field">
+            <span>{{ t('backup.webdav.username') }}</span>
+            <input
+              v-model.trim="form.username"
+              class="input"
+              type="text"
+              spellcheck="false"
+              autocomplete="username"
+              autocapitalize="off"
+              data-testid="webdav-username"
+              @input="testError = null"
+            />
+          </label>
+          <label class="field">
+            <span>{{ t('backup.webdav.password') }}</span>
+            <div class="input-with-action">
+              <input
+                v-model="form.password"
+                class="input"
+                :type="showPassword ? 'text' : 'password'"
+                autocomplete="current-password"
+                data-testid="webdav-password"
+                @input="testError = null"
+              />
+              <button
+                type="button"
+                class="icon-btn xs"
+                :title="showPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                :aria-label="showPassword ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                :aria-pressed="showPassword"
+                data-testid="webdav-toggle-password"
+                @click="showPassword = !showPassword"
+              >
+                <Icon :name="showPassword ? 'eye-off' : 'eye'" :size="15" />
+              </button>
+            </div>
+          </label>
+          <div class="backup-toolbar">
+            <div class="grow min0" aria-live="polite">
+              <p v-if="testError" class="field-error small" role="alert" data-testid="webdav-error">
+                <Icon name="alert" :size="14" /><span>{{ testError }}</span>
+              </p>
+              <p v-else-if="uploaded" class="backup-note ok small" data-testid="webdav-uploaded">
+                <Icon name="check" :size="14" /><span class="ellipsis">{{ t('backup.webdav.uploaded', { name: uploaded }) }}</span>
+              </p>
+              <p v-else-if="available && draftDirty" class="muted small">{{ tr('账号已修改，点击「测试连接」验证并保存，或取消修改') }}</p>
+              <p v-else-if="!available" class="muted small">{{ t('backup.webdav.needTest') }}</p>
+            </div>
+            <div class="backup-actions">
+              <button
+                v-if="hasAccount"
+                type="button"
+                class="btn ghost sm danger-text"
+                data-testid="webdav-clear"
+                @click="askClearAccount"
+              >
+                <Icon name="trash" :size="14" />{{ t('backup.webdav.clear') }}
+              </button>
+              <button
+                v-if="available"
+                type="button"
+                class="btn ghost sm"
+                data-testid="webdav-collapse"
+                @click="cancelEditAccount"
+              >
+                {{ draftDirty ? tr('取消修改') : t('backup.webdav.done') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                data-testid="webdav-test"
+                :disabled="testing || !canTest"
+                @click="onTest"
+              >
+                <span v-if="testing" class="spinner xs" aria-hidden="true" />
+                {{ testing ? t('backup.webdav.testing') : t('backup.webdav.test') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm"
+                :class="{ primary: available && !draftDirty }"
+                data-testid="webdav-upload"
+                :disabled="!available || draftDirty || uploading"
+                @click="onUpload"
+              >
+                <span v-if="uploading" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="upload" :size="15" />{{ uploading ? t('backup.webdav.uploading') : t('backup.webdav.upload') }}
+              </button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Inline status banner when summary bar is collapsed and user uploads or hits an error. -->
+        <div v-if="available && !editingAccount && (testError || uploaded)" class="srow srow-info backup-feedback-row" aria-live="polite">
+          <p v-if="testError" class="field-error small backup-note" role="alert" data-testid="webdav-error">
+            <Icon name="alert" :size="14" /><span>{{ testError }}</span>
+          </p>
+          <div v-else-if="uploaded" class="backup-banner ok small" data-testid="webdav-uploaded">
+            <Icon name="check" :size="14" />
+            <span class="ellipsis" :title="uploaded">{{ t('backup.webdav.uploaded', { name: uploaded }) }}</span>
+          </div>
+        </div>
+
+        <div v-if="available && !encryptEnabled" class="srow srow-info backup-feedback-row">
+          <p class="backup-note warn small" data-testid="webdav-plain-warning">
+            <Icon name="alert" :size="14" /><span>{{ t('backup.encrypt.plainWarning') }}</span>
+          </p>
+        </div>
+        <div v-else-if="available && encryptEnabled" class="srow srow-info backup-feedback-row" data-testid="webdav-encrypt-status">
+          <div v-if="webdavEncryptError || encryptValidationError" class="backup-encrypt-inline">
+            <p class="field-error small backup-note grow" role="alert" data-testid="webdav-encrypt-error">
+              <Icon name="alert" :size="14" /><span>{{ webdavEncryptError || encryptValidationError }}</span>
             </p>
-            <div
-              v-else-if="sync.encrypted"
-              class="sync-passphrase-box"
-              data-testid="webdav-sync-passphrase-box"
+            <button type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
+              {{ tr('填写口令') }}
+            </button>
+          </div>
+          <div v-else class="backup-encrypt-inline">
+            <p class="backup-note small muted grow">
+              <Icon name="lock" :size="14" />
+              <span>{{ encryptPassphraseReady ? tr('已开启备份加密，上传时将使用上方口令加密') : tr('已开启备份加密，请先在上方填写并确认口令') }}</span>
+            </p>
+            <button v-if="!encryptPassphraseReady" type="button" class="btn ghost sm" data-testid="webdav-focus-passphrase" @click="focusPassphraseInput">
+              {{ tr('填写口令') }}
+            </button>
+          </div>
+        </div>
+
+        <!-- Cloud backups only appear once the account works; restoring always asks first. -->
+        <template v-if="available || listed">
+          <div class="srow backup-cloud-head">
+            <div class="srow-main">
+              <span class="srow-title">
+                {{ t('backup.webdav.list') }}
+                <span v-if="listed && remote.length" class="backup-count">{{ remote.length }}</span>
+              </span>
+            </div>
+            <button
+              v-if="listed && remote.length"
+              type="button"
+              class="icon-btn sm danger-text"
+              data-testid="webdav-delete-all"
+              :disabled="!available || listing"
+              :title="t('backup.webdav.deleteAll')"
+              :aria-label="t('backup.webdav.deleteAll')"
+              @click="askDeleteAll"
             >
-              <form class="backup-unlock-row" @submit.prevent="saveSyncPassphrase">
-                <div class="input-with-action grow">
-                  <input
-                    v-model="syncPassphraseInput"
-                    class="input sm"
-                    :type="showSyncPassphrase ? 'text' : 'password'"
-                    autocomplete="new-password"
-                    :placeholder="sync.passphrase_stored ? tr('输入新口令以更新系统凭据') : tr('输入自动同步加密口令')"
-                    :aria-label="tr('自动同步加密口令')"
-                    data-testid="webdav-sync-passphrase-input"
-                    @input="syncPassphraseError = null"
-                  />
+              <Icon name="trash" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              data-testid="webdav-refresh"
+              :disabled="!available || listing"
+              :title="t('backup.webdav.refresh')"
+              :aria-label="t('backup.webdav.refresh')"
+              @click="refreshList"
+            >
+              <Icon name="refresh" :size="14" :class="{ spin: listing }" />
+            </button>
+          </div>
+          <p v-if="listError" class="srow field-error small" role="alert" data-testid="webdav-list-error">
+            <Icon name="alert" :size="14" /><span>{{ listError }}</span>
+          </p>
+          <div v-if="listing && !remote.length" class="srow muted small backup-loading" data-testid="webdav-loading">
+            <span class="spinner xs" aria-hidden="true" />
+            <span>{{ t('backup.webdav.loading') }}</span>
+          </div>
+          <ul v-else-if="listed" class="backup-list" data-testid="webdav-list">
+            <li v-if="!remote.length" class="srow backup-empty">
+              <div class="srow-main">
+                <span class="muted small">{{ t('backup.webdav.empty') }}</span>
+                <span class="backup-empty-hint">{{ t('backup.webdav.emptyHint') }}</span>
+              </div>
+            </li>
+            <li v-for="(item, index) in remote" :key="item.name" class="srow backup-row" data-testid="webdav-item">
+              <div class="backup-row-head">
+                <span class="backup-row-icon" :class="{ latest: index === 0 }" aria-hidden="true">
+                  <Icon :name="isRemoteEncrypted(item) ? 'lock' : 'file'" :size="15" />
+                </span>
+                <div class="srow-main">
+                  <span class="srow-title backup-item-title" :title="item.name">
+                    <span class="ellipsis">{{ backupTitle(item) }}</span>
+                    <span v-if="index === 0" class="srow-badge">{{ t('backup.webdav.latest') }}</span>
+                    <span v-if="isRemoteEncrypted(item)" class="srow-badge accent" data-testid="webdav-item-encrypted">{{ t('backup.encrypt.badge') }}</span>
+                  </span>
+                  <span class="srow-desc backup-item-meta" :title="item.name">
+                    <template v-if="item.modified">
+                      <span>{{ formatModified(item.modified) }}</span>
+                      <span v-if="!compact && formatExactTime(item.modified)" class="backup-item-exact"> · {{ formatExactTime(item.modified) }}</span>
+                    </template>
+                    <template v-if="item.size != null">
+                      <template v-if="item.modified"> · </template>{{ formatSize(item.size) }}
+                    </template>
+                  </span>
+                </div>
+              </div>
+              <div class="backup-row-actions">
+                <div class="backup-row-tools">
                   <button
                     type="button"
-                    class="icon-btn xs"
-                    :title="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-                    :aria-label="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
-                    @click="showSyncPassphrase = !showSyncPassphrase"
+                    class="icon-btn sm"
+                    data-testid="webdav-item-details"
+                    :title="t('backup.webdav.backupDetails')"
+                    :aria-label="t('backup.webdav.backupDetails')"
+                    @click="openBackupDetails(item)"
                   >
-                    <Icon :name="showSyncPassphrase ? 'eye-off' : 'eye'" :size="14" />
+                    <Icon name="info" :size="14" />
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn sm danger-text"
+                    data-testid="webdav-item-delete"
+                    :title="t('backup.webdav.deleteBackup')"
+                    :aria-label="t('backup.webdav.deleteBackup')"
+                    @click="askDeleteBackup(item)"
+                  >
+                    <Icon name="trash" :size="14" />
                   </button>
                 </div>
                 <button
-                  type="submit"
-                  class="btn sm"
-                  :disabled="syncBusy"
-                  data-testid="webdav-sync-passphrase-save"
-                >
-                  <Icon name="lock" :size="13" />{{ sync.passphrase_stored ? tr('更新口令') : tr('保存口令') }}
-                </button>
-                <button
-                  v-if="sync.passphrase_stored"
                   type="button"
-                  class="btn ghost sm danger-text"
-                  :disabled="syncBusy"
-                  data-testid="webdav-sync-passphrase-clear"
-                  @click="clearSyncPassphrase"
+                  class="btn sm backup-row-btn"
+                  data-testid="webdav-restore"
+                  :disabled="probingRestoreName === item.name || restoring"
+                  @click="askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size, encrypted: isRemoteEncrypted(item) })"
                 >
-                  {{ tr('清除口令') }}
+                  <span v-if="probingRestoreName === item.name" class="spinner xs" aria-hidden="true" />
+                  {{ t('backup.webdav.restore') }}
                 </button>
-              </form>
-              <p v-if="syncPassphraseError" class="field-error small backup-note" role="alert" data-testid="webdav-sync-passphrase-error">
-                <Icon name="alert" :size="13" /><span>{{ syncPassphraseError }}</span>
-              </p>
-            </div>
-          </template>
+              </div>
+            </li>
+          </ul>
+        </template>
+      </SettingsSection>
+
+      <SettingsSection
+        :title="tr('WebDAV 自动云同步')"
+        :description="tr('定时双向同步配置、覆写库、规则与收藏，双端冲突自动暂停保护')"
+        data-testid="webdav-auto-sync-section"
+      >
+        <template #action>
+          <span
+            class="tag backup-status"
+            :class="syncPhaseClass"
+            aria-live="polite"
+            data-testid="webdav-sync-phase"
+          >{{ syncPhaseLabel }}</span>
+        </template>
+
+        <SettingsRow
+          :title="tr('启用 WebDAV 自动同步')"
+          :description="syncMasterDescription"
+          setting="webdav-auto-sync"
+          data-testid="webdav-auto-sync-row"
+        >
           <Toggle
-            :model-value="sync.encrypted"
-            :disabled="(!sync.secret_store_available && !sync.encrypted) || syncBusy"
-            :label="tr('加密自动同步')"
-            data-testid="webdav-sync-encrypt-toggle"
-            @update:model-value="onToggleAutoSyncEncrypt"
+            :model-value="sync.enabled"
+            :disabled="(!available && !sync.enabled) || syncBusy"
+            :busy="syncBusy"
+            :label="tr('启用 WebDAV 自动同步')"
+            data-testid="webdav-sync-toggle"
+            @update:model-value="onToggleAutoSync"
           />
         </SettingsRow>
-      </details>
-    </template>
-  </SettingsSection>
+
+        <div
+          v-if="sync.phase === 'conflict' && sync.conflict"
+          class="srow srow-info backup-feedback-row"
+          data-testid="webdav-sync-conflict-banner"
+        >
+          <div class="backup-encrypt-inline">
+            <p class="backup-note warn small grow" role="alert">
+              <Icon name="alert" :size="14" />
+              <span>{{ tr('本机与云端（{0} · r{1}）存在同步冲突，自动同步已暂停', { 0: sync.conflict.remote_device || tr('其他设备'), 1: sync.conflict.remote_rev }) }}</span>
+            </p>
+            <button
+              type="button"
+              class="btn primary sm"
+              data-testid="webdav-sync-open-conflict"
+              @click="openConflictModal"
+            >
+              {{ tr('解决冲突') }}
+            </button>
+          </div>
+        </div>
+
+        <div v-else-if="sync.last_error" class="srow srow-info backup-feedback-row">
+          <p class="field-error small backup-note" role="alert" data-testid="webdav-sync-error">
+            <Icon name="alert" :size="14" /><span>{{ sync.last_error }}</span>
+          </p>
+        </div>
+
+        <template v-if="sync.enabled">
+          <SettingsRow
+            :title="tr('立即双向同步')"
+            :description="sync.local_dirty ? tr('检测到本机有未同步更改') : tr('立即比对本机与云端状态并执行同步')"
+            data-testid="webdav-sync-actions-row"
+          >
+            <div class="backup-summary-actions">
+              <button
+                v-if="sync.phase === 'conflict' && sync.conflict"
+                type="button"
+                class="btn sm"
+                data-testid="webdav-sync-resolve-btn"
+                @click="openConflictModal"
+              >
+                {{ tr('处理冲突') }}
+              </button>
+              <button
+                type="button"
+                class="btn sm primary"
+                :disabled="!available || syncBusy"
+                data-testid="webdav-sync-now"
+                @click="onTriggerSyncNow"
+              >
+                <span v-if="syncBusy" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="refresh" :size="14" />{{ syncBusy ? tr('同步中…') : tr('立即同步') }}
+              </button>
+            </div>
+          </SettingsRow>
+
+          <details
+            class="sync-options-fold"
+            :class="{ customized: sync.encrypted || !sync.secret_store_available }"
+            data-testid="webdav-sync-options"
+            :open="syncOptionsOpen"
+            @toggle="onSyncOptionsToggle"
+          >
+            <summary
+              class="srow srow-nav sgroup-fold-summary"
+              data-testid="webdav-sync-options-summary"
+              @click="onSyncOptionsSummaryClick"
+            >
+              <span class="sgroup-fold-icon" aria-hidden="true">
+                <Icon name="sliders" :size="15" />
+              </span>
+              <div class="srow-main">
+                <span class="srow-title">{{ tr('同步选项') }}</span>
+                <span class="srow-desc">{{ syncOptionsSummary }}</span>
+              </div>
+              <span class="sgroup-fold-indicator" aria-hidden="true">
+                <Icon name="chevron-right" :size="15" class="sgroup-fold-chevron" />
+              </span>
+            </summary>
+
+            <SettingsRow
+              :title="tr('检查周期')"
+              :description="tr('后台定期检查云端更新的时间间隔')"
+              data-testid="webdav-sync-interval-row"
+            >
+              <SelectField
+                :model-value="String(sync.interval_mins || 15)"
+                :options="SYNC_INTERVALS"
+                :sheet="compact"
+                size="sm"
+                :disabled="syncBusy"
+                :label="tr('检查周期')"
+                data-testid="webdav-sync-interval"
+                @update:model-value="onChangeSyncInterval"
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              :title="tr('云端保留份数')"
+              :description="tr('自动同步副本保留上限（3–30 份），超限自动清理最旧副本，不影响手动备份')"
+              data-testid="webdav-sync-max-row"
+            >
+              <input
+                v-model="syncMaxRemoteDraft"
+                class="input sm mono srow-input short"
+                type="number"
+                min="3"
+                max="30"
+                inputmode="numeric"
+                :disabled="syncBusy"
+                :aria-label="tr('云端保留份数')"
+                data-testid="webdav-sync-max-remote"
+                @change="commitSyncMaxRemote"
+                @blur="commitSyncMaxRemote"
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              :title="tr('加密自动同步')"
+              :description="secretStoreDescription"
+              :badge="secretStoreBadge"
+              :stacked="compact"
+              data-testid="webdav-sync-encrypt-row"
+            >
+              <template #below>
+                <p
+                  v-if="!sync.secret_store_available"
+                  class="backup-note warn small sync-sub-note"
+                  data-testid="webdav-sync-no-keystore"
+                >
+                  <Icon name="alert" :size="13" />
+                  <span>{{ tr('当前系统无可用安全凭据库，Billow 拒绝明文保存同步口令；请使用手动加密备份。') }}</span>
+                </p>
+                <div
+                  v-else-if="sync.encrypted"
+                  class="sync-passphrase-box"
+                  data-testid="webdav-sync-passphrase-box"
+                >
+                  <form class="backup-unlock-row" @submit.prevent="saveSyncPassphrase">
+                    <div class="input-with-action grow">
+                      <input
+                        v-model="syncPassphraseInput"
+                        class="input sm"
+                        :type="showSyncPassphrase ? 'text' : 'password'"
+                        autocomplete="new-password"
+                        :placeholder="sync.passphrase_stored ? tr('输入新口令以更新系统凭据') : tr('输入自动同步加密口令')"
+                        :aria-label="tr('自动同步加密口令')"
+                        data-testid="webdav-sync-passphrase-input"
+                        @input="syncPassphraseError = null"
+                      />
+                      <button
+                        type="button"
+                        class="icon-btn xs"
+                        :title="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                        :aria-label="showSyncPassphrase ? t('backup.webdav.hidePassword') : t('backup.webdav.showPassword')"
+                        @click="showSyncPassphrase = !showSyncPassphrase"
+                      >
+                        <Icon :name="showSyncPassphrase ? 'eye-off' : 'eye'" :size="14" />
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      class="btn sm"
+                      :disabled="syncBusy"
+                      data-testid="webdav-sync-passphrase-save"
+                    >
+                      <Icon name="lock" :size="13" />{{ sync.passphrase_stored ? tr('更新口令') : tr('保存口令') }}
+                    </button>
+                    <button
+                      v-if="sync.passphrase_stored"
+                      type="button"
+                      class="btn ghost sm danger-text"
+                      :disabled="syncBusy"
+                      data-testid="webdav-sync-passphrase-clear"
+                      @click="clearSyncPassphrase"
+                    >
+                      {{ tr('清除口令') }}
+                    </button>
+                  </form>
+                  <p v-if="syncPassphraseError" class="field-error small backup-note" role="alert" data-testid="webdav-sync-passphrase-error">
+                    <Icon name="alert" :size="13" /><span>{{ syncPassphraseError }}</span>
+                  </p>
+                </div>
+              </template>
+              <Toggle
+                :model-value="sync.encrypted"
+                :disabled="(!sync.secret_store_available && !sync.encrypted) || syncBusy"
+                :label="tr('加密自动同步')"
+                data-testid="webdav-sync-encrypt-toggle"
+                @update:model-value="onToggleAutoSyncEncrypt"
+              />
+            </SettingsRow>
+          </details>
+        </template>
+      </SettingsSection>
+    </div>
+  </div>
 
   <Modal
     :open="conflictModalOpen && Boolean(sync.conflict)"

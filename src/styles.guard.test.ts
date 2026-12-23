@@ -288,7 +288,7 @@ describe('design system & stylesheet guards', () => {
     expect(homeVue).not.toContain('home-mobile-soft.css')
 
     const toolsCss = readFileSync(join(__dirname, 'styles', 'views', 'tools.css'), 'utf8')
-    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*50px;/)
+    expect(toolsCss).toMatch(/\.rule-row\s*\{[^}]*height:\s*var\(--rule-row-h\);/)
     expect(toolsCss).toMatch(/\.app-row\s*\{[^}]*height:\s*72px;/)
 
     const backupVue = readFileSync(join(__dirname, 'components', 'BackupSection.vue'), 'utf8')
@@ -362,6 +362,56 @@ describe('design system & stylesheet guards', () => {
     // Literal sizes below 12px go through --font-min; fractional ones need a token to round.
     const literals = [...base.matchAll(/font-size:\s*([\d.]+)px/g)].map((match) => Number(match[1]))
     expect(literals.filter((size) => size < 12 || !Number.isInteger(size))).toEqual([])
+  })
+
+  it('floors small type and sizes page-owned controls from density tokens in components and views', () => {
+    const files = [
+      ...sourceFiles(join(__dirname, 'components'), ['.vue']),
+      ...sourceFiles(join(__dirname, 'views'), ['.vue']),
+      ...sourceFiles(join(__dirname, 'styles', 'views'), ['.css']),
+    ]
+    // Below 12px goes through max(var(--font-min), Npx); fractional sizes need a token that rounds on low-DPI screens.
+    const literals = files.flatMap((file) =>
+      [...readFileSync(file, 'utf8').matchAll(/font-size:\s*([\d.]+)px/g)]
+        .filter((match) => Number(match[1]) < 12 || !Number.isInteger(Number(match[1])))
+        .map((match) => `${file}: ${match[0]}`),
+    )
+    expect(literals).toEqual([])
+
+    const sheet = (...path: string[]) => readFileSync(join(__dirname, ...path), 'utf8')
+    const tools = sheet('styles', 'views', 'tools.css')
+    const settings = sheet('styles', 'views', 'settings.css')
+    const nodes = sheet('styles', 'views', 'proxies-profiles.css')
+    const proxies = sheet('views', 'ProxiesView.vue')
+    for (const [css, selector, token] of [
+      [tools, '.rule-row', 'rule-row-h'],
+      [tools, '.rule-head', 'control-h'],
+      [tools, '.table.virtual tbody tr', 'conn-row-h'],
+      [settings, '.settings-tab', 'tab-h'],
+      [settings, '.settings-search', 'search-h'],
+      [settings, '.srow-input', 'input-h-sm'],
+      [nodes, '.profiles-search', 'search-h'],
+      [nodes, '.profiles-tab', 'control-h-sm'],
+      [nodes, '.custom-node-search', 'search-h'],
+      [proxies, '.page.proxies .proxies-toolbar .locate-btn', 'control-h'],
+      [proxies, '.page.proxies .head-actions .menu-trigger', 'icon-btn'],
+    ] as const) {
+      const start = css.indexOf(`\n${selector} {`)
+      expect(start, selector).toBeGreaterThan(-1)
+      expect(css.slice(start, css.indexOf('}', start)), selector).toContain(`height: var(--${token})`)
+    }
+  })
+
+  it('lays wide pages out from the panel width with one left edge', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const settings = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
+    // Phones have fixed bars inside the shell, so only the desktop panel is a container.
+    expect(base).toMatch(/\.shell:not\(\.compact\) \.main \{\s*container: main \/ inline-size;/)
+    expect(base).toMatch(/\n\.page \{[^}]*margin: 0;/)
+    expect(base).not.toMatch(/margin-inline: auto;\s*\}\s*\/\* Desktop Sidebar/)
+    expect(base).not.toMatch(/max-width: (1380|1040|1680|960)px;/)
+    expect(settings).not.toContain('max-width: 780px')
+    expect(settings).toMatch(/@container main \(min-width: 1200px\)/)
   })
 
   it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {

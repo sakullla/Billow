@@ -208,7 +208,7 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 28px;
+  min-height: var(--segment-h-sm);
   padding: 2px 8px;
   font-size: var(--text-xs);
   border-radius: var(--radius-sm, 6px);

@@ -1,4 +1,5 @@
 import { computed, ref, watch, type Ref } from 'vue'
+import { followScroller } from './virtual'
 
 /**
  * Variable-row-height windowing for lists whose rows can wrap or vary in height
@@ -30,6 +31,8 @@ export interface DynamicVirtualOptions {
   overscan?: number
   /** Optional stable key per index so measured heights survive ring-buffer shifts. */
   keyOf?: (index: number) => string | number
+  /** Scroll container to follow through pitch changes and resizes. */
+  scroller?: Ref<HTMLElement | null>
 }
 
 interface DynamicLayout {
@@ -146,6 +149,8 @@ export function useDynamicVirtualList(
   const tail = computed(() =>
     Math.max(0, layout.value.totalHeight - (layout.value.offsets[window.value.end] ?? 0)),
   )
+
+  if (options.scroller) followScroller(options.scroller, currentEstimate, scrollTop, measuredViewport)
 
   function pruneHeights(total: number) {
     if (!keyOf || heights.size <= Math.max(2048, total * 2)) return

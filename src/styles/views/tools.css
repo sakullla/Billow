@@ -2,11 +2,8 @@
    Tool Views — Connections, Rules, Resources, Logs, and Android Apps.
    ═══════════════════════════════════════════════════════════════════════════ */
 
-/* Data-dense desktop tool workspaces expand cleanly beyond standard card max-width */
-.shell:not(.compact) .main > .page.connections,
-.shell:not(.compact) .main > .page.logs,
-.shell:not(.compact) .main > .page.rules,
-.shell:not(.compact) .main > .page.resources {
+/* Tables fill the panel at any width; card pages stop at --content-max. */
+.shell:not(.compact) .page:is(.connections, .logs, .rules) {
   max-width: none;
 }
 
@@ -57,7 +54,7 @@
   padding-bottom: var(--page-pad);
 }
 
-@media (max-width: 1180px) {
+@container main (max-width: 950px) {
   .shell:not(.compact) .log-toolbar,
   .shell:not(.compact) .rule-toolbar {
     flex-wrap: wrap;
@@ -222,9 +219,9 @@
   text-align: left;
   font-weight: 630;
   color: var(--text-3);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   letter-spacing: 0.02em;
-  padding: 10px 12px;
+  padding: calc(10px - 2 * var(--tighten)) 12px;
   border-bottom: 1px solid var(--separator);
   white-space: nowrap;
 }
@@ -323,7 +320,7 @@ html[data-col-resizing] * {
   align-items: center;
   gap: 3px;
   font-weight: 620;
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   color: var(--text-3);
   transition: color var(--dur-fast) var(--ease);
 }
@@ -354,7 +351,7 @@ html[data-col-resizing] * {
   font-weight: 560;
 }
 .net {
-  font-size: 10px;
+  font-size: max(var(--font-min), 10px);
   font-weight: 700;
   font-family: var(--mono);
   letter-spacing: 0.03em;
@@ -371,7 +368,7 @@ html[data-col-resizing] * {
   color: var(--fair-ink);
 }
 .table.virtual tbody tr {
-  height: 40px;
+  height: var(--conn-row-h);
 }
 .table.virtual tbody tr.v-spacer,
 .table.virtual tbody tr.v-spacer:hover {
@@ -495,7 +492,7 @@ html[data-col-resizing] * {
   border-radius: var(--radius-pill);
   background: var(--sunken);
   color: var(--text-2);
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-weight: 650;
   line-height: 1;
 }
@@ -518,14 +515,14 @@ html[data-col-resizing] * {
   display: none;
 }
 .chip-btn.conn-active-chip {
-  height: 28px;
+  height: var(--segment-h-sm);
   padding: 0 9px;
   font-size: var(--text-xs);
   max-width: 200px;
 }
 .conn-active-reset {
   flex: none;
-  min-height: 28px;
+  min-height: var(--segment-h-sm);
   padding: 0 8px;
   font-size: var(--text-xs);
 }
@@ -574,7 +571,7 @@ html[data-col-resizing] * {
   min-width: 0;
 }
 .chip-btn.conn-quick-chip {
-  height: 28px;
+  height: var(--segment-h-sm);
   max-width: 240px;
   min-width: 0;
   padding: 0 11px;
@@ -649,7 +646,7 @@ html[data-col-resizing] * {
   box-shadow: none;
 }
 .conn-stat-label {
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-weight: 580;
 }
 .conn-stat-body {
@@ -668,7 +665,7 @@ html[data-col-resizing] * {
   white-space: nowrap;
 }
 .conn-stat-sub {
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-variant-numeric: tabular-nums;
   color: var(--accent-ink);
   overflow: hidden;
@@ -761,7 +758,7 @@ html[data-col-resizing] * {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
+  min-height: var(--control-h-sm);
   padding: 4px 10px;
   border-radius: var(--radius-control);
   background: var(--surface);
@@ -828,12 +825,12 @@ html[data-col-resizing] * {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 36px;
+  height: var(--control-h);
   padding: 0 14px;
   border-bottom: 1px solid var(--separator);
   background: var(--surface-tint);
   color: var(--text-3);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-weight: 630;
   letter-spacing: 0.02em;
   white-space: nowrap;
@@ -853,7 +850,7 @@ html[data-col-resizing] * {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 50px;
+  height: var(--rule-row-h);
   box-sizing: border-box;
   padding: 0 16px;
   border-bottom: 1px solid var(--separator);
@@ -898,7 +895,8 @@ html[data-col-resizing] * {
 .rule-head-main,
 .shell:not(.compact) .rule-payload {
   flex: 1 1 0;
-  min-width: 100px;
+  /* Room for a common full domain; the policy column gives way first. */
+  min-width: 136px;
 }
 .rule-payload {
   display: inline-flex;
@@ -917,7 +915,7 @@ html[data-col-resizing] * {
   max-width: var(--col-rule-proxy, 136px);
 }
 /* Small desktop windows: the policy is the answer, so it keeps its width and the last-hit time yields. */
-@media (max-width: 920px) {
+@container main (max-width: 690px) {
   .shell:not(.compact) .rule-head-proxy,
   .shell:not(.compact) .rule-proxy {
     flex-shrink: 0;
@@ -961,7 +959,7 @@ html[data-col-resizing] * {
   display: block;
   margin-top: 1px;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
 }
 .shell:not(.compact) .rule-hit {
   flex: 0 0 var(--col-rule-hit, 60px);
@@ -994,7 +992,7 @@ html[data-col-resizing] * {
 }
 .rule-toggle {
   flex: none;
-  min-height: 28px;
+  min-height: var(--segment-h-sm);
 }
 .shell:not(.compact) .rule-row .rule-copy,
 .shell:not(.compact) .rule-row .btn.rule-toggle:not(.pinned) {
@@ -1140,7 +1138,7 @@ html[data-col-resizing] * {
 }
 .log-time {
   color: var(--text-3);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
   line-height: 20px;
@@ -1152,7 +1150,7 @@ html[data-col-resizing] * {
   height: 20px;
   padding: 0 6px;
   border-radius: var(--radius-xs);
-  font-size: 10px;
+  font-size: max(var(--font-min), 10px);
   font-weight: 720;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -1218,7 +1216,7 @@ html[data-col-resizing] * {
 }
 .compact .log-time {
   grid-area: time;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   line-height: 1.3;
   white-space: nowrap;
 }
@@ -1230,7 +1228,7 @@ html[data-col-resizing] * {
 }
 .compact .log-msg {
   grid-area: msg;
-  font-size: 12.5px;
+  font-size: var(--type-footnote);
   line-height: 1.5;
 }
 .jump {
@@ -1240,7 +1238,7 @@ html[data-col-resizing] * {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 34px;
+  height: var(--input-h-sm);
   padding: 0 14px;
   border-radius: var(--radius-pill);
   background: var(--primary-gradient);
@@ -1259,7 +1257,7 @@ html[data-col-resizing] * {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-  padding: 10px 0;
+  padding: calc(10px - 2 * var(--tighten)) 0;
   border-top: 1px solid var(--separator);
 }
 .card-head + .provider {
@@ -1400,7 +1398,7 @@ html[data-col-resizing] * {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  min-height: 32px;
+  min-height: var(--control-h-sm);
   padding: 0 8px 0 4px;
   border-radius: var(--radius-control);
   color: var(--text);

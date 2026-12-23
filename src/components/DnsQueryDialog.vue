@@ -698,7 +698,7 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-pill);
   background: var(--sunken);
   color: var(--text-3);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 
 .dns-history-list {
@@ -716,7 +716,7 @@ onBeforeUnmount(() => {
 }
 
 .dns-history-type {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 
 .dns-query-result {
@@ -806,7 +806,7 @@ onBeforeUnmount(() => {
 
 .dns-history-note {
   margin: 0;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 
 .dns-compare-badges {

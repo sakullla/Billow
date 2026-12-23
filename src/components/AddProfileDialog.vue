@@ -921,7 +921,7 @@ function onDragLeave(event: DragEvent) {
 .add-input-row input {
   flex: 1;
   min-width: 0;
-  height: 34px;
+  height: var(--input-h-sm);
   padding: 0;
   border: 0;
   outline: 0;
@@ -1122,7 +1122,7 @@ function onDragLeave(event: DragEvent) {
 .add-composite-input {
   width: 100%;
   min-width: 0;
-  height: 30px;
+  height: var(--chip-h);
   padding: 0;
   border: 0;
   outline: 0;

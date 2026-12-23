@@ -602,507 +602,512 @@ watch(
 
 <template>
   <div class="pane-root" data-testid="tun-settings">
-    <!-- Apple Packet Tunnel (iOS & macOS Packet Tunnel): expose only effective tunnel parameters (R6). -->
-    <SettingsSection v-if="isAppleTunnel" :title="tr('Apple 隧道参数')" data-testid="apple-tunnel-section">
-      <SettingsRow
-        nav
-        :title="tr('不走 TUN 的地址')"
-        :description="tr('这些 IP 或网段绕过 TUN，例如局域网 192.168.0.0/16')"
-        :badge="tun.route_exclude_address != null ? tr('已覆盖') : undefined"
-        :value="routeValue('route_exclude_address', snap.config_values.tun_route_exclude_address)"
-        setting="tun-route-exclude"
-        data-testid="open-tun-route-exclude"
-        @open="editing = 'route_exclude_address'"
-      />
-      <SettingsRow
-        title="MTU"
-        :description="tr('MTU 取值范围 576–9000（0 表示默认 9000）')"
-        setting="tun-mtu"
-      >
-        <template #below>
-          <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
-        </template>
-        <div class="inline-field">
-          <input
-            v-model="mtu"
-            class="input sm mono srow-input short"
-            inputmode="numeric"
-            placeholder="9000"
-            aria-label="MTU"
-            :aria-invalid="mtuError ? 'true' : undefined"
-            :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
-            data-testid="tun-mtu"
-            @focus="focused = 'mtu'"
-            @input="mtuError = null"
-            @blur="commitMtu()"
-            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+    <div class="settings-cols">
+      <div class="settings-col">
+        <!-- Apple Packet Tunnel (iOS & macOS Packet Tunnel): expose only effective tunnel parameters (R6). -->
+        <SettingsSection v-if="isAppleTunnel" :title="tr('Apple 隧道参数')" data-testid="apple-tunnel-section">
+          <SettingsRow
+            nav
+            :title="tr('不走 TUN 的地址')"
+            :description="tr('这些 IP 或网段绕过 TUN，例如局域网 192.168.0.0/16')"
+            :badge="tun.route_exclude_address != null ? tr('已覆盖') : undefined"
+            :value="routeValue('route_exclude_address', snap.config_values.tun_route_exclude_address)"
+            setting="tun-route-exclude"
+            data-testid="open-tun-route-exclude"
+            @open="editing = 'route_exclude_address'"
           />
-          <button
-            v-if="mtuDirty || mtuError"
-            type="button"
-            class="btn primary sm"
-            :disabled="busy"
-            data-testid="save-tun-mtu"
-            @mousedown.prevent
-            @click="commitMtu()"
-          >{{ tr('保存') }}</button>
-        </div>
-      </SettingsRow>
-      <SettingsRow
-        nav
-        :title="tr('DNS 劫持')"
-        :description="tr('把发往这些地址的 DNS 查询交给内核')"
-        :value="listSummary(tun.dns_hijack, tr('未设置'))"
-        setting="tun-dns-hijack"
-        data-testid="open-tun-dns-hijack"
-        @open="editing = 'dns_hijack'"
-      />
-    </SettingsSection>
-
-    <template v-else>
-    <SettingsSection>
-      <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master" :class="{ on: snap.tun }">
-        <template #description>{{ statusText }}</template>
-        <Toggle :model-value="snap.tun" :busy="store.busy.tun || winServiceBusy" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
-      </SettingsRow>
-      <SettingsRow
-        v-if="showWinService"
-        :title="tr('后台服务模式')"
-        :description="winServiceDescription"
-        :badge="winServiceBadge"
-        setting="win-service"
-        :stacked="compact"
-        data-testid="win-service-row"
-      >
-        <template #below>
-          <p v-if="store.winServiceStage.value" class="small" role="status" data-testid="win-service-progress">
-            {{ serviceProgressText(store.winServiceStage.value) }}
-          </p>
-          <div v-else-if="serviceError" data-testid="win-service-failure">
-            <p role="alert" class="field-error small">{{ serviceFailureText(serviceError) }}</p>
-            <button
-              type="button"
-              class="btn sm"
-              data-testid="win-service-copy"
-              @click="store.copyText(store.winServiceHistory.value[0]!, tr('已复制脱敏诊断'))"
-            >{{ tr('复制脱敏诊断') }}</button>
-          </div>
-          <p
-            v-else-if="!pendingService && winServiceStatus?.state === 'needs_repair'"
-            class="field-error small linux-tun-note"
-            role="alert"
-            data-testid="win-service-repair-hint"
+          <SettingsRow
+            title="MTU"
+            :description="tr('MTU 取值范围 576–9000（0 表示默认 9000）')"
+            setting="tun-mtu"
           >
-            <Icon name="alert" :size="13" />
-            <span v-if="winServiceVersionMismatch">
-              {{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}
-            </span>
-            <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
-          </p>
-          <p v-if="showWinServiceMeta && !winServiceBusy" class="muted small mono win-service-meta" data-testid="win-service-meta">
-            {{ winServiceMeta }}
-          </p>
-          <details v-if="!winServiceBusy && store.winServiceHistory.value.length" class="small muted">
-            <summary>{{ tr('近期服务错误记录') }}</summary>
-            <p v-for="entry in store.winServiceHistory.value" :key="entry">{{ entry }}</p>
-          </details>
-        </template>
-        <div class="linux-tun-actions" data-testid="win-service-actions">
-          <button
-            v-if="!winServiceInstalled && !retryRepair"
-            type="button"
-            class="btn primary sm"
-            :disabled="winServiceBusy || winServiceChecking"
-            data-testid="win-service-install"
-            @click="store.installWinService()"
-          >
-            <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="shield" :size="14" />{{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
-          </button>
-          <button
-            v-else-if="retryRepair || winServiceStatus?.state === 'needs_repair'"
-            type="button"
-            class="btn primary sm"
-            :disabled="winServiceBusy || winServiceChecking"
-            data-testid="win-service-repair"
-            @click="store.repairWinService()"
-          >
-            <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="shield" :size="14" />{{ retryRepair ? tr('重试修复') : tr('修复服务') }}
-          </button>
-          <button
-            v-else
-            type="button"
-            class="btn sm"
-            :disabled="winServiceBusy || winServiceChecking"
-            data-testid="win-service-restart"
-            @click="store.restartWinService()"
-          >
-            <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
-          </button>
-          <div ref="winServiceMenuAnchor" class="menu-anchor">
-            <button
-              type="button"
-              class="icon-btn sm menu-trigger"
-              :disabled="winServiceBusy"
-              :title="tr('更多操作')"
-              :aria-label="tr('更多操作')"
-              aria-haspopup="menu"
-              :aria-expanded="winServiceMenuOpen"
-              data-testid="win-service-more"
-              @click="winServiceMenuOpen = !winServiceMenuOpen"
-            >
-              <Icon name="more" :size="15" />
-            </button>
-            <Menu
-              :open="winServiceMenuOpen"
-              :items="winServiceMenuItems"
-              :anchor="winServiceMenuAnchor"
-              :label="tr('后台服务模式')"
-              @select="onWinServiceMenuSelect"
-              @close="winServiceMenuOpen = false"
-            />
-          </div>
-        </div>
-      </SettingsRow>
-      <SettingsRow
-        v-if="showLinuxAuth"
-        :title="tr('Linux TUN 权限授权')"
-        :description="linuxAuthDescription"
-        :badge="linuxAuthBadge"
-        setting="tun-linux-auth"
-        :stacked="compact"
-        data-testid="linux-tun-auth"
-      >
-        <template #below>
-          <p v-if="tunDeniedHint" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-denied">
-            <Icon name="alert" :size="13" /><span>{{ tunDeniedHint }}</span>
-          </p>
-          <p v-if="linuxError" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-error">
-            <Icon name="alert" :size="13" /><span>{{ tr(linuxError) }}</span>
-          </p>
-          <p v-else-if="linuxStatus && !linuxStatus.ready && !linuxStatus.pkexec_available" class="muted small linux-tun-note" data-testid="linux-tun-no-pkexec">
-            <Icon name="info" :size="13" /><span>{{ tr('未找到 pkexec，请复制下方命令在终端中执行授权') }}</span>
-          </p>
-          <code v-if="linuxStatus?.sudo_command && !linuxStatus.ready" class="linux-tun-cmd mono small" data-testid="linux-tun-command">{{ linuxStatus.sudo_command }}</code>
-        </template>
-        <div class="linux-tun-actions">
-          <button
-            v-if="linuxStatus && !linuxStatus.ready && linuxStatus.pkexec_available"
-            type="button"
-            class="btn primary sm"
-            :disabled="Boolean(store.busy.linuxTun) || linuxChecking"
-            data-testid="linux-tun-authorize"
-            @click="authorizeLinux"
-          >
-            <span v-if="store.busy.linuxTun" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="shield" :size="14" />{{ store.busy.linuxTun ? tr('正在授权…') : tr('图形授权') }}
-          </button>
-          <button
-            v-if="linuxStatus?.sudo_command"
-            type="button"
-            class="btn sm"
-            data-testid="linux-tun-copy-cmd"
-            @click="copyLinuxCommand"
-          >
-            <Icon name="copy" :size="14" />{{ tr('复制授权命令') }}
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm"
-            :disabled="linuxChecking || Boolean(store.busy.linuxTun)"
-            :title="tr('重新检测')"
-            :aria-label="tr('重新检测')"
-            data-testid="linux-tun-recheck"
-            @click="refreshLinuxTunStatus"
-          >
-            <Icon name="refresh" :size="14" :class="{ spin: linuxChecking }" />
-          </button>
-        </div>
-      </SettingsRow>
-    </SettingsSection>
-
-    <SettingsSection :title="tr('路由')">
-      <SettingsRow :title="tr('自动设置路由')" :description="rustKernel ? tr('按路由范围安装系统路由；关闭后需自行配置') : tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
-        <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
-      </SettingsRow>
-    </SettingsSection>
-
-    <SettingsSection collapsible :customized="tunAdvancedCount > 0" :title="tunAdvancedTitle" :summary="tunAdvancedSummary" data-testid="tun-advanced">
-      <SettingsRow v-if="rustKernel" :title="tr('协议栈')" :description="tr('Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包')" setting="tun-stack" />
-      <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
-        <Segmented
-          :model-value="tun.stack"
-          :options="STACKS"
-          size="sm"
-          :label="tr('协议栈')"
-          :disabled="busy"
-          data-testid="tun-stack"
-          @update:model-value="(stack) => saveTun({ stack })"
-        />
-      </SettingsRow>
-      <SettingsRow :title="tr('严格路由')" :description="strictRouteHint" setting="tun-strict-route">
-        <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
-      </SettingsRow>
-      <template v-if="!store.isAndroid.value">
-        <SettingsRow
-          v-for="route in ROUTES"
-          :key="route.key"
-          nav
-          :title="route.title"
-          :description="route.hint"
-          :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
-          :value="routeValue(route.key, route.config)"
-          :setting="route.setting"
-          :data-testid="`open-${route.setting}`"
-          @open="editing = route.key"
-        />
-      </template>
-      <SettingsRow :title="tr('自动选择出口网卡')" :description="tr('避免代理流量绕回 TUN 造成回环')" setting="tun-auto-detect">
-        <Toggle
-          :model-value="tun.auto_detect_interface"
-          :label="tr('自动选择出口网卡')"
-          :disabled="busy"
-          @update:model-value="(on) => saveTun({ auto_detect_interface: on })"
-        />
-      </SettingsRow>
-      <SettingsRow
-        nav
-        :title="tr('DNS 劫持')"
-        :description="tr('把发往这些地址的 DNS 查询交给内核')"
-        :value="listSummary(tun.dns_hijack, tr('未设置'))"
-        setting="tun-dns-hijack"
-        data-testid="open-tun-dns-hijack"
-        @open="editing = 'dns_hijack'"
-      />
-      <SettingsRow title="MTU" :description="tr('一般保持默认；遇到大包问题可调小，例如 1400')" setting="tun-mtu">
-        <template #below>
-          <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
-        </template>
-        <div class="inline-field">
-          <input
-            v-model="mtu"
-            class="input sm mono srow-input short"
-            inputmode="numeric"
-            placeholder="1500"
-            aria-label="MTU"
-            :aria-invalid="mtuError ? 'true' : undefined"
-            :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
-            data-testid="tun-mtu"
-            @focus="focused = 'mtu'"
-            @input="mtuError = null"
-            @blur="commitMtu()"
-            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-          />
-          <button
-            v-if="mtuDirty || mtuError"
-            type="button"
-            class="btn primary sm"
-            :disabled="busy"
-            data-testid="save-tun-mtu"
-            @mousedown.prevent
-            @click="commitMtu()"
-          >{{ tr('保存') }}</button>
-        </div>
-      </SettingsRow>
-      <SettingsRow :title="tr('网卡名称')" :description="tr('留空由内核决定（macOS 需为 utun 开头）')" setting="tun-device" :stacked="compact">
-        <template #below>
-          <span v-if="deviceError" id="tun-device-error" class="field-error small" role="alert" data-testid="tun-device-error"><Icon name="alert" :size="13" />{{ deviceError }}</span>
-        </template>
-        <div class="inline-field">
-          <input
-            v-model="device"
-            class="input sm mono srow-input"
-            :placeholder="tr('自动')"
-            spellcheck="false"
-            :aria-label="tr('网卡名称')"
-            :aria-invalid="deviceError ? 'true' : undefined"
-            :aria-describedby="deviceError ? 'tun-device-error' : undefined"
-            data-testid="tun-device"
-            @focus="focused = 'device'"
-            @input="deviceError = null"
-            @blur="commitDevice()"
-            @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-          />
-          <button
-            v-if="deviceDirty || deviceError"
-            type="button"
-            class="btn primary sm"
-            :disabled="busy"
-            data-testid="save-tun-device"
-            @mousedown.prevent
-            @click="commitDevice()"
-          >{{ tr('保存') }}</button>
-        </div>
-      </SettingsRow>
-    </SettingsSection>
-
-    </template>
-
-    <!-- Right below the groups it resets; the protections and split routing after it are not touched. -->
-    <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
-
-    <SettingsSection v-if="!isAppleTunnel" :title="tr('断网保护')" data-testid="kill-switch-section">
-      <KillSwitchRow setting="kill-switch" />
-    </SettingsSection>
-
-    <!-- Desktop per-app / per-process split routing (R6) -->
-    <SettingsSection
-      v-if="showDesktopAppSplit"
-      :title="tr('分应用 / 分进程分流')"
-      :description="tr('按进程名或路径排除直连，或仅代理指定应用')"
-      data-testid="desktop-app-split-section"
-    >
-      <SettingsRow
-        :title="tr('启用分应用 / 分进程分流')"
-        :description="splitSupported ? tr('Billow 与内核进程会自动保护，不会被错误阻断或纳入循环') : splitUnsupportedMessage"
-        setting="desktop-app-split"
-        data-testid="desktop-app-split-row"
-      >
-        <template #below>
-          <p
-            v-if="!splitSupported"
-            class="backup-note warn small app-split-note"
-            role="status"
-            data-testid="desktop-app-split-unsupported"
-          >
-            <Icon name="info" :size="13" />
-            <span>{{ splitUnsupportedMessage }}</span>
-          </p>
-        </template>
-        <Toggle
-          :model-value="splitSupported && desktopSplit.enabled"
-          :disabled="!splitSupported || desktopSplitBusy"
-          :label="tr('启用分应用 / 分进程分流')"
-          data-testid="desktop-app-split-toggle"
-          @update:model-value="toggleDesktopSplitEnabled"
-        />
-      </SettingsRow>
-
-      <template v-if="splitSupported && desktopSplit.enabled">
-        <SettingsRow :title="bi('分流模式', 'Split mode')" stacked data-testid="desktop-app-split-mode-row">
-          <Segmented
-            :model-value="desktopSplit.mode"
-            :options="SPLIT_MODES"
-            size="sm"
-            :label="bi('分流模式', 'Split mode')"
-            :disabled="desktopSplitBusy"
-            data-testid="desktop-app-split-mode"
-            @update:model-value="(mode) => updateDesktopSplit({ mode })"
-          />
-        </SettingsRow>
-
-        <div class="srow srow-info app-split-panel" data-testid="desktop-app-split-editor">
-          <div class="app-split-selected" data-testid="desktop-app-split-list">
-            <span v-if="!desktopSplit.processes.length" class="muted small">
-              {{ bi('尚未添加任何进程，可从下方运行中进程勾选或手动输入', 'No processes added yet. Pick from running processes below or enter manually.') }}
-            </span>
-            <span
-              v-for="proc in desktopSplit.processes"
-              :key="proc"
-              class="chip app-split-chip"
-              data-testid="desktop-app-split-item"
-              :data-process="proc"
-            >
-              <span class="mono small">{{ proc }}</span>
-              <button
-                type="button"
-                class="icon-btn xs"
-                :disabled="desktopSplitBusy"
-                :aria-label="tr('删除 {0}', { 0: proc })"
-                data-testid="desktop-app-split-remove"
-                @click="removeSplitProcess(proc)"
-              >
-                <Icon name="x" :size="12" />
-              </button>
-            </span>
-          </div>
-
-          <form class="app-split-manual" @submit.prevent="addManualProcess">
-            <input
-              v-model="manualProcess"
-              class="input sm mono grow"
-              type="text"
-              spellcheck="false"
-              :placeholder="tr('手动输入进程名或完整路径')"
-              :aria-label="tr('手动输入进程名或完整路径')"
-              :disabled="desktopSplitBusy"
-              data-testid="desktop-app-split-manual-input"
-              @input="manualProcessError = null"
-            />
-            <button
-              type="submit"
-              class="btn sm"
-              :disabled="desktopSplitBusy || !manualProcess.trim()"
-              data-testid="desktop-app-split-add"
-            >
-              <Icon name="plus" :size="14" />{{ tr('添加进程') }}
-            </button>
-          </form>
-          <p v-if="manualProcessError" class="field-error small" role="alert" data-testid="desktop-app-split-manual-error">
-            <Icon name="alert" :size="13" /><span>{{ manualProcessError }}</span>
-          </p>
-
-          <div class="app-split-picker" data-testid="desktop-app-split-picker">
-            <div class="app-split-picker-head">
-              <span class="small muted">{{ tr('选择运行中进程') }}</span>
-              <span class="grow" />
+            <template #below>
+              <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
+            </template>
+            <div class="inline-field">
               <input
-                v-model="processQuery"
-                class="input sm app-split-search"
-                type="search"
-                :placeholder="bi('筛选进程', 'Filter processes')"
-                :aria-label="bi('筛选进程', 'Filter processes')"
-                data-testid="desktop-app-split-search"
+                v-model="mtu"
+                class="input sm mono srow-input short"
+                inputmode="numeric"
+                placeholder="9000"
+                aria-label="MTU"
+                :aria-invalid="mtuError ? 'true' : undefined"
+                :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
+                data-testid="tun-mtu"
+                @focus="focused = 'mtu'"
+                @input="mtuError = null"
+                @blur="commitMtu()"
+                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
               />
               <button
+                v-if="mtuDirty || mtuError"
                 type="button"
-                class="btn ghost sm"
-                :disabled="processLoading || desktopSplitBusy"
-                data-testid="desktop-app-split-refresh"
-                @click="refreshDesktopProcesses"
-              >
-                <Icon name="refresh" :size="13" :class="{ spin: processLoading }" />{{ tr('刷新进程列表') }}
-              </button>
+                class="btn primary sm"
+                :disabled="busy"
+                data-testid="save-tun-mtu"
+                @mousedown.prevent
+                @click="commitMtu()"
+              >{{ tr('保存') }}</button>
             </div>
-            <p v-if="processError" class="field-error small" role="alert">
-              <Icon name="alert" :size="13" /><span>{{ processError }}</span>
-            </p>
-            <ul v-else-if="filteredProcesses.length" class="app-split-proc-list">
-              <li
-                v-for="proc in filteredProcesses"
-                :key="`${proc.name}|${proc.path ?? ''}`"
-                class="app-split-proc-row"
-              >
+          </SettingsRow>
+          <SettingsRow
+            nav
+            :title="tr('DNS 劫持')"
+            :description="tr('把发往这些地址的 DNS 查询交给内核')"
+            :value="listSummary(tun.dns_hijack, tr('未设置'))"
+            setting="tun-dns-hijack"
+            data-testid="open-tun-dns-hijack"
+            @open="editing = 'dns_hijack'"
+          />
+        </SettingsSection>
+
+        <template v-else>
+        <SettingsSection>
+          <SettingsRow :title="tr('启用 TUN')" setting="tun" class="srow-master" :class="{ on: snap.tun }">
+            <template #description>{{ statusText }}</template>
+            <Toggle :model-value="snap.tun" :busy="store.busy.tun || winServiceBusy" :label="tr('启用 TUN')" @update:model-value="store.setTun" />
+          </SettingsRow>
+          <SettingsRow
+            v-if="showWinService"
+            :title="tr('后台服务模式')"
+            :description="winServiceDescription"
+            :badge="winServiceBadge"
+            setting="win-service"
+            :stacked="compact"
+            data-testid="win-service-row"
+          >
+            <template #below>
+              <p v-if="store.winServiceStage.value" class="small" role="status" data-testid="win-service-progress">
+                {{ serviceProgressText(store.winServiceStage.value) }}
+              </p>
+              <div v-else-if="serviceError" data-testid="win-service-failure">
+                <p role="alert" class="field-error small">{{ serviceFailureText(serviceError) }}</p>
                 <button
                   type="button"
-                  class="app-split-proc-btn"
-                  :class="{ selected: isProcessSelected(proc.name), protected: proc.protected }"
-                  :disabled="proc.protected || desktopSplitBusy"
-                  :aria-pressed="isProcessSelected(proc.name)"
-                  :data-testid="`desktop-process-${proc.name}`"
-                  @click="toggleDiscoveredProcess(proc.name, proc.protected)"
+                  class="btn sm"
+                  data-testid="win-service-copy"
+                  @click="store.copyText(store.winServiceHistory.value[0]!, tr('已复制脱敏诊断'))"
+                >{{ tr('复制脱敏诊断') }}</button>
+              </div>
+              <p
+                v-else-if="!pendingService && winServiceStatus?.state === 'needs_repair'"
+                class="field-error small linux-tun-note"
+                role="alert"
+                data-testid="win-service-repair-hint"
+              >
+                <Icon name="alert" :size="13" />
+                <span v-if="winServiceVersionMismatch">
+                  {{ tr('当前服务版本为 {0}，主程序版本为 {1}，请修复后再托管内核', { 0: winServiceStatus.installed_version ?? '—', 1: winServiceStatus.expected_version || '—' }) }}
+                </span>
+                <span v-else>{{ tr('请点击「修复服务」以重新注册并校验后台服务') }}</span>
+              </p>
+              <p v-if="showWinServiceMeta && !winServiceBusy" class="muted small mono win-service-meta" data-testid="win-service-meta">
+                {{ winServiceMeta }}
+              </p>
+              <details v-if="!winServiceBusy && store.winServiceHistory.value.length" class="small muted">
+                <summary>{{ tr('近期服务错误记录') }}</summary>
+                <p v-for="entry in store.winServiceHistory.value" :key="entry">{{ entry }}</p>
+              </details>
+            </template>
+            <div class="linux-tun-actions" data-testid="win-service-actions">
+              <button
+                v-if="!winServiceInstalled && !retryRepair"
+                type="button"
+                class="btn primary sm"
+                :disabled="winServiceBusy || winServiceChecking"
+                data-testid="win-service-install"
+                @click="store.installWinService()"
+              >
+                <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="shield" :size="14" />{{ winServiceBusy ? tr('正在处理…') : tr('安装服务') }}
+              </button>
+              <button
+                v-else-if="retryRepair || winServiceStatus?.state === 'needs_repair'"
+                type="button"
+                class="btn primary sm"
+                :disabled="winServiceBusy || winServiceChecking"
+                data-testid="win-service-repair"
+                @click="store.repairWinService()"
+              >
+                <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="shield" :size="14" />{{ retryRepair ? tr('重试修复') : tr('修复服务') }}
+              </button>
+              <button
+                v-else
+                type="button"
+                class="btn sm"
+                :disabled="winServiceBusy || winServiceChecking"
+                data-testid="win-service-restart"
+                @click="store.restartWinService()"
+              >
+                <span v-if="winServiceBusy" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="refresh" :size="14" />{{ tr('重启服务') }}
+              </button>
+              <div ref="winServiceMenuAnchor" class="menu-anchor">
+                <button
+                  type="button"
+                  class="icon-btn sm menu-trigger"
+                  :disabled="winServiceBusy"
+                  :title="tr('更多操作')"
+                  :aria-label="tr('更多操作')"
+                  aria-haspopup="menu"
+                  :aria-expanded="winServiceMenuOpen"
+                  data-testid="win-service-more"
+                  @click="winServiceMenuOpen = !winServiceMenuOpen"
                 >
-                  <Icon
-                    :name="proc.protected ? 'shield' : isProcessSelected(proc.name) ? 'check' : 'plus'"
-                    :size="13"
-                  />
-                  <span class="app-split-proc-main">
-                    <span class="mono small">{{ proc.name }}</span>
-                    <span v-if="proc.path" class="muted small ellipsis app-split-proc-path" :title="proc.path">{{ proc.path }}</span>
-                  </span>
-                  <span v-if="proc.protected" class="srow-badge" data-testid="desktop-process-protected">{{ tr('已保护') }}</span>
+                  <Icon name="more" :size="15" />
                 </button>
-              </li>
-            </ul>
-            <p v-else class="muted small">
-              {{ processLoading ? tr('正在读取…') : bi('未找到匹配的运行中进程', 'No matching running processes found') }}
-            </p>
-          </div>
-        </div>
-      </template>
-    </SettingsSection>
+                <Menu
+                  :open="winServiceMenuOpen"
+                  :items="winServiceMenuItems"
+                  :anchor="winServiceMenuAnchor"
+                  :label="tr('后台服务模式')"
+                  @select="onWinServiceMenuSelect"
+                  @close="winServiceMenuOpen = false"
+                />
+              </div>
+            </div>
+          </SettingsRow>
+          <SettingsRow
+            v-if="showLinuxAuth"
+            :title="tr('Linux TUN 权限授权')"
+            :description="linuxAuthDescription"
+            :badge="linuxAuthBadge"
+            setting="tun-linux-auth"
+            :stacked="compact"
+            data-testid="linux-tun-auth"
+          >
+            <template #below>
+              <p v-if="tunDeniedHint" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-denied">
+                <Icon name="alert" :size="13" /><span>{{ tunDeniedHint }}</span>
+              </p>
+              <p v-if="linuxError" class="field-error small linux-tun-note" role="alert" data-testid="linux-tun-error">
+                <Icon name="alert" :size="13" /><span>{{ tr(linuxError) }}</span>
+              </p>
+              <p v-else-if="linuxStatus && !linuxStatus.ready && !linuxStatus.pkexec_available" class="muted small linux-tun-note" data-testid="linux-tun-no-pkexec">
+                <Icon name="info" :size="13" /><span>{{ tr('未找到 pkexec，请复制下方命令在终端中执行授权') }}</span>
+              </p>
+              <code v-if="linuxStatus?.sudo_command && !linuxStatus.ready" class="linux-tun-cmd mono small" data-testid="linux-tun-command">{{ linuxStatus.sudo_command }}</code>
+            </template>
+            <div class="linux-tun-actions">
+              <button
+                v-if="linuxStatus && !linuxStatus.ready && linuxStatus.pkexec_available"
+                type="button"
+                class="btn primary sm"
+                :disabled="Boolean(store.busy.linuxTun) || linuxChecking"
+                data-testid="linux-tun-authorize"
+                @click="authorizeLinux"
+              >
+                <span v-if="store.busy.linuxTun" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="shield" :size="14" />{{ store.busy.linuxTun ? tr('正在授权…') : tr('图形授权') }}
+              </button>
+              <button
+                v-if="linuxStatus?.sudo_command"
+                type="button"
+                class="btn sm"
+                data-testid="linux-tun-copy-cmd"
+                @click="copyLinuxCommand"
+              >
+                <Icon name="copy" :size="14" />{{ tr('复制授权命令') }}
+              </button>
+              <button
+                type="button"
+                class="icon-btn sm"
+                :disabled="linuxChecking || Boolean(store.busy.linuxTun)"
+                :title="tr('重新检测')"
+                :aria-label="tr('重新检测')"
+                data-testid="linux-tun-recheck"
+                @click="refreshLinuxTunStatus"
+              >
+                <Icon name="refresh" :size="14" :class="{ spin: linuxChecking }" />
+              </button>
+            </div>
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection :title="tr('路由')">
+          <SettingsRow :title="tr('自动设置路由')" :description="rustKernel ? tr('按路由范围安装系统路由；关闭后需自行配置') : tr('把全局流量路由到 TUN 网卡；关闭后需要自行配置路由')" setting="tun-auto-route">
+            <Toggle :model-value="tun.auto_route" :label="tr('自动设置路由')" :disabled="busy" @update:model-value="(on) => saveTun({ auto_route: on })" />
+          </SettingsRow>
+        </SettingsSection>
+
+        <SettingsSection collapsible :customized="tunAdvancedCount > 0" :title="tunAdvancedTitle" :summary="tunAdvancedSummary" data-testid="tun-advanced">
+          <SettingsRow v-if="rustKernel" :title="tr('协议栈')" :description="tr('Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包')" setting="tun-stack" />
+          <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
+            <Segmented
+              :model-value="tun.stack"
+              :options="STACKS"
+              size="sm"
+              :label="tr('协议栈')"
+              :disabled="busy"
+              data-testid="tun-stack"
+              @update:model-value="(stack) => saveTun({ stack })"
+            />
+          </SettingsRow>
+          <SettingsRow :title="tr('严格路由')" :description="strictRouteHint" setting="tun-strict-route">
+            <Toggle :model-value="tun.strict_route" :label="tr('严格路由')" :disabled="busy" @update:model-value="(on) => saveTun({ strict_route: on })" />
+          </SettingsRow>
+          <template v-if="!store.isAndroid.value">
+            <SettingsRow
+              v-for="route in ROUTES"
+              :key="route.key"
+              nav
+              :title="route.title"
+              :description="route.hint"
+              :badge="tun[route.key] != null ? tr('已覆盖') : undefined"
+              :value="routeValue(route.key, route.config)"
+              :setting="route.setting"
+              :data-testid="`open-${route.setting}`"
+              @open="editing = route.key"
+            />
+          </template>
+          <SettingsRow :title="tr('自动选择出口网卡')" :description="tr('避免代理流量绕回 TUN 造成回环')" setting="tun-auto-detect">
+            <Toggle
+              :model-value="tun.auto_detect_interface"
+              :label="tr('自动选择出口网卡')"
+              :disabled="busy"
+              @update:model-value="(on) => saveTun({ auto_detect_interface: on })"
+            />
+          </SettingsRow>
+          <SettingsRow
+            nav
+            :title="tr('DNS 劫持')"
+            :description="tr('把发往这些地址的 DNS 查询交给内核')"
+            :value="listSummary(tun.dns_hijack, tr('未设置'))"
+            setting="tun-dns-hijack"
+            data-testid="open-tun-dns-hijack"
+            @open="editing = 'dns_hijack'"
+          />
+          <SettingsRow title="MTU" :description="tr('一般保持默认；遇到大包问题可调小，例如 1400')" setting="tun-mtu">
+            <template #below>
+              <span v-if="mtuError" id="tun-mtu-error" class="field-error small" role="alert" data-testid="tun-error"><Icon name="alert" :size="13" />{{ mtuError }}</span>
+            </template>
+            <div class="inline-field">
+              <input
+                v-model="mtu"
+                class="input sm mono srow-input short"
+                inputmode="numeric"
+                placeholder="1500"
+                aria-label="MTU"
+                :aria-invalid="mtuError ? 'true' : undefined"
+                :aria-describedby="mtuError ? 'tun-mtu-error' : undefined"
+                data-testid="tun-mtu"
+                @focus="focused = 'mtu'"
+                @input="mtuError = null"
+                @blur="commitMtu()"
+                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              />
+              <button
+                v-if="mtuDirty || mtuError"
+                type="button"
+                class="btn primary sm"
+                :disabled="busy"
+                data-testid="save-tun-mtu"
+                @mousedown.prevent
+                @click="commitMtu()"
+              >{{ tr('保存') }}</button>
+            </div>
+          </SettingsRow>
+          <SettingsRow :title="tr('网卡名称')" :description="tr('留空由内核决定（macOS 需为 utun 开头）')" setting="tun-device" :stacked="compact">
+            <template #below>
+              <span v-if="deviceError" id="tun-device-error" class="field-error small" role="alert" data-testid="tun-device-error"><Icon name="alert" :size="13" />{{ deviceError }}</span>
+            </template>
+            <div class="inline-field">
+              <input
+                v-model="device"
+                class="input sm mono srow-input"
+                :placeholder="tr('自动')"
+                spellcheck="false"
+                :aria-label="tr('网卡名称')"
+                :aria-invalid="deviceError ? 'true' : undefined"
+                :aria-describedby="deviceError ? 'tun-device-error' : undefined"
+                data-testid="tun-device"
+                @focus="focused = 'device'"
+                @input="deviceError = null"
+                @blur="commitDevice()"
+                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              />
+              <button
+                v-if="deviceDirty || deviceError"
+                type="button"
+                class="btn primary sm"
+                :disabled="busy"
+                data-testid="save-tun-device"
+                @mousedown.prevent
+                @click="commitDevice()"
+              >{{ tr('保存') }}</button>
+            </div>
+          </SettingsRow>
+        </SettingsSection>
+
+        </template>
+
+        <!-- Right below the groups it resets; the protections and split routing after it are not touched. -->
+        <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
+      </div>
+      <div class="settings-col">
+        <SettingsSection v-if="!isAppleTunnel" :title="tr('断网保护')" data-testid="kill-switch-section">
+          <KillSwitchRow setting="kill-switch" />
+        </SettingsSection>
+
+        <!-- Desktop per-app / per-process split routing (R6) -->
+        <SettingsSection
+          v-if="showDesktopAppSplit"
+          :title="tr('分应用 / 分进程分流')"
+          :description="tr('按进程名或路径排除直连，或仅代理指定应用')"
+          data-testid="desktop-app-split-section"
+        >
+          <SettingsRow
+            :title="tr('启用分应用 / 分进程分流')"
+            :description="splitSupported ? tr('Billow 与内核进程会自动保护，不会被错误阻断或纳入循环') : splitUnsupportedMessage"
+            setting="desktop-app-split"
+            data-testid="desktop-app-split-row"
+          >
+            <template #below>
+              <p
+                v-if="!splitSupported"
+                class="backup-note warn small app-split-note"
+                role="status"
+                data-testid="desktop-app-split-unsupported"
+              >
+                <Icon name="info" :size="13" />
+                <span>{{ splitUnsupportedMessage }}</span>
+              </p>
+            </template>
+            <Toggle
+              :model-value="splitSupported && desktopSplit.enabled"
+              :disabled="!splitSupported || desktopSplitBusy"
+              :label="tr('启用分应用 / 分进程分流')"
+              data-testid="desktop-app-split-toggle"
+              @update:model-value="toggleDesktopSplitEnabled"
+            />
+          </SettingsRow>
+
+          <template v-if="splitSupported && desktopSplit.enabled">
+            <SettingsRow :title="bi('分流模式', 'Split mode')" stacked data-testid="desktop-app-split-mode-row">
+              <Segmented
+                :model-value="desktopSplit.mode"
+                :options="SPLIT_MODES"
+                size="sm"
+                :label="bi('分流模式', 'Split mode')"
+                :disabled="desktopSplitBusy"
+                data-testid="desktop-app-split-mode"
+                @update:model-value="(mode) => updateDesktopSplit({ mode })"
+              />
+            </SettingsRow>
+
+            <div class="srow srow-info app-split-panel" data-testid="desktop-app-split-editor">
+              <div class="app-split-selected" data-testid="desktop-app-split-list">
+                <span v-if="!desktopSplit.processes.length" class="muted small">
+                  {{ bi('尚未添加任何进程，可从下方运行中进程勾选或手动输入', 'No processes added yet. Pick from running processes below or enter manually.') }}
+                </span>
+                <span
+                  v-for="proc in desktopSplit.processes"
+                  :key="proc"
+                  class="chip app-split-chip"
+                  data-testid="desktop-app-split-item"
+                  :data-process="proc"
+                >
+                  <span class="mono small">{{ proc }}</span>
+                  <button
+                    type="button"
+                    class="icon-btn xs"
+                    :disabled="desktopSplitBusy"
+                    :aria-label="tr('删除 {0}', { 0: proc })"
+                    data-testid="desktop-app-split-remove"
+                    @click="removeSplitProcess(proc)"
+                  >
+                    <Icon name="x" :size="12" />
+                  </button>
+                </span>
+              </div>
+
+              <form class="app-split-manual" @submit.prevent="addManualProcess">
+                <input
+                  v-model="manualProcess"
+                  class="input sm mono grow"
+                  type="text"
+                  spellcheck="false"
+                  :placeholder="tr('手动输入进程名或完整路径')"
+                  :aria-label="tr('手动输入进程名或完整路径')"
+                  :disabled="desktopSplitBusy"
+                  data-testid="desktop-app-split-manual-input"
+                  @input="manualProcessError = null"
+                />
+                <button
+                  type="submit"
+                  class="btn sm"
+                  :disabled="desktopSplitBusy || !manualProcess.trim()"
+                  data-testid="desktop-app-split-add"
+                >
+                  <Icon name="plus" :size="14" />{{ tr('添加进程') }}
+                </button>
+              </form>
+              <p v-if="manualProcessError" class="field-error small" role="alert" data-testid="desktop-app-split-manual-error">
+                <Icon name="alert" :size="13" /><span>{{ manualProcessError }}</span>
+              </p>
+
+              <div class="app-split-picker" data-testid="desktop-app-split-picker">
+                <div class="app-split-picker-head">
+                  <span class="small muted">{{ tr('选择运行中进程') }}</span>
+                  <span class="grow" />
+                  <input
+                    v-model="processQuery"
+                    class="input sm app-split-search"
+                    type="search"
+                    :placeholder="bi('筛选进程', 'Filter processes')"
+                    :aria-label="bi('筛选进程', 'Filter processes')"
+                    data-testid="desktop-app-split-search"
+                  />
+                  <button
+                    type="button"
+                    class="btn ghost sm"
+                    :disabled="processLoading || desktopSplitBusy"
+                    data-testid="desktop-app-split-refresh"
+                    @click="refreshDesktopProcesses"
+                  >
+                    <Icon name="refresh" :size="13" :class="{ spin: processLoading }" />{{ tr('刷新进程列表') }}
+                  </button>
+                </div>
+                <p v-if="processError" class="field-error small" role="alert">
+                  <Icon name="alert" :size="13" /><span>{{ processError }}</span>
+                </p>
+                <ul v-else-if="filteredProcesses.length" class="app-split-proc-list">
+                  <li
+                    v-for="proc in filteredProcesses"
+                    :key="`${proc.name}|${proc.path ?? ''}`"
+                    class="app-split-proc-row"
+                  >
+                    <button
+                      type="button"
+                      class="app-split-proc-btn"
+                      :class="{ selected: isProcessSelected(proc.name), protected: proc.protected }"
+                      :disabled="proc.protected || desktopSplitBusy"
+                      :aria-pressed="isProcessSelected(proc.name)"
+                      :data-testid="`desktop-process-${proc.name}`"
+                      @click="toggleDiscoveredProcess(proc.name, proc.protected)"
+                    >
+                      <Icon
+                        :name="proc.protected ? 'shield' : isProcessSelected(proc.name) ? 'check' : 'plus'"
+                        :size="13"
+                      />
+                      <span class="app-split-proc-main">
+                        <span class="mono small">{{ proc.name }}</span>
+                        <span v-if="proc.path" class="muted small ellipsis app-split-proc-path" :title="proc.path">{{ proc.path }}</span>
+                      </span>
+                      <span v-if="proc.protected" class="srow-badge" data-testid="desktop-process-protected">{{ tr('已保护') }}</span>
+                    </button>
+                  </li>
+                </ul>
+                <p v-else class="muted small">
+                  {{ processLoading ? tr('正在读取…') : bi('未找到匹配的运行中进程', 'No matching running processes found') }}
+                </p>
+              </div>
+            </div>
+          </template>
+        </SettingsSection>
+      </div>
+    </div>
 
     <ListEditorDialog
       :open="Boolean(editor)"
@@ -1249,6 +1254,6 @@ watch(
   flex: 1;
 }
 .app-split-proc-path {
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 </style>

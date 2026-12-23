@@ -300,10 +300,10 @@ pre,
 .shell.chrome-windows:not(.compact) .main {
   margin-top: 0;
 }
-.shell:not(.compact) .main > .page:not(.connections):not(.logs):not(.rules):not(.resources) {
-  width: 100%;
-  max-width: var(--content-max);
-  margin-inline: auto;
+/* Page columns follow the panel, not the window, so folding the sidebar takes effect at once.
+   Phones keep media queries: a container would re-anchor their fixed bars in older WebKit. */
+.shell:not(.compact) .main {
+  container: main / inline-size;
 }
 
 /* Desktop Sidebar (borderless rail on the window canvas) */
@@ -1031,10 +1031,10 @@ html[data-keyboard] .compact .tabbar {
   align-items: center;
   padding: var(--space-2) var(--space-3) 0;
   max-width: var(--content-max);
-  margin: 0 auto;
+  margin: 0;
 }
 .context-return-bar {
-  padding: var(--space-3) var(--space-6) 0;
+  padding: var(--space-3) var(--page-pad-x) 0;
 }
 .context-return-bar + .page {
   padding-top: var(--space-2);
@@ -1123,29 +1123,12 @@ html[data-keyboard] .compact .tabbar {
   width: 100%;
   max-width: var(--content-max);
   min-width: 0;
-  margin: 0 auto;
+  margin: 0;
   padding: var(--page-pad) var(--page-pad-x) calc(var(--page-pad) + var(--space-4));
   display: flex;
   flex-direction: column;
   gap: var(--row-gap);
 }
-.page.settings {
-  max-width: 960px;
-}
-@media (min-width: 1640px) {
-  .shell:not(.compact) .page {
-    max-width: 1380px;
-  }
-  .shell:not(.compact) .page.settings {
-    max-width: 1040px;
-  }
-}
-@media (min-width: 2200px) {
-  .shell:not(.compact) .page {
-    max-width: 1680px;
-  }
-}
-
 .page-head,
 .large-title-header {
   display: flex;
@@ -1189,7 +1172,7 @@ html[data-keyboard] .compact .tabbar {
 }
 
 /* Small desktop windows: crowded header actions drop below the title instead of squeezing it. */
-@media (max-width: 960px) {
+@container main (max-width: 740px) {
   .shell:not(.compact) .page.profiles .page-head {
     flex-wrap: wrap;
   }
@@ -3319,8 +3302,8 @@ html.compact[data-keyboard] .modal-foot {
   display: flex;
   align-items: center;
   gap: 10px;
-  min-height: 36px;
-  padding: 7px 11px;
+  min-height: var(--menu-item-h);
+  padding: calc(7px - var(--tighten)) 11px;
   border-radius: 9px;
   text-align: left;
   font-size: var(--type-footnote);
@@ -3427,7 +3410,7 @@ html.compact[data-keyboard] .modal-foot {
   background: color-mix(in srgb, var(--hover) 68%, transparent);
 }
 .menu-submenu .menu-subitem {
-  min-height: 34px;
+  min-height: calc(var(--menu-item-h) - 2px);
   padding: 6px 10px;
   border-radius: 7px;
 }
@@ -3441,7 +3424,7 @@ html.compact[data-keyboard] .modal-foot {
 .menu .menu-inline-item {
   justify-content: center;
   gap: 6px;
-  min-height: 34px;
+  min-height: calc(var(--menu-item-h) - 2px);
   padding: 6px 8px;
   border-radius: 8px;
   background: color-mix(in srgb, var(--hover) 58%, transparent);
@@ -4644,7 +4627,7 @@ html.compact[data-keyboard] .modal-foot {
 }
 .cfg-search {
   min-width: 0;
-  height: 32px;
+  height: var(--control-h-sm);
 }
 .cfg-sources {
   flex: none;

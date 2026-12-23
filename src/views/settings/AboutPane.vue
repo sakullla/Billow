@@ -49,66 +49,71 @@ async function copyDataDir() {
 </script>
 
 <template>
-  <section class="about-hero" data-setting="about" data-testid="settings-about">
-    <div class="about-hero-main">
-      <BrandMark size="xl" />
-      <div class="about-hero-text">
-        <div class="about-hero-head">
-          <h3>{{ product }}</h3>
-          <span class="about-hero-versions mono">
-            <span class="about-version-pill">v{{ app?.version ?? '—' }}</span>
-            <span v-if="distinctKernelVersion" class="about-version-pill muted">{{ distinctKernelVersion }}</span>
-          </span>
+  <div class="settings-cols">
+    <div class="settings-col">
+      <section class="about-hero" data-setting="about" data-testid="settings-about">
+        <div class="about-hero-main">
+          <BrandMark size="xl" />
+          <div class="about-hero-text">
+            <div class="about-hero-head">
+              <h3>{{ product }}</h3>
+              <span class="about-hero-versions mono">
+                <span class="about-version-pill">v{{ app?.version ?? '—' }}</span>
+                <span v-if="distinctKernelVersion" class="about-version-pill muted">{{ distinctKernelVersion }}</span>
+              </span>
+            </div>
+            <p class="muted about-hero-tagline">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
+          </div>
         </div>
-        <p class="muted about-hero-tagline">{{ tr('跨平台代理客户端 · GPL-3.0') }}</p>
-      </div>
-    </div>
-    <div class="about-hero-actions">
-      <button type="button" class="btn ghost sm" :title="REPO_URL" data-testid="open-repo" @click="openRepo">
-        <Icon name="github" :size="15" />{{ REPO_LABEL }}<Icon name="external" :size="12" />
-      </button>
-    </div>
-  </section>
-
-  <SettingsSection v-if="!serverMode" :title="tr('应用更新')">
-    <div data-setting="app-update" class="about-update">
-      <AppUpdateCard variant="row" hide-brand />
-    </div>
-  </SettingsSection>
-
-  <SettingsSection :title="tr('本地数据')">
-    <div class="srow srow-datadir" data-setting="data-dir" data-testid="data-dir-row">
-      <div class="datadir-head">
-        <div class="srow-main">
-          <span class="srow-title">{{ tr('数据目录') }}</span>
-          <span class="srow-desc">{{ tr('存放订阅配置、覆写库、规则与本地快照') }}</span>
-        </div>
-        <div class="about-data-actions">
-          <button
-            v-if="!isMobile && !serverMode"
-            type="button"
-            class="btn sm"
-            :disabled="openingDataDir"
-            data-testid="open-data-dir"
-            @click="openDataDir"
-          >
-            <span v-if="openingDataDir" class="spinner xs" aria-hidden="true" />
-            <Icon v-else name="external" :size="14" />{{ tr('打开目录') }}
-          </button>
-          <button
-            v-if="dataDir"
-            type="button"
-            class="btn ghost sm"
-            data-testid="copy-data-dir"
-            @click="copyDataDir"
-          >
-            <Icon name="copy" :size="14" />{{ tr('复制路径') }}
+        <div class="about-hero-actions">
+          <button type="button" class="btn ghost sm" :title="REPO_URL" data-testid="open-repo" @click="openRepo">
+            <Icon name="github" :size="15" />{{ REPO_LABEL }}<Icon name="external" :size="12" />
           </button>
         </div>
-      </div>
-      <code v-if="dataDir" class="data-dir-path mono" data-testid="data-dir-path">{{ dataDir }}</code>
+      </section>
+
+      <SettingsSection v-if="!serverMode" :title="tr('应用更新')">
+        <div data-setting="app-update" class="about-update">
+          <AppUpdateCard variant="row" hide-brand />
+        </div>
+      </SettingsSection>
     </div>
-  </SettingsSection>
+    <div class="settings-col">
+      <SettingsSection :title="tr('本地数据')">
+        <div class="srow srow-datadir" data-setting="data-dir" data-testid="data-dir-row">
+          <div class="datadir-head">
+            <div class="srow-main">
+              <span class="srow-title">{{ tr('数据目录') }}</span>
+              <span class="srow-desc">{{ tr('存放订阅配置、覆写库、规则与本地快照') }}</span>
+            </div>
+            <div class="about-data-actions">
+              <button
+                v-if="!isMobile && !serverMode"
+                type="button"
+                class="btn sm"
+                :disabled="openingDataDir"
+                data-testid="open-data-dir"
+                @click="openDataDir"
+              >
+                <span v-if="openingDataDir" class="spinner xs" aria-hidden="true" />
+                <Icon v-else name="external" :size="14" />{{ tr('打开目录') }}
+              </button>
+              <button
+                v-if="dataDir"
+                type="button"
+                class="btn ghost sm"
+                data-testid="copy-data-dir"
+                @click="copyDataDir"
+              >
+                <Icon name="copy" :size="14" />{{ tr('复制路径') }}
+              </button>
+            </div>
+          </div>
+          <code v-if="dataDir" class="data-dir-path mono" data-testid="data-dir-path">{{ dataDir }}</code>
+        </div>
+      </SettingsSection>
+    </div>
+  </div>
 </template>
 
 <style scoped>

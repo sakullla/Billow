@@ -1116,7 +1116,7 @@ onBeforeUnmount(() => {
   .traffic-table tbody tr[data-key] td.num::before {
     content: attr(data-label);
     font-family: var(--font);
-    font-size: 11px;
+    font-size: max(var(--font-min), 11px);
     font-weight: 500;
     color: var(--text-3);
   }
@@ -1180,7 +1180,7 @@ onBeforeUnmount(() => {
 :global(.compact .traffic-table tbody tr[data-key] td.num::before) {
   content: attr(data-label);
   font-family: var(--font);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 500;
   color: var(--text-3);
 }

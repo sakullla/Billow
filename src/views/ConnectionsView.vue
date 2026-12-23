@@ -30,6 +30,7 @@ import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } f
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList, type DynamicHeightUpdate } from '../lib/ui/dynamicVirtual'
 import { overlayDepth, registerLayer } from '../lib/ui/focus'
+import { densityRows } from '../lib/ui/density'
 import { useVirtualList } from '../lib/ui/virtual'
 import {
   VISUAL_RULE_TYPES,
@@ -94,7 +95,8 @@ const AGG_CLOSED_SORTS: { id: AggregateSortKey; label: string }[] = [
   { id: 'upload', get label() { return tr('上传') } },
 ]
 
-const TABLE_ROW = 40
+/** Same number as --conn-row-h, which pins the rendered rows. */
+const tableRow = () => densityRows.value.connection
 const CARD_ROW = 92
 /** Phone rows sit flush in one grouped list (hairline separators, no gap). */
 const CARD_GAP = 0
@@ -983,7 +985,7 @@ const tableScroll = ref<HTMLElement | null>(null)
 const cardScroll = ref<HTMLElement | null>(null)
 const aggTableScroll = ref<HTMLElement | null>(null)
 const aggCardScroll = ref<HTMLElement | null>(null)
-const table = useVirtualList(computed(() => rows.value.length), TABLE_ROW, 6)
+const table = useVirtualList(computed(() => rows.value.length), tableRow, 6, tableScroll)
 const cards = useDynamicVirtualList(
   computed(() => rows.value.length),
   {
@@ -995,7 +997,7 @@ const cards = useDynamicVirtualList(
     },
   },
 )
-const aggTable = useVirtualList(computed(() => aggregatedRows.value.length), TABLE_ROW, 6)
+const aggTable = useVirtualList(computed(() => aggregatedRows.value.length), tableRow, 6, aggTableScroll)
 const aggCards = useVirtualList(computed(() => aggregatedRows.value.length), AGG_CARD_ROW, 4)
 const tableRows = computed(() => rows.value.slice(table.window.value.start, table.window.value.end))
 const cardRows = computed(() => rows.value.slice(cards.window.value.start, cards.window.value.end))
@@ -1516,8 +1518,8 @@ function stepSelection(delta: -1 | 1) {
   openDetail(target)
   const scroller = tableScroll.value
   if (scroller && !props.compact) {
-    const rowTop = nextIndex * TABLE_ROW
-    const rowBottom = rowTop + TABLE_ROW
+    const rowTop = nextIndex * tableRow()
+    const rowBottom = rowTop + tableRow()
     const vp = scroller.clientHeight || 600
     if (rowTop < scroller.scrollTop) {
       scroller.scrollTop = rowTop
@@ -3691,7 +3693,7 @@ function onMore(item: MenuItem) {
 .conn-list .conn-speed-inline {
   flex: none;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   letter-spacing: -0.02em;
 }
 .conn-list .conn-bytes-inline {
@@ -3700,7 +3702,7 @@ function onMore(item: MenuItem) {
   gap: 5px;
   flex: none;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   letter-spacing: -0.02em;
 }
 .conn-list .conn-card-foot {
@@ -3715,7 +3717,7 @@ function onMore(item: MenuItem) {
   margin-left: auto;
   min-width: 0;
   max-width: 100%;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 .conn-list .conn-foot-meta .conn-process {
   max-width: 92px;
@@ -3774,7 +3776,7 @@ function onMore(item: MenuItem) {
   flex-direction: column;
   align-items: flex-end;
   line-height: 1.15;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 /* Type over content, like the stacked speeds: config types such as DOMAIN-KEYWORD
    would otherwise push the content out of the column in the default window. */
@@ -3788,16 +3790,16 @@ function onMore(item: MenuItem) {
 .rule-payload-inline {
   font-size: var(--text-xs);
 }
-/* The desktop tables are virtualized at a fixed TABLE_ROW pitch. Pin every data
+/* The desktop tables are virtualized at the --conn-row-h pitch. Pin every data
    row to it so live content (stacked ↓/↑ speeds, wrapping pills) can never grow
    a row; otherwise scrollHeight changes each poll and the list jumps while
    scrolling. Cells center their content inside the fixed height. */
 .conn-table tbody tr:not(.v-spacer) {
-  height: 40px;
+  height: var(--conn-row-h);
 }
 .conn-table tbody tr:not(.v-spacer) > td {
-  height: 40px;
-  max-height: 40px;
+  height: var(--conn-row-h);
+  max-height: var(--conn-row-h);
   padding-top: 0;
   padding-bottom: 0;
   box-sizing: border-box;
@@ -3881,7 +3883,7 @@ function onMore(item: MenuItem) {
 }
 .smart-event-time {
   flex: none;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
 }

@@ -740,7 +740,7 @@ async function confirmClear() {
 .snap-checkpoint-input {
   flex: 2 1 220px;
   min-width: 180px;
-  height: 34px;
+  height: var(--input-h-sm);
   padding: 0 10px;
   border: 1px solid var(--border-input);
   border-radius: var(--radius-control);

@@ -225,7 +225,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 40px;
+  min-height: calc(40px - 2 * var(--tighten));
   padding: 4px 0;
 }
 .hotkey-row + .hotkey-row {
@@ -244,7 +244,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-width: 128px;
-  height: 30px;
+  height: var(--chip-h);
   padding: 0 10px;
   border-radius: 8px;
   border: 1px dashed var(--border-input);

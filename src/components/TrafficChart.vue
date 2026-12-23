@@ -463,7 +463,7 @@ const label = computed(() =>
   background: color-mix(in srgb, var(--surface) 94%, transparent);
   box-shadow: 0 1px 3px rgba(22, 23, 26, 0.08);
   color: var(--text-2);
-  font-size: 10.5px;
+  font-size: max(var(--font-min), 10.5px);
   font-weight: 560;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
@@ -480,7 +480,7 @@ const label = computed(() =>
 
 :global(.compact .chart-readout) {
   gap: 8px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
 }
 
 @media (prefers-reduced-motion: reduce) {

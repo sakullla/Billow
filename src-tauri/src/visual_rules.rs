@@ -370,13 +370,13 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
                 return Err(format!("DOMAIN-SUFFIX 不支持 '=' 前缀：「{trimmed}」"));
             }
             if trimmed.chars().any(char::is_whitespace) {
-                return Err(format!("域名后缀不能包含空格：「{trimmed}」"));
+                return Err(format!("DOMAIN-SUFFIX 不能包含空格：「{trimmed}」"));
             }
             normalize_domain_suffix(trimmed)
         }
         VisualRuleType::DomainKeyword => {
             if trimmed.chars().any(char::is_whitespace) || trimmed.len() > 253 {
-                return Err(format!("域名关键字格式无效：「{trimmed}」"));
+                return Err(format!("DOMAIN-KEYWORD 格式无效：「{trimmed}」"));
             }
             Ok(trimmed.to_ascii_lowercase())
         }
@@ -442,7 +442,7 @@ pub fn validate_and_normalize_value(kind: VisualRuleType, raw: &str) -> Result<S
 
 fn normalize_domain_wildcard(raw: &str) -> Result<String, String> {
     if raw.chars().any(char::is_whitespace) {
-        return Err(format!("域名通配符不能包含空格：「{raw}」"));
+        return Err(format!("DOMAIN-WILDCARD 不能包含空格：「{raw}」"));
     }
     let cleaned = raw.trim_end_matches('.').to_ascii_lowercase();
     if cleaned.is_empty() || cleaned.len() > 253 {
@@ -510,7 +510,7 @@ fn normalize_domain_suffix(raw: &str) -> Result<String, String> {
         .trim_start_matches('.')
         .to_ascii_lowercase();
     if cleaned.is_empty() || cleaned.len() > 253 {
-        return Err(format!("域名后缀格式无效：「{raw}」，例如 openai.com、local 或 cn"));
+        return Err(format!("DOMAIN-SUFFIX 格式无效：「{raw}」，例如 openai.com、local 或 cn"));
     }
     for label in cleaned.split('.') {
         if label.is_empty()
@@ -522,7 +522,7 @@ fn normalize_domain_suffix(raw: &str) -> Result<String, String> {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-')
         {
             return Err(format!(
-                "域名后缀格式无效：「{raw}」，仅支持字母、数字、连字符和点号"
+                "DOMAIN-SUFFIX 格式无效：「{raw}」，仅支持字母、数字、连字符和点号"
             ));
         }
     }
@@ -890,6 +890,20 @@ mod tests {
         assert_eq!(single_labels[0].format_rule_line(), "DOMAIN-SUFFIX,local,DIRECT");
         assert_eq!(single_labels[1].format_rule_line(), "DOMAIN-SUFFIX,lan,DIRECT");
         assert_eq!(single_labels[2].format_rule_line(), "DOMAIN-SUFFIX,cn,DIRECT");
+    }
+
+    #[test]
+    fn value_errors_name_rule_types_in_config_syntax() {
+        for (kind, value, name) in [
+            (VisualRuleType::DomainSuffix, "a b.com", "DOMAIN-SUFFIX"),
+            (VisualRuleType::DomainSuffix, "bad_suffix!.com", "DOMAIN-SUFFIX"),
+            (VisualRuleType::DomainKeyword, "two words", "DOMAIN-KEYWORD"),
+            (VisualRuleType::DomainWildcard, "*. example.com", "DOMAIN-WILDCARD"),
+        ] {
+            let error = validate_and_normalize_value(kind, value).unwrap_err();
+            assert!(error.starts_with(name), "{error}");
+            assert!(!error.contains("域名后缀") && !error.contains("域名关键字"), "{error}");
+        }
     }
 
     #[test]

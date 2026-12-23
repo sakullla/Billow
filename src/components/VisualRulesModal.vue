@@ -2375,7 +2375,7 @@ async function saveAll() {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: right;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   color: var(--muted);
 }
 
@@ -2411,7 +2411,7 @@ async function saveAll() {
   background: transparent;
   padding: 2px 0;
   color: var(--text-2);
-  font-size: 12.5px;
+  font-size: var(--type-footnote);
   font-weight: 500;
   cursor: pointer;
 }
@@ -2755,7 +2755,7 @@ async function saveAll() {
   border-radius: var(--radius-xs);
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   font-weight: 500;
   white-space: nowrap;
 }
@@ -2823,7 +2823,7 @@ async function saveAll() {
   border-radius: var(--radius-xs);
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   white-space: nowrap;
 }
 
@@ -2897,7 +2897,7 @@ async function saveAll() {
 
 .vr-type-group-head {
   padding: 4px 8px 2px;
-  font-size: 11px;
+  font-size: max(var(--font-min), 11px);
   font-weight: 600;
   color: var(--muted);
   letter-spacing: 0.02em;
@@ -2932,7 +2932,7 @@ async function saveAll() {
 }
 
 .vr-type-opt-desc {
-  font-size: 11.5px;
+  font-size: max(var(--font-min), 11.5px);
   line-height: 1.35;
 }
 
