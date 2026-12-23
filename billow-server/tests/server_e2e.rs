@@ -16,9 +16,34 @@ impl Drop for ServerChild {
     }
 }
 
-fn free_addr() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    listener.local_addr().expect("local addr")
+/// Start the server on a port it picks itself and read the address from its own
+/// output. Picking a port here and releasing it is not safe: a server that
+/// another test spawns at that moment inherits the listener and keeps the port,
+/// which then accepts connections that nobody serves.
+fn spawn_server(command: &mut Command) -> (ServerChild, SocketAddr) {
+    let child = command
+        .args(["--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn billow-server");
+    let mut guard = ServerChild(child);
+    let output = BufReader::new(guard.0.stderr.take().unwrap());
+    let (lines, printed) = std::sync::mpsc::channel();
+    // Reads to the end, so that the server can always write.
+    std::thread::spawn(move || {
+        for line in output.lines().map_while(Result::ok) {
+            let _ = lines.send(line);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    while let Ok(line) = printed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if let Some((_, addr)) = line.split_once("Listen   : http://") {
+            return (guard, addr.trim().parse().expect("listen address"));
+        }
+        seen.push(line);
+    }
+    panic!("billow-server did not report its address: {seen:?}");
 }
 
 fn http_request(
@@ -69,20 +94,8 @@ fn http_bytes(
     (status, head.to_string(), raw[split + 4..].to_vec())
 }
 
-fn wait_ready(addr: SocketAddr) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("billow-server did not start listening on {addr} in time");
-}
-
 #[test]
 fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
-    let addr = free_addr();
     let dir = std::env::temp_dir().join(format!(
         "billow-server-bin-e2e-{}",
         std::time::SystemTime::now()
@@ -93,22 +106,16 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
     std::fs::create_dir_all(&dir).unwrap();
 
     let bin = env!("CARGO_BIN_EXE_billow-server");
-    let child = Command::new(bin)
-        .args([
-            "--listen",
-            &addr.to_string(),
-            "--data-dir",
-            dir.to_str().unwrap(),
-            "--secret",
-            "router-pass-2026",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn billow-server");
-    let _guard = ServerChild(child);
-
-    wait_ready(addr);
+    let (_guard, addr) = spawn_server(
+        Command::new(bin)
+            .args([
+                "--data-dir",
+                dir.to_str().unwrap(),
+                "--secret",
+                "router-pass-2026",
+            ])
+            .stdout(Stdio::null()),
+    );
 
     // 1. Embedded frontend dist/index.html is served at `/` and SPA fallback paths.
     let (status, head, body) = http_request(addr, "GET", "/", &[], "");
@@ -286,20 +293,15 @@ fn real_binary_serves_embedded_spa_enforces_auth_and_runs_rpc() {
 }
 
 fn start_panel(dir: &std::path::Path, args: &[&str]) -> (ServerChild, SocketAddr) {
-    let addr = free_addr();
-    let child = Command::new(env!("CARGO_BIN_EXE_billow-server"))
-        .env_remove("BILLOW_ALLOW_LAN")
-        .env_remove("BILLOW_ENGINE")
-        .env_remove("BILLOW_TUN")
-        .args(["--listen", &addr.to_string(), "--no-auth", "--data-dir"])
-        .arg(dir)
-        .args(args)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let guard = ServerChild(child);
-    wait_ready(addr);
-    (guard, addr)
+    spawn_server(
+        Command::new(env!("CARGO_BIN_EXE_billow-server"))
+            .env_remove("BILLOW_ALLOW_LAN")
+            .env_remove("BILLOW_ENGINE")
+            .env_remove("BILLOW_TUN")
+            .args(["--no-auth", "--data-dir"])
+            .arg(dir)
+            .args(args),
+    )
 }
 
 fn rpc(addr: SocketAddr, command: &str, args: Value) -> Value {
