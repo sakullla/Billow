@@ -335,8 +335,8 @@ async function auditLayout(page) {
         const text = [...el.childNodes].some((node) => node.nodeType === 3 && node.data.trim())
         const size = parseFloat(style.fontSize)
         if (text && root.hasAttribute('data-low-dpi') && (size < 12 || size % 1)) small.add(`${name(el)} ${size}px`)
-        // Single-line controls must not cut their label.
-        if (text && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
+        // Single-line controls and the home tool cards must not cut their label.
+        if ((text || el.matches('.home-tool-sub')) && el.matches('.btn, .segment, .settings-tab, .settings-subtab, .nav-item-label, .home-tool-title, .home-tool-sub, h1, h2') && el.scrollWidth - el.clientWidth > 1 && style.display !== 'inline') {
           found.push(`cut label ${name(el)} "${el.textContent.trim().slice(0, 20)}"`)
         }
         if (!/flex|grid|block/.test(style.display)) continue

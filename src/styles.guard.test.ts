@@ -414,6 +414,15 @@ describe('design system & stylesheet guards', () => {
     expect(settings).toMatch(/@container main \(min-width: 1200px\)/)
   })
 
+  it('gives the home tool cards one row only where English labels fit, and audits their text', () => {
+    const home = readFileSync(join(__dirname, 'styles', 'views', 'home.css'), 'utf8')
+    const uiShots = readFileSync(join(__dirname, '..', 'tool', 'ui-shots.mjs'), 'utf8')
+    const fourAcross = [...home.matchAll(/@container main \(min-width: (\d+)px\) \{\s*\.home-tools-strip \{\s*grid-template-columns: repeat\(4,/g)]
+    expect(fourAcross.map((match) => Number(match[1]))).toEqual([1000])
+    expect(home.match(/repeat\(4,/g)).toHaveLength(1)
+    expect(uiShots).toMatch(/el\.matches\('[^']*\.home-tool-title, \.home-tool-sub/)
+  })
+
   it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {
     const palettesCss = readFileSync(join(__dirname, 'styles', 'palettes.css'), 'utf8')
     const settingsCss = readFileSync(join(__dirname, 'styles', 'views', 'settings.css'), 'utf8')
