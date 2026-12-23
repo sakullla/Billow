@@ -288,9 +288,12 @@ function countRow(data: ConfigOverview, key: string, label: string, to: Overview
 
 /** Group count broken down by type, in the proxy page's own wording. */
 function groupDetail(types: Record<string, number>): string | undefined {
-  const parts = Object.entries(types)
-    .sort((a, b) => b[1] - a[1])
-    .map(([type, count]) => `${groupTypeLabel({ group_type: type, kind: type === 'select' ? 'manual' : 'auto' })} ${count}`)
+  const counts = new Map<string, number>()
+  for (const [type, count] of Object.entries(types)) {
+    const label = groupTypeLabel({ group_type: type, kind: 'auto' })
+    counts.set(label, (counts.get(label) ?? 0) + count)
+  }
+  const parts = [...counts].sort((a, b) => b[1] - a[1]).map(([label, count]) => `${label} ${count}`)
   return parts.length ? parts.join(' · ') : undefined
 }
 

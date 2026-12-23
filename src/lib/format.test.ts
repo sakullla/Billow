@@ -18,6 +18,7 @@ import {
   formatSpeed,
   formatSpeedCompact,
   groupStrategy,
+  groupTypeLabel,
   hostOf,
   isInfoNode,
   listedGroups,
@@ -25,6 +26,7 @@ import {
   redactSecretUrl,
   resolveChain,
   protocolLabel,
+  protocolSearchTerms,
   smartDecisionLabel,
   splitNodePrefix,
   usagePercent,
@@ -42,8 +44,11 @@ describe('connection destination addresses', () => {
 describe('node and group labels', () => {
   it('badges only automatic strategies, never plain select groups', () => {
     expect(autoTypeLabel({ group_type: 'select', kind: 'manual' })).toBe('')
-    expect(autoTypeLabel({ group_type: 'url-test', kind: 'auto' })).toBe('自动')
-    expect(autoTypeLabel({ group_type: 'fallback', kind: 'auto' })).toBe('故障转移')
+    expect(autoTypeLabel({ group_type: 'url-test', kind: 'auto' })).toBe('url-test')
+    expect(autoTypeLabel({ group_type: 'fallback', kind: 'auto' })).toBe('fallback')
+    expect(autoTypeLabel({ group_type: 'Selector', kind: 'manual' })).toBe('')
+    expect(groupTypeLabel({ group_type: 'Selector', kind: 'manual' })).toBe('select')
+    expect(groupTypeLabel({ group_type: 'LoadBalance', kind: 'auto' })).toBe('load-balance')
   })
 
   it('splits a provider tag off the front of a node name', () => {
@@ -127,7 +132,10 @@ describe('format', () => {
 
   it('labels protocols and hosts', () => {
     expect(protocolLabel('vless')).toBe('VLESS')
-    expect(protocolLabel('url-test')).toBe('自动')
+    expect(protocolLabel('URLTest')).toBe('url-test')
+    expect(protocolLabel('RejectDrop')).toBe('REJECT-DROP')
+    expect(protocolLabel('Direct')).toBe('DIRECT')
+    expect(protocolSearchTerms('URLTest')).toContain('自动')
     expect(protocolLabel('custom')).toBe('custom')
     expect(protocolLabel('')).toBe('')
     expect(hostOf('https://sub.example.com/a?b=1')).toBe('sub.example.com')
@@ -152,12 +160,12 @@ describe('format', () => {
 
   it('describes automatic strategies and follows nested group picks', () => {
     expect(groupStrategy('fallback')?.ordered).toBe(true)
-    expect(groupStrategy('URLTest')?.label).toBe('自动')
-    expect(groupStrategy('LoadBalance')?.label).toBe('负载均衡')
-    expect(groupStrategy('smart')?.label).toBe('智能')
+    expect(groupStrategy('URLTest')?.icon).toBe('url-test')
+    expect(groupStrategy('LoadBalance')?.icon).toBe('load-balance')
+    expect(groupStrategy('smart')?.icon).toBe('sparkles')
     expect(groupStrategy('select')).toBeNull()
     expect(protocolLabel('Shadowsocks')).toBe('SS')
-    expect(protocolLabel('smart')).toBe('智能')
+    expect(protocolLabel('smart')).toBe('smart')
 
     const groups = [
       { name: '节点选择', now: '自动选择' },

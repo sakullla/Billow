@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { tr } from '../lib/i18n'
+import { ruleKindSearchText } from '../lib/clashKeywords'
 import { useStore } from '../lib/store'
 import { registerLayer } from '../lib/ui/focus'
 import {
@@ -19,7 +20,6 @@ import {
   BUILTIN_VISUAL_RULE_POLICIES,
   getVisualRuleGroups,
   getVisualRulePolicyTone,
-  getVisualRuleTypeLabel,
   getVisualRuleTypeMeta,
   parseBatchVisualRules,
   prepareVisualRuleCandidate,
@@ -153,8 +153,7 @@ const filteredTypeGroups = computed(() => {
       ...group,
       types: group.types.filter(
         (meta) =>
-          meta.type.toLowerCase().includes(needle) ||
-          meta.label.toLowerCase().includes(needle) ||
+          ruleKindSearchText(meta.type).toLowerCase().includes(needle) ||
           meta.description.toLowerCase().includes(needle) ||
           meta.example.toLowerCase().includes(needle),
       ),
@@ -435,8 +434,7 @@ const visibleRules = computed(() => {
       if (statusFilter.value === 'warning' && !rulePolicyMissing(rule)) return false
       if (policyFilter.value && rule.policy.trim() !== policyFilter.value) return false
       if (needle) {
-        const typeLabel = getVisualRuleTypeLabel(rule.rule_type).toLowerCase()
-        const hay = `${rule.value} ${rule.policy} ${rule.note} ${rule.rule_type} ${typeLabel}`.toLowerCase()
+        const hay = `${rule.value} ${rule.policy} ${rule.note} ${ruleKindSearchText(rule.rule_type, rule.value)}`.toLowerCase()
         if (!hay.includes(needle)) return false
       }
       return true
@@ -1443,7 +1441,7 @@ async function saveAll() {
         </div>
 
         <div class="vr-form-primary-grid">
-          <!-- Grouped Chinese Rule Type Picker -->
+          <!-- Grouped Rule Type Picker -->
           <div class="field">
             <span>{{ tr('规则类型') }}</span>
             <button
@@ -1454,12 +1452,12 @@ async function saveAll() {
               :class="{ open: typePickerOpen }"
               :aria-haspopup="compact ? 'dialog' : 'listbox'"
               :aria-expanded="typePickerOpen"
-              :aria-label="`${tr('规则类型')}：${selectedTypeMeta.label} (${selectedTypeMeta.type})`"
+              :aria-label="`${tr('规则类型')}：${selectedTypeMeta.type}（${selectedTypeMeta.description}）`"
               data-testid="visual-rule-type"
               @click="toggleTypePicker"
             >
-              <span class="vr-type-trigger-label">{{ selectedTypeMeta.label }}</span>
               <span class="vr-type-trigger-code mono">{{ selectedTypeMeta.type }}</span>
+              <span class="vr-type-trigger-desc" :title="selectedTypeMeta.description">{{ selectedTypeMeta.description }}</span>
               <Icon name="chevron-down" :size="14" class="select-chevron" />
             </button>
           </div>
@@ -2026,10 +2024,10 @@ async function saveAll() {
           </label>
 
           <div class="vr-row-main grow min0">
-            <!-- Natural semantic line: Chinese type + monospace value → semantic policy -->
+            <!-- Natural semantic line: config rule type + monospace value → semantic policy -->
             <div class="vr-row-primary">
               <span class="vr-type-pill" :title="rule.rule_type">
-                {{ getVisualRuleTypeLabel(rule.rule_type) }}
+                {{ rule.rule_type }}
               </span>
               <code class="mono vr-row-value">{{ rule.value }}</code>
               <span class="vr-row-arrow muted" aria-hidden="true">→</span>
@@ -2203,14 +2201,11 @@ async function saveAll() {
             class="vr-type-opt"
             :class="{ selected: meta.type === formType }"
             :aria-selected="meta.type === formType"
-            :aria-label="`${meta.label} (${meta.type})`"
+            :aria-label="`${meta.type}（${meta.description}）`"
             :data-option-value="meta.type"
             @click="selectRuleType(meta.type)"
           >
-            <span class="vr-type-opt-top">
-              <span class="vr-type-opt-code mono">{{ meta.type }}</span>
-              <span class="vr-type-opt-label">{{ meta.label }}</span>
-            </span>
+            <span class="vr-type-opt-code mono">{{ meta.type }}</span>
             <span class="vr-type-opt-desc muted small">{{ meta.description }} · {{ meta.example }}</span>
           </button>
         </div>
@@ -2257,14 +2252,11 @@ async function saveAll() {
             class="vr-type-opt"
             :class="{ selected: meta.type === formType }"
             :aria-selected="meta.type === formType"
-            :aria-label="`${meta.label} (${meta.type})`"
+            :aria-label="`${meta.type}（${meta.description}）`"
             :data-option-value="meta.type"
             @click="selectRuleType(meta.type)"
           >
-            <span class="vr-type-opt-top">
-              <span class="vr-type-opt-code mono">{{ meta.type }}</span>
-              <span class="vr-type-opt-label">{{ meta.label }}</span>
-            </span>
+            <span class="vr-type-opt-code mono">{{ meta.type }}</span>
             <span class="vr-type-opt-desc muted small">{{ meta.description }} · {{ meta.example }}</span>
           </button>
         </div>
@@ -2371,18 +2363,20 @@ async function saveAll() {
   gap: 8px;
 }
 
-.vr-type-trigger-label {
+.vr-type-trigger-code {
+  flex: none;
   font-weight: 500;
+}
+
+.vr-type-trigger-desc {
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.vr-type-trigger-code {
+  text-align: right;
   font-size: 11px;
   color: var(--muted);
-  margin-left: auto;
-  flex: none;
 }
 
 .vr-smart-hint {
@@ -2932,24 +2926,9 @@ async function saveAll() {
   background: var(--accent-soft);
 }
 
-.vr-type-opt-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-}
-
-.vr-type-opt-label {
-  order: 1;
+.vr-type-opt-code {
   font-size: 13px;
   font-weight: 500;
-}
-
-.vr-type-opt-code {
-  order: 2;
-  font-size: 11px;
-  color: var(--muted);
 }
 
 .vr-type-opt-desc {

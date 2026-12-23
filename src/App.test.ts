@@ -1517,15 +1517,15 @@ describe('App', () => {
     expect(trigger.element.tagName).toBe('BUTTON')
     await trigger.trigger('click')
     await flushPromises()
-    const option = [...document.body.querySelectorAll<HTMLElement>('.option-row')].find((row) => row.textContent?.includes('GeoIP'))
+    const option = [...document.body.querySelectorAll<HTMLElement>('.option-row')].find((row) => row.textContent?.includes('GEOIP'))
     expect(option).toBeTruthy()
     option!.click()
     await flushPromises()
     expect(document.body.querySelector('.option-list')).toBeNull()
-    expect(wrapper.find('[data-testid="rule-kind-filter"]').text()).toContain('GeoIP')
+    expect(wrapper.find('[data-testid="rule-kind-filter"]').text()).toContain('GEOIP')
     const rows = wrapper.findAll('[data-testid="rule-row"]')
     expect(rows.length).toBeGreaterThan(0)
-    expect(rows.every((row) => row.text().includes('GeoIP'))).toBe(true)
+    expect(rows.every((row) => row.text().includes('GEOIP'))).toBe(true)
   })
 
   it('keeps an intentionally collapsed set when returning to the proxies page', async () => {
@@ -2125,7 +2125,7 @@ describe('App', () => {
     const copied = String(clipboard.mock.calls[0]?.[0] ?? '')
     expect(copied).toContain('主机')
     expect(copied).toContain('进程: chrome')
-    expect(copied).toContain('规则: Match')
+    expect(copied).toContain('规则: MATCH')
     expect(copied).toContain('代理链: 香港 01 → 节点选择')
     expect(copied).toMatch(/上传: [\d.]+ (B|KB|MB)/)
     expect(copied).toMatch(/下载: [\d.]+ (B|KB|MB)/)
@@ -2424,11 +2424,11 @@ describe('App', () => {
     await flushPromises()
     expect(wrapper.findAll('[data-rule-hit]')[0].text()).toBe('1,204')
 
-    await pickSelect(wrapper, '[data-testid="rule-kind-filter"]', 'GeoIP')
+    await pickSelect(wrapper, '[data-testid="rule-kind-filter"]', 'GEOIP')
     await flushPromises()
     expect(wrapper.findAll('[data-testid="rule-row"]')).toHaveLength(2)
     expect(
-      wrapper.findAll('[data-testid="rule-row"]').every((item) => item.text().includes('GeoIP')),
+      wrapper.findAll('[data-testid="rule-row"]').every((item) => item.text().includes('GEOIP')),
     ).toBe(true)
     await pickSelect(wrapper, '[data-testid="rule-proxy-filter"]', 'DIRECT')
     await flushPromises()
@@ -2977,7 +2977,7 @@ describe('App', () => {
       Number(wrapper.find('[data-testid="rule-row"]').attributes('data-row-index')),
     ).toBeGreaterThan(50)
 
-    await pickSelect(wrapper, '[data-testid="rule-kind-filter"]', 'GeoIP')
+    await pickSelect(wrapper, '[data-testid="rule-kind-filter"]', 'GEOIP')
     await flushPromises()
     expect((ruleScroller().element as HTMLElement).scrollTop).toBe(0)
     expect(wrapper.find('[data-testid="rule-row"]').attributes('data-row-index')).toBe('0')

@@ -361,7 +361,7 @@ describe('Core workflow polish (R1–R2)', () => {
 
       const summary = body().find('.node-picker-summary')
       const info = summary.find('.node-picker-summary-body')
-      expect(info.text()).toContain('自动')
+      expect(info.text()).toContain('url-test')
       expect(info.find('[data-testid="node-picker-fixed-tag"]').text()).toBe('已固定')
       expect(info.find('[data-testid="chain-path"]').text()).toContain('德国 02')
       // Actions sit in their own wrapping group so they never squeeze the chain out.

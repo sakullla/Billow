@@ -109,10 +109,10 @@ describe('VisualRulesModal redesign (R4)', () => {
     await click('[data-testid="visual-rule-smart-apply"]')
     expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('api.openai.com')
 
-    // Add rule and verify semantic row (Chinese type label + monospace value + semantic tone)
+    // Add rule and verify semantic row (config type + monospace value + semantic tone)
     await click('[data-testid="visual-rule-add"]')
     const firstRow = find('[data-testid="visual-rule-row-0"]')
-    expect(firstRow.textContent).toContain('域名后缀')
+    expect(firstRow.textContent).toContain('DOMAIN-SUFFIX')
     expect(firstRow.textContent).toContain('api.openai.com')
     expect(firstRow.querySelector('.vr-policy-badge.tone-direct')).not.toBeNull()
 
@@ -121,7 +121,7 @@ describe('VisualRulesModal redesign (R4)', () => {
     await setInput('[data-testid="visual-rule-value"]', '192.168.10.2')
     expect(find('[data-testid="visual-rule-smart-hint"]').textContent).toContain('192.168.10.2/32')
     await click('[data-testid="visual-rule-smart-apply"]')
-    expect(find('[data-testid="visual-rule-type"]').textContent).toContain('IPv4 网段')
+    expect(find('[data-testid="visual-rule-type"]').textContent).toContain('IP-CIDR匹配 IPv4 地址或网段')
     expect(find<HTMLInputElement>('[data-testid="visual-rule-value"]').value).toBe('192.168.10.2/32')
     await click('[data-testid="visual-rule-add"]')
 

@@ -10,7 +10,7 @@ import Icon from '../components/Icon.vue'
 import Menu, { type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import Segmented from '../components/Segmented.vue'
-import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
+import { autoTypeLabel, canPickNode, compareText, delayText, delayTone, effectiveGroupDelay, formatRelative, groupStrategy, groupTypeLabel, isInfoNode, isSmartGroup, listedGroups, parseSubscriptionInfo, protocolLabel, protocolSearchTerms, splitNodePrefix, type SubscriptionInfo } from '../lib/format'
 import {
   buildFrozenNodeOrder,
   collectNodeRegions,
@@ -515,7 +515,7 @@ function matches(node: NodeItem): boolean {
   const nameLower = node.name.toLowerCase()
   if (nameLower.includes(needle.value)) return true
   const dialerLower = node.dialer_proxy?.toLowerCase() ?? ''
-  const labels = [node.node_type, protocolLabel(node.node_type), ...node.tags].map((label) => label.toLowerCase())
+  const labels = [...protocolSearchTerms(node.node_type), ...node.tags].map((label) => label.toLowerCase())
   return queryTokens.value.every(
     (token) =>
       nameLower.includes(token) ||
@@ -1161,7 +1161,7 @@ function groupTestProgressPct(name: string): number | null {
 function nodeTitle(group: NodeGroup): string | undefined {
   if (group.kind === 'manual') return undefined
   if (group.pinnable) return kernelRunning.value ? tr('点选后固定使用该节点，可随时恢复自动') : tr('内核没有运行，连接后才能固定节点')
-  return tr('{0}组由内核自动择优，不可手动切换', { 0: groupTypeLabel(group) })
+  return tr('{0} 组由内核自动择优，不可手动切换', { 0: groupTypeLabel(group) })
 }
 
 function isOpen(name: string) {

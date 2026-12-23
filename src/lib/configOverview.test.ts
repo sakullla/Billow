@@ -56,7 +56,7 @@ describe('config overview', () => {
     expect(rowOf(sections, 'dns.nameserver')).toMatchObject({ value: 'a、b、c 等 5 项', title: 'a\nb\nc\nd\ne' })
     expect(rowOf(sections, 'dns.nameserver-policy')?.value).toBe('2 条')
     expect(rowOf(sections, 'proxies')).toMatchObject({ value: '19 个', to: { page: 'proxies' } })
-    expect(rowOf(sections, 'proxy-groups')?.value).toBe('3 个 · 手选 2 · 故障转移 1')
+    expect(rowOf(sections, 'proxy-groups')?.value).toBe('3 个 · select 2 · fallback 1')
     expect(rowOf(sections, 'rules')?.to).toEqual({ page: 'rules' })
   })
 

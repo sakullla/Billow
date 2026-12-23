@@ -13,7 +13,7 @@ import SelectField from '../components/SelectField.vue'
 import Skeleton from '../components/Skeleton.vue'
 import { compareText, formatRelative } from '../lib/format'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
-import { ruleKindLabel } from '../lib/visualRules'
+import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
 import { useStore } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
 import { useDynamicVirtualList } from '../lib/ui/dynamicVirtual'
@@ -55,7 +55,7 @@ type SortKey = 'order' | 'hits'
 const ROW_HEIGHT = computed(() => (props.compact ? 92 : 50))
 
 const ruleCols = useColumnResize('rules', [
-  { id: 'kind', defaultWidth: 124, minWidth: 80, maxWidth: 260 },
+  { id: 'kind', defaultWidth: 148, minWidth: 80, maxWidth: 260 },
   { id: 'payload', defaultWidth: 180, minWidth: 110, maxWidth: 860 },
   { id: 'proxy', defaultWidth: 136, minWidth: 88, maxWidth: 380 },
   { id: 'hit', defaultWidth: 60, minWidth: 48, maxWidth: 180 },
@@ -139,12 +139,16 @@ function countsOf(values: string[]): [string, number][] {
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || compareText(a[0], b[0]))
 }
 
-const kinds = computed(() => countsOf(rules.value.map((rule) => rule.kind)))
+/** Config spelling of a row; kernel and config spellings of one type share it, so filters use it too. */
+const kindOf = (rule: { kind: string; payload: string }) => ruleKindLabel(rule.kind, rule.payload)
+const payloadOf = (rule: { kind: string; payload: string }) => rulePayloadLabel(rule.kind, rule.payload)
+
+const kinds = computed(() => countsOf(rules.value.map(kindOf)))
 const proxies = computed(() => countsOf(rules.value.map((rule) => rule.proxy)))
 
 const kindOptions = computed(() => [
   { value: 'all', get label() { return tr('全部类型') }, hint: String(rules.value.length) },
-  ...kinds.value.map(([name, count]) => ({ value: name, label: ruleKindLabel(name), hint: String(count) })),
+  ...kinds.value.map(([name, count]) => ({ value: name, label: name, hint: String(count), keywords: ruleKindSearchText(name) })),
 ])
 const proxyOptions = computed(() => [
   { value: 'all', get label() { return tr('全部策略') }, hint: String(proxies.value.length) },
@@ -168,10 +172,10 @@ const filtered = computed(() => {
   const indexed = rules.value.map((rule, index) => ({ rule, index }))
   const list = indexed.filter(({ rule }) => {
     if (onlyDisabled.value && !rule.disabled) return false
-    if (kind.value !== 'all' && rule.kind !== kind.value) return false
+    if (kind.value !== 'all' && kindOf(rule) !== kind.value) return false
     if (proxy.value !== 'all' && rule.proxy !== proxy.value) return false
     if (!tokens.length) return true
-    return matchesTokens(`${rule.kind} ${ruleKindLabel(rule.kind)} ${rule.payload} ${rule.proxy}`, tokens)
+    return matchesTokens(`${ruleKindSearchText(rule.kind, rule.payload)} ${rule.payload} ${payloadOf(rule)} ${rule.proxy}`, tokens)
   })
   if (sort.value === 'hits') {
     list.sort((a, b) => (b.rule.hit_count ?? -1) - (a.rule.hit_count ?? -1) || a.index - b.index)
@@ -273,12 +277,12 @@ function resetFilters() {
   onlyDisabled.value = false
 }
 
-const labelOf = (rule: RuleRow) => rule.payload || rule.kind
+const labelOf = (rule: RuleRow) => payloadOf(rule) || kindOf(rule)
 const isRuleSetKind = (ruleKind: string) => /^rule-?set$/i.test(ruleKind.trim())
 const isRuleSet = (rule: RuleRow) => isRuleSetKind(rule.kind) && Boolean(rule.payload.trim())
 
 function ruleExpression(rule: RuleRow): string {
-  return rule.payload ? `${rule.kind},${rule.payload},${rule.proxy}` : `${rule.kind},${rule.proxy}`
+  return [kindOf(rule), payloadOf(rule), rule.proxy].filter(Boolean).join(',')
 }
 
 async function copyRuleRow(rule: RuleRow) {
@@ -490,7 +494,7 @@ function openHeadMenu(event: MouseEvent) {
 }
 
 function dnsTargetForRule(rule: RuleRow): string | null {
-  const k = rule.kind.toUpperCase()
+  const k = kindOf(rule)
   if (k !== 'DOMAIN' && k !== 'DOMAIN-SUFFIX') return null
   const host = rule.payload.trim().replace(/^\.+/, '')
   return host && !/\s/.test(host) ? host : null
@@ -506,7 +510,7 @@ function buildRowMenuItems(rule: RuleRow): MenuItem[] {
     { id: 'copy', get label() { return tr('复制规则') }, icon: 'copy' },
     {
       id: 'filter-kind',
-      label: kind.value === rule.kind ? tr('取消类型筛选') : tr('仅看 {0}', { 0: rule.kind }),
+      label: kind.value === kindOf(rule) ? tr('取消类型筛选') : tr('仅看 {0}', { 0: kindOf(rule) }),
       icon: 'filter',
     },
     {
@@ -550,6 +554,11 @@ function openMobileRowMenu(rule: RuleRow, event: MouseEvent) {
   ctxMenu.value = { x, y, items: buildRowMenuItems(rule), rule }
 }
 
+function toggleKind(rule: RuleRow) {
+  const name = kindOf(rule)
+  kind.value = kind.value === name ? 'all' : name
+}
+
 function onContextSelect(item: MenuItem) {
   const target = ctxMenu.value?.rule
   closeCtxMenu()
@@ -559,7 +568,7 @@ function onContextSelect(item: MenuItem) {
   }
   if (!target) return
   if (item.id === 'copy') void copyRuleRow(target)
-  else if (item.id === 'filter-kind') kind.value = kind.value === target.kind ? 'all' : target.kind
+  else if (item.id === 'filter-kind') toggleKind(target)
   else if (item.id === 'filter-proxy') proxy.value = proxy.value === target.proxy ? 'all' : target.proxy
   else if (item.id === 'dns-query') store.openDnsQuery(dnsTargetForRule(target) ?? undefined)
   else if (item.id === 'open-ruleset') openRuleSet(target.payload)
@@ -1146,8 +1155,8 @@ function onMore(item: MenuItem) {
           <div class="rule-matcher-hit-main">
             <span class="tag accent">{{ tr('命中规则') }}</span>
             <span class="mono small muted">#{{ matchResult.matched.row_index + 1 }}</span>
-            <span class="tag" :title="matchResult.matched.kind">{{ ruleKindLabel(matchResult.matched.kind) }}</span>
-            <span v-if="matchResult.matched.payload" class="mono ellipsis">{{ matchResult.matched.payload }}</span>
+            <span class="tag">{{ kindOf(matchResult.matched) }}</span>
+            <span v-if="matchResult.matched.payload" class="mono ellipsis">{{ payloadOf(matchResult.matched) }}</span>
             <span class="muted" aria-hidden="true">→</span>
             <span class="rule-proxy" :data-policy="matchResult.matched.proxy.toUpperCase()">
               <span class="rule-proxy-badge">{{ matchResult.matched.proxy }}</span>
@@ -1207,8 +1216,8 @@ function onMore(item: MenuItem) {
             >
               <div class="rule-matcher-item-main">
                 <span class="mono muted">#{{ item.row_index + 1 }}</span>
-                <span class="tag" :title="item.kind">{{ ruleKindLabel(item.kind) }}</span>
-                <span v-if="item.payload" class="mono ellipsis">{{ item.payload }}</span>
+                <span class="tag">{{ kindOf(item) }}</span>
+                <span v-if="item.payload" class="mono ellipsis">{{ payloadOf(item) }}</span>
                 <span class="muted" aria-hidden="true">→</span>
                 <span class="mono">{{ item.proxy }}</span>
                 <code v-if="item.sub_rule" class="mono muted">({{ item.sub_rule }})</code>
@@ -1237,8 +1246,8 @@ function onMore(item: MenuItem) {
               <div class="rule-matcher-item-body">
                 <div class="rule-matcher-item-main">
                   <span class="mono muted">#{{ item.row_index + 1 }}</span>
-                  <span class="tag" :title="item.kind">{{ ruleKindLabel(item.kind) }}</span>
-                  <span v-if="item.payload" class="mono ellipsis">{{ item.payload }}</span>
+                  <span class="tag">{{ kindOf(item) }}</span>
+                  <span v-if="item.payload" class="mono ellipsis">{{ payloadOf(item) }}</span>
                   <span class="muted" aria-hidden="true">→</span>
                   <span class="mono">{{ item.proxy }}</span>
                 </div>
@@ -1429,19 +1438,19 @@ function onMore(item: MenuItem) {
           <button
             type="button"
             class="tag tag-btn"
-            :class="{ accent: kind === rule.kind }"
-            :title="kind === rule.kind ? tr('取消类型筛选') : tr('仅看 {0} 规则', { 0: rule.kind })"
+            :class="{ accent: kind === kindOf(rule) }"
+            :title="kind === kindOf(rule) ? `${kindOf(rule)} · ${tr('取消类型筛选')}` : tr('仅看 {0} 规则', { 0: kindOf(rule) })"
             data-testid="rule-kind-tag"
-            @click="kind = kind === rule.kind ? 'all' : rule.kind"
+            @click="toggleKind(rule)"
           >
-            <HighlightText :text="ruleKindLabel(rule.kind)" :query="query" />
+            <span class="ellipsis"><HighlightText :text="kindOf(rule)" :query="query" /></span>
           </button>
           <span v-if="rule.disabled" class="tag warn rule-off-tag" data-testid="rule-off-tag">{{ tr('已禁用') }}</span>
         </span>
-        <span class="rule-payload mono ellipsis" :title="rule.payload">
+        <span class="rule-payload mono ellipsis" :title="payloadOf(rule)">
           <template v-if="rule.payload">
             <span class="rule-payload-text ellipsis">
-              <HighlightText :text="rule.payload" :query="query" />
+              <HighlightText :text="payloadOf(rule)" :query="query" />
             </span>
             <button
               v-if="isRuleSet(rule)"

@@ -24,7 +24,7 @@ import {
   processBasename,
   smartDecisionLabel,
 } from '../lib/format'
-import { ruleKindLabel } from '../lib/visualRules'
+import { ruleKindLabel, ruleKindSearchText, rulePayloadLabel } from '../lib/clashKeywords'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
 import { useStore, type ConnectionProtocolFilter, type ConnectionRouteFilter } from '../lib/store'
 import { useColumnResize } from '../lib/ui/columns'
@@ -517,6 +517,11 @@ function connectionRoute(row: ConnectionRow): Exclude<RouteFilter, 'all'> {
   return rejectedPolicies.has(exit) ? 'reject' : 'proxy'
 }
 
+/** Rule type and content of a connection in config syntax. */
+const kindOf = (row: ConnectionRow) => ruleKindLabel(row.rule, row.rule_payload)
+const payloadOf = (row: ConnectionRow) => rulePayloadLabel(row.rule, row.rule_payload)
+const ruleText = (row: ConnectionRow) => `${kindOf(row)}${row.rule_payload ? ` (${payloadOf(row)})` : ''}`
+
 function networkOf(row: ConnectionRow): string {
   return (row.network || 'tcp').trim().toLowerCase()
 }
@@ -732,7 +737,7 @@ const sortedRows = computed(() => {
     if (host && (row.host || '').trim() !== host) return false
     if (!tokens.length) return true
     return matchesTokens(
-      `${row.host} ${row.destination} ${row.process} ${row.rule} ${ruleKindLabel(row.rule)} ${row.rule_payload} ${hopsOf(row).join(' ')} ${row.network} ${row.conn_type}`,
+      `${row.host} ${row.destination} ${row.process} ${ruleKindSearchText(row.rule, row.rule_payload)} ${row.rule_payload} ${payloadOf(row)} ${hopsOf(row).join(' ')} ${row.network} ${row.conn_type}`,
       tokens,
     )
   })
@@ -1624,7 +1629,7 @@ const detail = computed<DetailEntry[]>(() => {
     },
     { get label() { return tr('来源') }, value: row.source, copyValue: row.source, copyToast: tr('已复制来源地址') },
     { get label() { return tr('进程') }, value: row.process || tr('此连接未提供进程信息'), copyValue: row.process || undefined, copyToast: tr('已复制进程名') },
-    { get label() { return tr('规则') }, value: row.rule ? `${row.rule}${row.rule_payload ? ` (${row.rule_payload})` : ''}` : '' },
+    { get label() { return tr('规则') }, value: row.rule ? ruleText(row) : '' },
     { get label() { return tr('代理链') }, value: hopsOf(row).join(' → ') },
   ]
   if (row.smartDecision) {
@@ -1679,7 +1684,7 @@ async function copySummary() {
     tr('主机: {0}', { 0: row.host }),
     row.destination ? tr('目标地址: {0}', { 0: row.destination }) : '',
     row.process ? tr('进程: {0}', { 0: row.process }) : '',
-    tr('规则: {0}{1}', { 0: row.rule, 1: row.rule_payload ? ` (${row.rule_payload})` : '' }),
+    tr('规则: {0}', { 0: ruleText(row) }),
     tr('代理链: {0}', { 0: hopsOf(row).join(' → ') }),
     tr('下载: {0}', { 0: formatBytes(row.download) }),
     tr('上传: {0}', { 0: formatBytes(row.upload) }),
@@ -1974,14 +1979,14 @@ function buildQuickRuleMenuItems(canAdd: boolean): MenuItem[] {
   const items: MenuItem[] = [
     {
       id: 'quick-rule-direct',
-      label: `${tr('一键添加规则')} · ${tr('直连 (DIRECT)')}`,
+      label: `${tr('一键添加规则')} · DIRECT`,
       icon: 'route',
       divider: true,
       testId: 'quick-rule-direct',
     },
     {
       id: 'quick-rule-reject',
-      label: `${tr('一键添加规则')} · ${tr('拦截 (REJECT)')}`,
+      label: `${tr('一键添加规则')} · REJECT`,
       icon: 'shield',
       testId: 'quick-rule-reject',
     },
@@ -3145,10 +3150,10 @@ function onMore(item: MenuItem) {
               </template>
               <template v-else>—</template>
             </td>
-            <td class="ellipsis" :title="row.rule_payload ? `${row.rule} ${row.rule_payload}` : row.rule">
+            <td class="ellipsis" :title="ruleText(row)">
               <span class="muted">
-                <HighlightText :text="ruleKindLabel(row.rule)" :query="query" />
-              </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="row.rule_payload" :query="query" /></span>
+                <HighlightText :text="kindOf(row)" :query="query" />
+              </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="query" /></span>
             </td>
             <td><ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold /></td>
             <td v-if="tab === 'closed'" class="num mono muted">{{ closedTimeText(row) }}</td>
@@ -3239,9 +3244,9 @@ function onMore(item: MenuItem) {
             <span
               v-if="row.rule"
               class="conn-rule-inline ellipsis muted"
-              :title="row.rule_payload ? `${row.rule} (${row.rule_payload})` : row.rule"
+              :title="ruleText(row)"
             >
-              <HighlightText :text="ruleKindLabel(row.rule)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="row.rule_payload" :query="query" /></span></template>
+              <HighlightText :text="kindOf(row)" :query="query" /><template v-if="row.rule_payload"><span class="conn-rule-sep">·</span><span class="mono"><HighlightText :text="payloadOf(row)" :query="query" /></span></template>
             </span>
             <ChainPath :hops="hopsOf(row)" :groups="groupNames" pill fold />
           </div>

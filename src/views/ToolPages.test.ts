@@ -2,6 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Component } from 'vue'
 import { createDemoBackend } from '../lib/demo'
+import { applyLocale } from '../lib/i18n'
 import { createStore, STORE } from '../lib/store'
 import AppsView from './AppsView.vue'
 import ConnectionsView from './ConnectionsView.vue'
@@ -27,6 +28,7 @@ afterEach(() => {
   document.body.innerHTML = ''
   document.documentElement.classList.remove('compact')
   localStorage.clear()
+  applyLocale('zh-CN')
 })
 
 async function mountPage(view: Component, options: { connected?: boolean; os?: string; compact?: boolean } = {}) {
@@ -289,4 +291,139 @@ describe('tool pages while disconnected and the logs toolbar (R5)', () => {
     await flushPromises()
     expect(wrapper.get('.large-title-header').text()).toContain('1 警告')
   })
+})
+
+describe('Clash keywords keep their config spelling (R3)', () => {
+  const RULES = [
+    { kind: 'DomainSuffix', payload: 'kernel.com' },
+    { kind: 'DOMAIN-SUFFIX', payload: 'config.com' },
+    { kind: 'IPCIDR', payload: '10.0.0.0/8' },
+    { kind: 'IPCIDR', payload: '2001:db8::/32' },
+    { kind: 'AND', payload: '((Domain,a.com) && (Network,tcp))' },
+    { kind: 'ProcessNameWildcard', payload: '*chrome*' },
+    { kind: 'VendorThing', payload: 'x' },
+    { kind: 'Match', payload: '' },
+  ].map((rule, index) => ({ ...rule, proxy: 'DIRECT', hit_count: null, last_hit: null, key: `k${index}`, disabled: false }))
+
+  async function mountRules(compact = false) {
+    const page = await mountPage(RulesView, { connected: true, compact })
+    page.backend.rules = async () => ({ rules: RULES, error: null, disabled: [] })
+    page.wrapper.unmount()
+    const mountAgain = async () => {
+      const wrapper = mount(RulesView, { props: { compact }, attachTo: document.body, global: { provide: { [STORE]: page.store } } })
+      mounted.push({ wrapper, store: page.store })
+      await settle(100)
+      return wrapper
+    }
+    return { ...page, wrapper: await mountAgain(), mountAgain }
+  }
+  const tags = (wrapper: VueWrapper) => wrapper.findAll('[data-testid="rule-kind-tag"]').map((tag) => tag.text())
+  const payloads = (wrapper: VueWrapper) => wrapper.findAll('.rule-payload-text').map((el) => el.text())
+
+  for (const language of ['zh-CN', 'en'] as const) {
+    it(`lists, filters and searches rule types in ${language}`, async () => {
+      applyLocale(language)
+      const { wrapper } = await mountRules()
+      expect(tags(wrapper)).toEqual([
+        'DOMAIN-SUFFIX', 'DOMAIN-SUFFIX', 'IP-CIDR', 'IP-CIDR6', 'AND', 'PROCESS-NAME-WILDCARD', 'VendorThing', 'MATCH',
+      ])
+      expect(wrapper.findAll('[data-testid="rule-kind-tag"]')[5]!.attributes('title')).toContain('PROCESS-NAME-WILDCARD')
+
+      const search = wrapper.get('input[data-page-search]')
+      for (const query of ['DOMAIN-SUFFIX', 'domainsuffix', '域名后缀']) {
+        await search.setValue(query)
+        expect(payloads(wrapper)).toEqual(['kernel.com', 'config.com'])
+      }
+      await search.setValue('')
+
+      await wrapper.get('[data-testid="rule-kind-filter"]').trigger('click')
+      await flushPromises()
+      const options = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')]
+      const values = options.map((el) => el.dataset.optionValue)
+      expect(values.filter((value) => value === 'DOMAIN-SUFFIX')).toHaveLength(1)
+      expect(options.map((el) => el.textContent).join()).not.toContain('域名后缀')
+      options.find((el) => el.dataset.optionValue === 'DOMAIN-SUFFIX')!.click()
+      await flushPromises()
+      expect(payloads(wrapper)).toEqual(['kernel.com', 'config.com'])
+    })
+  }
+
+  it('copies rules in config syntax and restores the type filter on return', async () => {
+    const { wrapper, store, mountAgain } = await mountRules()
+    const copy = vi.spyOn(store, 'copyText').mockResolvedValue(undefined as never)
+    for (const button of wrapper.findAll('[data-testid="rule-copy"]')) await button.trigger('click')
+    expect(copy.mock.calls.map(([text]) => text)).toEqual([
+      'DOMAIN-SUFFIX,kernel.com,DIRECT', 'DOMAIN-SUFFIX,config.com,DIRECT', 'IP-CIDR,10.0.0.0/8,DIRECT', 'IP-CIDR6,2001:db8::/32,DIRECT',
+      'AND,((DOMAIN,a.com),(NETWORK,tcp)),DIRECT', 'PROCESS-NAME-WILDCARD,*chrome*,DIRECT', 'VendorThing,x,DIRECT', 'MATCH,DIRECT',
+    ])
+
+    store.ruleReturn.value = {
+      sessionId: store.connectionSessionId.value, profileId: store.snapshot.value.active_id, targetPage: 'resources',
+      query: '', kindFilter: 'IP-CIDR6', proxyFilter: 'all', disabledOnly: false, listScrollTop: 0, limit: 1,
+      matcherOpen: false, matchTarget: '', matchPort: '', matchProcess: '', matchResult: null,
+    }
+    wrapper.unmount()
+    expect(payloads(await mountAgain())).toEqual(['2001:db8::/32'])
+  })
+
+  it('uses a wider default type column but keeps saved widths', async () => {
+    const width = (wrapper: VueWrapper) => (wrapper.get('[data-testid="rule-scroll"]').element as HTMLElement).style.getPropertyValue('--col-rule-kind')
+    const { wrapper, mountAgain } = await mountRules()
+    expect(width(wrapper)).toBe('148px')
+    wrapper.unmount()
+    localStorage.setItem('billow:cols:rules', JSON.stringify({ kind: 124 }))
+    expect(width(await mountAgain())).toBe('124px')
+  })
+
+  it('shows matched rule types in config syntax', async () => {
+    const { wrapper, store, backend } = await mountRules()
+    const hit = (kind: string, payload: string) => ({ row_index: 0, rule_key: 'k0', kind, payload, proxy: 'DIRECT', sub_rule: null })
+    backend.matchRule = async () => ({
+      normalized_host: 'kernel.com', normalized_ip: null, effective_port: null, effective_process: null, effective_src_ip: null, effective_network: null,
+      matched: hit('DomainSuffix', 'kernel.com'),
+      skipped_disabled: [hit('RuleSet', 'ads')],
+      preceding_uncertain: [{ ...hit('IPCIDR', '2001:db8::/32'), reason: 'x', provider_name: null, needs_dns: false }],
+      dns_used: false, resolved_ips: [], fake_ip_detected: false,
+    })
+    store.rulesMatcherRequest.value = { id: 1, target: 'kernel.com' }
+    await settle(20)
+    expect(wrapper.get('[data-testid="rule-match-hit"]').text()).toContain('DOMAIN-SUFFIX')
+    expect(wrapper.get('[data-testid="rule-match-skipped"]').text()).toContain('RULE-SET')
+    expect(wrapper.get('[data-testid="rule-match-uncertain"]').text()).toContain('IP-CIDR6')
+  })
+
+  for (const compact of [false, true]) {
+    it(`connections show and copy config syntax but export raw values (${compact ? 'phone' : 'desktop'})`, async () => {
+      const { wrapper, store, backend } = await mountPage(ConnectionsView, { connected: true, compact })
+      const row = { ...store.snapshot.value.connections[0]!, id: 'v6', rule: 'IPCIDR', rule_payload: '2001:db8::/32' }
+      const origin = backend.state.bind(backend)
+      backend.state = async () => ({ ...(await origin()), connections: [row], connection_total: 1 })
+      await store.refresh()
+      await flushPromises()
+      const search = wrapper.get('[data-testid="connection-search"]')
+      for (const query of ['ip-cidr6', 'IPCIDR', '网段']) {
+        await search.setValue(query)
+        await flushPromises()
+        expect(wrapper.get('[data-testid="connection-row"]').text()).toContain('IP-CIDR6')
+      }
+
+      const exported = vi.spyOn(backend, 'exportConnections').mockResolvedValue('/tmp/x')
+      for (const type of ['csv', 'json']) {
+        await wrapper.get('[data-testid="page-toolbar-more"]').trigger('click')
+        await flushPromises()
+        document.body.querySelector<HTMLElement>(`[data-testid="export-connections-${type}"]`)!.click()
+        await flushPromises()
+      }
+      expect(exported.mock.calls[0]![1]).toContain(',IPCIDR,2001:db8::/32,')
+      expect(JSON.parse(exported.mock.calls[1]![1])[0]).toMatchObject({ rule: 'IPCIDR', rule_payload: '2001:db8::/32' })
+
+      await wrapper.get('[data-testid="connection-row"]').trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('.conn-detail-grid')!.textContent).toContain('IP-CIDR6 (2001:db8::/32)')
+      const copy = vi.spyOn(store, 'copyText').mockResolvedValue(undefined as never)
+      document.body.querySelector<HTMLElement>('[data-testid="copy-connection"]')!.click()
+      await flushPromises()
+      expect(copy.mock.calls[0]![0]).toContain('规则: IP-CIDR6 (2001:db8::/32)')
+    })
+  }
 })

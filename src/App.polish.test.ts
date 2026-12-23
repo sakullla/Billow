@@ -52,8 +52,8 @@ describe('UI/UX polish', () => {
     const card = () => wrapper.find('[data-testid="groups-card"] [data-group="节点选择"]')
     // Plain select groups are the norm and carry no “手选” badge; automatic strategies are named.
     expect(card().find('[data-testid="home-group-type"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] [data-testid="home-group-type"]').text()).toBe('自动')
-    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toContain('手选')
+    expect(wrapper.find('[data-testid="groups-card"] [data-group="自动选择"] [data-testid="home-group-type"]').text()).toBe('url-test')
+    expect(wrapper.find('[data-testid="groups-card"]').text()).not.toContain('select')
     // Disconnected: no column of "—" placeholders (and never 0 ms or 超时); the slot returns once connected.
     expect(card().find('[data-testid="home-group-delay"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="groups-card"] [data-testid="home-group-delay"]')).toHaveLength(0)
@@ -182,7 +182,7 @@ describe('UI/UX polish', () => {
 
     const entry = wrapper.find('[data-group-card="节点选择"] [data-node="故障转移"]')
     const via = entry.find('[data-testid="node-via"]')
-    expect(via.text()).toContain('故障转移')
+    expect(via.text()).toContain('fallback')
     expect(via.text()).toContain(`→ ${fallback.now}`)
 
     await entry.find('[data-testid="open-auto-故障转移"]').trigger('click')
@@ -1037,8 +1037,8 @@ describe('UI/UX polish', () => {
       window.dispatchEvent(new MouseEvent('mousemove', { clientX: 220, bubbles: true }))
       window.dispatchEvent(new MouseEvent('mouseup', { clientX: 220, bubbles: true }))
       await flushPromises()
-      expect(wrapper.find('[data-testid="rule-scroll"]').attributes('style')).toContain('--col-rule-kind: 184px')
-      expect(JSON.parse(localStorage.getItem('billow:cols:rules') ?? '{}').kind).toBe(184)
+      expect(wrapper.find('[data-testid="rule-scroll"]').attributes('style')).toContain('--col-rule-kind: 208px')
+      expect(JSON.parse(localStorage.getItem('billow:cols:rules') ?? '{}').kind).toBe(208)
     })
 
     it('updates subscriptions and rule sets concurrently with load limits and retries only failed items', async () => {
@@ -1201,10 +1201,10 @@ describe('UI/UX polish', () => {
       await flushPromises()
       expect(writeText).toHaveBeenCalledWith(expect.stringContaining(','))
 
-      const kindTag = wrapper.findAll('[data-testid="rule-kind-tag"]').find((b) => b.text() === '规则集引用')!
+      const kindTag = wrapper.findAll('[data-testid="rule-kind-tag"]').find((b) => b.text() === 'RULE-SET')!
       await kindTag.trigger('click')
       await flushPromises()
-      expect(wrapper.findAll('[data-testid="rule-row"]').every((r) => r.text().includes('规则集引用'))).toBe(true)
+      expect(wrapper.findAll('[data-testid="rule-row"]').every((r) => r.text().includes('RULE-SET'))).toBe(true)
 
       const jumpProvider = wrapper.find('[data-testid="rule-open-provider"]')
       expect(jumpProvider.exists()).toBe(true)

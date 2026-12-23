@@ -1,3 +1,4 @@
+import { outboundAliases, outboundKeyword } from './clashKeywords'
 import { locale, tr, type Locale } from './i18n'
 import type { ConnectionRow, NodeGroup, NodeItem } from './types'
 
@@ -156,28 +157,21 @@ const PROTOCOL_LABELS: Record<string, string> = {
   anytls: 'AnyTLS',
   ssh: 'SSH',
   mieru: 'Mieru',
-  direct: tr('直连'),
-  reject: tr('拒绝'),
-  select: tr('手选'),
-  selector: tr('手选'),
-  'url-test': tr('自动'),
-  urltest: tr('自动'),
-  fallback: tr('故障转移'),
-  'load-balance': tr('负载均衡'),
-  loadbalance: tr('负载均衡'),
-  smart: tr('智能'),
-  relay: tr('链式'),
 }
 
+/** Short protocol tag of a node; built-in policies and group types use their config spelling. */
 export function protocolLabel(type: string): string {
   const key = type.trim().toLowerCase()
   if (!key) return ''
-  return tr(PROTOCOL_LABELS[key] ?? type)
+  return outboundKeyword(key) ?? PROTOCOL_LABELS[key] ?? type
+}
+
+/** Label plus the search-only aliases, for matching a node or group by its type. */
+export function protocolSearchTerms(type: string): string[] {
+  return [type, protocolLabel(type), ...outboundAliases(type)].filter(Boolean)
 }
 
 export interface GroupStrategy {
-  /** Short tag, same wording as the group type label. */
-  label: string
   icon: string
   /** One sentence on how the kernel picks the node, shown inside the group (R14). */
   hint: string
@@ -186,10 +180,10 @@ export interface GroupStrategy {
 }
 
 const STRATEGIES: Record<string, GroupStrategy> = {
-  'url-test': { label: tr('自动'), icon: 'url-test', hint: tr('内核定期测速，自动使用延迟最低的节点。'), ordered: false },
-  fallback: { label: tr('故障转移'), icon: 'fallback', hint: tr('按顺序使用第一个可用的节点；前面的节点恢复后自动切回。'), ordered: true },
-  'load-balance': { label: tr('负载均衡'), icon: 'load-balance', hint: tr('把连接分摊到多个节点，不固定使用某一个。'), ordered: false },
-  smart: { label: tr('智能'), icon: 'sparkles', hint: tr('根据历史连接质量为不同站点自动挑选节点。'), ordered: false },
+  'url-test': { icon: 'url-test', hint: tr('内核定期测速，自动使用延迟最低的节点。'), ordered: false },
+  fallback: { icon: 'fallback', hint: tr('按顺序使用第一个可用的节点；前面的节点恢复后自动切回。'), ordered: true },
+  'load-balance': { icon: 'load-balance', hint: tr('把连接分摊到多个节点，不固定使用某一个。'), ordered: false },
+  smart: { icon: 'sparkles', hint: tr('根据历史连接质量为不同站点自动挑选节点。'), ordered: false },
 }
 export function isSmartGroup(group: Pick<NodeGroup, 'group_type'> | null | undefined): boolean {
   return group?.group_type?.toLowerCase() === 'smart'
@@ -237,8 +231,6 @@ export function smartDecisionLabel(value: string, field: 'reason' | 'phase'): st
   return Object.hasOwn(labels, key) ? tr(labels[key]) : value
 }
 
-const STRATEGY_ALIASES: Record<string, string> = { urltest: 'url-test', loadbalance: 'load-balance' }
-
 /** Group lists skip config `hidden: true`; chains still resolve through the full catalog (R29). */
 export function listedGroups<T extends { hidden?: boolean }>(groups: readonly T[]): T[] {
   return groups.filter((group) => !group.hidden)
@@ -251,9 +243,8 @@ export function canPickNode(group: { kind: string; pinnable?: boolean }): boolea
 
 /** How an automatic group chooses its node; null for hand-picked groups. */
 export function groupStrategy(type: string): GroupStrategy | null {
-  const key = type.trim().toLowerCase()
-  const strategy = STRATEGIES[STRATEGY_ALIASES[key] ?? key]
-  return strategy ? { ...strategy, label: tr(strategy.label), hint: tr(strategy.hint) } : null
+  const strategy = STRATEGIES[outboundKeyword(type) ?? '']
+  return strategy ? { ...strategy, hint: tr(strategy.hint) } : null
 }
 
 type ChainGroup = {
@@ -606,12 +597,12 @@ export function parseSubscriptionInfo(texts: readonly string[]): SubscriptionInf
 
 /** Group type label shared by the home cards and the proxy page (R1). */
 export function groupTypeLabel(group: { group_type: string; kind: string }): string {
-  return protocolLabel(group.group_type) || (group.kind === 'manual' ? tr('手选') : tr('自动'))
+  return protocolLabel(group.group_type) || (group.kind === 'manual' ? 'select' : tr('自动'))
 }
 
 /**
  * Badge text for a group's strategy. Plain select groups are the norm and carry no badge;
- * only automatic strategies (自动选择、故障转移、负载均衡…) are worth calling out.
+ * only automatic strategies (url-test, fallback, load-balance…) are worth calling out.
  */
 export function autoTypeLabel(group: { group_type: string; kind: string }): string {
   return group.kind === 'manual' ? '' : groupTypeLabel(group)

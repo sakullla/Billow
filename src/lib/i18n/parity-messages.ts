@@ -35,8 +35,6 @@ const parityMessages: Record<string, string> = {
 
   // R1: Connections quick-add rules & export
   '一键添加规则': 'Quick-add rule',
-  '直连 (DIRECT)': 'Direct (DIRECT)',
-  '拦截 (REJECT)': 'Reject (REJECT)',
   '走代理组': 'Via proxy group',
   '导出 CSV': 'Export CSV',
   '导出 JSON': 'Export JSON',

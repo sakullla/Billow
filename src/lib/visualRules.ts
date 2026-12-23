@@ -1,5 +1,4 @@
 import { tr } from './i18n'
-import { normalizeRuleKind } from './rule-keys'
 import {
   formatVisualRuleLine,
   VISUAL_RULE_TYPES,
@@ -28,7 +27,6 @@ export type VisualRuleGroupId = 'domain' | 'ip_geo' | 'app_net' | 'ruleset'
 export interface VisualRuleTypeMeta {
   readonly type: VisualRuleType
   readonly group: VisualRuleGroupId
-  readonly label: string
   readonly description: string
   readonly example: string
   readonly supportsNoResolve: boolean
@@ -95,16 +93,12 @@ const VALID_TYPE_SET = new Set<string>(VISUAL_RULE_TYPES)
 function makeMeta(
   type: VisualRuleType,
   group: VisualRuleGroupId,
-  getLabel: () => string,
   getDescription: () => string,
   example: string,
 ): VisualRuleTypeMeta {
   return {
     type,
     group,
-    get label() {
-      return getLabel()
-    },
     get description() {
       return getDescription()
     },
@@ -118,35 +112,30 @@ export const VISUAL_RULE_TYPE_LIST: readonly VisualRuleTypeMeta[] = [
   makeMeta(
     'DOMAIN-SUFFIX',
     'domain',
-    () => tr('域名后缀'),
     () => tr('匹配主域名及全部子域名'),
     'example.com',
   ),
   makeMeta(
     'DOMAIN',
     'domain',
-    () => tr('完整域名'),
     () => tr('仅精确匹配单个域名'),
     'api.example.com',
   ),
   makeMeta(
     'DOMAIN-KEYWORD',
     'domain',
-    () => tr('域名关键词'),
     () => tr('域名包含关键词即命中'),
     'google',
   ),
   makeMeta(
     'DOMAIN-WILDCARD',
     'domain',
-    () => tr('域名通配符'),
     () => tr('支持 * 与 + 通配符匹配'),
     '*.example.com',
   ),
   makeMeta(
     'DOMAIN-REGEX',
     'domain',
-    () => tr('域名正则'),
     () => tr('按正则表达式匹配域名'),
     '^.*\\.example\\.com$',
   ),
@@ -155,42 +144,36 @@ export const VISUAL_RULE_TYPE_LIST: readonly VisualRuleTypeMeta[] = [
   makeMeta(
     'IP-CIDR',
     'ip_geo',
-    () => tr('IPv4 网段'),
     () => tr('匹配 IPv4 地址或网段'),
     '192.168.0.0/16',
   ),
   makeMeta(
     'IP-CIDR6',
     'ip_geo',
-    () => tr('IPv6 网段'),
     () => tr('匹配 IPv6 地址或网段'),
     '2001:db8::/32',
   ),
   makeMeta(
     'GEOIP',
     'ip_geo',
-    () => tr('地区 GeoIP'),
     () => tr('按目标 IP 所属地区或库标签匹配'),
     'CN',
   ),
   makeMeta(
     'GEOSITE',
     'ip_geo',
-    () => tr('站点 GeoSite'),
     () => tr('按内置站点分类匹配'),
     'cn / google / openai',
   ),
   makeMeta(
     'IP-ASN',
     'ip_geo',
-    () => tr('自治系统 ASN'),
     () => tr('按目标 IP 所属 ASN 编号匹配'),
     '13335',
   ),
   makeMeta(
     'SRC-IP-CIDR',
     'ip_geo',
-    () => tr('来源 IP 网段'),
     () => tr('按局域网发起请求的源地址匹配'),
     '192.168.1.0/24',
   ),
@@ -199,28 +182,24 @@ export const VISUAL_RULE_TYPE_LIST: readonly VisualRuleTypeMeta[] = [
   makeMeta(
     'PROCESS-NAME',
     'app_net',
-    () => tr('应用进程名'),
     () => tr('按发起请求的程序名称匹配'),
     'curl / Chrome.exe',
   ),
   makeMeta(
     'PROCESS-PATH',
     'app_net',
-    () => tr('应用路径'),
     () => tr('按进程完整可执行路径匹配'),
     '/usr/bin/curl',
   ),
   makeMeta(
     'DST-PORT',
     'app_net',
-    () => tr('目标端口'),
     () => tr('按目标端口或端口范围匹配'),
     '443 / 8000-9000',
   ),
   makeMeta(
     'NETWORK',
     'app_net',
-    () => tr('传输协议'),
     () => tr('按 TCP 或 UDP 协议匹配'),
     'tcp / udp',
   ),
@@ -229,7 +208,6 @@ export const VISUAL_RULE_TYPE_LIST: readonly VisualRuleTypeMeta[] = [
   makeMeta(
     'RULE-SET',
     'ruleset',
-    () => tr('规则集引用'),
     () => tr('引用配置中定义的 rule-providers'),
     'reject / proxy',
   ),
@@ -266,25 +244,6 @@ export function getVisualRuleGroups(): VisualRuleGroup[] {
 
 export function getVisualRuleTypeMeta(type: VisualRuleType): VisualRuleTypeMeta {
   return VISUAL_RULE_TYPE_META[type]
-}
-
-export function getVisualRuleTypeLabel(type: VisualRuleType): string {
-  return VISUAL_RULE_TYPE_META[type].label
-}
-
-const RULE_KIND_META = new Map(
-  VISUAL_RULE_TYPE_LIST.map((item) => [normalizeRuleKind(item.type), item] as const),
-)
-
-/**
- * Readable name for a kernel rule kind (`DomainSuffix`, `IP-CIDR`, `GEOIP`…).
- * Kinds without a translation (AND/OR/NOT, vendor types) keep the kernel spelling.
- */
-export function ruleKindLabel(kind: string): string {
-  const key = normalizeRuleKind(kind)
-  if (key === 'match' || key === 'final') return tr('兜底规则')
-  if (key === 'ipcidr') return tr('IP 网段')
-  return RULE_KIND_META.get(key)?.label ?? kind
 }
 
 export function getVisualRulePolicyTone(policy: string, hasWarning = false): VisualRulePolicyTone {
@@ -504,7 +463,6 @@ export function analyzeVisualRuleInput(
     const cleanedLine = trimmed.replace(/^-\s+/, '').replace(/^(['"])(.*)\1$/, '$2').trim()
     const parsed = parseStandardRuleLineTokens(cleanedLine)
     if (parsed && parsed.value && parsed.policy) {
-      const label = getVisualRuleTypeLabel(parsed.type)
       return {
         kind: 'standard-line',
         suggestedType: parsed.type,
@@ -512,7 +470,7 @@ export function analyzeVisualRuleInput(
         suggestedPolicy: parsed.policy,
         suggestedNoResolve: parsed.noResolve,
         reason: tr('检测到标准规则行，可自动拆分为「{0} · {1} → {2}」', {
-          0: label,
+          0: parsed.type,
           1: parsed.value,
           2: parsed.policy,
         }),
@@ -532,8 +490,8 @@ export function analyzeVisualRuleInput(
         suggestedType: 'IP-CIDR',
         suggestedValue: cidr,
         suggestedNoResolve: true,
-        reason: tr('已从网址提取 IPv4 地址，建议使用「IPv4 网段」：{0}', { 0: cidr }),
-        actionLabel: tr('改为 IPv4 网段'),
+        reason: tr('已从网址提取 IPv4 地址，建议使用「IP-CIDR」：{0}', { 0: cidr }),
+        actionLabel: tr('改为 IP-CIDR'),
       }
     }
     if (isValidIpv6(extractedHost)) {
@@ -543,8 +501,8 @@ export function analyzeVisualRuleInput(
         suggestedType: 'IP-CIDR6',
         suggestedValue: cidr,
         suggestedNoResolve: true,
-        reason: tr('已从网址提取 IPv6 地址，建议使用「IPv6 网段」：{0}', { 0: cidr }),
-        actionLabel: tr('改为 IPv6 网段'),
+        reason: tr('已从网址提取 IPv6 地址，建议使用「IP-CIDR6」：{0}', { 0: cidr }),
+        actionLabel: tr('改为 IP-CIDR6'),
       }
     }
     const targetType: VisualRuleType =
@@ -558,7 +516,7 @@ export function analyzeVisualRuleInput(
         targetType === currentType
           ? tr('检测到完整网址，可提取为域名 {0}', { 0: cleanHost })
           : tr('检测到网址，建议使用「{0}」：{1}', {
-              0: getVisualRuleTypeLabel(targetType),
+              0: targetType,
               1: cleanHost,
             }),
       actionLabel: tr('提取为 {0}', { 0: cleanHost }),
@@ -578,8 +536,8 @@ export function analyzeVisualRuleInput(
       reason:
         targetType === currentType
           ? tr('检测到单个 IPv4 地址，可规范为网段 {0}', { 0: cidr })
-          : tr('检测到 IPv4 地址，建议切换为「IPv4 网段」：{0}', { 0: cidr }),
-      actionLabel: targetType === currentType ? tr('补全为 {0}', { 0: cidr }) : tr('改为 IPv4 网段'),
+          : tr('检测到 IPv4 地址，建议切换为「IP-CIDR」：{0}', { 0: cidr }),
+      actionLabel: targetType === currentType ? tr('补全为 {0}', { 0: cidr }) : tr('改为 IP-CIDR'),
     }
   }
   if (isValidIpv4Cidr(trimmed) && currentType !== 'IP-CIDR' && currentType !== 'SRC-IP-CIDR') {
@@ -588,8 +546,8 @@ export function analyzeVisualRuleInput(
       suggestedType: 'IP-CIDR',
       suggestedValue: trimmed,
       suggestedNoResolve: true,
-      reason: tr('检测到 IPv4 网段，建议切换为「IPv4 网段」'),
-      actionLabel: tr('改为 IPv4 网段'),
+      reason: tr('检测到 IPv4 网段，建议切换为「IP-CIDR」'),
+      actionLabel: tr('改为 IP-CIDR'),
     }
   }
 
@@ -606,8 +564,8 @@ export function analyzeVisualRuleInput(
       reason:
         targetType === currentType
           ? tr('检测到单个 IPv6 地址，可规范为网段 {0}', { 0: cidr })
-          : tr('检测到 IPv6 地址，建议切换为「IPv6 网段」：{0}', { 0: cidr }),
-      actionLabel: targetType === currentType ? tr('补全为 {0}', { 0: cidr }) : tr('改为 IPv6 网段'),
+          : tr('检测到 IPv6 地址，建议切换为「IP-CIDR6」：{0}', { 0: cidr }),
+      actionLabel: targetType === currentType ? tr('补全为 {0}', { 0: cidr }) : tr('改为 IP-CIDR6'),
     }
   }
   if (isValidIpv6Cidr(trimmed) && currentType !== 'IP-CIDR6' && currentType !== 'SRC-IP-CIDR') {
@@ -616,8 +574,8 @@ export function analyzeVisualRuleInput(
       suggestedType: 'IP-CIDR6',
       suggestedValue: trimmed,
       suggestedNoResolve: true,
-      reason: tr('检测到 IPv6 网段，建议切换为「IPv6 网段」'),
-      actionLabel: tr('改为 IPv6 网段'),
+      reason: tr('检测到 IPv6 网段，建议切换为「IP-CIDR6」'),
+      actionLabel: tr('改为 IP-CIDR6'),
     }
   }
 
@@ -640,8 +598,8 @@ export function analyzeVisualRuleInput(
         suggestedType: 'IP-ASN',
         suggestedValue: digits,
         suggestedNoResolve: true,
-        reason: tr('检测到自治系统号，建议切换为「自治系统 ASN」：{0}', { 0: digits }),
-        actionLabel: tr('改为 ASN 规则'),
+        reason: tr('检测到自治系统号，建议切换为「IP-ASN」：{0}', { 0: digits }),
+        actionLabel: tr('改为 IP-ASN'),
       }
     }
   }
@@ -654,7 +612,7 @@ export function analyzeVisualRuleInput(
         kind: 'wildcard',
         suggestedType: 'DOMAIN-SUFFIX',
         suggestedValue: bare,
-        reason: tr('域名后缀无需前缀，可整理为 {0}', { 0: bare }),
+        reason: tr('DOMAIN-SUFFIX 无需前缀，可整理为 {0}', { 0: bare }),
         actionLabel: tr('整理为 {0}', { 0: bare }),
       }
     }
@@ -663,8 +621,8 @@ export function analyzeVisualRuleInput(
         kind: 'wildcard',
         suggestedType: 'DOMAIN-WILDCARD',
         suggestedValue: trimmed.toLowerCase(),
-        reason: tr('包含通配符，建议切换为「域名通配符」'),
-        actionLabel: tr('改为域名通配符'),
+        reason: tr('包含通配符，建议切换为「DOMAIN-WILDCARD」'),
+        actionLabel: tr('改为 DOMAIN-WILDCARD'),
       }
     }
   }
@@ -725,7 +683,7 @@ export function prepareVisualRuleCandidate(
         val = fromUrl
       }
       if (val.startsWith('=') || val.startsWith('*.') || val.startsWith('+.')) {
-        return { error: { message: tr('完整域名不支持通配前缀，请改用域名后缀或通配符'), field: 'value' } }
+        return { error: { message: tr('DOMAIN 不支持通配前缀，请改用 DOMAIN-SUFFIX 或 DOMAIN-WILDCARD'), field: 'value' } }
       }
       if (/\s/.test(val) || val.includes('://') || val.includes('/') || !isValidDomainName(val, true)) {
         return { error: { message: tr('请输入有效域名，不包含协议或路径'), field: 'value' } }
@@ -747,14 +705,14 @@ export function prepareVisualRuleCandidate(
     }
     case 'DOMAIN-KEYWORD': {
       if (/\s/.test(val) || val.length > 253) {
-        return { error: { message: tr('域名关键词不能包含空格且不超过 253 字符'), field: 'value' } }
+        return { error: { message: tr('DOMAIN-KEYWORD 不能包含空格且不超过 253 字符'), field: 'value' } }
       }
       val = val.toLowerCase()
       break
     }
     case 'DOMAIN-WILDCARD': {
       if (!isValidDomainWildcard(val)) {
-        return { error: { message: tr('域名通配符格式无效，例如 *.example.com'), field: 'value' } }
+        return { error: { message: tr('DOMAIN-WILDCARD 格式无效，例如 *.example.com'), field: 'value' } }
       }
       val = val.replace(/\.+$/, '').toLowerCase()
       break

@@ -17,6 +17,7 @@ import {
   groupTypeLabel,
   isInfoNode,
   protocolLabel,
+  protocolSearchTerms,
   splitNodePrefix,
 } from '../lib/format'
 import { tr } from '../lib/i18n'
@@ -481,8 +482,7 @@ const filteredResult = computed(() => {
     if (tokens.length) {
       const haystack = [
         node.name,
-        node.node_type,
-        protocolLabel(node.node_type),
+        ...protocolSearchTerms(node.node_type),
         node.dialer_proxy ?? '',
         viaOf(node),
         ...node.tags,

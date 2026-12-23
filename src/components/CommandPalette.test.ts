@@ -421,6 +421,17 @@ describe('CommandPalette', () => {
     search('自动选择')
     await nextTick()
     expect(option('group:自动选择')?.textContent).toContain('已固定')
+    expect(option('group:自动选择')?.textContent).toContain('url-test')
+
+    // Config spelling and the former Chinese names both find a group by type.
+    for (const query of ['load-balance', '负载']) {
+      search(query)
+      await nextTick()
+      expect(option('group:负载均衡')?.textContent).toContain('load-balance')
+    }
+    search('手选')
+    await nextTick()
+    expect(option('group:节点选择')).not.toBeNull()
 
     search('日本')
     await nextTick()

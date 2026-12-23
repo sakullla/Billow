@@ -7,8 +7,6 @@ import {
   buildLocalVisualRulesPreview,
   getVisualRuleGroups,
   getVisualRulePolicyTone,
-  getVisualRuleTypeLabel,
-  ruleKindLabel,
   getVisualRuleTypeMeta,
   parseBatchVisualRules,
   prepareVisualRuleCandidate,
@@ -20,18 +18,8 @@ afterEach(() => {
   applyLocale('zh-CN')
 })
 
-describe('ruleKindLabel', () => {
-  it('names kernel rule kinds regardless of spelling and keeps unknown kinds verbatim', () => {
-    for (const kind of ['DomainSuffix', 'DOMAIN-SUFFIX', 'domain_suffix']) expect(ruleKindLabel(kind)).toBe('域名后缀')
-    expect(ruleKindLabel('GeoIP')).toBe('地区 GeoIP')
-    expect(ruleKindLabel('IPCIDR')).toBe('IP 网段')
-    expect(ruleKindLabel('Match')).toBe('兜底规则')
-    expect(ruleKindLabel('AND')).toBe('AND')
-  })
-})
-
 describe('visualRules metadata & grouping', () => {
-  it('covers all 16 VisualRuleType values across scenario groups with localized labels', () => {
+  it('covers all 16 VisualRuleType values across scenario groups with localized descriptions', () => {
     const groups = getVisualRuleGroups()
     expect(groups.map((g) => g.id)).toEqual(['domain', 'ip_geo', 'app_net', 'ruleset'])
 
@@ -39,22 +27,23 @@ describe('visualRules metadata & grouping', () => {
     expect(allTypes).toHaveLength(VISUAL_RULE_TYPES.length)
     expect(new Set(allTypes)).toEqual(new Set(VISUAL_RULE_TYPES))
 
-    // Chinese labels
-    expect(getVisualRuleTypeLabel('DOMAIN-SUFFIX')).toBe('域名后缀')
-    expect(getVisualRuleTypeLabel('IP-CIDR')).toBe('IPv4 网段')
-    expect(getVisualRuleTypeLabel('PROCESS-NAME')).toBe('应用进程名')
-    expect(getVisualRuleTypeLabel('RULE-SET')).toBe('规则集引用')
+    expect(getVisualRuleTypeMeta('DOMAIN-SUFFIX').description).toBe('匹配主域名及全部子域名')
+    // Hints name the type in config syntax, not by a translated name.
+    expect(analyzeVisualRuleInput('DOMAIN', '10.0.0.1')).toMatchObject({
+      reason: '检测到 IPv4 地址，建议切换为「IP-CIDR」：10.0.0.1/32',
+      actionLabel: '改为 IP-CIDR',
+    })
 
-    // English labels contain zero CJK
+    // English descriptions contain zero CJK
     applyLocale('en')
     for (const group of getVisualRuleGroups()) {
       expect(group.label).not.toMatch(/[\u3400-\u9fff]/)
       for (const meta of group.types) {
-        expect(meta.label).not.toMatch(/[\u3400-\u9fff]/)
         expect(meta.description).not.toMatch(/[\u3400-\u9fff]/)
       }
     }
-    expect(getVisualRuleTypeMeta('DOMAIN-SUFFIX').label).toBe('Domain suffix')
+    expect(getVisualRuleTypeMeta('DOMAIN-SUFFIX').description).toBe('Matches the domain and all subdomains')
+    expect(analyzeVisualRuleInput('DOMAIN', '10.0.0.1')?.actionLabel).toBe('Use IP-CIDR')
   })
 
   it('computes semantic policy tones cleanly', () => {

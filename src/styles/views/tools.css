@@ -873,8 +873,8 @@ html[data-col-resizing] * {
   text-decoration: line-through;
 }
 .shell:not(.compact) .rule-kind-cell {
-  flex: 0 0 var(--col-rule-kind, 124px);
-  width: var(--col-rule-kind, 124px);
+  flex: 0 0 var(--col-rule-kind, 148px);
+  width: var(--col-rule-kind, 148px);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -883,6 +883,12 @@ html[data-col-resizing] * {
 }
 .compact .rule-kind-cell {
   display: contents;
+}
+/* Long types (PROCESS-NAME-WILDCARD) clip inside their tag; the title keeps the full name. */
+.rule-kind-cell > .tag-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 .rule-kind-cell > .tag-btn:not(.accent):not(:hover) {
   background: var(--control-track);

@@ -143,6 +143,29 @@ pub fn normalize_rule_kind(kind: &str) -> String {
         .collect()
 }
 
+/// Config spelling of a rule type for messages; kernels report `DomainRegex`,
+/// `SubRules`… Unknown types stay verbatim.
+fn config_rule_kind(kind: &str) -> &str {
+    const NAMES: &[&str] = &[
+        "DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-WILDCARD", "DOMAIN-REGEX",
+        "GEOSITE", "GEOIP", "SRC-GEOIP", "IP-ASN", "SRC-IP-ASN", "IP-CIDR", "IP-CIDR6",
+        "SRC-IP-CIDR", "IP-SUFFIX", "SRC-IP-SUFFIX", "SRC-PORT", "DST-PORT", "IN-PORT",
+        "IN-TYPE", "IN-USER", "IN-NAME", "REMATCH-NAME", "PROCESS-NAME", "PROCESS-PATH",
+        "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX", "PROCESS-NAME-WILDCARD",
+        "PROCESS-PATH-WILDCARD", "UID", "NETWORK", "DSCP", "RULE-SET", "SUB-RULE", "AND", "OR",
+        "NOT", "MATCH",
+    ];
+    match normalize_rule_kind(kind).as_str() {
+        "subrules" => "SUB-RULE",
+        "final" => "MATCH",
+        normalized => NAMES
+            .iter()
+            .copied()
+            .find(|name| normalize_rule_kind(name) == normalized)
+            .unwrap_or(kind),
+    }
+}
+
 pub fn rule_key(kind: &str, payload: &str, proxy: &str, occurrence: usize) -> String {
     format!(
         "{}|{}|{}|{}",
@@ -1255,7 +1278,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                     }
                 }
                 Err(_) => RuleEval::Uncertain {
-                    reason: format!("正则表达式无效（{kind},{trimmed}）"),
+                    reason: format!("正则表达式无效（{},{trimmed}）", config_rule_kind(kind)),
                     provider_name: None,
                     needs_dns: false,
                 },
@@ -1270,7 +1293,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                 }
             }
             None => RuleEval::Uncertain {
-                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                reason: format!("未提供来源 IP，无法判定 {} 规则", config_rule_kind(kind)),
                 provider_name: None,
                 needs_dns: false,
             },
@@ -1284,7 +1307,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                 }
             }
             None => RuleEval::Uncertain {
-                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                reason: format!("未提供来源 IP，无法判定 {} 规则", config_rule_kind(kind)),
                 provider_name: None,
                 needs_dns: false,
             },
@@ -1298,7 +1321,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                 })
             }
             None => RuleEval::Uncertain {
-                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                reason: format!("未提供来源 IP，无法判定 {} 规则", config_rule_kind(kind)),
                 provider_name: None,
                 needs_dns: false,
             },
@@ -1309,7 +1332,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                 eval_geo_ips(&[ip], |addr| geo_match::match_ip_asn(geo_dir, addr, trimmed))
             }
             None => RuleEval::Uncertain {
-                reason: format!("未提供来源 IP，无法判定 {kind} 规则"),
+                reason: format!("未提供来源 IP，无法判定 {} 规则", config_rule_kind(kind)),
                 provider_name: None,
                 needs_dns: false,
             },
@@ -1472,7 +1495,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                     }
                 }
                 Err(_) => RuleEval::Uncertain {
-                    reason: format!("正则表达式无效（{kind},{trimmed}）"),
+                    reason: format!("正则表达式无效（{},{trimmed}）", config_rule_kind(kind)),
                     provider_name: None,
                     needs_dns: false,
                 },
@@ -1500,7 +1523,7 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
                     }
                 }
                 Err(_) => RuleEval::Uncertain {
-                    reason: format!("正则表达式无效（{kind},{trimmed}）"),
+                    reason: format!("正则表达式无效（{},{trimmed}）", config_rule_kind(kind)),
                     provider_name: None,
                     needs_dns: false,
                 },
@@ -1671,12 +1694,12 @@ pub(crate) fn evaluate_explicit_rule_with_ctx(
             },
         },
         _ if normalized.starts_with("src") => RuleEval::Uncertain {
-            reason: format!("源属性规则（{kind}）需结合实际连接来源判断"),
+            reason: format!("源属性规则（{}）需结合实际连接来源判断", config_rule_kind(kind)),
             provider_name: None,
             needs_dns: false,
         },
         _ => RuleEval::Uncertain {
-            reason: format!("规则 {kind} 依赖运行时连接上下文，无法静态排除"),
+            reason: format!("规则 {} 依赖运行时连接上下文，无法静态排除", config_rule_kind(kind)),
             provider_name: None,
             needs_dns: false,
         },
@@ -5677,6 +5700,29 @@ mod tests {
         assert_eq!(rules[1].kind, "Match");
         assert_eq!(rules[1].hit_count, None, "a kernel without extra reports no hits");
         assert_eq!(rules[1].last_hit, None);
+    }
+
+    #[test]
+    fn rule_match_reasons_use_config_spelling() {
+        assert_eq!(config_rule_kind("DomainSuffix"), "DOMAIN-SUFFIX");
+        assert_eq!(config_rule_kind("SubRules"), "SUB-RULE");
+        assert_eq!(config_rule_kind("VendorThing"), "VendorThing");
+
+        let target = parse_rule_target(&RuleMatchInput {
+            target: "example.com".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        for (kind, payload, expected) in [
+            ("SrcIPCIDR", "10.0.0.0/8", "未提供来源 IP，无法判定 SRC-IP-CIDR 规则"),
+            ("DomainRegex", "(", "正则表达式无效（DOMAIN-REGEX,(）"),
+            ("InType", "HTTP", "规则 IN-TYPE 依赖运行时连接上下文，无法静态排除"),
+        ] {
+            match evaluate_explicit_rule(kind, payload, RuleModifiers::default(), &target) {
+                RuleEval::Uncertain { reason, .. } => assert_eq!(reason, expected),
+                _ => panic!("{kind} should be uncertain"),
+            }
+        }
     }
 
     #[test]

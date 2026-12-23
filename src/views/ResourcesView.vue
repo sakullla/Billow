@@ -10,7 +10,7 @@ import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
 import Toggle from '../components/Toggle.vue'
 import Skeleton from '../components/Skeleton.vue'
-import { delayText, delayTone, formatBytes, formatDate, formatRelative, protocolLabel, usagePercent } from '../lib/format'
+import { delayText, delayTone, formatBytes, formatDate, formatRelative, protocolLabel, protocolSearchTerms, usagePercent } from '../lib/format'
 import { geoFailure, geoKeys, geoOrigin, geoUrlError, originLabel, type GeoKey, type GeoOrigin, type GeoUpdate } from '../lib/geo'
 import { runPool } from '../lib/pool'
 import { matchesTokens, splitQueryTokens } from '../lib/search'
@@ -626,7 +626,7 @@ const detailProxies = computed(() => {
   const rows = detail.value?.data?.proxies ?? []
   if (!detailTokens.value.length) return rows
   return rows.filter((row) =>
-    matchesTokens(`${row.name} ${row.node_type} ${protocolLabel(row.node_type)} ${row.tags.join(' ')}`, detailTokens.value),
+    matchesTokens(`${row.name} ${protocolSearchTerms(row.node_type).join(' ')} ${row.tags.join(' ')}`, detailTokens.value),
   )
 })
 const proxyList = ref<HTMLElement | null>(null)

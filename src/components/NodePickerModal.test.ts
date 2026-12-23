@@ -215,6 +215,26 @@ describe('NodePickerModal T4 virtualization, keyboard nav, anti-jump & compact h
     }
   }
 
+  it('shows config group types and still finds them by Chinese names', async () => {
+    for (const language of ['zh-CN', 'en'] as const) {
+      applyLocale(language)
+      await mountPicker()
+      const search = findEl('[data-testid="node-picker-search"]') as HTMLInputElement
+      for (const [query, name, label] of [['自动', '自动选择', 'url-test'], ['url-test', '自动选择', 'url-test'], ['直连', 'DIRECT', 'DIRECT']]) {
+        search.value = query!
+        search.dispatchEvent(new Event('input', { bubbles: true }))
+        await flushPromises()
+        const text = findEl('[data-testid="home-node-picker"]').textContent
+        expect(text).toContain(name)
+        expect(text).toContain(label)
+        expect(text).not.toContain('洛杉矶')
+      }
+      cleanups.splice(0).forEach((cleanup) => cleanup())
+      document.body.innerHTML = ''
+    }
+    applyLocale('zh-CN')
+  })
+
   it('formats only visible rows and retains search and the route index across traffic updates', async () => {
     const group = makeLargeGroup(2000)
     const readTags = vi.fn(() => ['UDP'])

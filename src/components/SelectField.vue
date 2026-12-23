@@ -12,6 +12,8 @@ export interface SelectOption {
   label: string
   /** Secondary text, e.g. a count or active node; shown as a subtle right-aligned pill. */
   hint?: string
+  /** Extra search terms that are never displayed. */
+  keywords?: string
   /** Built-in Icon name when the option has a semantic glyph. */
   icon?: string
   /** Optional proxy-group remote/data icon URL (rendered via GroupIcon). */
@@ -61,6 +63,7 @@ const visibleOptions = computed(() => {
     (option) =>
       option.label.toLowerCase().includes(needle) ||
       (option.hint?.toLowerCase().includes(needle) ?? false) ||
+      (option.keywords?.toLowerCase().includes(needle) ?? false) ||
       String(option.value).toLowerCase().includes(needle),
   )
 })

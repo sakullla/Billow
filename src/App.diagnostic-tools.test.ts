@@ -199,7 +199,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       await storeOf(wrapper).refresh()
       await settle(100)
 
-      expect(wrapper.find('[data-testid="connection-card-rule"]').text()).toContain('域名后缀')
+      expect(wrapper.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
       expect(wrapper.find('[data-testid="connection-card-rule"]').text()).toContain('github.com')
 
       await wrapper.find('[data-testid="conn-card-actions"]').trigger('click')
@@ -277,7 +277,7 @@ describe('Diagnostic tools polish (R1–R5)', () => {
       const firstCard = wrapper.get('[data-testid="connection-row"]')
       expect(firstCard.findAll(':scope > div')).toHaveLength(3)
       expect(firstCard.find('.conn-rule-kind').exists()).toBe(false)
-      expect(firstCard.find('[data-testid="connection-card-rule"]').text()).toContain('域名后缀')
+      expect(firstCard.find('[data-testid="connection-card-rule"]').text()).toContain('DOMAIN-SUFFIX')
       expect(firstCard.find('[data-testid="connection-traffic"]').text()).toContain('curl')
 
       // Opening filter sheet reveals view-mode, route-filter, and quick filter chips.

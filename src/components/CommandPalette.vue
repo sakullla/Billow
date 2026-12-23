@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineComponent, nextTick, ref, useId, watch, type PropType } from 'vue'
-import { autoTypeLabel, delayText, groupTypeLabel, isInfoNode, listedGroups, protocolLabel } from '../lib/format'
+import { autoTypeLabel, delayText, groupTypeLabel, isInfoNode, listedGroups, protocolLabel, protocolSearchTerms } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
 import { getFocusable, useFocusTrap } from '../lib/ui/focus'
@@ -563,8 +563,7 @@ const paletteResult = computed(() => {
     }
 
     for (const group of visibleGroups) {
-      const typeLabel = autoTypeLabel(group)
-      if (!matches(group.name, typeLabel || groupTypeLabel(group))) continue
+      if (!matches(group.name, [groupTypeLabel(group), ...protocolSearchTerms(group.group_type)].join(' '))) continue
       proxyEntries.push({
         key: `group:${group.name}`,
         kind: 'group',
@@ -588,7 +587,7 @@ const paletteResult = computed(() => {
       for (const node of targetGroup.nodes) {
         if (groupNames.has(node.name) || isInfoNode(node.name)) continue
         const proto = protocolLabel(node.node_type)
-        const tagText = [targetGroup.name, proto, ...node.tags].filter(Boolean).join(' ')
+        const tagText = [targetGroup.name, ...protocolSearchTerms(node.node_type), ...node.tags].filter(Boolean).join(' ')
         if (!matches(node.name, tagText)) continue
         if (added >= MAX_NODE_RESULTS) {
           nodeOverflowCount += 1
