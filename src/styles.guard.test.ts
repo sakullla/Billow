@@ -202,7 +202,7 @@ describe('design system & stylesheet guards', () => {
     // Unified flagship controls: neutral active sidebar item, floating workspace panel, unified switch geometry, and semantic icon pills.
     expect(base).toMatch(/\.nav-item\.active\s*\{[^}]*background:\s*var\(--segment-active-bg\)/)
     expect(base).toMatch(/\.shell:not\(\.compact\) \.main\s*\{[^}]*border-radius:\s*var\(--workspace-radius\)/)
-    expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*44px;[^}]*height:\s*24px;/)
+    expect(base).toMatch(/\.toggle\s*\{[^}]*width:\s*var\(--toggle-w\);[^}]*height:\s*var\(--toggle-h\);/)
     expect(base).toMatch(/\.icon-pill,\s*\.srow-icon,\s*\.list-row-icon\s*\{/)
     expect(base).toMatch(/\.modal\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
     expect(base).toMatch(/\.palette\s*\{[^}]*background:\s*var\(--overlay-surface\)/)
@@ -335,6 +335,33 @@ describe('design system & stylesheet guards', () => {
       }
     }
     expect(undefinedRefs, 'all non-fallback CSS custom properties are defined').toEqual([])
+  })
+
+  it('sizes shared controls from density tokens and floors literal small type', () => {
+    const base = readFileSync(join(__dirname, 'styles', 'base.css'), 'utf8')
+    const rule = (selector: string) => {
+      const start = base.indexOf(`\n${selector} {`)
+      expect(start, selector).toBeGreaterThan(-1)
+      return base.slice(start, base.indexOf('}', start))
+    }
+    for (const [selector, token] of [
+      ['.btn', 'control-h'],
+      ['.btn.sm', 'control-h-sm'],
+      ['.field input,\n.field select,\n.input,\n.age-input', 'input-h'],
+      ['.search', 'search-h'],
+      ['.segment', 'segment-h'],
+      ['.toggle', 'toggle-h'],
+      ['.nav-item', 'nav-item-h'],
+      ['.srow', 'row-min-h'],
+      ['.list-row', 'row-min-h'],
+    ] as const) {
+      expect(rule(selector), selector).toContain(`height: var(--${token})`)
+    }
+    expect(rule('.card,\n.bento-card')).toContain('padding: var(--card-pad)')
+
+    // Literal sizes below 12px go through --font-min; fractional ones need a token to round.
+    const literals = [...base.matchAll(/font-size:\s*([\d.]+)px/g)].map((match) => Number(match[1]))
+    expect(literals.filter((size) => size < 12 || !Number.isInteger(size))).toEqual([])
   })
 
   it('scopes AppearancePane .palette-label rules under .palette-chip so CommandPalette rows stay left-aligned', () => {

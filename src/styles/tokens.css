@@ -148,6 +148,9 @@
   --type-secondary: 13.5px;
   --type-footnote: 12.5px;
   --type-caption: 11.5px;
+  --type-action: 15.5px;
+  /* Floor for literal sizes: font-size: max(var(--font-min), 10.5px). Raised on low-DPI desktops. */
+  --font-min: 0px;
   --leading-tight: 1.22;
   --leading-normal: 1.45;
   --leading-relaxed: 1.6;
@@ -165,6 +168,34 @@
   --row-gap: 14px;
   --row-min-h: 48px;
   --touch-min: 44px;
+
+  /* ── Control Sizes (phone + comfortable; tighter desktop tiers live in the data-density blocks) ── */
+  --control-h: 36px;
+  --control-h-sm: 32px;
+  --icon-btn: 34px;
+  --icon-btn-sm: 28px;
+  --input-h: 38px;
+  --input-h-sm: 34px;
+  --search-h: 36px;
+  --segment-h: 30px;
+  --segment-h-sm: 28px;
+  --chip-h: 30px;
+  --toggle-w: 44px;
+  --toggle-h: 24px;
+  --toggle-knob: 20px;
+  --nav-item-h: 35px;
+  --nav-rail-h: 36px;
+  --nav-gap: 14px;
+  --side-search-h: 34px;
+  --back-btn-h: 40px;
+  --palette-option-h: 40px;
+  --srow-pad-y: 11px;
+  --list-row-pad-y: 9px;
+  --row-pad-x: 16px;
+  /* Virtualized rows: keep in sync with DENSITY_ROWS in src/lib/ui/density.ts. */
+  --rule-row-h: 50px;
+  --conn-row-h: 40px;
+
   --content-max: 1120px;
 
   /* ── Radii (Desktop Workbench Default) ── */
@@ -595,6 +626,123 @@
   --surface-2: #22252d;
   --text: #f0f1f4;
   --text-3: #9da3b1;
+}
+
+/* ── Desktop density tiers ──
+   src/lib/ui/density.ts sets data-density on <html> for mouse-driven wide layouts only.
+   Comfortable keeps the :root sizes; phones and tablets never carry the attribute. */
+:root[data-density='standard'] {
+  --text-md: 13px;
+  --text-base: 13.5px;
+  --text-lg: 16px;
+  --text-xl: 19px;
+  --text-2xl: 25px;
+  --text-3xl: 29px;
+  --type-large-title: 22px;
+  --type-title: 19px;
+  --type-title-3: 15.5px;
+  --type-body: 13.5px;
+  --type-secondary: 13px;
+  --type-footnote: 12.5px;
+  --type-action: 14.5px;
+  --page-pad: 18px;
+  --page-pad-x: 22px;
+  --card-pad: 14px;
+  --row-gap: 12px;
+  --row-min-h: 45px;
+  --control-h: 34px;
+  --control-h-sm: 30px;
+  --icon-btn: 32px;
+  --icon-btn-sm: 27px;
+  --input-h: 35px;
+  --input-h-sm: 31px;
+  --search-h: 34px;
+  --segment-h: 28px;
+  --segment-h-sm: 26px;
+  --chip-h: 28px;
+  --toggle-w: 40px;
+  --toggle-h: 22px;
+  --toggle-knob: 18px;
+  --nav-item-h: 34px;
+  --nav-rail-h: 34px;
+  --nav-gap: 12px;
+  --side-search-h: 33px;
+  --back-btn-h: 36px;
+  --palette-option-h: 38px;
+  --srow-pad-y: 9px;
+  --list-row-pad-y: 8px;
+  --row-pad-x: 15px;
+  --rule-row-h: 45px;
+  --conn-row-h: 38px;
+}
+:root[data-density='compact'] {
+  --text-md: 12.5px;
+  --text-base: 13px;
+  --text-lg: 15px;
+  --text-xl: 18px;
+  --text-2xl: 24px;
+  --text-3xl: 28px;
+  --type-large-title: 20px;
+  --type-title: 18px;
+  --type-title-3: 15px;
+  --type-body: 13px;
+  --type-secondary: 12.5px;
+  --type-footnote: 12px;
+  --type-action: 14px;
+  --page-pad: 16px;
+  --page-pad-x: 20px;
+  --card-pad: 12px;
+  --row-gap: 10px;
+  --row-min-h: 42px;
+  --control-h: 32px;
+  --control-h-sm: 28px;
+  --icon-btn: 30px;
+  --icon-btn-sm: 26px;
+  --input-h: 32px;
+  --input-h-sm: 28px;
+  --search-h: 32px;
+  --segment-h: 26px;
+  --segment-h-sm: 24px;
+  --chip-h: 26px;
+  --toggle-w: 36px;
+  --toggle-h: 20px;
+  --toggle-knob: 16px;
+  --nav-item-h: 32px;
+  --nav-rail-h: 32px;
+  --nav-gap: 10px;
+  --side-search-h: 32px;
+  --back-btn-h: 32px;
+  --palette-option-h: 36px;
+  --srow-pad-y: 7px;
+  --list-row-pad-y: 7px;
+  --row-pad-x: 14px;
+  --rule-row-h: 40px;
+  --conn-row-h: 36px;
+}
+
+/* ── Low-DPI desktops (scale below 1.25): 12px minimum and whole-pixel type, so text stays crisp ── */
+:root[data-density][data-low-dpi] {
+  --font-min: 12px;
+  --text-xs: 12px;
+  --type-caption: 12px;
+}
+:root[data-density='comfortable'][data-low-dpi] {
+  --type-title-3: 17px;
+  --type-body: 15px;
+  --type-secondary: 14px;
+  --type-footnote: 13px;
+  --type-action: 16px;
+}
+:root[data-density='standard'][data-low-dpi] {
+  --text-base: 14px;
+  --type-title-3: 16px;
+  --type-body: 14px;
+  --type-footnote: 12px;
+  --type-action: 15px;
+}
+:root[data-density='compact'][data-low-dpi] {
+  --text-md: 13px;
+  --type-secondary: 13px;
 }
 
 /* ── Compact (phone-width) density & comfortable radii ── */

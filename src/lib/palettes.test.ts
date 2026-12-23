@@ -202,7 +202,7 @@ describe('palette metadata single source of truth', () => {
     const diagnosticsCss = readFileSync(resolve(process.cwd(), 'src/styles/views/diagnostics.css'), 'utf8')
 
     // No other stylesheet redefines the base tokens.
-    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
+    const baseTokens = /^\s*--(bg|chrome|surface|surface-2|sunken|text|text-2|text-3|border|font|mono|radius-[a-z]+|space-\d|text-(xs|sm|md|base|lg|xl|2xl|3xl)|control-h(-sm)?|input-h(-sm)?|toggle-[whk][a-z]*|rule-row-h|conn-row-h|font-min|dur-[a-z]+|ease|shadow-(sm|md|lg)|good|fair|poor)\s*:/m
     for (const [label, css] of [
       ['palettes.css', palettesCss],
       ['base.css', baseCss],
