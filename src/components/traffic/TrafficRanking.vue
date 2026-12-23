@@ -272,6 +272,12 @@ defineExpose({ focusRow })
   align-self: center;
 }
 
+/* Windowing swaps rows for spacers of the same height. Anchored to one of those
+   rows, the browser would move the scroll position along with every swap. */
+.traffic-table {
+  overflow-anchor: none;
+}
+
 /* Narrow first: name and total on one line, the split below. A wide dialog turns it into columns. */
 .traffic-table,
 .traffic-table tbody {
@@ -296,8 +302,9 @@ defineExpose({ focusRow })
   border-bottom: 1px solid var(--separator);
 }
 
+/* Hidden rather than removed: every row is equally high, whichever of them are in the page. */
 .traffic-table tr[data-key]:last-child {
-  border-bottom: 0;
+  border-bottom-color: transparent;
 }
 
 .traffic-table tr.openable {
@@ -438,7 +445,8 @@ button.traffic-label-text:focus-visible {
 
   .traffic-table {
     display: table;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     table-layout: fixed;
   }
 
@@ -477,6 +485,11 @@ button.traffic-label-text:focus-visible {
 
   .traffic-table tr[data-key] td {
     padding: 8px;
+    border-bottom: 1px solid var(--separator);
+  }
+
+  .traffic-table tr[data-key]:last-child td {
+    border-bottom-color: transparent;
   }
 
   .traffic-table .num.part,

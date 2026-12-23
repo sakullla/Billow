@@ -79,6 +79,21 @@ describe('DailyBars', () => {
     expect(chart.emitted('select')).toEqual([['2026-12-22']])
   })
 
+  it('leaves room for the last date on the axis', () => {
+    const month = daySlots({ from: '2026-12-01', to: '2026-12-31' }, '2026-12-31', new Map(), () => true)
+    const labels = (count: number) => {
+      const chart = mount(DailyBars, { props: { slots: month.slice(0, count), label: 'x' } })
+      const result = chart.findAll('.daily-bar-label').map((item) => item.text()).filter(Boolean)
+      expect(chart.classes('narrow')).toBe(count > 7)
+      chart.unmount()
+      return result
+    }
+    expect(labels(31)).toEqual(['12/1', '12/8', '12/15', '12/22', '12/31'])
+    // 12/9 would touch 12/10.
+    expect(labels(10)).toEqual(['12/1', '12/3', '12/5', '12/7', '12/10'])
+    expect(labels(7)).toHaveLength(7)
+  })
+
   it('marks the hours of today that have not come yet', () => {
     const hours = hourSlots([{ hour: 9, upload: 1, download: 1 }], 10)
     expect(hours[9]!.state).toBeUndefined()

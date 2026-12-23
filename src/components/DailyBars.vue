@@ -62,7 +62,7 @@ const ticks = computed(() => {
   if (props.mode === 'hourly') return new Set(['0', '6', '12', '18', '23'])
   const step = Math.ceil(count / 5)
   return new Set(props.slots
-    .filter((_, index) => count <= 7 || index === 0 || index === count - 1 || (index % step === 0 && count - 1 - index >= step / 2))
+    .filter((_, index) => count <= 7 || index === 0 || index === count - 1 || (index % step === 0 && count - 1 - index >= step))
     .map((slot) => slot.key))
 })
 
@@ -132,7 +132,7 @@ function choose(slot: BarSlot) {
 <template>
   <div
     class="daily-bars"
-    :class="{ dense: slots.length > 40 }"
+    :class="{ dense: slots.length > 40, narrow: slots.length > 7 }"
     role="group"
     :aria-label="label"
     :data-testid="mode === 'hourly' ? 'traffic-hourly-bars' : 'traffic-daily-bars'"
@@ -370,6 +370,11 @@ function choose(slot: BarSlot) {
   color: var(--muted);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+/* Columns narrower than their label: the last one ends with the plot instead of sticking out. */
+.narrow .daily-bar-label:last-child {
+  justify-content: flex-end;
 }
 
 .daily-bar-label.selected {

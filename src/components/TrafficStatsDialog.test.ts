@@ -8,6 +8,7 @@ import { createStore, STORE } from '../lib/store'
 import type { Backend } from '../lib/backend'
 import { normalizeTrafficHistory, type TrafficHistoryEntry, type TrafficHistoryView } from '../lib/types'
 import TrafficStatsDialog from './TrafficStatsDialog.vue'
+import rankingSource from './traffic/TrafficRanking.vue?raw'
 
 const cleanups: (() => void)[] = []
 beforeEach(() => {
@@ -705,6 +706,18 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     await flushPromises()
     await click('traffic-open-day')
     expect(document.querySelectorAll('[data-testid="traffic-hourly-bar"]')).toHaveLength(24)
+    // Getting there this way counts as choosing the day view (R2).
+    expect(trafficPreferences.read().period).toBe('day')
+  })
+
+  it('names the period once, and the selection in the summary', async () => {
+    await setupDemo()
+    await choose('traffic-range', 'week')
+    expect(text('traffic-period-title')).toBe('本周')
+    expect(text('traffic-scope')).toBe('合计')
+    bar('2026-11-18').click()
+    await flushPromises()
+    expect(text('traffic-scope')).toContain('11月18日')
   })
 
   it('narrows only the totals to a chosen hour and says the ranking stays', async () => {
@@ -857,6 +870,144 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     expect(text('traffic-total-all')).not.toBe(total)
   })
 
+  it('says which range the apps belong to when insights fail, exports the history alone, and retries', async () => {
+    let failing = false
+    const exported: { filename: string; content: string }[] = []
+    const { backend } = await setupDemo('history', (backend) => {
+      const read = backend.trafficInsights
+      backend.trafficInsights = async (...args) => {
+        if (failing) throw new Error('磁盘忙')
+        return read(...args)
+      }
+      backend.exportTrafficStats = async (filename, content) => {
+        exported.push({ filename, content })
+        return `/tmp/${filename}`
+      }
+    })
+    await choose('traffic-range', 'week')
+    await click('traffic-prev')
+    await choose('traffic-grouping', 'app')
+    const week = rows().map((row) => row.dataset.key + row.textContent!)
+    failing = true
+    bar('2026-11-11').click()
+    await flushPromises()
+    expect(text('traffic-insights-error')).toContain('磁盘忙')
+    expect(text('traffic-insights-error')).toContain('仍显示11月9日 – 11月15日的内容')
+    expect(rows()).toHaveLength(week.length)
+
+    const day = await backend.trafficHistory('custom', '2026-11-11', '2026-11-11')
+    const profiles = new Set(day.entries.filter((entry) => !entry.direct).map((entry) => entry.profile))
+    for (const grouping of ['app', 'profile']) {
+      if (grouping === 'profile') await choose('traffic-grouping', 'profile')
+      await click('traffic-more')
+      expect(find('.menu').textContent).toContain('不含应用与域名')
+      await click('traffic-export-json')
+      const file = JSON.parse(exported.at(-1)!.content)
+      expect(file).toMatchObject({ from: '2026-11-11', to: '2026-11-11', grouping: 'profile' })
+      expect(file.insights).toBeUndefined()
+      expect(file.entries).toHaveLength(day.entries.length)
+      const labels = file.grouped.map((row: { label: string }) => row.label)
+      for (const profile of profiles) expect(labels).toContain(profile)
+      expect(labels).not.toContain('Google Chrome')
+      await menu('traffic-export-csv')
+      expect(exported.at(-1)!.content).not.toContain('insight_kind')
+    }
+
+    failing = false
+    await choose('traffic-grouping', 'app')
+    await click('traffic-insights-retry')
+    expect(has('traffic-insights-error')).toBe(false)
+    const { formatBytes } = await import('../lib/format')
+    const insights = await backend.trafficInsights('custom', '2026-11-11', '2026-11-11')
+    expect(rows()[0]!.textContent).toContain(formatBytes(insights.apps[0]!.upload + insights.apps[0]!.download))
+    await menu('traffic-export-json')
+    expect(JSON.parse(exported.at(-1)!.content).insights.apps).toHaveLength(insights.apps.length)
+  })
+
+  it('offers a retry when insights have never been read, without claiming there is nothing', async () => {
+    await setupDemo('history', (backend) => {
+      backend.trafficInsights = async () => {
+        throw new Error('磁盘忙')
+      }
+    })
+    await choose('traffic-grouping', 'app')
+    expect(text('traffic-insights-error')).not.toContain('仍显示')
+    expect(has('traffic-insights-retry')).toBe(true)
+    expect(has('traffic-rank-empty')).toBe(false)
+    await click('traffic-more')
+    expect(find('[data-testid="traffic-export-csv"]').getAttribute('aria-disabled')).not.toBe('true')
+  })
+
+  /** A backend whose calendar day is not this clock's: a server in another time zone. */
+  function serverDay(day: () => string, reads: (string | null | undefined)[][]) {
+    return (backend: Backend) => {
+      const read = backend.trafficHistory
+      backend.trafficHistory = async (range, from, to) => {
+        reads.push([range, from, to])
+        const today = day()
+        const end = range === 'today' || !to || to > today ? today : to
+        const start = range === 'today' || !from ? today : from < end ? from : end
+        const result = await read('custom', start, end)
+        return { ...result, today, from: start, to: end }
+      }
+    }
+  }
+
+  it.each([
+    ['week', '2026-11-21', '2026-11-16'],
+    ['month', '2026-11-21', '2026-11-01'],
+    ['week', '2026-11-19', '2026-11-16'],
+    ['month', '2026-11-19', '2026-11-01'],
+  ] as const)('opens the running %s at once when the server is on %s', async (period, today, from) => {
+    trafficPreferences.write({ period, grouping: 'profile' })
+    const reads: (string | null | undefined)[][] = []
+    await setupDemo('history', serverDay(() => today, reads))
+    // A server that is behind cuts the range itself, so its first answer already fits.
+    const asked = reads.filter(([, start]) => start === from).map(([, , end]) => end)
+    expect(asked).toEqual(today > '2026-11-20' ? ['2026-11-20', today] : ['2026-11-20'])
+    expect(has('traffic-loading')).toBe(false)
+    expect(rows().length).toBeGreaterThan(0)
+    expect(find('.traffic-content').classList).not.toContain('stale')
+    expect(text('traffic-period-title')).toBe(period === 'week' ? '本周' : '本月')
+  })
+
+  it('moves to the week of a server that is already on Monday', async () => {
+    vi.setSystemTime(new Date(2026, 10, 22, 20, 0))
+    trafficPreferences.write({ period: 'week', grouping: 'profile' })
+    const reads: (string | null | undefined)[][] = []
+    await setupDemo('history', serverDay(() => '2026-11-23', reads))
+    expect(reads.at(-1)).toEqual(['today', null, null])
+    expect(text('traffic-period-title')).toBe('本周')
+    expect(document.querySelector('.traffic-period')!.textContent).toContain('11月23日 – 11月29日')
+    expect(has('traffic-loading')).toBe(false)
+  })
+
+  it.each([
+    ['week', new Date(2026, 10, 20, 23, 59, 55), '11月16日 – 11月22日', ['2026-11-16', '2026-11-21']],
+    ['week', new Date(2026, 10, 22, 23, 59, 55), '11月23日 – 11月29日', null],
+    ['month', new Date(2026, 10, 20, 23, 59, 55), '11月1日 – 11月30日', ['2026-11-01', '2026-11-21']],
+    ['month', new Date(2026, 10, 30, 23, 59, 55), '12月1日 – 12月31日', null],
+  ] as const)('carries the running %s over midnight in one refresh (%s)', async (period, now, label, span) => {
+    vi.useFakeTimers({ now })
+    trafficPreferences.write({ period, grouping: 'profile' })
+    const reads: (string | null | undefined)[][] = []
+    const { store } = await setupDemo('history', (backend) => {
+      const read = backend.trafficHistory
+      backend.trafficHistory = async (...args) => {
+        reads.push(args)
+        return read(...args)
+      }
+    })
+    reads.length = 0
+    // One tick of the refresh, no second one needed.
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(document.querySelector('.traffic-period')!.textContent).toContain(label)
+    expect(find('.traffic-content').classList).not.toContain('stale')
+    expect(store.trafficStatsBusy.value).toBe(false)
+    // The old range, then the one of the new day; the period it is compared with may follow.
+    expect(reads[1]).toEqual(span ? ['custom', ...span] : ['today', null, null])
+  })
+
   it('refreshes the running period without losing the selection, and rolls over at midnight', async () => {
     vi.useFakeTimers({ now: new Date(2026, 10, 20, 23, 59, 30) })
     const reads = vi.fn()
@@ -908,6 +1059,12 @@ describe('TrafficStatsDialog browsing and drill-down (R1-R3)', () => {
     const parsed = JSON.parse(exported[0]!.content)
     expect(new Set(parsed.entries.map((entry: { date: string }) => entry.date))).toEqual(new Set(['2026-11-18']))
     expect(parsed.daily.map((day: { date: string }) => day.date)).toEqual(['2026-11-18'])
+  })
+
+  // Only a real browser anchors scrolling, so the rule itself is all that can be checked here.
+  it('keeps windowed rows out of scroll anchoring, and all of them equally high', () => {
+    expect(rankingSource).toMatch(/\.traffic-table \{\s*overflow-anchor: none;/)
+    expect(rankingSource).not.toContain('border-collapse: collapse')
   })
 
   it('windows 300 domains once expanded', async () => {

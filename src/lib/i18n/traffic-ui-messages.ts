@@ -77,6 +77,7 @@ export default {
   '应用与域名数据只保留最近 30 天，这段时间已超出范围': 'App and domain data is kept for 30 days only, and this range is older',
   '这段时间没有应用与域名记录，开启流量洞察后产生的连接才会计入': 'No app or domain records in this range; only connections made after turning on traffic insights count',
   '导出范围：{0}': 'Export range: {0}',
+  '导出范围：{0}，不含应用与域名': 'Export range: {0}, without apps and domains',
   '将清除全部日期的流量历史，以及流量洞察的应用、域名和关联记录，不限于当前查看的范围。清除后无法恢复。': 'Clears the traffic history of every day, together with the app, domain and link records of traffic insights, not just the range on screen. This cannot be undone.',
   '将清除全部日期的应用、域名及其与节点的关联记录，流量历史保留。清除后无法恢复。': 'Clears the app and domain records of every day and their links to nodes. The traffic history stays. This cannot be undone.',
 }

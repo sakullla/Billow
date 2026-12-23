@@ -130,9 +130,9 @@ function accept(view: TrafficHistoryView | null) {
     if (following || anchor.value > view.today) anchor.value = view.today
     if (!customChosen.value) custom.value = { from: addDays(view.today, -6), to: view.today }
   }
-  // A new day moved the range after it was requested: the rows on their way are for the old one.
+  // A new day moved the range after it was requested: these rows are for the old one.
   if (!sameSpan(requested, wanted.value) && !sameSpan(view, wanted.value)) {
-    void load()
+    reloadDue = true
     return
   }
   const changed = !sameSpan(shown.value?.period, period.value)
@@ -147,11 +147,18 @@ function accept(view: TrafficHistoryView | null) {
   void loadBaseline()
 }
 watch(latest, accept, { flush: 'sync' })
+/** The store drops a request made while it hands over a result, so the next one waits for the read to end. */
+let reloadDue = false
+watch(store.trafficStatsBusy, (reading) => {
+  if (reading || !reloadDue || closed) return
+  void load()
+})
 
 let loadSeq = 0
 let requested: DateSpan | null = null
 async function load() {
   const seq = ++loadSeq
+  reloadDue = false
   requested = wanted.value
   const { from, to } = requested
   const isToday = from === today.value && to === today.value
@@ -186,6 +193,7 @@ function openDay() {
   if (!focusDay.value) return
   anchor.value = focusDay.value
   kind.value = 'day'
+  remember()
   void load()
 }
 
@@ -345,11 +353,17 @@ const insightsSpan = shallowRef<DateSpan | null>(null)
 const insightsStale = computed(() => insightsOn.value && !sameSpan(insightsSpan.value, scope.value))
 async function loadInsights() {
   if (!insightsOn.value || !shown.value) return
+  // Always by date: "today" could already be the next day by the time it is read.
   const { from, to } = scope.value
-  const isToday = from === shownToday.value
-  const view = await store.loadTrafficInsights(isToday ? 'today' : 'custom', isToday ? null : from, isToday ? null : to)
+  const view = await store.loadTrafficInsights('custom', from, to)
   if (view) insightsSpan.value = { from, to }
 }
+const insightsError = computed(() => (insightsOn.value ? store.trafficInsightsError.value : null))
+/** Insight rows that cover exactly the selected range; the only ones that may be exported. */
+const scopeInsights = computed(() => {
+  const view = insightsStale.value ? null : insights.value
+  return view && (view.apps.length || view.domains.length) ? view : null
+})
 watch(insightsOn, () => {
   insightsSpan.value = null
   void loadInsights()
@@ -494,13 +508,14 @@ const moreOpen = ref(false)
 const moreAnchor = ref<HTMLElement | null>(null)
 const confirmingClear = ref<false | 'all' | 'insights'>(false)
 const busy = computed(() => store.trafficStatsBusy.value)
+/** Waits for insights that are on their way, but not for ones that failed: the history stands on its own. */
 const canExport = computed(() =>
-  Boolean(shown.value && !stale.value && !insightsStale.value && (scopeEntries.value.length || insights.value?.apps.length || insights.value?.domains.length)),
+  Boolean(shown.value && !stale.value && (!insightsStale.value || insightsError.value) && (scopeEntries.value.length || scopeInsights.value)),
 )
 const moreItems = computed<MenuItem[]>(() => [
   {
     id: 'export-csv', label: t('traffic.exportCsv'), icon: 'download', disabled: !canExport.value, testId: 'traffic-export-csv',
-    groupLabel: tr('导出范围：{0}', { 0: spanLabel(scope.value, shownToday.value) }),
+    groupLabel: tr(insightsStale.value && insightsError.value ? '导出范围：{0}，不含应用与域名' : '导出范围：{0}', { 0: spanLabel(scope.value, shownToday.value) }),
   },
   { id: 'export-json', label: t('traffic.exportJson'), icon: 'download', disabled: !canExport.value, testId: 'traffic-export-json' },
   { id: 'clear-insights', label: tr('清除洞察数据'), icon: 'trash', divider: true, testId: 'traffic-clear-insights' },
@@ -523,6 +538,8 @@ async function clearAll() {
 async function clearInsights() {
   confirmingClear.value = false
   await store.clearTrafficInsights()
+  // Nothing is left on any day, so the empty rows hold for the range on screen as well.
+  if (insights.value && !insights.value.apps.length && !insights.value.domains.length) insightsSpan.value = { ...scope.value }
 }
 
 const REVOKE_DELAY_MS = 1000
@@ -556,25 +573,27 @@ function downloadInBrowser(content: string, mime: string, filename: string) {
 async function exportStats(format: 'csv' | 'json') {
   if (!shown.value || !canExport.value) return
   const span = scope.value
+  // The split per route is not recorded, so apps and domains are listed in full whatever the filter.
+  // Rows left over from another range stay out; the history is grouped by profile instead.
+  const listed = insightKind.value && !insightsStale.value
+    ? { grouping: insightKind.value, rows: insightRowsOf(insightItems.value, insightKind.value) }
+    : insightKind.value
+      ? { grouping: 'profile' as const, rows: historyRows(scopeEntries.value, 'profile') }
+      : { grouping: grouping.value, rows: rows.value }
   const data: TrafficExport = {
     span,
     period: shown.value.kind,
-    grouping: grouping.value,
+    grouping: listed.grouping,
     entries: scopeEntries.value,
-    grouped: sortRows(rows.value, 'total').map((row) => ({ label: row.label, upload: row.upload ?? 0, download: row.download ?? 0 })),
+    grouped: sortRows(listed.rows, 'total').map((row) => ({ label: row.label, upload: row.upload ?? 0, download: row.download ?? 0 })),
     daily: [...dayUsage.value]
       .filter(([date]) => includesDay(span, date))
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([date, usage]) => ({ date, ...usage })),
     hourly: hours.value,
     isToday: span.from === shownToday.value,
-    insights: insights.value && (insights.value.apps.length || insights.value.domains.length) ? insights.value : null,
+    insights: scopeInsights.value,
     insightLabel: insightNameLabel,
-  }
-  if (insightKind.value && route.value !== 'all') {
-    // The split per route is not recorded; the file lists the same apps and domains in full.
-    data.grouped = sortRows(insightRowsOf(insightItems.value, insightKind.value), 'total')
-      .map((row) => ({ label: row.label, upload: row.upload ?? 0, download: row.download ?? 0 }))
   }
   const [content, mime] = format === 'csv'
     ? [trafficCsv(data), 'text/csv;charset=utf-8']
@@ -703,7 +722,7 @@ onBeforeUnmount(() => {
             />
             <div v-else class="traffic-overview">
               <TrafficSummary
-                :title="focusedHour ? hourTitle(focusHour!) : focusDay ? fullDayLabel(focusDay, shown.today) : periodTitle(shown.kind, shown.period, shown.today)"
+                :title="focusedHour ? hourTitle(focusHour!) : focusDay ? fullDayLabel(focusDay, shown.today) : t('traffic.total')"
                 :usage="focusedHour ?? scopeUsage"
                 :change="change"
                 :route="focusedHour ? null : routeShare"
@@ -745,6 +764,15 @@ onBeforeUnmount(() => {
                 @update:model-value="chooseGrouping"
               />
 
+              <div v-if="insightKind && insightsError" class="traffic-banner error small" role="alert" data-testid="traffic-insights-error">
+                <Icon name="alert" :size="15" />
+                <span class="grow min0">
+                  {{ t('traffic.loadError', { reason: tr(insightsError) }) }}
+                  <template v-if="insightItems.length && insightsSpan"> · {{ tr('仍显示{0}的内容', { 0: spanLabel(insightsSpan, shown.today) }) }}</template>
+                </span>
+                <button type="button" class="btn ghost sm" :disabled="store.trafficInsightsBusy.value" data-testid="traffic-insights-retry" @click="loadInsights">{{ tr('重试') }}</button>
+              </div>
+
               <EmptyState
                 v-if="insightKind && !insightsOn"
                 compact
@@ -757,12 +785,7 @@ onBeforeUnmount(() => {
                   <button type="button" class="btn primary sm" :disabled="recordingBusy || Boolean(store.busy['pref:insights'])" data-testid="traffic-enable-insights" @click="enableInsights">{{ tr('开启流量洞察') }}</button>
                 </template>
               </EmptyState>
-              <EmptyState v-else-if="insightKind && !insights && !store.trafficInsightsError.value" variant="loading" compact :title="t('traffic.loading')" description="" />
-              <div v-else-if="insightKind && store.trafficInsightsError.value && !insightItems.length" class="traffic-banner error small" role="alert" data-testid="traffic-insights-error">
-                <Icon name="alert" :size="15" />
-                <span class="grow min0">{{ t('traffic.loadError', { reason: tr(store.trafficInsightsError.value) }) }}</span>
-                <button type="button" class="btn ghost sm" @click="loadInsights">{{ tr('重试') }}</button>
-              </div>
+              <EmptyState v-else-if="insightKind && !insights && !insightsError" variant="loading" compact :title="t('traffic.loading')" description="" />
               <template v-else-if="insightKind ? insightItems.length : rows.length">
                 <TrafficRanking
                   :key="grouping"
@@ -792,7 +815,7 @@ onBeforeUnmount(() => {
                   <span>{{ tr('无法识别进程的连接计入「未知应用」：Mihomo 取决于 find-process-mode 设置，iOS 与 macOS VPN 扩展无法获取进程信息') }}</span>
                 </p>
               </template>
-              <p v-else-if="insightKind || shown.view.entries.length" class="traffic-note muted small" data-testid="traffic-rank-empty">
+              <p v-else-if="insightKind ? !insightsError : shown.view.entries.length" class="traffic-note muted small" data-testid="traffic-rank-empty">
                 <Icon name="info" :size="13" />
                 <span>{{ insightKind && insightsExpired
                   ? tr('应用与域名数据只保留最近 30 天，这段时间已超出范围')
