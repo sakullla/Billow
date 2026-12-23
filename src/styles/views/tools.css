@@ -262,6 +262,10 @@
   container-type: inline-size;
   overflow-y: auto;
 }
+/* Below this width 13% can no longer hold common rule types (DOMAIN-KEYWORD) in full. */
+@container (max-width: 1150px) {
+  .table:not(.custom-cols) th.col-rule { width: 150px; }
+}
 @container (max-width: 940px) {
   .table:not(.custom-cols) .col-up { display: none; }
 }
@@ -471,9 +475,6 @@ html[data-col-resizing] * {
 }
 .conn-card-menu {
   flex: none;
-}
-.rule-payload-inline {
-  margin-left: 5px;
 }
 
 /* Connections filter drawer, mobile sheet & active chips */

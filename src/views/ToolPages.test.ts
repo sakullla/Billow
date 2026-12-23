@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Component } from 'vue'
@@ -390,6 +392,32 @@ describe('Clash keywords keep their config spelling (R3)', () => {
     expect(wrapper.get('[data-testid="rule-match-hit"]').text()).toContain('DOMAIN-SUFFIX')
     expect(wrapper.get('[data-testid="rule-match-skipped"]').text()).toContain('RULE-SET')
     expect(wrapper.get('[data-testid="rule-match-uncertain"]').text()).toContain('IP-CIDR6')
+  })
+
+  it('connections table stacks the rule type over its content and keeps both reachable on hover', async () => {
+    const { wrapper, store, backend } = await mountPage(ConnectionsView, { connected: true })
+    const base = store.snapshot.value.connections[0]!
+    const rows = [
+      { ...base, id: 'suffix', rule: 'DomainSuffix', rule_payload: 'bilibili.com' },
+      { ...base, id: 'match', rule: 'Match', rule_payload: '' },
+    ]
+    const origin = backend.state.bind(backend)
+    backend.state = async () => ({ ...(await origin()), connections: rows, connection_total: 2 })
+    await store.refresh()
+    await flushPromises()
+    const cell = wrapper.get('[data-connection-id="suffix"] .conn-rule-cell')
+    expect(cell.get('.conn-rule-type').text()).toBe('DOMAIN-SUFFIX')
+    expect(cell.get('.rule-payload-inline').text()).toBe('bilibili.com')
+    expect(cell.attributes('title')).toBe('DOMAIN-SUFFIX (bilibili.com)')
+    const match = wrapper.get('[data-connection-id="match"] .conn-rule-cell')
+    expect(match.get('.conn-rule-type').text()).toBe('MATCH')
+    expect(match.find('.rule-payload-inline').exists()).toBe(false)
+
+    // The type column stays wide enough for DOMAIN-KEYWORD in the default 960×680 window.
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/views/tools.css'), 'utf8')
+    expect(css).toMatch(/@container \(max-width: 1150px\) \{\s*\.table:not\(\.custom-cols\) th\.col-rule \{ width: 150px; \}/)
+    const view = readFileSync(resolve(process.cwd(), 'src/views/ConnectionsView.vue'), 'utf8')
+    expect(view).toMatch(/\.conn-rule-type,\n\.rule-payload-inline \{\n  display: block;/)
   })
 
   for (const compact of [false, true]) {

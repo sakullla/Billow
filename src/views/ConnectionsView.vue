@@ -3150,8 +3150,8 @@ function onMore(item: MenuItem) {
               </template>
               <template v-else>—</template>
             </td>
-            <td class="ellipsis" :title="ruleText(row)">
-              <span class="muted">
+            <td class="conn-rule-cell" :title="ruleText(row)">
+              <span class="conn-rule-type muted">
                 <HighlightText :text="kindOf(row)" :query="query" />
               </span><span v-if="row.rule_payload" class="rule-payload-inline"><HighlightText :text="payloadOf(row)" :query="query" /></span>
             </td>
@@ -3775,6 +3775,18 @@ function onMore(item: MenuItem) {
   align-items: flex-end;
   line-height: 1.15;
   font-size: 11px;
+}
+/* Type over content, like the stacked speeds: config types such as DOMAIN-KEYWORD
+   would otherwise push the content out of the column in the default window. */
+.conn-rule-type,
+.rule-payload-inline {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.2;
+}
+.rule-payload-inline {
+  font-size: var(--text-xs);
 }
 /* The desktop tables are virtualized at a fixed TABLE_ROW pitch. Pin every data
    row to it so live content (stacked ↓/↑ speeds, wrapping pills) can never grow
