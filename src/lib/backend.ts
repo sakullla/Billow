@@ -393,7 +393,7 @@ export interface Backend {
   cancelServiceProbe(): Promise<boolean>
   /** Progressive `service-probe-item` stream emitted as each service check completes. */
   onServiceProbeItem?(handler: (event: ServiceProbeItemEvent) => void): Promise<() => void>
-  /** On-demand bounded download bandwidth test through current exit or a specific node (R8). */
+  /** On-demand bounded speed test (idle latency, download, upload) through the current exit or a specific node. */
   bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult>
   /** Cancel any in-flight on-demand bandwidth test; returns true when active test was signalled (R8). */
   cancelBandwidthTest(): Promise<boolean>
@@ -1125,6 +1125,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
           node: options?.node ?? null,
           sourceId: options?.sourceId ?? null,
           customUrl: options?.customUrl ?? null,
+          downloadOnly: options?.downloadOnly ?? false,
           maxDurationMs: options?.maxDurationMs ?? null,
           maxBytes: options?.maxBytes ?? null,
           ...(options?.runId != null ? { runId: options.runId } : {}),
@@ -1463,7 +1464,7 @@ export function createWebBackend(options?: WebBackendOptions): Backend {
   })
 }
 
-/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). */
+/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). Speed test: `bandwidth-slow` (stays long enough in each phase to look at), `bandwidth-upload-fail` and `bandwidth-fail`. */
 export function demoOptionsFromUrl(search?: string) {
   const rawSearch = search ?? (typeof window !== 'undefined' ? window.location.search : '')
   if (search === undefined && typeof window === 'undefined') return {}
@@ -1488,6 +1489,7 @@ export function demoOptionsFromUrl(search?: string) {
     latin: flags.includes('latin'),
     traffic: (['fail', 'busy'] as const).find((name) => flags.includes(`traffic-${name}`))
       ?? (flags.includes('traffic') ? ('history' as const) : undefined),
+    bandwidth: (['slow', 'upload-fail', 'fail'] as const).find((name) => flags.includes(`bandwidth-${name}`)),
   }
 }
 

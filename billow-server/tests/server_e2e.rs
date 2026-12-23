@@ -389,6 +389,15 @@ fn explicit_binaries_are_visible_and_engine_switches_update_state() {
         "rust"
     );
     assert_eq!(rpc(addr, "kernel_engines", Value::Null)["selected"], "rust");
+    // Without a connection a speed test is refused, for the exit and for a node.
+    for args in [
+        serde_json::json!({"downloadOnly":true}),
+        serde_json::json!({"node":"JP-01"}),
+    ] {
+        let (code, _, body) =
+            http_request(addr, "POST", "/api/rpc/bandwidth_test", &[], &args.to_string());
+        assert_ne!(code, 200, "{body}");
+    }
     let big = serde_json::json!({"padding":"x".repeat(2 * 1024 * 1024)});
     assert_eq!(rpc(addr, "app_info", big)["server_mode"], true);
 }

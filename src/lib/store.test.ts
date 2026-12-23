@@ -29,6 +29,9 @@ import {
   emptySnapshot,
   normalizeExitIp,
   normalizeSnapshot,
+  type BandwidthTestOptions,
+  type BandwidthTestProgress,
+  type BandwidthTestResult,
   type Snapshot,
   type InsightsView,
   type TrafficDetailView,
@@ -2786,6 +2789,48 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
     expect(bwResult.bytes_received).toBeGreaterThan(0)
     expect(bwResult.avg_bps).toBeGreaterThan(0)
     expect(seenProgress.length).toBeGreaterThan(0)
+  })
+
+  it('demo speed test covers full, download-only, failing and cancelled runs', async () => {
+    vi.useFakeTimers()
+    const run = async (bandwidth: 'upload-fail' | 'fail' | undefined, options: BandwidthTestOptions, cancelAfter?: number) => {
+      const backend = createDemoBackend({ bandwidth })
+      const connecting = backend.connect()
+      await vi.advanceTimersByTimeAsync(1000)
+      await connecting
+      const events: BandwidthTestProgress[] = []
+      await backend.onBandwidthTestProgress!((event) => events.push(event))
+      const task = backend.bandwidthTest(options).catch((error: Error) => error)
+      if (cancelAfter !== undefined) {
+        await vi.advanceTimersByTimeAsync(cancelAfter)
+        await backend.cancelBandwidthTest()
+      }
+      await vi.advanceTimersByTimeAsync(1000)
+      return { result: await task, events }
+    }
+    const cap = 50 * 1024 * 1024
+
+    const full = await run(undefined, { maxBytes: cap })
+    expect(full.result).toMatchObject({ stop_reason: 'max_bytes', upload: { stop_reason: 'max_bytes' }, idle_latency_ms: 46.2, total_bytes: cap })
+    expect((full.result as BandwidthTestResult).bytes_received).toBeGreaterThan(25 * 1024 * 1024)
+    expect([...new Set(full.events.map((event) => event.phase))]).toEqual(['latency', 'download', 'upload'])
+    expect(full.events.filter((event) => event.done)).toHaveLength(1)
+
+    const single = await run(undefined, { maxBytes: cap, downloadOnly: true })
+    expect(single.result).toMatchObject({ upload: null, upload_error: null, idle_latency_ms: 46.2 })
+    const hetzner = await run(undefined, { maxBytes: cap, sourceId: 'hetzner' })
+    expect(hetzner.result).toMatchObject({ upload: null, idle_latency_ms: null, bytes_received: cap })
+
+    const uploadFailed = await run('upload-fail', {})
+    expect(uploadFailed.result).toMatchObject({ stop_reason: 'max_bytes', upload: null, upload_error: 'http_503', download_error: null })
+    expect((await run('fail', {})).result).toBeInstanceOf(Error)
+
+    const cancelled = await run(undefined, {}, 380)
+    expect(cancelled.result).toMatchObject({ stop_reason: 'cancelled', download_stop_reason: 'max_bytes', upload: { stop_reason: 'cancelled' } })
+    expect(cancelled.events.at(-1)).toMatchObject({ done: true, stop_reason: 'cancelled' })
+
+    expect(demoOptionsFromUrl('?demo=bandwidth-upload-fail').bandwidth).toBe('upload-fail')
+    expect(demoOptionsFromUrl('?demo=traffic').bandwidth).toBeUndefined()
   })
 
   it('demo applyBackup restores custom_nodes before resolving active_id = __custom__', async () => {

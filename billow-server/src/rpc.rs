@@ -2003,7 +2003,10 @@ impl ServerState {
             "bandwidth_test" => {
                 let source_id = opt_str(&args, &["sourceId", "source_id"]);
                 let custom_url = opt_str(&args, &["customUrl", "custom_url"]);
-                let url = probe::resolve_bandwidth_url(source_id, custom_url)?;
+                let download_only =
+                    opt_bool(&args, &["downloadOnly", "download_only"]).unwrap_or(false);
+                let source =
+                    probe::BandwidthTestConfig::for_source(source_id, custom_url, download_only)?;
                 let node = opt_str(&args, &["node"])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2011,7 +2014,6 @@ impl ServerState {
                 let run_id = opt_u64(&args, &["runId", "run_id"])
                     .or_else(|| Some(self.run_seq.fetch_add(1, Ordering::Relaxed)));
                 let config = probe::BandwidthTestConfig {
-                    url,
                     max_duration: Duration::from_millis(
                         opt_u64(&args, &["maxDurationMs", "max_duration_ms"])
                             .unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_DURATION_MS),
@@ -2020,17 +2022,17 @@ impl ServerState {
                         .unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_BYTES),
                     run_id,
                     node: node.clone(),
-                    ..probe::BandwidthTestConfig::default()
+                    ..source
                 };
-                let (port, endpoint, slots) = {
+                let target = {
                     let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                    let p = s
-                        .book
-                        .connected_mixed_port()
-                        .ok_or_else(|| "请先连接内核再进行带宽测速".to_string())?;
-                    let ep = ProfileBook::controller_of(&mut s.runtime);
-                    let slots = s.book.node_probe_slots();
-                    (p, ep, slots)
+                    let endpoint = ProfileBook::controller_of(&mut s.runtime);
+                    probe::BandwidthTarget::choose(
+                        node.as_deref(),
+                        s.book.connected_mixed_port(),
+                        endpoint,
+                        s.book.node_probe_slots(),
+                    )?
                 };
                 let cancel = probe::begin_bandwidth_test();
                 struct Guard(Arc<AtomicBool>);
@@ -2045,34 +2047,7 @@ impl ServerState {
                         self.emit("bandwidth-test-progress", val);
                     }
                 };
-                let result = if let (Some(node_name), Some(ep)) = (node.as_deref(), endpoint.as_ref()) {
-                    if !slots.is_empty() {
-                        probe::run_node_bandwidth_test(
-                            probe::shared_probe_pool(),
-                            ep,
-                            &slots,
-                            node_name,
-                            &config,
-                            &cancel,
-                            &mut on_progress,
-                        )?
-                    } else {
-                        probe::run_bandwidth_test(
-                            &format!("http://127.0.0.1:{port}"),
-                            &config,
-                            &cancel,
-                            &mut on_progress,
-                        )?
-                    }
-                } else {
-                    probe::run_bandwidth_test(
-                        &format!("http://127.0.0.1:{port}"),
-                        &config,
-                        &cancel,
-                        &mut on_progress,
-                    )?
-                };
-                to_json(result)
+                to_json(target.run(&config, &cancel, &mut on_progress)?)
             }
             "cancel_bandwidth_test" => Ok(json!(probe::cancel_bandwidth_test())),
             "leak_test" => {

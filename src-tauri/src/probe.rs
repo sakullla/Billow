@@ -7,8 +7,10 @@
 //! kernel or the user's group selection, and honour a shared cancel flag.
 
 use std::collections::BTreeSet;
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -3113,10 +3115,10 @@ pub fn leak_test_streaming(
 }
 
 // ---------------------------------------------------------------------------
-// On-demand bounded download bandwidth speed test (R8)
+// On-demand bounded speed test: idle latency, download, upload
 // ---------------------------------------------------------------------------
 
-/// Default per-run duration cap (10 seconds).
+/// Default duration cap of each phase (10 seconds).
 #[allow(dead_code)]
 pub const DEFAULT_BANDWIDTH_MAX_DURATION_MS: u64 = 10_000;
 #[allow(dead_code)]
@@ -3124,7 +3126,7 @@ pub const MIN_BANDWIDTH_MAX_DURATION_MS: u64 = 200;
 #[allow(dead_code)]
 pub const MAX_BANDWIDTH_MAX_DURATION_MS: u64 = 30_000;
 
-/// Default per-run download cap (25 MiB).
+/// Default traffic cap of a whole run (25 MiB).
 #[allow(dead_code)]
 pub const DEFAULT_BANDWIDTH_MAX_BYTES: u64 = 25 * 1024 * 1024;
 #[allow(dead_code)]
@@ -3132,31 +3134,40 @@ pub const MIN_BANDWIDTH_MAX_BYTES: u64 = 16 * 1024;
 #[allow(dead_code)]
 pub const MAX_BANDWIDTH_MAX_BYTES: u64 = 100 * 1024 * 1024;
 
-/// One built-in public download endpoint for manual bandwidth testing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// One built-in public endpoint for manual bandwidth testing. What a source
+/// supports is mirrored by `BANDWIDTH_TEST_SOURCES` in `src/lib/types.ts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BandwidthTestSource {
     pub id: &'static str,
-    pub name: &'static str,
     pub url: &'static str,
+    /// `url` takes the wanted size as its `bytes` parameter.
+    pub sized_download: bool,
+    pub upload_url: Option<&'static str>,
+    pub latency_url: Option<&'static str>,
 }
 
-/// Curated public HTTPS download endpoints. Only used when explicitly triggered by the user.
-#[allow(dead_code)]
+/// Curated public HTTPS endpoints. Only used when explicitly triggered by the user.
 pub const BANDWIDTH_SOURCES: &[BandwidthTestSource] = &[
     BandwidthTestSource {
         id: "cloudflare",
-        name: "Cloudflare",
-        url: "https://speed.cloudflare.com/__down?bytes=26214400",
+        url: "https://speed.cloudflare.com/__down",
+        sized_download: true,
+        upload_url: Some("https://speed.cloudflare.com/__up"),
+        latency_url: Some("https://speed.cloudflare.com/__down?bytes=0"),
     },
     BandwidthTestSource {
         id: "hetzner",
-        name: "Hetzner",
         url: "https://fsn1-speed.hetzner.com/100MB.bin",
+        sized_download: false,
+        upload_url: None,
+        latency_url: None,
     },
     BandwidthTestSource {
         id: "cachefly",
-        name: "CacheFly",
         url: "https://cachefly.cachefly.net/100mb.test",
+        sized_download: false,
+        upload_url: None,
+        latency_url: None,
     },
 ];
 
@@ -3385,29 +3396,20 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Str
     validate_bandwidth_url(&candidate)
 }
 
-/// Resolve the effective download URL from an optional built-in `source_id`
-/// and/or `custom_url`.
-#[allow(dead_code)]
-pub fn resolve_bandwidth_url(
-    source_id: Option<&str>,
-    custom_url: Option<&str>,
-) -> Result<String, String> {
-    if let Some(custom) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return validate_bandwidth_url(custom);
-    }
-    if let Some(id) = source_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let source = bandwidth_source(id)
-            .ok_or_else(|| format!("未知测速源：{id}"))?;
-        return Ok(source.url.to_string());
-    }
-    Ok(BANDWIDTH_SOURCES[0].url.to_string())
-}
-
-/// Configuration for a single manual download bandwidth test run (R8).
+/// Settings of one manual speed test run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BandwidthTestConfig {
+    /// Download address.
     pub url: String,
+    /// The download address takes the wanted size as its `bytes` parameter.
+    pub sized_download: bool,
+    /// `None`: the source cannot take uploads, or the user chose download only.
+    pub upload_url: Option<String>,
+    /// `None`: the source has no address suited to latency samples.
+    pub latency_url: Option<String>,
+    /// Cap of every phase.
     pub max_duration: Duration,
+    /// Cap of download, upload and latency together.
     pub max_bytes: u64,
     pub connect_timeout: Duration,
     pub progress_interval: Duration,
@@ -3419,6 +3421,9 @@ impl Default for BandwidthTestConfig {
     fn default() -> Self {
         Self {
             url: BANDWIDTH_SOURCES[0].url.to_string(),
+            sized_download: false,
+            upload_url: None,
+            latency_url: None,
             max_duration: Duration::from_millis(DEFAULT_BANDWIDTH_MAX_DURATION_MS),
             max_bytes: DEFAULT_BANDWIDTH_MAX_BYTES,
             connect_timeout: Duration::from_secs(5),
@@ -3430,6 +3435,30 @@ impl Default for BandwidthTestConfig {
 }
 
 impl BandwidthTestConfig {
+    /// Addresses and phases of a built-in source or a custom URL. A custom URL
+    /// wins over the source and is only ever downloaded from.
+    #[allow(dead_code)]
+    pub fn for_source(
+        source_id: Option<&str>,
+        custom_url: Option<&str>,
+        download_only: bool,
+    ) -> Result<Self, String> {
+        if let Some(custom) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Self { url: validate_bandwidth_url(custom)?, ..Self::default() });
+        }
+        let source = match source_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => bandwidth_source(id).ok_or_else(|| format!("未知测速源：{id}"))?,
+            None => &BANDWIDTH_SOURCES[0],
+        };
+        Ok(Self {
+            url: source.url.to_string(),
+            sized_download: source.sized_download,
+            upload_url: source.upload_url.filter(|_| !download_only).map(str::to_string),
+            latency_url: source.latency_url.map(str::to_string),
+            ..Self::default()
+        })
+    }
+
     /// Enforce hard safety bounds on duration and byte caps.
     pub fn clamped_limits(&self) -> (Duration, u64) {
         let max_duration_ms = (self.max_duration.as_millis() as u64)
@@ -3439,9 +3468,19 @@ impl BandwidthTestConfig {
             .clamp(MIN_BANDWIDTH_MAX_BYTES, MAX_BANDWIDTH_MAX_BYTES);
         (Duration::from_millis(max_duration_ms), max_bytes)
     }
+
+    /// Every address must be public HTTPS before anything is requested.
+    fn validated(&self) -> Result<Self, String> {
+        let mut checked = self.clone();
+        checked.url = validate_bandwidth_url(&self.url)?;
+        for url in [&mut checked.upload_url, &mut checked.latency_url].into_iter().flatten() {
+            *url = validate_bandwidth_url(url)?;
+        }
+        Ok(checked)
+    }
 }
 
-/// Why a bandwidth test transfer stopped.
+/// Why a transfer stopped. Everything except `Cancelled` is a normal end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BandwidthStopReason {
@@ -3451,28 +3490,91 @@ pub enum BandwidthStopReason {
     Cancelled,
 }
 
-/// Incremental progress event emitted during a bandwidth test (R8).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandwidthPhase {
+    Latency,
+    Download,
+    Upload,
+}
+
+/// Upload figures. Only bytes the server confirmed with a success response count.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BandwidthUpload {
+    pub bytes_sent: u64,
+    /// Phase time up to the last confirmed block.
+    pub elapsed_ms: u64,
+    /// Bytes per second while blocks were under way: connection setup and the
+    /// idle round trip of each confirmation are left out.
+    pub avg_bps: u64,
+    pub peak_bps: u64,
+    /// `None` while the phase is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<BandwidthStopReason>,
+}
+
+/// Figures shared by progress events and the final result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct BandwidthMeasurements {
+    /// `None`: not run, still running, or failed (see `download_error`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_stop_reason: Option<BandwidthStopReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload: Option<BandwidthUpload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_error: Option<String>,
+    /// Median round trip before the transfers, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_latency_ms: Option<f64>,
+    /// Mean difference between neighbouring idle samples.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_latency_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_error: Option<String>,
+    /// Everything the run used: received, sent (confirmed or not) and an
+    /// estimate for the latency requests.
+    pub total_bytes: u64,
+}
+
+/// Incremental progress event. The unprefixed transfer fields always describe
+/// the download; upload figures are in `upload`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BandwidthTestProgress {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     pub url: String,
+    pub phase: BandwidthPhase,
+    pub phase_elapsed_ms: u64,
+    /// Byte budget of the current phase.
+    pub phase_max_bytes: u64,
     pub bytes_received: u64,
+    /// Cap of the whole run.
     pub max_bytes: u64,
     pub elapsed_ms: u64,
     pub max_duration_ms: u64,
     pub current_bps: u64,
     pub avg_bps: u64,
     pub peak_bps: u64,
+    /// Rate of the latest upload block; 0 outside the upload phase.
+    pub upload_current_bps: u64,
+    #[serde(flatten)]
+    pub measured: BandwidthMeasurements,
+    /// True once, on the last event of a run that returns a result.
     pub done: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<BandwidthStopReason>,
 }
 
-/// Final summary of a completed or stopped bandwidth test run (R8).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Final summary of a run. The unprefixed transfer fields are the download.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BandwidthTestResult {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3481,7 +3583,11 @@ pub struct BandwidthTestResult {
     pub elapsed_ms: u64,
     pub avg_bps: u64,
     pub peak_bps: u64,
+    /// `Cancelled` when the run was cancelled in any phase; otherwise how the
+    /// download ended (the upload, when the download failed).
     pub stop_reason: BandwidthStopReason,
+    #[serde(flatten)]
+    pub measured: BandwidthMeasurements,
 }
 
 /// Independent cancel token registry for bandwidth tests so cancelling a speed
@@ -3535,39 +3641,66 @@ fn calc_bps(bytes: u64, elapsed_ms: u64) -> u64 {
     ((bytes as u128) * 1000 / ms).min(u64::MAX as u128) as u64
 }
 
-fn cancelled_bandwidth_result(
-    config: &BandwidthTestConfig,
-    on_progress: &mut dyn FnMut(&BandwidthTestProgress),
-) -> BandwidthTestResult {
-    let (max_duration, max_bytes) = config.clamped_limits();
-    let final_progress = BandwidthTestProgress {
-        run_id: config.run_id,
-        node: config.node.clone(),
-        url: config.url.clone(),
-        bytes_received: 0,
-        max_bytes,
-        elapsed_ms: 0,
-        max_duration_ms: max_duration.as_millis() as u64,
-        current_bps: 0,
-        avg_bps: 0,
-        peak_bps: 0,
-        done: true,
-        stop_reason: Some(BandwidthStopReason::Cancelled),
-    };
-    on_progress(&final_progress);
-    BandwidthTestResult {
-        url: config.url.clone(),
-        node: config.node.clone(),
-        bytes_received: 0,
-        elapsed_ms: 0,
-        avg_bps: 0,
-        peak_bps: 0,
-        stop_reason: BandwidthStopReason::Cancelled,
+/// What a test runs through: the current exit, or one node on a hidden slot.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum BandwidthTarget {
+    Exit(u16),
+    Node {
+        endpoint: crate::nodes::ControllerEndpoint,
+        slots: Vec<ProbeSlot>,
+        node: String,
+    },
+}
+
+#[allow(dead_code)]
+impl BandwidthTarget {
+    /// A named node without a usable slot is an error: measuring the current
+    /// exit instead would report the wrong line.
+    pub fn choose(
+        node: Option<&str>,
+        exit_port: Option<u16>,
+        endpoint: Option<crate::nodes::ControllerEndpoint>,
+        slots: Vec<ProbeSlot>,
+    ) -> Result<Self, String> {
+        use crate::i18n::{tr, Key};
+        let port = exit_port.ok_or_else(|| tr(Key::BandwidthTestNotConnected).to_string())?;
+        let Some(node) = node.map(str::trim).filter(|name| !name.is_empty()) else {
+            return Ok(Self::Exit(port));
+        };
+        match endpoint {
+            Some(endpoint) if !slots.is_empty() => {
+                Ok(Self::Node { endpoint, slots, node: node.to_string() })
+            }
+            _ => Err(tr(Key::BandwidthTestNoProbe).to_string()),
+        }
+    }
+
+    pub fn run(
+        &self,
+        config: &BandwidthTestConfig,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(&BandwidthTestProgress),
+    ) -> Result<BandwidthTestResult, String> {
+        match self {
+            Self::Exit(port) => {
+                run_bandwidth_test(&format!("http://127.0.0.1:{port}"), config, cancel, on_progress)
+            }
+            Self::Node { endpoint, slots, node } => run_node_bandwidth_test(
+                shared_probe_pool(),
+                endpoint,
+                slots,
+                node,
+                config,
+                cancel,
+                on_progress,
+            ),
+        }
     }
 }
 
-/// Run an on-demand bounded download bandwidth test through `proxy_url`.
-/// Validates `config.url` as a public HTTPS URL before making any network request.
+/// Run an on-demand bounded speed test through `proxy_url`.
+/// Validates every address as public HTTPS before making any network request.
 #[allow(dead_code)]
 pub fn run_bandwidth_test(
     proxy_url: &str,
@@ -3575,14 +3708,12 @@ pub fn run_bandwidth_test(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&BandwidthTestProgress),
 ) -> Result<BandwidthTestResult, String> {
-    let validated = validate_bandwidth_url(&config.url)?;
-    let mut checked = config.clone();
-    checked.url = validated;
-    run_bandwidth_test_inner(proxy_url, &checked, cancel, on_progress)
+    run_bandwidth_test_inner(proxy_url, &config.validated()?, cancel, on_progress)
 }
 
-/// Run an on-demand bounded download bandwidth test through a specific node using
-/// an available `BILLOW-PROBE*` slot from `pool`. Never alters user group selections.
+/// Run an on-demand bounded speed test through a specific node. One
+/// `BILLOW-PROBE*` slot from `pool` is held for every phase; user group
+/// selections are never altered.
 #[allow(dead_code)]
 pub fn run_node_bandwidth_test(
     pool: &ProbeSlotPool,
@@ -3593,28 +3724,38 @@ pub fn run_node_bandwidth_test(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&BandwidthTestProgress),
 ) -> Result<BandwidthTestResult, String> {
-    let validated = validate_bandwidth_url(&config.url)?;
-    let mut checked = config.clone();
-    checked.url = validated;
-    if checked.node.is_none() {
-        checked.node = Some(node.to_string());
-    }
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(cancelled_bandwidth_result(&checked, on_progress));
-    }
+    run_node_bandwidth_test_inner(
+        pool,
+        endpoint,
+        available_slots,
+        node,
+        config.validated()?,
+        cancel,
+        on_progress,
+    )
+}
+
+fn run_node_bandwidth_test_inner(
+    pool: &ProbeSlotPool,
+    endpoint: &crate::nodes::ControllerEndpoint,
+    available_slots: &[ProbeSlot],
+    node: &str,
+    mut checked: BandwidthTestConfig,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&BandwidthTestProgress),
+) -> Result<BandwidthTestResult, String> {
+    checked.node.get_or_insert_with(|| node.to_string());
+    let cancelled = |on_progress: &mut dyn FnMut(&BandwidthTestProgress)| {
+        Ok(BandwidthRun::new("", &checked, cancel, on_progress).finish(BandwidthStopReason::Cancelled))
+    };
     let lease = match pool.acquire(available_slots, cancel) {
         Ok(lease) => lease,
-        Err(err) if err == REASON_CANCELLED => {
-            return Ok(cancelled_bandwidth_result(&checked, on_progress));
-        }
+        Err(err) if err == REASON_CANCELLED => return cancelled(on_progress),
         Err(err) => return Err(err),
     };
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(cancelled_bandwidth_result(&checked, on_progress));
-    }
     if let Err(err) = crate::nodes::put_selection(endpoint, &lease.slot().group, node) {
         if cancel.load(Ordering::SeqCst) {
-            return Ok(cancelled_bandwidth_result(&checked, on_progress));
+            return cancelled(on_progress);
         }
         return Err(err);
     }
@@ -3632,236 +3773,752 @@ fn run_bandwidth_test_inner(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&BandwidthTestProgress),
 ) -> Result<BandwidthTestResult, String> {
-    let (max_duration, max_bytes) = config.clamped_limits();
-    let max_duration_ms = max_duration.as_millis() as u64;
-    let progress_interval = config
-        .progress_interval
-        .clamp(Duration::from_millis(20), Duration::from_secs(1));
-    let progress_interval_ms = progress_interval.as_millis() as u64;
+    BandwidthRun::new(proxy_url, config, cancel, on_progress).run()
+}
 
-    let make_progress = |bytes_received: u64,
-                         elapsed_ms: u64,
-                         current_bps: u64,
-                         avg_bps: u64,
-                         peak_bps: u64,
-                         done: bool,
-                         stop_reason: Option<BandwidthStopReason>| {
-        BandwidthTestProgress {
-            run_id: config.run_id,
-            node: config.node.clone(),
-            url: config.url.clone(),
-            bytes_received,
-            max_bytes,
-            elapsed_ms,
-            max_duration_ms,
-            current_bps,
-            avg_bps,
-            peak_bps,
-            done,
-            stop_reason,
-        }
-    };
+/// Too few latency samples for a figure.
+pub const REASON_INSUFFICIENT_SAMPLES: &str = "insufficient_samples";
 
-    if cancel.load(Ordering::SeqCst) {
-        return Ok(cancelled_bandwidth_result(config, on_progress));
-    }
+const IDLE_LATENCY_SAMPLES: usize = 10;
+const LOADED_LATENCY_SAMPLES: usize = 20;
+const MIN_LATENCY_SAMPLES: usize = 3;
+const IDLE_LATENCY_MAX_DURATION: Duration = Duration::from_secs(5);
+const LATENCY_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+/// Estimated traffic of one latency request, and of opening its connection.
+const LATENCY_REQUEST_COST: u64 = 1024;
+const LATENCY_CONNECT_COST: u64 = 6 * 1024;
+const LATENCY_BUDGET: u64 = 96 * 1024;
 
-    let connect_timeout = config.connect_timeout.min(max_duration).max(Duration::from_millis(200));
-    let read_timeout = Duration::from_secs(3).min(max_duration).max(Duration::from_millis(200));
-    let agent = ureq::AgentBuilder::new()
+const UPLOAD_FIRST_BLOCK: u64 = 64 * 1024;
+const UPLOAD_MAX_BLOCK: u64 = 8 * 1024 * 1024;
+/// Blocks grow towards this long, so that waiting for each response matters
+/// little on lines with a long round trip.
+const UPLOAD_BLOCK_TARGET_MS: u64 = 1_000;
+/// How often a phase looks at the cancel flag and its deadline.
+const BANDWIDTH_POLL: Duration = Duration::from_millis(20);
+
+fn bandwidth_agent(proxy_url: &str, connect_timeout: Duration) -> Result<ureq::Agent, String> {
+    Ok(ureq::AgentBuilder::new()
         .timeout_connect(connect_timeout)
         .timeout_write(connect_timeout)
-        .timeout_read(read_timeout)
+        .timeout_read(Duration::from_secs(3))
+        // Redirects are followed by hand so that every hop is validated.
         .redirects(0)
         .try_proxy_from_env(false)
         .proxy(ureq::Proxy::new(proxy_url).map_err(|err| err.to_string())?)
-        .build();
+        .build())
+}
 
-    let request_started = Instant::now();
-    let mut current_url = config.url.clone();
-    let mut redirect_count = 0usize;
-    let response = loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(cancelled_bandwidth_result(config, on_progress));
+/// Open a `CONNECT` tunnel to `target` through the HTTP proxy at `proxy`.
+fn open_tunnel(proxy: &str, target: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    let address = proxy
+        .strip_prefix("http://")
+        .unwrap_or(proxy)
+        .parse::<SocketAddr>()
+        .map_err(std::io::Error::other)?;
+    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())?;
+    // Byte by byte: whatever follows the head belongs to the tunnel.
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 16 * 1024 || stream.read(&mut byte)? == 0 {
+            return Err(std::io::Error::other("connection_closed"));
         }
-        if redirect_count > 0 && request_started.elapsed() >= max_duration {
-            return Err(REASON_TIMEOUT.to_string());
-        }
-        let resp = match agent
-            .get(&current_url)
-            .set("User-Agent", PROBE_USER_AGENT)
-            .set("Cache-Control", "no-cache")
-            .set("Accept-Encoding", "identity")
-            .call()
-        {
-            Ok(resp) => resp,
-            Err(ureq::Error::Status(status, _)) => return Err(format!("http_{status}")),
-            Err(ureq::Error::Transport(transport)) => {
-                if cancel.load(Ordering::SeqCst) {
-                    return Ok(cancelled_bandwidth_result(config, on_progress));
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let status = head.split_whitespace().nth(1).unwrap_or("");
+    if !status.starts_with('2') {
+        return Err(std::io::Error::other(format!("http_{status}")));
+    }
+    stream.set_read_timeout(None)?;
+    Ok(stream)
+}
+
+/// Hand one local connection over to a tunnel and return where to connect.
+fn relay_tunnel(tunnel: TcpStream, timeout: Duration) -> std::io::Result<SocketAddr> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + timeout;
+        let local = loop {
+            match listener.accept() {
+                Ok((local, _)) => break local,
+                Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
                 }
-                return Err(transport_message(&transport));
+                Err(_) => return,
             }
         };
+        drop(listener);
+        let _ = local.set_nonblocking(false);
+        let _ = local.set_nodelay(true);
+        let (Ok(local_back), Ok(tunnel_back)) = (local.try_clone(), tunnel.try_clone()) else {
+            return;
+        };
+        let copy = |mut from: TcpStream, mut to: TcpStream| {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = from.shutdown(Shutdown::Both);
+            let _ = to.shutdown(Shutdown::Both);
+        };
+        std::thread::spawn(move || copy(tunnel_back, local_back));
+        copy(local, tunnel);
+    });
+    Ok(address)
+}
 
-        let status = resp.status();
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            if redirect_count >= MAX_BANDWIDTH_REDIRECTS {
-                return Err("重定向次数过多".to_string());
+/// An agent that really keeps its connection. ureq 2 files a connection made
+/// through a proxy under a key it never looks up again, so every request would
+/// open a new one and each sample would include the TLS handshake. Here the
+/// tunnel is opened outside ureq, which then sees a direct connection.
+fn keep_alive_agent(proxy_url: &str, connect_timeout: Duration) -> ureq::Agent {
+    let proxy = proxy_url.to_string();
+    ureq::AgentBuilder::new()
+        .timeout_connect(connect_timeout)
+        .timeout_write(connect_timeout)
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .resolver(move |target: &str| {
+            let tunnel = open_tunnel(&proxy, target, connect_timeout)?;
+            Ok(vec![relay_tunnel(tunnel, connect_timeout)?])
+        })
+        .build()
+}
+
+fn bandwidth_request(agent: &ureq::Agent, method: &str, url: &str) -> ureq::Request {
+    agent
+        .request(method, url)
+        .set("User-Agent", PROBE_USER_AGENT)
+        .set("Cache-Control", "no-cache")
+        .set("Accept-Encoding", "identity")
+}
+
+fn bandwidth_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(status, _) => format!("http_{status}"),
+        ureq::Error::Transport(transport) => {
+            // Tunnel failures surface as resolver errors; the cause says more.
+            match std::error::Error::source(&transport) {
+                Some(cause) if transport.kind() == ureq::ErrorKind::Dns => match cause.to_string() {
+                    text if text.contains("timed out") => REASON_TIMEOUT.to_string(),
+                    text => text,
+                },
+                // The address is known to the caller and may carry a private query.
+                _ => match (transport_message(&transport), transport.url()) {
+                    (text, Some(url)) => text.replace(&format!("{url}: "), ""),
+                    (text, None) => text,
+                },
             }
-            let Some(location) = resp.header("location") else {
-                return Err(format!("http_{status}"));
-            };
-            let next_url = resolve_redirect_url(&current_url, location)?;
-            drop(resp);
-            current_url = next_url;
-            redirect_count += 1;
-            continue;
         }
-        break resp;
-    };
+    }
+}
 
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        return Err(format!("http_{status}"));
+fn require_success(response: ureq::Response) -> Result<ureq::Response, String> {
+    match response.status() {
+        200..=299 => Ok(response),
+        status => Err(format!("http_{status}")),
+    }
+}
+
+/// Open the download, validating each redirect before following it.
+fn open_download(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<ureq::Response, String> {
+    let mut current_url = url.to_string();
+    let mut redirects = 0usize;
+    loop {
+        let mut request = bandwidth_request(agent, "GET", &current_url);
+        if let Some(referer) = referer.filter(|_| redirects == 0) {
+            request = request.set("Referer", referer);
+        }
+        let response = request
+            .call()
+            .map_err(bandwidth_error)?;
+        let status = response.status();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return require_success(response);
+        }
+        if redirects >= MAX_BANDWIDTH_REDIRECTS {
+            return Err("重定向次数过多".to_string());
+        }
+        let location = response
+            .header("location")
+            .ok_or_else(|| format!("http_{status}"))?;
+        current_url = resolve_redirect_url(&current_url, location)?;
+        redirects += 1;
+        if stop.load(Ordering::SeqCst) {
+            return Err(REASON_CANCELLED.to_string());
+        }
+    }
+}
+
+/// Network calls block, so they run on a worker that a phase can walk away
+/// from. Dropping the handle tells the worker to stop at its next step.
+struct BandwidthWorker<T> {
+    stop: Arc<AtomicBool>,
+    events: Receiver<T>,
+}
+
+impl<T: Send + 'static> BandwidthWorker<T> {
+    fn spawn(work: impl FnOnce(&SyncSender<T>, Arc<AtomicBool>) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let (sender, events) = sync_channel(LOADED_LATENCY_SAMPLES + 1);
+        std::thread::spawn(move || work(&sender, worker_stop));
+        Self { stop, events }
+    }
+}
+
+impl<T> Drop for BandwidthWorker<T> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Upload filler of a known length that ends early once the run moved on.
+struct PaddingReader {
+    remaining: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Read for PaddingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(REASON_CANCELLED));
+        }
+        let len = buf.len().min(self.remaining.min(usize::MAX as u64) as usize);
+        buf[..len].fill(b'0');
+        self.remaining -= len as u64;
+        Ok(len)
+    }
+}
+
+fn round_tenth(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+fn median_ms(samples: &[f64]) -> Option<f64> {
+    if samples.len() < MIN_LATENCY_SAMPLES {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let middle = sorted.len() / 2;
+    Some(round_tenth(if sorted.len() % 2 == 0 {
+        (sorted[middle - 1] + sorted[middle]) / 2.0
+    } else {
+        sorted[middle]
+    }))
+}
+
+fn jitter_ms(samples: &[f64]) -> Option<f64> {
+    if samples.len() < MIN_LATENCY_SAMPLES {
+        return None;
+    }
+    let total: f64 = samples.windows(2).map(|pair| (pair[1] - pair[0]).abs()).sum();
+    Some(round_tenth(total / (samples.len() - 1) as f64))
+}
+
+enum DownloadEvent {
+    Opened,
+    Bytes(usize),
+    Ended,
+    Failed(String),
+}
+
+struct BandwidthRun<'a> {
+    proxy_url: &'a str,
+    config: &'a BandwidthTestConfig,
+    cancel: &'a AtomicBool,
+    on_progress: &'a mut dyn FnMut(&BandwidthTestProgress),
+    max_duration: Duration,
+    interval: Duration,
+    connect_timeout: Duration,
+    /// Set aside for latency requests; the transfers share the rest.
+    latency_budget: u64,
+    latency_used: Arc<AtomicU64>,
+    latency_agent: ureq::Agent,
+    transferred: u64,
+    state: BandwidthTestProgress,
+}
+
+impl<'a> BandwidthRun<'a> {
+    fn new(
+        proxy_url: &'a str,
+        config: &'a BandwidthTestConfig,
+        cancel: &'a AtomicBool,
+        on_progress: &'a mut dyn FnMut(&BandwidthTestProgress),
+    ) -> Self {
+        let (max_duration, max_bytes) = config.clamped_limits();
+        let connect_timeout = config.connect_timeout.min(max_duration).max(Duration::from_millis(200));
+        let phase = if config.latency_url.is_some() {
+            BandwidthPhase::Latency
+        } else {
+            BandwidthPhase::Download
+        };
+        Self {
+            proxy_url,
+            config,
+            cancel,
+            on_progress,
+            max_duration,
+            interval: config
+                .progress_interval
+                .clamp(Duration::from_millis(20), Duration::from_secs(1)),
+            connect_timeout,
+            latency_budget: match config.latency_url {
+                Some(_) => LATENCY_BUDGET.min(max_bytes / 8),
+                None => 0,
+            },
+            latency_used: Arc::new(AtomicU64::new(0)),
+            latency_agent: keep_alive_agent(proxy_url, connect_timeout),
+            transferred: 0,
+            state: BandwidthTestProgress {
+                run_id: config.run_id,
+                node: config.node.clone(),
+                url: config.url.clone(),
+                phase,
+                phase_elapsed_ms: 0,
+                phase_max_bytes: 0,
+                bytes_received: 0,
+                max_bytes,
+                elapsed_ms: 0,
+                max_duration_ms: max_duration.as_millis() as u64,
+                current_bps: 0,
+                avg_bps: 0,
+                peak_bps: 0,
+                upload_current_bps: 0,
+                measured: BandwidthMeasurements::default(),
+                done: false,
+                stop_reason: None,
+            },
+        }
     }
 
-    let started = Instant::now();
-    let mut last_emit = started;
-    let mut window_start = started;
-    let mut window_bytes = 0u64;
-    let mut bytes_received = 0u64;
-    let mut current_bps = 0u64;
-    let mut peak_bps = 0u64;
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
 
-    let mut reader = response.into_reader();
-    let mut buffer = [0u8; 32 * 1024];
+    fn emit(&mut self) {
+        self.state.measured.total_bytes =
+            self.transferred + self.latency_used.load(Ordering::SeqCst);
+        (self.on_progress)(&self.state);
+    }
 
-    let stop_reason = loop {
-        if cancel.load(Ordering::SeqCst) {
-            break BandwidthStopReason::Cancelled;
+    fn enter(&mut self, phase: BandwidthPhase, max_bytes: u64) -> Instant {
+        self.state.phase = phase;
+        self.state.phase_max_bytes = max_bytes;
+        self.state.phase_elapsed_ms = 0;
+        self.emit();
+        Instant::now()
+    }
+
+    fn finish(mut self, stop_reason: BandwidthStopReason) -> BandwidthTestResult {
+        self.state.done = true;
+        self.state.stop_reason = Some(stop_reason);
+        self.emit();
+        let state = self.state;
+        BandwidthTestResult {
+            url: state.url,
+            node: state.node,
+            bytes_received: state.bytes_received,
+            elapsed_ms: state.elapsed_ms,
+            avg_bps: state.avg_bps,
+            peak_bps: state.peak_bps,
+            stop_reason,
+            measured: state.measured,
         }
-        if started.elapsed() >= max_duration {
-            break BandwidthStopReason::MaxDuration;
+    }
+
+    fn run(mut self) -> Result<BandwidthTestResult, String> {
+        use BandwidthStopReason::Cancelled;
+        if self.cancelled() {
+            return Ok(self.finish(Cancelled));
         }
-        let remaining = max_bytes.saturating_sub(bytes_received);
-        if remaining == 0 {
-            break BandwidthStopReason::MaxBytes;
-        }
-        let to_read = buffer.len().min(remaining as usize);
-        match reader.read(&mut buffer[..to_read]) {
-            Ok(0) => {
-                break BandwidthStopReason::Completed;
+        let transfer_budget = self.state.max_bytes - self.latency_budget;
+        let upload_budget = match self.config.upload_url {
+            Some(_) => transfer_budget * 3 / 10,
+            None => 0,
+        };
+        let download_budget = transfer_budget - upload_budget;
+
+        if let Some(url) = self.config.latency_url.clone() {
+            self.measure_idle_latency(&url);
+            if self.cancelled() {
+                return Ok(self.finish(Cancelled));
             }
-            Ok(n) => {
-                let now = Instant::now();
-                bytes_received = bytes_received.saturating_add(n as u64);
-                window_bytes = window_bytes.saturating_add(n as u64);
-                let elapsed_ms = now.duration_since(started).as_millis() as u64;
-                let avg_bps = calc_bps(bytes_received, elapsed_ms);
-                let window_ms = now.duration_since(window_start).as_millis() as u64;
-                if window_ms >= progress_interval_ms {
-                    current_bps = calc_bps(window_bytes, window_ms);
-                    peak_bps = peak_bps.max(current_bps).max(avg_bps);
-                    window_start = now;
-                    window_bytes = 0;
-                }
+        }
 
-                if cancel.load(Ordering::SeqCst) {
-                    break BandwidthStopReason::Cancelled;
-                }
-                if bytes_received >= max_bytes {
-                    break BandwidthStopReason::MaxBytes;
-                }
-                if now.duration_since(started) >= max_duration {
-                    break BandwidthStopReason::MaxDuration;
-                }
-                if now.duration_since(last_emit) >= progress_interval {
-                    last_emit = now;
-                    let emit_current = if current_bps > 0 { current_bps } else { avg_bps };
-                    let progress = make_progress(
-                        bytes_received,
-                        elapsed_ms,
-                        emit_current,
-                        avg_bps,
-                        peak_bps.max(avg_bps),
-                        false,
-                        None,
-                    );
-                    on_progress(&progress);
-                }
+        let download = self.download(download_budget);
+        match &download {
+            Ok(reason) => self.state.measured.download_stop_reason = Some(*reason),
+            Err(error) => {
+                self.state.measured.download_error = Some(error.clone());
+                self.state.bytes_received = 0;
+                self.state.elapsed_ms = 0;
+                self.state.avg_bps = 0;
+                self.state.peak_bps = 0;
             }
-            Err(err) => {
-                if cancel.load(Ordering::SeqCst) {
-                    break BandwidthStopReason::Cancelled;
-                }
-                if started.elapsed() >= max_duration {
-                    break BandwidthStopReason::MaxDuration;
-                }
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) {
-                    if bytes_received == 0 {
-                        drop(reader);
-                        return Err(REASON_TIMEOUT.to_string());
+        }
+        self.state.current_bps = 0;
+        if download == Ok(Cancelled) {
+            return Ok(self.finish(Cancelled));
+        }
+
+        let mut upload = None;
+        if let Some(url) = self.config.upload_url.clone() {
+            if self.cancelled() {
+                return Ok(self.finish(Cancelled));
+            }
+            let outcome = self.upload(&url, upload_budget);
+            self.state.upload_current_bps = 0;
+            match &outcome {
+                Ok(reason) => {
+                    if let Some(upload) = &mut self.state.measured.upload {
+                        upload.stop_reason = Some(*reason);
                     }
-                    // Stalled mid-stream: abort cleanly rather than hanging past cap.
-                    drop(reader);
-                    return Err(REASON_TIMEOUT.to_string());
                 }
-                drop(reader);
-                return Err(err.to_string());
+                Err(error) => {
+                    self.state.measured.upload = None;
+                    self.state.measured.upload_error = Some(error.clone());
+                }
+            }
+            if outcome == Ok(Cancelled) {
+                return Ok(self.finish(Cancelled));
+            }
+            upload = outcome.ok();
+        }
+
+        match (download, upload) {
+            (Ok(reason), _) | (Err(_), Some(reason)) => Ok(self.finish(reason)),
+            (Err(_), None) if self.state.measured.idle_latency_ms.is_some() => {
+                Ok(self.finish(BandwidthStopReason::Completed))
+            }
+            (Err(error), None) => Err(error),
+        }
+    }
+
+    /// Time small requests on one kept connection, apart from the transfers.
+    /// The first one may have to open it and is dropped. Stops at the latency
+    /// budget.
+    fn sample_latency(
+        &self,
+        url: &str,
+        count: usize,
+        later_gap: Duration,
+    ) -> BandwidthWorker<Result<f64, String>> {
+        let agent = self.latency_agent.clone();
+        let url = url.to_string();
+        let used = Arc::clone(&self.latency_used);
+        let budget = self.latency_budget;
+        BandwidthWorker::spawn(move |events, stop| {
+            for index in 0..=count {
+                let cost = if index == 0 { LATENCY_CONNECT_COST } else { LATENCY_REQUEST_COST };
+                if stop.load(Ordering::SeqCst) || used.load(Ordering::SeqCst) + cost > budget {
+                    return;
+                }
+                used.fetch_add(cost, Ordering::SeqCst);
+                let started = Instant::now();
+                let outcome = bandwidth_request(&agent, "GET", &url)
+                    .timeout(LATENCY_REQUEST_TIMEOUT)
+                    .call()
+                    .map_err(bandwidth_error)
+                    .and_then(require_success)
+                    .map(|response| {
+                        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                        // Reading to the end keeps the connection for the next sample.
+                        let _ = response.into_reader().take(4096).read_to_end(&mut Vec::new());
+                        elapsed
+                    });
+                let failed = outcome.is_err();
+                if (index > 0 || failed) && events.send(outcome).is_err() || failed {
+                    return;
+                }
+                // Close together at first, as a fast line finishes in under a second.
+                std::thread::sleep(if index < 5 { Duration::from_millis(20) } else { later_gap });
+            }
+        })
+    }
+
+    fn measure_idle_latency(&mut self, url: &str) {
+        let started = self.enter(BandwidthPhase::Latency, self.latency_budget);
+        let limit = self.max_duration.min(IDLE_LATENCY_MAX_DURATION);
+        let mut samples = Vec::new();
+        let mut error = None;
+        let worker = self.sample_latency(url, IDLE_LATENCY_SAMPLES, Duration::from_millis(20));
+        while samples.len() < IDLE_LATENCY_SAMPLES && !self.cancelled() {
+            if started.elapsed() >= limit {
+                if samples.is_empty() {
+                    error = Some(REASON_TIMEOUT.to_string());
+                }
+                break;
+            }
+            match worker.events.recv_timeout(BANDWIDTH_POLL) {
+                Ok(Ok(sample)) => samples.push(sample),
+                Ok(Err(failure)) => {
+                    error = Some(failure);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-    };
-
-    // Drop the HTTP reader immediately to close the TCP connection and stop transfer.
-    drop(reader);
-
-    let now = Instant::now();
-    let elapsed_ms = now.duration_since(started).as_millis() as u64;
-    let avg_bps = calc_bps(bytes_received, elapsed_ms);
-    if window_bytes > 0 {
-        let window_ms = now.duration_since(window_start).as_millis() as u64;
-        if window_ms >= progress_interval_ms {
-            current_bps = calc_bps(window_bytes, window_ms);
-            peak_bps = peak_bps.max(current_bps);
-        } else if current_bps == 0 {
-            current_bps = avg_bps;
+        drop(worker);
+        self.state.phase_elapsed_ms = started.elapsed().as_millis() as u64;
+        self.state.measured.idle_latency_ms = median_ms(&samples);
+        self.state.measured.jitter_ms = jitter_ms(&samples);
+        if self.state.measured.idle_latency_ms.is_none() && !self.cancelled() {
+            self.state.measured.latency_error =
+                Some(error.unwrap_or_else(|| REASON_INSUFFICIENT_SAMPLES.to_string()));
         }
-    } else if current_bps == 0 {
-        current_bps = avg_bps;
     }
-    peak_bps = peak_bps.max(avg_bps);
 
-    let final_progress = make_progress(
-        bytes_received,
-        elapsed_ms,
-        current_bps,
-        avg_bps,
-        peak_bps,
-        true,
-        Some(stop_reason),
-    );
-    on_progress(&final_progress);
+    /// Latency while a transfer runs. Skipped when the idle samples failed.
+    fn sample_loaded_latency(&self) -> Option<BandwidthWorker<Result<f64, String>>> {
+        self.state.measured.idle_latency_ms?;
+        let gap = Duration::from_millis(200).max(self.max_duration / LOADED_LATENCY_SAMPLES as u32);
+        Some(self.sample_latency(self.config.latency_url.as_deref()?, LOADED_LATENCY_SAMPLES, gap))
+    }
 
-    Ok(BandwidthTestResult {
-        url: config.url.clone(),
-        node: config.node.clone(),
-        bytes_received,
-        elapsed_ms,
-        avg_bps,
-        peak_bps,
-        stop_reason,
-    })
+    fn loaded_latency(worker: Option<BandwidthWorker<Result<f64, String>>>) -> Option<f64> {
+        let samples: Vec<f64> = worker?.events.try_iter().filter_map(Result::ok).collect();
+        median_ms(&samples)
+    }
+
+    fn download(&mut self, budget: u64) -> Result<BandwidthStopReason, String> {
+        let url = if self.config.sized_download {
+            format!("{}?bytes={budget}", self.config.url)
+        } else {
+            self.config.url.clone()
+        };
+        // Cloudflare refuses many sizes above 10 MB (HTTP 403) unless the
+        // request names a page it came from.
+        let referer = self.config.sized_download.then(|| {
+            let origin = url.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+            format!("{origin}/")
+        });
+        self.state.url = url.clone();
+        let phase_started = self.enter(BandwidthPhase::Download, budget);
+        let agent = bandwidth_agent(self.proxy_url, self.connect_timeout)?;
+        let loaded = self.sample_loaded_latency();
+        let worker = BandwidthWorker::spawn(move |events, stop| {
+            let mut reader = match open_download(&agent, &url, referer.as_deref(), &stop) {
+                Ok(response) => response.into_reader().take(budget),
+                Err(error) => {
+                    let _ = events.send(DownloadEvent::Failed(error));
+                    return;
+                }
+            };
+            let mut event = DownloadEvent::Opened;
+            let mut buffer = [0u8; 32 * 1024];
+            // A failed send means the phase is over.
+            while !stop.load(Ordering::SeqCst) && events.send(event).is_ok() {
+                event = match reader.read(&mut buffer) {
+                    Ok(0) => DownloadEvent::Ended,
+                    Ok(read) => DownloadEvent::Bytes(read),
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        DownloadEvent::Failed(REASON_TIMEOUT.to_string())
+                    }
+                    Err(error) => DownloadEvent::Failed(error.to_string()),
+                };
+                if matches!(event, DownloadEvent::Ended | DownloadEvent::Failed(_)) {
+                    let _ = events.send(event);
+                    return;
+                }
+            }
+        });
+
+        // Rates are measured from the first response, not from the request.
+        let mut started: Option<Instant> = None;
+        let mut window_start = phase_started;
+        let mut window_bytes = 0u64;
+        let outcome = loop {
+            if self.cancelled() {
+                break Ok(BandwidthStopReason::Cancelled);
+            }
+            if self.state.bytes_received >= budget {
+                break Ok(BandwidthStopReason::MaxBytes);
+            }
+            if phase_started.elapsed() >= self.max_duration {
+                break match self.state.bytes_received {
+                    0 => Err(REASON_TIMEOUT.to_string()),
+                    _ => Ok(BandwidthStopReason::MaxDuration),
+                };
+            }
+            match worker.events.recv_timeout(BANDWIDTH_POLL) {
+                Ok(DownloadEvent::Opened) => {
+                    window_start = Instant::now();
+                    started = Some(window_start);
+                }
+                Ok(DownloadEvent::Bytes(read)) => {
+                    self.state.bytes_received += read as u64;
+                    self.transferred += read as u64;
+                    window_bytes += read as u64;
+                }
+                Ok(DownloadEvent::Ended) => break Ok(BandwidthStopReason::Completed),
+                Ok(DownloadEvent::Failed(error)) => break Err(error),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break Err("connection_closed".to_string()),
+            }
+            // Only full windows count towards the peak: the first bytes arrive
+            // together with the headers and would look infinitely fast.
+            let window = window_start.elapsed();
+            if window >= self.interval {
+                self.state.phase_elapsed_ms = phase_started.elapsed().as_millis() as u64;
+                if let Some(started) = started {
+                    self.state.elapsed_ms = started.elapsed().as_millis() as u64;
+                    self.state.avg_bps = calc_bps(self.state.bytes_received, self.state.elapsed_ms);
+                    self.state.current_bps = calc_bps(window_bytes, window.as_millis() as u64);
+                    self.state.peak_bps =
+                        self.state.peak_bps.max(self.state.current_bps).max(self.state.avg_bps);
+                }
+                self.emit();
+                window_start = Instant::now();
+                window_bytes = 0;
+            }
+        };
+        // Dropping the worker closes its connection and ends the transfer.
+        drop(worker);
+        self.state.phase_elapsed_ms = phase_started.elapsed().as_millis() as u64;
+        self.state.elapsed_ms = started.map_or(0, |started| started.elapsed().as_millis() as u64);
+        self.state.avg_bps = calc_bps(self.state.bytes_received, self.state.elapsed_ms);
+        self.state.peak_bps = self.state.peak_bps.max(self.state.avg_bps);
+        if outcome.is_ok() {
+            self.state.measured.download_latency_ms = Self::loaded_latency(loaded);
+        }
+        outcome
+    }
+
+    /// Fixed-length POSTs on one connection. Writing into the local proxy says
+    /// nothing about delivery, so a block counts once the server answered it.
+    fn upload(&mut self, url: &str, budget: u64) -> Result<BandwidthStopReason, String> {
+        self.state.measured.upload = Some(BandwidthUpload::default());
+        let phase_started = self.enter(BandwidthPhase::Upload, budget);
+        let agent = keep_alive_agent(self.proxy_url, self.connect_timeout);
+        let loaded = self.sample_loaded_latency();
+        let round_trip = self.state.measured.idle_latency_ms.unwrap_or(0.0);
+        let mut confirmed = BandwidthUpload::default();
+        let mut sent = 0u64;
+        let mut block = UPLOAD_FIRST_BLOCK;
+        // The first block also opens the connection, so it only counts towards
+        // the rate until a later one is confirmed.
+        let mut rated = (0u64, 0.0f64);
+        let mut last_emit = Instant::now();
+        let outcome = 'phase: loop {
+            let remaining = self.max_duration.saturating_sub(phase_started.elapsed());
+            let size = block.min(budget - sent);
+            if size == 0 {
+                break Ok(BandwidthStopReason::MaxBytes);
+            }
+            let request = bandwidth_request(&agent, "POST", url)
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Length", &size.to_string())
+                .timeout(remaining.max(BANDWIDTH_POLL));
+            sent += size;
+            self.transferred += size;
+            let worker = BandwidthWorker::spawn(move |events, stop| {
+                let started = Instant::now();
+                let outcome = request
+                    .send(PaddingReader { remaining: size, stop })
+                    .map_err(bandwidth_error)
+                    .and_then(require_success)
+                    .map(|response| {
+                        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                        let _ = response.into_reader().take(4096).read_to_end(&mut Vec::new());
+                        elapsed
+                    });
+                let _ = events.send(outcome);
+            });
+            let block_ms = loop {
+                if self.cancelled() {
+                    break 'phase Ok(BandwidthStopReason::Cancelled);
+                }
+                if phase_started.elapsed() >= self.max_duration {
+                    break 'phase if confirmed.bytes_sent == 0 {
+                        Err(REASON_TIMEOUT.to_string())
+                    } else {
+                        Ok(BandwidthStopReason::MaxDuration)
+                    };
+                }
+                match worker.events.recv_timeout(BANDWIDTH_POLL) {
+                    Ok(Ok(elapsed)) => break elapsed,
+                    Ok(Err(error)) => {
+                        // The request deadline is the phase deadline.
+                        if phase_started.elapsed() + BANDWIDTH_POLL >= self.max_duration
+                            && confirmed.bytes_sent > 0
+                        {
+                            break 'phase Ok(BandwidthStopReason::MaxDuration);
+                        }
+                        break 'phase Err(error);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        break 'phase Err("connection_closed".to_string())
+                    }
+                }
+                if last_emit.elapsed() >= self.interval {
+                    last_emit = Instant::now();
+                    self.state.phase_elapsed_ms = phase_started.elapsed().as_millis() as u64;
+                    self.emit();
+                }
+            };
+
+            // Waiting for the answer takes a round trip that carries no data.
+            let transfer_ms = (block_ms - round_trip).max(block_ms / 2.0).max(1.0);
+            let rate = (size as f64 * 1000.0 / transfer_ms) as u64;
+            let first = confirmed.bytes_sent == 0;
+            confirmed.bytes_sent += size;
+            confirmed.elapsed_ms = phase_started.elapsed().as_millis() as u64;
+            if first {
+                confirmed.avg_bps = rate;
+                confirmed.peak_bps = rate;
+            } else {
+                if rated.0 == 0 {
+                    confirmed.peak_bps = 0;
+                }
+                rated = (rated.0 + size, rated.1 + transfer_ms);
+                confirmed.avg_bps = (rated.0 as f64 * 1000.0 / rated.1) as u64;
+                confirmed.peak_bps = confirmed.peak_bps.max(rate).max(confirmed.avg_bps);
+            }
+            self.state.upload_current_bps = rate;
+            self.state.measured.upload = Some(confirmed.clone());
+
+            // The next block should be answered before the phase ends.
+            let left_ms = self.max_duration.saturating_sub(phase_started.elapsed()).as_millis() as u64;
+            let fitting = (rate as u128 * left_ms as u128 * 8 / 10_000) as u64;
+            if fitting < UPLOAD_FIRST_BLOCK {
+                break if sent == budget {
+                    Ok(BandwidthStopReason::MaxBytes)
+                } else {
+                    Ok(BandwidthStopReason::MaxDuration)
+                };
+            }
+            block = (rate.saturating_mul(UPLOAD_BLOCK_TARGET_MS) / 1000)
+                .clamp(UPLOAD_FIRST_BLOCK, UPLOAD_MAX_BLOCK)
+                .min(block * 4)
+                .min(fitting);
+        };
+        self.state.phase_elapsed_ms = phase_started.elapsed().as_millis() as u64;
+        self.state.measured.upload = Some(confirmed).filter(|upload| upload.bytes_sent > 0);
+        if outcome.is_ok() {
+            self.state.measured.upload_latency_ms = Self::loaded_latency(loaded);
+        }
+        outcome
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
 
     fn one(id: &str, status: u16, url: &str, body: &str) -> ProbeVerdict {
@@ -5349,16 +6006,27 @@ mod tests {
                 "built-in source {} must validate",
                 source.id
             );
-            assert_eq!(
-                resolve_bandwidth_url(Some(source.id), None).unwrap(),
-                source.url
-            );
+            let config = BandwidthTestConfig::for_source(Some(source.id), None, false).unwrap();
+            assert_eq!(config.url, source.url);
+            assert_eq!(config.upload_url.as_deref(), source.upload_url);
+            assert!(config.validated().is_ok());
+            let download_only = BandwidthTestConfig::for_source(Some(source.id), None, true).unwrap();
+            assert_eq!(download_only.upload_url, None);
+            assert_eq!(download_only.latency_url.as_deref(), source.latency_url);
         }
         assert_eq!(
-            resolve_bandwidth_url(None, None).unwrap(),
+            BandwidthTestConfig::for_source(None, None, false).unwrap().url,
             BANDWIDTH_SOURCES[0].url
         );
-        assert!(resolve_bandwidth_url(Some("unknown-source"), None).is_err());
+        assert!(BandwidthTestConfig::for_source(Some("unknown-source"), None, false).is_err());
+        let custom = BandwidthTestConfig::for_source(
+            Some("cloudflare"),
+            Some("https://speed.example.com/10mb.bin?key=1"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(custom.url, "https://speed.example.com/10mb.bin?key=1");
+        assert_eq!((custom.sized_download, custom.upload_url, custom.latency_url), (false, None, None));
 
         for valid in [
             "https://speed.cloudflare.com/__down?bytes=1048576",
@@ -5506,6 +6174,7 @@ mod tests {
                 progress_interval: Duration::from_millis(50),
                 run_id: None,
                 node: None,
+                ..BandwidthTestConfig::default()
             };
             let cancel = AtomicBool::new(false);
             let err = run_bandwidth_test_inner(&proxy, &cfg, &cancel, &mut |_| {}).unwrap_err();
@@ -5561,6 +6230,7 @@ mod tests {
             progress_interval: Duration::from_millis(100),
             run_id: Some(42),
             node: None,
+            ..BandwidthTestConfig::default()
         };
         let cancel = AtomicBool::new(false);
         let res = run_bandwidth_test_inner(&proxy, &cfg, &cancel, &mut |_| {}).unwrap();
@@ -5597,6 +6267,7 @@ mod tests {
             progress_interval: Duration::from_millis(50),
             run_id: Some(77),
             node: None,
+            ..BandwidthTestConfig::default()
         };
 
         // 1. Cancel while blocked waiting for a busy probe slot.
@@ -5706,6 +6377,7 @@ mod tests {
             progress_interval: Duration::from_millis(20),
             run_id: Some(11),
             node: Some("HK-01".into()),
+            ..BandwidthTestConfig::default()
         };
         let cancel = AtomicBool::new(false);
         let mut updates = Vec::new();
@@ -5731,6 +6403,7 @@ mod tests {
             progress_interval: Duration::from_millis(50),
             run_id: None,
             node: None,
+            ..BandwidthTestConfig::default()
         };
         let slow_res = run_bandwidth_test_inner(&proxy_slow, &slow_cfg, &cancel, &mut |_| {}).unwrap();
         assert_eq!(slow_res.stop_reason, BandwidthStopReason::MaxDuration);
@@ -5746,6 +6419,7 @@ mod tests {
             progress_interval: Duration::from_millis(20),
             run_id: Some(99),
             node: None,
+            ..BandwidthTestConfig::default()
         };
         let bw_flag = begin_bandwidth_test();
         let trigger = std::thread::spawn(|| {
@@ -5769,6 +6443,7 @@ mod tests {
             progress_interval: Duration::from_millis(20),
             run_id: None,
             node: None,
+            ..BandwidthTestConfig::default()
         };
         let small_res = run_bandwidth_test_inner(&proxy_small, &small_cfg, &cancel, &mut |_| {}).unwrap();
         assert_eq!(small_res.stop_reason, BandwidthStopReason::Completed);
@@ -5778,5 +6453,343 @@ mod tests {
         let proxy_err = spawn_streaming_proxy("404 Not Found", 0, 0, Duration::ZERO);
         let err = run_bandwidth_test_inner(&proxy_err, &small_cfg, &cancel, &mut |_| {}).unwrap_err();
         assert_eq!(err, "http_404");
+    }
+
+    /// How the fake speed proxy answers one request.
+    #[derive(Clone, Copy)]
+    struct SpeedReply {
+        status: u16,
+        body: usize,
+        delay: Duration,
+    }
+
+    fn reply(status: u16, body: usize, delay_ms: u64) -> SpeedReply {
+        SpeedReply { status, body, delay: Duration::from_millis(delay_ms) }
+    }
+
+    /// `(method, url, request body length, connection number)`
+    type SpeedRequests = Arc<Mutex<Vec<(String, String, u64, usize)>>>;
+
+    /// An HTTP proxy that keeps connections alive, answers inside `CONNECT`
+    /// tunnels itself, reads whole request bodies and records what it saw.
+    fn spawn_speed_proxy(
+        answer: impl Fn(&str, &str) -> SpeedReply + Send + Sync + 'static,
+    ) -> (u16, SpeedRequests) {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: SpeedRequests = Arc::default();
+        let (answer, seen_bg) = (Arc::new(answer), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            for (connection, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { break };
+                let (answer, seen) = (Arc::clone(&answer), Arc::clone(&seen_bg));
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut parts = line.split_whitespace();
+                        let method = parts.next().unwrap_or("").to_string();
+                        let url = parts.next().unwrap_or("").to_string();
+                        let mut length = 0u64;
+                        let mut referer = false;
+                        loop {
+                            let mut header = String::new();
+                            if reader.read_line(&mut header).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let header = header.trim().to_ascii_lowercase();
+                            assert!(!header.starts_with("transfer-encoding"), "uploads have a fixed length");
+                            if let Some(value) = header.strip_prefix("content-length:") {
+                                length = value.trim().parse().unwrap();
+                            }
+                            referer |= header.starts_with("referer:");
+                            if header.is_empty() {
+                                break;
+                            }
+                        }
+                        if method == "CONNECT" {
+                            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                            continue;
+                        }
+                        let read = std::io::copy(&mut (&mut reader).take(length), &mut std::io::sink());
+                        seen.lock().unwrap().push((method.clone(), url.clone(), read.unwrap_or(0), connection));
+                        let SpeedReply { mut status, mut body, delay } = answer(&method, &url);
+                        if url.contains("/__down?bytes=") && !url.ends_with("=0") && !referer {
+                            // As Cloudflare does for most large sizes.
+                            (status, body) = (403, 0);
+                        }
+                        std::thread::sleep(delay);
+                        let head = format!("HTTP/1.1 {status} Status\r\nContent-Length: {body}\r\n\r\n");
+                        if stream.write_all(head.as_bytes()).is_err()
+                            || stream.write_all(&vec![b'B'; body]).is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn requested_bytes(url: &str) -> usize {
+        url.rsplit_once("bytes=").map_or(0, |(_, bytes)| bytes.parse().unwrap())
+    }
+
+    fn three_phase_config(max_bytes: u64) -> BandwidthTestConfig {
+        BandwidthTestConfig {
+            url: "http://speed.invalid/__down".into(),
+            sized_download: true,
+            upload_url: Some("http://speed.invalid/__up".into()),
+            latency_url: Some("http://speed.invalid/ping?bytes=0".into()),
+            max_duration: Duration::from_secs(5),
+            max_bytes,
+            progress_interval: Duration::from_millis(20),
+            ..BandwidthTestConfig::default()
+        }
+    }
+
+    fn run_speed_test(
+        port: u16,
+        config: &BandwidthTestConfig,
+        cancel: &AtomicBool,
+    ) -> (Result<BandwidthTestResult, String>, Vec<BandwidthTestProgress>) {
+        let mut updates = Vec::new();
+        let proxy = format!("http://127.0.0.1:{port}");
+        let result = run_bandwidth_test_inner(&proxy, config, cancel, &mut |p| updates.push(p.clone()));
+        (result, updates)
+    }
+
+    #[test]
+    fn speed_test_measures_latency_download_and_upload_within_one_traffic_cap() {
+        let (port, seen) = spawn_speed_proxy(|method, url| match method {
+            "POST" => reply(200, 2, 700),
+            _ if url.contains("/ping") => reply(200, 0, 10),
+            _ => reply(200, requested_bytes(url), 900),
+        });
+        let config = three_phase_config(2 * 1024 * 1024);
+        let (result, updates) = run_speed_test(port, &config, &AtomicBool::new(false));
+        let result = result.unwrap();
+        let measured = &result.measured;
+
+        assert_eq!(result.stop_reason, BandwidthStopReason::MaxBytes);
+        assert_eq!(measured.download_stop_reason, Some(BandwidthStopReason::MaxBytes));
+        assert!(measured.idle_latency_ms.unwrap() >= 10.0);
+        assert!(measured.jitter_ms.is_some());
+        assert!(measured.download_latency_ms.unwrap() >= 10.0);
+        assert!(measured.upload_latency_ms.unwrap() >= 10.0);
+        assert_eq!((&measured.latency_error, &measured.download_error, &measured.upload_error), (&None, &None, &None));
+
+        let seen = seen.lock().unwrap();
+        let posted: Vec<_> = seen.iter().filter(|(method, ..)| method == "POST").collect();
+        let upload = measured.upload.as_ref().unwrap();
+        assert_eq!(posted.iter().map(|(_, _, length, _)| length).sum::<u64>(), upload.bytes_sent);
+        assert!(posted.iter().all(|(_, _, _, connection)| *connection == posted[0].3));
+        let idle: Vec<_> = seen.iter().take(IDLE_LATENCY_SAMPLES + 1).collect();
+        assert!(idle.iter().all(|(_, url, ..)| url.contains("/ping")));
+        assert!(idle.iter().all(|(.., connection)| *connection == idle[0].3));
+        assert!(upload.avg_bps > 0 && upload.peak_bps >= upload.avg_bps);
+        assert!(result.bytes_received > upload.bytes_sent, "the download gets the larger share");
+        assert!(measured.total_bytes <= config.max_bytes);
+        assert!(measured.total_bytes > result.bytes_received + upload.bytes_sent);
+
+        let phases: Vec<_> = updates.iter().map(|update| update.phase).collect();
+        assert_eq!(phases[0], BandwidthPhase::Latency);
+        assert!(phases.contains(&BandwidthPhase::Download));
+        assert_eq!(*phases.last().unwrap(), BandwidthPhase::Upload);
+        assert_eq!(updates.iter().filter(|update| update.done).count(), 1);
+        let last = updates.last().unwrap();
+        assert!(last.done && last.measured == *measured && last.avg_bps == result.avg_bps);
+
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["upload"]["bytes_sent"], upload.bytes_sent);
+        assert_eq!(json["bytes_received"], result.bytes_received);
+    }
+
+    #[test]
+    fn cloudflare_is_asked_for_the_whole_download_budget() {
+        let (port, seen) = spawn_speed_proxy(|_, _| reply(200, 1024, 0));
+        let cap = 50 * 1024 * 1024;
+        for (download_only, share) in [(true, 1.0), (false, 0.7)] {
+            seen.lock().unwrap().clear();
+            let mut config = BandwidthTestConfig::for_source(Some("cloudflare"), None, download_only).unwrap();
+            config.max_bytes = cap;
+            config.max_duration = Duration::from_secs(1);
+            // The fake proxy speaks plain HTTP.
+            for url in [Some(&mut config.url), config.upload_url.as_mut(), config.latency_url.as_mut()] {
+                if let Some(url) = url {
+                    *url = url.replace("https://", "http://");
+                }
+            }
+            run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
+            let seen = seen.lock().unwrap();
+            let asked = seen.iter().map(|(_, url, ..)| url).filter(|url| url.contains("__down?bytes="));
+            let asked = asked.map(|url| requested_bytes(url) as u64).max().unwrap();
+            assert!(asked > 25 * 1024 * 1024 && asked <= cap, "{asked}");
+            assert!((asked as f64 / cap as f64 - share).abs() < 0.01, "{asked}");
+        }
+    }
+
+    #[test]
+    fn a_failed_phase_keeps_the_others_and_only_a_total_failure_is_an_error() {
+        let run = |ping: u16, down: u16, up: u16| {
+            let (port, _) = spawn_speed_proxy(move |method, url| match method {
+                "POST" => reply(up, 0, 0),
+                _ if url.contains("/ping") => reply(ping, 0, 0),
+                _ => reply(down, if down == 200 { requested_bytes(url) } else { 0 }, 0),
+            });
+            run_speed_test(port, &three_phase_config(1024 * 1024), &AtomicBool::new(false)).0
+        };
+
+        let result = run(200, 200, 500).unwrap();
+        assert!(result.bytes_received > 0 && result.avg_bps > 0);
+        assert_eq!(result.stop_reason, BandwidthStopReason::MaxBytes);
+        assert_eq!(result.measured.upload, None);
+        assert_eq!(result.measured.upload_error.as_deref(), Some("http_500"));
+
+        let result = run(200, 404, 200).unwrap();
+        assert_eq!((result.bytes_received, result.avg_bps), (0, 0));
+        assert_eq!(result.measured.download_error.as_deref(), Some("http_404"));
+        assert_eq!(result.measured.download_stop_reason, None);
+        assert!(result.measured.upload.unwrap().bytes_sent > 0);
+        assert_ne!(result.stop_reason, BandwidthStopReason::Cancelled);
+
+        let result = run(503, 200, 200).unwrap();
+        assert_eq!(result.measured.latency_error.as_deref(), Some("http_503"));
+        assert_eq!((result.measured.idle_latency_ms, result.measured.jitter_ms), (None, None));
+        assert_eq!(result.measured.download_latency_ms, None);
+        assert!(result.bytes_received > 0 && result.measured.upload.is_some());
+
+        let result = run(200, 404, 500).unwrap();
+        assert!(result.measured.idle_latency_ms.is_some());
+        assert_eq!(result.measured.upload_error.as_deref(), Some("http_500"));
+
+        assert_eq!(run(503, 404, 500).unwrap_err(), "http_404");
+    }
+
+    #[test]
+    fn a_short_phase_reports_no_loaded_latency_instead_of_zero() {
+        assert_eq!((median_ms(&[1.0, 2.0]), jitter_ms(&[1.0, 2.0])), (None, None));
+        assert_eq!((median_ms(&[30.0, 10.0, 20.0]), jitter_ms(&[30.0, 10.0, 20.0])), (Some(20.0), Some(15.0)));
+        let (port, _) = spawn_speed_proxy(|_, url| reply(200, requested_bytes(url), 0));
+        let (result, _) = run_speed_test(port, &three_phase_config(256 * 1024), &AtomicBool::new(false));
+        let measured = result.unwrap().measured;
+        assert!(measured.idle_latency_ms.is_some());
+        assert_eq!((measured.download_latency_ms, measured.upload_latency_ms), (None, None));
+    }
+
+    #[test]
+    fn cancelling_takes_effect_in_every_phase_and_keeps_the_finished_ones() {
+        for stalled in [BandwidthPhase::Latency, BandwidthPhase::Download, BandwidthPhase::Upload] {
+            // The phase under test never gets an answer in time.
+            let (port, _) = spawn_speed_proxy(move |method, url| {
+                let phase = match method {
+                    "POST" => BandwidthPhase::Upload,
+                    _ if url.contains("/ping") => BandwidthPhase::Latency,
+                    _ => BandwidthPhase::Download,
+                };
+                reply(200, requested_bytes(url), if phase == stalled { 20_000 } else { 0 })
+            });
+            let cancel = AtomicBool::new(false);
+            let mut cancelled_at = None;
+            let mut last = None;
+            let result = run_bandwidth_test_inner(
+                &format!("http://127.0.0.1:{port}"),
+                &three_phase_config(1024 * 1024),
+                &cancel,
+                &mut |update| {
+                    if update.phase == stalled && !update.done {
+                        cancelled_at.get_or_insert_with(Instant::now);
+                        cancel.store(true, Ordering::SeqCst);
+                    }
+                    last = Some(update.clone());
+                },
+            )
+            .unwrap();
+            assert!(cancelled_at.unwrap().elapsed() < Duration::from_millis(1500), "{stalled:?}");
+            assert_eq!(result.stop_reason, BandwidthStopReason::Cancelled, "{stalled:?}");
+            assert!(last.unwrap().done);
+            let measured = &result.measured;
+            assert_eq!(measured.idle_latency_ms.is_some(), stalled != BandwidthPhase::Latency);
+            assert_eq!(result.bytes_received > 0, stalled == BandwidthPhase::Upload);
+            assert_eq!(
+                measured.download_stop_reason,
+                match stalled {
+                    BandwidthPhase::Latency => None,
+                    BandwidthPhase::Download => Some(BandwidthStopReason::Cancelled),
+                    BandwidthPhase::Upload => Some(BandwidthStopReason::MaxBytes),
+                }
+            );
+            assert_eq!(measured.upload, None);
+            assert_eq!((&measured.download_error, &measured.upload_error), (&None, &None));
+        }
+    }
+
+    #[test]
+    fn upload_stops_at_the_duration_cap_and_counts_confirmed_blocks_only() {
+        // The first block is answered, the second one never in time.
+        let posts = AtomicUsize::new(0);
+        let (port, seen) = spawn_speed_proxy(move |method, url| match method {
+            "POST" if posts.fetch_add(1, Ordering::SeqCst) > 0 => reply(200, 0, 20_000),
+            _ => reply(200, requested_bytes(url), 0),
+        });
+        let config = BandwidthTestConfig {
+            max_duration: Duration::from_millis(600),
+            ..three_phase_config(8 * 1024 * 1024)
+        };
+        let started = Instant::now();
+        let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let upload = result.measured.upload.unwrap();
+        assert_eq!(upload.stop_reason, Some(BandwidthStopReason::MaxDuration));
+        assert_eq!(upload.bytes_sent, UPLOAD_FIRST_BLOCK);
+        let posted: u64 = seen.lock().unwrap().iter().map(|(_, _, length, _)| length).sum();
+        assert!(posted > upload.bytes_sent);
+        assert!(result.measured.total_bytes >= result.bytes_received + posted, "unconfirmed bytes are still used traffic");
+    }
+
+    #[test]
+    fn node_speed_test_keeps_one_hidden_slot_and_never_falls_back_to_the_exit() {
+        let (endpoint, controller_seen) = spawn_controller_server();
+        let (port, seen) = spawn_speed_proxy(|_, url| reply(200, requested_bytes(url), 0));
+        let slots = vec![ProbeSlot { group: "BILLOW-PROBE".into(), port }];
+        let pool = ProbeSlotPool::new();
+        let source = three_phase_config(512 * 1024);
+        let cancel = AtomicBool::new(false);
+        assert!(run_node_bandwidth_test(&pool, &endpoint, &slots, "JP-01", &source, &cancel, &mut |_| {}).is_err());
+        assert!(controller_seen.lock().unwrap().is_empty(), "invalid addresses are refused first");
+
+        let mut free_slots = Vec::new();
+        let result = run_node_bandwidth_test_inner(
+            &pool,
+            &endpoint,
+            &slots,
+            "JP-01",
+            source,
+            &cancel,
+            &mut |_| free_slots.push(pool.try_acquire(&slots).is_some()),
+        )
+        .unwrap();
+        assert_eq!(result.node.as_deref(), Some("JP-01"));
+        assert!(result.measured.upload.is_some());
+        assert!(!free_slots.contains(&true), "the slot is held for every phase");
+        assert_eq!(controller_seen.lock().unwrap().len(), 1);
+        assert!(controller_seen.lock().unwrap()[0].contains("/proxies/BILLOW-PROBE"));
+        assert!(seen.lock().unwrap().iter().any(|(method, ..)| method == "POST"));
+
+        let choose = |node, port, endpoint, slots| BandwidthTarget::choose(node, port, endpoint, slots);
+        assert!(matches!(choose(None, Some(7890), None, vec![]), Ok(BandwidthTarget::Exit(7890))));
+        assert!(matches!(choose(Some("  "), Some(7890), None, vec![]), Ok(BandwidthTarget::Exit(7890))));
+        assert!(choose(Some("JP-01"), Some(7890), Some(endpoint.clone()), vec![]).is_err());
+        assert!(choose(Some("JP-01"), Some(7890), None, slots.clone()).is_err());
+        assert!(choose(Some("JP-01"), None, Some(endpoint.clone()), slots.clone()).is_err());
+        assert!(matches!(
+            choose(Some("JP-01"), Some(7890), Some(endpoint), slots),
+            Ok(BandwidthTarget::Node { node, .. }) if node == "JP-01"
+        ));
     }
 }

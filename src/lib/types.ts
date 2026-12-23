@@ -1183,37 +1183,92 @@ export function normalizeNodeServiceProbeResults(raw: unknown): NodeServiceProbe
   })
 }
 
-export interface BandwidthTestSource {
+/** What a source can measure besides the download speed. */
+export interface BandwidthCapability {
+  upload: boolean
+  latency: boolean
+}
+
+export interface BandwidthTestSource extends BandwidthCapability {
   id: string
   name: string
   url: string
 }
 
 export const BANDWIDTH_TEST_SOURCES: readonly BandwidthTestSource[] = [
-  { id: 'cloudflare', name: 'Cloudflare', url: 'https://speed.cloudflare.com/__down?bytes=26214400' },
-  { id: 'hetzner', name: 'Hetzner', url: 'https://fsn1-speed.hetzner.com/100MB.bin' },
-  { id: 'cachefly', name: 'CacheFly', url: 'https://cachefly.cachefly.net/100mb.test' },
+  { id: 'cloudflare', name: 'Cloudflare', url: 'https://speed.cloudflare.com/__down', upload: true, latency: true },
+  { id: 'hetzner', name: 'Hetzner', url: 'https://fsn1-speed.hetzner.com/100MB.bin', upload: false, latency: false },
+  { id: 'cachefly', name: 'CacheFly', url: 'https://cachefly.cachefly.net/100mb.test', upload: false, latency: false },
 ]
+
+/** Known before a run starts. Custom addresses and unknown sources only measure the download. */
+export function bandwidthCapability(sourceId: string | null | undefined): BandwidthCapability {
+  const source = BANDWIDTH_TEST_SOURCES.find((item) => item.id === sourceId)
+  return { upload: source?.upload ?? false, latency: source?.latency ?? false }
+}
 
 export const DEFAULT_BANDWIDTH_MAX_DURATION_MS = 10_000
 export const DEFAULT_BANDWIDTH_MAX_BYTES = 25 * 1024 * 1024
 
+/** Everything except `cancelled` is a normal end. */
 export type BandwidthStopReason = 'completed' | 'max_bytes' | 'max_duration' | 'cancelled'
+export type BandwidthPhase = 'latency' | 'download' | 'upload'
 
 export interface BandwidthTestOptions {
   node?: string | null
   sourceId?: string | null
   customUrl?: string | null
+  /** Skip the upload; the download then gets the whole traffic cap. */
+  downloadOnly?: boolean | null
+  /** Cap of each phase. */
   maxDurationMs?: number | null
+  /** Cap of download, upload and latency together. */
   maxBytes?: number | null
   runId?: number | null
 }
 
-export interface BandwidthTestProgress {
+/** Only bytes the server confirmed count. Rates are bytes per second. */
+export interface BandwidthUpload {
+  bytes_sent: number
+  elapsed_ms: number
+  avg_bps: number
+  peak_bps: number
+  /** `null` while the phase is running. */
+  stop_reason: BandwidthStopReason | null
+}
+
+/** Shared by progress events and results. `null` means not measured, never 0. */
+export interface BandwidthMeasurements {
+  /** `null`: not run, still running, or failed. */
+  download_stop_reason: BandwidthStopReason | null
+  /** Error codes such as `timeout`, `http_403`, `tls_cert_invalid`, `connection_closed`, or a transport message. */
+  download_error: string | null
+  upload: BandwidthUpload | null
+  upload_error: string | null
+  idle_latency_ms: number | null
+  jitter_ms: number | null
+  /** Latency while the download / upload was running. */
+  download_latency_ms: number | null
+  upload_latency_ms: number | null
+  /** As `download_error`, or `insufficient_samples`. */
+  latency_error: string | null
+  /** Traffic of the whole run, including unconfirmed uploads and an estimate for latency requests. */
+  total_bytes: number
+}
+
+/** The unprefixed transfer fields always describe the download; upload figures are in `upload`. */
+export interface BandwidthTestProgress extends BandwidthMeasurements {
   run_id: number | null
   node: string | null
   url: string
+  phase: BandwidthPhase
+  phase_elapsed_ms: number
+  /** Byte budget of the current phase. */
+  phase_max_bytes: number
+  /** Rate of the latest upload block; 0 outside the upload phase. */
+  upload_current_bps: number
   bytes_received: number
+  /** Cap of the whole run. */
   max_bytes: number
   elapsed_ms: number
   max_duration_ms: number
@@ -1224,13 +1279,15 @@ export interface BandwidthTestProgress {
   stop_reason: BandwidthStopReason | null
 }
 
-export interface BandwidthTestResult {
+/** The unprefixed transfer fields are the download; they are 0 when `download_error` is set. */
+export interface BandwidthTestResult extends BandwidthMeasurements {
   url: string
   node: string | null
   bytes_received: number
   elapsed_ms: number
   avg_bps: number
   peak_bps: number
+  /** `cancelled` when any phase was cancelled; the finished phases keep their figures. */
   stop_reason: BandwidthStopReason
 }
 
@@ -1246,15 +1303,47 @@ function normalizeBandwidthStopReason(raw: unknown): BandwidthStopReason | null 
   return BANDWIDTH_STOP_REASONS.has(value) ? value : null
 }
 
+const BANDWIDTH_PHASES: readonly BandwidthPhase[] = ['latency', 'download', 'upload']
+
+function normalizeBandwidthMeasurements(value: Record<string, unknown>): BandwidthMeasurements {
+  const upload = obj(value.upload)
+  return {
+    download_stop_reason: normalizeBandwidthStopReason(value.download_stop_reason),
+    download_error: optStr(value.download_error),
+    upload:
+      num(upload.bytes_sent) === null
+        ? null
+        : {
+            bytes_sent: num(upload.bytes_sent) ?? 0,
+            elapsed_ms: num(upload.elapsed_ms) ?? 0,
+            avg_bps: num(upload.avg_bps) ?? 0,
+            peak_bps: num(upload.peak_bps) ?? 0,
+            stop_reason: normalizeBandwidthStopReason(upload.stop_reason),
+          },
+    upload_error: optStr(value.upload_error),
+    idle_latency_ms: num(value.idle_latency_ms),
+    jitter_ms: num(value.jitter_ms),
+    download_latency_ms: num(value.download_latency_ms),
+    upload_latency_ms: num(value.upload_latency_ms),
+    latency_error: optStr(value.latency_error),
+    total_bytes: num(value.total_bytes) ?? num(value.bytes_received) ?? 0,
+  }
+}
+
 export function normalizeBandwidthTestProgress(raw: unknown): BandwidthTestProgress | null {
   const value = obj(raw)
   const url = str(value.url)
   if (!url && value.bytes_received == null && value.elapsed_ms == null) return null
   const runId = num(value.run_id)
   return {
+    ...normalizeBandwidthMeasurements(value),
     run_id: runId !== null ? Math.trunc(runId) : null,
     node: optStr(value.node),
     url,
+    phase: BANDWIDTH_PHASES.find((phase) => phase === value.phase) ?? 'download',
+    phase_elapsed_ms: num(value.phase_elapsed_ms) ?? num(value.elapsed_ms) ?? 0,
+    phase_max_bytes: num(value.phase_max_bytes) ?? num(value.max_bytes) ?? DEFAULT_BANDWIDTH_MAX_BYTES,
+    upload_current_bps: num(value.upload_current_bps) ?? 0,
     bytes_received: num(value.bytes_received) ?? 0,
     max_bytes: num(value.max_bytes) ?? DEFAULT_BANDWIDTH_MAX_BYTES,
     elapsed_ms: num(value.elapsed_ms) ?? 0,
@@ -1270,6 +1359,7 @@ export function normalizeBandwidthTestProgress(raw: unknown): BandwidthTestProgr
 export function normalizeBandwidthTestResult(raw: unknown): BandwidthTestResult {
   const value = obj(raw)
   return {
+    ...normalizeBandwidthMeasurements(value),
     url: str(value.url),
     node: optStr(value.node),
     bytes_received: num(value.bytes_received) ?? 0,

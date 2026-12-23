@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { normalizeBandwidthTestResult, type BandwidthTestResult } from './types'
 
 /**
  * Results and preferences of the tools, kept on this device only.
@@ -96,3 +97,93 @@ export const trafficPreferences = createToolSlot<TrafficPreferences>('traffic-pr
     grouping: oneOf(value.grouping, TRAFFIC_GROUPINGS),
   }
 })
+
+// ── Speed test ──
+
+/** The first entry is the default. */
+export const BANDWIDTH_UNITS = ['mbps', 'mbytes'] as const
+export type BandwidthUnit = (typeof BANDWIDTH_UNITS)[number]
+
+export const bandwidthUnit = createToolSlot<BandwidthUnit>('bandwidth-unit', 1, (raw) => oneOf(raw, BANDWIDTH_UNITS))
+
+export const BANDWIDTH_HISTORY_LIMIT = 50
+
+export interface BandwidthHistoryEntry {
+  id: string
+  /** When the run finished, in Unix milliseconds. */
+  at: number
+  /** `null`: the current exit. */
+  node: string | null
+  /** Name shown for the target when the run started. */
+  label: string | null
+  /** `custom` for a custom address. */
+  source_id: string
+  download_only: boolean
+  max_bytes: number
+  max_duration_ms: number
+  /** `result.url` has no query or fragment. */
+  result: BandwidthTestResult
+}
+
+/** Origin and path only: the query or fragment of a custom address may hold a token. */
+function publicAddress(raw: string): string {
+  try {
+    const url = new URL(raw)
+    return url.origin === 'null' ? '' : url.origin + url.pathname
+  } catch {
+    return ''
+  }
+}
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value ? value : null
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+}
+
+function parseHistoryEntry(raw: unknown): BandwidthHistoryEntry | null {
+  if (!isRecord(raw) || !isRecord(raw.result)) return null
+  const id = text(raw.id)
+  const at = count(raw.at)
+  const result = normalizeBandwidthTestResult(raw.result)
+  if (!id || !at || result.stop_reason === 'cancelled') return null
+  return {
+    id,
+    at,
+    node: text(raw.node),
+    label: text(raw.label),
+    source_id: text(raw.source_id) ?? 'custom',
+    download_only: raw.download_only === true,
+    max_bytes: count(raw.max_bytes),
+    max_duration_ms: count(raw.max_duration_ms),
+    result: { ...result, url: publicAddress(result.url) },
+  }
+}
+
+/** Newest first. Use the functions below to change it. */
+export const bandwidthHistory = createToolSlot<BandwidthHistoryEntry[]>('bandwidth-history', 1, (raw) => {
+  const seen = new Set<string>()
+  return (Array.isArray(raw) ? raw : [])
+    .flatMap((item) => parseHistoryEntry(item) ?? [])
+    .filter((entry) => !seen.has(entry.id) && seen.add(entry.id))
+    .slice(0, BANDWIDTH_HISTORY_LIMIT)
+})
+
+/** Record a finished run. Cancelled runs are not results: they return `null` and leave the history alone. */
+export function addBandwidthResult(
+  run: Omit<BandwidthHistoryEntry, 'id' | 'at'>,
+  at = Date.now(),
+): BandwidthHistoryEntry | null {
+  const history = bandwidthHistory.read()
+  let id = String(at)
+  for (let copy = 2; history.some((entry) => entry.id === id); copy += 1) id = `${at}-${copy}`
+  const entry = parseHistoryEntry({ ...run, id, at })
+  if (entry) bandwidthHistory.write([entry, ...history])
+  return entry
+}
+
+export function removeBandwidthResult(id: string): void {
+  bandwidthHistory.write(bandwidthHistory.read().filter((entry) => entry.id !== id))
+}

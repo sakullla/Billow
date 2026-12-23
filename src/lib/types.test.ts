@@ -9,6 +9,7 @@ import {
   isPortEntry,
   isValidDnsName,
   normalizeBackupDiffSummary,
+  bandwidthCapability,
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
   normalizeCustomNodesImportResult,
@@ -1093,5 +1094,41 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
     expect(
       normalizeBandwidthTestResult({ url: 'https://speed.cloudflare.com', bytes_received: 1024, elapsed_ms: 500, avg_bps: 2048, peak_bps: 4096, stop_reason: 'max_duration' }),
     ).toMatchObject({ stop_reason: 'max_duration', avg_bps: 2048 })
+  })
+
+  it('keeps unmeasured speed test figures apart from zero and tells what a source supports', () => {
+    const bare = normalizeBandwidthTestResult({ url: 'https://example.com/a', bytes_received: 5, stop_reason: 'completed' })
+    expect(bare).toMatchObject({
+      upload: null,
+      upload_error: null,
+      idle_latency_ms: null,
+      jitter_ms: null,
+      download_latency_ms: null,
+      upload_latency_ms: null,
+      total_bytes: 5,
+    })
+    expect(
+      normalizeBandwidthTestProgress({
+        url: 'https://example.com/a',
+        phase: 'upload',
+        phase_max_bytes: 30,
+        upload_current_bps: 9,
+        upload: { bytes_sent: 10, elapsed_ms: 2, avg_bps: 5, peak_bps: 6 },
+        idle_latency_ms: 0.4,
+        download_error: 'http_403',
+      }),
+    ).toMatchObject({
+      phase: 'upload',
+      phase_max_bytes: 30,
+      upload_current_bps: 9,
+      upload: { bytes_sent: 10, stop_reason: null },
+      idle_latency_ms: 0.4,
+      download_error: 'http_403',
+      done: false,
+    })
+    expect(bandwidthCapability('cloudflare')).toEqual({ upload: true, latency: true })
+    for (const source of ['hetzner', 'cachefly', 'custom', null]) {
+      expect(bandwidthCapability(source)).toEqual({ upload: false, latency: false })
+    }
   })
 })

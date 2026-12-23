@@ -11,6 +11,7 @@ import { overrideLanguage } from './yaml/script'
 import {
   BACKUP_CATEGORIES,
   BANDWIDTH_TEST_SOURCES,
+  bandwidthCapability,
   CUSTOM_PROFILE_ID,
   DEFAULT_BANDWIDTH_MAX_BYTES,
   DEFAULT_BANDWIDTH_MAX_DURATION_MS,
@@ -48,10 +49,12 @@ import {
   type AppInfo,
   type BackupCategory,
   type BackupDiffSummary,
+  type BandwidthPhase,
   type BandwidthStopReason,
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
+  type BandwidthUpload,
   type CategoryDiff,
   type CompositeConfig,
   type CustomNode,
@@ -250,6 +253,11 @@ interface DemoOptions {
    * (`traffic-busy`), or with every read failing (`traffic-fail`).
    */
   traffic?: 'history' | 'busy' | 'fail'
+  /**
+   * Speed test: slow phases (`?demo=bandwidth-slow`), a failing upload
+   * (`bandwidth-upload-fail`), or every phase failing (`bandwidth-fail`).
+   */
+  bandwidth?: 'slow' | 'upload-fail' | 'fail'
 }
 
 const DEMO_HOURLY_DAYS = 7
@@ -531,6 +539,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const serviceProbeListeners = new Set<(event: ServiceProbeItemEvent) => void>()
   const leakTestListeners = new Set<(event: LeakTestItemEvent) => void>()
   /** On-demand bandwidth test cancel flag & listeners (R8). */
+  const bandwidthScenario = options.bandwidth
   let bandwidthCancel: { cancelled: boolean; wake?: () => void } | null = null
   const bandwidthProgressListeners = new Set<(event: BandwidthTestProgress) => void>()
   /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
@@ -3384,6 +3393,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         throw new Error('按节点测速不可用：请先在设置中开启「允许按节点检测」并重新连接')
       }
       let url = BANDWIDTH_TEST_SOURCES[0]!.url
+      const capability = bandwidthCapability(
+        options?.customUrl?.trim() ? null : options?.sourceId?.trim().toLowerCase() || BANDWIDTH_TEST_SOURCES[0]!.id,
+      )
       if (options?.customUrl?.trim()) {
         const custom = options.customUrl.trim()
         let parsed: URL
@@ -3409,74 +3421,132 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       bandwidthCancel = flag
       const maxDurationMs = Math.min(30_000, Math.max(1_000, options?.maxDurationMs ?? DEFAULT_BANDWIDTH_MAX_DURATION_MS))
       const maxBytes = Math.min(100 * 1024 * 1024, Math.max(16 * 1024, options?.maxBytes ?? DEFAULT_BANDWIDTH_MAX_BYTES))
-      const runId = options?.runId ?? null
-      const steps = 4
-      const chunkBytes = Math.min(maxBytes, Math.round(maxBytes / steps))
-      let received = 0
-      let elapsedMs = 0
-      let peakBps = 0
-      let stopReason: BandwidthStopReason = 'max_bytes'
+      const withUpload = capability.upload && !options?.downloadOnly
+      const latencyBytes = capability.latency ? Math.min(48 * 1024, Math.floor(maxBytes / 16)) : 0
+      const uploadBudget = withUpload ? Math.floor((maxBytes - latencyBytes) * 0.3) : 0
+      const downloadBudget = maxBytes - latencyBytes - uploadBudget
+      if (capability.upload) url = `${url}?bytes=${downloadBudget}`
+      const stepMs = bandwidthScenario === 'slow' ? 700 : 60
+      const progress: BandwidthTestProgress = {
+        run_id: options?.runId ?? null,
+        node,
+        url,
+        phase: capability.latency ? 'latency' : 'download',
+        phase_elapsed_ms: 0,
+        phase_max_bytes: 0,
+        upload_current_bps: 0,
+        bytes_received: 0,
+        max_bytes: maxBytes,
+        elapsed_ms: 0,
+        max_duration_ms: maxDurationMs,
+        current_bps: 0,
+        avg_bps: 0,
+        peak_bps: 0,
+        download_stop_reason: null,
+        download_error: null,
+        upload: null,
+        upload_error: null,
+        idle_latency_ms: null,
+        jitter_ms: null,
+        download_latency_ms: null,
+        upload_latency_ms: null,
+        latency_error: null,
+        total_bytes: 0,
+        done: false,
+        stop_reason: null,
+      }
+      const emit = () => {
+        const event = { ...progress, upload: progress.upload && { ...progress.upload } }
+        bandwidthProgressListeners.forEach((handler) => handler(event))
+      }
+      const enter = (phase: BandwidthPhase, budget: number) => {
+        Object.assign(progress, { phase, phase_max_bytes: budget, phase_elapsed_ms: 0 })
+        emit()
+      }
+      const finish = (stopReason: BandwidthStopReason): BandwidthTestResult => {
+        Object.assign(progress, { done: true, stop_reason: stopReason, current_bps: 0, upload_current_bps: 0 })
+        emit()
+        const {
+          run_id: _run, phase: _phase, phase_elapsed_ms: _elapsed, phase_max_bytes: _budget, upload_current_bps: _upload,
+          max_bytes: _bytes, max_duration_ms: _duration, current_bps: _current, done: _done, ...result
+        } = progress
+        return { ...result, stop_reason: stopReason }
+      }
+      /** The steps of a transfer, uneven so that the curve has a shape. */
+      const transfer = async (budget: number, steps: number, onStep: (bytes: number, elapsed: number, bps: number) => void) => {
+        let bytes = 0
+        for (let step = 1; step <= steps; step += 1) {
+          await waitCancelable(stepMs, flag)
+          if (flag.cancelled) return false
+          const delta = step === steps ? budget - bytes : Math.round(budget / steps)
+          bytes += delta
+          progress.phase_elapsed_ms = step * 250
+          progress.total_bytes += delta
+          onStep(bytes, step * 250, Math.round(delta * 4 * (0.85 + step * 0.1)))
+          emit()
+        }
+        return true
+      }
       try {
-        for (let i = 1; i <= steps; i += 1) {
-          await waitCancelable(60, flag)
-          if (flag.cancelled) {
-            stopReason = 'cancelled'
-            break
-          }
-          const delta = Math.min(chunkBytes, maxBytes - received)
-          received += delta
-          elapsedMs += 250
-          const currentBps = Math.round((delta * 1000) / 250 * (0.85 + i * 0.1))
-          const avgBps = Math.round((received * 1000) / Math.max(1, elapsedMs))
-          peakBps = Math.max(peakBps, currentBps, avgBps)
-          const done = received >= maxBytes || elapsedMs >= maxDurationMs
-          if (done) {
-            stopReason = received >= maxBytes ? 'max_bytes' : 'max_duration'
-          }
-          const progress: BandwidthTestProgress = {
-            run_id: runId,
-            node,
-            url,
-            bytes_received: received,
-            max_bytes: maxBytes,
-            elapsed_ms: elapsedMs,
-            max_duration_ms: maxDurationMs,
-            current_bps: currentBps,
-            avg_bps: avgBps,
-            peak_bps: peakBps,
-            done,
-            stop_reason: done ? stopReason : null,
-          }
-          bandwidthProgressListeners.forEach((handler) => handler(progress))
-          if (done) break
+        if (capability.latency) {
+          enter('latency', latencyBytes)
+          await waitCancelable(stepMs, flag)
+          if (flag.cancelled) return finish('cancelled')
+          progress.phase_elapsed_ms = 420
+          progress.total_bytes = latencyBytes
+          if (bandwidthScenario === 'fail') progress.latency_error = 'timeout'
+          else Object.assign(progress, { idle_latency_ms: 46.2, jitter_ms: 3.4 })
         }
-        const finalAvg = elapsedMs > 0 ? Math.round((received * 1000) / elapsedMs) : 0
-        if (flag.cancelled) {
-          const cancelledEvent: BandwidthTestProgress = {
-            run_id: runId,
-            node,
-            url,
-            bytes_received: received,
-            max_bytes: maxBytes,
-            elapsed_ms: elapsedMs,
-            max_duration_ms: maxDurationMs,
-            current_bps: 0,
-            avg_bps: finalAvg,
-            peak_bps: peakBps,
-            done: true,
-            stop_reason: 'cancelled',
+
+        enter('download', downloadBudget)
+        if (bandwidthScenario === 'fail') {
+          await waitCancelable(stepMs, flag)
+          if (flag.cancelled) return finish('cancelled')
+          progress.download_error = 'timeout'
+          if (withUpload) {
+            enter('upload', uploadBudget)
+            await waitCancelable(stepMs, flag)
+            if (flag.cancelled) return finish('cancelled')
           }
-          bandwidthProgressListeners.forEach((handler) => handler(cancelledEvent))
+          throw new Error('timeout')
         }
-        return {
-          url,
-          node,
-          bytes_received: received,
-          elapsed_ms: elapsedMs,
-          avg_bps: finalAvg,
-          peak_bps: Math.max(peakBps, finalAvg),
-          stop_reason: stopReason,
+        const downloaded = await transfer(downloadBudget, 4, (bytes, elapsed, bps) => {
+          progress.bytes_received = bytes
+          progress.elapsed_ms = elapsed
+          progress.current_bps = bps
+          progress.avg_bps = Math.round((bytes * 1000) / elapsed)
+          progress.peak_bps = Math.max(progress.peak_bps, bps, progress.avg_bps)
+        })
+        progress.current_bps = 0
+        progress.download_stop_reason = downloaded ? 'max_bytes' : 'cancelled'
+        if (!downloaded) return finish('cancelled')
+        if (capability.latency) progress.download_latency_ms = 88.5
+        if (!withUpload) return finish('max_bytes')
+
+        const upload: BandwidthUpload = { bytes_sent: 0, elapsed_ms: 0, avg_bps: 0, peak_bps: 0, stop_reason: null }
+        progress.upload = upload
+        enter('upload', uploadBudget)
+        if (bandwidthScenario === 'upload-fail') {
+          await waitCancelable(stepMs, flag)
+          progress.upload = null
+          if (flag.cancelled) return finish('cancelled')
+          progress.upload_error = 'http_503'
+          return finish('max_bytes')
         }
+        const uploaded = await transfer(uploadBudget, 3, (bytes, elapsed, bps) => {
+          upload.bytes_sent = bytes
+          upload.elapsed_ms = elapsed
+          upload.avg_bps = Math.round((bytes * 1000) / elapsed)
+          upload.peak_bps = Math.max(upload.peak_bps, bps, upload.avg_bps)
+          progress.upload_current_bps = bps
+        })
+        upload.stop_reason = uploaded ? 'max_bytes' : 'cancelled'
+        if (!uploaded) {
+          if (!upload.bytes_sent) progress.upload = null
+          return finish('cancelled')
+        }
+        progress.upload_latency_ms = 132.7
+        return finish('max_bytes')
       } finally {
         if (bandwidthCancel === flag) bandwidthCancel = null
       }

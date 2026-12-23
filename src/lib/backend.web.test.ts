@@ -281,6 +281,25 @@ describe('createWebBackend', () => {
     expect(onUnauthorized).toHaveBeenCalledTimes(1)
   })
 
+  it('sends the speed test options and reads the three phases back', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse({
+        url: 'https://speed.cloudflare.com/__down?bytes=7',
+        bytes_received: 7,
+        stop_reason: 'max_bytes',
+        upload_error: 'http_500',
+        idle_latency_ms: 12.5,
+        total_bytes: 9,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await createWebBackend().bandwidthTest({ sourceId: 'cloudflare', downloadOnly: true, maxBytes: 7 })
+    expect(result).toMatchObject({ bytes_received: 7, upload: null, upload_error: 'http_500', idle_latency_ms: 12.5, jitter_ms: null })
+    const [url, init] = fetchMock.mock.calls[0]!
+    expect(url).toBe('/api/rpc/bandwidth_test')
+    expect(JSON.parse(String(init!.body))).toMatchObject({ sourceId: 'cloudflare', downloadOnly: true, maxBytes: 7 })
+  })
+
   it('multiplexes one ref-counted EventSource across SSE listeners and closes on last unsubscribe', async () => {
     const backend = createWebBackend()
     const snapshots: unknown[] = []

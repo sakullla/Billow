@@ -3838,66 +3838,45 @@ fn cancel_service_probe() -> bool {
     }
 }
 
-/// On-demand bounded download bandwidth test (R8): runs strictly on explicit
-/// user action, enforces duration/byte caps, streams `bandwidth-test-progress`
-/// events, and never alters user selections.
+/// On-demand bounded speed test (idle latency, download, upload): runs strictly
+/// on explicit user action, enforces duration/byte caps, streams
+/// `bandwidth-test-progress` events, and never alters user selections.
 #[tauri::command]
 async fn bandwidth_test(
     app: AppHandle,
     node: Option<String>,
     source_id: Option<String>,
     custom_url: Option<String>,
+    download_only: Option<bool>,
     max_duration_ms: Option<u64>,
     max_bytes: Option<u64>,
     run_id: Option<u64>,
 ) -> Result<probe::BandwidthTestResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let url = probe::resolve_bandwidth_url(source_id.as_deref(), custom_url.as_deref())?;
-        let node = node.and_then(|n| {
-            let trimmed = n.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        });
-        enum Target {
-            Exit(u16),
-            Node {
-                endpoint: nodes::ControllerEndpoint,
-                slots: Vec<probe::ProbeSlot>,
-                node: String,
-            },
-        }
+        let source = probe::BandwidthTestConfig::for_source(
+            source_id.as_deref(),
+            custom_url.as_deref(),
+            download_only.unwrap_or(false),
+        )?;
+        let node = node.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let target = with_profile(&app, |session| {
-            if !session.book.is_connected() {
-                return Err(i18n::tr(i18n::Key::BandwidthTestNotConnected).to_string());
-            }
-            match &node {
-                None => session
-                    .book
-                    .connected_mixed_port()
-                    .map(Target::Exit)
-                    .ok_or_else(|| i18n::tr(i18n::Key::BandwidthTestNotConnected).to_string()),
-                Some(node_name) => {
-                    let endpoint = ProfileBook::controller_of(&mut session.runtime);
-                    let slots = session.book.node_probe_slots();
-                    match (endpoint, slots.is_empty()) {
-                        (Some(endpoint), false) => Ok(Target::Node {
-                            endpoint,
-                            slots,
-                            node: node_name.clone(),
-                        }),
-                        _ => Err(i18n::tr(i18n::Key::BandwidthTestNoProbe).to_string()),
-                    }
-                }
-            }
+            let port = if session.book.is_connected() {
+                session.book.connected_mixed_port()
+            } else {
+                None
+            };
+            let endpoint = ProfileBook::controller_of(&mut session.runtime);
+            let slots = session.book.node_probe_slots();
+            probe::BandwidthTarget::choose(node.as_deref(), port, endpoint, slots)
         })?;
         let config = probe::BandwidthTestConfig {
-            url,
             max_duration: std::time::Duration::from_millis(
                 max_duration_ms.unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_DURATION_MS),
             ),
             max_bytes: max_bytes.unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_BYTES),
             run_id,
             node,
-            ..probe::BandwidthTestConfig::default()
+            ..source
         };
         let cancel = probe::begin_bandwidth_test();
         struct CancelGuard(std::sync::Arc<AtomicBool>);
@@ -3910,27 +3889,7 @@ async fn bandwidth_test(
         let mut on_progress = |progress: &probe::BandwidthTestProgress| {
             let _ = app.emit("bandwidth-test-progress", progress);
         };
-        match target {
-            Target::Exit(port) => probe::run_bandwidth_test(
-                &format!("http://127.0.0.1:{port}"),
-                &config,
-                &cancel,
-                &mut on_progress,
-            ),
-            Target::Node {
-                endpoint,
-                slots,
-                node,
-            } => probe::run_node_bandwidth_test(
-                probe::shared_probe_pool(),
-                &endpoint,
-                &slots,
-                &node,
-                &config,
-                &cancel,
-                &mut on_progress,
-            ),
-        }
+        target.run(&config, &cancel, &mut on_progress)
     })
     .await
     .map_err(|error| error.to_string())?
