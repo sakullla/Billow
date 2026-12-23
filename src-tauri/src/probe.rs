@@ -3806,6 +3806,8 @@ const UPLOAD_LANES: usize = 2;
 /// any time to send, shows how long an answer takes.
 const UPLOAD_OPENER: u64 = 1024;
 const UPLOAD_MIN_BLOCK: u64 = 64 * 1024;
+/// First block of a line so slow that a regular one might not be answered in time.
+const UPLOAD_SLOW_BLOCK: u64 = 16 * 1024;
 const UPLOAD_MAX_BLOCK: u64 = 8 * 1024 * 1024;
 /// Blocks grow towards this long, well above the round trip of most lines.
 const UPLOAD_BLOCK_TARGET_MS: u64 = 2_000;
@@ -4275,7 +4277,7 @@ impl<'a> BandwidthRun<'a> {
                 None => 0,
             },
             latency_used: Arc::new(AtomicU64::new(0)),
-            latency_lines: vec![KeptLine::new(proxy_url, connect_timeout)],
+            latency_lines: Vec::new(),
             transferred: 0,
             state: BandwidthTestProgress {
                 run_id: config.run_id,
@@ -4411,8 +4413,7 @@ impl<'a> BandwidthRun<'a> {
     }
 
     /// Time small requests one after another before the transfers.
-    fn sample_idle_latency(&self, url: &str) -> LatencyWorker {
-        let line = self.latency_lines[0].clone();
+    fn sample_idle_latency(&self, url: &str, line: KeptLine) -> LatencyWorker {
         let probe = self.latency_probe(url);
         BandwidthWorker::spawn(move |events, stop| {
             while !stop.load(Ordering::SeqCst) {
@@ -4433,69 +4434,77 @@ impl<'a> BandwidthRun<'a> {
         })
     }
 
-    /// Open the further connections for the loaded samples now, so that no
-    /// handshake falls into a transfer. Those that fail are left out.
-    fn open_latency_lines(&mut self, url: &str) {
+    /// Open the connections for all latency samples at once, so that no
+    /// handshake falls into the idle samples or a transfer.
+    fn open_latency_lines(&self, url: &str) -> Receiver<Result<KeptLine, String>> {
         let probe = self.latency_probe(url);
         let (sender, opened) = sync_channel(LATENCY_LINES);
         // Samples need the larger part of the budget.
-        let more = LATENCY_LINES - 1;
-        let after = self.latency_used.load(Ordering::SeqCst) + more as u64 * LATENCY_CONNECT_COST;
-        if after > self.latency_budget / 2 {
-            return;
-        }
-        for _ in 0..more {
+        let cost = LATENCY_LINES as u64 * LATENCY_CONNECT_COST
+            + IDLE_LATENCY_SAMPLES as u64 * LATENCY_REQUEST_COST;
+        let count = if cost > self.latency_budget / 2 { 1 } else { LATENCY_LINES };
+        for _ in 0..count {
             let line = KeptLine::new(self.proxy_url, self.connect_timeout);
             let (probe, sender) = (probe.clone(), sender.clone());
             std::thread::spawn(move || {
-                if let Some(Ok(_)) = probe.send(&line) {
-                    let _ = sender.send(line);
+                if let Some(outcome) = probe.send(&line) {
+                    let _ = sender.send(outcome.map(|_| line));
                 }
             });
         }
-        drop(sender);
-        let deadline = Instant::now() + self.connect_timeout.min(LATENCY_REQUEST_TIMEOUT);
-        while !self.cancelled() && Instant::now() < deadline {
-            match opened.recv_timeout(BANDWIDTH_POLL) {
-                Ok(line) => self.latency_lines.push(line),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
+        opened
     }
 
+    /// The connections open first, then the samples follow; both share the
+    /// time limit. Connections that fail or come too late are left out.
     fn measure_idle_latency(&mut self, url: &str) {
         let started = self.enter(BandwidthPhase::Latency, self.latency_budget);
         let limit = self.max_duration.min(IDLE_LATENCY_MAX_DURATION);
         let mut samples = Vec::new();
         let mut error = None;
-        let worker = self.sample_idle_latency(url);
-        while samples.len() < IDLE_LATENCY_SAMPLES && !self.cancelled() {
-            if started.elapsed() >= limit {
-                if samples.is_empty() {
-                    error = Some(REASON_TIMEOUT.to_string());
+        let opening = self.open_latency_lines(url);
+        // Stragglers get as long again as the first connection took.
+        let mut open_until = limit;
+        while !self.cancelled() && started.elapsed() < open_until {
+            match opening.recv_timeout(BANDWIDTH_POLL) {
+                Ok(Ok(line)) => {
+                    if self.latency_lines.is_empty() {
+                        open_until = limit.min(started.elapsed() * 2);
+                    }
+                    self.latency_lines.push(line);
                 }
-                break;
-            }
-            match worker.events.recv_timeout(BANDWIDTH_POLL) {
-                Ok(Ok(sample)) => samples.push(sample.millis()),
-                Ok(Err(failure)) => {
-                    error = Some(failure);
-                    break;
-                }
+                Ok(Err(failure)) => error = Some(failure),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        drop(worker);
+        if let Some(line) = self.latency_lines.first().cloned() {
+            error = None;
+            let worker = self.sample_idle_latency(url, line);
+            while samples.len() < IDLE_LATENCY_SAMPLES
+                && !self.cancelled()
+                && started.elapsed() < limit
+            {
+                match worker.events.recv_timeout(BANDWIDTH_POLL) {
+                    Ok(Ok(sample)) => samples.push(sample.millis()),
+                    Ok(Err(failure)) => {
+                        error = Some(failure);
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            self.latency_lines.extend(opening.try_iter().filter_map(Result::ok));
+        }
+        if samples.is_empty() && started.elapsed() >= limit {
+            error.get_or_insert_with(|| REASON_TIMEOUT.to_string());
+        }
         self.state.measured.idle_latency_ms = median_ms(&samples);
         self.state.measured.jitter_ms = jitter_ms(&samples);
         if self.state.measured.idle_latency_ms.is_none() && !self.cancelled() {
             self.state.measured.latency_error =
                 Some(error.unwrap_or_else(|| REASON_INSUFFICIENT_SAMPLES.to_string()));
-        }
-        if self.state.measured.idle_latency_ms.is_some() {
-            self.open_latency_lines(url);
         }
         self.state.phase_elapsed_ms = started.elapsed().as_millis() as u64;
     }
@@ -4704,7 +4713,8 @@ impl<'a> BandwidthRun<'a> {
 
     /// Fixed-length POSTs on two connections, so that one keeps sending while
     /// the other waits for its answer. Writing into the local proxy says nothing
-    /// about delivery, so a block counts once the server answered it.
+    /// about delivery, so a block counts once the server answered it. The second
+    /// connection joins once the first block shows that the line can fill both.
     fn upload(&mut self, url: &str, budget: u64) -> Result<BandwidthStopReason, String> {
         self.state.measured.upload = Some(BandwidthUpload::default());
         let phase_started = self.enter(BandwidthPhase::Upload, budget);
@@ -4732,6 +4742,8 @@ impl<'a> BandwidthRun<'a> {
         let mut confirmed = BandwidthUpload::default();
         let mut blocks: Vec<UploadBlock> = Vec::new();
         let mut opened = [false; UPLOAD_LANES];
+        // The open connection that has not joined yet.
+        let mut spare: Option<usize> = None;
         // Blocks sent since the first small one was answered.
         let mut full_blocks = 0usize;
         let mut first_full_size = 0u64;
@@ -4771,10 +4783,22 @@ impl<'a> BandwidthRun<'a> {
             confirmed.elapsed_ms = phase_started.elapsed().as_millis() as u64;
             let left = self.max_duration.saturating_sub(phase_started.elapsed());
 
+            let mut joining = None;
             let wanted = if !std::mem::replace(&mut opened[lane], true) {
+                let first = waits.is_none();
                 let wait = block.answered.duration_since(block.started);
                 waits = Some(waits.map_or((wait, wait), |(short, long)| (short.min(wait), long.max(wait))));
-                UPLOAD_MIN_BLOCK
+                if first {
+                    // What the answer took beyond the idle latency hints at a
+                    // slow line. The first block should need half the time left.
+                    let idle = self.state.measured.idle_latency_ms.unwrap_or(0.0) / 1000.0;
+                    let sending = (wait.as_secs_f64() - idle).max(0.001);
+                    let fitting = block.size as f64 / sending * left.as_secs_f64() / 2.0;
+                    (fitting as u64).clamp(UPLOAD_SLOW_BLOCK, UPLOAD_MIN_BLOCK)
+                } else {
+                    spare = Some(lane);
+                    0
+                }
             } else {
                 blocks.push(block);
                 let wait = waits.map_or(Duration::ZERO, |(short, _)| short);
@@ -4792,7 +4816,11 @@ impl<'a> BandwidthRun<'a> {
                 self.state.upload_current_bps = upload_rate(recent, recent_from, wait);
                 self.state.measured.upload = Some(confirmed.clone());
 
-                let rate = block.size as f64 / block.moving_seconds(wait);
+                // A block lost in the round trip says little about the rate, so
+                // a small one must not slow down the growth.
+                let unresolved = block.seconds() < 2.0 * wait.as_secs_f64();
+                let size = if unresolved { block.size.max(UPLOAD_MIN_BLOCK) } else { block.size };
+                let rate = size as f64 / block.moving_seconds(wait);
                 // The next block should be answered before the phase ends.
                 let fitting = (rate * left.as_secs_f64() * 0.8) as u64;
                 let target = (rate * UPLOAD_BLOCK_TARGET_MS as f64 / 1000.0) as u64;
@@ -4800,15 +4828,36 @@ impl<'a> BandwidthRun<'a> {
                 // Very different sizes at the start keep the answers of the two
                 // lanes more than a round trip apart, and some budget has to
                 // remain for the block that follows the small one.
-                let target = match full_blocks {
-                    0 => target.min((budget - sent) / 2),
-                    1 => target.min(first_full_size / 16),
-                    _ => target,
+                let first_target = target.min((budget - sent) / 2);
+                let sized = |target: u64, fitting: u64| {
+                    if fitting < UPLOAD_MIN_BLOCK { 0 } else { target.max(UPLOAD_MIN_BLOCK).min(fitting) }
                 };
-                if fitting < UPLOAD_MIN_BLOCK { 0 } else { target.max(UPLOAD_MIN_BLOCK).min(fitting) }
+                // Two blocks at once take twice as long each. On a slow line
+                // neither might be answered in time.
+                let fitting = if fitting >= 4 * UPLOAD_MIN_BLOCK && spare.is_some() {
+                    let size = match full_blocks {
+                        0 => first_target / 16,
+                        _ => target,
+                    };
+                    joining = spare.take().map(|lane| (lane, sized(size, fitting / 2)));
+                    fitting / 2
+                } else {
+                    fitting
+                };
+                sized(
+                    match full_blocks {
+                        0 => first_target,
+                        1 => target.min(first_full_size / 16),
+                        _ => target,
+                    },
+                    fitting,
+                )
             };
-            let size = wanted.min(budget - sent);
-            if size > 0 {
+            for (lane, wanted) in std::iter::once((lane, wanted)).chain(joining) {
+                let size = wanted.min(budget - sent);
+                if size == 0 {
+                    continue;
+                }
                 let full_speed = !blocks.is_empty();
                 if full_speed {
                     if full_blocks == 0 {
@@ -4823,7 +4872,8 @@ impl<'a> BandwidthRun<'a> {
                 let request = UploadRequest { url, size, timeout: left, flow };
                 self.send_block(lane, &lines[lane], request, &answers, &stop);
                 under_way += 1;
-            } else if under_way == 0 {
+            }
+            if under_way == 0 {
                 break Ok(if sent == budget {
                     BandwidthStopReason::MaxBytes
                 } else {
@@ -6876,6 +6926,13 @@ mod tests {
     fn spawn_speed_proxy(
         answer: impl Fn(&str, &str) -> SpeedReply + Send + Sync + 'static,
     ) -> (u16, SpeedRequests) {
+        spawn_slow_connect_proxy(0, answer)
+    }
+
+    fn spawn_slow_connect_proxy(
+        connect_ms: u64,
+        answer: impl Fn(&str, &str) -> SpeedReply + Send + Sync + 'static,
+    ) -> (u16, SpeedRequests) {
         use std::io::{BufRead, BufReader};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -6914,6 +6971,7 @@ mod tests {
                             }
                         }
                         if method == "CONNECT" {
+                            std::thread::sleep(Duration::from_millis(connect_ms));
                             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
                             continue;
                         }
@@ -6993,8 +7051,11 @@ mod tests {
         assert_eq!(posted.iter().map(|(_, _, length, _)| length).sum::<u64>(), upload.bytes_sent);
         let connections: BTreeSet<_> = posted.iter().map(|(.., connection)| connection).collect();
         assert_eq!(connections.len(), UPLOAD_LANES);
-        let idle: Vec<_> = seen.iter().take(IDLE_LATENCY_SAMPLES + 1).collect();
-        assert!(idle.iter().all(|(_, url, ..)| url.contains("/ping")));
+        // Every connection opens before the first sample.
+        let opening: BTreeSet<_> = seen.iter().take(LATENCY_LINES).map(|(.., connection)| connection).collect();
+        assert_eq!(opening.len(), LATENCY_LINES);
+        let idle: Vec<_> = seen.iter().skip(LATENCY_LINES).take(IDLE_LATENCY_SAMPLES).collect();
+        assert!(seen.iter().take(LATENCY_LINES).chain(idle.iter().copied()).all(|(_, url, ..)| url.contains("/ping")));
         assert!(idle.iter().all(|(.., connection)| *connection == idle[0].3));
         assert!(upload.avg_bps > 0 && upload.peak_bps >= upload.avg_bps);
         assert!(result.bytes_received > upload.bytes_sent, "the download gets the larger share");
@@ -7169,6 +7230,79 @@ mod tests {
             assert_eq!(lines(&seen[..first_transfer]).len(), LATENCY_LINES);
             assert_eq!(lines(&seen), lines(&seen[..first_transfer]));
         }
+    }
+
+    #[test]
+    fn no_phase_exceeds_the_duration_cap_on_a_line_with_high_latency() {
+        std::thread::scope(|scope| {
+            for (ping, connect, stalled) in [(480, 480, false), (480, 1500, false), (700, 1400, false), (480, 480, true)] {
+                scope.spawn(move || {
+                    let name = format!("ping {ping}, connect {connect}, stalled {stalled}");
+                    let (port, _) = spawn_slow_connect_proxy(connect, move |_, url| match url.contains("/ping") {
+                        true => reply(200, 0, ping),
+                        false if stalled => reply(200, requested_bytes(url), 20_000),
+                        false => reply(200, requested_bytes(url), ping).paced(1_000_000),
+                    });
+                    let config = three_phase_config(100 * 1024 * 1024);
+                    let mut phases: Vec<(BandwidthPhase, Instant)> = Vec::new();
+                    let result = run_bandwidth_test_inner(
+                        &format!("http://127.0.0.1:{port}"),
+                        &config,
+                        &AtomicBool::new(false),
+                        &mut |update| {
+                            if update.done || phases.last().is_none_or(|(phase, _)| *phase != update.phase) {
+                                phases.push((update.phase, Instant::now()));
+                            }
+                        },
+                    );
+                    assert_eq!(phases.len(), 4, "{name}");
+                    for pair in phases.windows(2) {
+                        let took = pair[1].1 - pair[0].1;
+                        assert!(took < config.max_duration + Duration::from_millis(200), "{name}: {:?} took {took:?}", pair[0].0);
+                    }
+                    let result = result.unwrap();
+                    let measured = result.measured;
+                    // Opening the other connections must not show in the samples.
+                    let idle = measured.idle_latency_ms.unwrap();
+                    assert!((ping as f64..ping as f64 + 40.0).contains(&idle), "{name}: {measured:?}");
+                    assert!(measured.jitter_ms.unwrap() < 30.0, "{name}: {measured:?}");
+                    if stalled {
+                        assert_eq!(measured.download_error.as_deref(), Some(REASON_TIMEOUT), "{name}");
+                        assert_eq!(measured.upload_error.as_deref(), Some(REASON_TIMEOUT), "{name}");
+                    } else {
+                        assert_eq!(measured.download_stop_reason, Some(BandwidthStopReason::MaxDuration), "{name}");
+                        assert!(measured.download_latency_ms.is_some(), "{name}: {measured:?}");
+                        assert!(measured.upload.is_some(), "{name}: {measured:?}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_very_slow_upload_is_neither_lost_nor_understated() {
+        std::thread::scope(|scope| {
+            for seconds in [5, 10] {
+                for rate in [10_000u64, 20_000, 25_000, 40_000] {
+                    scope.spawn(move || {
+                        let (port, _) = spawn_speed_proxy(move |method, url| match method {
+                            "POST" => reply(200, 0, 100).paced(rate),
+                            _ if url.contains("/ping") => reply(200, 0, 100),
+                            _ => reply(200, requested_bytes(url), 100),
+                        });
+                        let config = BandwidthTestConfig {
+                            max_duration: Duration::from_secs(seconds),
+                            ..three_phase_config(DEFAULT_BANDWIDTH_MAX_BYTES)
+                        };
+                        let measured = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap().measured;
+                        let upload = measured.upload.clone().unwrap_or_else(|| panic!("{rate} B/s, {seconds} s: {measured:?}"));
+                        println!("{rate} B/s, {seconds} s: {upload:?}");
+                        let ratio = upload.avg_bps as f64 / rate as f64;
+                        assert!((0.9..1.1).contains(&ratio), "{rate} B/s, {seconds} s: {upload:?}");
+                    });
+                }
+            }
+        });
     }
 
     #[test]
