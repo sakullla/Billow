@@ -3531,8 +3531,11 @@ pub struct BandwidthMeasurements {
     /// Mean difference between neighbouring idle samples.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jitter_ms: Option<f64>,
+    /// Median of the round trips that lie entirely within the time data was
+    /// flowing; `None` with fewer than three of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub download_latency_ms: Option<f64>,
+    /// As above. Waiting for the answer to a block is not data flow.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_latency_ms: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3780,10 +3783,13 @@ fn run_bandwidth_test_inner(
 pub const REASON_INSUFFICIENT_SAMPLES: &str = "insufficient_samples";
 
 const IDLE_LATENCY_SAMPLES: usize = 10;
-const LOADED_LATENCY_SAMPLES: usize = 20;
+/// Per transfer. Together with the idle samples this fits the latency budget.
+const LOADED_LATENCY_SAMPLES: usize = 32;
 const MIN_LATENCY_SAMPLES: usize = 3;
 const IDLE_LATENCY_MAX_DURATION: Duration = Duration::from_secs(5);
 const LATENCY_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const LATENCY_MIN_GAP: Duration = Duration::from_millis(25);
+const LATENCY_MAX_GAP: Duration = Duration::from_secs(1);
 /// Estimated traffic of one latency request, and of opening its connection.
 const LATENCY_REQUEST_COST: u64 = 1024;
 const LATENCY_CONNECT_COST: u64 = 6 * 1024;
@@ -3983,10 +3989,124 @@ impl<T> Drop for BandwidthWorker<T> {
     }
 }
 
+/// When the data of one transfer was moving: one span for a download, one per
+/// block for an upload.
+#[derive(Default)]
+struct DataFlow(Mutex<Vec<FlowSpan>>);
+
+struct FlowSpan {
+    start: Instant,
+    /// Last known data activity.
+    end: Instant,
+    /// Set once the download ended or the block was answered.
+    closed: Option<Instant>,
+}
+
+impl DataFlow {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<FlowSpan>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Data moved just now. Opens a span unless one is open.
+    fn touch(&self) {
+        let mut spans = self.lock();
+        let now = Instant::now();
+        match spans.last_mut() {
+            Some(span) if span.closed.is_none() => span.end = now,
+            _ => spans.push(FlowSpan { start: now, end: now, closed: None }),
+        }
+    }
+
+    fn close(&self) {
+        if let Some(span) = self.lock().last_mut() {
+            span.closed = Some(Instant::now());
+        }
+    }
+
+    /// Work out how long the data of each answered upload block was moving.
+    /// Buffers on the way swallow a block long before it is delivered, and the
+    /// time to its answer includes a wait without data. That wait is the same
+    /// for small and large blocks, so the extra time of the larger ones gives
+    /// the time per byte. Without larger blocks the spans stay as they are.
+    fn settle_upload(&self, sizes: &[u64], round_trip_ms: f64) {
+        let mut spans = self.lock();
+        let blocks: Vec<(f64, f64)> = sizes
+            .iter()
+            .zip(spans.iter())
+            .filter_map(|(size, span)| {
+                Some((*size as f64, span.closed?.duration_since(span.start).as_secs_f64()))
+            })
+            .collect();
+        let Some(quickest) = blocks.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+            return;
+        };
+        let mut per_byte: Vec<f64> = blocks
+            .iter()
+            .filter(|(size, _)| *size >= quickest.0 * 1.25)
+            .map(|(size, seconds)| (seconds - quickest.1) / (size - quickest.0))
+            .collect();
+        if per_byte.is_empty() {
+            return;
+        }
+        per_byte.sort_by(f64::total_cmp);
+        let per_byte = per_byte[(per_byte.len() - 1) / 2];
+        for ((size, seconds), span) in blocks.iter().zip(spans.iter_mut()) {
+            let moving = (size * per_byte).min(seconds - round_trip_ms / 1000.0).max(0.0);
+            span.end = span.end.max(span.start + Duration::from_secs_f64(moving));
+        }
+    }
+
+    /// Start of the first and of the current span, while one is open.
+    fn current(&self) -> Option<(Instant, Instant)> {
+        let spans = self.lock();
+        let last = spans.last().filter(|span| span.closed.is_none())?;
+        Some((spans.first()?.start, last.start))
+    }
+
+    /// Wait until a sample is worth taking: data moves, and it either started
+    /// moving after the `previous` sample was sent or the gap has passed.
+    /// `false` when stopped.
+    fn wait_for_sample(&self, previous: Instant, stop: &AtomicBool) -> bool {
+        let waiting = Instant::now();
+        while !stop.load(Ordering::SeqCst) {
+            if let Some((first, latest)) = self.current() {
+                let gap = (first.elapsed() / 8).clamp(LATENCY_MIN_GAP, LATENCY_MAX_GAP);
+                if latest > previous || waiting.elapsed() >= gap {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        false
+    }
+
+    /// Whether the whole round trip fell into one span.
+    fn covers(&self, sample: &LatencySample) -> bool {
+        self.lock()
+            .iter()
+            .any(|span| span.start <= sample.started && sample.finished <= span.end)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LatencySample {
+    started: Instant,
+    finished: Instant,
+}
+
+impl LatencySample {
+    fn millis(&self) -> f64 {
+        self.finished.duration_since(self.started).as_secs_f64() * 1000.0
+    }
+}
+
+type LatencyWorker = BandwidthWorker<Result<LatencySample, String>>;
+
 /// Upload filler of a known length that ends early once the run moved on.
 struct PaddingReader {
     remaining: u64,
     stop: Arc<AtomicBool>,
+    flow: Arc<DataFlow>,
 }
 
 impl Read for PaddingReader {
@@ -3994,6 +4114,8 @@ impl Read for PaddingReader {
         if self.stop.load(Ordering::SeqCst) {
             return Err(std::io::Error::other(REASON_CANCELLED));
         }
+        // The first call comes once the connection is open.
+        self.flow.touch();
         let len = buf.len().min(self.remaining.min(usize::MAX as u64) as usize);
         buf[..len].fill(b'0');
         self.remaining -= len as u64;
@@ -4207,43 +4329,46 @@ impl<'a> BandwidthRun<'a> {
     }
 
     /// Time small requests on one kept connection, apart from the transfers.
-    /// The first one may have to open it and is dropped. Stops at the latency
-    /// budget.
-    fn sample_latency(
-        &self,
-        url: &str,
-        count: usize,
-        later_gap: Duration,
-    ) -> BandwidthWorker<Result<f64, String>> {
+    /// The first one may have to open it and is dropped. With a `flow`, the
+    /// others are only sent while its data moves: close together at first, as
+    /// a fast line is done in about a second, then ever further apart, and
+    /// again whenever an upload block starts. Stops at the latency budget.
+    fn sample_latency(&self, url: &str, count: usize, flow: Option<Arc<DataFlow>>) -> LatencyWorker {
         let agent = self.latency_agent.clone();
         let url = url.to_string();
         let used = Arc::clone(&self.latency_used);
         let budget = self.latency_budget;
         BandwidthWorker::spawn(move |events, stop| {
+            let mut previous = Instant::now();
             for index in 0..=count {
+                match &flow {
+                    _ if index == 0 => {}
+                    Some(flow) if !flow.wait_for_sample(previous, &stop) => return,
+                    Some(_) => {}
+                    None => std::thread::sleep(LATENCY_MIN_GAP),
+                }
                 let cost = if index == 0 { LATENCY_CONNECT_COST } else { LATENCY_REQUEST_COST };
                 if stop.load(Ordering::SeqCst) || used.load(Ordering::SeqCst) + cost > budget {
                     return;
                 }
                 used.fetch_add(cost, Ordering::SeqCst);
                 let started = Instant::now();
+                previous = started;
                 let outcome = bandwidth_request(&agent, "GET", &url)
                     .timeout(LATENCY_REQUEST_TIMEOUT)
                     .call()
                     .map_err(bandwidth_error)
                     .and_then(require_success)
                     .map(|response| {
-                        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                        let finished = Instant::now();
                         // Reading to the end keeps the connection for the next sample.
                         let _ = response.into_reader().take(4096).read_to_end(&mut Vec::new());
-                        elapsed
+                        LatencySample { started, finished }
                     });
                 let failed = outcome.is_err();
                 if (index > 0 || failed) && events.send(outcome).is_err() || failed {
                     return;
                 }
-                // Close together at first, as a fast line finishes in under a second.
-                std::thread::sleep(if index < 5 { Duration::from_millis(20) } else { later_gap });
             }
         })
     }
@@ -4253,7 +4378,7 @@ impl<'a> BandwidthRun<'a> {
         let limit = self.max_duration.min(IDLE_LATENCY_MAX_DURATION);
         let mut samples = Vec::new();
         let mut error = None;
-        let worker = self.sample_latency(url, IDLE_LATENCY_SAMPLES, Duration::from_millis(20));
+        let worker = self.sample_latency(url, IDLE_LATENCY_SAMPLES, None);
         while samples.len() < IDLE_LATENCY_SAMPLES && !self.cancelled() {
             if started.elapsed() >= limit {
                 if samples.is_empty() {
@@ -4262,7 +4387,7 @@ impl<'a> BandwidthRun<'a> {
                 break;
             }
             match worker.events.recv_timeout(BANDWIDTH_POLL) {
-                Ok(Ok(sample)) => samples.push(sample),
+                Ok(Ok(sample)) => samples.push(sample.millis()),
                 Ok(Err(failure)) => {
                     error = Some(failure);
                     break;
@@ -4281,15 +4406,21 @@ impl<'a> BandwidthRun<'a> {
         }
     }
 
-    /// Latency while a transfer runs. Skipped when the idle samples failed.
-    fn sample_loaded_latency(&self) -> Option<BandwidthWorker<Result<f64, String>>> {
+    /// Latency while the data of `flow` moves. Skipped when the idle samples failed.
+    fn sample_loaded_latency(&self, flow: &Arc<DataFlow>) -> Option<LatencyWorker> {
         self.state.measured.idle_latency_ms?;
-        let gap = Duration::from_millis(200).max(self.max_duration / LOADED_LATENCY_SAMPLES as u32);
-        Some(self.sample_latency(self.config.latency_url.as_deref()?, LOADED_LATENCY_SAMPLES, gap))
+        let url = self.config.latency_url.as_deref()?;
+        Some(self.sample_latency(url, LOADED_LATENCY_SAMPLES, Some(Arc::clone(flow))))
     }
 
-    fn loaded_latency(worker: Option<BandwidthWorker<Result<f64, String>>>) -> Option<f64> {
-        let samples: Vec<f64> = worker?.events.try_iter().filter_map(Result::ok).collect();
+    fn loaded_latency(worker: Option<LatencyWorker>, flow: &DataFlow) -> Option<f64> {
+        let samples: Vec<f64> = worker?
+            .events
+            .try_iter()
+            .filter_map(Result::ok)
+            .filter(|sample| flow.covers(sample))
+            .map(|sample| sample.millis())
+            .collect();
         median_ms(&samples)
     }
 
@@ -4308,7 +4439,9 @@ impl<'a> BandwidthRun<'a> {
         self.state.url = url.clone();
         let phase_started = self.enter(BandwidthPhase::Download, budget);
         let agent = bandwidth_agent(self.proxy_url, self.connect_timeout)?;
-        let loaded = self.sample_loaded_latency();
+        let flow = Arc::new(DataFlow::default());
+        let loaded = self.sample_loaded_latency(&flow);
+        let worker_flow = Arc::clone(&flow);
         let worker = BandwidthWorker::spawn(move |events, stop| {
             let mut reader = match open_download(&agent, &url, referer.as_deref(), &stop) {
                 Ok(response) => response.into_reader().take(budget),
@@ -4323,13 +4456,17 @@ impl<'a> BandwidthRun<'a> {
             while !stop.load(Ordering::SeqCst) && events.send(event).is_ok() {
                 event = match reader.read(&mut buffer) {
                     Ok(0) => DownloadEvent::Ended,
-                    Ok(read) => DownloadEvent::Bytes(read),
+                    Ok(read) => {
+                        worker_flow.touch();
+                        DownloadEvent::Bytes(read)
+                    }
                     Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                         DownloadEvent::Failed(REASON_TIMEOUT.to_string())
                     }
                     Err(error) => DownloadEvent::Failed(error.to_string()),
                 };
                 if matches!(event, DownloadEvent::Ended | DownloadEvent::Failed(_)) {
+                    worker_flow.close();
                     let _ = events.send(event);
                     return;
                 }
@@ -4392,7 +4529,7 @@ impl<'a> BandwidthRun<'a> {
         self.state.avg_bps = calc_bps(self.state.bytes_received, self.state.elapsed_ms);
         self.state.peak_bps = self.state.peak_bps.max(self.state.avg_bps);
         if outcome.is_ok() {
-            self.state.measured.download_latency_ms = Self::loaded_latency(loaded);
+            self.state.measured.download_latency_ms = Self::loaded_latency(loaded, &flow);
         }
         outcome
     }
@@ -4403,9 +4540,11 @@ impl<'a> BandwidthRun<'a> {
         self.state.measured.upload = Some(BandwidthUpload::default());
         let phase_started = self.enter(BandwidthPhase::Upload, budget);
         let agent = keep_alive_agent(self.proxy_url, self.connect_timeout);
-        let loaded = self.sample_loaded_latency();
+        let flow = Arc::new(DataFlow::default());
+        let loaded = self.sample_loaded_latency(&flow);
         let round_trip = self.state.measured.idle_latency_ms.unwrap_or(0.0);
         let mut confirmed = BandwidthUpload::default();
+        let mut confirmed_sizes = Vec::new();
         let mut sent = 0u64;
         let mut block = UPLOAD_FIRST_BLOCK;
         // The first block also opens the connection, so it only counts towards
@@ -4424,12 +4563,15 @@ impl<'a> BandwidthRun<'a> {
                 .timeout(remaining.max(BANDWIDTH_POLL));
             sent += size;
             self.transferred += size;
+            let flow = Arc::clone(&flow);
             let worker = BandwidthWorker::spawn(move |events, stop| {
                 let started = Instant::now();
                 let outcome = request
-                    .send(PaddingReader { remaining: size, stop })
+                    .send(PaddingReader { remaining: size, stop, flow: Arc::clone(&flow) })
                     .map_err(bandwidth_error)
-                    .and_then(require_success)
+                    .and_then(require_success);
+                flow.close();
+                let outcome = outcome
                     .map(|response| {
                         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                         let _ = response.into_reader().take(4096).read_to_end(&mut Vec::new());
@@ -4476,6 +4618,7 @@ impl<'a> BandwidthRun<'a> {
             let rate = (size as f64 * 1000.0 / transfer_ms) as u64;
             let first = confirmed.bytes_sent == 0;
             confirmed.bytes_sent += size;
+            confirmed_sizes.push(size);
             confirmed.elapsed_ms = phase_started.elapsed().as_millis() as u64;
             if first {
                 confirmed.avg_bps = rate;
@@ -4509,7 +4652,8 @@ impl<'a> BandwidthRun<'a> {
         self.state.phase_elapsed_ms = phase_started.elapsed().as_millis() as u64;
         self.state.measured.upload = Some(confirmed).filter(|upload| upload.bytes_sent > 0);
         if outcome.is_ok() {
-            self.state.measured.upload_latency_ms = Self::loaded_latency(loaded);
+            flow.settle_upload(&confirmed_sizes, round_trip);
+            self.state.measured.upload_latency_ms = Self::loaded_latency(loaded, &flow);
         }
         outcome
     }
@@ -6461,10 +6605,48 @@ mod tests {
         status: u16,
         body: usize,
         delay: Duration,
+        /// Replaces `delay` while another request moves body data.
+        busy_delay: Option<Duration>,
+        /// Bytes per second for the body in either direction; `None`: at once.
+        rate: Option<u64>,
     }
 
     fn reply(status: u16, body: usize, delay_ms: u64) -> SpeedReply {
-        SpeedReply { status, body, delay: Duration::from_millis(delay_ms) }
+        SpeedReply { status, body, delay: Duration::from_millis(delay_ms), busy_delay: None, rate: None }
+    }
+
+    impl SpeedReply {
+        fn when_busy(self, delay_ms: u64) -> Self {
+            Self { busy_delay: Some(Duration::from_millis(delay_ms)), ..self }
+        }
+
+        fn paced(self, rate: u64) -> Self {
+            Self { rate: Some(rate), ..self }
+        }
+    }
+
+    /// Copy a body at `rate`, counting as busy meanwhile.
+    fn copy_paced(
+        from: &mut impl Read,
+        to: &mut impl Write,
+        rate: Option<u64>,
+        busy: &AtomicUsize,
+    ) -> std::io::Result<u64> {
+        let Some(rate) = rate else { return std::io::copy(from, to) };
+        busy.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        let mut copied = 0u64;
+        let outcome = loop {
+            match std::io::copy(&mut from.take(32 * 1024), to) {
+                Ok(0) => break Ok(copied),
+                Ok(read) => copied += read,
+                Err(error) => break Err(error),
+            }
+            let due = Duration::from_secs_f64(copied as f64 / rate as f64);
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+        };
+        busy.fetch_sub(1, Ordering::SeqCst);
+        outcome
     }
 
     /// `(method, url, request body length, connection number)`
@@ -6480,10 +6662,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let seen: SpeedRequests = Arc::default();
         let (answer, seen_bg) = (Arc::new(answer), Arc::clone(&seen));
+        let busy = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for (connection, stream) in listener.incoming().enumerate() {
                 let Ok(mut stream) = stream else { break };
-                let (answer, seen) = (Arc::clone(&answer), Arc::clone(&seen_bg));
+                let (answer, seen, busy) = (Arc::clone(&answer), Arc::clone(&seen_bg), Arc::clone(&busy));
                 std::thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     loop {
@@ -6515,17 +6698,18 @@ mod tests {
                             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
                             continue;
                         }
-                        let read = std::io::copy(&mut (&mut reader).take(length), &mut std::io::sink());
+                        let SpeedReply { mut status, mut body, delay, busy_delay, rate } = answer(&method, &url);
+                        let read = copy_paced(&mut (&mut reader).take(length), &mut std::io::sink(), rate, &busy);
                         seen.lock().unwrap().push((method.clone(), url.clone(), read.unwrap_or(0), connection));
-                        let SpeedReply { mut status, mut body, delay } = answer(&method, &url);
                         if url.contains("/__down?bytes=") && !url.ends_with("=0") && !referer {
                             // As Cloudflare does for most large sizes.
                             (status, body) = (403, 0);
                         }
-                        std::thread::sleep(delay);
+                        let busy_delay = busy_delay.filter(|_| busy.load(Ordering::SeqCst) > 0);
+                        std::thread::sleep(busy_delay.unwrap_or(delay));
                         let head = format!("HTTP/1.1 {status} Status\r\nContent-Length: {body}\r\n\r\n");
                         if stream.write_all(head.as_bytes()).is_err()
-                            || stream.write_all(&vec![b'B'; body]).is_err()
+                            || copy_paced(&mut std::io::repeat(b'B').take(body as u64), &mut stream, rate, &busy).is_err()
                         {
                             return;
                         }
@@ -6567,11 +6751,11 @@ mod tests {
     #[test]
     fn speed_test_measures_latency_download_and_upload_within_one_traffic_cap() {
         let (port, seen) = spawn_speed_proxy(|method, url| match method {
-            "POST" => reply(200, 2, 700),
+            "POST" => reply(200, 2, 0).paced(1024 * 1024),
             _ if url.contains("/ping") => reply(200, 0, 10),
-            _ => reply(200, requested_bytes(url), 900),
+            _ => reply(200, requested_bytes(url), 0).paced(2 * 1024 * 1024),
         });
-        let config = three_phase_config(2 * 1024 * 1024);
+        let config = three_phase_config(4 * 1024 * 1024);
         let (result, updates) = run_speed_test(port, &config, &AtomicBool::new(false));
         let result = result.unwrap();
         let measured = &result.measured;
@@ -6679,6 +6863,69 @@ mod tests {
         let (result, _) = run_speed_test(port, &three_phase_config(256 * 1024), &AtomicBool::new(false));
         let measured = result.unwrap().measured;
         assert!(measured.idle_latency_ms.is_some());
+        assert_eq!((measured.download_latency_ms, measured.upload_latency_ms), (None, None));
+    }
+
+    /// Pings take 20 ms on an idle line and 120 ms while data moves.
+    fn assert_loaded_latency(name: &str, idle: Option<f64>, loaded: Option<f64>) {
+        assert!((20.0..70.0).contains(&idle.unwrap()), "{name}: idle {idle:?}");
+        assert!(loaded.is_some_and(|loaded| loaded >= 115.0), "{name}: loaded {loaded:?}, idle {idle:?}");
+    }
+
+    #[test]
+    fn download_latency_leaves_out_samples_from_before_the_data_flows() {
+        // The default limits on a 100 Mbps line: data flows for about 1.4 seconds.
+        for first_response in [0, 150, 300, 500] {
+            let (port, _) = spawn_speed_proxy(move |_, url| match url.contains("/ping") {
+                true => reply(200, 0, 20).when_busy(120),
+                false => reply(200, requested_bytes(url), first_response).paced(12_500_000),
+            });
+            let config = BandwidthTestConfig {
+                upload_url: None,
+                max_duration: Duration::from_secs(10),
+                ..three_phase_config(17_500_000)
+            };
+            let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
+            let measured = result.measured;
+            assert_loaded_latency(&format!("{first_response} ms"), measured.idle_latency_ms, measured.download_latency_ms);
+            assert!(measured.total_bytes <= config.max_bytes);
+        }
+    }
+
+    #[test]
+    fn upload_latency_leaves_out_samples_from_before_and_between_the_data() {
+        for (first_response, later) in [(0, 0), (150, 0), (300, 0), (500, 0), (150, 150), (300, 300), (500, 500)] {
+            let posts = AtomicUsize::new(0);
+            let (port, _) = spawn_speed_proxy(move |method, url| match method {
+                "POST" => {
+                    let first = posts.fetch_add(1, Ordering::SeqCst) == 0;
+                    reply(200, 0, if first { first_response } else { later }).paced(4_000_000)
+                }
+                _ if url.contains("/ping") => reply(200, 0, 20).when_busy(120),
+                _ => reply(200, requested_bytes(url), 0),
+            });
+            let config = BandwidthTestConfig {
+                max_duration: Duration::from_secs(10),
+                ..three_phase_config(24_000_000)
+            };
+            let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
+            let measured = result.measured;
+            assert_loaded_latency(&format!("{first_response}, then {later} ms"), measured.idle_latency_ms, measured.upload_latency_ms);
+            assert!(measured.total_bytes <= config.max_bytes);
+        }
+    }
+
+    #[test]
+    fn waiting_for_responses_yields_no_loaded_latency() {
+        // Every body moves at once, only the answers are slow.
+        let (port, _) = spawn_speed_proxy(|method, url| match method {
+            "POST" => reply(200, 0, 600),
+            _ if url.contains("/ping") => reply(200, 0, 10),
+            _ => reply(200, requested_bytes(url), 600),
+        });
+        let (result, _) = run_speed_test(port, &three_phase_config(1024 * 1024), &AtomicBool::new(false));
+        let measured = result.unwrap().measured;
+        assert!(measured.idle_latency_ms.is_some() && measured.upload.is_some());
         assert_eq!((measured.download_latency_ms, measured.upload_latency_ms), (None, None));
     }
 
