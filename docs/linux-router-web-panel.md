@@ -61,7 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install
 
 ```bash
 sudo BILLOW_WEB_SECRET="your-strong-password" \
-  sh deploy/install-linux.sh --tarball ./billow-server_0.1.89_linux_x86_64.tar.gz
+  sh deploy/install-linux.sh --tarball ./billow-server_0.1.90_linux_x86_64.tar.gz
 ```
 
 常用服务管理命令（systemd）：
