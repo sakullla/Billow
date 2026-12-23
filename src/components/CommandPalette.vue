@@ -62,13 +62,13 @@ const props = withDefaults(
     pages: () =>
       PAGES.map((page) => ({ id: page.id, get label() { return page.label }, icon: page.icon })),
     settings: () => [
-      { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与 Wi-Fi 自动化') }, icon: 'sliders' },
-      { id: 'appearance', get label() { return tr('外观') }, get description() { return tr('主题与配色方案') }, icon: 'sun' },
+      { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与功能开关') }, icon: 'sliders' },
+      { id: 'appearance', get label() { return tr('外观') }, get description() { return tr('主题、配色与界面密度') }, icon: 'sun' },
       { id: 'stats', get label() { return tr('首页与统计') }, get description() { return tr('出口 IP、流量历史与洞察') }, icon: 'bar-chart' },
       { id: 'proxy', get label() { return tr('系统代理设置') }, get description() { return tr('代理主机、PAC 模式与绕过列表') }, icon: 'monitor' },
       { id: 'tun', get label() { return tr('TUN 设置') }, get description() { return tr('栈、DNS 劫持与 MTU') }, icon: 'shield' },
-      { id: 'network', get label() { return tr('端口与局域网') }, get description() { return tr('代理端口、局域网共享与 IPv6') }, icon: 'network' },
-      { id: 'nodes', get label() { return tr('节点与测速') }, get description() { return tr('节点切换、延迟测试与订阅') }, icon: 'zap' },
+      { id: 'network', get label() { return tr('网络设置') }, get description() { return tr('代理端口、局域网、Wi-Fi 场景与 IPv6') }, icon: 'network' },
+      { id: 'nodes', get label() { return tr('节点与订阅') }, get description() { return tr('节点切换、延迟测试与订阅') }, icon: 'zap' },
       { id: 'dns', get label() { return tr('DNS 与嗅探') }, get description() { return tr('Fake-IP、解析策略与 Hosts') }, icon: 'globe' },
       { id: 'tailscale', label: 'Tailscale', get description() { return tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') }, icon: 'link' },
       { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('内核版本、日志与运行维护') }, icon: 'cpu' },

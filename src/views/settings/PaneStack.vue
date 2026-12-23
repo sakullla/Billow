@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, type Component } from 'vue'
+import ScrollTabs from '../../components/ScrollTabs.vue'
 import { tr } from '../../lib/i18n'
 import { paneOf, type CategoryId } from '../../lib/settings/catalog'
 import { useStore } from '../../lib/store'
@@ -19,8 +20,8 @@ import TunPane from './TunPane.vue'
 /**
  * Renders the panes belonging to one settings category:
  * - Single pane: rendered directly.
- * - `layout === 'tabs'` (Proxy & Takeover, Network & DNS, Kernel & Backup): crisp segmented switcher with live status pills, zero accordions.
- * - `layout === 'stack'` (Appearance & Home): flat vertical sections with clear pane headings, everything immediately visible.
+ * - `layout === 'tabs'`: one scrollable row of sub-tabs with live status pills.
+ * - `layout === 'stack'`: flat vertical sections with pane headings.
  */
 const props = defineProps<{
   panes: readonly CategoryId[]
@@ -88,8 +89,10 @@ const PANES: Record<CategoryId, Component> = {
     <component :is="PANES[panes[0]!]" :compact="compact" />
   </div>
   <div v-else-if="layout === 'tabs'" class="settings-subtabs-wrap">
-    <div
+    <ScrollTabs
       class="settings-subtabs"
+      :active="currentSubPane"
+      :arrows="!compact"
       role="tablist"
       :aria-label="tr('子分类')"
       data-testid="settings-subtabs"
@@ -116,7 +119,7 @@ const PANES: Record<CategoryId, Component> = {
           :data-testid="`pane-status-${id}`"
         >{{ subTabStatus(id)!.label }}</span>
       </button>
-    </div>
+    </ScrollTabs>
     <div :key="currentSubPane" class="settings-pane" :data-pane="currentSubPane">
       <component :is="PANES[currentSubPane]" :compact="compact" />
     </div>

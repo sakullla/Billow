@@ -807,12 +807,12 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="settings-tabs"]').exists()).toBe(false)
-    // Four default grouped categories (Tailscale is opt-in and off by default) + dedicated Tools & Diagnostics entry.
-    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(5)
+    // Seven categories (Tailscale is opt-in and off by default) + diagnostics and traffic stats.
+    expect(wrapper.findAll('.settings-root .srow-cat')).toHaveLength(9)
     expect(wrapper.find('[data-testid="open-network"]').text()).toContain('端口 7890')
     await wrapper.find('[data-testid="open-network"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与节点')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与 DNS')
     await wrapper.find('[data-testid="subtab-dns"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="dns-settings"]').exists()).toBe(true)
@@ -880,33 +880,36 @@ describe('App', () => {
     expect(order[order.length - 1]).toBe('settings')
   })
 
-  it('marks the mobile settings tab current while a tools page is open and keeps settings root clean behind a Tools entry', async () => {
+  it('marks the mobile settings tab current while a tools page is open and opens tool pages from the settings root in one tap', async () => {
     const { wrapper } = await mountApp({}, 390)
     const settingsTab = () => wrapper.find('.tabbar [data-page="settings"]')
     expect(settingsTab().attributes('aria-current')).toBeUndefined()
     await settingsTab().trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
-    // Settings root has a single clean Tools entry instead of 7 tiles.
     expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(false)
+    const shortcuts = wrapper.findAll('.settings-root [data-tool]').map((tile) => tile.attributes('data-tool'))
+    expect(shortcuts).toEqual(['connections', 'logs', 'rules', 'resources', 'traffic-stats'])
     await wrapper.get('[data-testid="open-tools"]').trigger('click')
     await flushPromises()
 
     const tools = wrapper.findAll('[data-testid="tool-grid"] [data-tool]').map((tile) => tile.attributes('data-tool'))
-    expect(tools).toEqual(['connections', 'logs', 'rules', 'resources', 'dns-query', 'traffic-stats', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test'])
+    expect(tools).toEqual(['dns-query', 'exit-ip', 'service-check', 'leak-test', 'bandwidth-test'])
+    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    await settle(50)
     await wrapper.find('[data-tool="rules"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('rules')
     expect(settingsTab().attributes('aria-current')).toBe('page')
     expect(wrapper.find('.main .page').exists()).toBe(true)
 
-    // A visible back control returns to the Tools sub-page inside Settings.
+    // A visible back control returns to the settings root it was opened from.
     const back = wrapper.find('[data-testid="page-back"]')
-    expect(back.text()).toBe('工具')
+    expect(back.text()).toBe('设置')
     await back.trigger('click')
     await flushPromises()
     expect(wrapper.find('.main').attributes('data-page')).toBe('settings')
-    expect(wrapper.find('[data-testid="tool-grid"]').exists()).toBe(true)
+    expect(wrapper.find('.settings-root').exists()).toBe(true)
     expect(wrapper.find('[data-testid="page-back"]').exists()).toBe(false)
   })
 
@@ -2194,9 +2197,7 @@ describe('App', () => {
     await settle(1500)
     await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
     await flushPromises()
-    await wrapper.get('[data-testid="open-tools"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('[data-tool="connections"]').trigger('click')
+    await wrapper.get('[data-tool="connections"]').trigger('click')
     await settle(1100)
 
     const card = wrapper.find('.conn')

@@ -2217,7 +2217,7 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     // 3. One-click Tailscale workspace button routes to Settings -> Tailscale
     const openSettingsSpy = vi.spyOn(store, 'openSettings')
     await click(`[data-testid="open-tailscale-workspace-${savedNode!.id}"]`)
-    expect(openSettingsSpy).toHaveBeenCalledWith('network', 'tailscale')
+    expect(openSettingsSpy).toHaveBeenCalledWith('tailscale', 'tailscale')
 
     // 4. Demo Rust Tailscale state machine: status -> online peers -> ping -> logout -> login -> online
     await Promise.all([store.setEngine('rust'), waitDemo(800)])

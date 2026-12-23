@@ -31,7 +31,7 @@ import {
   toggleHomePinnedGroup as toggleHomePinnedGroupInList,
   type FavoriteNodesMap,
 } from './proxyFilters'
-import { entryById, SETTINGS_CATEGORIES } from './settings/catalog'
+import { entryById, SETTINGS_CATEGORIES, SETTINGS_TAB_ALIASES } from './settings/catalog'
 import { haptic } from './ui/haptics'
 import {
   defaultSyncStatus,
@@ -112,9 +112,9 @@ export { formatVisualRuleLine, visualRuleSupportsNoResolve }
 
 export type PageId = 'home' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'resources' | 'logs' | 'settings' | 'apps'
 /**
- * Settings categories. `home` is the phone's category list; `tools` is the
- * phone's grouped tools sub-page; desktop shows the general page for both.
- * `behavior` is the legacy name of `nodes` (节点与测速) and stays accepted.
+ * Settings panes. `home` is the phone's category list; `tools` is the phone's
+ * Diagnostics sub-page; desktop shows the general page for both. `behavior` is
+ * the legacy name of `nodes` (节点与订阅) and stays accepted.
  */
 export type SettingsTab =
   | 'home'
@@ -133,8 +133,7 @@ export type SettingsTab =
   | 'backup'
   | 'about'
 
-/** Legacy tab values and the tab that now owns them. */
-export const SETTINGS_TAB_ALIASES: Readonly<Partial<Record<SettingsTab, SettingsTab>>> = { behavior: 'nodes' }
+export { SETTINGS_TAB_ALIASES }
 
 /** Tabs the settings catalog can show: category ids plus the panes they contain. */
 function catalogKnowsTab(tab: SettingsTab): boolean {

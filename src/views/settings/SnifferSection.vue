@@ -2,7 +2,6 @@
 import { computed, ref } from 'vue'
 import Icon from '../../components/Icon.vue'
 import Segmented from '../../components/Segmented.vue'
-import SelectField from '../../components/SelectField.vue'
 import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
@@ -12,30 +11,13 @@ import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import { emptySniffPorts, isPortEntry, splitList } from '../../lib/types'
 
-/**
- * Domain sniffing and process matching: how the kernel learns which domain
- * and app a connection belongs to. Shown on the DNS & sniffing page.
- */
-defineProps<{ compact?: boolean }>()
+/** Domain sniffing: how the kernel learns which domain a connection belongs to. Shown on the DNS & sniffing page. */
 const store = useStore()
 const { current, save } = useSettingsSave()
 const settings = computed(() => store.snapshot.value.settings)
 const config = computed(() => store.snapshot.value.config_values)
 const busy = computed(() => Boolean(store.busy.settings))
 const overridden = tr('已覆盖')
-// The iOS and macOS Packet Tunnel sandboxes cannot see which app owns a flow.
-const processMatching = computed(
-  () => !store.isAndroid.value && !store.isIos.value && !store.snapshot.value.packet_tunnel,
-)
-
-// ── Process matching (desktop).
-const PROCESS_MODES = computed(() => [
-  { value: '', label: tr('跟随配置') },
-  { value: 'always', label: tr('始终') },
-  { value: 'strict', label: tr('自动') },
-  { value: 'off', label: tr('关闭') },
-])
-
 // ── Sniffer (R33): the switch here, the details in their own editor.
 const snifferOn = computed(() => current.value.sniffer ?? config.value.sniffer ?? false)
 type OverrideChoice = '' | 'on' | 'off'
@@ -108,7 +90,7 @@ async function saveSniff() {
 </script>
 
 <template>
-  <SettingsSection :title="processMatching ? tr('嗅探与进程') : tr('域名嗅探')" data-testid="sniffer-settings">
+  <SettingsSection :title="tr('域名嗅探')" data-testid="sniffer-settings">
     <SettingsRow
       :title="tr('域名嗅探')"
       :description="tr('从 HTTP / TLS / QUIC 流量中识别域名，让按域名分流在 IP 直连时也生效')"
@@ -129,23 +111,6 @@ async function saveSniff() {
       data-testid="sniff-advanced"
       @open="openSniff"
     />
-    <SettingsRow
-      v-if="processMatching"
-      :title="tr('进程匹配')"
-      :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
-      :badge="settings.find_process_mode ? overridden : undefined"
-      setting="process-mode"
-    >
-      <SelectField
-        :model-value="settings.find_process_mode ?? ''"
-        :options="PROCESS_MODES"
-        :sheet="compact"
-        size="sm"
-        :label="tr('进程匹配')"
-        data-testid="process-mode-select"
-        @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
-      />
-    </SettingsRow>
   </SettingsSection>
 
   <EditorDialog

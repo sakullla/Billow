@@ -250,14 +250,12 @@ describe('phone layout', () => {
     // The root is a grouped list of categories; each says what is on without opening it.
     expect(wrapper.find('[data-testid="open-network"] .srow-value').text()).toBe('端口 7890')
     expect(wrapper.find('[data-testid="open-general"] .srow-value').text()).toBe('跟随系统')
-    expect(wrapper.find('[data-testid="open-tools"] .srow-value').text()).toBe('连接 · 诊断 · 统计')
+    expect(wrapper.find('[data-testid="open-tools"] .srow-value').text()).toBe('排障、检测与测速')
     expect(wrapper.findAll('.page.settings > section.card')).toHaveLength(0)
 
-    await wrapper.find('[data-testid="open-network"]').trigger('click')
+    await wrapper.find('[data-testid="open-nodes"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="subtab-nodes"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('.settings-subhead h1').text()).toBe('网络与节点')
+    expect(wrapper.find('.settings-subhead h1').text()).toBe('节点与订阅')
     // The subscription User-Agent is a row in the same grouped list, marked once customised.
     const row = wrapper.find('[data-testid="subscription-settings"]')
     expect(row.classes()).toContain('srow')
@@ -272,10 +270,10 @@ describe('phone layout', () => {
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ subscription_user_agent: 'phone-client/1' }))
     expect(wrapper.find('[data-testid="subscription-settings"] .srow-badge').text()).toBe('已自定义')
 
-    // Update status sits in the about sub-tab under System & About.
+    // Update status sits in the about sub-tab under Backup & About.
     await wrapper.find('[data-testid="settings-back"]').trigger('click')
     await flushPromises()
-    await wrapper.find('[data-testid="open-kernel"]').trigger('click')
+    await wrapper.find('[data-testid="open-backup"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="subtab-about"]').trigger('click')
     await flushPromises()
@@ -859,8 +857,10 @@ describe('phone layout', () => {
     await flushPromises()
     expect(body().find('[data-testid="dns-query-form"]').exists()).toBe(false)
 
-    // Mobile tool grid opens traffic stats dialog directly.
-    await wrapper.get('[data-testid="tool-grid"] [data-tool="traffic-stats"]').trigger('click')
+    // Traffic stats opens from the settings root.
+    await wrapper.get('[data-testid="settings-back"]').trigger('click')
+    await settle(50)
+    await wrapper.get('.settings-root [data-tool="traffic-stats"]').trigger('click')
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(body().find('[data-testid="traffic-stats"]').exists()).toBe(true)
@@ -933,5 +933,72 @@ describe('phone layout', () => {
     store.setTheme('dark')
     await flushPromises()
     expect(iconLink()?.getAttribute('href')).toBe(paletteFaviconDataUrl('teal', true))
+  })
+})
+
+/** One system back press per platform; the visible button must land on the same place. */
+const BACK_KINDS = [
+  { name: 'iOS gesture', options: { os: 'ios' }, press: () => window.dispatchEvent(new Event('billow-ios-back')) },
+  {
+    name: 'Android back key',
+    options: { platform: 'android' as const },
+    press: () => window.history.back(),
+  },
+  { name: 'iOS page button', options: { os: 'ios' }, press: null },
+]
+
+describe('phone settings back path (R2)', () => {
+  it.each(BACK_KINDS)('returns to Diagnostics from a setting opened there, then to the settings root: $name', async ({ options, press }) => {
+    const { wrapper } = await mountPhone(options)
+    const store = storeOf(wrapper)
+    const back = async () => {
+      if (press) press()
+      else await wrapper.get('[data-testid="settings-back"]').trigger('click')
+      await settle(50)
+    }
+    await wrapper.get('.tab[data-page="settings"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-tools"]').trigger('click')
+    await flushPromises()
+    store.openSettings('kernel', 'log-level')
+    await settle(50)
+    expect(store.settingsTab.value).toBe('kernel')
+    await back()
+    expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'tools'])
+    await back()
+    expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'home'])
+  })
+
+  it.each(BACK_KINDS.slice(0, 2))('leaves no dead back step after re-tapping Settings on a sub-page: $name', async ({ options, press }) => {
+    const { wrapper } = await mountPhone(options)
+    const store = storeOf(wrapper)
+    const retap = async () => {
+      await wrapper.get('.tab[data-page="settings"]').trigger('click')
+      await flushPromises()
+    }
+    await retap()
+    await wrapper.get('[data-testid="open-network"]').trigger('click')
+    await flushPromises()
+    await retap()
+    expect(store.settingsTab.value).toBe('home')
+    press!()
+    await settle(50)
+    expect(store.page.value).toBe('home')
+
+    // The next navigation is still recorded.
+    await retap()
+    press!()
+    await settle(50)
+    expect(store.page.value).toBe('home')
+
+    // A tool page owned by Settings pops to the root the same way.
+    await retap()
+    store.go('logs')
+    await flushPromises()
+    await retap()
+    expect([store.page.value, store.settingsTab.value]).toEqual(['settings', 'home'])
+    press!()
+    await settle(50)
+    expect(store.page.value).toBe('home')
   })
 })

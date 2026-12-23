@@ -154,7 +154,6 @@ describe('R42 language setting', () => {
     await settle(60)
     expectEnglish('mobile settings tools sub-page')
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="dns-query"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="tool-grid"] [data-tool="traffic-stats"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="tool-grid"] [data-tool="exit-ip"]').exists()).toBe(true)
   })
 })

@@ -213,7 +213,7 @@ function tailscaleBadge(node: CustomNode): { label: string; tone: string } | nul
 }
 
 function openTailscaleWorkspace() {
-  store.openSettings('network', 'tailscale')
+  store.openSettings('tailscale', 'tailscale')
 }
 
 function nodeDelay(nodeId: string): CustomNodeDelayResult | null {

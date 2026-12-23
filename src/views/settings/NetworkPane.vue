@@ -10,12 +10,15 @@ import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import TailscaleGuide from './TailscaleGuide.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
+import WifiSceneSection from './WifiSceneSection.vue'
 import { tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
+import { useServerMode } from '../../lib/webSession'
 
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
+const serverMode = useServerMode()
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const settings = computed(() => snap.value.settings)
@@ -24,6 +27,15 @@ const busy = computed(() => Boolean(store.busy.settings))
 const overridden = tr('已覆盖')
 /** Android / iOS VPN and the macOS system VPN; desktop TUN keeps the Kill Switch on its own pane. */
 const vpnTakeover = computed(() => store.isAndroid.value || store.isIos.value || snap.value.packet_tunnel)
+
+// ── Process matching (desktop): packet tunnel sandboxes cannot see which app owns a flow.
+const processMatching = computed(() => !vpnTakeover.value)
+const PROCESS_MODES = computed(() => [
+  { value: '', label: tr('跟随配置') },
+  { value: 'always', label: tr('始终') },
+  { value: 'strict', label: tr('自动') },
+  { value: 'off', label: tr('关闭') },
+])
 
 type Flag = 'allow_lan' | 'ipv6' | 'tcp_concurrent'
 function effective(key: Flag): boolean {
@@ -394,6 +406,7 @@ const networkAdvancedCount = computed(() => {
   if (settings.value.ipv6 != null) count += 1
   if (settings.value.tcp_concurrent != null) count += 1
   if (!isMobile.value && settings.value.keep_alive_interval != null) count += 1
+  if (processMatching.value && settings.value.find_process_mode) count += 1
   return count
 })
 const networkAdvancedTitle = computed(() =>
@@ -402,7 +415,11 @@ const networkAdvancedTitle = computed(() =>
     : tr('网络高级设置'),
 )
 const networkAdvancedSummary = computed(() =>
-  showNetBlock.value ? tr('更多端口与出口、IPv6、TCP 并发与保活') : tr('IPv6 与 TCP 并发'),
+  processMatching.value
+    ? tr('更多端口与出口、IPv6、TCP 与进程匹配')
+    : showNetBlock.value
+      ? tr('更多端口与出口、IPv6、TCP 并发与保活')
+      : tr('IPv6 与 TCP 并发'),
 )
 function configPort(key: PortKey): string {
   const c = config.value
@@ -570,6 +587,8 @@ void props
     </template>
   </SettingsSection>
 
+  <WifiSceneSection v-if="!serverMode" :compact="compact" />
+
   <SettingsSection v-if="store.tailscaleFeatureEnabled.value">
     <TailscaleGuide />
   </SettingsSection>
@@ -623,6 +642,23 @@ void props
         :label="tr('TCP 保活')"
         data-testid="keep-alive-select"
         @update:model-value="(value) => save({ keep_alive_interval: value === '' ? null : Number(value) })"
+      />
+    </SettingsRow>
+    <SettingsRow
+      v-if="processMatching"
+      :title="tr('进程匹配')"
+      :description="tr('识别连接来自哪个应用，用于连接页与进程规则')"
+      :badge="settings.find_process_mode ? overridden : undefined"
+      setting="process-mode"
+    >
+      <SelectField
+        :model-value="settings.find_process_mode ?? ''"
+        :options="PROCESS_MODES"
+        :sheet="compact"
+        size="sm"
+        :label="tr('进程匹配')"
+        data-testid="process-mode-select"
+        @update:model-value="(value) => save({ find_process_mode: String(value) || null })"
       />
     </SettingsRow>
   </SettingsSection>

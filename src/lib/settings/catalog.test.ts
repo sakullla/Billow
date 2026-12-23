@@ -26,7 +26,7 @@ const DESKTOP_TAKEOVER_ONLY = [
   'tun-device', 'tun-route-include', 'kill-switch', 'uwp', 'win-service', 'tun-linux-auth',
 ]
 const APPLE_TUNNEL_SHARED = ['tun-dns-hijack', 'tun-mtu', 'tun-route-exclude']
-const DESKTOP_ONLY = ['shortcuts', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode', 'desktop-app-split']
+const DESKTOP_ONLY = ['shortcuts', 'density', 'autostart', 'silent-start', 'close-to-tray', 'release-ui', 'tray-speed', 'extra-ports', 'keep-alive', 'process-mode', 'desktop-app-split']
 
 /** Rows hidden per platform: Android hides all TUN/desktop rows, while iOS and macOS Packet Tunnel expose Apple tunnel tuning (R6). */
 const HIDDEN_BY_PLATFORM: Record<string, string[]> = {
@@ -48,46 +48,59 @@ function reachable(id: string, ctx: PlatformContext): boolean {
   return !entry.when || entry.when(ctx)
 }
 
-describe('settings catalog (5-category consolidation & opt-in Tailscale)', () => {
-  it('has five cohesive categories in three groups owning all twelve panes, hiding Tailscale when disabled', () => {
-    expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'proxy', 'network', 'tailscale', 'kernel',
+/** Every row id that existed before the seven-category layout; none may disappear. */
+const LEGACY_ROW_IDS = (
+  'theme palette language shortcuts auto-connect autostart silent-start close-to-tray release-ui tray-speed ' +
+  'custom-nodes tailscale-feature system-proxy proxy-guard proxy-mode pac-script proxy-host proxy-bypass uwp ' +
+  'tun win-service tun-linux-auth tun-stack tun-auto-route tun-strict-route tun-auto-detect tun-dns-hijack ' +
+  'tun-mtu tun-device tun-route-exclude tun-route-include desktop-app-split kill-switch kill-switch-vpn ' +
+  'tailscale tailscale-routing tailscale-peers tailscale-coexistence mixed-port extra-ports allow-lan ' +
+  'lan-access ipv6 tcp-concurrent keep-alive wifi-scene node-switch test-url test-timeout unified-delay sniffer ' +
+  'sniffer-options process-mode subscription-ua insecure-node-marks node-probe dns-override dns-mode ' +
+  'dns-nameserver dns-default-nameserver dns-proxy-nameserver dns-proxy-nameserver-policy dns-direct-nameserver ' +
+  'dns-fallback dns-fallback-filter dns-policy dns-respect-rules dns-direct-follow dns-use-hosts ' +
+  'dns-system-hosts dns-hosts dns-fake-ip-range dns-fake-ip-range6 dns-filter-mode dns-fake-ip-filter ' +
+  'dns-listen dns-ipv6 dns-prefer-h3 dns-cache-algorithm dns-flush-fakeip dns-flush dns-query kernel-engine ' +
+  'kernel-channel kernel-update log-level effective-config kernel-restart kernel-gc kernel-reset exit-ip ' +
+  'exit-ip-details traffic-history traffic-insights home-today-usage service-check leak-test backup-file webdav ' +
+  'webdav-auto-sync app-update data-dir about'
+).split(' ')
+
+describe('settings catalog (seven categories & opt-in Tailscale)', () => {
+  it('has the ADR-1 categories in three groups owning all twelve panes, hiding Tailscale when disabled', () => {
+    expect(SETTINGS_CATEGORIES.map((category) => [category.id, category.label(), category.group, [...category.panes]])).toEqual([
+      ['general', '通用', 'app', ['general']],
+      ['appearance', '外观与首页', 'app', ['appearance', 'stats']],
+      ['proxy', '代理与接管', 'connection', ['proxy', 'tun']],
+      ['network', '网络与 DNS', 'connection', ['network', 'dns']],
+      ['nodes', '节点与订阅', 'connection', ['nodes']],
+      ['tailscale', 'Tailscale', 'connection', ['tailscale']],
+      ['kernel', '内核', 'system', ['kernel']],
+      ['backup', '备份与关于', 'system', ['backup', 'about']],
     ])
     expect(SETTINGS_PANES).toHaveLength(12)
-    expect(SETTINGS_INDEX).toHaveLength(103)
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'general')?.panes).toEqual(['general', 'appearance', 'stats'])
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'proxy')?.panes).toEqual(['proxy', 'tun'])
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'network')?.panes).toEqual(['network', 'dns', 'nodes'])
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'tailscale')).toMatchObject({ panes: ['tailscale'], group: 'connection' })
-    expect(SETTINGS_CATEGORIES.find((c) => c.id === 'kernel')?.panes).toEqual(['kernel', 'backup', 'about'])
 
-    // Default (Tailscale off): 4 desktop categories, 3 Android categories.
-    const desktopDefault = groupedCategories({ ...CONTEXTS.mac!, tailscaleEnabled: false })
-    expect(desktopDefault.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['proxy', 'network']],
-      ['app', ['general']],
-      ['system', ['kernel']],
-    ])
-    const androidDefault = groupedCategories({ ...CONTEXTS.android!, tailscaleEnabled: false })
-    expect(androidDefault.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['network']],
-      ['app', ['general']],
-      ['system', ['kernel']],
-    ])
+    const grouped = (ctx: PlatformContext) => groupedCategories(ctx).map((group) => [group.id, group.items.map((item) => item.id)])
+    const rest = [['app', ['general', 'appearance']], ['system', ['kernel', 'backup']]]
+    expect(grouped({ ...CONTEXTS.mac!, tailscaleEnabled: false })).toEqual([['connection', ['proxy', 'network', 'nodes']], ...rest])
+    expect(grouped(CONTEXTS.mac!)).toEqual([['connection', ['proxy', 'network', 'nodes', 'tailscale']], ...rest])
+    expect(grouped({ ...CONTEXTS.android!, tailscaleEnabled: false })).toEqual([['connection', ['network', 'nodes']], ...rest])
+    expect(grouped(CONTEXTS.android!)).toEqual([['connection', ['network', 'nodes', 'tailscale']], ...rest])
+  })
 
-    // With Tailscale enabled: 5 desktop categories, 4 Android categories.
-    const desktop = groupedCategories(CONTEXTS.mac!)
-    expect(desktop.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['proxy', 'network', 'tailscale']],
-      ['app', ['general']],
-      ['system', ['kernel']],
-    ])
-    const android = groupedCategories(CONTEXTS.android!)
-    expect(android.map((group) => [group.id, group.items.map((item) => item.id)])).toEqual([
-      ['connection', ['network', 'tailscale']],
-      ['app', ['general']],
-      ['system', ['kernel']],
-    ])
+  it('keeps all 103 earlier row ids and only adds the density row', () => {
+    expect(LEGACY_ROW_IDS).toHaveLength(103)
+    const ids = SETTINGS_INDEX.map((entry) => entry.id)
+    expect(ids.filter((id) => !LEGACY_ROW_IDS.includes(id))).toEqual(['density'])
+    expect(LEGACY_ROW_IDS.filter((id) => !ids.includes(id))).toEqual([])
+  })
+
+  it('finds interface density in both languages on desktop only', () => {
+    for (const query of ['密度', 'density', '紧凑']) {
+      expect(searchSettings(query, CONTEXTS.mac!).map((entry) => entry.id), query).toEqual(['density'])
+      expect(searchSettings(query, CONTEXTS.android!), query).toEqual([])
+      expect(searchSettings(query, CONTEXTS.ios!), query).toEqual([])
+    }
   })
 
   it('puts every SETTINGS_INDEX row in exactly one category, keeping ids unique and visibility unchanged', () => {
@@ -113,9 +126,10 @@ describe('settings catalog (5-category consolidation & opt-in Tailscale)', () =>
     const tabOf = (id: string) => SETTINGS_INDEX.find((entry) => entry.id === id)?.tab
     expect(['theme', 'palette'].map(tabOf)).toEqual(['appearance', 'appearance'])
     expect(['exit-ip', 'exit-ip-details', 'traffic-history', 'traffic-insights', 'home-today-usage'].map(tabOf)).toEqual(Array(5).fill('stats'))
-    expect(tabOf('wifi-scene')).toBe('general')
+    expect(tabOf('wifi-scene')).toBe('network')
     expect(['node-switch', 'test-url', 'test-timeout', 'unified-delay', 'subscription-ua', 'insecure-node-marks', 'node-probe'].map(tabOf)).toEqual(Array(7).fill('nodes'))
-    expect(['sniffer', 'sniffer-options', 'process-mode'].map(tabOf)).toEqual(['dns', 'dns', 'dns'])
+    expect(['sniffer', 'sniffer-options'].map(tabOf)).toEqual(['dns', 'dns'])
+    expect(tabOf('process-mode')).toBe('network')
     expect(['tailscale', 'tailscale-routing', 'tailscale-peers', 'tailscale-coexistence'].map(tabOf)).toEqual([
       'tailscale', 'tailscale', 'tailscale', 'tailscale',
     ])
@@ -125,16 +139,16 @@ describe('settings catalog (5-category consolidation & opt-in Tailscale)', () =>
   })
 
   it('keeps the legacy behavior tab and old openSettings(tab, focus) callers landing on the right page', () => {
-    expect(categoryOf('behavior').id).toBe('network')
+    expect(categoryOf('behavior').id).toBe('nodes')
     expect(paneOf('behavior').id).toBe('nodes')
     expect(resolveSettingsTab('behavior')).toBe('nodes')
     // A focus id wins over an outdated tab.
     expect(resolveSettingsTab('behavior', 'sniffer')).toBe('dns')
-    expect(resolveSettingsTab('behavior', 'process-mode')).toBe('dns')
+    expect(resolveSettingsTab('behavior', 'process-mode')).toBe('network')
     expect(resolveSettingsTab('behavior', 'test-url')).toBe('nodes')
     expect(resolveSettingsTab('general', 'theme')).toBe('appearance')
     expect(resolveSettingsTab('general', 'exit-ip')).toBe('stats')
-    expect(resolveSettingsTab('network', 'wifi-scene')).toBe('general')
+    expect(resolveSettingsTab('general', 'wifi-scene')).toBe('network')
     expect(resolveSettingsTab('network', 'tailscale')).toBe('tailscale')
     expect(resolveSettingsTab('tailscale')).toBe('tailscale')
     expect(categoryOf('tailscale').id).toBe('tailscale')
@@ -144,12 +158,12 @@ describe('settings catalog (5-category consolidation & opt-in Tailscale)', () =>
     expect(resolveSettingsTab('backup', 'webdav-auto-sync')).toBe('backup')
     expect(resolveSettingsTab('tun', 'kill-switch')).toBe('tun')
     expect(categoryOf(resolveSettingsTab('tun')).id).toBe('proxy')
-    expect(categoryOf('appearance').id).toBe('general')
-    expect(categoryOf('stats').id).toBe('general')
+    expect(categoryOf('appearance').id).toBe('appearance')
+    expect(categoryOf('stats').id).toBe('appearance')
     expect(categoryOf('dns').id).toBe('network')
-    expect(categoryOf('nodes').id).toBe('network')
-    expect(categoryOf('backup').id).toBe('kernel')
-    expect(categoryOf('about').id).toBe('kernel')
+    expect(categoryOf('nodes').id).toBe('nodes')
+    expect(categoryOf('backup').id).toBe('backup')
+    expect(categoryOf('about').id).toBe('backup')
   })
 
   it('finds rows by their new category name', () => {

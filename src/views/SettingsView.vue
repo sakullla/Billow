@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import EmptyState from '../components/EmptyState.vue'
 import Icon from '../components/Icon.vue'
+import ScrollTabs from '../components/ScrollTabs.vue'
 import { highlightTokens } from '../lib/search'
 import {
   categoryOf,
@@ -19,19 +20,16 @@ import { t, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import { tailscaleSummaryOf } from '../lib/tailscaleStage'
 import { WEB_SESSION } from '../lib/webSession'
-import { vDragScroll } from '../lib/ui/dragScroll'
 import { haptic } from '../lib/ui/haptics'
 import PaneStack from './settings/PaneStack.vue'
 import ToolsView from './ToolsView.vue'
 
 /**
  * Settings shell:
- * - Desktop: centered single-column workspace (max 780px) with aligned header
- *   + search, unified flagship frosted horizontal category bar (6–7 categories,
- *   preserving vDragScroll), and full-width grouped cards without duplicate titles.
- * - Phone: unified flagship grouped settings root with theme-aware category
- *   icons, clean single-line root rows with live values, single Android Apps
- *   entry, single-title frosted subpages, and Tools & Diagnostics drill-down.
+ * - Desktop: aligned header + search, one scrollable row of categories, and
+ *   grouped cards without duplicate titles.
+ * - Phone: search, a tools area with one-tap shortcuts, then the same
+ *   categories in groups with their current values. Sub-pages have one title.
  */
 const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -65,7 +63,7 @@ function categoryState(id: CategoryId): { label: string; on: boolean; warn: bool
   return { label, on: tone === 'good', warn: tone === 'warn' || tone === 'poor' }
 }
 
-/** Phone root lists grouped categories + Tools entry; desktop always shows a category. */
+/** Phone root lists the tools area and grouped categories; desktop always shows a category. */
 const atRoot = computed(() => props.compact && store.settingsTab.value === 'home')
 const atTools = computed(() => props.compact && store.settingsTab.value === 'tools')
 const active = computed<SettingsCategory>(() => {
@@ -101,6 +99,24 @@ function openTools() {
     store.settingsTab.value = 'tools'
     void nextTick(scrollToTop)
   }
+}
+
+/** Tool pages reachable in one tap from the phone root. */
+const SHORTCUTS = computed(() => [
+  { page: 'connections' as const, label: tr('连接'), icon: 'activity' },
+  { page: 'logs' as const, label: tr('日志'), icon: 'terminal' },
+  { page: 'rules' as const, label: tr('规则'), icon: 'route' },
+  { page: 'resources' as const, label: tr('资源'), icon: 'database' },
+])
+
+function openShortcut(page: 'connections' | 'logs' | 'rules' | 'resources') {
+  if (store.isIos.value) haptic('light')
+  store.go(page)
+}
+
+function openTrafficStats() {
+  if (store.isIos.value) haptic('light')
+  store.openTrafficStats()
 }
 
 function openApps() {
@@ -145,8 +161,6 @@ function summary(id: CategoryId): string {
       return languageLabel.value
     case 'appearance':
       return store.theme.value === 'dark' ? tr('深色') : store.theme.value === 'light' ? tr('浅色') : tr('自动')
-    case 'stats':
-      return store.app.value?.traffic_history ? tr('记录中') : tr('未记录')
     case 'proxy': {
       const on: string[] = []
       if (s.system_proxy) on.push(tr('系统代理'))
@@ -169,7 +183,7 @@ function summary(id: CategoryId): string {
       if (!ready) return tr('未安装')
       return version ?? tr('已安装')
     }
-    case 'about':
+    case 'backup':
       return store.app.value?.version ? `v${store.app.value.version}` : ''
     default:
       return ''
@@ -181,12 +195,6 @@ const appSummary = computed(() => {
   if (s.app_mode === 'include' && s.included.length) return tr('仅 {0} 个应用', { 0: s.included.length })
   return s.excluded.length ? tr('绕过 {0} 个', { 0: s.excluded.length }) : tr('全部应用')
 })
-
-const toolsSummary = computed(() =>
-  snap.value.connected
-    ? tr('{0} 个活动连接', { 0: snap.value.connection_total })
-    : tr('连接 · 诊断 · 统计'),
-)
 
 // ── Search: every row is indexed, a result jumps to the row and highlights it.
 const query = ref('')
@@ -238,91 +246,11 @@ function onSearchKey(event: KeyboardEvent) {
 
 const content = ref<HTMLElement | null>(null)
 
-// Desktop single-row horizontal category bar: arrow keys, wheel scrolling, overflow fades & active-tab scrollIntoView.
-const navEl = ref<HTMLElement | null>(null)
-const navOverflowLeft = ref(false)
-const navOverflowRight = ref(false)
-let navResizeObserver: ResizeObserver | null = null
-
-function updateNavOverflow() {
-  const el = navEl.value
-  if (!el) {
-    navOverflowLeft.value = false
-    navOverflowRight.value = false
-    return
-  }
-  const maxScroll = el.scrollWidth - el.clientWidth
-  navOverflowLeft.value = el.scrollLeft > 2
-  navOverflowRight.value = maxScroll > 2 && el.scrollLeft < maxScroll - 2
-}
-
-function scrollActiveTabIntoView() {
-  const el = navEl.value
-  if (!el) return
-  const activeTab = el.querySelector<HTMLElement>('.settings-tab.active')
-  activeTab?.scrollIntoView?.({
-    block: 'nearest',
-    inline: 'nearest',
-    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-  })
-  updateNavOverflow()
-}
-
-function onNavWheel(event: WheelEvent) {
-  const el = navEl.value
-  if (!el || el.scrollWidth <= el.clientWidth + 1) return
-  const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY
-  if (!delta) return
-  const maxScroll = el.scrollWidth - el.clientWidth
-  const next = Math.max(0, Math.min(maxScroll, el.scrollLeft + delta))
-  if (next !== el.scrollLeft) {
-    el.scrollLeft = next
-    updateNavOverflow()
-    event.preventDefault()
-  }
-}
-
-function bindNavResizeObserver(el: HTMLElement | null) {
-  navResizeObserver?.disconnect()
-  navResizeObserver = null
-  if (el && typeof ResizeObserver !== 'undefined') {
-    navResizeObserver = new ResizeObserver(() => updateNavOverflow())
-    navResizeObserver.observe(el)
-  }
-  updateNavOverflow()
-}
-
-watch(navEl, (el) => {
-  bindNavResizeObserver(el)
-})
-
-onMounted(() => {
-  bindNavResizeObserver(navEl.value)
-  if (typeof window !== 'undefined') {
-    window.addEventListener('resize', updateNavOverflow)
-  }
-})
-
-onBeforeUnmount(() => {
-  navResizeObserver?.disconnect()
-  navResizeObserver = null
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('resize', updateNavOverflow)
-  }
-})
-
-watch(
-  [() => active.value.id, searching, () => categories.value.length, () => store.language.value],
-  () => {
-    void nextTick(scrollActiveTabIntoView)
-  },
-  { flush: 'post' },
-)
-
+// Desktop category bar: ScrollTabs scrolls it; arrow keys move focus between categories.
 function onNavKeydown(event: KeyboardEvent) {
   const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
   if (!keys.includes(event.key)) return
-  const el = navEl.value
+  const el = event.currentTarget as HTMLElement | null
   if (!el) return
   const tabs = [...el.querySelectorAll<HTMLButtonElement>('.settings-tab')]
   if (!tabs.length) return
@@ -338,7 +266,6 @@ function onNavKeydown(event: KeyboardEvent) {
         : (currentIndex + (forward ? 1 : -1) + tabs.length) % tabs.length
   const nextTab = tabs[nextIndex]
   nextTab?.focus()
-  nextTab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
 }
 
 function scrollToTop() {
@@ -422,10 +349,11 @@ onBeforeUnmount(() => {
 
 /** Phone sub-pages go back through the app history when possible (App provides it). */
 const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab.value = 'home'))
+const backLabel = inject('settingsBackLabel', computed(() => tr('设置')))
 </script>
 
 <template>
-  <!-- ───────── Phone: authentic iOS/Android grouped settings + Tools & Diagnostics drill-down ───────── -->
+  <!-- ───────── Phone: tools area, grouped settings and their sub-pages ───────── -->
   <div v-if="compact" class="page settings settings-phone" :class="{ 'settings-root': atRoot }">
     <template v-if="atRoot">
       <header class="page-head settings-phone-head">
@@ -502,6 +430,47 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </div>
 
       <template v-else>
+        <section class="sgroup" data-group="tools">
+          <header class="sgroup-head"><h3>{{ tr('工具') }}</h3></header>
+          <div class="sgroup-card">
+            <div class="tool-shortcuts">
+              <button
+                v-for="item in SHORTCUTS"
+                :key="item.page"
+                type="button"
+                class="tool-shortcut"
+                :data-tool="item.page"
+                @click="openShortcut(item.page)"
+              >
+                <span class="cat-icon"><Icon navigation :name="item.icon" :size="21" /></span>
+                <span class="tool-shortcut-label">{{ item.label }}</span>
+                <span
+                  v-if="item.page === 'connections' && snap.connected"
+                  class="tool-shortcut-count"
+                  :aria-label="tr('{0} 个活动连接', { 0: snap.connection_total })"
+                >{{ snap.connection_total }}</span>
+              </button>
+            </div>
+            <button type="button" class="srow srow-nav srow-cat" data-testid="open-tools" @click="openTools">
+              <span class="cat-icon"><Icon navigation name="locate" :size="20" /></span>
+              <div class="srow-main"><span class="srow-title">{{ tr('诊断工具') }}</span></div>
+              <span class="srow-value">{{ tr('排障、检测与测速') }}</span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
+            <button
+              type="button"
+              class="srow srow-nav srow-cat"
+              data-tool="traffic-stats"
+              data-testid="tool-traffic-stats"
+              @click="openTrafficStats"
+            >
+              <span class="cat-icon"><Icon navigation name="bar-chart" :size="20" /></span>
+              <div class="srow-main"><span class="srow-title">{{ tr('流量统计') }}</span></div>
+              <span class="srow-value">{{ store.app.value?.traffic_history ? tr('记录中') : tr('未记录') }}</span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
+          </div>
+        </section>
         <section v-for="group in groups" :key="group.id" class="sgroup" :data-group="group.id">
           <header class="sgroup-head"><h3>{{ group.label }}</h3></header>
           <div class="sgroup-card">
@@ -516,35 +485,23 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
                 <div class="srow-main">
                   <span class="srow-title">{{ category.label() }}</span>
                 </div>
-                <span v-if="category.id === 'kernel' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+                <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
                 <span v-else-if="summary(category.id)" class="srow-value">{{ summary(category.id) }}</span>
                 <Icon name="chevron-right" :size="16" class="srow-chevron" />
               </button>
-              <button
-                v-if="category.id === 'network' && store.isAndroid.value"
-                type="button"
-                class="srow srow-nav srow-cat"
-                data-testid="open-apps"
-                @click="openApps()"
-              >
-                <span class="cat-icon"><Icon navigation name="apps" :size="20" /></span>
-                <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
-                <span class="srow-value">{{ appSummary }}</span>
-                <Icon name="chevron-right" :size="16" class="srow-chevron" />
-              </button>
-              <button
-                v-if="category.id === 'kernel'"
-                type="button"
-                class="srow srow-nav srow-cat"
-                data-testid="open-tools"
-                @click="openTools"
-              >
-                <span class="cat-icon"><Icon navigation name="activity" :size="20" /></span>
-                <div class="srow-main"><span class="srow-title">{{ tr('工具与诊断') }}</span></div>
-                <span class="srow-value">{{ toolsSummary }}</span>
-                <Icon name="chevron-right" :size="16" class="srow-chevron" />
-              </button>
             </template>
+            <button
+              v-if="group.id === 'connection' && store.isAndroid.value"
+              type="button"
+              class="srow srow-nav srow-cat"
+              data-testid="open-apps"
+              @click="openApps()"
+            >
+              <span class="cat-icon"><Icon navigation name="apps" :size="20" /></span>
+              <div class="srow-main"><span class="srow-title">{{ tr('应用访问控制') }}</span></div>
+              <span class="srow-value">{{ appSummary }}</span>
+              <Icon name="chevron-right" :size="16" class="srow-chevron" />
+            </button>
           </div>
         </section>
       </template>
@@ -555,16 +512,16 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
         <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
           <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ tr('设置') }}</span>
         </button>
-        <h1 class="ellipsis">{{ tr('工具与诊断') }}</h1>
+        <h1 class="ellipsis">{{ tr('诊断工具') }}</h1>
         <span aria-hidden="true" />
       </header>
-      <ToolsView embedded :compact="compact" />
+      <ToolsView />
     </template>
 
     <template v-else>
       <header class="settings-subhead">
         <button type="button" class="back-btn" data-testid="settings-back" @click="onSettingsBack">
-          <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ tr('设置') }}</span>
+          <Icon name="chevron-left" :size="19" :stroke="2.2" /><span>{{ backLabel }}</span>
         </button>
         <h1 class="ellipsis">{{ active.label() }}</h1>
         <button
@@ -655,7 +612,7 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
     </template>
   </div>
 
-  <!-- ───────── Desktop: flat centered single-column workspace + horizontal native category bar ───────── -->
+  <!-- ───────── Desktop: one row of categories above the grouped cards ───────── -->
   <div v-else class="page settings settings-desktop">
     <header class="page-head settings-head">
       <div class="settings-head-title">
@@ -687,53 +644,47 @@ const settingsBack = inject<() => void>('settingsBack', () => (store.settingsTab
       </label>
     </header>
 
-    <div
-      class="settings-nav-shell"
-      :class="{ 'overflow-left': navOverflowLeft, 'overflow-right': navOverflowRight }"
+    <ScrollTabs
+      tag="nav"
+      arrows
+      class="settings-nav-bar"
+      :active="searching ? null : active.id"
+      :aria-label="tr('设置分类')"
+      data-testid="settings-tabs"
+      @keydown="onNavKeydown"
     >
-      <nav
-        ref="navEl"
-        v-drag-scroll
-        class="settings-nav-bar"
-        :aria-label="tr('设置分类')"
-        data-testid="settings-tabs"
-        @keydown="onNavKeydown"
-        @scroll.passive="updateNavOverflow"
-        @wheel="onNavWheel"
+      <template v-for="category in categories" :key="category.id">
+        <button
+          type="button"
+          class="settings-tab"
+          :class="{ active: !searching && active.id === category.id }"
+          :aria-current="!searching && active.id === category.id ? 'page' : undefined"
+          :data-value="category.id"
+          :data-testid="`open-${category.id}`"
+          @click="openCategory(category.id)"
+        >
+          <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
+          <span class="settings-tab-label">{{ category.label() }}</span>
+          <span v-if="category.id === 'backup' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
+          <span
+            v-else-if="categoryState(category.id)"
+            class="settings-subtab-state"
+            :class="{ on: categoryState(category.id)!.on, warn: categoryState(category.id)!.warn }"
+            :data-testid="`pane-status-${category.id}`"
+          >{{ categoryState(category.id)!.label }}</span>
+        </button>
+      </template>
+      <button
+        v-if="store.isAndroid.value"
+        type="button"
+        class="settings-tab"
+        data-testid="open-apps"
+        @click="store.go('apps')"
       >
-        <template v-for="category in categories" :key="category.id">
-          <button
-            type="button"
-            class="settings-tab"
-            :class="{ active: !searching && active.id === category.id }"
-            :aria-current="!searching && active.id === category.id ? 'page' : undefined"
-            :data-value="category.id"
-            :data-testid="`open-${category.id}`"
-            @click="openCategory(category.id)"
-          >
-            <Icon navigation :name="category.icon" :size="17" :stroke="!searching && active.id === category.id ? 2 : 1.75" />
-            <span class="settings-tab-label">{{ category.label() }}</span>
-            <span v-if="category.id === 'kernel' && store.appUpdate.offer.value" class="tag accent sm">{{ tr('更新') }}</span>
-            <span
-              v-else-if="categoryState(category.id)"
-              class="settings-subtab-state"
-              :class="{ on: categoryState(category.id)!.on, warn: categoryState(category.id)!.warn }"
-              :data-testid="`pane-status-${category.id}`"
-            >{{ categoryState(category.id)!.label }}</span>
-          </button>
-          <button
-            v-if="category.id === 'network' && store.isAndroid.value"
-            type="button"
-            class="settings-tab"
-            data-testid="open-apps"
-            @click="store.go('apps')"
-          >
-            <Icon navigation name="apps" :size="17" />
-            <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
-          </button>
-        </template>
-      </nav>
-    </div>
+        <Icon navigation name="apps" :size="17" />
+        <span class="settings-tab-label">{{ tr('应用访问控制') }}</span>
+      </button>
+    </ScrollTabs>
 
     <div ref="content" class="settings-content">
       <p v-if="store.settingsSaveError.value" class="field-error settings-save-error" role="alert" data-testid="settings-save-error">

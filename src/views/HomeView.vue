@@ -1010,7 +1010,7 @@ onBeforeUnmount(() => {
                         <button
                           type="button"
                           class="icon-btn xs"
-                          :aria-label="tr('端口与局域网')"
+                          :aria-label="tr('网络设置')"
                           @click="store.openSettings('network', 'allow-lan')"
                         >
                           <Icon name="sliders" :size="13" />
@@ -1032,7 +1032,7 @@ onBeforeUnmount(() => {
                       data-testid="web-lan-copy"
                       @click.stop="store.copyText(lanEndpoint, tr('已复制局域网代理地址'))"
                     >{{ lanEndpoint }} <Icon name="copy" :size="12" /></button>
-                    <span v-else class="home-takeover-sub">{{ lanOn ? tr('端口与局域网') : tr('仅本机代理') }}</span>
+                    <span v-else class="home-takeover-sub">{{ lanOn ? tr('局域网连接') : tr('仅本机代理') }}</span>
                   </div>
                   <div
                     v-else

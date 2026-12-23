@@ -2,13 +2,13 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import DnsImpactNotice from '../../components/DnsImpactNotice.vue'
 import Icon from '../../components/Icon.vue'
-import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import ListEditorDialog from '../../components/settings/ListEditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
+import ResetSection from './ResetSection.vue'
 import SnifferSection from './SnifferSection.vue'
 import { locale, tr } from '../../lib/i18n'
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
@@ -528,9 +528,26 @@ function toggleOverride(on: boolean) {
   void save(impact ? { dns_override: on, dns_impact_guard: impact.fingerprint } : { dns_override: on })
 }
 
-const confirmReset = ref(false)
+/** Mirrors `defaultDns()`; sniffing has its own settings. */
+const resetScope = computed(() => ({
+  resets: [
+    tr('域名映射模式'),
+    tr('上游服务器'),
+    tr('备用 DNS 过滤'),
+    tr('域名解析策略'),
+    tr('节点域名解析策略'),
+    tr('遵循分流规则'),
+    tr('直连遵循解析策略'),
+    'Hosts',
+    tr('Fake-IP 地址段与过滤'),
+    tr('DNS 监听地址'),
+    tr('IPv6 解析'),
+    tr('DoH 优先 HTTP/3'),
+    tr('缓存算法'),
+  ],
+  keeps: [tr('DNS 覆写开关'), tr('域名嗅探')],
+}))
 async function resetDns() {
-  confirmReset.value = false
   await save({ dns: defaultDns() }, tr('已恢复默认设置'))
 }
 </script>
@@ -805,8 +822,10 @@ async function resetDns() {
     </SettingsSection>
     </div>
 
+    <ResetSection name="dns" :title="tr('恢复 DNS 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetDns" />
+
     <!-- Sniffing feeds domain-based rules the same way DNS does, so it lives on this page (R7). -->
-    <SnifferSection :compact="compact" />
+    <SnifferSection />
 
     <SettingsSection :title="tr('工具')">
       <SettingsRow nav :title="tr('DNS 查询')" :description="tr('用内核当前的 DNS 配置解析域名，查看记录与耗时')" setting="dns-query" data-testid="open-dns-query" @open="store.openDnsQuery()" />
@@ -817,12 +836,6 @@ async function resetDns() {
         <button type="button" class="btn ghost sm" :disabled="!snap.kernel_running || store.busy['flush:dns']" @click="store.flushCache('dns')">{{ tr('清除') }}</button>
       </SettingsRow>
     </SettingsSection>
-
-    <div class="settings-pane-foot">
-      <button type="button" class="btn ghost sm" data-testid="reset-dns" @click="confirmReset = true">
-        <Icon name="refresh" :size="14" />{{ tr('恢复默认设置') }}
-      </button>
-    </div>
 
     <ListEditorDialog
       :open="Boolean(activeList)"
@@ -1011,13 +1024,6 @@ async function resetDns() {
     </EditorDialog>
 
     <DnsImpactNotice v-if="reviewingDns" enable @close="reviewingDns = false" />
-    <Modal :open="confirmReset" :title="tr('恢复 DNS 默认设置')" @close="confirmReset = false">
-      <p class="small">{{ tr('服务器、解析策略、Hosts 与高级选项都会恢复为默认值。DNS 覆写的开关状态不变。') }}</p>
-      <template #footer>
-        <button type="button" class="btn ghost" @click="confirmReset = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn danger" data-testid="confirm-reset-dns" @click="resetDns">{{ tr('恢复默认') }}</button>
-      </template>
-    </Modal>
   </div>
 </template>
 
@@ -1025,7 +1031,7 @@ async function resetDns() {
 .dns-dependent {
   display: flex;
   flex-direction: column;
-  gap: inherit;
+  gap: 20px;
   transition: opacity var(--dur-base) var(--ease);
 }
 .dns-dependent.dimmed {

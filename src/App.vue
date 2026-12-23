@@ -244,14 +244,13 @@ provide('mobileBackBar', showBack)
 /** Desktop shows a contextual return bar only when drilling from connection detail or rules into another page (R4, R5). */
 const showDesktopConnectionReturn = computed(() => !compact.value && hasConnectionReturn.value)
 const showDesktopRuleReturn = computed(() => !compact.value && !hasConnectionReturn.value && hasRuleReturn.value)
-/** The page a back press returns to; mirrors the top of the non-reactive page stack. */
-const backTo = ref<PageId | null>(null)
+/** The step a back press returns to; mirrors the top of the non-reactive page stack. */
+const backStep = ref<BackStep | null>(null)
+const backTo = computed(() => backStep.value?.page ?? null)
 const backLabel = computed(() => {
   if (hasConnectionReturn.value) return tr('返回连接')
   if (hasRuleReturn.value) return tr('返回规则')
-  if ((backTo.value ?? 'settings') === 'settings' && store.settingsTab.value === 'tools' && store.page.value !== 'apps') {
-    return tr('工具')
-  }
+  if (backStep.value?.tab === 'tools') return tr('诊断工具')
   return PAGES.find((page) => page.id === backTo.value)?.label ?? tr('设置')
 })
 const backTitle = computed(() => PAGES.find((page) => page.id === store.page.value)?.label ?? '')
@@ -274,23 +273,17 @@ function goBack() {
   if (store.isIos.value) {
     const target = previous ?? (showBack.value ? 'settings' : null)
     if (target === null) return
-    const index = pageStack.lastIndexOf(target)
-    pageStack.splice(index < 0 ? 0 : index)
-    backTo.value = pageStack.at(-1) ?? null
-    ignorePageHistory = target !== store.page.value
-    store.go(target)
+    const index = pageStack.map((step) => step.page).lastIndexOf(target)
+    const [step] = pageStack.splice(index < 0 ? 0 : index)
+    restoreStep(index >= 0 && step ? step : { page: target })
     return
   }
   if (historyReady && previous != null && guardActive && layerDepth() === 0) {
     window.history.back()
     return
   }
-  if (previous != null && pageStack[pageStack.length - 1] === previous) {
-    pageStack.pop()
-    backTo.value = pageStack[pageStack.length - 1] ?? null
-  }
-  ignorePageHistory = true
-  store.go(previous ?? 'settings')
+  const step = previous != null && pageStack.at(-1)?.page === previous ? pageStack.pop()! : { page: previous ?? 'settings' }
+  restoreStep(step)
 }
 provide('connectionBack', goBack)
 provide('ruleBack', goBack)
@@ -707,8 +700,6 @@ watch(
   () => store.page.value,
   (next, prev) => {
     if (mainEl.value && prev) scrollPositions.set(prev, mainEl.value.scrollTop)
-    if (prev) recordPageHistory(prev, next)
-    backTo.value = pageStack[pageStack.length - 1] ?? null
     void restorePageScroll(next)
   },
 )
@@ -739,19 +730,25 @@ interface BillowHistoryState {
   billow: 'base' | 'guard'
 }
 
+/** One place back can return to. Settings steps carry the sub-page that was open (phone). */
+interface BackStep {
+  page: PageId
+  tab?: SettingsTab
+}
+
 let historyReady = false
-let ignorePageHistory = false
+let ignoreHistory = false
 let guardActive = false
 let releaseLayerWatch: (() => void) | null = null
 let releaseInsets: (() => void) | null = null
 let releaseTray: (() => void) | null = null
 let unmounted = false
 const MAX_PAGE_HISTORY = 100
-const pageStack: PageId[] = []
+const pageStack: BackStep[] = []
 
-function rememberPage(page: PageId) {
+function rememberStep(page: PageId, tab: SettingsTab) {
   if (pageStack.length === MAX_PAGE_HISTORY) pageStack.shift()
-  pageStack.push(page)
+  pageStack.push(page === 'settings' ? { page, tab } : { page })
 }
 
 function pushHistory(state: BillowHistoryState) {
@@ -777,43 +774,65 @@ function ensureGuard() {
   pushHistory({ billow: 'guard' })
 }
 
-function recordPageHistory(prev: PageId, next: PageId) {
-  if (!historyReady || ignorePageHistory) {
-    ignorePageHistory = false
-    return
-  }
-  if (prev !== next) rememberPage(prev)
-  ensureGuard()
+/** Go to an earlier step without recording it as a new one. */
+function restoreStep(step: BackStep) {
+  const tab = step.tab ?? store.settingsTab.value
+  // An unchanged location triggers no watcher, so the flag would swallow the next real step.
+  ignoreHistory = step.page !== store.page.value || tab !== store.settingsTab.value
+  store.settingsTab.value = tab
+  store.go(step.page)
+  backStep.value = pageStack.at(-1) ?? null
 }
 
 /**
- * Phone settings drill into kernel/TUN/DNS sub-pages. Entering one records a
- * `settings` step so system back returns to the settings list first.
+ * Record where the user came from. Pages always count; on phones so do the
+ * settings list and Diagnostics, which drill into sub-pages. Arriving on a
+ * sub-page from another page puts the settings list in between.
  */
 watch(
-  () => store.settingsTab.value,
-  (next, prev) => {
-    if (!compact.value || store.page.value !== 'settings' || !historyReady) return
-    if (prev === 'home' && next !== 'home') {
-      rememberPage('settings')
-      ensureGuard()
+  [store.page, store.settingsTab] as const,
+  ([page, tab], [prevPage, prevTab]) => {
+    if (!historyReady || ignoreHistory) {
+      ignoreHistory = false
+    } else {
+      const drills = compact.value && page === 'settings' && tab !== 'home'
+      if (prevPage !== page) {
+        rememberStep(prevPage, prevTab)
+        if (drills) rememberStep('settings', 'home')
+      } else if (drills && (prevTab === 'home' || prevTab === 'tools')) {
+        rememberStep('settings', prevTab)
+      }
+      if (pageStack.length > 0) ensureGuard()
     }
+    backStep.value = pageStack.at(-1) ?? null
   },
 )
 
-/** Phone settings sub-page back: consume the recorded step when it is on top, else just switch. */
+/** Phone settings sub-page back: return to the step that opened it, else the settings list. */
 function settingsBack() {
-  if (store.isIos.value) {
-    if (pageStack.at(-1) === 'settings') pageStack.pop()
-    backTo.value = pageStack.at(-1) ?? null
-    store.settingsTab.value = 'home'
+  const top = pageStack.at(-1)
+  if (top?.page !== 'settings') {
+    restoreStep({ page: 'settings', tab: 'home' })
     return
   }
-  if (historyReady && guardActive && pageStack[pageStack.length - 1] === 'settings') {
+  if (!store.isIos.value && historyReady && guardActive) {
     window.history.back()
     return
   }
-  store.settingsTab.value = 'home'
+  pageStack.pop()
+  restoreStep(top)
+}
+/** Name of the page a settings sub-page goes back to. */
+provide('settingsBackLabel', computed(() => (backStep.value?.tab === 'tools' ? tr('诊断工具') : tr('设置'))))
+
+/** Re-tapping Settings pops to its list and drops the steps recorded inside it. */
+function popToSettingsRoot() {
+  while (pageStack.length > 0) {
+    const { page } = pageStack.at(-1)!
+    if (page !== 'settings' && !TOOL_PAGES.includes(page)) break
+    pageStack.pop()
+  }
+  restoreStep({ page: 'settings', tab: 'home' })
 }
 provide('settingsBack', settingsBack)
 
@@ -860,9 +879,9 @@ function selectMobileTab(id: PageId) {
     // Native UITabBarController convention: tapping the active tab pops to its root or scrolls to top.
     if (id === 'settings' && (TOOL_PAGES.includes(store.page.value) || store.settingsTab.value !== 'home')) {
       if (store.isIos.value) haptic('light')
-      store.settingsTab.value = 'home'
-      if (store.page.value !== 'settings') store.go('settings')
-      else scrollMainToTop(true)
+      const samePage = store.page.value === 'settings'
+      popToSettingsRoot()
+      if (samePage) scrollMainToTop(true)
       return
     }
     if ((mainEl.value?.scrollTop ?? 0) > 0) {
@@ -892,15 +911,8 @@ function onPopState() {
     return
   }
   const previous = pageStack.pop()
-  backTo.value = pageStack[pageStack.length - 1] ?? null
-  if (previous === 'settings' && store.page.value === 'settings' && store.settingsTab.value !== 'home') {
-    store.settingsTab.value = 'home'
-    if (pageStack.length > 0 || layerDepth() > 0) ensureGuard()
-    return
-  }
-  if (previous != null) {
-    ignorePageHistory = true
-    store.go(previous)
+  if (previous) {
+    restoreStep(previous)
     if (pageStack.length > 0 || layerDepth() > 0) ensureGuard()
     return
   }

@@ -240,7 +240,7 @@ const SECTIONS: { id: string; title: string; fields: Field[]; desktopOnly?: bool
       { path: 'ipv6', label: 'IPv6', get fallback() { return tr('开启') }, to: at('network', 'ipv6') },
       { path: 'unified-delay', get label() { return tr('统一延迟') }, get fallback() { return tr('关闭') }, to: at('nodes', 'unified-delay') },
       { path: 'tcp-concurrent', get label() { return tr('TCP 并发') }, get fallback() { return tr('关闭') }, to: at('network', 'tcp-concurrent') },
-      { path: 'find-process-mode', get label() { return tr('进程匹配') }, get fallback() { return tr('自动') }, to: at('dns', 'process-mode') },
+      { path: 'find-process-mode', get label() { return tr('进程匹配') }, get fallback() { return tr('自动') }, to: at('network', 'process-mode') },
       { path: 'global-ua', get label() { return tr('外部资源 UA') } },
       { path: 'etag-support', get label() { return tr('ETag 缓存') } },
     ],

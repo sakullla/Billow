@@ -9,10 +9,9 @@ import { t, tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
 import { useServerMode } from '../../lib/webSession'
 import { useStore } from '../../lib/store'
-import WifiSceneSection from './WifiSceneSection.vue'
 import type { LanguagePreference } from '../../lib/types'
 
-/** 通用: startup, window, language, features and automation; appearance and stats have their own pages. */
+/** 通用: startup, window, language, features and shortcuts. */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 const serverMode = useServerMode()
@@ -242,8 +241,6 @@ function confirmDisableTailscaleAction() {
       </button>
     </template>
   </Modal>
-
-  <WifiSceneSection v-if="!serverMode" :compact="compact" />
 
   <SettingsSection v-if="openShortcuts && !compact" :title="tr('键盘')">
     <SettingsRow

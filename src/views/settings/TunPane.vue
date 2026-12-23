@@ -2,12 +2,12 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
 import Menu, { type MenuItem } from '../../components/Menu.vue'
-import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
 import ListEditorDialog from '../../components/settings/ListEditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
+import ResetSection from './ResetSection.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
 import { locale, tr } from '../../lib/i18n'
 import { serviceFailure, serviceFailureText, serviceProgressText } from '../../lib/serviceRepair'
@@ -301,9 +301,29 @@ function routeValue(key: 'route_exclude_address' | 'route_address', config: stri
   return config?.length ? tr('跟随配置') : tr('未设置')
 }
 
-const confirmReset = ref(false)
+/** Mirrors `defaultTun()`: every field it rewrites, and the neighbours it leaves alone. */
+const resetScope = computed(() =>
+  isAppleTunnel.value
+    ? {
+        resets: [tr('不走 TUN 的地址'), 'MTU', tr('DNS 劫持')],
+        keeps: [tr('VPN 断开时阻断网络'), ...(showDesktopAppSplit.value ? [tr('分应用 / 分进程分流')] : [])],
+      }
+    : {
+        resets: [
+          tr('自动设置路由'),
+          tr('协议栈'),
+          tr('严格路由'),
+          tr('不走 TUN 的地址'),
+          tr('只让这些地址走 TUN'),
+          tr('自动选择出口网卡'),
+          tr('DNS 劫持'),
+          'MTU',
+          tr('网卡名称'),
+        ],
+        keeps: [tr('TUN 开关'), 'Kill Switch', tr('分应用 / 分进程分流')],
+      },
+)
 async function resetTun() {
-  confirmReset.value = false
   await save({ tun: defaultTun() }, tr('已恢复默认设置'))
 }
 
@@ -810,7 +830,6 @@ watch(
     </SettingsSection>
 
     <SettingsSection collapsible :customized="tunAdvancedCount > 0" :title="tunAdvancedTitle" :summary="tunAdvancedSummary" data-testid="tun-advanced">
-      <KillSwitchRow setting="kill-switch" />
       <SettingsRow v-if="rustKernel" :title="tr('协议栈')" :description="tr('Billow Rust 使用内置用户态 IP 协议栈处理 TUN 数据包')" setting="tun-stack" />
       <SettingsRow v-else :title="tr('协议栈')" :description="STACK_HINTS[tun.stack]" setting="tun-stack" stacked>
         <Segmented
@@ -919,12 +938,14 @@ watch(
       </SettingsRow>
     </SettingsSection>
 
-    <div class="settings-pane-foot">
-      <button type="button" class="btn ghost sm" data-testid="reset-tun" @click="confirmReset = true">
-        <Icon name="refresh" :size="14" />{{ tr('恢复默认设置') }}
-      </button>
-    </div>
     </template>
+
+    <!-- Right below the groups it resets; the protections and split routing after it are not touched. -->
+    <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
+
+    <SettingsSection v-if="!isAppleTunnel" :title="tr('断网保护')" data-testid="kill-switch-section">
+      <KillSwitchRow setting="kill-switch" />
+    </SettingsSection>
 
     <!-- Desktop per-app / per-process split routing (R6) -->
     <SettingsSection
@@ -1083,12 +1104,6 @@ watch(
       </template>
     </SettingsSection>
 
-    <div v-if="isAppleTunnel" class="settings-pane-foot">
-      <button type="button" class="btn ghost sm" data-testid="reset-tun" @click="confirmReset = true">
-        <Icon name="refresh" :size="14" />{{ tr('恢复默认设置') }}
-      </button>
-    </div>
-
     <ListEditorDialog
       :open="Boolean(editor)"
       :title="editor?.title ?? ''"
@@ -1103,14 +1118,6 @@ watch(
       @save="saveList"
       @close="editing = null"
     />
-
-    <Modal :open="confirmReset" :title="tr('恢复 TUN 默认设置')" @close="confirmReset = false">
-      <p class="small">{{ tr('协议栈、路由、DNS 劫持、MTU 与路由范围都会恢复为默认值。TUN 的开关状态不变。') }}</p>
-      <template #footer>
-        <button type="button" class="btn ghost" @click="confirmReset = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn danger" data-testid="confirm-reset-tun" @click="resetTun">{{ tr('恢复默认') }}</button>
-      </template>
-    </Modal>
   </div>
 </template>
 

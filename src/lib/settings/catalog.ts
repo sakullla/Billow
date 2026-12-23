@@ -3,14 +3,12 @@ import type { NetworkCheckTab, SettingsTab } from '../store'
 import type { KernelEngine } from '../types'
 
 /**
- * Settings information architecture (v7): five cohesive categories across
- * desktop single-row scrollable navigation and mobile grouped lists, owning all
- * twelve panes (`SETTINGS_PANES`) and every searchable row (`SETTINGS_INDEX`).
- * Tailscale is opt-in (default off, leaving 4 desktop tabs by default). Every
- * searchable row carries a stable id that the page renders as `data-setting`,
- * so search results, error banners and the effective-config viewer can all
- * jump to the exact row. Pane ids (`appearance`, `stats`, `tun`, `dns`,
- * `nodes`, `tailscale`, `backup`, `about`) and legacy tab names (`behavior`)
+ * Settings information architecture (v8): seven categories by purpose, plus
+ * opt-in Tailscale, shared by the desktop category bar and the phone list. They
+ * own all twelve panes (`SETTINGS_PANES`) and every searchable row
+ * (`SETTINGS_INDEX`). Each row carries a stable id that the page renders as
+ * `data-setting`, so search results, error banners and the effective-config
+ * viewer can jump to the exact row. Pane ids and legacy tab names (`behavior`)
  * stay accepted and resolve to their owning category.
  */
 
@@ -69,13 +67,13 @@ const applePacketTunnel = (ctx: PlatformContext) => Boolean(ctx.ios || ctx.packe
 const tunEditable = (ctx: PlatformContext) => desktopTakeover(ctx) || applePacketTunnel(ctx)
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
-  { id: 'general', label: () => tr('常规'), description: () => tr('启动、窗口、语言与自动化') },
-  { id: 'appearance', label: () => tr('外观'), description: () => tr('主题与配色方案') },
+  { id: 'general', label: () => tr('常规'), description: () => tr('启动、窗口、语言与功能开关') },
+  { id: 'appearance', label: () => tr('外观'), description: () => tr('主题、配色与界面密度') },
   { id: 'stats', label: () => tr('首页与统计'), description: () => tr('出口 IP、流量历史与洞察') },
   { id: 'proxy', label: () => tr('系统代理'), description: () => tr('代理主机、PAC 与绕过列表'), when: (ctx) => !ctx.server && desktopTakeover(ctx) },
   { id: 'tun', label: () => tr('TUN 模式'), description: () => tr('用虚拟网卡接管全部流量'), when: tunEditable },
-  { id: 'network', label: () => tr('端口与局域网'), description: () => tr('代理端口、局域网共享与 IPv6') },
-  { id: 'nodes', label: () => tr('节点与测速'), description: () => tr('节点切换、延迟测试与订阅') },
+  { id: 'network', label: () => tr('网络'), description: () => tr('代理端口、局域网、Wi-Fi 场景与 IPv6') },
+  { id: 'nodes', label: () => tr('节点与订阅'), description: () => tr('节点切换、延迟测试与订阅') },
   { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探') },
   { id: 'tailscale', label: () => 'Tailscale', description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') },
   { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护') },
@@ -87,9 +85,17 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: 'general',
     label: () => tr('通用'),
-    description: (ctx) => (ctx?.android || ctx?.ios ? tr('启动、语言、外观与流量统计') : tr('启动、窗口、外观、功能与统计')),
+    description: (ctx) => (ctx?.android || ctx?.ios ? tr('启动、语言与功能开关') : tr('启动、窗口、语言与功能开关')),
     icon: 'sliders',
-    panes: ['general', 'appearance', 'stats'],
+    panes: ['general'],
+    group: 'app',
+  },
+  {
+    id: 'appearance',
+    label: () => tr('外观与首页'),
+    description: () => tr('主题、配色、首页信息与流量统计'),
+    icon: 'sun',
+    panes: ['appearance', 'stats'],
     layout: 'tabs',
     group: 'app',
   },
@@ -105,11 +111,19 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   },
   {
     id: 'network',
-    label: () => tr('网络与节点'),
-    description: () => tr('代理端口、局域网、DNS、嗅探与测速'),
+    label: () => tr('网络与 DNS'),
+    description: () => tr('端口、局域网、Wi-Fi 场景、DNS 与嗅探'),
     icon: 'network',
-    panes: ['network', 'dns', 'nodes'],
+    panes: ['network', 'dns'],
     layout: 'tabs',
+    group: 'connection',
+  },
+  {
+    id: 'nodes',
+    label: () => tr('节点与订阅'),
+    description: () => tr('节点切换、延迟测试与订阅'),
+    icon: 'zap',
+    panes: ['nodes'],
     group: 'connection',
   },
   {
@@ -123,10 +137,18 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   },
   {
     id: 'kernel',
-    label: () => tr('系统与关于'),
-    description: () => tr('内核维护、备份同步、更新与数据目录'),
+    label: () => tr('内核'),
+    description: () => tr('内核版本、日志与运行维护'),
     icon: 'cpu',
-    panes: ['kernel', 'backup', 'about'],
+    panes: ['kernel'],
+    group: 'system',
+  },
+  {
+    id: 'backup',
+    label: () => tr('备份与关于'),
+    description: () => tr('备份同步、应用更新与数据目录'),
+    icon: 'database',
+    panes: ['backup', 'about'],
     layout: 'tabs',
     group: 'system',
   },
@@ -140,7 +162,7 @@ export const CATEGORY_GROUPS: readonly { id: CategoryGroup; label: () => string 
 ]
 
 /** Legacy tab names that no longer exist as panes, and the pane that owns their rows now. */
-const LEGACY_TABS: Partial<Record<CategoryId, CategoryId>> = { behavior: 'nodes' }
+export const SETTINGS_TAB_ALIASES: Readonly<Partial<Record<SettingsTab, CategoryId>>> = { behavior: 'nodes' }
 
 export function visibleCategories(ctx: PlatformContext): SettingsCategory[] {
   return SETTINGS_CATEGORIES.filter((category) => !category.when || category.when(ctx))
@@ -157,7 +179,7 @@ export function groupedCategories(ctx: PlatformContext): { id: CategoryGroup; la
 }
 
 export function paneOf(id: CategoryId): SettingsPane {
-  const resolved = LEGACY_TABS[id] ?? id
+  const resolved = SETTINGS_TAB_ALIASES[id] ?? id
   return SETTINGS_PANES.find((pane) => pane.id === resolved) ?? SETTINGS_PANES[0]!
 }
 
@@ -169,7 +191,7 @@ export function visiblePanes(category: SettingsCategory, ctx: PlatformContext): 
 /** The page that shows a tab. Pane ids (`tun`) and legacy names (`behavior`) resolve to their page. */
 export function categoryOf(tab: SettingsTab): SettingsCategory {
   if (tab === 'home' || tab === 'tools') return SETTINGS_CATEGORIES[0]!
-  const resolved = LEGACY_TABS[tab] ?? tab
+  const resolved = SETTINGS_TAB_ALIASES[tab] ?? tab
   return (
     SETTINGS_CATEGORIES.find((category) => category.id === resolved || category.panes.includes(resolved)) ?? SETTINGS_CATEGORIES[0]!
   )
@@ -209,6 +231,14 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   // 外观
   { id: 'theme', tab: 'appearance', title: () => tr('主题'), description: () => tr('浅色、深色或跟随系统'), keywords: 'theme dark light 深色 浅色 外观' },
   { id: 'palette', tab: 'appearance', title: () => tr('配色方案'), description: () => tr('碧潮、晴空蓝、星夜靛、暖砂陶、绯莓、墨韵'), keywords: 'palette color scheme accent 配色 颜色 外观 碧潮 晴空蓝 星夜靛 暖砂陶 绯莓 墨韵' },
+  {
+    id: 'density',
+    tab: 'appearance',
+    title: () => tr('界面密度'),
+    description: () => tr('自动、紧凑、标准或宽松'),
+    keywords: 'density compact standard comfortable spacing size 密度 紧凑 标准 宽松 间距 行高',
+    when: (ctx) => desktop(ctx) && !ctx.compact,
+  },
   // 通用
   { id: 'language', tab: 'general', title: () => tr('界面语言'), keywords: 'language english 中文 语言' },
   { id: 'shortcuts', tab: 'general', title: () => tr('键盘快捷键'), keywords: 'shortcut hotkey keyboard 快捷键 热键 全局', when: notCompact },
@@ -283,7 +313,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'app split process exclude include bypass direct 分应用 分进程 进程分流 绕过 仅代理',
     when: desktop,
   },
-  // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms show it on the ports & LAN page.
+  // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms show it on the network page.
   {
     id: 'kill-switch',
     tab: 'tun',
@@ -333,7 +363,7 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'tailscale coexistence official app 共存 官方客户端 旁路',
     requires: { setting: 'tailscale-feature', hint: () => tr('请先开启「Tailscale」') },
   },
-  // 端口与局域网
+  // 网络
   { id: 'mixed-port', tab: 'network', title: () => tr('混合代理端口'), keywords: 'mixed-port port 端口 7890' },
   { id: 'extra-ports', tab: 'network', title: () => tr('更多端口与出口'), description: () => tr('SOCKS / HTTP 端口、出口网卡与路由标记'), keywords: 'socks-port port redir tproxy interface-name routing-mark 网卡 端口', when: desktop },
   { id: 'allow-lan', tab: 'network', title: () => tr('局域网连接'), keywords: 'allow-lan lan share 共享 局域网' },
@@ -351,12 +381,13 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   {
     id: 'wifi-scene',
     when: localApp,
-    tab: 'general',
+    tab: 'network',
     title: () => tr('Wi-Fi 场景自动化'),
     description: () => tr('接入受信任 Wi-Fi（SSID）时自动切直连或断开代理，离开自动恢复'),
     keywords: 'wifi ssid trusted scene automation on-demand 场景 自动化 受信任 旁路由 软路由 按需',
   },
-  // 节点与测速（sniffer / process-mode 属于 DNS 与嗅探）
+  { id: 'process-mode', tab: 'network', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktopTakeover },
+  // 节点与订阅；域名嗅探在 DNS 子页
   { id: 'node-switch', tab: 'nodes', title: () => tr('切换节点后重连'), keywords: 'reconnect close connections 断开' },
   { id: 'test-url', tab: 'nodes', title: () => tr('测速地址'), keywords: 'url test delay latency 延迟 测速' },
   { id: 'test-timeout', tab: 'nodes', title: () => tr('测速超时'), keywords: 'timeout 超时' },
@@ -369,7 +400,6 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     keywords: 'sniff ports force-domain skip-domain override-destination',
     requires: { setting: 'sniffer', hint: () => tr('请先开启「域名嗅探」') },
   },
-  { id: 'process-mode', tab: 'dns', title: () => tr('进程匹配'), keywords: 'find-process-mode process 进程', when: desktopTakeover },
   { id: 'subscription-ua', tab: 'nodes', title: () => tr('订阅 User-Agent'), keywords: 'user-agent ua subscription 订阅' },
   {
     id: 'insecure-node-marks',

@@ -9,7 +9,7 @@ import { tr } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
 import type { WifiSceneAction } from '../../lib/types'
 
-/** Wi-Fi scene automation (R5): an automation preference, shown on the General page. */
+/** Wi-Fi scene automation (R5): shown on the Network page. */
 defineProps<{ compact?: boolean }>()
 const store = useStore()
 

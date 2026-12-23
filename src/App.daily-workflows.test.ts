@@ -823,9 +823,7 @@ describe('Daily UI/UX workflows (R1–R5)', () => {
 
       await wrapper.find('.tabbar [data-page="settings"]').trigger('click')
       await flushPromises()
-      await wrapper.get('[data-testid="open-tools"]').trigger('click')
-      await flushPromises()
-      await wrapper.find('[data-tool="connections"]').trigger('click')
+      await wrapper.get('[data-tool="connections"]').trigger('click')
       await settle(1100)
 
       await wrapper.find('[data-testid="connection-search"]').setValue('t.me')

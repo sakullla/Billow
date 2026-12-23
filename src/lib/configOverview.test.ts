@@ -136,7 +136,7 @@ describe('config overview', () => {
     }
     const tabOf = (path: string) => targets.find((item) => item.path === path)?.to.tab
     expect(tabOf('sniffer.enable')).toBe('dns')
-    expect(tabOf('find-process-mode')).toBe('dns')
+    expect(tabOf('find-process-mode')).toBe('network')
     expect(tabOf('unified-delay')).toBe('nodes')
     expect(tabOf('mixed-port')).toBe('network')
   })

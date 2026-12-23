@@ -7,10 +7,11 @@ import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { tr } from '../../lib/i18n'
 import { PALETTE_LIST } from '../../lib/palettes'
 import { useStore } from '../../lib/store'
+import { density, densityPreference, setDensityPreference, type DensityPreference } from '../../lib/ui/density'
 import type { ThemePreference } from '../../lib/types'
 
-/** 外观: light/dark/system theme and the accent palette, nothing else. */
-defineProps<{ compact?: boolean }>()
+/** 外观: theme, interface density (desktop) and the accent palette. */
+const props = defineProps<{ compact?: boolean }>()
 const store = useStore()
 
 const THEMES = computed<{ id: ThemePreference; label: string; icon: string }[]>(() => [
@@ -18,6 +19,19 @@ const THEMES = computed<{ id: ThemePreference; label: string; icon: string }[]>(
   { id: 'light', label: tr('浅色'), icon: 'sun' },
   { id: 'dark', label: tr('深色'), icon: 'moon' },
 ])
+// Phone and tablet layouts keep their touch sizes, so there is nothing to choose there.
+const showDensity = computed(() => !props.compact && !store.isAndroid.value && !store.isIos.value)
+const DENSITIES = computed<{ id: DensityPreference; label: string }[]>(() => [
+  { id: 'auto', label: tr('自动') },
+  { id: 'compact', label: tr('紧凑') },
+  { id: 'standard', label: tr('标准') },
+  { id: 'comfortable', label: tr('宽松') },
+])
+const densityDescription = computed(() =>
+  densityPreference.value === 'auto'
+    ? tr('按屏幕分辨率、缩放倍率和窗口大小选择，当前为{0}', { 0: DENSITIES.value.find((item) => item.id === density.value)!.label })
+    : tr('固定使用所选密度，只保存在本机'),
+)
 const PALETTE_OPTIONS = computed(() =>
   PALETTE_LIST.map((meta) => ({
     id: meta.id,
@@ -40,6 +54,16 @@ const PALETTE_OPTIONS = computed(() =>
   <SettingsSection data-testid="appearance-settings">
     <SettingsRow :title="tr('主题')" setting="theme" :stacked="compact">
       <Segmented :model-value="store.theme.value" :options="THEMES" size="sm" :label="tr('主题')" @update:model-value="store.setTheme" />
+    </SettingsRow>
+    <SettingsRow v-if="showDensity" :title="tr('界面密度')" :description="densityDescription" setting="density" data-testid="density-setting">
+      <Segmented
+        :model-value="densityPreference"
+        :options="DENSITIES"
+        size="sm"
+        :label="tr('界面密度')"
+        data-testid="density-select"
+        @update:model-value="setDensityPreference"
+      />
     </SettingsRow>
     <SettingsRow
       :title="tr('配色方案')"

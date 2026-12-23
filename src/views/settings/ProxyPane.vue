@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import Icon from '../../components/Icon.vue'
-import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
 import UwpLoopbackDialog from '../../components/UwpLoopbackDialog.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
+import ResetSection from './ResetSection.vue'
 import { bypassOverride } from '../../lib/bypass'
 import { locale, tr } from '../../lib/i18n'
 import { useSettingsSave } from '../../lib/settings/save'
@@ -214,10 +214,16 @@ function bypassToOverride() {
   store.go('profiles')
 }
 
-// ── Restore defaults (host, mode, PAC and bypass) after a confirmation.
-const confirmReset = ref(false)
+// ── Restore defaults (guard, mode, PAC, bypass and host) after a confirmation.
+const resetScope = computed(() => ({
+  resets: [tr('系统代理守卫（恢复为关闭）'), tr('代理模式'), tr('PAC 脚本'), tr('代理绕过列表'), tr('代理主机')],
+  keeps: [
+    tr('系统代理开关'),
+    ...(isWindows.value ? [tr('UWP 工具')] : []),
+    ...(proxy.value.tailscale_bypass ? [tr('Tailscale 官方客户端共存')] : []),
+  ],
+}))
 async function resetProxy() {
-  confirmReset.value = false
   host.value = defaultSystemProxy().host
   const defaults = defaultSystemProxy()
   if (proxy.value.tailscale_bypass) defaults.tailscale_bypass = proxy.value.tailscale_bypass
@@ -371,11 +377,7 @@ const uwpOpen = ref(false)
       </SettingsRow>
     </SettingsSection>
 
-    <div class="settings-pane-foot">
-      <button type="button" class="btn ghost sm" data-testid="reset-proxy" @click="confirmReset = true">
-        <Icon name="refresh" :size="14" />{{ tr('恢复默认设置') }}
-      </button>
-    </div>
+    <ResetSection name="proxy" :title="tr('恢复系统代理默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetProxy" />
 
     <EditorDialog
       :open="pacOpen"
@@ -478,13 +480,6 @@ const uwpOpen = ref(false)
       </div>
     </EditorDialog>
 
-    <Modal :open="confirmReset" :title="tr('恢复系统代理默认设置')" @close="confirmReset = false">
-      <p class="small">{{ tr('代理主机、代理模式、PAC 脚本和绕过列表都会恢复为默认值。系统代理的开关状态不变。') }}</p>
-      <template #footer>
-        <button type="button" class="btn ghost" @click="confirmReset = false">{{ tr('取消') }}</button>
-        <button type="button" class="btn danger" data-testid="confirm-reset-proxy" @click="resetProxy">{{ tr('恢复默认') }}</button>
-      </template>
-    </Modal>
     <UwpLoopbackDialog :open="uwpOpen" @close="uwpOpen = false" />
   </div>
 </template>
