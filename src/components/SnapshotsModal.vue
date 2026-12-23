@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { formatBytes, formatClock, formatDate, formatRelative } from '../lib/format'
 import { tr } from '../lib/i18n'
 import { computeLineDiff } from '../lib/lineDiff'
@@ -266,6 +266,28 @@ function onScopeFilterChange(value: string | number) {
   void loadList()
 }
 
+const diffRow = ref<HTMLElement[]>([])
+
+/** Bring the panel into view: once when it opens, again when its content has its final height. */
+async function revealDiff() {
+  await nextTick()
+  const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+  diffRow.value[0]?.scrollIntoView?.({ block: 'nearest', behavior: reduceMotion ? 'auto' : 'smooth' })
+}
+
+function closeDiff() {
+  ++diffSeq
+  diffTarget.value = null
+  diffView.value = null
+  diffError.value = null
+  diffLoading.value = false
+}
+
+function toggleDiff(meta: SnapshotMeta) {
+  if (diffTarget.value?.id === meta.id) closeDiff()
+  else void openDiff(meta)
+}
+
 async function openDiff(meta: SnapshotMeta) {
   const seq = ++diffSeq
   diffTarget.value = meta
@@ -273,6 +295,7 @@ async function openDiff(meta: SnapshotMeta) {
   diffError.value = null
   diffTab.value = 'diff'
   diffLoading.value = true
+  void revealDiff()
   try {
     const view = await store.snapshotDiff(meta.id)
     if (seq !== diffSeq) return
@@ -281,7 +304,10 @@ async function openDiff(meta: SnapshotMeta) {
     if (seq !== diffSeq) return
     diffError.value = error instanceof Error ? error.message : String(error)
   } finally {
-    if (seq === diffSeq) diffLoading.value = false
+    if (seq === diffSeq) {
+      diffLoading.value = false
+      void revealDiff()
+    }
   }
 }
 
@@ -469,9 +495,8 @@ async function confirmClear() {
       </div>
 
       <ul v-else class="snap-list" data-testid="snapshots-list">
+        <template v-for="meta in snapshots" :key="meta.id">
         <li
-          v-for="meta in snapshots"
-          :key="meta.id"
           class="snap-card"
           :class="{ active: diffTarget?.id === meta.id }"
           :data-snapshot-id="meta.id"
@@ -500,7 +525,8 @@ async function confirmClear() {
               type="button"
               class="btn ghost sm"
               :data-testid="`snapshot-diff-${meta.id}`"
-              @click="openDiff(meta)"
+              :aria-expanded="diffTarget?.id === meta.id"
+              @click="toggleDiff(meta)"
             >
               <Icon name="code" :size="13" />{{ tr('对比差异') }}
             </button>
@@ -525,86 +551,87 @@ async function confirmClear() {
             </button>
           </div>
         </li>
-      </ul>
+        <!-- The diff opens right under its own row; below the whole list it stayed out of view. -->
+        <li v-if="diffTarget?.id === meta.id" ref="diffRow" class="snap-diff-row">
+          <section
+            class="override-preview snap-diff-panel"
+            data-testid="snapshot-diff-panel"
+            aria-live="polite"
+          >
+            <header>
+              <strong class="small">
+                {{ triggerLabel(diffTarget.trigger) }} · {{ scopeBadgeLabel(diffTarget) }}
+              </strong>
+              <span class="grow" />
+              <Segmented
+                v-if="diffView"
+                v-model="diffTab"
+                :options="DIFF_TABS"
+                size="sm"
+                :label="tr('查看方式')"
+                data-testid="snapshot-diff-mode"
+              />
+              <button
+                v-if="diffView?.snapshot_text"
+                type="button"
+                class="btn ghost xs"
+                @click="copySnapshotText"
+              >
+                <Icon name="copy" :size="13" />{{ tr('复制') }}
+              </button>
+              <button
+                type="button"
+                class="btn primary xs"
+                :disabled="rollingBack"
+                data-testid="snapshot-diff-rollback"
+                @click="rollbackTarget = diffTarget"
+              >
+                <Icon name="undo" :size="13" />{{ tr('回滚到此快照') }}
+              </button>
+              <button
+                type="button"
+                class="icon-btn sm"
+                :aria-label="tr('关闭差异')"
+                @click="closeDiff"
+              >
+                <Icon name="x" :size="14" />
+              </button>
+            </header>
 
-      <!-- Diff Comparison Panel -->
-      <section
-        v-if="diffTarget"
-        class="override-preview snap-diff-panel"
-        data-testid="snapshot-diff-panel"
-        aria-live="polite"
-      >
-        <header>
-          <strong class="small">
-            {{ triggerLabel(diffTarget.trigger) }} · {{ scopeBadgeLabel(diffTarget) }}
-          </strong>
-          <span class="grow" />
-          <Segmented
-            v-if="diffView"
-            v-model="diffTab"
-            :options="DIFF_TABS"
-            size="sm"
-            :label="tr('查看方式')"
-            data-testid="snapshot-diff-mode"
-          />
-          <button
-            v-if="diffView?.snapshot_text"
-            type="button"
-            class="btn ghost xs"
-            @click="copySnapshotText"
-          >
-            <Icon name="copy" :size="13" />{{ tr('复制') }}
-          </button>
-          <button
-            type="button"
-            class="btn primary xs"
-            :disabled="rollingBack"
-            data-testid="snapshot-diff-rollback"
-            @click="rollbackTarget = diffTarget"
-          >
-            <Icon name="undo" :size="13" />{{ tr('回滚到此快照') }}
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm"
-            :aria-label="tr('关闭差异')"
-            @click="diffTarget = null; diffView = null"
-          >
-            <Icon name="x" :size="14" />
-          </button>
-        </header>
-
-        <div v-if="diffLoading" class="muted small snap-diff-loading">
-          <span class="spinner xs" /> {{ tr('正在计算差异…') }}
-        </div>
-        <p v-else-if="diffError" class="field-error small" role="alert" data-testid="snapshot-diff-error">
-          <Icon name="alert" :size="13" /> {{ diffError }}
-        </p>
-        <template v-else-if="diffView">
-          <div v-if="diffTab === 'diff' && lineDiff" class="override-diff" data-testid="snapshot-diff-view">
-            <div v-if="!lineDiff.lines.length" class="override-diff-empty muted small">
-              {{ tr('该快照内容与当前状态一致，没有差异。') }}
+            <div v-if="diffLoading" class="muted small snap-diff-loading">
+              <span class="spinner xs" /> {{ tr('正在计算差异…') }}
             </div>
-            <template v-else>
-              <div class="override-diff-stats small mono">
-                <span class="muted">{{ tr('相对当前状态：') }}</span>
-                <span class="diff-stat-add">+{{ lineDiff.added }}</span>
-                <span class="diff-stat-del">-{{ lineDiff.removed }}</span>
+            <p v-else-if="diffError" class="field-error small" role="alert" data-testid="snapshot-diff-error">
+              <Icon name="alert" :size="13" /> {{ diffError }}
+            </p>
+            <template v-else-if="diffView">
+              <div v-if="diffTab === 'diff' && lineDiff" class="override-diff" data-testid="snapshot-diff-view">
+                <div v-if="!lineDiff.lines.length" class="override-diff-empty muted small">
+                  {{ tr('该快照内容与当前状态一致，没有差异。') }}
+                </div>
+                <template v-else>
+                  <div class="override-diff-stats small mono">
+                    <span class="muted">{{ tr('相对当前状态：') }}</span>
+                    <span class="diff-stat-add">+{{ lineDiff.added }}</span>
+                    <span class="diff-stat-del">-{{ lineDiff.removed }}</span>
+                  </div>
+                  <pre class="override-diff-lines mono small"><div
+                    v-for="(line, idx) in lineDiff.lines"
+                    :key="idx"
+                    class="diff-line"
+                    :class="line.kind"
+                  ><span class="diff-sign" aria-hidden="true">{{ line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'hunk' ? '⋮' : ' ' }}</span><span class="diff-text">{{ line.text }}</span></div></pre>
+                  <p v-if="lineDiff.truncated" class="muted small override-diff-truncated">
+                    {{ tr('差异较长，已截断显示；可切换至「快照内容」查看完整文本。') }}
+                  </p>
+                </template>
               </div>
-              <pre class="override-diff-lines mono small"><div
-                v-for="(line, idx) in lineDiff.lines"
-                :key="idx"
-                class="diff-line"
-                :class="line.kind"
-              ><span class="diff-sign" aria-hidden="true">{{ line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : line.kind === 'hunk' ? '⋮' : ' ' }}</span><span class="diff-text">{{ line.text }}</span></div></pre>
-              <p v-if="lineDiff.truncated" class="muted small override-diff-truncated">
-                {{ tr('差异较长，已截断显示；可切换至「快照内容」查看完整文本。') }}
-              </p>
+              <pre v-else class="snap-raw-code mono small" data-testid="snapshot-raw-view">{{ diffView.snapshot_text }}</pre>
             </template>
-          </div>
-          <pre v-else class="snap-raw-code mono small" data-testid="snapshot-raw-view">{{ diffView.snapshot_text }}</pre>
+          </section>
+        </li>
         </template>
-      </section>
+      </ul>
     </div>
 
     <template #footer>
@@ -836,6 +863,11 @@ async function confirmClear() {
 .snap-delete-btn:focus-visible {
   color: var(--poor-ink);
   background: var(--poor-soft);
+}
+
+.snap-diff-row {
+  min-width: 0;
+  scroll-margin: 8px;
 }
 
 .snap-diff-panel {

@@ -1631,6 +1631,10 @@ describe('CustomNodesPanel & ProfilesView integration (R1–R7, R9)', () => {
     await click(`[data-testid="snapshot-diff-${snapId}"]`)
     await waitDemo(100)
     expect(find('[data-testid="snapshot-diff-view"]').textContent).toContain('snap-test.example')
+    // The panel opens directly under its own row, and the same button closes it again.
+    expect(find(`[data-snapshot-id="${snapId}"]`).nextElementSibling?.querySelector('[data-testid="snapshot-diff-panel"]')).toBeTruthy()
+    await click(`[data-testid="snapshot-diff-${snapId}"]`)
+    expect(document.querySelector('[data-testid="snapshot-diff-panel"]')).toBeNull()
 
     // Reversible rollback restores state before the rule was added and records a manual_rollback snapshot
     const countBeforeRollback = document.querySelectorAll('[data-snapshot-id]').length
