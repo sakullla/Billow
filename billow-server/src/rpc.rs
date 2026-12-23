@@ -2021,6 +2021,7 @@ impl ServerState {
                     max_bytes: opt_u64(&args, &["maxBytes", "max_bytes"])
                         .unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_BYTES),
                     run_id,
+                    test_id: opt_str(&args, &["testId", "test_id"]).map(str::to_string),
                     node: node.clone(),
                     ..source
                 };
@@ -2034,7 +2035,7 @@ impl ServerState {
                         s.book.node_probe_slots(),
                     )?
                 };
-                let cancel = probe::begin_bandwidth_test();
+                let cancel = probe::begin_bandwidth_test(config.test_id.as_deref());
                 struct Guard(Arc<AtomicBool>);
                 impl Drop for Guard {
                     fn drop(&mut self) {
@@ -2049,7 +2050,10 @@ impl ServerState {
                 };
                 to_json(target.run(&config, &cancel, &mut on_progress)?)
             }
-            "cancel_bandwidth_test" => Ok(json!(probe::cancel_bandwidth_test())),
+            "cancel_bandwidth_test" => {
+                let test_id = opt_str(&args, &["testId", "test_id"]);
+                Ok(json!(probe::cancel_bandwidth_test(test_id)))
+            }
             "leak_test" => {
                 let webrtc: Option<Vec<String>> =
                     opt_parse_field(&args, &["webrtcCandidates", "webrtc_candidates"])?;

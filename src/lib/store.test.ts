@@ -27,6 +27,7 @@ import {
   LANDING_GROUP_NAME,
   defaultSystemProxy,
   emptySnapshot,
+  normalizeBandwidthTestProgress,
   normalizeExitIp,
   normalizeSnapshot,
   type BandwidthTestOptions,
@@ -2863,6 +2864,147 @@ describe('diagnostics and protection data layer (R1–R7, R9)', () => {
 
     expect(demoOptionsFromUrl('?demo=bandwidth-upload-fail').bandwidth).toBe('upload-fail')
     expect(demoOptionsFromUrl('?demo=traffic').bandwidth).toBeUndefined()
+  })
+
+  describe('speed tests of several tabs on one backend', () => {
+    /** Two tabs. Requests of the first take `delay` ms to arrive. */
+    async function twoTabs(delay = { start: 0, cancel: 0 }) {
+      const backend = createDemoBackend({ bandwidth: 'slow' })
+      const later = (ms: number) => (ms ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve())
+      const far = {
+        ...backend,
+        bandwidthTest: async (options?: BandwidthTestOptions) => { await later(delay.start); return backend.bandwidthTest(options) },
+        cancelBandwidthTest: async (id?: string | null) => { await later(delay.cancel); return backend.cancelBandwidthTest(id) },
+      }
+      const tabs = [far, backend].map((own) => {
+        const scope = effectScope()
+        const store = scope.run(() => createStore(own))!
+        cleanup.push(() => { store.stop(); scope.stop() })
+        const events: BandwidthTestProgress[] = []
+        const run = () => {
+          const runId = store.nextBandwidthRunId()
+          store.onBandwidthTestProgress((event) => events.push(event), runId)
+          return store.bandwidthTest({ runId })
+        }
+        return { store, events, run }
+      })
+      for (const { store } of tabs) void store.start()
+      await vi.advanceTimersByTimeAsync(50)
+      await connectDemo(tabs[0]!.store)
+      return { backend, a: tabs[0]!, b: tabs[1]! }
+    }
+
+    it('shows only the progress of its own test, although the run ids repeat', async () => {
+      const { a, b } = await twoTabs({ start: 3000, cancel: 0 })
+      const testB = b.run()
+      // The test of the first tab has the same run id and is still on its way.
+      const testA = a.run()
+      await vi.advanceTimersByTimeAsync(2500)
+      expect(b.events.length).toBeGreaterThan(3)
+      expect(a.events).toEqual([])
+      void a.store.cancelBandwidthTest()
+      await vi.advanceTimersByTimeAsync(10_000)
+      await testA
+      expect(await testB).toMatchObject({ stop_reason: 'max_bytes' })
+      expect(a.events).toEqual([])
+      expect(new Set(b.events.map((event) => `${event.run_id} ${event.test_id}`)).size).toBe(1)
+      expect(b.events.at(-1)).toMatchObject({ run_id: 1, done: true, stop_reason: 'max_bytes' })
+    })
+
+    it('keeps filtering events without a test id by their run id', async () => {
+      const { backend } = setupLiveDemo()
+      let emit!: (event: BandwidthTestProgress) => void
+      vi.spyOn(backend, 'onBandwidthTestProgress').mockImplementation(async (handler) => { emit = handler; return () => {} })
+      vi.spyOn(backend, 'bandwidthTest').mockReturnValue(new Promise(() => {}))
+      const store = createStore(backend)
+      cleanup.push(() => store.stop())
+      void store.start()
+      await vi.advanceTimersByTimeAsync(50)
+      const seen: (number | null)[] = []
+      store.onBandwidthTestProgress((event) => seen.push(event.run_id))
+      void store.bandwidthTest({ runId: 2 })
+      for (const run_id of [1, 2]) emit(normalizeBandwidthTestProgress({ run_id, url: 'https://example.com' })!)
+      emit(normalizeBandwidthTestProgress({ run_id: 2, test_id: 'another tab', url: 'https://example.com' })!)
+      expect(seen).toEqual([2])
+    })
+
+    it('never cancels the test of another tab, however late the cancel arrives', async () => {
+      const { a, b } = await twoTabs({ start: 0, cancel: 300 })
+      const testA = a.run()
+      await vi.advanceTimersByTimeAsync(100)
+      void a.store.cancelBandwidthTest()
+      await vi.advanceTimersByTimeAsync(100)
+      const testB = b.run()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(await testA).toMatchObject({ stop_reason: 'cancelled' })
+      expect(await testB).toMatchObject({ stop_reason: 'max_bytes' })
+    })
+
+    it('cancels a test whose start arrives after the cancel, without superseding the running one', async () => {
+      const { a, b } = await twoTabs({ start: 500, cancel: 0 })
+      const testA = a.run()
+      void a.store.cancelBandwidthTest()
+      const testB = b.run()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(await testA).toMatchObject({ stop_reason: 'cancelled', total_bytes: 0 })
+      expect(await testB).toMatchObject({ stop_reason: 'max_bytes' })
+    })
+
+    it('starts the next test of a tab once the cancel has arrived, so that the earlier one cannot supersede it', async () => {
+      const delay = { start: 500, cancel: 700 }
+      const { a } = await twoTabs(delay)
+      const first = a.run()
+      void a.store.cancelBandwidthTest()
+      // Sent at once, this one would arrive before the first and be superseded by it.
+      delay.start = 0
+      // Nor may a test given up while waiting let the next one through early.
+      const waiting = a.run().catch((error: Error) => error)
+      void a.store.cancelBandwidthTest()
+      const second = a.run()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(await first).toMatchObject({ stop_reason: 'cancelled' })
+      expect(await waiting).toBeInstanceOf(Error)
+      expect(await second).toMatchObject({ stop_reason: 'max_bytes' })
+    })
+  })
+
+  it('names every speed test anew, also without randomUUID, and sends only a failed cancel again', async () => {
+    const { backend, store } = setupLiveDemo()
+    void store.start()
+    await vi.advanceTimersByTimeAsync(50)
+    const finish: (() => void)[] = []
+    const run = vi.spyOn(backend, 'bandwidthTest').mockImplementation(() => new Promise((_, reject) => finish.push(() => reject(new Error('over')))))
+    const cancel = vi.spyOn(backend, 'cancelBandwidthTest').mockResolvedValue(false)
+    const id = (call: number) => run.mock.calls[call]![0]!.testId!
+
+    expect(await store.cancelBandwidthTest()).toBe(false)
+    expect(cancel, 'nothing of this tab is running').not.toHaveBeenCalled()
+
+    const first = store.bandwidthTest({ runId: 1 }).catch(() => null)
+    cancel.mockRejectedValueOnce(new Error('offline'))
+    void store.cancelBandwidthTest()
+    void store.cancelBandwidthTest()
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(cancel.mock.calls).toEqual([[id(0)], [id(0)]])
+    finish[0]!()
+    await first
+
+    vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
+    try {
+      const second = store.bandwidthTest({ runId: 2 }).catch(() => null)
+      cancel.mockRejectedValue(new Error('offline'))
+      void store.cancelBandwidthTest()
+      await vi.advanceTimersByTimeAsync(700)
+      expect(id(1)).toMatch(/^[0-9a-f]{32}$/)
+      expect(id(1)).not.toBe(id(0))
+      finish[1]!()
+      await second
+      const sent = cancel.mock.calls.length
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(cancel, 'the test is over').toHaveBeenCalledTimes(sent)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('demo applyBackup restores custom_nodes before resolving active_id = __custom__', async () => {

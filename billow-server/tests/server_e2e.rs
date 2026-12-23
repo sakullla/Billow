@@ -594,3 +594,74 @@ fn resolving_a_sync_conflict_applies_the_traffic_switches_at_once() {
         assert_eq!(switches(addr), (Value::Bool(true), Value::Bool(true)), "{resolution}");
     }
 }
+
+/// A server that counts as connected: a stub stands in for the kernel, and the
+/// proxy port takes connections without ever answering. So a speed test sends
+/// nothing to the internet and lasts until it is cancelled.
+#[cfg(unix)]
+fn start_connected_panel(dir: &std::path::Path) -> (ServerChild, SocketAddr, TcpListener) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    // Reports the port like the native kernel, and ends with the server, also when that is killed.
+    let kernel = dir.join("stub-kernel.sh");
+    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n");
+    std::fs::write(&kernel, script).unwrap();
+    std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (guard, addr) = start_panel(dir, &["--engine", "rust", "--rust-kernel-path", kernel.to_str().unwrap()]);
+    let content = format!("mixed-port: {port}\nproxies: []\nrules: [\"MATCH,DIRECT\"]\n");
+    let added = rpc(addr, "add_local_profile", serde_json::json!({"name":"stub","content":content}));
+    let mut settings = added["settings"].clone();
+    settings["mixed_port"] = port.into();
+    rpc(addr, "save_kernel_settings", serde_json::json!({"settings":settings}));
+    rpc(addr, "enable_profile", serde_json::json!({"id":added["profiles"][0]["id"]}));
+    let state = rpc(addr, "connect_session", Value::Null);
+    assert_eq!((&state["connected"], &state["mixed_port"]), (&Value::Bool(true), &Value::from(port)), "{state}");
+    (guard, addr, proxy)
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_speed_test_reaches_only_the_test_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_guard, addr, _proxy) = start_connected_panel(dir.path());
+
+    let mut events = TcpStream::connect(addr).unwrap();
+    events.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    events.write_all(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut lines = BufReader::new(events).lines();
+    assert!(lines.next().unwrap().unwrap().starts_with("HTTP/1.1 200"));
+    // Everybody gets all progress events; the id tells whose they are.
+    let mut progress_of = |id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let line = lines.next().expect("event stream open").expect("progress event");
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            match serde_json::from_str::<Value>(data.trim()) {
+                Ok(event) if event["test_id"] == id => return event,
+                _ => {}
+            }
+        }
+        panic!("no progress event of {id}");
+    };
+    let start = |id: &str| {
+        let args = serde_json::json!({"testId":id,"runId":1,"maxDurationMs":4000});
+        std::thread::spawn(move || rpc(addr, "bandwidth_test", args))
+    };
+    let cancel = |id: &str| rpc(addr, "cancel_bandwidth_test", serde_json::json!({"testId":id}));
+
+    let running = start("tab-b");
+    assert_eq!(progress_of("tab-b")["run_id"], 1);
+
+    // The cancel of another tab overtakes the start of its test.
+    assert_eq!(cancel("tab-a"), false);
+    assert_eq!(start("tab-a").join().unwrap()["stop_reason"], "cancelled");
+    assert_eq!(progress_of("tab-a")["done"], true);
+    assert!(!running.is_finished(), "the test of tab-b goes on");
+
+    assert_eq!(cancel("tab-b"), true);
+    assert_eq!(running.join().unwrap()["stop_reason"], "cancelled");
+    assert_eq!(rpc(addr, "cancel_bandwidth_test", Value::Null), false);
+}

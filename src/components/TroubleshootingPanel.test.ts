@@ -97,7 +97,8 @@ describe('guided connection checks', () => {
     expect(check('dns').attributes('data-status')).toBe('ok')
     expect(body().text()).not.toContain('192.0.2.25')
     expect(service).not.toHaveBeenCalled()
-    expect(body().get('[data-testid="trouble-conclusion"]').text()).toContain('检查未完成')
+    expect(body().get('[data-testid="trouble-conclusion"]').attributes('data-status')).toBe('cancelled')
+    expect(body().get('[data-testid="trouble-conclusion"]').text()).toContain('已取消，未完成')
   })
 
   it('does not probe on open, identifies hidden records and clears the search for Connections', async () => {

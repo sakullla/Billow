@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { tr } from '../../lib/i18n'
-import { probeStatusLabel } from '../../lib/i18n/diagnostics'
+import { probeReasonLabel, probeStatusLabel } from '../../lib/i18n/diagnostics'
 import Icon from '../Icon.vue'
-import { runStats, serviceName, sortServices, verdictText, type ServiceRun } from './services'
+import { isCancelled, runStats, serviceName, sortServices, verdictText, type ServiceRun } from './services'
 
 /**
  * Nodes against services. Only the table scrolls sideways; the node column stays
@@ -26,12 +26,17 @@ const rows = computed(() => {
 })
 
 const ICONS: Record<string, string> = { available: 'check', restricted: 'alert', unavailable: 'x', failed: 'help' }
-const LEGEND = ['available', 'restricted', 'unavailable', 'failed']
+const cancelled = (run: ServiceRun) => run.services.some((id) => !run.pending.includes(id) && isCancelled(run.items[id]))
+const legend = computed(() => [
+  ...['available', 'restricted', 'unavailable', 'failed'].map((status) => ({ status, icon: ICONS[status]!, label: probeStatusLabel(status) })),
+  ...(props.runs.some(cancelled) ? [{ status: 'cancelled', icon: '', label: probeReasonLabel('cancelled') }] : []),
+])
 
 function cell(run: ServiceRun, id: string) {
   const item = run.items[id]
   if (run.pending.includes(id)) return { status: 'pending', icon: '', region: '', label: tr('检测中') }
   if (!item) return { status: 'none', icon: '', region: '', label: tr('未检测') }
+  if (isCancelled(item)) return { status: 'cancelled', icon: '', region: '', label: verdictText(item) }
   return { status: item.status, icon: ICONS[item.status] ?? 'help', region: item.region ?? '', label: verdictText(item) }
 }
 </script>
@@ -61,6 +66,7 @@ function cell(run: ServiceRun, id: string) {
                 <span class="name">{{ run.node }}</span>
                 <span v-if="run.error" class="count poor">{{ tr('检测失败') }}</span>
                 <span v-if="!run.error || stats.done" class="count">{{ tr('{0}/{1} 可用', { 0: stats.available, 1: stats.total }) }}</span>
+                <span v-if="cancelled(run)" class="count">{{ tr('已取消') }}</span>
               </button>
             </th>
             <td
@@ -82,7 +88,7 @@ function cell(run: ServiceRun, id: string) {
       </table>
     </div>
     <p class="legend small muted">
-      <span v-for="status in LEGEND" :key="status" :class="status"><Icon :name="ICONS[status]!" :size="13" />{{ probeStatusLabel(status) }}</span>
+      <span v-for="item in legend" :key="item.status" :class="item.status"><Icon v-if="item.icon" :name="item.icon" :size="13" /><span v-else aria-hidden="true">–</span>{{ item.label }}</span>
     </p>
   </div>
 </template>
@@ -156,6 +162,7 @@ tbody .node button {
   gap: 1px;
   width: 100%;
   min-height: 46px;
+  padding: 4px 0;
   text-align: left;
 }
 .name {
@@ -193,6 +200,7 @@ tbody .node button:hover .name {
   color: var(--poor-ink);
 }
 .failed .icon,
+.cancelled,
 .none {
   color: var(--text-3);
 }

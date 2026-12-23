@@ -395,8 +395,11 @@ export interface Backend {
   onServiceProbeItem?(handler: (event: ServiceProbeItemEvent) => void): Promise<() => void>
   /** On-demand bounded speed test (idle latency, download, upload) through the current exit or a specific node. */
   bandwidthTest(options?: BandwidthTestOptions): Promise<BandwidthTestResult>
-  /** Cancel any in-flight on-demand bandwidth test; returns true when active test was signalled (R8). */
-  cancelBandwidthTest(): Promise<boolean>
+  /**
+   * Cancel the speed test with this `testId`, also when it has not reached the backend yet;
+   * without one, whichever is running. True when a running test was signalled (R8).
+   */
+  cancelBandwidthTest(testId?: string | null): Promise<boolean>
   /** Progressive `bandwidth-test-progress` stream emitted during an active bandwidth test (R8). */
   onBandwidthTestProgress?(handler: (event: BandwidthTestProgress) => void): Promise<() => void>
   /**
@@ -1129,9 +1132,11 @@ function createRpcBackend(transport: RpcTransport): Backend {
           maxDurationMs: options?.maxDurationMs ?? null,
           maxBytes: options?.maxBytes ?? null,
           ...(options?.runId != null ? { runId: options.runId } : {}),
+          ...(options?.testId ? { testId: options.testId } : {}),
         }),
       ),
-    cancelBandwidthTest: async () => Boolean(await call<unknown>('cancel_bandwidth_test')),
+    cancelBandwidthTest: async (testId) =>
+      Boolean(await call<unknown>('cancel_bandwidth_test', testId ? { testId } : undefined)),
     onBandwidthTestProgress(handler) {
       return transport.listen('bandwidth-test-progress', (payload) => {
         const parsed = normalizeBandwidthTestProgress(payload)

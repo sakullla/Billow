@@ -24,7 +24,8 @@
 // Tool states (`--screens tool-states` for all of them) load their own demo data on a fresh
 // page: home-recent, tools-recent, traffic-month, traffic-detail, traffic-return,
 // bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
-// node-matrix, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail.
+// node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
+// troubleshoot-cancel, home-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail.
 // `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
 // scroll position or focus. They need a connection, so `--offline` skips them.
 //
@@ -94,6 +95,13 @@ const TOOL_STATES = {
   'bandwidth-history': '',
   'service-check': '',
   'node-matrix': '',
+  'service-check-cancel': '',
+  'service-check-cancel-issues': '',
+  'node-matrix-cancel': '',
+  'leak-cancel': '',
+  'troubleshoot-cancel': '',
+  'home-cancel': '',
+  'tools-cancel': '',
   troubleshoot: '',
   'troubleshoot-fail': 'diagnostics-fail',
   'service-check-fail': 'diagnostics-fail',
@@ -108,6 +116,9 @@ const FIRST_SCREEN = {
   'bandwidth-done': ['bandwidth-target', 'bandwidth-start', 'bandwidth-download-rate', 'bandwidth-upload-rate'],
   'network-check': ['leak-verdict'],
   'troubleshoot-fail': ['trouble-conclusion', 'trouble-start'],
+  'service-check-cancel': ['network-check-summary', 'network-check-continue'],
+  'leak-cancel': ['leak-verdict'],
+  'troubleshoot-cancel': ['trouble-conclusion', 'trouble-start'],
 }
 
 function isDesktopForm(form) {
@@ -540,6 +551,60 @@ async function runTroubleshooting(page) {
   await page.waitForSelector(byId('trouble-start'), { timeout: 15000 })
 }
 
+/** Press `button` as soon as the result `at` (a service or leak item) arrives, so every run stops at the same place. */
+function cancelAt(page, at, button) {
+  return withStore(page, (store, value) => {
+    const stop = (id) => {
+      if (id !== value.at) return
+      offs.forEach((off) => off())
+      document.querySelector(value.button).click()
+    }
+    const offs = [store.onServiceProbeItem((event) => stop(event.result.id)), store.onLeakTestItem((event) => stop(event.phase))]
+  }, { at, button: byId(button) })
+}
+
+/** An exit that can use the first services, so that a cancelled check has found no problem. */
+async function useCleanExit(page) {
+  await withStore(page, async (store) => {
+    const group = store.nodeCatalog.value.find((item) => item.kind === 'manual' && item.now)
+    const node = group?.nodes.find((item) => /日本|Japan|JP/.test(item.name))
+    if (!node) throw new Error('The demo has no Japan node')
+    await store.selectNode(group.name, node.name)
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+}
+
+async function cancelServiceCheck(page) {
+  await cancelAt(page, 'gemini', 'network-check-cancel')
+  await runServiceCheck(page)
+}
+
+async function cancelLeakCheck(page) {
+  await cancelAt(page, 'dns', 'network-check-cancel')
+  await runLeakCheck(page)
+}
+
+async function leaveCancelled(page) {
+  await useCleanExit(page)
+  await cancelServiceCheck(page)
+  await withStore(page, (store) => store.closeNetworkCheck())
+  await settle(page, 300)
+  await cancelLeakCheck(page)
+  await withStore(page, (store) => store.closeNetworkCheck())
+  await settle(page, 300)
+}
+
+async function openMatrix(page) {
+  await withStore(page, async (store) => {
+    await store.saveSettings({ node_probe: true })
+    const group = store.nodeCatalog.value.find((item) => item.kind === 'manual')
+    const nodes = group.nodes.map((node) => node.name).filter((name) => /\d/.test(name)).slice(0, 5)
+    store.openNetworkCheck('services', { nodes, label: group.name })
+    for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
+  })
+  await page.waitForSelector(byId('network-check-summary'), { timeout: 15000 })
+}
+
 /** One result per tool on the current exit, then another exit so that they are outdated. */
 async function leaveResults(page) {
   await runSpeedTest(page)
@@ -656,15 +721,28 @@ Object.assign(SCREEN_ACTIONS, {
     await press(page, 'bandwidth-open-history')
   },
   'service-check': runServiceCheck,
-  'node-matrix': async (page) => {
-    await withStore(page, async (store) => {
-      await store.saveSettings({ node_probe: true })
-      const group = store.nodeCatalog.value.find((item) => item.kind === 'manual')
-      const nodes = group.nodes.map((node) => node.name).filter((name) => /\d/.test(name)).slice(0, 5)
-      store.openNetworkCheck('services', { nodes, label: group.name })
-      for (const toast of [...store.toasts.value]) store.dismissToast(toast.id)
-    })
-    await page.waitForSelector(byId('network-check-summary'), { timeout: 15000 })
+  'node-matrix': openMatrix,
+  'service-check-cancel': async (page) => {
+    await useCleanExit(page)
+    await cancelServiceCheck(page)
+  },
+  'service-check-cancel-issues': cancelServiceCheck,
+  'node-matrix-cancel': async (page) => {
+    await cancelAt(page, 'netflix', 'network-check-cancel')
+    await openMatrix(page)
+  },
+  'leak-cancel': cancelLeakCheck,
+  'troubleshoot-cancel': async (page) => {
+    await cancelAt(page, 'gemini', 'trouble-cancel')
+    await runTroubleshooting(page)
+  },
+  'home-cancel': async (page) => {
+    await leaveCancelled(page)
+    await withStore(page, (store) => store.go('home'))
+  },
+  'tools-cancel': async (page) => {
+    await leaveCancelled(page)
+    await withStore(page, (store) => store.openSettings('tools'))
   },
   troubleshoot: runTroubleshooting,
   'troubleshoot-fail': runTroubleshooting,

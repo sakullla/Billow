@@ -214,7 +214,14 @@ export interface TroubleshootingRequest {
   start: boolean
 }
 
-const BANDWIDTH_CANCEL_RETRY_MS = 200
+const BANDWIDTH_CANCEL_RETRY_MS = 500
+
+/** Also works on plain HTTP, where browsers leave out `randomUUID`. */
+function randomId(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
 const CONFIG_TAB_KEY = 'billow.configTab'
 const CUSTOM_NODES_ENABLED_KEY = 'billow.customNodesEnabled'
 const TAILSCALE_ENABLED_KEY = 'billow.tailscale.enabled'
@@ -1270,7 +1277,14 @@ export function createStore(backend: Backend) {
   let activeBandwidthRunId: number | null = null
   let retiredBandwidthRunId = 0
   /** The latest speed test until the backend has answered it. */
-  let bandwidthRun: { sent: boolean; cancelled: boolean; settled: boolean; done: Promise<void> } | null = null
+  let bandwidthRun: {
+    testId: string
+    sent: boolean
+    settled: boolean
+    done: Promise<void>
+    /** Set once cancelled; ends when the backend knows about it or the run is over. */
+    cancelling: Promise<boolean> | null
+  } | null = null
   const serviceProbeSubscribers = new Set<(event: ServiceProbeItemEvent) => void>()
   const leakTestSubscribers = new Set<(event: LeakTestItemEvent) => void>()
   const bandwidthProgressSubscribers = new Set<(event: BandwidthTestProgress) => void>()
@@ -1332,7 +1346,10 @@ export function createStore(backend: Backend) {
   }
 
   function dispatchBandwidthTestProgress(event: BandwidthTestProgress) {
-    if (event.run_id !== null) {
+    if (event.test_id !== null) {
+      // Every tab receives the events of all tabs, and their run ids repeat.
+      if (event.test_id !== bandwidthRun?.testId || bandwidthRun.cancelling) return
+    } else if (event.run_id !== null) {
       if (activeBandwidthRunId !== null) {
         if (event.run_id !== activeBandwidthRunId) return
       } else if (event.run_id <= retiredBandwidthRunId) {
@@ -1368,15 +1385,21 @@ export function createStore(backend: Backend) {
     }
     const previous = bandwidthRun
     let settle = () => {}
-    const run = { sent: false, cancelled: false, settled: false, done: new Promise<void>((resolve) => { settle = resolve }) }
+    const run: NonNullable<typeof bandwidthRun> = {
+      testId: randomId(),
+      sent: false,
+      settled: false,
+      done: new Promise<void>((resolve) => { settle = resolve }),
+      cancelling: null,
+    }
     bandwidthRun = run
     try {
-      // The backend cancels whatever it has registered, so a run that is still being
-      // cancelled has to be over before the next one may register.
-      if (previous?.cancelled && !previous.settled) await previous.done
-      if (run.cancelled) throw new Error('已取消')
+      // Once the backend knows that the earlier run is cancelled, that run can no
+      // longer supersede this one, even if its start request is still on the way.
+      if (previous?.cancelling) await previous.cancelling
+      if (run.cancelling) throw new Error('已取消')
       run.sent = true
-      return await backend.bandwidthTest(options)
+      return await backend.bandwidthTest({ ...options, testId: run.testId })
     } finally {
       run.settled = true
       settle()
@@ -1388,31 +1411,29 @@ export function createStore(backend: Backend) {
     }
   }
 
+  /** Cancel the speed test of this window, if there is one. Others are left alone. */
   function cancelBandwidthTest(): Promise<boolean> {
     if (activeBandwidthRunId !== null) {
       retiredBandwidthRunId = Math.max(retiredBandwidthRunId, activeBandwidthRunId)
       activeBandwidthRunId = null
     }
     const run = bandwidthRun
-    if (run) {
-      if (run.cancelled) return Promise.resolve(true)
-      run.cancelled = true
-      if (!run.sent) return Promise.resolve(true)
-      void repeatBandwidthCancel(run)
-    }
-    return backend.cancelBandwidthTest().catch(() => false)
+    if (!run) return Promise.resolve(false)
+    // One that was not sent yet still waits for the cancel of the run before it.
+    run.cancelling ??= run.sent ? sendBandwidthCancel(run) : run.done.then(() => true)
+    return run.cancelling
   }
 
-  /**
-   * The backend registers a run a moment after it was asked for, and a cancel in
-   * between hits nothing. So the cancel is sent again until the run is over.
-   */
-  async function repeatBandwidthCancel(run: NonNullable<typeof bandwidthRun>) {
-    for (;;) {
-      await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, BANDWIDTH_CANCEL_RETRY_MS))])
-      if (run.settled) return
-      await backend.cancelBandwidthTest().catch(() => false)
+  /** One request is enough, whenever it arrives. Only one that failed is sent again. */
+  async function sendBandwidthCancel(run: NonNullable<typeof bandwidthRun>): Promise<boolean> {
+    while (!run.settled) {
+      try {
+        return await Promise.race([backend.cancelBandwidthTest(run.testId), run.done.then(() => true)])
+      } catch {
+        await Promise.race([run.done, new Promise((resolve) => setTimeout(resolve, BANDWIDTH_CANCEL_RETRY_MS))])
+      }
     }
+    return true
   }
 
   /**

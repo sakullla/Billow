@@ -229,7 +229,8 @@ const FIXES: Record<FixId, { label: () => string; run: () => void }> = {
   services: { label: () => tr('查看各项服务'), run: () => visit(() => store.openNetworkCheck('services')) },
 }
 
-const ICONS: Record<Conclusion['status'], string> = { ok: 'check-circle', fail: 'alert', warn: 'alert', unknown: 'help', todo: 'clock', running: 'clock' }
+/** `cancelled` keeps the neutral base style of the conclusion and the rows. */
+const ICONS: Record<Conclusion['status'], string> = { ok: 'check-circle', fail: 'alert', warn: 'alert', unknown: 'help', cancelled: 'info', todo: 'clock', running: 'clock' }
 
 function copy() {
   const lines = report.value.items.map((item) => [item.title, checkStatusLabel(item.status), item.safe].filter(Boolean).join(' · '))

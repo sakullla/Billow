@@ -88,9 +88,39 @@ export function runStats(run: ServiceRun) {
   }
 }
 
-/** No verdict yet: the request failed, was cancelled or never ran. "Unavailable" is a verdict. */
+export const isCancelled = (item: ServiceProbeResult | null | undefined) => Boolean(item) && !isMeasured(item!)
+
+/** The check ran without a verdict, or its request failed. "Unavailable" is a verdict, and cancelling is no failure. */
 export function failedServices(run: ServiceRun): string[] {
-  return run.services.filter((id) => !run.pending.includes(id) && (run.items[id]?.status ?? 'failed') === 'failed')
+  return run.services.filter((id) => {
+    const item = run.items[id]
+    if (run.pending.includes(id) || isCancelled(item)) return false
+    return item ? item.status === 'failed' : run.error !== null
+  })
+}
+
+/** Cancelled before they were measured, or never started. */
+export function unfinishedServices(run: ServiceRun): string[] {
+  return run.services.filter((id) => {
+    const item = run.items[id]
+    return !run.pending.includes(id) && (item ? isCancelled(item) : run.error === null)
+  })
+}
+
+/** What a cancelled check left behind; `null` when nothing was cancelled. */
+export function cancelledCheck(runs: readonly ServiceRun[]): { text: string; done: number; total: number; available: number } | null {
+  const slots = runs.flatMap((run) => run.services.map((id) => run.items[id]))
+  if (!slots.some(isCancelled)) return null
+  const measured = slots.filter((item) => item && isMeasured(item))
+  const available = measured.filter((item) => item!.status === 'available').length
+  const issues = measured.length - available
+  return {
+    // What was found matters more than the cancelling.
+    text: issues ? tr('{0} 项异常，已取消', { 0: issues }) : tr('已取消，未完成'),
+    done: measured.length,
+    total: slots.length,
+    available,
+  }
 }
 
 export function serviceGroups(run: ServiceRun) {
@@ -105,6 +135,7 @@ export function serviceGroups(run: ServiceRun) {
 
 /** `Available · HK · 120 ms`, for reports and screen readers. */
 export function verdictText(item: ServiceProbeResult): string {
+  if (isCancelled(item)) return probeReasonLabel(item.reason)
   return [
     probeStatusLabel(item.status),
     item.region ?? '',

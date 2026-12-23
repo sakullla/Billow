@@ -300,6 +300,17 @@ describe('createWebBackend', () => {
     expect(JSON.parse(String(init!.body))).toMatchObject({ sourceId: 'cloudflare', downloadOnly: true, maxBytes: 7 })
   })
 
+  it('names the speed test in both the start and the cancel request', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResponse(true))
+    vi.stubGlobal('fetch', fetchMock)
+    const backend = createWebBackend()
+    await backend.bandwidthTest({ runId: 1, testId: 'tab-a' })
+    await backend.cancelBandwidthTest('tab-a')
+    const sent = fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(String(init!.body))])
+    expect(sent[0]).toEqual(['/api/rpc/bandwidth_test', expect.objectContaining({ runId: 1, testId: 'tab-a' })])
+    expect(sent[1]).toEqual(['/api/rpc/cancel_bandwidth_test', { testId: 'tab-a' }])
+  })
+
   it('multiplexes one ref-counted EventSource across SSE listeners and closes on last unsubscribe', async () => {
     const backend = createWebBackend()
     const snapshots: unknown[] = []
@@ -319,6 +330,7 @@ describe('createWebBackend', () => {
     es.emit('profile-changed', { mode: 'rule', connected: true, profiles: [] })
     es.emit('bandwidth-test-progress', {
       run_id: 7,
+      test_id: 'tab-a',
       node: 'HK-01',
       url: 'https://speed.cloudflare.com/__down',
       bytes_received: 1_048_576,
@@ -338,6 +350,7 @@ describe('createWebBackend', () => {
     expect(bwEvents).toHaveLength(1)
     expect((bwEvents[0] as { run_id: number; bytes_received: number })).toMatchObject({
       run_id: 7,
+      test_id: 'tab-a',
       bytes_received: 1_048_576,
     })
     expect(trayTargets).toEqual(['logs'])

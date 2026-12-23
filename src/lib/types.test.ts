@@ -1112,7 +1112,7 @@ describe('T7 competitive parity contracts (R1–R9)', () => {
       done: true,
       stop_reason: 'max_bytes',
     })
-    expect(progress).toMatchObject({ run_id: 3, done: true, stop_reason: 'max_bytes' })
+    expect(progress).toMatchObject({ run_id: 3, test_id: null, done: true, stop_reason: 'max_bytes' })
     expect(
       normalizeBandwidthTestResult({ url: 'https://speed.cloudflare.com', bytes_received: 1024, elapsed_ms: 500, avg_bps: 2048, peak_bps: 4096, stop_reason: 'max_duration' }),
     ).toMatchObject({ stop_reason: 'max_duration', avg_bps: 2048 })

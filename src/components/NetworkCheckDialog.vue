@@ -14,6 +14,7 @@ import { useRunFocus } from './network-check/keepFocus'
 import { leakSignature, resultSignature } from './network-check/recent'
 import {
   ALL_SERVICE_IDS,
+  cancelledCheck,
   failedServices,
   fromStored,
   measuredText,
@@ -21,6 +22,7 @@ import {
   provenance,
   runStats,
   toStored,
+  unfinishedServices,
   verdictText,
   type ServiceRun,
 } from './network-check/services'
@@ -98,6 +100,8 @@ const serviceRuns = ref<ServiceRun[]>([])
 /** Label of the target `serviceRuns` belongs to. The request may already name the next one while a run settles. */
 let serviceLabel: string | null = null
 const serviceRunning = ref(false)
+/** The last run was cancelled. Matters when earlier results are still there and hide it. */
+const serviceCancelled = ref(false)
 let serviceStop = false
 let fullCheckStop = false
 const fullCheckRunning = ref(false)
@@ -109,7 +113,7 @@ const signatureOf = (node: string | null) => resultSignature(store, node)
 function staleServices(run: ServiceRun): string[] {
   if (!connected.value) return []
   const now = signatureOf(run.node)
-  return Object.values(run.items).filter((item) => item.signature !== now).map((item) => item.id)
+  return Object.values(run.items).filter((item) => isMeasured(item) && item.signature !== now).map((item) => item.id)
 }
 const servicesStale = computed(() => serviceRuns.value.some((run) => staleServices(run).length > 0))
 
@@ -196,6 +200,7 @@ async function runBatches(batches: Batch[]) {
   if (!wanted.length) return
   serviceRunning.value = true
   serviceStop = false
+  serviceCancelled.value = false
   interrupted.value = false
   const started = Date.now()
   try {
@@ -219,6 +224,7 @@ async function runBatches(batches: Batch[]) {
     if (!disposed) {
       settlePending(serviceStop ? 'cancelled' : 'no_response')
       saveServices()
+      serviceCancelled.value = serviceStop
     }
     serviceRunning.value = false
   }
@@ -242,11 +248,11 @@ function runServices() {
   return runBatches([{ nodes: targets, services }])
 }
 
-/** Nodes missing the same services share one call. */
-function retestFailed() {
+/** Check part of the services again. Nodes missing the same ones share one call. */
+function retestEach(pick: (run: ServiceRun) => string[]) {
   const batches = new Map<string, Batch>()
   for (const run of shownRuns.value) {
-    const services = failedServices(run)
+    const services = pick(run)
     const key = services.join()
     const batch = batches.get(key) ?? { nodes: [], services }
     batch.nodes.push(run.node)
@@ -284,6 +290,10 @@ const leakExit = ref<CheckExit | null>(null)
 const leakMeasuredOn = ref('')
 /** Set by cancel; WebRTC gathering happens before any backend call, so cancelling must stop it locally. */
 let leakStop = false
+/** Notes of a cancelled run that left no result of its own. */
+const CANCELLED = '已取消，未完成'
+const KEPT = '本次检测已取消，下方是之前的结果'
+const leakCancelled = computed(() => leakError.value === CANCELLED || leakError.value === KEPT)
 /** Ends an in-flight WebRTC gathering early. */
 let stopGathering: (() => void) | null = null
 
@@ -391,7 +401,7 @@ async function runLeak() {
     // Cancelled while gathering: the leak test was never sent, so do not start it now.
     if (leakStop) {
       restoreLeak()
-      leakError.value = '已取消'
+      leakError.value = leakStarted.value ? KEPT : CANCELLED
       return
     }
     const runId = store.nextProbeRunId()
@@ -413,7 +423,7 @@ async function runLeak() {
     leakChecksMap.value = { dns: report.dns, ipv6: report.ipv6, webrtc: report.webrtc }
     if (!saveLeak() && lastLeakCheck.read()) {
       restoreLeak()
-      leakError.value = '已取消'
+      leakError.value = KEPT
     }
   } catch (error) {
     if (disposed) return
@@ -572,6 +582,13 @@ const gridRun = computed(() => (level.value || nodes.value.length < 2 ? shownRun
 const summary = computed(() => total(shownRuns.value))
 const origin = computed(() => provenance(shownRuns.value))
 const failedCount = computed(() => shownRuns.value.reduce((sum, run) => sum + failedServices(run).length, 0))
+const unfinishedCount = computed(() => shownRuns.value.reduce((sum, run) => sum + unfinishedServices(run).length, 0))
+const cancelled = computed(() => cancelledCheck(shownRuns.value))
+const cancelNote = computed(() => {
+  const part = cancelled.value
+  if (part) return part.done ? tr('已完成 {0}/{1} 项，{2} 项可用', { 0: part.done, 1: part.total, 2: part.available }) : ''
+  return serviceCancelled.value ? tr(KEPT) : ''
+})
 const shownError = computed(() => {
   const errors = shownRuns.value.flatMap((run) => (run.error ? [run.error] : []))
   return errors.length && (gridRun.value || errors.length === shownRuns.value.length) ? errors[0]! : null
@@ -658,6 +675,7 @@ function restore() {
   restoreLeak()
   leakExitIp.value = null
   leakError.value = null
+  serviceCancelled.value = false
 }
 
 // A new request (another node or group) replaces the previous run once the
@@ -765,21 +783,31 @@ onBeforeUnmount(() => {
         </div>
 
         <section v-if="tab === 'services' || nodes.length" class="netcheck-pane" data-testid="network-check-services">
-          <div v-if="shownRuns.length && !serviceRunning" class="netcheck-summary" role="status" data-testid="network-check-summary">
+          <div v-if="shownRuns.length && !serviceRunning" class="netcheck-summary" :data-state="cancelled ? 'cancelled' : undefined" role="status" data-testid="network-check-summary">
             <div class="min0 grow">
-              <strong v-if="!shownError || summary.done">{{ tr('{0}/{1} 可用', { 0: summary.available, 1: summary.total }) }}</strong>
+              <strong v-if="cancelled && (!shownError || cancelled.done)">{{ cancelled.text }}</strong>
+              <strong v-else-if="!shownError || (summary.done && !cancelled)">{{ tr('{0}/{1} 可用', { 0: summary.available, 1: summary.total }) }}</strong>
               <strong v-else>{{ tr('检测失败') }}</strong>
+              <p v-if="cancelNote" class="netcheck-meta small" data-testid="network-check-cancel-note">{{ cancelNote }}</p>
               <p v-if="origin.text" class="netcheck-meta small" data-testid="network-check-meta">
                 {{ origin.text }}<span v-if="servicesStale" class="netcheck-stale" data-testid="network-check-stale"> · {{ nodes.length ? tr('配置已变化，结果可能已过期') : tr('出口已变化，结果可能已过期') }}</span>
               </p>
             </div>
+            <button
+              v-if="unfinishedCount && !probeOff"
+              type="button"
+              class="btn ghost sm"
+              :disabled="!connected || running"
+              data-testid="network-check-continue"
+              @click="retestEach(unfinishedServices)"
+            >{{ tr('继续检测（{0}）', { 0: unfinishedCount }) }}</button>
             <button
               v-if="failedCount && !probeOff"
               type="button"
               class="btn ghost sm"
               :disabled="!connected || running"
               data-testid="network-check-retest-failed"
-              @click="retestFailed"
+              @click="retestEach(failedServices)"
             >{{ tr('重测失败项（{0}）', { 0: failedCount }) }}</button>
           </div>
 
@@ -835,8 +863,8 @@ onBeforeUnmount(() => {
         </section>
 
         <section v-else class="netcheck-pane" data-testid="network-check-leak">
-          <p v-if="leakError" :class="leakError === '已取消' ? 'muted small' : 'field-error small'" role="status" data-testid="network-check-error">
-            <Icon :name="leakError === '已取消' ? 'info' : 'alert'" :size="13" /> {{ tr(leakError) }}
+          <p v-if="leakError" :class="leakCancelled ? 'muted small' : 'field-error small'" role="status" data-testid="network-check-error">
+            <Icon :name="leakCancelled ? 'info' : 'alert'" :size="13" /> {{ tr(leakError) }}
           </p>
           <LeakReport
             v-if="leakVerdict"

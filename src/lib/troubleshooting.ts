@@ -146,8 +146,8 @@ export function routeFacts(snap: Snapshot, row: ConnectionRow | undefined, match
 // ── Assessment ──
 
 export type CheckId = 'kernel' | 'takeover' | 'dns' | 'route' | 'records' | 'exit' | 'services'
-/** `warn`: it works, but only in part. */
-export type CheckStatus = 'fail' | 'warn' | 'unknown' | 'running' | 'todo' | 'ok'
+/** `warn`: it works, but only in part. `cancelled`: the user stopped it, which says nothing about the connection. */
+export type CheckStatus = 'fail' | 'warn' | 'unknown' | 'cancelled' | 'running' | 'todo' | 'ok'
 export type FixId =
   | 'logs' | 'tun' | 'apps' | 'mode' | 'nodes' | 'dns' | 'dns-query' | 'connections' | 'rules' | 'services'
 
@@ -192,8 +192,13 @@ function say(template: string, plain: Record<string, string | number> = {}, secr
 }
 
 const fixed = (text: string): Wording => ({ text, safe: text })
+const both = (first: Wording, second: string): Wording =>
+  ({ text: `${first.text}${tr('。')}${second}`, safe: `${first.safe}${tr('。')}${second}` })
 
 type Judged = Wording & { status: CheckStatus; fix?: FixId | null }
+
+/** The state label already says it. */
+const CANCELLED: Judged = { status: 'cancelled', text: '', safe: '' }
 
 function judgeKernel(snap: Snapshot): Judged {
   if (snap.packet_session_state === 'unknown') return { status: 'unknown', ...fixed(tr('系统仍在确认 VPN 状态')) }
@@ -226,13 +231,13 @@ function judgeDns({ findings, domain }: AssessInput): Judged {
     case 'missing': return { status: 'fail', ...say('{1} 不存在，请核对拼写', {}, { 1: name }), fix: 'dns-query' }
     case 'empty': return { status: 'fail', ...say('{1} 没有 A 或 AAAA 记录', {}, { 1: name }), fix: 'dns-query' }
     case 'failed': return { status: 'fail', ...fixed(tr('DNS 查询失败')), fix: 'dns' }
-    case 'cancelled': return { status: 'todo', ...fixed(tr('已取消')) }
+    case 'cancelled': return CANCELLED
     default: return { status: 'todo', ...fixed('') }
   }
 }
 
 function judgeRoute({ findings }: AssessInput): Judged {
-  if (findings.route === 'cancelled') return { status: 'todo', ...fixed(tr('已取消')) }
+  if (findings.route === 'cancelled') return CANCELLED
   const facts = findings.routeFacts
   if (findings.route === 'failed') return { status: 'unknown', ...fixed(tr('无法读取规则')), fix: 'rules' }
   if (!facts) return { status: 'todo', ...fixed('') }
@@ -275,7 +280,7 @@ function judgeExit({ findings }: AssessInput): Judged {
     case 'ok': return { status: 'ok', ...say('当前出口 {1}', {}, { 1: findings.exitIp ?? '' }) }
     case 'failed': return { status: 'fail', ...fixed(tr('代理出口没有响应')), fix: 'nodes' }
     case 'unknown': return { status: 'unknown', ...fixed(tr('没有返回检测结果')) }
-    case 'cancelled': return { status: 'todo', ...fixed(tr('已取消')) }
+    case 'cancelled': return CANCELLED
     default: return { status: 'todo', ...fixed('') }
   }
 }
@@ -292,7 +297,7 @@ function judgeServices({ findings }: AssessInput): Judged {
     }
     case 'failed': return { status: 'fail', ...fixed(tr('受测服务都没有响应')), fix: 'nodes' }
     case 'unknown': return { status: 'unknown', ...fixed(tr('没有返回检测结果')) }
-    case 'cancelled': return { status: 'todo', ...fixed(tr('已取消')) }
+    case 'cancelled': return CANCELLED
     default: return { status: 'todo', ...fixed('') }
   }
 }
@@ -311,29 +316,38 @@ function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclu
   if (items.takeover.status === 'unknown') return result('unknown', fixed(tr('接管状态还没确认，暂时无法判断，请稍后再试')))
   if (running) return result('running', fixed(tr('正在依次检查，可随时取消')))
   if (stale) return result('unknown', fixed(tr('连接状态已变化，以下是之前的结果，请重新检查')))
-  if (snap.mode === 'direct') return result('fail', fixed(tr('当前是直连模式，流量不会经过代理')))
-  if (findings.exit === 'failed') return result('fail', fixed(tr('代理出口没有响应，最可能是当前节点不可用')))
+  const probes = [findings.dns, findings.exit, findings.services, ...(domain ? [findings.route] : [])]
+  const cancelled = probes.includes('cancelled')
+  /** A confirmed failure leads; that the rest was cancelled follows. */
+  const fail = (wording: Wording) => result('fail', cancelled ? both(wording, tr('检查已取消，其余项目未完成')) : wording)
+  if (snap.mode === 'direct') return fail(fixed(tr('当前是直连模式，流量不会经过代理')))
+  if (findings.exit === 'failed') return fail(fixed(tr('代理出口没有响应，最可能是当前节点不可用')))
   if (findings.dns === 'failed') {
-    return result('fail', fixed(findings.exit === 'ok'
+    return fail(fixed(findings.exit === 'ok'
       ? tr('出口正常但 DNS 查询失败，最可能是 DNS 设置有问题')
       : tr('DNS 查询失败，最可能是 DNS 设置或当前节点有问题')))
   }
   if (findings.services === 'failed') {
-    return result('fail', fixed(findings.exit === 'ok'
+    return fail(fixed(findings.exit === 'ok'
       ? tr('出口能连上，但受测服务都没有响应，建议更换节点')
       : tr('受测服务都没有响应，建议更换节点后重新检查')))
   }
-  if (domain && findings.routeFacts?.verdict === 'reject') return result('fail', say('{1} 被规则拒绝，所以无法访问', {}, { 1: domain }))
-  if (findings.dns === 'missing') return result('fail', say('{1} 不存在，最可能是域名写错或已失效', {}, { 1: domain || 'example.com' }))
-  if (findings.dns === 'empty') return result('fail', say('{1} 没有可用的地址记录', {}, { 1: domain || 'example.com' }))
-  const probes = [findings.dns, findings.exit, findings.services, ...(domain ? [findings.route] : [])]
+  if (domain && findings.routeFacts?.verdict === 'reject') return fail(say('{1} 被规则拒绝，所以无法访问', {}, { 1: domain }))
+  if (findings.dns === 'missing') return fail(say('{1} 不存在，最可能是域名写错或已失效', {}, { 1: domain || 'example.com' }))
+  if (findings.dns === 'empty') return fail(say('{1} 没有可用的地址记录', {}, { 1: domain || 'example.com' }))
   if (probes.every((item) => item === undefined)) {
     return result('todo', fixed(server || snap.connected ? tr('内核与接管正常，可继续检查 DNS、出口和服务') : tr('还没有连接，连接后可继续检查')))
   }
   const limited = findings.services === 'partial'
   const unsure = items.dns.status === 'unknown' || items.exit.status === 'unknown' || items.services.status === 'unknown'
   const routeUnsure = Boolean(domain) && items.route.status === 'unknown'
-  if (probes.some((item) => item === undefined || item === 'cancelled')) {
+  if (cancelled) {
+    if (unsure || routeUnsure) return result('unknown', fixed(tr('检查已取消，已完成的部分也有无法判断的项目')))
+    if (limited) return result('warn', fixed(tr('部分服务受限，检查已取消，其余项目未完成')))
+    const done = probes.some((item) => item !== undefined && item !== 'cancelled')
+    return result('cancelled', fixed(done ? tr('已取消，未完成。已完成的部分没有发现异常') : tr('已取消，未完成')))
+  }
+  if (probes.some((item) => item === undefined)) {
     if (unsure || routeUnsure) return result('unknown', fixed(tr('检查未完成，已完成的部分也有无法判断的项目')))
     if (limited) return result('unknown', fixed(tr('检查未完成，已发现部分服务受限')))
     return result('unknown', fixed(tr('检查未完成，已完成的部分没有发现异常')))
@@ -362,7 +376,7 @@ function conclude(input: AssessInput, items: Record<CheckId, CheckItem>): Conclu
   return result('ok', fixed(tr('未发现问题')))
 }
 
-const RANK: Record<CheckStatus, number> = { fail: 0, warn: 1, unknown: 2, running: 3, todo: 3, ok: 3 }
+const RANK: Record<CheckStatus, number> = { fail: 0, warn: 1, unknown: 2, running: 3, cancelled: 3, todo: 3, ok: 3 }
 
 /** Turn the live state and the findings into rows, problems first, and one sentence. Reads only its input. */
 export function assess(input: AssessInput): { items: CheckItem[]; conclusion: Conclusion } {
@@ -394,5 +408,6 @@ export function checkStatusLabel(status: CheckStatus): string {
   if (status === 'fail') return tr('异常')
   if (status === 'warn') return tr('部分受限')
   if (status === 'unknown') return tr('无法判断')
+  if (status === 'cancelled') return tr('已取消')
   return status === 'running' ? tr('检测中…') : tr('未检查')
 }

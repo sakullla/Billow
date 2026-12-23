@@ -5,7 +5,7 @@ import type { LeakCheck, LeakCheckId, LeakStatus, Snapshot } from '../../lib/typ
 export const LEAK_ORDER: readonly LeakCheckId[] = ['dns', 'ipv6', 'webrtc']
 
 export interface LeakVerdict {
-  status: LeakStatus | 'running'
+  status: LeakStatus | 'running' | 'cancelled'
   text: string
   hint: string
 }
@@ -18,25 +18,36 @@ export interface LeakFix {
 
 const SHORT: Record<LeakCheckId, string> = { dns: 'DNS', ipv6: 'IPv6', webrtc: 'WebRTC' }
 
-/** Any risk wins; unfinished items leave the verdict open. */
+export const isCancelledCheck = (check: LeakCheck) => check.status === 'incomplete' && check.reason === 'cancelled'
+
+/** The verdict in one line, also for the tool entries. Any risk wins; unfinished items leave it open. */
+export function leakSummary(checks: readonly LeakCheck[]): { status: LeakStatus | 'cancelled'; text: string } {
+  const cancelled = checks.some(isCancelledCheck)
+  const risks = checks.filter((check) => check.status === 'risk').length
+  if (risks) return { status: 'risk', text: cancelled ? tr('{0} 项有风险，已取消', { 0: risks }) : tr('{0} 项有风险', { 0: risks }) }
+  if (cancelled) return { status: 'cancelled', text: tr('已取消，未完成') }
+  if (checks.length < LEAK_ORDER.length || checks.some((check) => check.status === 'incomplete')) {
+    return { status: 'incomplete', text: tr('检测未完成') }
+  }
+  return { status: 'safe', text: tr('未发现泄漏') }
+}
+
+/** The summary with the items at risk and what it means. */
 export function leakVerdictOf(checks: readonly LeakCheck[]): LeakVerdict {
-  const cancelled = checks.some((check) => check.reason === 'cancelled')
+  const { status, text } = leakSummary(checks)
   const risks = checks.filter((check) => check.status === 'risk')
   if (risks.length) {
     return {
       status: 'risk',
       text: `${tr('{0} 项有风险', { 0: risks.length })}${tr('：')}${risks.map((check) => SHORT[check.id]).join(tr('、'))}`,
-      hint: cancelled ? tr('检测已取消，已完成的项目有风险') : tr('部分流量可能绕过代理'),
+      hint: checks.some(isCancelledCheck) ? tr('检测已取消，已完成的项目有风险') : tr('部分流量可能绕过代理'),
     }
   }
-  if (checks.length < LEAK_ORDER.length || checks.some((check) => check.status === 'incomplete')) {
-    return {
-      status: 'incomplete',
-      text: tr('检测未完成'),
-      hint: cancelled ? tr('检测已取消，下方保留已完成的结果') : tr('网络异常导致部分项目没有结论，请稍后重新检测'),
-    }
+  if (status === 'cancelled') {
+    return { status, text, hint: checks.every(isCancelledCheck) ? tr('没有完成任何项目，可重新检测') : tr('下方保留已完成的结果') }
   }
-  return { status: 'safe', text: tr('未发现泄漏'), hint: tr('DNS、IPv6 与 WebRTC 均经过代理出口') }
+  if (status === 'incomplete') return { status, text, hint: tr('网络异常导致部分项目没有结论，请稍后重新检测') }
+  return { status, text, hint: tr('DNS、IPv6 与 WebRTC 均经过代理出口') }
 }
 
 /** Settings that are already on cannot be the fix. */

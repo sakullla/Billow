@@ -11,7 +11,7 @@ import {
 } from '../../lib/i18n/diagnostics'
 import type { LeakCheck, LeakCheckId, LeakEvidence, LeakStatus } from '../../lib/types'
 import Icon from '../Icon.vue'
-import { LEAK_ORDER, type LeakFix, type LeakVerdict } from './leak'
+import { isCancelledCheck, LEAK_ORDER, type LeakFix, type LeakVerdict } from './leak'
 
 /** One verdict with one main fix; the evidence of each item follows. */
 defineProps<{
@@ -27,12 +27,14 @@ defineProps<{
 const emit = defineEmits<{ fix: [item: LeakFix] }>()
 
 const ICONS: Record<LeakCheckId, string> = { dns: 'globe', ipv6: 'network', webrtc: 'wifi' }
-const VERDICT_ICONS: Record<LeakStatus, string> = { safe: 'shield-check', risk: 'shield-alert', incomplete: 'alert' }
+const VERDICT_ICONS: Record<LeakStatus | 'cancelled', string> = { safe: 'shield-check', risk: 'shield-alert', incomplete: 'alert', cancelled: 'info' }
 const MISMATCHES = ['resolver', 'ipv6_device', 'stun_mapped', 'webrtc_candidate']
 const moreOpen = ref(false)
 
-const TONES = { safe: 'good', risk: 'poor', running: 'running', incomplete: 'fair' }
-const tone = (status: LeakStatus | 'running') => TONES[status]
+/** Cancelling is the user's choice, not a finding: it stays neutral. */
+const TONES = { safe: 'good', risk: 'poor', running: 'running', incomplete: 'fair', cancelled: 'neutral' }
+const tone = (status: LeakVerdict['status']) => TONES[status]
+const stateOf = (check: LeakCheck) => (isCancelledCheck(check) ? 'cancelled' : check.status)
 const isMismatch = (check: LeakCheck, item: LeakEvidence) => check.status === 'risk' && MISMATCHES.includes(item.kind)
 </script>
 
@@ -74,9 +76,9 @@ const isMismatch = (check: LeakCheck, item: LeakEvidence) => check.status === 'r
       v-for="id in LEAK_ORDER"
       :key="id"
       class="diag-leak-card"
-      :class="checks[id] ? `tone-${tone(checks[id]!.status)}` : 'is-pending'"
+      :class="checks[id] ? `tone-${tone(stateOf(checks[id]!))}` : 'is-pending'"
       :data-check="id"
-      :data-status="checks[id]?.status ?? 'pending'"
+      :data-status="checks[id] ? stateOf(checks[id]!) : 'pending'"
     >
       <div class="diag-leak-head">
         <div class="diag-leak-id">
@@ -85,8 +87,8 @@ const isMismatch = (check: LeakCheck, item: LeakEvidence) => check.status === 'r
         </div>
         <div class="diag-leak-right">
           <span v-if="checks[id]?.elapsed_ms" class="diag-latency" data-testid="leak-latency">{{ probeElapsedLabel(checks[id]!.elapsed_ms) }}</span>
-          <span v-if="checks[id]" class="netcheck-badge" :class="tone(checks[id]!.status)" data-testid="leak-status">
-            {{ leakStatusLabel(checks[id]!.status) }}
+          <span v-if="checks[id]" class="netcheck-badge" :class="tone(stateOf(checks[id]!))" data-testid="leak-status">
+            {{ isCancelledCheck(checks[id]!) ? leakReasonLabel(checks[id]!.reason) : leakStatusLabel(checks[id]!.status) }}
           </span>
           <span v-else class="netcheck-badge" data-testid="leak-status">
             <span v-if="active === id" class="spinner xs" aria-hidden="true" />{{ active === id ? tr('检测中') : tr('等待中') }}
@@ -94,7 +96,7 @@ const isMismatch = (check: LeakCheck, item: LeakEvidence) => check.status === 'r
         </div>
       </div>
       <template v-if="checks[id]">
-        <p class="netcheck-reason small">{{ leakReasonLabel(checks[id]!.reason) }}</p>
+        <p v-if="!isCancelledCheck(checks[id]!)" class="netcheck-reason small">{{ leakReasonLabel(checks[id]!.reason) }}</p>
         <dl v-if="checks[id]!.evidence.length" class="leak-evidence" data-testid="leak-evidence">
           <div
             v-for="(item, index) in checks[id]!.evidence"

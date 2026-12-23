@@ -543,7 +543,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   /** On-demand bandwidth test cancel flag & listeners (R8). */
   const bandwidthScenario = options.bandwidth
   const diagnosticsFail = options.diagnostics === 'fail'
-  let bandwidthCancel: { cancelled: boolean; wake?: () => void } | null = null
+  let bandwidthCancel: { id: string | null; cancelled: boolean; wake?: () => void } | null = null
+  /** Cancels that came before their test, as in the real backend. */
+  const earlyBandwidthCancels = new Set<string>()
   const bandwidthProgressListeners = new Set<(event: BandwidthTestProgress) => void>()
   /** Insight rows exist until cleared; enabling recording again brings demo rows back (R7). */
   let insightsCleared = false
@@ -3425,12 +3427,16 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         if (!found) throw new Error('未知的内置测速源')
         url = found.url
       }
-      if (bandwidthCancel) {
-        bandwidthCancel.cancelled = true
-        bandwidthCancel.wake?.()
+      const testId = options?.testId?.trim() || null
+      const flag: NonNullable<typeof bandwidthCancel> = { id: testId, cancelled: testId !== null && earlyBandwidthCancels.delete(testId) }
+      // A test that was cancelled before it got here supersedes nothing.
+      if (!flag.cancelled) {
+        if (bandwidthCancel) {
+          bandwidthCancel.cancelled = true
+          bandwidthCancel.wake?.()
+        }
+        bandwidthCancel = flag
       }
-      const flag: { cancelled: boolean; wake?: () => void } = { cancelled: false }
-      bandwidthCancel = flag
       const maxDurationMs = Math.min(30_000, Math.max(1_000, options?.maxDurationMs ?? DEFAULT_BANDWIDTH_MAX_DURATION_MS))
       const maxBytes = Math.min(100 * 1024 * 1024, Math.max(16 * 1024, options?.maxBytes ?? DEFAULT_BANDWIDTH_MAX_BYTES))
       const withUpload = capability.upload && !options?.downloadOnly
@@ -3441,6 +3447,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       const stepMs = bandwidthScenario === 'slow' ? 700 : 60
       const progress: BandwidthTestProgress = {
         run_id: options?.runId ?? null,
+        test_id: testId,
         node,
         url,
         phase: capability.latency ? 'latency' : 'download',
@@ -3479,7 +3486,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         Object.assign(progress, { done: true, stop_reason: stopReason, current_bps: 0, upload_current_bps: 0 })
         emit()
         const {
-          run_id: _run, phase: _phase, phase_elapsed_ms: _elapsed, phase_max_bytes: _budget, upload_current_bps: _upload,
+          run_id: _run, test_id: _test, phase: _phase, phase_elapsed_ms: _elapsed, phase_max_bytes: _budget, upload_current_bps: _upload,
           max_bytes: _bytes, max_duration_ms: _duration, current_bps: _current, done: _done, ...result
         } = progress
         return { ...result, stop_reason: stopReason }
@@ -3500,6 +3507,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         return true
       }
       try {
+        if (flag.cancelled) return finish('cancelled')
         if (capability.latency) {
           enter('latency', latencyBytes)
           await waitCancelable(stepMs, flag)
@@ -3563,8 +3571,12 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         if (bandwidthCancel === flag) bandwidthCancel = null
       }
     },
-    async cancelBandwidthTest() {
-      if (!bandwidthCancel) return false
+    async cancelBandwidthTest(testId) {
+      const id = testId?.trim() || null
+      if (!bandwidthCancel || (id && bandwidthCancel.id !== id)) {
+        if (id) earlyBandwidthCancels.add(id)
+        return false
+      }
       bandwidthCancel.cancelled = true
       bandwidthCancel.wake?.()
       return true

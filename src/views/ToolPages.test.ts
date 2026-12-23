@@ -222,10 +222,22 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     expect(wrapper.find('[data-testid="tool-bandwidth-tag"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="tool-leak-tag"]').text()).toBe('可能已过期')
 
-    // An unfinished check has no score to show.
+    // A cancelled check has no score to show, but a problem it found comes first.
     saveServiceCheck({ at, label: null, runs: [run(item('claude', 'available'), item('steam', 'failed', 'cancelled'))] })
     await flushPromises()
-    expect(row('service')).toBe('检测未完成 · 5 分钟前')
+    expect(row('service')).toBe('已取消，未完成 · 5 分钟前')
+    saveServiceCheck({ at, label: null, runs: [run(item('claude', 'failed', 'timeout'), item('steam', 'failed', 'cancelled'))] })
+    const leakRecord = (dns: 'safe' | 'risk') => lastLeakCheck.write({
+      at, signature: 'another exit', exit: null,
+      checks: (['dns', 'ipv6', 'webrtc'] as const).map((id) => ({ id, status: id === 'dns' ? dns : 'incomplete', reason: id === 'dns' ? '' : 'cancelled', evidence: [], suggestions: [] })),
+    })
+    leakRecord('safe')
+    await flushPromises()
+    expect(row('service')).toBe('1 项异常，已取消 · 5 分钟前')
+    expect(row('leak')).toBe('已取消，未完成 · 5 分钟前')
+    leakRecord('risk')
+    await flushPromises()
+    expect(row('leak')).toBe('1 项有风险，已取消 · 5 分钟前')
 
     await store.selectNode('节点选择', '日本 01')
     await settle(50)

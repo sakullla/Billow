@@ -122,8 +122,9 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     expect(cancel).toHaveBeenCalled()
     const rows = [...body().querySelectorAll('[data-service]')]
     expect(rows.length).toBeGreaterThan(0)
-    expect(rows.every((row) => row.getAttribute('data-status') === 'failed')).toBe(true)
+    expect(rows.every((row) => row.getAttribute('data-status') === 'cancelled')).toBe(true)
     expect(rows[0]!.textContent).toContain('已取消')
+    expect(body().querySelector('[data-testid="network-check-summary"] strong')!.textContent).toBe('已取消，未完成')
     expect(body().querySelector('[data-testid="network-check-run-services"]')!.textContent).toContain('重新检测')
   })
 
@@ -384,8 +385,9 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     // Completed items remain intact; remaining items are marked cancelled.
     expect(body().querySelector('[data-service="chatgpt"]')!.getAttribute('data-status')).toBe('unavailable')
     expect(body().querySelector('[data-service="chatgpt"]')!.querySelector('[data-testid="service-latency"]')!.textContent?.trim()).toBe('120 ms')
-    expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('failed')
+    expect(body().querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('cancelled')
     expect(body().querySelector('[data-service="steam"]')!.textContent).toContain('已取消')
+    expect(body().querySelector('[data-service="steam"]')!.textContent).not.toContain('检测失败')
   })
 
   it('streams leak phases progressively, updates Exit IP header live, and preserves completed phases on cancel (R8)', async () => {
@@ -418,10 +420,12 @@ describe('NetworkCheckDialog (R1, R2)', () => {
     await settle(200)
     expect(body().querySelector('[data-check="dns"]')!.getAttribute('data-status')).toBe('risk')
     expect(body().querySelector('[data-check="dns"]')!.textContent).toContain('223.5.5.5')
-    expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-status')).toBe('incomplete')
+    expect(body().querySelector('[data-check="ipv6"]')!.getAttribute('data-status')).toBe('cancelled')
     expect(body().querySelector('[data-check="ipv6"]')!.textContent).toContain('已取消')
-    expect(body().querySelector('[data-check="webrtc"]')!.getAttribute('data-status')).toBe('incomplete')
+    expect(body().querySelector('[data-check="webrtc"]')!.getAttribute('data-status')).toBe('cancelled')
+    // A confirmed risk stays the headline and says that the rest was cancelled.
     expect(body().querySelector('[data-testid="leak-verdict"]')!.getAttribute('data-status')).toBe('risk')
+    expect(body().querySelector('[data-testid="leak-verdict"]')!.textContent).toContain('检测已取消')
   })
 
   it('offers 1-tap connect while offline and starts probing once connected (R8)', async () => {
@@ -679,6 +683,99 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     expect($('network-check-retest-failed')).toBeNull()
   })
 
+  it('reads a cancelled check as neutral, keeps what was done and continues with the rest', async () => {
+    const { backend, store } = await setup()
+    void store.selectNode('节点选择', '日本 01')
+    await settle(800)
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(130)
+    await press('network-check-cancel', 300)
+    const summary = $('network-check-summary')!
+    expect(summary.dataset.state).toBe('cancelled')
+    expect(summary.querySelector('strong')!.textContent).toBe('已取消，未完成')
+    expect($('network-check-cancel-note')!.textContent).toBe('已完成 2/9 项，2 项可用')
+    expect($('network-check-retest-failed')).toBeNull()
+    expect($('network-check-continue')!.textContent).toBe('继续检测（7）')
+
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    await press('network-check-continue', 600)
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(probe.mock.calls[0]![1]).toEqual(['gemini', 'netflix', 'youtube_premium', 'disney_plus', 'spotify', 'tiktok', 'steam'])
+    expect(summary.isConnected && summary.dataset.state).toBeFalsy()
+    expect($('network-check-summary')!.textContent).toContain('7/9 可用')
+    expect($('network-check-continue')).toBeNull()
+    expect($('network-check-retest-failed')!.textContent).toContain('1')
+  })
+
+  it('puts confirmed problems before the cancelling', async () => {
+    const { store } = await setup()
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(130)
+    await press('network-check-cancel', 300)
+    expect($('network-check-summary')!.querySelector('strong')!.textContent).toBe('2 项异常，已取消')
+    expect($('network-check-cancel-note')!.textContent).toBe('已完成 2/9 项，0 项可用')
+  })
+
+  it('marks cancelled cells of the node matrix without calling them failed', async () => {
+    const { store } = await setup()
+    void store.saveSettings({ node_probe: true })
+    await settle(600)
+    store.openNetworkCheck('services', { nodes: ['日本 01', '日本 02'], label: '节点选择' })
+    open(store)
+    await settle(80)
+    await press('network-check-cancel', 300)
+    const row = body().querySelector('[data-testid="network-check-node"][data-node="日本 01"]')!
+    expect(row.querySelector('.node')!.textContent).toContain('已取消')
+    expect(row.querySelector('[data-service="steam"]')!.getAttribute('data-status')).toBe('cancelled')
+    expect(row.querySelector('[data-service="steam"]')!.textContent).not.toContain('检测失败')
+    expect($('network-check-retest-failed')).toBeNull()
+  })
+
+  it('still reads a cancelled record saved by an earlier version', async () => {
+    const { backend, store } = await setup()
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    const at = Date.now() - 60_000
+    const item = (id: string, status: string, reason: string | null) => ({ id, name: id, status, reason, region: null, elapsed_ms: 9, at, signature: '' })
+    localStorage.setItem('billow:tool-results:service-checks', JSON.stringify({
+      version: 1,
+      data: [{ at, label: null, runs: [{ node: null, services: ['claude', 'steam'], items: [item('claude', 'available', null), item('steam', 'failed', 'cancelled')], error: null }] }],
+    }))
+    store.openNetworkCheck('services')
+    open(store)
+    await settle(100)
+    expect(probe).not.toHaveBeenCalled()
+    expect(service('claude').getAttribute('data-status')).toBe('available')
+    expect(service('steam').getAttribute('data-status')).toBe('cancelled')
+    expect($('network-check-summary')!.querySelector('strong')!.textContent).toBe('已取消，未完成')
+  })
+
+  it('reads a cancelled leak test without a risk as neutral', async () => {
+    const { store } = await setup({ os: 'ios' })
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(215)
+    await press('network-check-cancel', 300)
+    const verdictBox = $('leak-verdict')!
+    expect(verdictBox.dataset.status).toBe('cancelled')
+    expect(verdictBox.classList.contains('neutral')).toBe(true)
+    expect(verdictBox.textContent).toContain('已取消，未完成')
+    expect(body().querySelector('[data-check="dns"]')!.getAttribute('data-status')).toBe('safe')
+    expect(body().querySelector('[data-check="ipv6"] [data-testid="leak-status"]')!.textContent!.trim()).toBe('已取消')
+  })
+
+  it('says that a cancelled rerun left the earlier results in place', async () => {
+    const { store } = await setup({ os: 'ios' })
+    store.openNetworkCheck('leak')
+    open(store)
+    await settle(800)
+    await press('network-check-run-leak', 20)
+    await press('network-check-cancel', 300)
+    expect($('network-check-error')!.textContent).toContain('本次检测已取消')
+    expect($('leak-verdict')!.dataset.status).toBe('safe')
+  })
+
   it('keeps an earlier result when its recheck is cancelled', async () => {
     const { store } = await setup()
     store.openNetworkCheck('services')
@@ -687,6 +784,8 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     await press('service-retest-spotify', 10)
     await press('network-check-cancel', 300)
     expect(service('spotify').getAttribute('data-status')).toBe('available')
+    expect($('network-check-summary')!.textContent).toContain('3/9 可用')
+    expect($('network-check-cancel-note')!.textContent).toContain('本次检测已取消')
   })
 
   it('shows the last result on reopening without a request, marks it after a switch and remembers the services', async () => {

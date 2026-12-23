@@ -243,13 +243,12 @@ describe('BandwidthTestDialog', () => {
     expect(el('bandwidth-status')!.dataset.state).toBe('cancelled')
     expect(el<HTMLButtonElement>('bandwidth-start')!.disabled).toBe(false)
     expect(bandwidthHistory.read()).toHaveLength(0)
-    // Over means over: nothing keeps cancelling, so the next run is left alone.
-    const sent = cancel.mock.calls.length
+    // One cancel is enough: the backend remembers it until the run arrives.
     await settle(2000)
-    expect(cancel).toHaveBeenCalledTimes(sent)
+    expect(cancel).toHaveBeenCalledTimes(1)
   })
 
-  it('cancels a late registered run after closing, and a new run waits until it is over', async () => {
+  it('cancels a late registered run after closing without holding up or hitting the next run', async () => {
     const { backend, store } = await setup(true)
     const { run, cancel } = registerLate(backend)
     const wrapper = await openDialog(store)
@@ -258,11 +257,10 @@ describe('BandwidthTestDialog', () => {
     mounted.pop()
     await openDialog(store)
     await click('bandwidth-start')
-    expect(run).toHaveBeenCalledTimes(1)
-    await settle(700)
-    expect(await cancel.mock.results.at(-1)!.value).toBe(true)
     expect(run).toHaveBeenCalledTimes(2)
-    await settle(1500)
+    await settle(2000)
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(await run.mock.results[0]!.value).toMatchObject({ stop_reason: 'cancelled', total_bytes: 0 })
     expect(el('bandwidth-status')!.dataset.state).toBe('complete')
     expect(bandwidthHistory.read()).toHaveLength(1)
   })

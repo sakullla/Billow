@@ -1263,6 +1263,8 @@ export interface BandwidthTestOptions {
   /** Cap of download, upload and latency together. */
   maxBytes?: number | null
   runId?: number | null
+  /** Unique across tabs, unlike `runId`; names the test when it is cancelled. The store fills it in. */
+  testId?: string | null
 }
 
 /** Only bytes the server confirmed count. Rates are bytes per second. */
@@ -1297,6 +1299,8 @@ export interface BandwidthMeasurements {
 /** The unprefixed transfer fields always describe the download; upload figures are in `upload`. */
 export interface BandwidthTestProgress extends BandwidthMeasurements {
   run_id: number | null
+  /** The `testId` of the run; `null` when it was started without one. */
+  test_id: string | null
   node: string | null
   url: string
   phase: BandwidthPhase
@@ -1376,6 +1380,7 @@ export function normalizeBandwidthTestProgress(raw: unknown): BandwidthTestProgr
   return {
     ...normalizeBandwidthMeasurements(value),
     run_id: runId !== null ? Math.trunc(runId) : null,
+    test_id: optStr(value.test_id),
     node: optStr(value.node),
     url,
     phase: BANDWIDTH_PHASES.find((phase) => phase === value.phase) ?? 'download',

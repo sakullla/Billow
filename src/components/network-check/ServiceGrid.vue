@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { tr } from '../../lib/i18n'
 import { probeElapsedLabel, probeReasonLabel, probeStatusLabel } from '../../lib/i18n/diagnostics'
 import Icon from '../Icon.vue'
-import { resultOrigin, serviceGroups, serviceName, type ServiceRun } from './services'
+import { isCancelled, resultOrigin, serviceGroups, serviceName, type ServiceRun } from './services'
 
 /** Every service of one exit or node, with its own recheck button. */
 const props = defineProps<{
@@ -19,7 +19,8 @@ const emit = defineEmits<{ retest: [id: string] }>()
 
 function noteOf(id: string): string {
   const item = props.run.items[id]
-  if (!item) return ''
+  // Its badge says it all: nothing was measured.
+  if (!item || isCancelled(item)) return ''
   return [
     probeReasonLabel(item.reason),
     props.stale.includes(id) ? tr('旧结果') : '',
@@ -34,6 +35,7 @@ const groups = computed(() => serviceGroups(props.run).map((group) => {
     pending: props.run.pending.includes(id),
     result: props.run.items[id] ?? null,
     note: noteOf(id),
+    cancelled: isCancelled(props.run.items[id]),
   }))
   return { ...group, services }
 }))
@@ -51,14 +53,15 @@ const latencyTone = (ms: number) => (ms < 200 ? 'fast' : ms >= 450 ? 'slow' : ''
           v-for="svc in group.services"
           :key="svc.id"
           class="diag-service-card"
-          :class="svc.pending || !svc.result ? 'is-pending' : `is-${svc.result.status}`"
+          :class="svc.pending || !svc.result || svc.cancelled ? 'is-pending' : `is-${svc.result.status}`"
           :data-service="svc.id"
-          :data-status="svc.pending ? 'pending' : svc.result?.status ?? 'none'"
+          :data-status="svc.pending ? 'pending' : svc.cancelled ? 'cancelled' : svc.result?.status ?? 'none'"
         >
           <div class="diag-service-top">
             <span class="diag-service-name">{{ svc.name }}</span>
             <div class="diag-service-right">
               <span v-if="svc.pending" class="diag-probing-label"><span class="spinner xs" aria-hidden="true" />{{ tr('检测中') }}</span>
+              <span v-else-if="svc.cancelled" class="netcheck-badge">{{ probeReasonLabel('cancelled') }}</span>
               <template v-else-if="svc.result">
                 <span v-if="svc.result.region" class="diag-region-pill" data-testid="service-region">{{ svc.result.region }}</span>
                 <span

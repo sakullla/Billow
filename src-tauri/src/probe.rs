@@ -6,7 +6,7 @@
 //! functions only fetch through the supplied proxy URL, never touch the
 //! kernel or the user's group selection, and honour a shared cancel flag.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -3414,6 +3414,8 @@ pub struct BandwidthTestConfig {
     pub connect_timeout: Duration,
     pub progress_interval: Duration,
     pub run_id: Option<u64>,
+    /// Unique per run, unlike `run_id`, which every browser tab counts for itself.
+    pub test_id: Option<String>,
     pub node: Option<String>,
 }
 
@@ -3429,6 +3431,7 @@ impl Default for BandwidthTestConfig {
             connect_timeout: Duration::from_secs(5),
             progress_interval: Duration::from_millis(150),
             run_id: None,
+            test_id: None,
             node: None,
         }
     }
@@ -3554,6 +3557,8 @@ pub struct BandwidthTestProgress {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     pub url: String,
     pub phase: BandwidthPhase,
@@ -3595,47 +3600,79 @@ pub struct BandwidthTestResult {
     pub measured: BandwidthMeasurements,
 }
 
-/// Independent cancel token registry for bandwidth tests so cancelling a speed
-/// test never cancels an unrelated service/leak probe (and vice versa).
-static BANDWIDTH_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+/// Cancels that arrived before their test was registered. Ids are never reused,
+/// so an entry that is never claimed only takes up room until it is pushed out.
+const MAX_EARLY_BANDWIDTH_CANCELS: usize = 32;
+const MAX_BANDWIDTH_TEST_ID: usize = 64;
 
-/// Start a new bandwidth test cancellation token, cancelling any superseded one.
+/// Independent of the service and leak checks, so cancelling a speed test never
+/// cancels one of those (and vice versa).
+struct BandwidthCancels {
+    active: Option<(Option<String>, Arc<AtomicBool>)>,
+    early: VecDeque<String>,
+}
+
+static BANDWIDTH_CANCELS: Mutex<BandwidthCancels> =
+    Mutex::new(BandwidthCancels { active: None, early: VecDeque::new() });
+
+fn bandwidth_cancels() -> std::sync::MutexGuard<'static, BandwidthCancels> {
+    BANDWIDTH_CANCELS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn bandwidth_test_id(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|id| !id.is_empty() && id.len() <= MAX_BANDWIDTH_TEST_ID)
+}
+
+/// Register a test, cancelling the one it supersedes. A test that was cancelled
+/// before it got here starts out cancelled and supersedes nothing.
 #[allow(dead_code)]
-pub fn begin_bandwidth_test() -> Arc<AtomicBool> {
+pub fn begin_bandwidth_test(test_id: Option<&str>) -> Arc<AtomicBool> {
+    let id = bandwidth_test_id(test_id);
+    let mut cancels = bandwidth_cancels();
+    if let Some(index) = id.and_then(|id| cancels.early.iter().position(|early| early == id)) {
+        cancels.early.remove(index);
+        return Arc::new(AtomicBool::new(true));
+    }
     let flag = Arc::new(AtomicBool::new(false));
-    let mut slot = BANDWIDTH_CANCEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(previous) = slot.replace(Arc::clone(&flag)) {
+    if let Some((_, previous)) = cancels.active.replace((id.map(str::to_string), Arc::clone(&flag))) {
         previous.store(true, Ordering::SeqCst);
     }
     flag
 }
 
-/// Clear the active bandwidth test cancellation token if it still matches `flag`.
 #[allow(dead_code)]
 pub fn end_bandwidth_test(flag: &Arc<AtomicBool>) {
-    let mut slot = BANDWIDTH_CANCEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, flag)) {
-        *slot = None;
+    let mut cancels = bandwidth_cancels();
+    if cancels.active.as_ref().is_some_and(|(_, current)| Arc::ptr_eq(current, flag)) {
+        cancels.active = None;
     }
 }
 
-/// Signal cancellation to any currently running bandwidth test.
+/// With an id only that test is cancelled, now or when it registers. Without
+/// one, whatever is running. True when a running test was signalled.
 #[allow(dead_code)]
-pub fn cancel_bandwidth_test() -> bool {
-    let slot = BANDWIDTH_CANCEL
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match slot.as_ref() {
-        Some(flag) => {
-            flag.store(true, Ordering::SeqCst);
-            true
-        }
-        None => false,
+pub fn cancel_bandwidth_test(test_id: Option<&str>) -> bool {
+    let given = test_id.is_some_and(|raw| !raw.trim().is_empty());
+    let id = bandwidth_test_id(test_id);
+    if given && id.is_none() {
+        return false;
     }
+    let mut cancels = bandwidth_cancels();
+    if let Some((active, flag)) = cancels.active.as_ref() {
+        if id.is_none() || active.as_deref() == id {
+            flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+    }
+    if let Some(id) = id {
+        if !cancels.early.iter().any(|early| early == id) {
+            if cancels.early.len() >= MAX_EARLY_BANDWIDTH_CANCELS {
+                cancels.early.pop_front();
+            }
+            cancels.early.push_back(id.to_string());
+        }
+    }
+    false
 }
 
 fn calc_bps(bytes: u64, elapsed_ms: u64) -> u64 {
@@ -4281,6 +4318,7 @@ impl<'a> BandwidthRun<'a> {
             transferred: 0,
             state: BandwidthTestProgress {
                 run_id: config.run_id,
+                test_id: config.test_id.clone(),
                 node: config.node.clone(),
                 url: config.url.clone(),
                 phase,
@@ -6814,18 +6852,26 @@ mod tests {
             connect_timeout: Duration::from_secs(2),
             progress_interval: Duration::from_millis(20),
             run_id: Some(99),
+            test_id: Some("mid-stream".into()),
             node: None,
             ..BandwidthTestConfig::default()
         };
-        let bw_flag = begin_bandwidth_test();
+        let registry = lock_bandwidth_registry();
+        let bw_flag = begin_bandwidth_test(None);
         let trigger = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(90));
-            assert!(cancel_bandwidth_test());
+            assert!(cancel_bandwidth_test(None));
         });
-        let cancel_res = run_bandwidth_test_inner(&proxy_cancel, &cancel_cfg, &bw_flag, &mut |_| {}).unwrap();
+        let mut ids = BTreeSet::new();
+        let cancel_res = run_bandwidth_test_inner(&proxy_cancel, &cancel_cfg, &bw_flag, &mut |p| {
+            ids.insert(serde_json::to_value(p).unwrap()["test_id"].as_str().map(str::to_string));
+        })
+        .unwrap();
         trigger.join().unwrap();
         end_bandwidth_test(&bw_flag);
-        assert!(!cancel_bandwidth_test());
+        assert!(!cancel_bandwidth_test(None));
+        drop(registry);
+        assert_eq!(ids, BTreeSet::from([Some("mid-stream".to_string())]), "every event names its test");
         assert_eq!(cancel_res.stop_reason, BandwidthStopReason::Cancelled);
         assert!(cancel_res.bytes_received < cancel_cfg.max_bytes);
 
@@ -6849,6 +6895,45 @@ mod tests {
         let proxy_err = spawn_streaming_proxy("404 Not Found", 0, 0, Duration::ZERO);
         let err = run_bandwidth_test_inner(&proxy_err, &small_cfg, &cancel, &mut |_| {}).unwrap_err();
         assert_eq!(err, "http_404");
+    }
+
+    /// The registry is global: tests that use it take turns.
+    fn lock_bandwidth_registry() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[test]
+    fn bandwidth_cancel_only_hits_its_own_test() {
+        let _registry = lock_bandwidth_registry();
+        let on = |flag: &Arc<AtomicBool>| flag.load(Ordering::SeqCst);
+        // Another test's cancel, repeated or late, leaves the running one alone.
+        let b = begin_bandwidth_test(Some("b"));
+        assert!(!cancel_bandwidth_test(Some("a")));
+        assert!(!on(&b));
+        // "a" was cancelled before it registered: cancelled at once, and "b" goes on.
+        let a = begin_bandwidth_test(Some("a"));
+        assert!(on(&a) && !on(&b));
+        end_bandwidth_test(&a);
+        assert!(cancel_bandwidth_test(Some("b")) && on(&b));
+        end_bandwidth_test(&b);
+        // Claimed once.
+        let again = begin_bandwidth_test(Some("a"));
+        assert!(!on(&again));
+        // A new test still supersedes the running one, and calls without an id work as before.
+        let plain = begin_bandwidth_test(None);
+        assert!(on(&again) && !on(&plain));
+        assert!(cancel_bandwidth_test(None) && on(&plain));
+        end_bandwidth_test(&plain);
+        assert!(!cancel_bandwidth_test(None));
+        // Bounded: the oldest is dropped. Overlong ids are refused.
+        for n in 0..=MAX_EARLY_BANDWIDTH_CANCELS {
+            cancel_bandwidth_test(Some(&format!("early-{n}")));
+        }
+        assert_eq!(bandwidth_cancels().early.len(), MAX_EARLY_BANDWIDTH_CANCELS);
+        assert!(!on(&begin_bandwidth_test(Some("early-0"))));
+        assert!(on(&begin_bandwidth_test(Some("early-32"))));
+        assert!(!cancel_bandwidth_test(Some(&"x".repeat(65))));
     }
 
     /// How the fake speed proxy answers one request.

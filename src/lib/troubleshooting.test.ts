@@ -93,9 +93,21 @@ describe('troubleshooting conclusion', () => {
   })
 
   it('says so when the evidence is incomplete or outdated', () => {
-    expect(judge({}, { dns: 'ok', exit: 'cancelled' }).conclusion).toMatchObject({ status: 'unknown' })
     expect(judge({}, { ...good, exit: 'unknown' }).conclusion.text).toContain('证据不足')
     expect(judge({}, good, { stale: true }).conclusion.text).toContain('重新检查')
+  })
+
+  it('tells cancelling apart from missing evidence', () => {
+    const stopped = judge({}, { dns: 'ok', exit: 'cancelled' })
+    expect(stopped.conclusion).toMatchObject({ status: 'cancelled', text: '已取消，未完成。已完成的部分没有发现异常' })
+    expect(stopped.item('exit').status).toBe('cancelled')
+    expect(stopped.item('services').status).toBe('todo')
+    expect(judge({}, { dns: 'cancelled' }).conclusion).toMatchObject({ status: 'cancelled', text: '已取消，未完成' })
+    expect(judge({}, { dns: 'ok', exit: 'unknown', services: 'cancelled' }).conclusion.status).toBe('unknown')
+    const failed = judge({}, { dns: 'failed', exit: 'cancelled' }).conclusion
+    expect(failed.status).toBe('fail')
+    expect(failed.text).toMatch(/DNS 设置.*检查已取消/)
+    expect(judge({}, { dns: 'ok', exit: 'cancelled' }, { stale: true }).conclusion.status).toBe('unknown')
   })
 
   it('puts problems first and marks the running step', () => {
@@ -124,7 +136,7 @@ describe('troubleshooting conclusion', () => {
 
 describe('conclusion against the checks', () => {
   // Best to worst. A sentence may sound worse than the rows below it, never better.
-  const MOOD: Record<CheckStatus, number> = { ok: 0, todo: 1, running: 1, warn: 2, unknown: 3, fail: 4 }
+  const MOOD: Record<CheckStatus, number> = { ok: 0, todo: 1, cancelled: 1, running: 1, warn: 2, unknown: 3, fail: 4 }
   const facts = { source: 'rules', rule: 'MATCH', via: ['Proxy', 'Tokyo'], uncertain: 0, verdict: 'proxy' } as const
   const routes: [string, Findings][] = [
     ['proxy', { route: 'ok', routeFacts: { ...facts, via: [...facts.via] } }],
@@ -150,6 +162,10 @@ describe('conclusion against the checks', () => {
       const worst = Math.max(...related.map((item) => MOOD[item.status]))
       const label = `${name} dns=${d} exit=${e} services=${s}: ${conclusion.text}`
       expect(MOOD[conclusion.status], label).toBeGreaterThanOrEqual(worst)
+      // Cancelling is always named, and is the verdict only while nothing worse is known.
+      const stopped = [d, e, s, ...(domain ? [route.route] : [])].includes('cancelled')
+      if (stopped) expect(conclusion.text, label).toContain('已取消')
+      expect(conclusion.status === 'cancelled', label).toBe(stopped && worst <= MOOD.cancelled)
       // Good words need a passed check behind them, and limited services are always mentioned unless a failure explains more.
       if (/代理正常|连接正常|出口正常|出口能连上|都正常/.test(conclusion.text)) expect(e, label).toBe('ok')
       if (/没有发现异常|未发现问题/.test(conclusion.text)) expect(worst, label).toBeLessThanOrEqual(MOOD.todo)

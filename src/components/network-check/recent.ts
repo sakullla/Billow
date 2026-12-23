@@ -4,7 +4,8 @@ import { formatRelative } from '../../lib/format'
 import { tr } from '../../lib/i18n'
 import type { Store } from '../../lib/store'
 import { bandwidthHistory, bandwidthUnit, findServiceCheck, isMeasured, lastLeakCheck } from '../../lib/toolResults'
-import { LEAK_ORDER } from './leak'
+import { leakSummary } from './leak'
+import { cancelledCheck, fromStored } from './services'
 
 /**
  * The latest result of each tool for its entry on the home and tools pages.
@@ -73,9 +74,9 @@ export function useRecentResults(store: Store) {
     const measured = run.items.filter((item) => run.services.includes(item.id) && isMeasured(item))
     const text = !measured.length
       ? tr('检测失败')
-      : measured.length < run.services.length
+      : cancelledCheck([fromStored(run)])?.text ?? (measured.length < run.services.length
         ? tr('检测未完成')
-        : tr('{0}/{1} 可用', { 0: measured.filter((item) => item.status === 'available').length, 1: run.services.length })
+        : tr('{0}/{1} 可用', { 0: measured.filter((item) => item.status === 'available').length, 1: run.services.length }))
     const current = resultSignature(store, null)
     return {
       text: line(text, record.at),
@@ -86,10 +87,8 @@ export function useRecentResults(store: Store) {
   const leak = computed<RecentResult | null>(() => {
     const record = lastLeakCheck.read()
     if (!record) return null
-    const risks = record.checks.filter((check) => check.status === 'risk').length
-    const complete = record.checks.length === LEAK_ORDER.length && record.checks.every((check) => check.status !== 'incomplete')
     return {
-      text: line(risks ? tr('{0} 项有风险', { 0: risks }) : complete ? tr('未发现泄漏') : tr('检测未完成'), record.at),
+      text: line(leakSummary(record.checks).text, record.at),
       tag: outdated(store, record.signature, leakSignature(store)) ? staleTag(tr('出口或接管方式已变化，结果可能已过期')) : null,
     }
   })

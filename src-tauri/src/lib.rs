@@ -3851,6 +3851,7 @@ async fn bandwidth_test(
     max_duration_ms: Option<u64>,
     max_bytes: Option<u64>,
     run_id: Option<u64>,
+    test_id: Option<String>,
 ) -> Result<probe::BandwidthTestResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let source = probe::BandwidthTestConfig::for_source(
@@ -3875,10 +3876,11 @@ async fn bandwidth_test(
             ),
             max_bytes: max_bytes.unwrap_or(probe::DEFAULT_BANDWIDTH_MAX_BYTES),
             run_id,
+            test_id,
             node,
             ..source
         };
-        let cancel = probe::begin_bandwidth_test();
+        let cancel = probe::begin_bandwidth_test(config.test_id.as_deref());
         struct CancelGuard(std::sync::Arc<AtomicBool>);
         impl Drop for CancelGuard {
             fn drop(&mut self) {
@@ -3896,8 +3898,8 @@ async fn bandwidth_test(
 }
 
 #[tauri::command]
-fn cancel_bandwidth_test() -> bool {
-    probe::cancel_bandwidth_test()
+fn cancel_bandwidth_test(test_id: Option<String>) -> bool {
+    probe::cancel_bandwidth_test(test_id.as_deref())
 }
 
 fn leak_test_with_runner<FExit, FRun, FEmit>(
