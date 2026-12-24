@@ -196,6 +196,22 @@ describe('network check results', () => {
     expect(read(t + hour, [old('steam', t, 'a'), old('claude', t, 'a')])).toEqual({ at: t, exits: [null, null] })
   })
 
+  it('reads the cancelled error of an earlier version as cancelled services', () => {
+    const runs = [
+      { node: 'a', services: ['steam', 'claude'], items: [item('steam', 4)], error: 'cancelled' },
+      { node: 'b', services: ['steam'], items: [], error: 'cancelled' },
+      { node: 'c', services: ['steam'], items: [], error: 'network down' },
+    ]
+    localStorage.setItem('billow:tool-results:service-checks', JSON.stringify({ version: 1, data: [{ at: 6, label: null, exit: null, runs }] }))
+    const read = serviceChecks.read()[0]!
+    expect(read.at).toBe(4)
+    expect(read.runs.map((run) => [run.error, run.items.map((row) => [row.id, row.reason])])).toEqual([
+      [null, [['steam', null], ['claude', 'cancelled']]],
+      [null, [['steam', 'cancelled']]],
+      ['network down', []],
+    ])
+  })
+
   it('drops damaged rows and entries', () => {
     const write = (name: string, data: unknown) => localStorage.setItem(`billow:tool-results:${name}`, JSON.stringify({ version: 1, data }))
     write('service-checks', [null, { at: 1 }, { ...record(4, [null]), runs: [{ node: null, services: ['steam', 3], items: [item('steam', 4), { id: 'x' }, 'y'] }] }])

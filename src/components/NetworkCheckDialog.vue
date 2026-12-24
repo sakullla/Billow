@@ -17,10 +17,13 @@ import {
   cancelledCheck,
   failedServices,
   fromStored,
+  isCancelled,
   measuredText,
   mergeResult,
   provenance,
   runStats,
+  settleCancelled,
+  settleError,
   toStored,
   unfinishedServices,
   verdictText,
@@ -37,7 +40,7 @@ import {
 } from '../lib/i18n/diagnostics'
 import type { PlatformContext } from '../lib/settings/catalog'
 import { useStore, type NetworkCheckTab } from '../lib/store'
-import { checkedServices, findServiceCheck, isMeasured, lastLeakCheck, saveServiceCheck, type CheckExit } from '../lib/toolResults'
+import { checkedServices, findServiceCheck, isCancellation, isMeasured, lastLeakCheck, saveServiceCheck, type CheckExit } from '../lib/toolResults'
 import { PROBE_SERVICES, type ExitIpInfo, type LeakCheck, type LeakCheckId } from '../lib/types'
 
 /**
@@ -137,9 +140,10 @@ function saveServices() {
   saveServiceCheck({ at: Date.now(), label: serviceLabel, runs: runs.map(toStored) })
 }
 
-/** Whatever did not get an answer reads as cancelled, unless an earlier result is still there. */
-function settlePending(reason: string) {
+/** Whatever did not get an answer: cancelled, or left without one by the backend. */
+function settlePending(reason: 'cancelled' | 'no_response') {
   for (const run of serviceRuns.value) {
+    if (reason === 'cancelled') settleCancelled(run, Date.now(), signatureOf(run.node), exitOf(run.node))
     for (const id of run.pending) {
       const name = PROBE_SERVICES.find((service) => service.id === id)?.name ?? id
       if (run.error) continue
@@ -165,14 +169,16 @@ async function runBatch(batch: Batch, started: number) {
     const run = byNode.get(node)
     if (!run || disposed) return
     run.error = null
+    if (isCancelled(result)) serviceCancelled.value = true
     const origin = origins.get(node)
     mergeResult(run, result, Date.now(), origin?.signature ?? '', origin?.exit ?? null, started)
   }
   const fail = (node: string | null, message: string) => {
     const run = byNode.get(node)
     if (!run || disposed) return
-    run.error = message
-    run.pending = []
+    if (isCancellation(message)) serviceCancelled.value = true
+    const origin = origins.get(node)
+    settleError(run, message, Date.now(), origin?.signature ?? '', origin?.exit ?? null, started)
   }
   const off = store.onServiceProbeItem((event) => take(event.node, event.result), runId)
   activeOffService = off
@@ -224,7 +230,7 @@ async function runBatches(batches: Batch[]) {
     if (!disposed) {
       settlePending(serviceStop ? 'cancelled' : 'no_response')
       saveServices()
-      serviceCancelled.value = serviceStop
+      if (serviceStop) serviceCancelled.value = true
     }
     serviceRunning.value = false
   }
@@ -587,7 +593,7 @@ const cancelled = computed(() => cancelledCheck(shownRuns.value))
 const cancelNote = computed(() => {
   const part = cancelled.value
   if (part) return part.done ? tr('已完成 {0}/{1} 项，{2} 项可用', { 0: part.done, 1: part.total, 2: part.available }) : ''
-  return serviceCancelled.value ? tr(KEPT) : ''
+  return serviceCancelled.value && summary.value.done ? tr(KEPT) : ''
 })
 const shownError = computed(() => {
   const errors = shownRuns.value.flatMap((run) => (run.error ? [run.error] : []))

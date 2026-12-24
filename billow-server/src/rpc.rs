@@ -2072,40 +2072,28 @@ impl ServerState {
                 };
                 let proxy_url = format!("http://127.0.0.1:{port}");
                 let cancel = Arc::new(AtomicBool::new(false));
-                let exit_ip = diagnostics::cancellable_exit_ip(&proxy_url, true, &cancel)
-                    .ok()
-                    .flatten();
-                let exit = exit_ip
-                    .as_ref()
-                    .map(probe::ExitSide::from_exit_ip)
-                    .unwrap_or_default();
-                if let Ok(val) = serde_json::to_value(probe::LeakTestItemEvent {
-                    run_id,
-                    phase: probe::LeakTestPhase::ExitIp,
-                    exit_ip,
-                    check: None,
-                }) {
-                    self.emit("leak-test-item", val);
+                {
+                    let mut slot = self.probe_cancel.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+                        prev.store(true, Ordering::Release);
+                    }
                 }
-                let input = probe::LeakTestInput {
+                let report = probe::leak_test_with_runner(
                     proxy_url,
-                    socks_addr: std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                    exit,
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
                     platform,
                     dns_hijacked,
-                    webrtc_candidates: webrtc,
-                };
-                let on_phase = |phase: probe::LeakTestPhase, check: &probe::LeakCheck| {
-                    if let Ok(val) = serde_json::to_value(probe::LeakTestItemEvent {
-                        run_id,
-                        phase,
-                        exit_ip: None,
-                        check: Some(check.clone()),
-                    }) {
-                        self.emit("leak-test-item", val);
-                    }
-                };
-                let report = probe::leak_test_streaming_default(&input, &cancel, &on_phase);
+                    webrtc,
+                    run_id,
+                    &cancel,
+                    |proxy, _| probe::exit_ip_until_cancelled(proxy, &cancel),
+                    probe::leak_test_streaming_default,
+                    |event| {
+                        if let Ok(val) = serde_json::to_value(event) {
+                            self.emit("leak-test-item", val);
+                        }
+                    },
+                );
                 to_json(report)
             }
             "traffic_history" => {

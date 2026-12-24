@@ -2488,6 +2488,76 @@ pub const DNS_PROXIED_PROBES: usize = 6;
 /// VPN's DNS under TUN / Packet Tunnel).
 pub const DNS_SYSTEM_PROBES: usize = 4;
 
+/// The exit IP for a leak test. A request in flight cannot be interrupted and may block for seconds,
+/// so it runs on its own thread: a cancel returns at once and the late answer is dropped.
+pub fn exit_ip_until_cancelled(proxy_url: &str, cancel: &Arc<AtomicBool>) -> Option<ExitIp> {
+    let (answer, answered) = sync_channel(1);
+    let (proxy, flag) = (proxy_url.to_string(), Arc::clone(cancel));
+    std::thread::spawn(move || {
+        let _ = answer.send(crate::diagnostics::cancellable_exit_ip(&proxy, true, &flag).ok().flatten());
+    });
+    while !cancel.load(Ordering::SeqCst) {
+        match answered.recv_timeout(Duration::from_millis(50)) {
+            Ok(exit_ip) => return exit_ip,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+    None
+}
+
+/// One leak test as both hosts run it: look up the exit IP, then run the checks, emitting an event
+/// per phase. Cancelled before the checks start, every check reports [`REASON_CANCELLED`].
+#[allow(clippy::too_many_arguments)]
+pub fn leak_test_with_runner<FExit, FRun, FEmit>(
+    proxy_url: String,
+    socks_addr: SocketAddr,
+    platform: LeakPlatform,
+    dns_hijacked: bool,
+    webrtc_candidates: Option<Vec<String>>,
+    run_id: Option<u64>,
+    cancel: &AtomicBool,
+    lookup_exit_ip: FExit,
+    run_leak: FRun,
+    emit_event: FEmit,
+) -> LeakReport
+where
+    FExit: FnOnce(&str, &AtomicBool) -> Option<ExitIp>,
+    FRun: FnOnce(&LeakTestInput, &AtomicBool, &dyn Fn(LeakTestPhase, &LeakCheck)) -> LeakReport,
+    FEmit: Fn(LeakTestItemEvent),
+{
+    let emit_cancelled = |emit: &FEmit| -> LeakReport {
+        let report = LeakReport::all(REASON_CANCELLED);
+        emit(LeakTestItemEvent { run_id, phase: LeakTestPhase::Dns, exit_ip: None, check: Some(report.dns.clone()) });
+        emit(LeakTestItemEvent { run_id, phase: LeakTestPhase::Ipv6, exit_ip: None, check: Some(report.ipv6.clone()) });
+        emit(LeakTestItemEvent { run_id, phase: LeakTestPhase::Webrtc, exit_ip: None, check: Some(report.webrtc.clone()) });
+        report
+    };
+    if cancel.load(Ordering::SeqCst) {
+        return emit_cancelled(&emit_event);
+    }
+    let exit_ip = lookup_exit_ip(&proxy_url, cancel);
+    if cancel.load(Ordering::SeqCst) {
+        return emit_cancelled(&emit_event);
+    }
+    let exit = exit_ip.as_ref().map(ExitSide::from_exit_ip).unwrap_or_default();
+    emit_event(LeakTestItemEvent {
+        run_id,
+        phase: LeakTestPhase::ExitIp,
+        exit_ip,
+        check: None,
+    });
+    let input = LeakTestInput { proxy_url, socks_addr, exit, platform, dns_hijacked, webrtc_candidates };
+    run_leak(&input, cancel, &|phase, check| {
+        emit_event(LeakTestItemEvent {
+            run_id,
+            phase,
+            exit_ip: None,
+            check: Some(check.clone()),
+        });
+    })
+}
+
 /// Endpoints used by [`leak_test_with`]; tests point them at local servers.
 #[derive(Debug, Clone)]
 pub struct LeakEndpoints {

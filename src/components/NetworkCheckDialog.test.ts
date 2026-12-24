@@ -733,6 +733,65 @@ describe('single rechecks, saved results and node comparison (R7)', () => {
     expect($('network-check-retest-failed')).toBeNull()
   })
 
+  it('counts queued nodes of a cancelled check as unfinished, not as failed', async () => {
+    const { backend, store } = await setup()
+    void store.saveSettings({ node_probe: true })
+    await settle(600)
+    const nodes = ['日本 01', '日本 02', '美国 01', '美国 02', '新加坡 01']
+    const probe = vi.spyOn(backend, 'serviceProbeGroup')
+    store.openNetworkCheck('services', { nodes, label: '节点选择' })
+    open(store)
+    // Three nodes have two results each, the other two still wait.
+    await settle(80)
+    await press('network-check-cancel', 300)
+    const answer = await probe.mock.results[0]!.value
+    expect(answer.slice(3)).toEqual(nodes.slice(3).map((node) => ({ node, results: [], error: 'cancelled' })))
+
+    const row = (node: string) => body().querySelector(`[data-testid="network-check-node"][data-node="${node}"]`)!
+    for (const node of nodes.slice(3)) {
+      expect(row(node).querySelector('.node')!.textContent).toContain('已取消')
+      expect(row(node).textContent).not.toContain('检测失败')
+      expect([...row(node).querySelectorAll('[data-service]')].every((cell) => cell.getAttribute('data-status') === 'cancelled')).toBe(true)
+    }
+    expect($('network-check-summary')!.querySelector('strong')!.textContent).toBe('已取消，未完成')
+    expect($('network-check-cancel-note')!.textContent).toBe('已完成 6/45 项，6 项可用')
+    expect($('network-check-error')).toBeNull()
+    expect($('network-check-retest-failed')).toBeNull()
+    expect($('network-check-continue')!.textContent).toBe('继续检测（39）')
+    expect(findServiceCheck(nodes)!.runs.map((run) => run.error)).toEqual([null, null, null, null, null])
+
+    await press('network-check-continue', 2000)
+    expect(probe.mock.calls.slice(1).map((call) => [call[0], call[1]?.length ?? 9])).toEqual([[nodes.slice(0, 3), 7], [nodes.slice(3), 9]])
+    expect($('network-check-continue')).toBeNull()
+  })
+
+  it('reads a node cancelled while it waits for a slot as cancelled and keeps its earlier results', async () => {
+    const { backend, store } = await setup()
+    void store.saveSettings({ node_probe: true })
+    await settle(600)
+    const probe = vi.spyOn(backend, 'serviceProbe')
+    store.openNetworkCheck('services', { nodes: ['日本 01'], label: '日本 01' })
+    open(store)
+    await settle(5)
+    await press('network-check-cancel', 100)
+    await expect(probe.mock.results[0]!.value).rejects.toThrow('cancelled')
+    expect($('network-check-summary')!.querySelector('strong')!.textContent).toBe('已取消，未完成')
+    expect($('network-check-error')).toBeNull()
+    expect($('network-check-cancel-note')).toBeNull()
+    expect($('network-check-retest-failed')).toBeNull()
+    expect($('network-check-continue')!.textContent).toBe('继续检测（9）')
+    expect(body().textContent).not.toContain('cancelled')
+
+    await press('network-check-continue', 700)
+    expect(service('claude').getAttribute('data-status')).toBe('available')
+    // Tauri rejects with a plain string, and the backend may cancel without a click here.
+    probe.mockRejectedValueOnce('cancelled')
+    await press('service-retest-claude', 10)
+    expect(service('claude').getAttribute('data-status')).toBe('available')
+    expect($('network-check-error')).toBeNull()
+    expect($('network-check-cancel-note')!.textContent).toContain('下方是之前的结果')
+  })
+
   it('still reads a cancelled record saved by an earlier version', async () => {
     const { backend, store } = await setup()
     const probe = vi.spyOn(backend, 'serviceProbe')

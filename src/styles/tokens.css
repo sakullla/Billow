@@ -197,7 +197,7 @@
   --group-gap: 20px;
   /* Taken off literal paddings and heights in tighter tiers: calc(11px - 2 * var(--tighten)). */
   --tighten: 0px;
-  --node-min: 220px;
+  --node-min: 360px;
   --profile-min: 360px;
   /* Virtualized rows: keep in sync with DENSITY_ROWS in src/lib/ui/density.ts. */
   --rule-row-h: 50px;
@@ -686,7 +686,7 @@
   --tab-h: 37px;
   --group-gap: 17px;
   --tighten: 1px;
-  --node-min: 210px;
+  --node-min: 345px;
   --profile-min: 345px;
   --rule-row-h: 45px;
   --conn-row-h: 38px;
@@ -736,7 +736,7 @@
   --tab-h: 34px;
   --group-gap: 14px;
   --tighten: 2px;
-  --node-min: 200px;
+  --node-min: 330px;
   --profile-min: 330px;
   --rule-row-h: 40px;
   --conn-row-h: 36px;

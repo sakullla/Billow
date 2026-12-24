@@ -2550,7 +2550,7 @@ button.delay:hover:not(:disabled) {
    emoji at inline boundaries. Keep the boundary glyphs in CSS so the actual
    node names, copied text, search matches and accessible labels stay intact. */
 :is(
-  .region-flag, .home-flag, .node-name, .node-via-target,
+  .region-flag, .home-flag, .node-name, .node-name-head, .node-name-tail, .node-via-target,
   .chain-via, .chain-exit, .chain-relay, .chain-detail-name, .chain-step-name,
   .group-pill-name, .group-row-name, .group-name > strong, .custom-node-name,
   .custom-preview-name, .detail-proxy strong, .palette-label,
@@ -2558,7 +2558,7 @@ button.delay:hover:not(:disabled) {
   .select-option-label, .select-option-hint, .option-label, .option-hint
 )::before,
 :is(
-  .region-flag, .home-flag, .node-name, .node-via-target,
+  .region-flag, .home-flag, .node-name, .node-name-head, .node-name-tail, .node-via-target,
   .chain-via, .chain-exit, .chain-relay, .chain-detail-name, .chain-step-name,
   .group-pill-name, .group-row-name, .group-name > strong, .custom-node-name,
   .custom-preview-name, .detail-proxy strong, .palette-label,

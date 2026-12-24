@@ -1,7 +1,7 @@
 import { tr } from '../../lib/i18n'
 import { probeCategoryLabel, probeElapsedLabel, probeReasonLabel, probeStatusLabel } from '../../lib/i18n/diagnostics'
 import { formatClock, formatRelative } from '../../lib/format'
-import { isMeasured, type CheckedService, type CheckExit, type ServiceCheckRun } from '../../lib/toolResults'
+import { cancelledResult, isCancellation, isMeasured, type CheckedService, type CheckExit, type ServiceCheckRun } from '../../lib/toolResults'
 import { PROBE_SERVICES, type ProbeCategory, type ServiceProbeResult } from '../../lib/types'
 
 export const ALL_SERVICE_IDS: readonly string[] = PROBE_SERVICES.map((service) => service.id)
@@ -34,6 +34,20 @@ export function mergeResult(run: ServiceRun, result: ServiceProbeResult, at: num
   run.pending = run.pending.filter((id) => id !== result.id)
   if (!isMeasured(result) && run.items[result.id]) return
   run.items = { ...run.items, [result.id]: { ...result, at, signature, exit, batch } }
+}
+
+/** Everything still pending was cancelled. What was measured before stays; no error is left behind. */
+export function settleCancelled(run: ServiceRun, at: number, signature: string, exit: CheckExit | null, batch = 0) {
+  if (!run.pending.length) return
+  run.error = null
+  for (const id of run.pending) mergeResult(run, cancelledResult(id), at, signature, exit, batch)
+}
+
+/** A node, or the whole call, ended without results. Cancelling comes the same way but is no failure. */
+export function settleError(run: ServiceRun, message: string, at: number, signature: string, exit: CheckExit | null, batch = 0) {
+  if (isCancellation(message)) return settleCancelled(run, at, signature, exit, batch)
+  run.error = message
+  run.pending = []
 }
 
 // ── When and through which exit ──

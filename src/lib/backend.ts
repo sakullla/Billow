@@ -1082,8 +1082,11 @@ function createRpcBackend(transport: RpcTransport): Backend {
       const cancel = () => { void call<unknown>('exit_ip', { cancelRunId: runId }).catch(() => undefined) }
       signal?.addEventListener('abort', cancel, { once: true })
       try {
-        const result = normalizeExitIp(await call<unknown>('exit_ip', runId ? { runId } : undefined))
+        const raw = await call<unknown>('exit_ip', runId ? { runId } : undefined)
         signal?.throwIfAborted()
+        // `Ok(None)`: cancelled, on billow-server also by a newer lookup of another tab.
+        if (raw === null) throw new Error('cancelled')
+        const result = normalizeExitIp(raw)
         if (!result) throw new Error(t('exitIp.badResponse'))
         return result
       } finally {
@@ -1469,7 +1472,7 @@ export function createWebBackend(options?: WebBackendOptions): Backend {
   })
 }
 
-/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). Speed test: `bandwidth-slow` (stays long enough in each phase to look at), `bandwidth-upload-fail` and `bandwidth-fail`. Diagnostics: `diagnostics-fail` (DNS, exit, services and leak checks get no answer). */
+/** Browser previews can pick the demo shape: `?platform=macos|ios|android|windows|linux` and `?demo=android|ios|empty|many|long|same-prefix`, comma-separated. Traffic stats: `traffic` (75 days, link data for part of them), `traffic-busy` (100 apps, 300 domains) and `traffic-fail` (every read fails). Speed test: `bandwidth-slow` (stays long enough in each phase to look at), `bandwidth-upload-fail` and `bandwidth-fail`. Diagnostics: `diagnostics-fail` (DNS, exit, services and leak checks get no answer). */
 export function demoOptionsFromUrl(search?: string) {
   const rawSearch = search ?? (typeof window !== 'undefined' ? window.location.search : '')
   if (search === undefined && typeof window === 'undefined') return {}
@@ -1490,6 +1493,7 @@ export function demoOptionsFromUrl(search?: string) {
     profiles: !flags.includes('empty'),
     manyProviders: flags.includes('many'),
     longNames: flags.includes('long'),
+    samePrefix: flags.includes('same-prefix'),
     big: flags.includes('big'),
     latin: flags.includes('latin'),
     traffic: (['fail', 'busy'] as const).find((name) => flags.includes(`traffic-${name}`))

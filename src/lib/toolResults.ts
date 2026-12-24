@@ -228,8 +228,17 @@ export interface CheckedService extends ServiceProbeResult {
   batch?: number
 }
 
+/**
+ * The backend's one word for a stopped check (`REASON_CANCELLED` in `probe.rs`). It comes as the
+ * reason of a service, as the error of a node that never got its turn, or as the error of the whole call.
+ */
+export const isCancellation = (code: string | null | undefined) => code === 'cancelled'
+
 /** A cancelled check only marks an empty slot: it measured nothing. */
-export const isMeasured = (item: ServiceProbeResult) => item.reason !== 'cancelled'
+export const isMeasured = (item: ServiceProbeResult) => !isCancellation(item.reason)
+
+export const cancelledResult = (id: string): ServiceProbeResult =>
+  ({ id, name: PROBE_SERVICES.find((service) => service.id === id)?.name ?? id, status: 'failed', region: null, reason: 'cancelled', elapsed_ms: 0 })
 
 export interface ServiceCheckRun {
   /** `null`: the current exit. */
@@ -264,7 +273,7 @@ function parseExit(raw: unknown): CheckExit | null {
   return name && isRecord(raw) ? { name, ip: text(raw.ip) } : null
 }
 
-function parseRun(raw: unknown): ServiceCheckRun[] {
+function parseRun(raw: unknown, recordedAt: number): ServiceCheckRun[] {
   if (!isRecord(raw)) return []
   const items = (Array.isArray(raw.items) ? raw.items : []).flatMap((item: unknown) => {
     const result = normalizeServiceProbeResult(item)
@@ -272,7 +281,12 @@ function parseRun(raw: unknown): ServiceCheckRun[] {
     return [{ ...result, at: count(item.at), signature: text(item.signature) ?? '', exit: parseExit(item.exit), ...(count(item.batch) ? { batch: count(item.batch) } : {}) }]
   })
   const services = (Array.isArray(raw.services) ? raw.services : []).filter((id): id is string => typeof id === 'string')
-  return [{ node: text(raw.node), services, items, error: text(raw.error) }]
+  const error = text(raw.error)
+  if (!isCancellation(error)) return [{ node: text(raw.node), services, items, error }]
+  // Earlier versions kept the cancelling of a waiting node as its error.
+  const missing = services.filter((id) => !items.some((item) => item.id === id))
+  const cancelled = missing.map((id): CheckedService => ({ ...cancelledResult(id), at: recordedAt, signature: '', exit: null }))
+  return [{ node: text(raw.node), services, items: [...items, ...cancelled], error: null }]
 }
 
 /** The same nodes in any order are the same target. */
@@ -308,8 +322,8 @@ function newestResult(runs: readonly ServiceCheckRun[]): CheckedService | null {
 export const serviceChecks = createToolSlot<ServiceCheckRecord[]>('service-checks', 1, (raw) =>
   (Array.isArray(raw) ? raw : []).flatMap((item: unknown) => {
     if (!isRecord(item)) return []
-    const runs = (Array.isArray(item.runs) ? item.runs : []).flatMap(parseRun)
     const at = count(item.at)
+    const runs = (Array.isArray(item.runs) ? item.runs : []).flatMap((run: unknown) => parseRun(run, at))
     if (!at || !runs.length) return []
     adoptLegacyExit(item, runs)
     const last = newestResult(runs)

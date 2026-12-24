@@ -46,6 +46,7 @@ import {
   type Conclusion,
   type FixId,
 } from '../lib/troubleshooting'
+import { isCancellation, isMeasured } from '../lib/toolResults'
 import { parseDnsInput } from '../lib/types'
 import { useServerMode } from '../lib/webSession'
 import Icon from './Icon.vue'
@@ -137,8 +138,9 @@ async function check(step: Probe, target: string, current: () => boolean) {
   } else {
     const results = await store.serviceProbe(null, null, store.nextProbeRunId())
     if (!current()) return
-    findings.serviceTotal = results.length
-    findings.serviceIssues = results.filter((row) => row.status !== 'available').map((row) => row.name)
+    const measured = results.filter(isMeasured)
+    findings.serviceTotal = measured.length
+    findings.serviceIssues = measured.filter((row) => row.status !== 'available').map((row) => row.name)
     findings.services = serviceFinding(results)
   }
 }
@@ -160,8 +162,9 @@ async function start() {
     state.running = step
     try {
       await check(step, domain || SAMPLE_DOMAIN, current)
-    } catch {
-      if (current()) state.findings[step] = 'failed'
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (current()) state.findings[step] = isCancellation(message) ? 'cancelled' : 'failed'
     }
     if (!current()) return
   }

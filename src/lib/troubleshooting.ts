@@ -1,6 +1,7 @@
 import { ruleKindLabel, rulePayloadLabel } from './clashKeywords'
 import { tr } from './i18n'
 import type { ConnectionReturnState } from './store'
+import { isMeasured } from './toolResults'
 import type { ClosedConnectionRow, ConnectionRow, DnsQueryResult, NodeGroup, RuleMatchResult, ServiceProbeResult, Snapshot } from './types'
 
 export function hasConnectionFilter(saved: ConnectionReturnState | null) {
@@ -80,6 +81,9 @@ export function dnsFinding(result: DnsQueryResult, type = 'A'): CheckResult {
 
 export function serviceFinding(results: ServiceProbeResult[]): CheckResult {
   if (!results.length) return 'unknown'
+  const measured = results.filter(isMeasured)
+  // Stopped elsewhere: only a confirmed problem says something about the connection.
+  if (measured.length < results.length) return measured.some((row) => row.status !== 'available') ? 'partial' : 'cancelled'
   if (results.every((row) => row.status === 'failed')) return 'failed'
   return results.every((row) => row.status === 'available') ? 'ok' : 'partial'
 }

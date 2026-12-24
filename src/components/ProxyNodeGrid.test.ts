@@ -6,7 +6,7 @@ import { FAVORITE_NODES_STORAGE_KEY } from '../lib/proxyFilters'
 import { createStore, STORE } from '../lib/store'
 import type { NodeItem } from '../lib/types'
 import ProxiesView from '../views/ProxiesView.vue'
-import ProxyNodeGrid, { NODE_ROW } from './ProxyNodeGrid.vue'
+import ProxyNodeGrid, { NODE_ROW, nodeNameTails } from './ProxyNodeGrid.vue'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import NetworkCheckDialog from './NetworkCheckDialog.vue'
@@ -229,6 +229,32 @@ describe('row geometry matches the painted rows', () => {
       '.compact .page.proxies .node:hover',
       ':is(.a, .b) .node.located',
     ])
+  })
+})
+
+describe('node name tails', () => {
+  const tails = (names: string[], fill?: number) => {
+    const start = nodeNameTails(names)
+    return names.map((name) => name.slice(start(name, fill)))
+  }
+
+  it('keeps the number that tells alike names apart, with whole words before it', () => {
+    expect(tails(['【KLM】🇭🇰 Hong Kong 01', '【KLM】🇭🇰 Hong Kong 11'])).toEqual(['Kong 01', 'Kong 11'])
+    expect(tails(['HK Line 01 | x1.5 | Netflix', 'HK Line 02 | x1.5 | Netflix'])).toEqual(['01 | x1.5 | Netflix', '02 | x1.5 | Netflix'])
+    expect(tails(['Hong Kong 01', 'Hong Kong 02'], 14)).toEqual(['', ''])
+  })
+
+  it('falls back to the last words when the difference is too far from the end or absent', () => {
+    const ending = ' | IEPL Dedicated Line | Netflix | x1.5'
+    expect(tails([`HK 01${ending}`, `HK 02${ending}`])).toEqual(['x1.5', 'x1.5'])
+    expect(tails(['🇺🇸 美国 洛杉矶 CN2 GIA 高速 02'])).toEqual(['高速 02'])
+    expect(tails(['香港', ''])).toEqual(['', ''])
+  })
+
+  it('never cuts inside an emoji', () => {
+    const line = '高速专线'.repeat(4)
+    expect(tails([`${line}👨‍👩‍👧‍👦🇭🇰`, `${line}👨‍👩‍👧‍👦🇯🇵`])).toEqual(['🇭🇰', '🇯🇵'])
+    expect(tails([`${line}👨‍👩‍👧‍👦01`, `${line}👨‍👩‍👧01`])).toEqual(['👨‍👩‍👧‍👦01', '👨‍👩‍👧01'])
   })
 })
 

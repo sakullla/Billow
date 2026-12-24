@@ -222,6 +222,28 @@ describe('guided connection checks', () => {
     expect(check('dns').attributes('data-status')).toBe('ok')
   })
 
+  it('reads lookups the backend cancelled on its own as cancelled, not as a broken exit', async () => {
+    const { store, backend, mountTools } = setup()
+    fastDns(backend)
+    // The exit lookup answers `null` once cancelled, the service check marks every row.
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn().mockResolvedValue(null) })
+    const real = createBackend()
+    vi.spyOn(backend, 'exitIp').mockImplementation((signal) => real.exitIp(signal))
+    vi.spyOn(backend, 'serviceProbe').mockResolvedValue([
+      { id: 'a', name: 'A', status: 'failed', reason: 'cancelled', region: null, elapsed_ms: 0 },
+    ])
+    mountTools()
+    await click('tool-troubleshoot')
+    await click('trouble-start')
+    expect(check('exit').attributes('data-status')).toBe('cancelled')
+    expect(check('services').attributes('data-status')).toBe('cancelled')
+    expect(body().get('[data-testid="trouble-conclusion"]').attributes('data-status')).toBe('cancelled')
+
+    await store.queryExitIp({ manual: true })
+    expect(store.exitIpError.value).toBeNull()
+    expect(store.exitIpBusy.value).toBe(false)
+  })
+
   it('cancels the service scan and drops late results', async () => {
     const { backend, mountTools } = setup()
     fastDns(backend)

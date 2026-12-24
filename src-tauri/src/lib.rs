@@ -3902,55 +3902,6 @@ fn cancel_bandwidth_test(test_id: Option<String>) -> bool {
     probe::cancel_bandwidth_test(test_id.as_deref())
 }
 
-fn leak_test_with_runner<FExit, FRun, FEmit>(
-    proxy_url: String,
-    socks_addr: std::net::SocketAddr,
-    platform: probe::LeakPlatform,
-    dns_hijacked: bool,
-    webrtc_candidates: Option<Vec<String>>,
-    run_id: Option<u64>,
-    cancel: &AtomicBool,
-    lookup_exit_ip: FExit,
-    run_leak: FRun,
-    emit_event: FEmit,
-) -> probe::LeakReport
-where
-    FExit: FnOnce(&str, &AtomicBool) -> Option<diagnostics::ExitIp>,
-    FRun: FnOnce(&probe::LeakTestInput, &AtomicBool, &dyn Fn(probe::LeakTestPhase, &probe::LeakCheck)) -> probe::LeakReport,
-    FEmit: Fn(probe::LeakTestItemEvent),
-{
-    let emit_cancelled = |emit: &FEmit| -> probe::LeakReport {
-        let report = probe::LeakReport::all(probe::REASON_CANCELLED);
-        emit(probe::LeakTestItemEvent { run_id, phase: probe::LeakTestPhase::Dns, exit_ip: None, check: Some(report.dns.clone()) });
-        emit(probe::LeakTestItemEvent { run_id, phase: probe::LeakTestPhase::Ipv6, exit_ip: None, check: Some(report.ipv6.clone()) });
-        emit(probe::LeakTestItemEvent { run_id, phase: probe::LeakTestPhase::Webrtc, exit_ip: None, check: Some(report.webrtc.clone()) });
-        report
-    };
-    if cancel.load(Ordering::SeqCst) {
-        return emit_cancelled(&emit_event);
-    }
-    let exit_ip = lookup_exit_ip(&proxy_url, cancel);
-    if cancel.load(Ordering::SeqCst) {
-        return emit_cancelled(&emit_event);
-    }
-    let exit = exit_ip.as_ref().map(probe::ExitSide::from_exit_ip).unwrap_or_default();
-    emit_event(probe::LeakTestItemEvent {
-        run_id,
-        phase: probe::LeakTestPhase::ExitIp,
-        exit_ip,
-        check: None,
-    });
-    let input = probe::LeakTestInput { proxy_url, socks_addr, exit, platform, dns_hijacked, webrtc_candidates };
-    run_leak(&input, cancel, &|phase, check| {
-        emit_event(probe::LeakTestItemEvent {
-            run_id,
-            phase,
-            exit_ip: None,
-            check: Some(check.clone()),
-        });
-    })
-}
-
 /// DNS / IPv6 / WebRTC leak test (R2, R7.5), measured on every platform
 /// through the mixed port. `webrtc_candidates` are the STUN addresses the
 /// WebView gathered (`None` without `RTCPeerConnection`); only the desktop
@@ -3972,7 +3923,7 @@ async fn leak_test(
         let proxy_url = format!("http://127.0.0.1:{port}");
         let socks_addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let cancel = begin_probe();
-        let report = leak_test_with_runner(
+        let report = probe::leak_test_with_runner(
             proxy_url,
             socks_addr,
             platform,
@@ -3980,7 +3931,7 @@ async fn leak_test(
             webrtc_candidates,
             run_id,
             &cancel,
-            |proxy, cancel| diagnostics::cancellable_exit_ip(proxy, true, cancel).ok().flatten(),
+            |proxy, _| probe::exit_ip_until_cancelled(proxy, &cancel),
             probe::leak_test_streaming_default,
             |event| {
                 let _ = app.emit("leak-test-item", event);
@@ -10947,7 +10898,7 @@ rules:
         // Pre-cancelled: neither exit IP lookup nor leak checks run.
         let pre_cancel = AtomicBool::new(true);
         let events: Mutex<Vec<probe::LeakTestItemEvent>> = Mutex::new(Vec::new());
-        let report = leak_test_with_runner(
+        let report = probe::leak_test_with_runner(
             "http://127.0.0.1:7890".into(),
             addr,
             probe::LeakPlatform::Tunnel,
@@ -10969,7 +10920,7 @@ rules:
         // Cancelled during exit-IP lookup: skips DNS/IPv6/WebRTC and emits cancelled checks.
         let mid_cancel = AtomicBool::new(false);
         let events2: Mutex<Vec<probe::LeakTestItemEvent>> = Mutex::new(Vec::new());
-        let report2 = leak_test_with_runner(
+        let report2 = probe::leak_test_with_runner(
             "http://127.0.0.1:7890".into(),
             addr,
             probe::LeakPlatform::Tunnel,
@@ -11001,7 +10952,7 @@ rules:
             country_code: Some("JP".into()),
             ..Default::default()
         };
-        let _report3 = leak_test_with_runner(
+        let _report3 = probe::leak_test_with_runner(
             "http://127.0.0.1:7890".into(),
             addr,
             probe::LeakPlatform::Tunnel,

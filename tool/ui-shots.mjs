@@ -25,9 +25,11 @@
 // page: home-recent, tools-recent, traffic-month, traffic-detail, traffic-return,
 // bandwidth-running, bandwidth-done, bandwidth-upload-fail, bandwidth-history, service-check,
 // node-matrix, service-check-cancel, service-check-cancel-issues, node-matrix-cancel, leak-cancel,
-// troubleshoot-cancel, home-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail.
+// troubleshoot-cancel, home-cancel, tools-cancel, troubleshoot, troubleshoot-fail, service-check-fail, leak-fail, exit-ip-fail,
+// proxies-long-names.
 // `traffic-return` also drills into a long ranking and back, and with `--check` reports a lost
-// scroll position or focus. They need a connection, so `--offline` skips them.
+// scroll position or focus. `proxies-long-names` checks the columns per window width and density,
+// that alike names stay distinguishable, and that hovering a card does not move its name. They need a connection, so `--offline` skips them.
 //
 // Output: .ui-shots/<run>/<variant>-<screen>.png (the folder is git-ignored).
 // Browser: playwright-core drives a local Chromium; it never downloads one.
@@ -107,6 +109,7 @@ const TOOL_STATES = {
   'service-check-fail': 'diagnostics-fail',
   'leak-fail': 'diagnostics-fail',
   'exit-ip-fail': 'diagnostics-fail',
+  'proxies-long-names': 'same-prefix',
 }
 
 /** What must be on screen without scrolling (`--check`). */
@@ -685,7 +688,160 @@ async function checkTrafficReturn(page) {
   return found
 }
 
+/** The cards of the long group on screen: what their names show, and the room the names have. */
+function readNodeCards(page) {
+  return page.evaluate(() => {
+    const grid = document.querySelector('[data-group-card="节点选择"] .nodes')
+    const shown = (piece) => {
+      const box = piece.getBoundingClientRect()
+      const walker = document.createTreeWalker(piece, NodeFilter.SHOW_TEXT)
+      let text = ''
+      while (walker.nextNode()) {
+        const node = walker.currentNode
+        for (let index = 0; index < node.length; index += 1) {
+          const range = document.createRange()
+          range.setStart(node, index)
+          range.setEnd(node, index + 1)
+          const rect = range.getBoundingClientRect()
+          if (rect.right <= box.right + 0.5 && rect.bottom <= box.bottom + 4) text += node.data[index]
+        }
+      }
+      return text
+    }
+    return {
+      columns: getComputedStyle(grid).gridTemplateColumns.split(' ').length,
+      cards: [...grid.querySelectorAll('.node')].filter((card) => card.dataset.node.startsWith('【KLM】')).map((card) => {
+        const pieces = [...card.querySelectorAll('.node-name-head, .node-name-tail')]
+        const style = getComputedStyle(card)
+        return {
+          name: card.dataset.node,
+          text: pieces.map(shown).join('…'),
+          cut: pieces.some((piece) => piece.scrollWidth > piece.clientWidth),
+          // Room lost to buttons nobody sees.
+          lost: Math.round(card.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - card.querySelector('.node-select').getBoundingClientRect().width),
+        }
+      }),
+    }
+  })
+}
+
+/** Every shown name is unique, and on desktop the name has the whole card. */
+async function checkNodeNames(page, at, desktop) {
+  const { cards } = await readNodeCards(page)
+  const found = []
+  if (cards.length < 10) found.push(`long names: ${at}: only ${cards.length} cards`)
+  const seen = new Map()
+  for (const card of cards) {
+    if (seen.has(card.text)) found.push(`long names: ${at}: "${seen.get(card.text)}" and "${card.name}" both read "${card.text}"`)
+    seen.set(card.text, card.name)
+    if (desktop && card.lost > 1) found.push(`long names: ${at}: hidden buttons take ${card.lost}px from "${card.name}"`)
+  }
+  return found.slice(0, 5)
+}
+
+/** Hovering or tabbing into a card shows its buttons and leaves the name where it was. */
+async function checkNodeHover(page, at) {
+  const found = []
+  const names = (await readNodeCards(page)).cards.slice(0, 40).filter((_, index) => index % 13 === 0).map((card) => card.name)
+  const state = (name) => page.evaluate((value) => {
+    const card = document.querySelector(`[data-group-card="节点选择"] [data-node="${value}"]`)
+    const boxes = [...card.querySelectorAll('.node-name-head, .node-name-tail, .node-meta')].map((piece) => {
+      const box = piece.getBoundingClientRect()
+      return [box.left, box.width].map((side) => Math.round(side * 10) / 10)
+    })
+    const buttons = [...card.querySelectorAll('.node-fav, .delay')].map((button) => {
+      const box = button.getBoundingClientRect()
+      const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+      return { opacity: Number(getComputedStyle(button).opacity), left: box.left, right: box.right, hit: button.contains(hit) }
+    })
+    return { boxes: JSON.stringify(boxes), buttons }
+  }, name)
+  const usable = ({ buttons }) => buttons.length === 2 && buttons.every((button) => button.opacity === 1 && button.hit) && buttons[0].right <= buttons[1].left + 0.5
+  for (const name of names) {
+    const card = page.locator(`[data-group-card="节点选择"] [data-node="${name}"]`)
+    await card.scrollIntoViewIfNeeded()
+    await page.mouse.move(2, 2)
+    await settle(page, 200)
+    const idle = await state(name)
+    if (idle.buttons.some((button) => button.opacity > 0)) found.push(`long names: ${at}: buttons of "${name}" show without hover`)
+    await card.hover({ position: { x: 60, y: 20 } })
+    await settle(page, 250)
+    const hovered = await state(name)
+    if (hovered.boxes !== idle.boxes) found.push(`long names: ${at}: hover moves "${name}" ${idle.boxes} > ${hovered.boxes}`)
+    if (!usable(hovered)) found.push(`long names: ${at}: hover does not offer the buttons of "${name}" ${JSON.stringify(hovered.buttons)}`)
+    await page.mouse.move(2, 2)
+    await card.locator('.node-select').focus()
+    await page.keyboard.press('Tab')
+    await settle(page, 250)
+    const focused = await page.evaluate(() => document.activeElement?.className ?? '')
+    const tabbed = await state(name)
+    if (!focused.includes('node-fav') || !usable(tabbed) || tabbed.boxes !== idle.boxes) found.push(`long names: ${at}: Tab does not reach the buttons of "${name}" in place`)
+    await page.evaluate(() => document.activeElement?.blur())
+  }
+  return found
+}
+
+/** Columns per window width and density (sidebar open), then names, hover and the locate button. */
+async function checkLongNames(page, variant) {
+  const found = []
+  const toggle = async (id) => {
+    await press(page, 'proxies-more-trigger')
+    await press(page, id)
+  }
+  if (!isDesktopForm(variant.form)) {
+    found.push(...await checkNodeNames(page, 'phone list', false))
+    await toggle('toggle-dense')
+    const { columns } = await readNodeCards(page)
+    if (columns !== 2) found.push(`long names: phone grid has ${columns} columns instead of 2`)
+    found.push(...await checkNodeNames(page, 'phone grid', false))
+    return found
+  }
+  const original = page.viewportSize()
+  const density = await page.evaluate(() => document.documentElement.dataset.density ?? '')
+  for (const [width, height] of [[960, 680], [1280, 800], [1920, 1080]]) {
+    await page.setViewportSize({ width, height })
+    await settle(page, 300)
+    for (const tier of ['compact', 'standard', 'comfortable']) {
+      await page.evaluate((value) => { document.documentElement.dataset.density = value }, tier)
+      await settle(page, 200)
+      const { columns } = await readNodeCards(page)
+      const at = `${width}px ${tier}`
+      if (width < 1920 ? columns !== 2 : columns <= 2) found.push(`long names: ${at}: ${columns} columns`)
+      found.push(...await checkNodeNames(page, at, true))
+    }
+    found.push(...await checkNodeHover(page, `${width}px`))
+    // A windowed grid has to scroll by the new number of columns.
+    await withStore(page, (store) => store.selectNode('节点选择', '英国 02'))
+    await scrollTop(page)
+    await press(page, 'locate-active-node')
+    await settle(page, 700)
+    const located = await page.evaluate(() => {
+      const box = document.querySelector('[data-group-card="节点选择"] [data-node="英国 02"]')?.getBoundingClientRect()
+      return Boolean(box && box.top > 0 && box.bottom < window.innerHeight)
+    })
+    if (!located) found.push(`long names: ${width}px: locating the current node does not show it`)
+    await scrollTop(page)
+    await settle(page, 200)
+  }
+  await page.setViewportSize(original)
+  await page.evaluate((value) => {
+    if (value) document.documentElement.dataset.density = value
+    else delete document.documentElement.dataset.density
+  }, density)
+  await toggle('node-view-list')
+  found.push(...await checkNodeNames(page, 'list', true), ...await checkNodeHover(page, 'list'))
+  await toggle('node-view-card')
+  await withStore(page, (store) => { for (const toast of [...store.toasts.value]) store.dismissToast(toast.id) })
+  return found
+}
+
 Object.assign(SCREEN_ACTIONS, {
+  'proxies-long-names': async (page, variant) => {
+    await withStore(page, (store) => store.go('proxies'))
+    await page.waitForSelector('[data-group-card="节点选择"] .node', { timeout: 5000 })
+    await settle(page, 400)
+    return checkLongNames(page, variant)
+  },
   'home-recent': async (page) => {
     await leaveResults(page)
     await withStore(page, (store) => store.go('home'))
@@ -730,6 +886,14 @@ Object.assign(SCREEN_ACTIONS, {
   'node-matrix-cancel': async (page) => {
     await cancelAt(page, 'netflix', 'network-check-cancel')
     await openMatrix(page)
+    // Five nodes on three slots: the last ones never started and must not read as failed.
+    const queued = await page.evaluate(() => [...document.querySelectorAll('[data-testid="network-check-node"]')]
+      .filter((row) => [...row.querySelectorAll('[data-service]')].every((cell) => cell.dataset.status === 'cancelled')).length)
+    const failed = await page.$(byId('network-check-retest-failed'))
+    return [
+      ...(queued === 2 ? [] : [`node matrix cancel: ${queued} queued nodes read as cancelled instead of 2`]),
+      ...(failed ? ['node matrix cancel: cancelled services count as failed'] : []),
+    ]
   },
   'leak-cancel': cancelLeakCheck,
   'troubleshoot-cancel': async (page) => {

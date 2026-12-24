@@ -1,4 +1,6 @@
 <script lang="ts">
+import { splitNodePrefix } from '../lib/format'
+
 /**
  * Row geometry is the single source for both the windowing math and the CSS: every row
  * renders at exactly `--node-height`, so a virtualised group scrolls with the same stride
@@ -11,6 +13,79 @@ export const NODE_ROW = {
   desktopList: { height: 44, gap: 0 },
   desktopCard: { height: 58, gap: 8 },
 } as const
+
+/** Widest tail, in half-width units: past this the start of a name would have no room left. */
+const TAIL_MAX = 24
+const SEPARATOR = /[\s|丨·/_\-]/
+const graphemes = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
+
+function commonSuffix(a: string, b: string): number {
+  let length = 0
+  while (length < a.length && length < b.length && a[a.length - 1 - length] === b[b.length - 1 - length]) length += 1
+  return length
+}
+
+/**
+ * Where the tail of a node name starts, or `name.length` for no tail. A name that does not fit is
+ * shortened before its tail, so the tail holds what tells the node from the others that start alike
+ * (usually its number) and whole words before that, up to `fill` units.
+ */
+export function nodeNameTails(names: readonly string[]): (name: string, fill?: number) => number {
+  const alike = new Map<string, string[]>()
+  for (const name of names) {
+    const { prefix, rest } = splitNodePrefix(name)
+    const key = prefix + rest.slice(0, 4)
+    const list = alike.get(key)
+    if (list) list.push(name)
+    else alike.set(key, [name])
+  }
+  // Sorted from their ends, the names with the longest common ending are neighbours.
+  const shared = new Map<string, number>()
+  for (const list of alike.values()) {
+    const sorted = list.map((name) => [[...name].reverse().join(''), name] as const).sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    sorted.forEach(([, name], index) => {
+      const around = [sorted[index - 1]?.[1], sorted[index + 1]?.[1]]
+      shared.set(name, Math.max(0, ...around.map((other) => (other === undefined || other === name ? 0 : commonSuffix(name, other)))))
+    })
+  }
+  const cache = new Map<string, number>()
+  return (name, fill = 10) => {
+    const key = `${fill}:${name}`
+    const hit = cache.get(key)
+    if (hit !== undefined) return hit
+    const cut = tailStart(name, name.length - (shared.get(name) ?? 0) - 1, fill)
+    cache.set(key, cut)
+    return cut
+  }
+}
+
+function tailStart(name: string, distinct: number, fill: number): number {
+  const first = splitNodePrefix(name).prefix.length
+  const parts = graphemes ? [...graphemes.segment(name)].map((part) => part.segment) : [...name]
+  const search = (target: number): number | null => {
+    let start = name.length
+    let units = 0
+    let cut: number | null = null
+    let atWord = false
+    for (let index = parts.length - 1; index >= 0; index -= 1) {
+      const part = parts[index]!
+      units += /^[\u0020-\u02ff]$/.test(part) ? 1 : 2
+      start -= part.length
+      if (units > TAIL_MAX || start < first) break
+      if (start > target) continue
+      const word = start === first || (SEPARATOR.test(parts[index - 1]!) && !SEPARATOR.test(part))
+      if (cut === null || (word && (!atWord || units <= fill))) {
+        cut = start
+        atWord = word
+      }
+      if (atWord && units > fill) break
+    }
+    return cut
+  }
+  const cut = search(distinct) ?? search(name.length - 1) ?? name.length
+  // Nothing left to shorten before the tail.
+  return cut <= first ? name.length : cut
+}
 </script>
 
 <script setup lang="ts">

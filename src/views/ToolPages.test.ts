@@ -226,6 +226,10 @@ describe('tool pages share one large title + PageToolbar structure (R6)', () => 
     saveServiceCheck({ at, label: null, runs: [run(item('claude', 'available'), item('steam', 'failed', 'cancelled'))] })
     await flushPromises()
     expect(row('service')).toBe('已取消，未完成 · 5 分钟前')
+    // As earlier versions saved it, without any result.
+    saveServiceCheck({ at, label: null, runs: [{ ...run(), error: 'cancelled' }] })
+    await flushPromises()
+    expect(row('service')).toBe('已取消，未完成 · 5 分钟前')
     saveServiceCheck({ at, label: null, runs: [run(item('claude', 'failed', 'timeout'), item('steam', 'failed', 'cancelled'))] })
     const leakRecord = (dns: 'safe' | 'risk') => lastLeakCheck.write({
       at, signature: 'another exit', exit: null,

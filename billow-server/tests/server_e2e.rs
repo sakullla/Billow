@@ -665,3 +665,51 @@ fn cancelling_a_speed_test_reaches_only_the_test_it_names() {
     assert_eq!(running.join().unwrap()["stop_reason"], "cancelled");
     assert_eq!(rpc(addr, "cancel_bandwidth_test", Value::Null), false);
 }
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_leak_test_stops_it_during_the_exit_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_guard, addr, proxy) = start_connected_panel(dir.path());
+
+    let mut events = TcpStream::connect(addr).unwrap();
+    events.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    events.write_all(b"GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut lines = BufReader::new(events).lines();
+    assert!(lines.next().unwrap().unwrap().starts_with("HTTP/1.1 200"));
+
+    let running = std::thread::spawn(move || rpc(addr, "leak_test", serde_json::json!({"runId":7})));
+    // Wait until the lookup has sent its request, which the proxy never answers. The connections
+    // that only probed the port while the session started carry no data.
+    let _lookup = loop {
+        let (mut stream, _) = proxy.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        if matches!(stream.read(&mut [0; 16]), Ok(read) if read > 0) {
+            break stream;
+        }
+    };
+    assert!(!running.is_finished());
+    let cancelled_at = Instant::now();
+    assert_eq!(rpc(addr, "cancel_service_probe", Value::Null), true);
+    let report = running.join().unwrap();
+    // Uncancelled, the lookup alone waits for eight seconds.
+    assert!(cancelled_at.elapsed() < Duration::from_secs(3), "{:?}", cancelled_at.elapsed());
+    for check in ["dns", "ipv6", "webrtc"] {
+        assert_eq!((&report[check]["status"], &report[check]["reason"]), (&Value::from("incomplete"), &Value::from("cancelled")), "{report}");
+    }
+
+    // The page gets the three cancelled checks and no exit IP.
+    let mut phases = Vec::new();
+    while phases.len() < 3 {
+        let line = lines.next().expect("event stream open").expect("leak test event");
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        match serde_json::from_str::<Value>(data.trim()) {
+            Ok(event) if event["run_id"] == 7 => {
+                assert_eq!(event["check"]["reason"], "cancelled", "{event}");
+                phases.push(event["phase"].as_str().unwrap().to_string());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(phases, ["dns", "ipv6", "webrtc"]);
+}

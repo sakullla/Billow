@@ -209,6 +209,8 @@ interface DemoOptions {
   manyProviders?: boolean
   /** Airport-style long node names and a nested group chain (`?demo=long`). */
   longNames?: boolean
+  /** One provider's nodes that differ only in the number, never tested (`?demo=same-prefix`). */
+  samePrefix?: boolean
   /** A heavy subscription: ~60 nodes and ~30 policy groups (`?demo=big`), for performance checks. */
   big?: boolean
   /** Groups the config marks `hidden: true` (R29). */
@@ -365,6 +367,11 @@ export const DEMO_LONG_NAMES = [
   '🇯🇵 日本 东京 Oracle → 新加坡 中转 → 美国 落地（链式）',
 ]
 
+/** The number is last, last after a long name, or followed by the same tags. */
+const DEMO_SAME_PREFIX = ['', ' IEPL Dedicated Line', ' IEPL Dedicated Line'].flatMap((line, kind) =>
+  Array.from({ length: 30 }, (_, index) =>
+    `【KLM】🇭🇰 Hong Kong${line} ${String(index + 1).padStart(2, '0')}${kind === 2 ? ' | x1.5 | Netflix' : ''}`))
+
 const DUPLICATE_ERROR = '该订阅已存在'
 const AGE_KEY_ERROR = 'age 私钥格式不正确：每行一个以 AGE-SECRET-KEY-1 开头的私钥，# 开头的行视为注释'
 
@@ -478,7 +485,9 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     ? nodeNames(latinRegions)
     : options.longNames
       ? [...DEMO_LONG_NAMES, ...nodeNames()]
-      : nodeNames()
+      : options.samePrefix
+        ? [...DEMO_SAME_PREFIX, ...nodeNames()]
+        : nodeNames()
   const names = options.big
     ? [...baseNames, ...Array.from({ length: 48 }, (_, index) => `【KLM】Hong Kong ${String(index + 1).padStart(2, '0')}`)]
     : baseNames
@@ -2442,6 +2451,16 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     })
   }
 
+  /**
+   * Mirrors `probe_node_with_pool`: a node first waits for a hidden slot. Cancelled before it has
+   * one, it fails with `cancelled` as a whole and reports no service.
+   */
+  const DEMO_SLOT_MS = 15
+  async function leaseProbeSlot(flag: { cancelled: boolean; wake?: () => void }): Promise<void> {
+    await waitCancelable(DEMO_SLOT_MS, flag)
+    if (flag.cancelled) throw new Error('cancelled')
+  }
+
   function demoLeakExitIp(): ExitIpInfo {
     return {
       ip: '203.0.113.42',
@@ -3330,9 +3349,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         const region = demoRegionCode(exitNode)
         const wanted = services?.length ? PROBE_SERVICES.filter((item) => services.includes(item.id)) : PROBE_SERVICES
         const results: ServiceProbeResult[] = []
+        if (node) await leaseProbeSlot(flag)
         for (const [index, service] of wanted.entries()) {
           if (!flag.cancelled) {
-            await waitCancelable(index === 0 ? 80 : 35, flag)
+            await waitCancelable(index === 0 ? 80 - (node ? DEMO_SLOT_MS : 0) : 35, flag)
           }
           const result = demoServiceVerdict(service, region, flag.cancelled, flag.cancelled ? 0 : 120 + index * 37)
           results.push(result)
@@ -3366,9 +3386,16 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           const nodeName = nodesList[idx]!
           const region = demoRegionCode(delatinName(nodeName))
           const results: ServiceProbeResult[] = []
+          // Like `run_group_service_probe_streaming`: a queued node is an error without results.
+          try {
+            await leaseProbeSlot(flag)
+          } catch (error) {
+            out[idx] = { node: nodeName, results, error: (error as Error).message }
+            continue
+          }
           for (const [sIdx, service] of wanted.entries()) {
             if (!flag.cancelled) {
-              await waitCancelable(sIdx === 0 ? 45 : 25, flag)
+              await waitCancelable(sIdx === 0 ? 45 - DEMO_SLOT_MS : 25, flag)
             }
             const result = demoServiceVerdict(service, region, flag.cancelled, flag.cancelled ? 0 : 110 + sIdx * 29)
             results.push(result)

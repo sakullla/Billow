@@ -32,6 +32,7 @@ import {
   type FavoriteNodesMap,
 } from './proxyFilters'
 import { entryById, SETTINGS_CATEGORIES, SETTINGS_TAB_ALIASES } from './settings/catalog'
+import { isCancellation } from './toolResults'
 import { haptic } from './ui/haptics'
 import {
   dnsHostOf,
@@ -1130,7 +1131,9 @@ export function createStore(backend: Backend) {
       return result
     } catch (error) {
       if (isCurrent(session) && snapshot.value.connected && (manual || autoExitIp.value)) {
-        exitIpError.value = error instanceof Error ? error.message : String(error)
+        const message = error instanceof Error ? error.message : String(error)
+        // A cancelled lookup says nothing about the exit: the previous answer stays.
+        if (!isCancellation(message)) exitIpError.value = message
         if (manual) exitIpManual.value = true
       }
       return undefined

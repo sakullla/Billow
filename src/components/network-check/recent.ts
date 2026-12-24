@@ -72,9 +72,10 @@ export function useRecentResults(store: Store) {
     const run = record?.runs[0]
     if (!record || !run) return null
     const measured = run.items.filter((item) => run.services.includes(item.id) && isMeasured(item))
-    const text = !measured.length
+    const cancelled = measured.length || !run.error ? cancelledCheck([fromStored(run)]) : null
+    const text = cancelled?.text ?? (!measured.length
       ? tr('检测失败')
-      : cancelledCheck([fromStored(run)])?.text ?? (measured.length < run.services.length
+      : measured.length < run.services.length
         ? tr('检测未完成')
         : tr('{0}/{1} 可用', { 0: measured.filter((item) => item.status === 'available').length, 1: run.services.length }))
     const current = resultSignature(store, null)

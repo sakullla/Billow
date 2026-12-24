@@ -119,15 +119,39 @@ describe('ProxiesView native layout', () => {
     expect(delay().text()).toBe('48 ms')
   })
 
-  it('reveals an untested desktop zap only on card hover or focus, keeping measured values visible', () => {
+  it('floats the idle star and zap over the card on hover or keyboard focus, without taking room from the name', () => {
     const proxiesVue = readFileSync(resolve(process.cwd(), 'src/views/ProxiesView.vue'), 'utf8')
-    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node .delay.untested'))
+    const hover = proxiesVue.slice(proxiesVue.indexOf('@media (hover: hover) {\n  .page.proxies .node-select'))
     const block = hover.slice(0, hover.indexOf('\n}\n'))
-    expect(block).toMatch(/\.page\.proxies \.node \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*0;/)
-    expect(block).toMatch(/\.page\.proxies \.node:hover \.delay\.untested:not\(\.busy\),\s*\.page\.proxies \.node:focus-within \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*1;/)
+    expect(block).toMatch(/\.node-fav:not\(\.active\),\s*\.page\.proxies \.node \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*0;/)
+    expect(block).toMatch(/\.node:is\(:hover, :has\(:focus-visible\)\) \.delay\.untested:not\(\.busy\)\s*\{[^}]*opacity:\s*1;/)
+    expect(block).toMatch(/\.node-fav:not\(\.active\)\s*\{\s*margin-left:\s*-32px;/)
+    expect(block).toMatch(/\.delay\.untested:not\(\.busy\)\s*\{\s*margin-left:\s*-36px;/)
     // Only untested slots fade; measured tones (good/fair/poor/fail) are never hidden, and the button is never removed from the tab order.
     expect(block).not.toMatch(/\.delay(?!\.untested)[^{]*\{[^}]*opacity:\s*0;/)
     expect(block).not.toMatch(/visibility|display:\s*none|tabindex/)
+  })
+
+  it('splits a node name before its number and keeps it whole in its text, title, label and highlights', async () => {
+    const { wrapper, store } = await mountProxies()
+    const names = ['【KLM】🇭🇰 Hong Kong IEPL Line 01', '【KLM】🇭🇰 Hong Kong IEPL Line 02']
+    const [group] = store.snapshot.value.node_catalog
+    store.snapshot.value = {
+      ...store.snapshot.value,
+      node_catalog: [{ ...group!, nodes: names.map((name, index) => ({ ...group!.nodes[0]!, name, node_type: 'ss', tags: ['UDP'], selected: index === 0 })) }],
+    }
+    await flushPromises()
+    const card = () => wrapper.get(`[data-node="${names[1]}"]`)
+    expect(card().get('.node-name-tail').text()).toBe('Line 02')
+    expect(card().get('.node-name').element.textContent).toBe(names[1])
+    expect(card().get('.node-name').attributes('title')).toBe(names[1])
+    expect(card().get('.node-select').attributes('aria-label')).toBe(`${names[1]}, SS · UDP`)
+
+    // A match across the split stays one mark.
+    await wrapper.get('[data-testid="node-search"]').setValue('iepl line')
+    await flushPromises()
+    expect(card().findAll('mark').map((mark) => mark.text())).toEqual(['IEPL Line'])
+    expect(card().get('.node-name').element.textContent).toBe(names[1])
   })
 
   it('tints node latency capsules by tone and keeps untested nodes as a one-tap test', async () => {
