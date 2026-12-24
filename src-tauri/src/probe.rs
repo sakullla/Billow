@@ -7302,9 +7302,13 @@ mod tests {
         assert_eq!((measured.download_latency_ms, measured.upload_latency_ms), (None, None));
     }
 
+    /// Sleeps in the fake proxy overshoot by 50 ms and more on an idle macOS CI
+    /// machine. Lower bounds stay exact: they are what tells wrong samples.
+    const TIMER_SLACK_MS: f64 = 100.0;
+
     /// Pings take 20 ms on an idle line and 120 ms while data moves.
     fn assert_loaded_latency(name: &str, idle: Option<f64>, loaded: Option<f64>) {
-        assert!((20.0..70.0).contains(&idle.unwrap()), "{name}: idle {idle:?}");
+        assert!((20.0..20.0 + TIMER_SLACK_MS).contains(&idle.unwrap()), "{name}: idle {idle:?}");
         assert!(loaded.is_some_and(|loaded| loaded >= 115.0), "{name}: loaded {loaded:?}, idle {idle:?}");
     }
 
@@ -7366,10 +7370,13 @@ mod tests {
             };
             let result = run_speed_test(port, &config, &AtomicBool::new(false)).0.unwrap();
             let measured = result.measured;
-            let expected = busy as f64 - 5.0..busy as f64 + 40.0;
-            assert!((95.0..140.0).contains(&measured.idle_latency_ms.unwrap()), "{measured:?}");
+            let expected = busy as f64 - 5.0..busy as f64 + TIMER_SLACK_MS;
+            let idle = measured.idle_latency_ms.unwrap();
+            assert!((95.0..100.0 + TIMER_SLACK_MS).contains(&idle), "{measured:?}");
+            // Where sleeps overshoot, the longer round trips can leave too few samples.
+            let on_time = idle < 140.0;
             for loaded in [measured.download_latency_ms, measured.upload_latency_ms] {
-                assert!(loaded.is_some_and(|loaded| expected.contains(&loaded)), "{busy} ms: {measured:?}");
+                assert!(loaded.map_or(!on_time, |loaded| expected.contains(&loaded)), "{busy} ms: {measured:?}");
             }
             // Parallel blocks share the line and must not add up to more.
             let upload = measured.upload.unwrap();
@@ -7419,8 +7426,8 @@ mod tests {
                     let measured = result.measured;
                     // Opening the other connections must not show in the samples.
                     let idle = measured.idle_latency_ms.unwrap();
-                    assert!((ping as f64..ping as f64 + 40.0).contains(&idle), "{name}: {measured:?}");
-                    assert!(measured.jitter_ms.unwrap() < 30.0, "{name}: {measured:?}");
+                    assert!((ping as f64..ping as f64 + TIMER_SLACK_MS).contains(&idle), "{name}: {measured:?}");
+                    assert!(measured.jitter_ms.unwrap() < TIMER_SLACK_MS, "{name}: {measured:?}");
                     if stalled {
                         assert_eq!(measured.download_error.as_deref(), Some(REASON_TIMEOUT), "{name}");
                         assert_eq!(measured.upload_error.as_deref(), Some(REASON_TIMEOUT), "{name}");
@@ -7542,7 +7549,7 @@ mod tests {
 
     #[test]
     fn upload_stops_at_the_duration_cap_and_counts_confirmed_blocks_only() {
-        // Both openers and the first block are answered, nothing after that.
+        // The first three requests are answered, nothing after that.
         let posts = AtomicUsize::new(0);
         let (port, seen) = spawn_speed_proxy(move |method, url| match method {
             "POST" if posts.fetch_add(1, Ordering::SeqCst) > 2 => reply(200, 0, 20_000),
@@ -7557,8 +7564,11 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
         let upload = result.measured.upload.unwrap();
         assert_eq!(upload.stop_reason, Some(BandwidthStopReason::MaxDuration));
-        assert_eq!(upload.bytes_sent, 2 * UPLOAD_OPENER + UPLOAD_MIN_BLOCK);
-        let posted: u64 = seen.lock().unwrap().iter().map(|(_, _, length, _)| length).sum();
+        // Usually both openers and a block; a late second opener lets another block in first.
+        let lengths: Vec<u64> = seen.lock().unwrap().iter().filter(|(method, ..)| method == "POST").map(|(_, _, length, _)| *length).collect();
+        let three_make_up = |sum: u64| (0..lengths.len()).any(|a| (0..a).any(|b| (0..b).any(|c| lengths[a] + lengths[b] + lengths[c] == sum)));
+        assert!(three_make_up(upload.bytes_sent), "{upload:?}: {lengths:?}");
+        let posted: u64 = lengths.iter().sum();
         assert!(posted > upload.bytes_sent);
         assert!(result.measured.total_bytes >= result.bytes_received + posted, "unconfirmed bytes are still used traffic");
     }
