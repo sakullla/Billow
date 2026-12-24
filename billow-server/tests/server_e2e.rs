@@ -298,6 +298,9 @@ fn start_panel(dir: &std::path::Path, args: &[&str]) -> (ServerChild, SocketAddr
             .env_remove("BILLOW_ALLOW_LAN")
             .env_remove("BILLOW_ENGINE")
             .env_remove("BILLOW_TUN")
+            .env_remove("BILLOW_GEO_DIR")
+            // Not the kernel home of whoever runs the tests, with the GEO data in it.
+            .env("CLASH_HOME_DIR", dir.join("kernel-home"))
             .args(["--no-auth", "--data-dir"])
             .arg(dir)
             .args(args),

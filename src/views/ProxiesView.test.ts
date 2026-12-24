@@ -154,6 +154,42 @@ describe('ProxiesView native layout', () => {
     expect(card().get('.node-name').element.textContent).toBe(names[1])
   })
 
+  it('reads the visible state of smart groups and auto entries out with the node name', async () => {
+    const { wrapper, store } = await mountProxies()
+    const [group] = store.snapshot.value.node_catalog
+    const node = { ...group!.nodes[0]!, node_type: 'ss', tags: ['UDP'], selected: false }
+    const auto = (name: string, group_type: string, now: string) => ({
+      ...group!, name, group_type, kind: 'auto' as const, now, nodes: [{ ...node, name: 'HK', selected: now === 'HK' }, { ...node, name: 'JP' }],
+    })
+    const show = async (kernel_running: boolean) => {
+      store.snapshot.value = {
+        ...store.snapshot.value,
+        kernel_running,
+        node_catalog: [
+          { ...group!, nodes: ['Sites', 'Fast', 'Idle'].map((name) => ({ ...node, name })) },
+          auto('Sites', 'smart', 'HK'),
+          auto('Fast', 'url-test', 'HK'),
+          auto('Idle', 'url-test', ''),
+        ],
+      }
+      await flushPromises()
+    }
+    const entry = (name: string) => wrapper.get(`[data-group-card="${group!.name}"] [data-node="${name}"]`)
+    const label = (name: string) => entry(name).get('.node-select').attributes('aria-label')
+    await show(true)
+    expect(label('Sites')).toContain('按站点选择出口')
+    expect(label('Fast')).toContain('→ HK')
+    expect(label('Idle')).toContain('→ 等待测速')
+    for (const name of ['Sites', 'Fast', 'Idle']) expect(label(name)).toContain(entry(name).get('.node-via-target').text())
+    await show(false)
+    expect(label('Idle')).toContain('→ 连接后显示')
+
+    store.snapshot.value = { ...store.snapshot.value, node_catalog: [{ ...group!, group_type: 'smart', kind: 'auto', now: 'HK', nodes: auto('', 'smart', 'HK').nodes }] }
+    await flushPromises()
+    expect(label('HK')).toBe('最近常用, HK, SS · UDP')
+    expect(label('JP')).toBe('JP, SS · UDP')
+  })
+
   it('tints node latency capsules by tone and keeps untested nodes as a one-tap test', async () => {
     const { wrapper, store } = await mountProxies()
     const card = wrapper.get('[data-group-card="节点选择"]')

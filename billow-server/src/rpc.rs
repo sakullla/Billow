@@ -2583,17 +2583,18 @@ fn find_binary(data_dir: &Path, names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+/// The directory whose `geo` folder holds packaged GEO data. The router archives
+/// carry none: without this the kernel starts with whatever its home has.
 fn find_bundled_resources(data_dir: &Path) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("geo"));
-            dirs.push(parent.join("runtime/geo"));
             dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("runtime"));
         }
     }
-    dirs.push(data_dir.join("geo"));
-    dirs.into_iter().find(|d| d.is_dir())
+    dirs.push(data_dir.to_path_buf());
+    dirs.into_iter().find(|dir| dir.join("geo").is_dir())
 }
 
 fn to_json<T: serde::Serialize>(val: T) -> Result<Value, String> {

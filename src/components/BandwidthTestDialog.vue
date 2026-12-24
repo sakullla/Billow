@@ -677,7 +677,7 @@ function clearHistory() {
             @click="pages.open({ kind: 'history' }, 'history')"
           >
             <span>{{ tr('历史记录') }}</span>
-            <span class="small muted bw-row-value">{{ tr('{0} 条', { 0: history.length }) }}</span>
+            <span class="small muted bw-row-value">{{ history.length === 1 ? tr('1 条') : tr('{0} 条', { 0: history.length }) }}</span>
             <Icon name="chevron-right" :size="15" />
           </button>
           <button type="button" class="bw-row" :disabled="running" data-testid="bandwidth-open-check" @click="openServiceCheck">

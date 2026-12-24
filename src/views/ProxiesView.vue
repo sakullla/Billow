@@ -897,14 +897,22 @@ const nameParts = computed(() => {
   }
 })
 
+/** Where an auto entry leads, or why that is not known yet. */
+function viaText(node: NodeItem): string {
+  if (isSmartGroup(autoOf(node))) return tr('按站点选择出口')
+  const via = viaOf(node)
+  if (via) return `→ ${via}`
+  return kernelRunning.value ? tr('→ 等待测速') : tr('→ 连接后显示')
+}
+
 /** The name is laid out in two pieces; this keeps it whole for assistive technology. */
 function nodeLabel(group: NodeGroup, node: NodeItem): string {
   const auto = autoOf(node)
-  const via = viaOf(node)
   return [
+    isSmartGroup(group) && node.selected ? tr('最近常用') : '',
     groupStrategy(group.group_type)?.ordered ? tr('优先级 {0}', { 0: rankOf(group, node) }) : '',
     node.name,
-    auto ? [groupTypeLabel(auto), via && `→ ${via}`].filter(Boolean).join(' ') : metaTitle(node),
+    auto ? `${groupTypeLabel(auto)} ${viaText(node)}` : metaTitle(node),
   ].filter(Boolean).join(', ')
 }
 
@@ -2466,7 +2474,7 @@ onBeforeUnmount(() => {
               <!-- An auto group entry says how it picks and where it currently points (R14). -->
               <span v-if="!dense && autoOf(node)" class="node-meta node-via" data-testid="node-via">
                 <span class="node-type strategy">{{ groupTypeLabel(autoOf(node)!) }}</span>
-                <span class="node-via-target" :title="viaOf(node) || undefined">{{ isSmartGroup(autoOf(node)) ? tr('按站点选择出口') : viaOf(node) ? `→ ${viaOf(node)}` : kernelRunning ? tr('→ 等待测速') : tr('→ 连接后显示') }}</span>
+                <span class="node-via-target" :title="viaOf(node) || undefined">{{ viaText(node) }}</span>
               </span>
               <span v-else-if="!dense" class="node-meta" :title="metaTitle(node) || undefined" data-testid="node-meta">
                 <span v-if="protocolLabel(node.node_type)" class="node-type">{{ protocolLabel(node.node_type) }}</span>

@@ -1,5 +1,6 @@
 /** Speed test dialog: launch, results, history and comparison. */
 export default {
+  '1 条': '1 entry',
   '{0}（峰值 {1}）': '{0} (peak {1})',
   '上传时延迟': 'During upload',
   '上传时延迟没有明显升高': 'Latency does not rise noticeably during upload',

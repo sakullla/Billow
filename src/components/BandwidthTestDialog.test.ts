@@ -394,6 +394,7 @@ describe('BandwidthTestDialog', () => {
     const { store } = await setup()
     const entry = save()
     const wrapper = await openDialog(store)
+    expect(text('bandwidth-open-history')).toContain('1 条')
     const base = layerDepth()
     await click('bandwidth-open-history')
     await click('bandwidth-history-row')
