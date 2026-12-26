@@ -15,7 +15,6 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-    <uses-permission android:name="android.permission.EXPAND_STATUS_BAR" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -70,17 +69,6 @@
             </intent-filter>
             <!-- DEEP LINK PLUGIN. AUTO-GENERATED. DO NOT REMOVE. -->
         </activity>
-
-        <!-- Invisible launcher for a cold Quick Settings tile tap. Forwarding
-             through this translucent activity keeps the system from creating a
-             splash/starting window before MainActivity hides itself. -->
-        <activity
-            android:name=".TileLaunchActivity"
-            android:exported="false"
-            android:theme="@style/Theme.billow.Translucent"
-            android:noHistory="true"
-            android:launchMode="singleTop"
-            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode" />
 
         <activity
             android:name=".QrScannerActivity"

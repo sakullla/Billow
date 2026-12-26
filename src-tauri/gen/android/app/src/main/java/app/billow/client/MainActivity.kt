@@ -24,14 +24,8 @@ class MainActivity : TauriActivity() {
     @Volatile private var insetsJson = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"ime\":0}"
     private var webView: WebView? = null
     private var insetsTarget: View? = null
-    /** A tile or widget tap that still has to reach Rust (R41). */
+    /** Only the widget can ask a visible Activity to continue a tap. */
     private var pendingTap = false
-    private var backgroundTap = false
-    private var movedToBack = false
-    private var earlyBackMove = false
-    private val reopenGeneration: Long
-        get() = intent.getLongExtra(BillowShortcuts.EXTRA_REOPEN_GENERATION, 0L)
-    private var started = false
     private var tapAttempts = 0
     private var tapping = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -65,14 +59,10 @@ class MainActivity : TauriActivity() {
         // again. Only the saved state knows whether that tap is still pending.
         if (savedInstanceState == null) {
             pendingTap = takeTap(intent)
-            backgroundTap = takeBackgroundTap(intent)
         } else {
             pendingTap = savedInstanceState.getBoolean(KEY_PENDING_TAP)
-            backgroundTap = savedInstanceState.getBoolean(KEY_BACKGROUND_TAP)
-            movedToBack = savedInstanceState.getBoolean(KEY_MOVED_TO_BACK)
             if (pendingTap) tapAttempts = savedInstanceState.getInt(KEY_TAP_ATTEMPTS)
         }
-        if (!backgroundTap) BillowTileService.cancelPendingQuickSettingsReopen()
         enableEdgeToEdge()
         // The glass tab bar draws under the navigation bar itself; the system scrim
         // for three-button navigation would paint a second, mismatched band.
@@ -80,34 +70,16 @@ class MainActivity : TauriActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
-        // Move before Tauri blocks the main thread. An early move only applies
-        // to this instance: if recreated before first resume, try it again.
-        if (backgroundTap) {
-            hideWindow()
-            if (!movedToBack) earlyBackMove = moveHiddenTaskToBack()
-        }
         super.onCreate(savedInstanceState)
-        if (backgroundTap) hideWindow()
         BillowVpnBridge.attach(this)
         WifiSceneMonitor.attach(this)
-        if (!backgroundTap) requestNotificationPermission()
+        requestNotificationPermission()
         if (pendingTap) mainHandler.post(tapRetry)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        movedToBack = false
-        earlyBackMove = false
-        if (takeBackgroundTap(intent) && (backgroundTap || !started)) {
-            // A later tile tap reused the hidden (stopped) activity: stay hidden.
-            backgroundTap = true
-            hideWindow()
-        } else {
-            backgroundTap = false
-            BillowTileService.cancelPendingQuickSettingsReopen()
-            restoreWindow()
-        }
         if (takeTap(intent)) {
             pendingTap = true
             tapAttempts = 0
@@ -118,18 +90,10 @@ class MainActivity : TauriActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean(KEY_BACKGROUND_TAP, backgroundTap)
-        outState.putBoolean(KEY_MOVED_TO_BACK, movedToBack)
         // A tap already handed to Rust is not replayed after recreation: toggling
         // is not idempotent, so replaying it could connect and immediately disconnect.
         outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapping)
         outState.putInt(KEY_TAP_ATTEMPTS, tapAttempts)
-    }
-
-    private fun takeBackgroundTap(intent: Intent?): Boolean {
-        if (intent?.getBooleanExtra(BillowShortcuts.EXTRA_BACKGROUND_TAP, false) != true) return false
-        intent.removeExtra(BillowShortcuts.EXTRA_BACKGROUND_TAP)
-        return true
     }
 
     /** Reads the tap flag and clears it, so a configuration change cannot repeat it. */
@@ -141,61 +105,22 @@ class MainActivity : TauriActivity() {
 
     override fun onStart() {
         super.onStart()
-        started = true
-        if (!backgroundTap) {
-            BillowWidgetProvider.reportPresence(this)
-            BillowVpnBridge.reportActivityVisible(true)
-        }
+        BillowWidgetProvider.reportPresence(this)
+        BillowVpnBridge.reportActivityVisible(true)
     }
 
     override fun onStop() {
-        started = false
-        if (!backgroundTap) BillowVpnBridge.reportActivityVisible(false)
+        BillowVpnBridge.reportActivityVisible(false)
         super.onStop()
     }
 
     override fun onResume() {
         super.onResume()
-        if (backgroundTap) {
-            if (!movedToBack && (earlyBackMove || moveHiddenTaskToBack())) {
-                movedToBack = true
-                hideWindow()
-            } else {
-                // Recents or a refused move must not leave a transparent foreground task.
-                BillowTileService.cancelPendingQuickSettingsReopen(if (movedToBack) null else reopenGeneration)
-                backgroundTap = false
-                movedToBack = false
-                restoreWindow()
-                BillowWidgetProvider.reportPresence(this)
-                BillowVpnBridge.reportActivityVisible(true)
-            }
-            earlyBackMove = false
-        } else {
-            restoreWindow()
-        }
         getSystemService(PowerManager::class.java)?.let { BillowVpnBridge.reportScreenInteractive(it.isInteractive) }
         runPendingTap()
-        if (!backgroundTap) BillowVpnBridge.checkHealthOnResume()
+        BillowVpnBridge.checkHealthOnResume()
         WifiSceneMonitor.onActivityResume(this)
-        if (!backgroundTap) pushSystemDark()
-    }
-
-    private fun moveHiddenTaskToBack(): Boolean {
-        if (!moveTaskToBack(true)) return false
-        BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
-        return true
-    }
-
-    private fun hideWindow() {
-        window.attributes = window.attributes.apply { alpha = 0f }
-    }
-
-    private fun restoreWindow() {
-        if (window.attributes.alpha != 1f) {
-            window.attributes = window.attributes.apply { alpha = 1f }
-        }
+        pushSystemDark()
     }
 
     // The manifest handles uiMode itself, so the WebView's prefers-color-scheme keeps
@@ -234,16 +159,11 @@ class MainActivity : TauriActivity() {
         super.onDestroy()
     }
 
-    /**
-     * A tile or widget tap that needed the app continues here (R41). Rust keeps
-     * the tap until its runtime is up, so a cold start still reaches the same
-     * toggle; a tile tap stays hidden, and the widget gets the permission dialog
-     * with this activity in front.
-     */
+    /** Continue a widget tap with an Activity available for the VPN consent dialog. */
     private fun runPendingTap() {
         if (!pendingTap || tapping) return
         tapping = true
-        BillowShortcuts.tap(!backgroundTap, allowOpen = !backgroundTap) { result ->
+        BillowShortcuts.tap(inApp = true) { result ->
             if (isDestroyed) return@tap
             tapping = false
             when (result) {
@@ -482,15 +402,12 @@ class MainActivity : TauriActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
-    private companion object {
-        /** 40 tries × 250 ms: long enough for the runtime to come up on a cold start. */
-        const val TAP_ATTEMPTS = 40
-        const val TAP_RETRY_MS = 250L
-        const val REQUEST_NOTIFICATIONS = 45
-        const val REQUEST_QR_SCAN = 46
-        const val KEY_BACKGROUND_TAP = "billow.backgroundTap"
-        const val KEY_MOVED_TO_BACK = "billow.movedToBack"
-        const val KEY_PENDING_TAP = "billow.pendingTap"
-        const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
+    companion object {
+        private const val TAP_ATTEMPTS = 40
+        private const val TAP_RETRY_MS = 250L
+        private const val REQUEST_NOTIFICATIONS = 45
+        private const val REQUEST_QR_SCAN = 46
+        private const val KEY_PENDING_TAP = "billow.pendingTap"
+        private const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
     }
 }
