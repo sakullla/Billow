@@ -702,7 +702,7 @@ pub struct ConnectResult {
 
 #[cfg(target_os = "android")]
 pub fn android_app_dir(field: &str) -> Option<PathBuf> {
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let activity = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };

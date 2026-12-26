@@ -1923,7 +1923,7 @@ impl VpnBridge for OsVpnBridge {
 /// reports `nativeTunClosed` back into that lock.
 #[cfg(target_os = "android")]
 fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Option<bool> {
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
@@ -1944,7 +1944,7 @@ fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Opt
 
 #[cfg(target_os = "android")]
 fn android_bridge_resume() -> Option<()> {
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
@@ -2100,7 +2100,7 @@ fn vpn_bridge_class<'local>(env: &mut jni::JNIEnv<'local>, activity: &jni::objec
 
 #[cfg(target_os = "android")]
 pub fn process_lookup_socket() -> Option<String> {
-    let context = ndk_context::android_context();
+    let context = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.ok()?;
     let mut env = vm.attach_current_thread().ok()?;
     let activity = unsafe { jni::objects::JObject::from_raw(context.context().cast()) };
@@ -2118,10 +2118,13 @@ pub fn process_lookup_socket() -> Option<String> {
 
 #[cfg(target_os = "android")]
 fn android_prepare() -> Result<bool, String> {
+    if crate::android_tile::TILE_TAP.get() {
+        return Ok(android_has_consent());
+    }
     VPN_CONSENT.store(false, Ordering::SeqCst);
     VPN_CONSENT_READY.store(false, Ordering::SeqCst);
     // BillowVpnBridge.prepare shows the system dialog and reports back through nativeConsent.
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm =
         unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| "VPN 不可用".to_string())?;
     let mut env = vm
@@ -2151,7 +2154,7 @@ fn android_prepare() -> Result<bool, String> {
 
 #[cfg(target_os = "android")]
 fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
         .map_err(|_| "VPN 没有建立".to_string())?;
     let mut env = vm
@@ -2198,7 +2201,7 @@ fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> 
 fn android_stop() {
     VPN_FD_TRANSFER.cancel(None);
     let _ = (|| -> Result<(), ()> {
-        let ctx = ndk_context::android_context();
+        let ctx = crate::android_tile::context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| ())?;
         let mut env = vm.attach_current_thread().map_err(|_| ())?;
         let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
@@ -2243,7 +2246,7 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeConsent(
 
 #[cfg(target_os = "android")]
 fn android_installed_apps() -> Result<Vec<InstalledApp>, String> {
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
         .map_err(|_| "已安装应用没有读取".to_string())?;
     let mut guard = vm
@@ -2534,7 +2537,7 @@ pub fn plan_tap(connected: bool, has_profile: bool, consent: bool, in_app: bool)
 #[cfg(target_os = "android")]
 pub fn android_has_consent() -> bool {
     let ask = || -> Result<bool, String> {
-        let ctx = ndk_context::android_context();
+        let ctx = crate::android_tile::context();
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
             .map_err(|_| "Android 桥接不可用".to_string())?;
         let mut env = vm
@@ -2568,7 +2571,7 @@ pub fn android_has_consent() -> bool {
 /// node, delay_ms, mode)`; a negative delay means unknown (R8).
 #[cfg(target_os = "android")]
 fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
-    let ctx = ndk_context::android_context();
+    let ctx = crate::android_tile::context();
     let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
         .map_err(|_| "Android 桥接不可用".to_string())?;
     let mut env = vm
