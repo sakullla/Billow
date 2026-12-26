@@ -7264,7 +7264,7 @@ static ANDROID_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 static ANDROID_CONNECTING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
-static ANDROID_PENDING_WIFI_OVERRIDE: Mutex<Option<i64>> = Mutex::new(None);
+static ANDROID_PENDING_WIFI_OVERRIDE: Mutex<Option<(i64, i64)>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
 fn android_app() -> Option<AppHandle> {
@@ -7604,14 +7604,17 @@ fn android_tap(in_app: bool) -> i32 {
         in_app,
     ) {
         takeover::TapPlan::Toggle => {
-            let network = wifi_scene::android_wifi_handle().unwrap_or_else(|error| {
-                eprintln!("Billow Wi-Fi handle unavailable: {error}");
-                0
-            });
-            *lock_mutex(&ANDROID_PENDING_WIFI_OVERRIDE) = Some(network);
+            {
+                // Publish the ordered tap before any worker can drain the pending intent.
+                let mut pending = lock_mutex(&ANDROID_PENDING_WIFI_OVERRIDE);
+                match wifi_scene::android_wifi_event() {
+                    Ok(event) => *pending = Some(event),
+                    Err(error) => eprintln!("Billow Wi-Fi event unavailable: {error}"),
+                }
+            }
+            apply_android_wifi_override(&app);
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                apply_android_wifi_override(&handle);
                 if !connected {
                     ANDROID_CONNECTING.store(true, Ordering::SeqCst);
                     publish_android(&handle);
@@ -8347,12 +8350,18 @@ fn current_connection_and_mode(app: &AppHandle) -> (bool, String) {
 }
 
 #[cfg(target_os = "android")]
+fn take_android_wifi_override(machine: &mut wifi_scene::WifiSceneMachine) -> bool {
+    let Some((order, network)) = lock_mutex(&ANDROID_PENDING_WIFI_OVERRIDE).take() else { return false };
+    machine.note_tile_override(order, network);
+    true
+}
+
+#[cfg(target_os = "android")]
 fn apply_android_wifi_override(app: &AppHandle) {
     let Some(store) = app.try_state::<WifiSceneStore>() else { return };
     let status = {
         let mut rt = lock_mutex(&store.runtime);
-        let Some(network) = lock_mutex(&ANDROID_PENDING_WIFI_OVERRIDE).take() else { return };
-        rt.machine.note_tile_override(network);
+        if !take_android_wifi_override(&mut rt.machine) { return; }
         rt.machine.status()
     };
     let _ = app.emit("wifi-scene-changed", status);
@@ -8452,6 +8461,7 @@ fn handle_observed_wifi_scene(
     let (connected, mode) = current_connection_and_mode(app);
     let (effect, status, should_spawn_debouncer) = {
         let mut rt = lock_mutex(&store.runtime);
+        take_android_wifi_override(&mut rt.machine);
         let effect = rt.machine.observe_android(
             order,
             network,
@@ -8502,6 +8512,7 @@ fn handle_observed_wifi_scene(
             let (connected, mode) = current_connection_and_mode(&handle);
             let (effect, status, keep_looping) = {
                 let mut rt = lock_mutex(&store.runtime);
+                take_android_wifi_override(&mut rt.machine);
                 let effect = rt
                     .machine
                     .poll_debounce(std::time::Instant::now(), connected, &mode);

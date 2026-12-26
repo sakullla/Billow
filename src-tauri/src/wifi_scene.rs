@@ -129,7 +129,7 @@ pub struct WifiSceneMachine {
     manually_overridden_for_ssid: Option<String>,
     pending_tile_override: Option<i64>,
     #[cfg(any(target_os = "android", test))]
-    sample_order: i64,
+    event_order: i64,
     #[cfg(any(target_os = "android", test))]
     wifi_handle: i64,
 }
@@ -157,7 +157,7 @@ impl WifiSceneMachine {
             manually_overridden_for_ssid: None,
             pending_tile_override: None,
             #[cfg(any(target_os = "android", test))]
-            sample_order: 0,
+            event_order: 0,
             #[cfg(any(target_os = "android", test))]
             wifi_handle: 0,
         }
@@ -324,7 +324,14 @@ impl WifiSceneMachine {
     }
 
     #[cfg(any(target_os = "android", test))]
-    pub fn note_tile_override(&mut self, network: i64) {
+    pub fn note_tile_override(&mut self, order: i64, network: i64) {
+        if order <= self.event_order {
+            return;
+        }
+        self.event_order = order;
+        if network == -1 {
+            return;
+        }
         self.pending_tile_override = None;
         if self.wifi_handle != network {
             self.pending_ssid = None;
@@ -346,10 +353,18 @@ impl WifiSceneMachine {
         now: Instant, is_connected: bool, current_mode: &str,
     ) -> WifiSceneEffect {
         // Blocking JNI workers can arrive out of order after waiting for the session.
-        if order <= self.sample_order {
+        if order <= self.event_order {
             return WifiSceneEffect::None;
         }
-        self.sample_order = order;
+        self.event_order = order;
+        // Android: -1 is unconfirmed, 0 is the loss of the last physical Wi-Fi.
+        if network == -1 {
+            self.permission = permission;
+            self.raw_ssid = None;
+            self.pending_ssid = None;
+            self.pending_since = None;
+            return WifiSceneEffect::None;
+        }
         if self.pending_tile_override != Some(network) {
             self.pending_tile_override = None;
         }
@@ -539,7 +554,7 @@ pub fn sync_ios_on_demand(
 
 #[cfg(target_os = "android")]
 pub use platform::{
-    android_open_settings, android_request_permission, android_wifi_handle, start_android_monitor, stop_android_monitor,
+    android_open_settings, android_request_permission, android_wifi_event, start_android_monitor, stop_android_monitor,
 };
 
 #[cfg(target_os = "macos")]
@@ -912,11 +927,14 @@ mod platform {
         .map_err(|err| format!("WifiSceneMonitor JNI 调用失败: {err}"))?
     }
 
-    pub fn android_wifi_handle() -> Result<i64, String> {
+    pub fn android_wifi_event() -> Result<(i64, i64), String> {
         with_monitor(|env, class, ctx| {
-            env.call_static_method(class, "currentWifiHandle", "(Landroid/content/Context;)J", &[JValue::Object(ctx)])
-                .and_then(|v| v.j())
-                .map_err(|e| e.to_string())
+            let event = env.call_static_method(class, "tileWifiEvent", "(Landroid/content/Context;)[J", &[JValue::Object(ctx)])
+                .and_then(|v| v.l()).map_err(|e| e.to_string())?;
+            let mut values = [0; 2];
+            env.get_long_array_region(jni::objects::JLongArray::from(event), 0, &mut values)
+                .map_err(|e| e.to_string())?;
+            Ok((values[0], values[1]))
         })
     }
 
@@ -1172,18 +1190,18 @@ mod tests {
             for before_monitor in [true, false] {
                 let mut machine = WifiSceneMachine::new(settings(true, &["Home"], action));
                 if before_monitor {
-                    machine.note_tile_override(7);
+                    machine.note_tile_override(1, 7);
                 }
-                machine.observe_android(1, 7, Some("Home"), PermissionState::Granted, now, true, "rule");
+                machine.observe_android(2, 7, Some("Home"), PermissionState::Granted, now, true, "rule");
                 if !before_monitor {
-                    machine.note_tile_override(7);
+                    machine.note_tile_override(3, 7);
                 }
                 assert_eq!(machine.poll_debounce(now + Duration::from_secs(4), true, "rule"), WifiSceneEffect::None);
                 assert!(machine.status().overridden);
-                machine.observe_android(2, 0, None, PermissionState::Granted, now, true, "rule");
+                machine.observe_android(4, 0, None, PermissionState::Granted, now, true, "rule");
                 assert_eq!(machine.poll_debounce(now + Duration::from_secs(4), true, "rule"), WifiSceneEffect::None);
                 assert!(!machine.status().overridden);
-                machine.observe_android(3, 8, Some("Home"), PermissionState::Granted, now, true, "rule");
+                machine.observe_android(5, 8, Some("Home"), PermissionState::Granted, now, true, "rule");
                 assert_ne!(machine.poll_debounce(now + Duration::from_secs(4), true, "rule"), WifiSceneEffect::None);
             }
         }
@@ -1196,8 +1214,8 @@ mod tests {
                 settings(true, &["Home"], WifiSceneAction::Disconnect), Duration::ZERO,
             );
             let now = Instant::now();
-            machine.note_tile_override(7);
-            machine.observe_android(1, if initial.is_some() { 7 } else { 0 }, initial, PermissionState::Granted, now, true, "rule");
+            machine.note_tile_override(1, 7);
+            machine.observe_android(2, if initial.is_some() { 7 } else { 0 }, initial, PermissionState::Granted, now, true, "rule");
             assert!(matches!(machine.observe(Some("Home"), PermissionState::Granted, now, true, "rule"),
                 WifiSceneEffect::Disconnect { .. }));
         }
@@ -1208,8 +1226,8 @@ mod tests {
         let mut machine = WifiSceneMachine::with_debounce(
             settings(true, &["Home"], WifiSceneAction::Disconnect), Duration::ZERO,
         );
-        machine.note_tile_override(0);
-        assert!(matches!(machine.observe_android(1, 7, Some("Home"), PermissionState::Granted,
+        machine.note_tile_override(1, -1);
+        assert!(matches!(machine.observe_android(2, 7, Some("Home"), PermissionState::Granted,
             Instant::now(), true, "rule"), WifiSceneEffect::Disconnect { .. }));
     }
 
@@ -1218,8 +1236,8 @@ mod tests {
         let mut machine = WifiSceneMachine::with_debounce(
             settings(true, &["Home"], WifiSceneAction::Direct), Duration::ZERO,
         );
-        machine.note_tile_override(7);
-        assert!(matches!(machine.observe_android(1, 8, Some("Home"), PermissionState::Granted,
+        machine.note_tile_override(1, 7);
+        assert!(matches!(machine.observe_android(2, 8, Some("Home"), PermissionState::Granted,
             Instant::now(), true, "rule"), WifiSceneEffect::SwitchMode { .. }));
     }
 
@@ -1227,19 +1245,52 @@ mod tests {
     fn unresolved_wifi_stops_debounce_and_preserves_same_network_override() {
         let mut machine = WifiSceneMachine::new(settings(true, &["Home"], WifiSceneAction::Disconnect));
         let now = Instant::now();
-        machine.note_tile_override(7);
-        for (order, ssid) in [(1, None), (2, Some("Home")), (4, None), (3, Some("Home"))] {
+        machine.note_tile_override(1, 7);
+        for (order, ssid) in [(2, None), (3, Some("Home")), (5, None), (4, Some("Home"))] {
             assert_eq!(machine.observe_android(order, 7, ssid, PermissionState::Granted, now, true, "rule"),
                 WifiSceneEffect::None);
         }
         assert!(!machine.has_pending_transition());
         assert_eq!(machine.pending_tile_override, Some(7));
-        machine.observe_android(5, 7, Some("Home"), PermissionState::Granted, now, true, "rule");
+        machine.observe_android(6, 7, Some("Home"), PermissionState::Granted, now, true, "rule");
         assert_eq!(machine.poll_debounce(now + Duration::from_secs(4), true, "rule"), WifiSceneEffect::None);
         assert!(machine.status().overridden);
-        machine.observe_android(6, 8, Some("Home"), PermissionState::Granted, now, true, "rule");
+        machine.observe_android(7, 8, Some("Home"), PermissionState::Granted, now, true, "rule");
         assert!(matches!(machine.poll_debounce(now + Duration::from_secs(4), true, "rule"),
             WifiSceneEffect::Disconnect { .. }));
+    }
+
+    #[test]
+    fn unconfirmed_wifi_is_not_a_departure_between_two_samples_of_seven() {
+        let now = Instant::now();
+        let mut machine = WifiSceneMachine::new(settings(true, &["Home"], WifiSceneAction::Disconnect));
+        machine.note_tile_override(1, 7);
+        machine.observe_android(2, 7, Some("Home"), PermissionState::Granted, now, true, "rule");
+        machine.observe_android(3, -1, None, PermissionState::Granted, now, true, "rule");
+        assert!(!machine.has_pending_transition());
+        assert_eq!(machine.pending_tile_override, Some(7));
+        machine.observe_android(4, 7, Some("Home"), PermissionState::Granted, now, true, "rule");
+        assert_eq!(machine.poll_debounce(now + Duration::from_secs(4), true, "rule"), WifiSceneEffect::None);
+        assert!(machine.status().overridden);
+    }
+
+    #[test]
+    fn delayed_old_network_report_cannot_consume_a_newer_tap() {
+        let now = Instant::now();
+        for old_network in [0, 6] {
+            let mut machine = WifiSceneMachine::with_debounce(
+                settings(true, &["Home"], WifiSceneAction::Disconnect), Duration::ZERO,
+            );
+            machine.note_tile_override(2, 7);
+            let old_ssid = (old_network == 6).then_some("Old");
+            machine.observe_android(1, old_network, old_ssid, PermissionState::Granted, now, true, "rule");
+            assert_eq!(machine.pending_tile_override, Some(7));
+            assert_eq!(machine.observe_android(3, 7, Some("Home"), PermissionState::Granted, now, true, "rule"),
+                WifiSceneEffect::None);
+            assert!(machine.status().overridden);
+            machine.observe_android(4, 0, None, PermissionState::Granted, now, true, "rule");
+            assert!(!machine.status().overridden);
+        }
     }
 
     #[test]
