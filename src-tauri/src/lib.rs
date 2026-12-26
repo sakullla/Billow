@@ -9906,7 +9906,7 @@ mod tests {
     }
 
     #[test]
-    fn android_ui_attaches_during_connect_and_observes_the_same_result() {
+    fn shared_profile_store_observes_failure_after_session_lock_is_released() {
         let dir = tempfile::tempdir().unwrap();
         let session = Arc::new(Mutex::new(ProfileSession {
             book: ProfileBook::open(dir.path()),
