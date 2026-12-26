@@ -7264,6 +7264,9 @@ static ANDROID_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 static ANDROID_CONNECTING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
+static ANDROID_PENDING_WIFI_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
 fn android_app() -> Option<AppHandle> {
     ANDROID_APP
         .lock()
@@ -7601,8 +7604,10 @@ fn android_tap(in_app: bool) -> i32 {
         in_app,
     ) {
         takeover::TapPlan::Toggle => {
+            ANDROID_PENDING_WIFI_OVERRIDE.store(true, Ordering::Release);
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                apply_android_wifi_override(&handle);
                 if !connected {
                     ANDROID_CONNECTING.store(true, Ordering::SeqCst);
                     publish_android(&handle);
@@ -8127,8 +8132,11 @@ fn prepare_wifi_scene(app: &tauri::App) {
         }),
     });
     #[cfg(target_os = "android")]
-    if enabled {
-        wifi_scene::start_android_monitor();
+    {
+        apply_android_wifi_override(app.handle());
+        if enabled {
+            wifi_scene::start_android_monitor();
+        }
     }
     #[cfg(target_os = "ios")]
     {
@@ -8330,6 +8338,20 @@ fn current_connection_and_mode(app: &AppHandle) -> (bool, String) {
             .unwrap_or_else(|| "rule".to_string());
         (connected, mode)
     })
+}
+
+#[cfg(target_os = "android")]
+fn apply_android_wifi_override(app: &AppHandle) {
+    let Some(store) = app.try_state::<WifiSceneStore>() else { return };
+    let status = {
+        let mut rt = lock_mutex(&store.runtime);
+        if !ANDROID_PENDING_WIFI_OVERRIDE.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        rt.machine.note_tile_override();
+        rt.machine.status()
+    };
+    let _ = app.emit("wifi-scene-changed", status);
 }
 
 fn note_wifi_scene_manual_override(app: &AppHandle) {
