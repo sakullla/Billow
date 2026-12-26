@@ -322,7 +322,6 @@ export const UI_EN: Record<string, string> = {
   '当前为直连模式，新发起的连接不经过代理组': 'Direct mode: new connections do not go through a proxy group',
   '当前为直连模式，选择的代理节点不会生效': 'Direct mode is on; the selected nodes have no effect',
   '当前内核不提供命中信息，已隐藏命中列。': 'This kernel reports no hit counts, so the hits column is hidden.',
-  '当前未连接，连接后即可测速与实时生效': 'Not connected; connect to test and apply changes live',
   '当前未配置代理绕过地址，可点击上方“添加默认代理绕过”快速填入局域网与本地回环地址。':
     'No bypass entries yet. Press “Add default bypasses” above to fill in LAN and loopback addresses.',
   '当前直连出站 · 不经过代理节点': 'Direct outbound · no proxy node is used',
@@ -1322,6 +1321,10 @@ export const UI_EN: Record<string, string> = {
   '连接后可用': 'Available after connecting',
   '连接后或添加配置后会出现内容。': 'Content appears after connecting or adding a profile.',
   '连接后才能测速': 'Connect before testing',
+  '未连接时可测速；固定节点或恢复自动仍需连接。': 'Latency tests work while disconnected; connect to pin nodes or resume automatic selection.',
+  '未连接时测速会临时启动探测内核，完成后自动停止，不会建立连接。': 'Testing while disconnected briefly starts a local probe kernel and stops it afterwards; no connection is created.',
+  '当前未连接，测速可用；连接后切换与固定节点才会实时生效': 'Disconnected: latency tests work; switching and pinning take effect after connecting',
+  '当前未连接，连接后即可测速与实时生效': 'Disconnected: connect to run latency tests and apply changes live',
   '连接后显示': 'Shown after connecting',
   '适合只想让少数应用（如浏览器、Telegram）走代理': 'For when only a few apps (such as a browser or Telegram) should use the proxy',
   '适合银行、支付、游戏等需要直连的应用': 'For banking, payment, games and other apps that need a direct connection',

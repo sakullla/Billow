@@ -923,7 +923,8 @@ describe('App', () => {
     const { wrapper } = await mountApp()
     await openPalette()
     expect(paletteInput()).not.toBeNull()
-    expect(paletteOption('action:test-all')?.textContent).toContain('连接后可测速')
+    expect(paletteOption('action:test-all')?.textContent).toContain('全部测速')
+    expect(paletteOption('action:test-all')?.getAttribute('aria-disabled')).not.toBe('true')
     expect(document.body.textContent).not.toContain('删除配置')
 
     const input = await searchPalette('代理')
@@ -3346,8 +3347,9 @@ describe('App', () => {
     await wrapper.find('.tabbar [data-page="proxies"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
-    // Disconnected, 「立即连接」 is the page's only primary action: no disabled test-all beside it.
-    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
+    // Disconnected, 「立即连接」 stays the page's only primary action; test-all is available as a secondary action.
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="test-all"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.findAll('.page.proxies .btn.primary')).toHaveLength(1)
 
     // Tapping a second group pill on mobile (after expanding options) collapses the previously open group for zero clutter
@@ -3572,7 +3574,8 @@ describe('App', () => {
 
     // Desktop Proxies also offers inline 1-click connect when disconnected
     expect(wrapper.find('[data-testid="proxies-connect-bar"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="test-all"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.findAll('.page.proxies .btn.primary').map((button) => button.attributes('data-testid'))).toEqual(['proxies-connect'])
     await wrapper.find('[data-testid="proxies-connect"]').trigger('click')
     await settle(1500)

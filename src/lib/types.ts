@@ -1952,6 +1952,8 @@ export interface Snapshot {
   connected: boolean
   platform: Platform
   packet_tunnel: boolean
+  /** Backend supports starting a temporary probe kernel for offline latency tests. */
+  offline_node_test: boolean
   ios_engines: IosEngineState[] | null
   packet_session_state: 'unknown' | 'connected' | 'disconnected' | null
   packet_controller_ready: boolean | null
@@ -2704,6 +2706,7 @@ export function emptySnapshot(): Snapshot {
     connected: false,
     platform: 'desktop',
     packet_tunnel: false,
+    offline_node_test: true,
     ios_engines: null,
     packet_session_state: null,
     packet_controller_ready: null,
@@ -3839,6 +3842,9 @@ export function normalizeSnapshot(raw: unknown, previous?: Pick<Snapshot, 'node_
     connected: Boolean(source.connected),
     platform: source.platform === 'android' || source.platform === 'ios' ? source.platform : 'desktop',
     packet_tunnel: Boolean(source.packet_tunnel),
+    offline_node_test: source.offline_node_test === undefined
+      ? source.platform !== 'ios' && !source.packet_tunnel
+      : Boolean(source.offline_node_test),
     ios_engines: Array.isArray(source.ios_engines) ? normalizeIosEngines(source.ios_engines) : null,
     packet_session_state: source.packet_session_state === 'connected' || source.packet_session_state === 'disconnected' ||
       source.packet_session_state === 'unknown' ? source.packet_session_state : null,

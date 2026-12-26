@@ -524,6 +524,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           : demoPlatform === 'ios'
             ? '/var/mobile/Containers/Data/Application/Billow/Library/Application Support'
             : '/home/demo/.config/app.billow.client'
+  state.offline_node_test = demoPlatform !== 'ios' && !state.packet_tunnel
   let app: AppInfo = {
     version: '0.2.0',
     platform: demoPlatform,

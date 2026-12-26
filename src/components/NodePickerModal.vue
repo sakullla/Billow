@@ -117,6 +117,9 @@ const emit = defineEmits<{ close: [] }>()
 const store = useStore()
 const snap = computed(() => store.snapshot.value)
 const kernelRunning = computed(() => snap.value.kernel_running)
+/** Backend capability: offline latency testing via a temporary probe kernel (desktop / Android). */
+const offlineProbe = computed(() => snap.value.offline_node_test)
+const canTest = computed(() => kernelRunning.value || offlineProbe.value)
 const connected = computed(() => snap.value.connected)
 const modalOpen = computed(() => props.open && Boolean(props.group))
 
@@ -673,7 +676,7 @@ const fastestCandidate = computed<{ node: NodeItem; delay: number } | null>(() =
 const testingGroup = computed(
   () => Boolean(props.group) && (store.activeTest.value?.group === props.group!.name || Boolean(store.busy[`test:${props.group!.name}`])),
 )
-const testDisabled = computed(() => !kernelRunning.value || store.testing.value || isSwitching.value)
+const testDisabled = computed(() => !canTest.value || store.testing.value || isSwitching.value)
 const unfixDisabled = computed(() => !kernelRunning.value || isSwitching.value)
 
 function requestClose() {
@@ -963,7 +966,7 @@ function onSearchKeydown(event: KeyboardEvent) {
                 ? tr('测速中 ({0}/{1})', { 0: store.testProgress.value.tested, 1: store.testProgress.value.total })
                 : tr('测速中')
               : tr('测试该组延迟')"
-            :title="kernelRunning ? tr('测试该组延迟') : tr('连接后才能测速')"
+            :title="canTest ? tr('测试该组延迟') : tr('连接后才能测速')"
             data-testid="node-picker-test"
             @click="store.testGroup(group.name)"
           >
@@ -1061,7 +1064,7 @@ function onSearchKeydown(event: KeyboardEvent) {
             <span v-if="failedNodeCount > 0" class="picker-number">{{ failedNodeCount }}</span>
           </button>
           <button
-            v-if="kernelRunning && !store.testing.value && failedNodeCount > 0"
+            v-if="canTest && !store.testing.value && failedNodeCount > 0"
             type="button"
             class="chip sm node-picker-hide-failed"
             :disabled="isSwitching"
@@ -1152,8 +1155,10 @@ function onSearchKeydown(event: KeyboardEvent) {
           </div>
         </div>
 
-        <p v-if="!kernelRunning" class="muted small node-picker-offline" data-testid="node-picker-offline-hint">
-          {{ offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点、测速或恢复自动。') : tr('未连接时无法测速或恢复自动，连接后可用。') }}
+        <p v-if="!kernelRunning && (offlineAutoGroup || !offlineProbe)" class="muted small node-picker-offline" data-testid="node-picker-offline-hint">
+          {{ !offlineProbe
+            ? (offlineAutoGroup ? tr('内核没有运行，连接后才能固定节点、测速或恢复自动。') : tr('未连接时无法测速或恢复自动，连接后可用。'))
+            : tr('未连接时可测速；固定节点或恢复自动仍需连接。') }}
         </p>
       </div>
 
@@ -1291,10 +1296,10 @@ function onSearchKeydown(event: KeyboardEvent) {
                 row.tone,
                 { busy: row.testing, untested: !row.delayLabel },
               ]"
-              :disabled="!kernelRunning || store.testing.value || isSwitching"
+              :disabled="!canTest || store.testing.value || isSwitching"
               :aria-busy="row.testing || undefined"
               :aria-label="tr('测速 {0}', { 0: row.node.name })"
-              :title="kernelRunning ? tr('测试延迟') : tr('连接后才能测速')"
+              :title="canTest ? tr('测试延迟') : tr('连接后才能测速')"
               :data-testid="`picker-test-node-${row.node.name}`"
               @click.stop="store.testNode(row.node.name)"
             >

@@ -96,6 +96,9 @@ struct ActiveNodeTest {
 struct ProfileStore {
     session: Mutex<ProfileSession>,
     active_test: Mutex<Option<ActiveNodeTest>>,
+    /// Throwaway kernel owned by the active offline latency test, tagged with
+    /// its run id so a superseded run can never stop a newer run's probe.
+    probe: Mutex<Option<(u64, ProcessRuntime)>>,
     test_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -104,8 +107,31 @@ impl ProfileStore {
         Self {
             session: Mutex::new(session),
             active_test: Mutex::new(None),
+            probe: Mutex::new(None),
             test_seq: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    fn discard_probe(&self) {
+        let mut probe = self.probe.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, mut kernel)) = probe.take() {
+            kernel.stop_probe();
+        }
+    }
+
+    fn install_probe(&self, run_id: u64, kernel: ProcessRuntime) {
+        let mut probe = self.probe.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, mut previous)) = probe.replace((run_id, kernel)) {
+            previous.stop_probe();
+        }
+    }
+
+    fn take_probe(&self, run_id: u64) -> Option<ProcessRuntime> {
+        let mut probe = self.probe.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if probe.as_ref().is_some_and(|(owner, _)| *owner == run_id) {
+            return probe.take().map(|(_, kernel)| kernel);
+        }
+        None
     }
 
     fn begin_node_test(&self) -> (u64, std::sync::Arc<AtomicBool>) {
@@ -141,6 +167,30 @@ impl ProfileStore {
         } else {
             false
         }
+    }
+
+    /// Called under the session lock. A newer run can register while waiting
+    /// for that lock, so only signal the run captured before the mutation.
+    fn change_node_test_target<T>(
+        &self,
+        book: &mut ProfileBook,
+        change: impl FnOnce(&mut ProfileBook) -> T,
+    ) -> T {
+        let cancel = self
+            .active_test
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .map(|test| std::sync::Arc::clone(&test.cancel));
+        let Some(cancel) = cancel else {
+            return change(book);
+        };
+        let before = book.current_node_test_inputs();
+        let result = change(book);
+        if before != book.current_node_test_inputs() {
+            cancel.store(true, Ordering::Release);
+        }
+        result
     }
 
     fn finish_node_test(&self, run_id: u64) {
@@ -199,9 +249,52 @@ fn run_node_test_inner(
         prepare_phase1(&mut session);
         let ProfileSession { book, runtime, .. } = &mut *session;
         let kernel_session = runtime.kernel_session();
-        match book.prepare_node_test(scope, runtime, kernel_session) {
-            profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
-            profile::NodeTestPrep::Plan(plan) => plan,
+        if runtime.running() || !book.supports_offline_node_test() {
+            match book.prepare_node_test(scope, runtime, kernel_session) {
+                profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
+                profile::NodeTestPrep::Plan(plan) => plan,
+            }
+        } else {
+            // Offline: bring up a throwaway kernel that only exposes the local
+            // controller, probe through it, then stop it before returning.
+            store.discard_probe();
+            let yaml = match book.probe_kernel_yaml() {
+                Ok(yaml) => yaml,
+                Err(message) => {
+                    book.set_nodes_error(Some(message));
+                    return book.snapshot();
+                }
+            };
+            let mut probe = runtime.probe_runtime();
+            if let Err(message) = probe.start_or_reload_with(&yaml, true) {
+                probe.stop_probe();
+                book.set_nodes_error(Some(message));
+                return book.snapshot();
+            }
+            if let Err(message) = profile::wait_for_probe_providers(
+                &mut probe,
+                &yaml,
+                profile::PROBE_PROVIDER_WAIT,
+                Some(&cancel),
+            ) {
+                probe.stop_probe();
+                if cancel.load(Ordering::Acquire) {
+                    book.set_nodes_error(None);
+                } else {
+                    book.set_nodes_error(Some(message));
+                }
+                return book.snapshot();
+            }
+            match book.prepare_probe_node_test_cancellable(scope, &mut probe, &yaml, Some(&cancel)) {
+                profile::NodeTestPrep::Plan(plan) => {
+                    store.install_probe(run_id, probe);
+                    plan
+                }
+                profile::NodeTestPrep::Immediate(snapshot) => {
+                    probe.stop_probe();
+                    return snapshot;
+                }
+            }
         }
     };
 
@@ -245,12 +338,39 @@ fn run_node_test_plan(
 
     // Phase 3: short lock on `session` to commit only if uncancelled & unchanged.
     let mut session = lock_profiles(&store.session);
+    let mut probe = if plan.ephemeral() {
+        store.take_probe(run_id)
+    } else {
+        None
+    };
     if cancel.load(Ordering::Acquire) {
+        if let Some(kernel) = probe.as_mut() {
+            kernel.stop_probe();
+        }
+        if probe.is_some() {
+            let ProfileSession { book, runtime, .. } = &mut *session;
+            book.sync_runtime_view(runtime, false);
+        }
+        return None;
+    }
+    if plan.ephemeral() && probe.is_none() {
+        // A newer test superseded this run and already disposed of its probe.
         return None;
     }
     let ProfileSession { book, runtime, .. } = &mut *session;
     let current_session = runtime.kernel_session();
-    if book.finish_node_test(&plan, outcome, runtime, current_session) {
+    let committed = match probe.as_mut() {
+        Some(kernel) => book.finish_node_test(&plan, outcome, kernel, current_session),
+        None => book.finish_node_test(&plan, outcome, runtime, current_session),
+    };
+    if let Some(mut kernel) = probe {
+        kernel.stop_probe();
+        book.sync_runtime_view(runtime, false);
+        if committed {
+            book.retain_offline_probe_catalog(&plan);
+        }
+    }
+    if committed {
         runtime.invalidate_node_catalog();
     }
     Some(book.snapshot())
@@ -1653,13 +1773,14 @@ fn switch_engine_now(app: &AppHandle, target: Engine) -> Result<ProfileSnapshot,
         tun,
         vpn,
     } = &mut *session;
-    book.switch_engine(target, runtime, proxy, tun, vpn)
+    store.change_node_test_target(book, |book| {
+        book.switch_engine(target, runtime, proxy, tun, vpn)
+    })
 }
 
 #[tauri::command]
 async fn set_kernel_engine(app: AppHandle, engine: String) -> Result<ProfileSnapshot, String> {
     let target = Engine::parse(&engine)?;
-    cancel_active_node_test(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let result = switch_engine_now(&app, target);
         // A failed switch can roll back or release takeover; publish the final state either way.
@@ -2204,7 +2325,6 @@ fn snapshot_diff(app: AppHandle, id: String) -> Result<snapshots::SnapshotDiffVi
 
 #[tauri::command]
 async fn rollback_snapshot(app: AppHandle, id: String) -> Result<ProfileSnapshot, String> {
-    cancel_active_node_test(&app);
     tauri::async_runtime::spawn_blocking(move || {
         let client = subscription_client(&app);
         let snapshot = with_session_result(&app, |session| {
@@ -2215,7 +2335,11 @@ async fn rollback_snapshot(app: AppHandle, id: String) -> Result<ProfileSnapshot
                 tun,
                 vpn,
             } = session;
-            let snapshot = book.rollback_snapshot(&id, &client, runtime)?;
+            let snapshot = app
+                .state::<ProfileStore>()
+                .change_node_test_target(book, |book| {
+                    book.rollback_snapshot(&id, &client, runtime)
+                })?;
             book.apply_release(proxy, tun, vpn);
             book.reconcile_system_proxy(proxy);
             Ok(snapshot)
@@ -2351,10 +2475,10 @@ fn save_landing_rules(
 
 #[tauri::command(async)]
 fn use_custom_profile(app: AppHandle) -> Result<ProfileSnapshot, String> {
-    cancel_active_node_test(&app);
     let snapshot = with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
-        book.use_custom_profile(runtime)
+        app.state::<ProfileStore>()
+            .change_node_test_target(book, |book| book.use_custom_profile(runtime))
     })?;
     refresh_tray(&app, &snapshot);
     publish_android(&app);
@@ -2652,8 +2776,10 @@ fn set_runtime_log_level(
 
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, id: String) -> ProfileSnapshot {
-    cancel_active_node_test(&app);
-    let snapshot = with_profile(&app, |session| session.book.delete_profile(&id));
+    let snapshot = with_profile(&app, |session| {
+        app.state::<ProfileStore>()
+            .change_node_test_target(&mut session.book, |book| book.delete_profile(&id))
+    });
     notify_sync_local_change(&app);
     snapshot
 }
@@ -10344,6 +10470,217 @@ rules:
 
         stop.store(true, Ordering::Release);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn offline_probe_keeps_provider_only_members_and_results_after_probe_stops() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        book.set_platform(takeover::ClientPlatform::Android);
+        let yaml = r#"mixed-port: 7890
+mode: rule
+proxy-providers:
+  remote:
+    type: http
+    url: https://example.com/remote.yaml
+proxy-groups:
+  - {name: Airport, type: select, use: [remote]}
+rules:
+  - MATCH,Airport
+"#;
+        let added = book.add_local("Provider only", yaml);
+        let profile_id = added.profiles[0].id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(stream) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let body = if request.contains("/proxies/HK/delay") {
+                    r#"{"delay":31}"#
+                } else if request.contains("/proxies/JP/delay") {
+                    r#"{"delay":47}"#
+                } else {
+                    r#"{"delay":1}"#
+                };
+                let _ = stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes());
+            }
+        });
+
+        let endpoint = nodes::ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: "offline-probe".into(),
+        };
+        let catalog = nodes::runtime_catalog(&serde_json::json!({"proxies": {
+            "Airport": {"all": ["HK", "JP"], "now": "HK", "type": "Selector"},
+            "HK": {"type": "Shadowsocks"},
+            "JP": {"type": "VLESS"}
+        }})).unwrap();
+        let mut probe = ProcessRuntime::new(dir.path());
+        probe.attach_test_controller(endpoint.clone(), catalog, 77);
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let plan =
+            match book.prepare_probe_node_test(profile::NodeTestScope::All, &mut probe, &yaml) {
+                profile::NodeTestPrep::Plan(plan) => plan,
+                profile::NodeTestPrep::Immediate(snapshot) => {
+                    panic!("expected a plan: {:?}", snapshot.nodes_error)
+                }
+            };
+        assert!(plan.ephemeral());
+        assert_eq!(plan.profile_id, profile_id);
+        assert_eq!(plan.nodes.iter().cloned().collect::<std::collections::BTreeSet<_>>(),
+            ["HK".to_string(), "JP".to_string()].into_iter().collect());
+
+        let runtime = ProcessRuntime::new(dir.path());
+        let store = Arc::new(ProfileStore::new(ProfileSession {
+            book,
+            runtime,
+            proxy: takeover::host_proxy(),
+            tun: takeover::host_tun(),
+            vpn: takeover::host_vpn(),
+        }));
+        store.install_probe(7, probe);
+        let cancel = AtomicBool::new(false);
+        let snapshot = run_node_test_plan(&store, 7, &cancel, plan, |_| {})
+            .expect("offline probe result should commit");
+        assert!(!snapshot.kernel_running);
+        assert!(!snapshot.connected);
+        let group = snapshot.node_catalog.iter().find(|group| group.name == "Airport")
+            .expect("provider-only group must stay in the final snapshot");
+        let names: Vec<&str> = group.nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, vec!["HK", "JP"]);
+        assert_eq!(group.nodes.iter().find(|node| node.name == "HK").unwrap().delay_ms, Some(31));
+        assert_eq!(group.nodes.iter().find(|node| node.name == "JP").unwrap().delay_ms, Some(47));
+        assert!(group.nodes.iter().all(|node| !node.failed));
+
+        // A later stopped session tick syncs the disconnected runtime again and
+        // must keep the committed offline catalog visible.
+        let later = {
+            let mut session = store.session.lock().unwrap();
+            let ProfileSession { book, runtime, .. } = &mut *session;
+            book.sync_runtime(runtime);
+            book.snapshot()
+        };
+        let group = later.node_catalog.iter().find(|group| group.name == "Airport")
+            .expect("offline catalog must survive stopped session ticks");
+        assert_eq!(group.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), vec!["HK", "JP"]);
+        assert_eq!(group.nodes.iter().find(|node| node.name == "HK").unwrap().delay_ms, Some(31));
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn node_test_mutations_cancel_only_the_affected_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        let other = book
+            .add_local("Other", "mixed-port: 7890\nproxies: []")
+            .profiles[0]
+            .id
+            .clone();
+        let target = book
+            .add_local("Preview", "mixed-port: 7891\nproxies: []")
+            .profiles[1]
+            .id
+            .clone();
+        let store = ProfileStore::new(ProfileSession {
+            book,
+            runtime: ProcessRuntime::new(dir.path()),
+            proxy: takeover::host_proxy(),
+            tun: takeover::host_tun(),
+            vpn: takeover::host_vpn(),
+        });
+        let (_, cancel) = store.begin_node_test();
+        let mut session = lock_profiles(&store.session);
+        store.change_node_test_target(&mut session.book, |book| book.delete_profile(&other));
+        assert!(!cancel.load(Ordering::Acquire));
+        store.change_node_test_target(&mut session.book, |book| book.delete_profile(&target));
+        assert!(cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn offline_probe_results_are_rejected_when_same_profile_content_changes_during_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        book.set_platform(takeover::ClientPlatform::Desktop);
+        let old_yaml = |a: &str, b: &str| {
+            format!(
+                "mixed-port: 7890\nmode: rule\nproxies:\n  - {{name: {a}, type: ss, server: 1.1.1.1, port: 443}}\n  - {{name: {b}, type: ss, server: 1.1.1.2, port: 443}}\nproxy-groups:\n  - {{name: Airport, type: select, proxies: [{a}, {b}]}}\nrules:\n  - MATCH,Airport\n"
+            )
+        };
+        let added = book.add_local("Same", &old_yaml("HK", "JP"));
+        let profile_id = added.profiles[0].id.clone();
+
+        let catalog = nodes::runtime_catalog(&serde_json::json!({"proxies": {
+            "Airport": {"all": ["HK", "JP"], "now": "HK", "type": "Selector"},
+            "HK": {"type": "Shadowsocks"},
+            "JP": {"type": "Shadowsocks"}
+        }})).unwrap();
+        let endpoint = nodes::ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 9,
+            secret: "offline-probe".into(),
+        };
+        let mut probe = ProcessRuntime::new(dir.path());
+        probe.attach_test_controller(endpoint.clone(), catalog, 77);
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let plan =
+            match book.prepare_probe_node_test(profile::NodeTestScope::All, &mut probe, &yaml) {
+                profile::NodeTestPrep::Plan(plan) => plan,
+                profile::NodeTestPrep::Immediate(snapshot) => {
+                    panic!("expected a plan: {:?}", snapshot.nodes_error)
+                }
+            };
+        assert!(plan.ephemeral());
+
+        // Same profile ID and group name, but contents are replaced while the
+        // old HK/JP plan is still in flight (manual save or subscription refresh).
+        let mut save_kernel = ProcessRuntime::new(dir.path());
+        book.save_profile_content(&profile_id, &old_yaml("SG", "US"), &mut save_kernel);
+
+        let mut finish_kernel = ProcessRuntime::new(dir.path());
+        finish_kernel.attach_test_controller(plan.endpoint.clone(), nodes::RuntimeCatalog::default(), 88);
+        let stale = vec![
+            nodes::NodeDelay { name: "HK".into(), delay_ms: Some(31) },
+            nodes::NodeDelay { name: "JP".into(), delay_ms: Some(47) },
+        ];
+        assert!(
+            !book.finish_node_test(&plan, Ok(stale), &mut finish_kernel, None),
+            "a stale plan must not commit delays for replaced contents"
+        );
+        book.retain_offline_probe_catalog(&plan);
+        assert!(!book.has_offline_probe_catalog(), "a stale plan must not reinstate its old catalog");
+        let snapshot = book.snapshot();
+        let group = snapshot.node_catalog.iter().find(|group| group.name == "Airport").unwrap();
+        let names: Vec<&str> = group.nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["SG", "US"]);
+        assert!(group.nodes.iter().all(|node| node.delay_ms.is_none() && !node.failed));
     }
 
     #[test]

@@ -6,9 +6,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -345,16 +343,75 @@ fn clean_timeout_streaks(raw: BTreeMap<String, u8>) -> BTreeMap<String, u8> {
         .collect()
 }
 
-/// Cache only display metadata, not the full YAML tree or subscription credentials.
+/// Pair the rendered groups with their controller catalog, without keeping
+/// the probe YAML, subscription credentials or temporary controller secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NodeMetadata {
+struct NodeTopology {
     groups: Vec<ParsedGroup>,
     global_group: Option<ParsedGroup>,
     types: BTreeMap<String, nodes::ProxyInfo>,
+}
+
+impl NodeTopology {
+    fn from_value(value: &Value) -> Self {
+        let groups = nodes::parse_proxy_groups(value);
+        Self {
+            global_group: nodes::synthesize_global_group(value, &groups),
+            groups,
+            types: nodes::proxy_infos(value),
+        }
+    }
+
+    fn resolved_groups(&self, catalog: &nodes::RuntimeCatalog) -> Vec<ParsedGroup> {
+        nodes::merge_runtime_groups(self.groups.clone(), catalog)
+    }
+
+    fn global_group(
+        &self,
+        catalog: &nodes::RuntimeCatalog,
+        groups: &[ParsedGroup],
+    ) -> Option<ParsedGroup> {
+        if groups.iter().any(|group| group.name == nodes::GLOBAL_GROUP) {
+            return None;
+        }
+        if let Some(members) = catalog
+            .members
+            .get(nodes::GLOBAL_GROUP)
+            .filter(|members| !members.is_empty())
+        {
+            return Some(ParsedGroup {
+                name: nodes::GLOBAL_GROUP.to_string(),
+                manual: true,
+                proxies: members.clone(),
+                group_type: "select".to_string(),
+                icon: None,
+                pinnable: false,
+                hidden: false,
+            });
+        }
+        self.global_group.clone()
+    }
+
+    fn resolved_groups_with_global(&self, catalog: &nodes::RuntimeCatalog) -> Vec<ParsedGroup> {
+        let mut groups = self.resolved_groups(catalog);
+        if let Some(global) = self.global_group(catalog, &groups) {
+            groups.insert(0, global);
+        }
+        groups
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodeMetadata {
+    topology: NodeTopology,
     config: ConfigValues,
     // Count exact key collisions with current global Hosts without retaining
     // subscription host names or exposing individual hashes over IPC.
     host_keys: BTreeSet<[u8; 32]>,
+    // The exact rendered config behind `topology` only when the full launch
+    // pipeline succeeded; offline probes must not reuse display fallbacks.
+    rendered_yaml: Option<String>,
+    render_error: Option<String>,
 }
 
 impl NodeMetadata {
@@ -374,13 +431,15 @@ impl NodeMetadata {
     }
 
     fn from_value(value: &Value) -> Self {
+        Self::from_render(value, None, None)
+    }
+
+    fn from_render(value: &Value, rendered_yaml: Option<String>, render_error: Option<String>) -> Self {
         let flag = |name: &str| mapping_get(value, name).and_then(Value::as_bool);
-        let groups = nodes::parse_proxy_groups(value);
-        let global_group = nodes::synthesize_global_group(value, &groups);
         Self {
-            groups,
-            global_group,
-            types: nodes::proxy_infos(value),
+            topology: NodeTopology::from_value(value),
+            rendered_yaml,
+            render_error,
             host_keys: mapping_get(value, "hosts").and_then(Value::as_mapping)
                 .into_iter().flat_map(|map| map.keys()).filter_map(Value::as_str)
                 .map(Self::host_key).collect(),
@@ -412,15 +471,6 @@ impl NodeMetadata {
                 tun_route_exclude_address: tun_config_prefixes(value, "route-exclude-address"),
             },
         }
-    }
-}
-
-impl Profile {
-    fn node_metadata_with(&self, library: &OverrideLibraryState) -> Option<&NodeMetadata> {
-        self.node_metadata.get_or_init(|| {
-            let value = document_value_with(self, library)?;
-            Some(NodeMetadata::from_value(&value))
-        }).as_ref()
     }
 }
 
@@ -1645,6 +1695,8 @@ pub struct ProfileSnapshot {
     pub connected: bool,
     pub platform: String,
     pub packet_tunnel: bool,
+    /// Backend can start a temporary probe kernel for latency tests while disconnected.
+    pub offline_node_test: bool,
     pub ios_engines: Option<Vec<crate::ios_vpn::IosEngineState>>,
     pub packet_session_state: Option<PacketSessionState>,
     pub packet_controller_ready: Option<bool>,
@@ -1898,6 +1950,10 @@ pub trait KernelLaunch {
         None
     }
 
+    fn applied_node_yaml(&self) -> Option<&str> {
+        None
+    }
+
     /// Which engine the next launch uses. Older fakes keep Mihomo semantics.
     fn engine(&self) -> Engine {
         Engine::Mihomo
@@ -2022,6 +2078,12 @@ pub trait KernelLaunch {
 
     fn node_catalog(&mut self) -> Arc<nodes::RuntimeCatalog> {
         Arc::new(nodes::RuntimeCatalog::with_selection(self.auto_now()))
+    }
+
+    /// Strict read for offline probe planning: an unavailable controller must
+    /// be distinguishable from a successfully read empty directory.
+    fn try_node_catalog(&mut self) -> Result<Arc<nodes::RuntimeCatalog>, String> {
+        Ok(self.node_catalog())
     }
 
     fn connections(&mut self) -> Vec<ConnectionView> {
@@ -2533,13 +2595,94 @@ pub(crate) enum NodeTestScope<'a> {
     Failed(Option<&'a str>),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct NodeProfileInputs {
+    kind: ProfileKind,
+    name: String,
+    content: String,
+    bound_overrides: Vec<(String, String)>,
+    applied_override: String,
+    composite: Option<CompositeConfig>,
+}
+
+fn executable_override(item: &OverrideItem) -> bool {
+    item.enabled && !item.content.trim().is_empty() && !item.needs_script_confirmation()
+}
+
+/// Compare launch inputs, never rendered YAML: JS can use the clock or random
+/// values, and probe ports and credentials belong to a single launch.
+#[derive(Clone, PartialEq, Eq)]
+struct NodeRenderInputs {
+    target: String,
+    profiles: BTreeMap<String, NodeProfileInputs>,
+    global_overrides: Vec<(String, String)>,
+    visual_rules: Vec<VisualRule>,
+    custom_nodes: Option<CustomNodesState>,
+    mode: Option<&'static str>,
+    engine: Engine,
+    platform: ClientPlatform,
+    settings: KernelSettings,
+    probe_slots: usize,
+    test_url: String,
+    test_timeout_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NodeTestInputs {
+    render: NodeRenderInputs,
+    selected: BTreeMap<String, String>,
+}
+
+impl NodeTestInputs {
+    /// Manual node selection affects the next launch, but not the rendered
+    /// provider directory already fetched by an offline probe.
+    fn same_render_inputs(&self, other: &Self) -> bool {
+        self.render == other.render
+    }
+}
+
 pub(crate) struct NodeTestPlan {
     pub(crate) endpoint: ControllerEndpoint,
     pub(crate) catalog: Arc<nodes::RuntimeCatalog>,
+    probe_topology: Option<Arc<NodeTopology>>,
+    probe_rendered_yaml: Option<String>,
     pub(crate) profile_id: String,
+    inputs: NodeTestInputs,
     pub(crate) session: Option<KernelSession>,
     pub(crate) nodes: Vec<String>,
     pub(crate) emit_progress: bool,
+    /// Group membership captured while the probe catalog was current, so an
+    /// offline test can still write its delays after the temporary kernel exits.
+    pub(crate) groups: Vec<(String, Vec<String>)>,
+}
+
+impl NodeTestPlan {
+    pub(crate) fn ephemeral(&self) -> bool {
+        self.probe_topology.is_some()
+    }
+}
+
+struct OfflineProbeCatalog {
+    profile_id: String,
+    inputs: NodeTestInputs,
+    catalog: Arc<nodes::RuntimeCatalog>,
+    topology: Arc<NodeTopology>,
+    /// Raw cached render used to launch the retained probe; keeping it beside
+    /// the topology prevents a later metadata invalidation from rerunning JS
+    /// and renaming the displayed groups before a retest.
+    rendered_yaml: Option<String>,
+}
+
+impl OfflineProbeCatalog {
+    fn new(
+        profile_id: String,
+        inputs: NodeTestInputs,
+        catalog: Arc<nodes::RuntimeCatalog>,
+        topology: Arc<NodeTopology>,
+        rendered_yaml: Option<String>,
+    ) -> Self {
+        Self { profile_id, inputs, catalog, topology, rendered_yaml }
+    }
 }
 
 pub(crate) enum NodeTestPrep {
@@ -2610,6 +2753,9 @@ pub struct ProcessRuntime {
     config_path: Option<PathBuf>,
     last_requested_yaml: Option<String>,
     controller: Option<ControllerEndpoint>,
+    /// Offline latency probes disable every TCP inbound listener; readiness
+    /// must come from the loopback controller instead of connecting to a listener.
+    controller_only: bool,
     // The profile book shares this snapshot across status polls.
     cached_catalog: Arc<nodes::RuntimeCatalog>,
     catalog_updated: Option<Instant>,
@@ -2721,6 +2867,7 @@ impl ProcessRuntime {
             config_path: None,
             last_requested_yaml: None,
             controller: None,
+            controller_only: false,
             cached_catalog: Arc::default(),
             catalog_updated: None,
             provider_catalog: None,
@@ -2870,22 +3017,22 @@ impl ProcessRuntime {
 
     // The home dashboard polls once per second. A full /proxies response serializes
     // every node, group and delay history in the kernel, even when only traffic changed.
-    fn refresh_node_catalog(&mut self, endpoint: &ControllerEndpoint) {
+    fn refresh_node_catalog(&mut self, endpoint: &ControllerEndpoint) -> Result<(), String> {
         if self.catalog_updated.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
-            return;
+            return Ok(());
         }
-        if let Ok(mut catalog) = nodes::fetch_catalog(endpoint) {
-            if self.provider_catalog.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(30)) {
-                if let Ok(providers) = nodes::fetch_provider_catalog(endpoint) {
-                    self.provider_catalog = Some((Instant::now(), providers));
-                }
+        let mut catalog = nodes::fetch_catalog(endpoint)?;
+        if self.provider_catalog.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(30)) {
+            if let Ok(providers) = nodes::fetch_provider_catalog(endpoint) {
+                self.provider_catalog = Some((Instant::now(), providers));
             }
-            if let Some((_, providers)) = &self.provider_catalog {
-                catalog.set_provider_catalog(providers);
-            }
-            self.cached_catalog = Arc::new(catalog);
-            self.catalog_updated = Some(Instant::now());
         }
+        if let Some((_, providers)) = &self.provider_catalog {
+            catalog.set_provider_catalog(providers);
+        }
+        self.cached_catalog = Arc::new(catalog);
+        self.catalog_updated = Some(Instant::now());
+        Ok(())
     }
 
     pub fn set_kernel_path(&mut self, path: Option<PathBuf>) {
@@ -3197,6 +3344,42 @@ fn parse_kernel_identity(message: &str) -> Option<(String, Option<String>, std::
 
 fn listener_accepts(addr: std::net::SocketAddr) -> bool {
     std::net::TcpStream::connect_timeout(&nodes::proxy_probe_addr(addr), Duration::from_millis(150)).is_ok()
+}
+
+impl ProcessRuntime {
+    /// Stop only this probe process. Unlike [`KernelLaunch::stop_kernel`] it
+    /// must not reap stray kernels from the shared work directory: a real
+    /// connection may have started there while the offline test was running.
+    pub(crate) fn stop_probe(&mut self) {
+        self.stop();
+    }
+
+    /// A second, independent runtime for a temporary offline latency probe:
+    /// same binaries and data directory as the live runtime, but its own child,
+    /// controller and work files. Never exposes its state to the profile book.
+    pub(crate) fn probe_runtime(&self) -> Self {
+        let mut probe = ProcessRuntime::new(self.work_dir.clone());
+        probe.home_dir = self.home_dir.clone();
+        probe.bundled_resources = self.bundled_resources.clone();
+        probe.kernel_path = self.kernel_path.clone();
+        probe.rust_path = self.rust_path.clone();
+        probe.engine = self.engine;
+        probe.controller_only = true;
+        probe
+    }
+
+    /// The Rust kernel reports `listen=<addr>` even when every TCP inbound is
+    /// disabled (probe configs report port 0). Normal launches wait for that
+    /// inbound socket; probe launches wait for the loopback controller instead.
+    fn rust_launch_ready(&self, listen: std::net::SocketAddr) -> bool {
+        if self.controller_only {
+            self.controller
+                .as_ref()
+                .is_some_and(|endpoint| nodes::listeners_ready(endpoint, None, false))
+        } else {
+            listener_accepts(listen)
+        }
+    }
 }
 
 impl Drop for ProcessRuntime {
@@ -3613,6 +3796,7 @@ impl ProcessRuntime {
         self.last_requested_yaml = Some(config_yaml.to_string());
         self.controller = controller;
         self.cached_catalog = Arc::default();
+        self.invalidate_node_catalog();
         self.log_buffer = Some(match reused_logs {
             // Same pipe, new kernel: start from an empty log like a fresh spawn would.
             Some(logs) => {
@@ -3642,7 +3826,8 @@ impl ProcessRuntime {
                 if let Some((Some((instance, version, listen)), _)) = &state {
                     self.launched_identity = Some(instance.clone());
                     self.launched_version = version.clone();
-                    if listener_accepts(*listen) {
+                    let ready = self.rust_launch_ready(*listen);
+                    if ready {
                         break;
                     }
                 }
@@ -3703,6 +3888,10 @@ impl KernelLaunch for ProcessRuntime {
 
     fn process_started(&self) -> Option<Instant> {
         self.started
+    }
+
+    fn applied_node_yaml(&self) -> Option<&str> {
+        self.last_requested_yaml.as_deref()
     }
 
     fn engine(&self) -> Engine {
@@ -4018,9 +4207,20 @@ impl KernelLaunch for ProcessRuntime {
             return Arc::default();
         }
         if let Some(endpoint) = self.controller.clone() {
-            self.refresh_node_catalog(&endpoint);
+            let _ = self.refresh_node_catalog(&endpoint);
         }
         self.cached_catalog.clone()
+    }
+
+    fn try_node_catalog(&mut self) -> Result<Arc<nodes::RuntimeCatalog>, String> {
+        if !self.running() {
+            return Err(KERNEL_DOWN.to_string());
+        }
+        let Some(endpoint) = self.controller.clone() else {
+            return Err(KERNEL_DOWN.to_string());
+        };
+        self.refresh_node_catalog(&endpoint)?;
+        Ok(self.cached_catalog.clone())
     }
 
     fn connections(&mut self) -> Vec<ConnectionView> {
@@ -4332,6 +4532,65 @@ pub struct ProfileBackupEntry {
     pub composite: Option<CompositeConfig>,
 }
 
+pub(crate) const PROBE_PROVIDER_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const PROBE_PROVIDERS_TIMEOUT: &str = "订阅节点尚未加载完成，请稍后重试";
+const PROBE_PROVIDER_POLL: Duration = Duration::from_millis(150);
+
+/// Wait, with a strict deadline, until every proxy provider consumed by the
+/// probe YAML has finished loading at least one node. A controller can answer
+/// `/configs` before Mihomo finishes provider initialization; planning the test
+/// too early would miss dynamic members. Providers with a fallback payload
+/// publish those nodes before their remote/file load finishes, so readiness
+/// requires both a non-zero count and a non-zero `updatedAt`. Timeout fails
+/// instead of testing a partial or fallback-only plan.
+pub(crate) fn wait_for_probe_providers(
+    kernel: &mut dyn KernelLaunch,
+    config_yaml: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let providers = nodes::proxy_provider_names(config_yaml);
+    if providers.is_empty() {
+        return Ok(());
+    }
+    let Some(endpoint) = kernel.controller() else {
+        return Err(KERNEL_DOWN.to_string());
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("测速已取消".to_string());
+        }
+        if !kernel.running() {
+            return Err(KERNEL_DOWN.to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PROBE_PROVIDERS_TIMEOUT.to_string());
+        }
+        if let Ok(statuses) = nodes::fetch_provider_status(&endpoint, remaining.min(Duration::from_millis(800))) {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err("测速已取消".to_string());
+            }
+            if Instant::now() >= deadline {
+                return Err(PROBE_PROVIDERS_TIMEOUT.to_string());
+            }
+            if providers.iter().all(|name| statuses.get(name).is_some_and(|status| status.ready())) {
+                return Ok(());
+            }
+        }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err("测速已取消".to_string());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(PROBE_PROVIDERS_TIMEOUT.to_string());
+        }
+        std::thread::sleep(remaining.min(PROBE_PROVIDER_POLL));
+    }
+}
+
 pub struct ProfileBook {
     headless: bool,
     path: PathBuf,
@@ -4373,6 +4632,11 @@ pub struct ProfileBook {
     delays: BTreeMap<String, BTreeMap<String, BTreeMap<String, DelayMark>>>,
     auto_now: BTreeMap<String, String>,
     runtime_catalog: Arc<nodes::RuntimeCatalog>,
+    /// Last committed offline latency-probe catalog, tied to the target it
+    /// came from. Kept only while disconnected so provider-backed groups can
+    /// still list and show tested dynamic members after the throwaway probe
+    /// process has stopped.
+    offline_probe_catalog: Option<OfflineProbeCatalog>,
     nodes_error: Option<String>,
     kernel_running: bool,
     kernel_memory: Option<u64>,
@@ -4389,6 +4653,7 @@ pub struct ProfileBook {
     /// Last unfiltered runtime config, kept so later toggles filter the full rule
     /// list (stable occurrence keys) while preserving TUN fd and settings.
     runtime_base: Option<String>,
+    runtime_topology: OnceLock<NodeTopology>,
     chosen_mode: Option<String>,
     upload: Option<u64>,
     download: Option<u64>,
@@ -4527,6 +4792,7 @@ impl ProfileBook {
             delays: BTreeMap::new(),
             auto_now: BTreeMap::new(),
             runtime_catalog: Arc::default(),
+            offline_probe_catalog: None,
             nodes_error: None,
             kernel_running: false,
             kernel_memory: None,
@@ -4540,6 +4806,7 @@ impl ProfileBook {
             log_filter: "all".to_string(),
             disabled_rules: BTreeSet::new(),
             runtime_base: None,
+            runtime_topology: OnceLock::new(),
             chosen_mode: None,
             upload: None,
             download: None,
@@ -4664,6 +4931,7 @@ impl ProfileBook {
             connected: self.connected,
             platform: self.platform.as_str().to_string(),
             packet_tunnel: self.platform == ClientPlatform::MacPacketTunnel,
+            offline_node_test: self.supports_offline_node_test(),
             ios_engines: None,
             packet_session_state: matches!(self.platform, ClientPlatform::Ios | ClientPlatform::MacPacketTunnel)
                 .then_some(self.packet_session_state),
@@ -5247,6 +5515,14 @@ impl ProfileBook {
         catalog.now.hash(&mut hasher);
         catalog.fixed.hash(&mut hasher);
         catalog.hidden.hash(&mut hasher);
+        if let Some(probe) = &self.offline_probe_catalog {
+            probe.profile_id.hash(&mut hasher);
+            let offline = &probe.catalog;
+            offline.members.hash(&mut hasher);
+            offline.now.hash(&mut hasher);
+            offline.fixed.hash(&mut hasher);
+            offline.hidden.hash(&mut hasher);
+        }
         hasher.finish()
     }
 
@@ -5920,6 +6196,7 @@ impl ProfileBook {
                 kernel.stop_kernel();
             }
             self.engine = target;
+            self.clear_offline_probe_catalog();
             kernel.set_engine(target);
             self.home_failure = None;
             self.persist();
@@ -6541,7 +6818,7 @@ impl ProfileBook {
             }
             return self.publish(kernel);
         }
-        self.runtime_base = Some(yaml);
+        self.set_runtime_base(yaml);
         self.disabled_rules.clear();
         let now = now_ms();
         if let Some(fetched_item) = fetched.as_ref() {
@@ -6664,7 +6941,7 @@ impl ProfileBook {
             }
             return self.publish(kernel);
         }
-        self.runtime_base = Some(yaml);
+        self.set_runtime_base(yaml);
         self.disabled_rules.clear();
         self.active_id = Some(CUSTOM_PROFILE_ID.to_string());
         self.mixed_port = settled_port.or(Some(7890));
@@ -6799,6 +7076,12 @@ impl ProfileBook {
         }
     }
 
+    fn set_runtime_base(&mut self, yaml: String) {
+        self.runtime_base = Some(yaml);
+        self.runtime_topology.take();
+        self.clear_offline_probe_catalog();
+    }
+
     fn reload(
         &mut self,
         kernel: &mut dyn KernelLaunch,
@@ -6864,7 +7147,7 @@ impl ProfileBook {
             self.home_failure = None;
             self.home_failure_hint = None;
         }
-        self.runtime_base = Some(base);
+        self.set_runtime_base(base);
         self.mixed_port = Some(i64::from(port));
         // A respawned TUN kernel can recreate its adapter under a new LUID;
         // the Windows Kill Switch permit must follow it (R5).
@@ -6960,6 +7243,13 @@ impl ProfileBook {
         let Some(active) = self.active_id.clone() else {
             return Err(StartError::Idle(crate::i18n::tr(crate::i18n::Key::NoProfile).to_string()));
         };
+        self.kernel_yaml_for_id(engine, tun_enable, fd, &active, false)
+    }
+
+    /// Builds launch YAML for an explicit profile target. The nodes page can
+    /// preview the last non-empty profile before anything is activated, so the
+    /// offline probe must render the same target instead of requiring active_id.
+    fn kernel_yaml_for_id(&self, engine: Engine, tun_enable: bool, fd: Option<i32>, active: &str, prefer_metadata: bool) -> Result<(String, u16), StartError> {
         if active == CUSTOM_PROFILE_ID {
             let (standalone_yaml, _) = self
                 .prepare_standalone_with_visual_rules()
@@ -6977,7 +7267,7 @@ impl ProfileBook {
             else {
                 return Err(StartError::Failed("没有本地端口".to_string()));
             };
-            let yaml = self.stage_tun(engine, &settled, tun_enable, fd, &active).map_err(StartError::Failed)?;
+            let yaml = self.stage_tun(engine, &settled, tun_enable, fd, active).map_err(StartError::Failed)?;
             let yaml = ensure_tun_dns(&yaml, &self.settings).map_err(StartError::Failed)?;
             let yaml = match self.mode.as_deref().and_then(normalize_outbound) {
                 Some(mode) => force_mode(&yaml, mode).map_err(StartError::Failed)?,
@@ -6986,20 +7276,54 @@ impl ProfileBook {
             let yaml = self.finish_yaml(&yaml, &self.custom_selected);
             return Ok((yaml, port));
         }
-        let Some(profile) = self.profiles.iter().find(|profile| profile.id == active) else {
+        let Some(profile_index) = self.profiles.iter().position(|profile| profile.id.as_str() == active) else {
             return Err(StartError::Idle(crate::i18n::tr(crate::i18n::Key::NoProfile).to_string()));
         };
-        let prepared = match self.prepare_profile_pipeline(
-            &profile.content,
-            &profile.id,
-            &profile.name,
-            &profile.override_ids,
-            &profile.applied_override,
-            ChainApplyOptions::default(),
-        ) {
-            Ok(prepared) => prepared,
-            Err(PrepareError::Override(reason)) => return Err(StartError::Failed(format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError)))),
-            Err(PrepareError::Content) => return Err(StartError::Failed(content_error())),
+        let profile = &self.profiles[profile_index];
+        let prepared = if prefer_metadata {
+            let retained_yaml = self
+                .active_offline_probe()
+                .filter(|probe| probe.profile_id == active)
+                .and_then(|probe| probe.rendered_yaml.clone());
+            let rendered_yaml = match retained_yaml {
+                Some(yaml) => yaml,
+                None => {
+                    let Some(meta) = self.node_metadata_for_index(profile_index) else {
+                        return Err(StartError::Failed(content_error()));
+                    };
+                    let Some(yaml) = meta.rendered_yaml.clone() else {
+                        return Err(StartError::Failed(
+                            meta.render_error.clone().unwrap_or_else(content_error),
+                        ));
+                    };
+                    yaml
+                }
+            };
+            let Ok(value) = serde_yaml::from_str::<Value>(&rendered_yaml) else {
+                return Err(StartError::Failed(content_error()));
+            };
+            PipelinePrepared {
+                mixed_port: read_i64(&value, "mixed-port"),
+                mode: read_string(&value, "mode"),
+                yaml: rendered_yaml,
+                value,
+                logs: Vec::new(),
+                steps: Vec::new(),
+                visual_rule_warnings: Vec::new(),
+            }
+        } else {
+            match self.prepare_profile_pipeline(
+                &profile.content,
+                &profile.id,
+                &profile.name,
+                &profile.override_ids,
+                &profile.applied_override,
+                ChainApplyOptions::default(),
+            ) {
+                Ok(prepared) => prepared,
+                Err(PrepareError::Override(reason)) => return Err(StartError::Failed(format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError)))),
+                Err(PrepareError::Content) => return Err(StartError::Failed(content_error())),
+            }
         };
         let overlaid = custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes)
             .map_err(StartError::Failed)?;
@@ -7024,7 +7348,7 @@ impl ProfileBook {
         // host only flips `tun.enable`/adds `--tun`; Android keeps handing its
         // VpnService fd as `--tun-fd` and has the block stripped. iOS uses the
         // Packet Tunnel and its own staging.
-        let yaml = self.stage_tun(engine, &prepared.yaml, tun_enable, fd, &active).map_err(StartError::Failed)?;
+        let yaml = self.stage_tun(engine, &prepared.yaml, tun_enable, fd, active).map_err(StartError::Failed)?;
         let yaml = ensure_tun_dns(&yaml, &self.settings).map_err(StartError::Failed)?;
         let yaml = match self.mode.as_deref().and_then(normalize_outbound) {
             Some(mode) => force_mode(&yaml, mode).map_err(StartError::Failed)?,
@@ -7609,6 +7933,7 @@ impl ProfileBook {
     /// (takeover flags, the live endpoint, logs) describe the running kernel and
     /// stay untouched.
     fn apply_backup_state(&mut self, state: ProfileBackup) {
+        self.clear_offline_probe_catalog();
         self.profiles = state
             .profiles
             .into_iter()
@@ -7719,6 +8044,7 @@ impl ProfileBook {
         self.collect_kernel_logs(kernel);
         self.engine_runtime = if running { kernel.identity() } else { None };
         if running {
+            self.clear_offline_probe_catalog();
             self.runtime_catalog = kernel.node_catalog();
             self.auto_now = self.runtime_catalog.now.clone();
             self.kernel_memory = kernel.kernel_memory();
@@ -7761,6 +8087,7 @@ impl ProfileBook {
             self.connection_total = 0;
             self.connections_error = None;
             self.runtime_base = None;
+            self.runtime_topology.take();
             // A stopped kernel is not connected. The system-proxy switch may stay on.
             self.connected = false;
         }
@@ -7850,7 +8177,11 @@ impl ProfileBook {
         &mut self, runtime: &mut ProcessRuntime, live: Option<&crate::ios_vpn::IosEngineState>, connection_details: bool,
     ) {
         self.packet_status_error = None;
+        let previous = runtime.kernel_session();
         runtime.attach_packet_tunnel(live);
+        if previous != runtime.kernel_session() {
+            self.runtime_topology.take();
+        }
         runtime.set_log_subscription(self.kernel_log_level());
         self.connected = runtime.packet_tunnel_attached;
         self.packet_session_state = if self.connected { PacketSessionState::Connected } else { PacketSessionState::Disconnected };
@@ -7935,7 +8266,6 @@ impl ProfileBook {
     }
 
     pub fn set_node_sort(&mut self, group: &str, sort: &str) -> ProfileSnapshot {
-        let group = group.trim();
         if !group.is_empty() {
             self.node_sort
                 .insert(group.to_string(), nodes::normalize_sort(sort).to_string());
@@ -7964,8 +8294,8 @@ impl ProfileBook {
         kernel: &mut dyn KernelLaunch,
     ) -> ProfileSnapshot {
         self.sync_nodes(kernel);
-        let group_name = group.trim();
-        let node_name = node.trim();
+        let group_name = group;
+        let node_name = node;
         let Some(target) = self.nodes_target() else {
             self.nodes_error = Some(NEED_PROFILE.to_string());
             return self.snapshot();
@@ -7980,7 +8310,7 @@ impl ProfileBook {
             self.nodes_error = Some(NO_NODES.to_string());
             return self.snapshot();
         };
-        let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
+        let parsed = nodes::resolved_groups_with_global(&document, self.active_node_catalog());
         let Some(found) = parsed.iter().find(|item| item.name == group_name) else {
             self.nodes_error = Some("没有这个代理组".to_string());
             return self.snapshot();
@@ -8091,7 +8421,7 @@ impl ProfileBook {
     /// Releases a fixed `url-test` / `fallback` group back to its own strategy.
     pub fn unfix_group(&mut self, group: &str, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
         self.sync_nodes(kernel);
-        let group_name = group.trim();
+        let group_name = group;
         let Some(target) = self.nodes_target() else {
             self.nodes_error = Some(NEED_PROFILE.to_string());
             return self.snapshot();
@@ -8100,7 +8430,7 @@ impl ProfileBook {
             self.nodes_error = Some(NO_NODES.to_string());
             return self.snapshot();
         };
-        let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
+        let parsed = nodes::resolved_groups_with_global(&document, self.active_node_catalog());
         let Some(found) = parsed.iter().find(|item| item.name == group_name) else {
             self.nodes_error = Some("没有这个代理组".to_string());
             return self.snapshot();
@@ -8155,7 +8485,7 @@ impl ProfileBook {
             return self.snapshot();
         };
         let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
-        let Some(found) = parsed.iter().find(|item| item.name == group.trim()) else {
+        let Some(found) = parsed.iter().find(|item| item.name == group) else {
             self.nodes_error = Some("没有这个代理组".to_string());
             return self.snapshot();
         };
@@ -8288,6 +8618,299 @@ impl ProfileBook {
             .rposition(|profile| !profile.content.trim().is_empty())
     }
 
+    fn active_offline_probe(&self) -> Option<&OfflineProbeCatalog> {
+        if !self.kernel_running && !self.connected {
+            return self.offline_probe_catalog.as_ref().filter(|probe| {
+                self.nodes_target()
+                    .is_some_and(|target| self.target_id(target) == probe.profile_id)
+                    && self
+                        .node_test_inputs(&probe.profile_id)
+                        .same_render_inputs(&probe.inputs)
+            });
+        }
+        None
+    }
+
+    fn active_node_catalog(&self) -> &nodes::RuntimeCatalog {
+        self.active_offline_probe()
+            .map_or(&self.runtime_catalog, |probe| &probe.catalog)
+    }
+
+    fn clear_offline_probe_catalog(&mut self) {
+        self.offline_probe_catalog = None;
+    }
+
+    /// Include missing members too: deleting one leaves its ID in the composite.
+    fn profile_dependencies<'a>(&'a self, profile_id: &'a str) -> BTreeSet<&'a str> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![profile_id];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            if let Some(profile) = self.profiles.iter().find(|profile| profile.id == current)
+                && let Some(config) = &profile.composite
+            {
+                stack.extend(config.member_ids.iter().map(String::as_str));
+            }
+        }
+        seen
+    }
+
+    /// Invalidate the retained offline probe catalog only when its collected
+    /// target is the changed profile or a composite depending on it.
+    fn invalidate_offline_probe_catalog_for(&mut self, profile_id: &str) {
+        let Some(cached) = &self.offline_probe_catalog else {
+            return;
+        };
+        if self
+            .profile_dependencies(&cached.profile_id)
+            .contains(profile_id)
+        {
+            self.clear_offline_probe_catalog();
+        }
+    }
+
+    fn node_test_inputs(&self, id: &str) -> NodeTestInputs {
+        let custom = id == CUSTOM_PROFILE_ID;
+        let dependencies = self.profile_dependencies(id);
+        let mut profiles = BTreeMap::new();
+        let mut include_custom = custom || self.custom_nodes.overlay_enabled;
+        for p in self
+            .profiles
+            .iter()
+            .filter(|p| dependencies.contains(p.id.as_str()))
+        {
+            // apply_override_chain runs globals first, then each distinct
+            // executable binding in profile order.
+            let mut seen = BTreeSet::new();
+            let mut bound_overrides = Vec::new();
+            for oid in &p.override_ids {
+                if seen.insert(oid)
+                    && let Some(item) = self.override_library.find(oid)
+                    && !item.global
+                    && executable_override(item)
+                {
+                    bound_overrides.push((oid.clone(), item.content.clone()));
+                }
+            }
+            include_custom |= p.composite.as_ref().is_some_and(|c| c.include_custom_nodes);
+            profiles.insert(
+                p.id.clone(),
+                NodeProfileInputs {
+                    kind: p.kind,
+                    name: p.name.clone(),
+                    content: p.content.clone(),
+                    bound_overrides,
+                    applied_override: p.applied_override.clone(),
+                    composite: p.composite.clone(),
+                },
+            );
+        }
+        // Globals run in library order; bound items run in each profile's
+        // override_ids order. Standalone custom nodes skip the library entirely.
+        let mut global_overrides = Vec::new();
+        if !custom {
+            for item in &self.override_library.items {
+                if item.global && executable_override(item) {
+                    global_overrides.push((item.id.clone(), item.content.clone()));
+                }
+            }
+        }
+        let state = &self.custom_nodes;
+        let custom_nodes = (include_custom && state.has_enabled_nodes()).then(|| {
+            let nodes: Vec<_> = state
+                .nodes
+                .iter()
+                .filter(|n| n.enabled)
+                .map(|n| CustomNode {
+                    id: n.id.clone(),
+                    name: n.name.clone(),
+                    raw_yaml: n.raw_yaml.clone(),
+                    dialer: n.dialer.clone(),
+                    ..Default::default()
+                })
+                .collect();
+            // Composite synthesis consumes proxies only. Allocation counters,
+            // notes and skipped landing rules never reach the kernel.
+            let rules = state
+                .rules
+                .iter()
+                .filter(|r| {
+                    (custom || state.overlay_enabled)
+                        && state.rules_enabled
+                        && r.enabled
+                        && match &r.target {
+                            custom_nodes::LandingRuleTarget::CustomGroup => true,
+                            custom_nodes::LandingRuleTarget::CustomNode { id } => {
+                                nodes.iter().any(|n| &n.id == id)
+                            }
+                        }
+                })
+                .cloned()
+                .collect();
+            CustomNodesState {
+                overlay_enabled: !custom && state.overlay_enabled,
+                nodes,
+                rules,
+                ..Default::default()
+            }
+        });
+        let visual_rules = self
+            .visual_rules
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.enabled
+                    && match &rule.scope {
+                        visual_rules::VisualRuleScope::Global => true,
+                        visual_rules::VisualRuleScope::Profile { profile_id } => {
+                            !custom && dependencies.contains(profile_id.as_str())
+                        }
+                    }
+            })
+            .cloned()
+            .collect();
+        let selected = if custom {
+            self.custom_selected.clone()
+        } else {
+            self.profiles[self.index_of(id).unwrap()].selected.clone()
+        };
+        NodeTestInputs {
+            render: NodeRenderInputs {
+                target: id.to_owned(),
+                profiles,
+                global_overrides,
+                visual_rules,
+                custom_nodes,
+                mode: self.mode.as_deref().and_then(normalize_outbound),
+                engine: self.engine,
+                platform: self.platform,
+                settings: self.launch_settings().kernel_part(),
+                probe_slots: self.active_probe_slot_count(),
+                test_url: self.settings.test_url.clone(),
+                test_timeout_ms: self.settings.test_timeout_ms_or_default(),
+            },
+            selected,
+        }
+    }
+
+    pub(crate) fn current_node_test_inputs(&self) -> Option<NodeTestInputs> {
+        self.nodes_target()
+            .map(|target| self.node_test_inputs(&self.target_id(target)))
+    }
+
+    fn active_node_test_inputs(&self) -> Option<NodeTestInputs> {
+        self.active_id
+            .as_deref()
+            .map(|id| self.node_test_inputs(id))
+    }
+
+    fn offline_probe_inputs(&self) -> Option<NodeTestInputs> {
+        self.offline_probe_catalog
+            .as_ref()
+            .map(|probe| self.node_test_inputs(&probe.profile_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_offline_probe_catalog(&self) -> bool {
+        self.offline_probe_catalog.is_some()
+    }
+
+    pub(crate) fn retain_offline_probe_catalog(&mut self, plan: &NodeTestPlan) {
+        let Some(topology) = &plan.probe_topology else {
+            return;
+        };
+        if !self.kernel_running
+            && !self.connected
+            && self.current_node_test_inputs().as_ref() == Some(&plan.inputs)
+        {
+            self.offline_probe_catalog = Some(OfflineProbeCatalog::new(
+                plan.profile_id.clone(),
+                plan.inputs.clone(),
+                Arc::clone(&plan.catalog),
+                Arc::clone(topology),
+                plan.probe_rendered_yaml.clone(),
+            ));
+        }
+    }
+
+    fn node_test_cancelled(cancel: Option<&AtomicBool>) -> bool {
+        cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn adopt_offline_probe_snapshot(
+        &mut self,
+        profile_id: &str,
+        inputs: &NodeTestInputs,
+        topology: &Arc<NodeTopology>,
+        catalog: &Arc<nodes::RuntimeCatalog>,
+        rendered_yaml: Option<&String>,
+        cancel: Option<&AtomicBool>,
+    ) -> bool {
+        if Self::node_test_cancelled(cancel) {
+            return false;
+        }
+        if !self.kernel_running
+            && !self.connected
+            && self.current_node_test_inputs().as_ref() == Some(inputs)
+        {
+            self.offline_probe_catalog = Some(OfflineProbeCatalog::new(
+                profile_id.to_string(),
+                inputs.clone(),
+                Arc::clone(catalog),
+                Arc::clone(topology),
+                rendered_yaml.cloned(),
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediate phase-1 outcome of an offline probe: commit the fresh
+    /// directory only if this run is still current and was not cancelled while
+    /// the controller directory was being read.
+    fn immediate_probe_snapshot(
+        &mut self,
+        nodes_error: Option<String>,
+        profile_id: &str,
+        inputs: &NodeTestInputs,
+        topology: &Arc<NodeTopology>,
+        catalog: &Arc<nodes::RuntimeCatalog>,
+        rendered_yaml: Option<&String>,
+        cancel: Option<&AtomicBool>,
+    ) -> NodeTestPrep {
+        if Self::node_test_cancelled(cancel) {
+            self.nodes_error = None;
+        } else {
+            self.nodes_error = nodes_error;
+            self.adopt_offline_probe_snapshot(
+                profile_id,
+                inputs,
+                topology,
+                catalog,
+                rendered_yaml,
+                cancel,
+            );
+        }
+        NodeTestPrep::Immediate(self.snapshot())
+    }
+
+    fn topology_contains_node(topology: &NodeTopology, catalog: &nodes::RuntimeCatalog, node: &str) -> bool {
+        topology.types.contains_key(node)
+            || catalog.proxy(node).kind.is_some()
+            || topology
+                .resolved_groups_with_global(catalog)
+                .iter()
+                .any(|group| group.proxies.iter().any(|member| member == node))
+            || catalog
+                .members
+                .values()
+                .any(|members| members.iter().any(|member| member == node))
+            || catalog.now.values().any(|selected| selected == node)
+    }
+
     fn node_views(&self) -> (Vec<NodeGroupView>, Option<String>, Option<String>) {
         let Some(target) = self.nodes_target() else {
             return (Vec::new(), Some(NEED_PROFILE.to_string()), None);
@@ -8299,27 +8922,50 @@ impl ProfileBook {
             }
         }
         let owned_meta;
-        let metadata: &NodeMetadata = match target {
-            NodesTarget::Profile(index)
-                if !(self.custom_nodes.overlay_enabled && self.custom_nodes.has_enabled_nodes()) =>
-            {
-                let Some(meta) = self.profiles[index].node_metadata_with(&self.override_library) else {
+        let metadata: &NodeTopology = if let Some(probe) = self.active_offline_probe() {
+            &probe.topology
+        } else if self.kernel_running
+            && let Some(topology) = self.runtime_topology.get()
+        {
+            topology
+        } else if self.kernel_running
+            && let Some(base) = &self.runtime_base
+        {
+            self.runtime_topology.get_or_init(|| {
+                let document = serde_yaml::from_str(base).expect("validated runtime YAML");
+                NodeTopology::from_value(&document)
+            })
+        } else if let NodesTarget::Profile(index) = target {
+            let Some(meta) = self.node_metadata_for_index(index) else {
+                return (Vec::new(), Some(NO_NODES.to_string()), Some(profile_id));
+            };
+            if self.custom_nodes.overlay_enabled && self.custom_nodes.has_enabled_nodes() {
+                let Some(rendered) = meta.rendered_yaml.as_deref() else {
                     return (Vec::new(), Some(NO_NODES.to_string()), Some(profile_id));
                 };
-                meta
-            }
-            _ => {
-                let Some(value) = self.nodes_document(target) else {
+                let Some(value) = custom_nodes::inject_overlay(rendered, &self.custom_nodes)
+                    .ok()
+                    .and_then(|overlaid| serde_yaml::from_str::<Value>(&overlaid.yaml).ok())
+                else {
                     return (Vec::new(), Some(NO_NODES.to_string()), Some(profile_id));
                 };
-                owned_meta = NodeMetadata::from_value(&value);
+                owned_meta = NodeTopology::from_value(&value);
                 &owned_meta
+            } else {
+                &meta.topology
             }
+        } else {
+            let Some(value) = self.nodes_document(target) else {
+                return (Vec::new(), Some(NO_NODES.to_string()), Some(profile_id));
+            };
+            owned_meta = NodeTopology::from_value(&value);
+            &owned_meta
         };
         let is_global = self.mode.as_deref() == Some("global");
+        let runtime_catalog = self.active_node_catalog();
         let has_config_global = metadata.groups.iter().any(|group| group.name == nodes::GLOBAL_GROUP);
         let synthetic_global = if is_global && !has_config_global {
-            if let Some(members) = self.runtime_catalog.members.get(nodes::GLOBAL_GROUP).filter(|list| !list.is_empty()) {
+            if let Some(members) = runtime_catalog.members.get(nodes::GLOBAL_GROUP).filter(|list| !list.is_empty()) {
                 Some((
                     ParsedGroup {
                         name: nodes::GLOBAL_GROUP.to_string(),
@@ -8346,12 +8992,12 @@ impl ProfileBook {
         }
         let mut catalog: Vec<NodeGroupView> = Vec::with_capacity(metadata.groups.len() + usize::from(synthetic_global.is_some()));
         if let Some((global_group, members)) = synthetic_global {
-            catalog.push(self.present_group(target, &global_group, members, &metadata.types));
+            catalog.push(self.present_group(target, &global_group, members, &metadata.types, runtime_catalog));
         }
         for group in &metadata.groups {
-            let members = self.runtime_catalog.members.get(&group.name)
+            let members = runtime_catalog.members.get(&group.name)
                 .map(Vec::as_slice).unwrap_or(&group.proxies);
-            let view = self.present_group(target, group, members, &metadata.types);
+            let view = self.present_group(target, group, members, &metadata.types, runtime_catalog);
             if is_global && view.name == nodes::GLOBAL_GROUP {
                 catalog.insert(0, view);
             } else {
@@ -8374,31 +9020,50 @@ impl ProfileBook {
         group: &ParsedGroup,
         members: &[String],
         types: &BTreeMap<String, nodes::ProxyInfo>,
+        runtime_catalog: &nodes::RuntimeCatalog,
     ) -> NodeGroupView {
         let sort = self.sort_of(&group.name);
-        let hidden = self.runtime_catalog.hidden.get(&group.name).copied().unwrap_or(group.hidden);
+        let hidden = runtime_catalog.hidden.get(&group.name).copied().unwrap_or(group.hidden);
         let profile_id = match target {
             NodesTarget::Profile(index) => self.profiles[index].id.as_str(),
             NodesTarget::Custom => CUSTOM_PROFILE_ID,
         };
         let delays = self.delays.get(profile_id).and_then(|groups| groups.get(&group.name));
         let present_node = |name: &String, selected| {
-            self.node_item(name, selected, types, delays.and_then(|marks| marks.get(name)))
+            self.node_item(name, selected, types, delays.and_then(|marks| marks.get(name)), runtime_catalog)
         };
         if !group.manual {
+            // A retained offline probe directory is authoritative for group
+            // membership. Keep a saved pin in persistence, but only expose it
+            // while the pinned node still belongs to the group.
+            let retained_probe = self.active_offline_probe().is_some();
             // A running controller reports the live pin (it can drop a dead node by
             // itself); a stopped kernel shows the pin Billow will replay on start.
-            let fixed = if !group.pinnable {
+            let raw_fixed = if !group.pinnable {
                 None
             } else if self.kernel_running {
-                self.runtime_catalog.fixed.get(&group.name).cloned()
+                runtime_catalog.fixed.get(&group.name).cloned()
             } else {
                 self.target_fixed(target).get(&group.name).cloned()
             };
+            let fixed = if retained_probe
+                && raw_fixed.as_ref().is_some_and(|name| !members.contains(name))
+            {
+                None
+            } else {
+                raw_fixed
+            };
             let now = self.auto_now.get(&group.name).cloned()
                 .or_else(|| fixed.clone())
+                .or_else(|| {
+                    retained_probe
+                        .then(|| runtime_catalog.now.get(&group.name))
+                        .flatten()
+                        .filter(|name| members.contains(*name))
+                        .cloned()
+                })
                 .unwrap_or_default();
-            let extra = (!now.is_empty() && !members.contains(&now)).then_some(&now);
+            let extra = (!retained_probe && !now.is_empty() && !members.contains(&now)).then_some(&now);
             let nodes = members
                 .iter().chain(extra)
                 .map(|name| present_node(name, !now.is_empty() && *name == now))
@@ -8453,9 +9118,10 @@ impl ProfileBook {
         selected: bool,
         types: &BTreeMap<String, nodes::ProxyInfo>,
         mark: Option<&DelayMark>,
+        runtime_catalog: &nodes::RuntimeCatalog,
     ) -> nodes::NodeItemView {
         let configured = types.get(name);
-        let runtime = self.runtime_catalog.proxy(name);
+        let runtime = runtime_catalog.proxy(name);
         let mut tags = configured.map(|info| info.tags.clone()).unwrap_or_default();
         for &tag in runtime.tags {
             if !tags.iter().any(|existing| existing == tag) {
@@ -9968,7 +10634,8 @@ impl ProfileBook {
         DnsImpact::valid_rust_sections(document)
     }
 
-    fn check_profile_dns(&self, profile: &Profile, content: &str, kernel: &mut dyn KernelLaunch) -> Result<(), String> {
+    fn check_profile_dns(&self, index: usize, content: &str, kernel: &mut dyn KernelLaunch) -> Result<(), String> {
+        let profile = &self.profiles[index];
         let candidate = self.prepare_profile_pipeline(
             content, &profile.id, &profile.name, &profile.override_ids, &profile.applied_override,
             ChainApplyOptions::default(),
@@ -9976,7 +10643,7 @@ impl ProfileBook {
             PrepareError::Content => content_error(),
             PrepareError::Override(_) => override_error(),
         })?;
-        if content != profile.content && let Some(previous) = profile.node_metadata_with(&self.override_library) {
+        if content != profile.content && let Some(previous) = self.node_metadata_for_index(index) {
             let impact = DnsImpact::from_document(&candidate.value);
             if !impact.invalid && previous.config.dns_impact.fingerprint == impact.fingerprint {
                 return Ok(());
@@ -9995,11 +10662,10 @@ impl ProfileBook {
                 .map(|value| NodeMetadata::from_value(&value).config_with_hosts(&self.settings.dns))
                 .unwrap_or_default();
         }
-        let Some(profile) = self.profiles.iter().find(|profile| profile.id == active) else {
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == active) else {
             return ConfigValues::default();
         };
-        profile
-            .node_metadata_with(&self.override_library)
+        self.node_metadata_for_index(index)
             .map(|metadata| metadata.config_with_hosts(&self.settings.dns))
             .unwrap_or_else(|| ConfigValues {
                 dns_impact: DnsImpact { invalid: true, ..Default::default() },
@@ -10028,6 +10694,7 @@ impl ProfileBook {
             return self.snapshot();
         }
         let removed_name = self.profiles[index].name.clone();
+        self.invalidate_offline_probe_catalog_for(id);
         self.profiles.remove(index);
         self.delays.remove(id);
         self.visual_rules.remove_profile_rules(id);
@@ -10152,7 +10819,7 @@ impl ProfileBook {
         provider_home: Option<&std::path::Path>,
     ) -> Result<nodes::NodeDetailView, String> {
         let effective = self.effective_config().ok();
-        let runtime = self.runtime_catalog.as_ref();
+        let runtime = self.active_node_catalog();
         nodes::resolve_node_detail(name, effective.as_deref(), provider_home, Some(runtime))
     }
 
@@ -10230,6 +10897,12 @@ impl ProfileBook {
                     self.capture_profile_snapshot(index, SnapshotTrigger::YamlEdit);
                 }
                 let profile_id = self.profiles[index].id.clone();
+                let changed = self.profiles[index].name != name
+                    || self.profiles[index].content != synthesized.yaml
+                    || self.profiles[index].composite.as_ref() != Some(&config);
+                if changed {
+                    self.invalidate_offline_probe_catalog_for(&profile_id);
+                }
                 let profile = &mut self.profiles[index];
                 profile.name = name;
                 profile.content = synthesized.yaml;
@@ -10243,7 +10916,7 @@ impl ProfileBook {
                 profile.composite = Some(config.clone());
                 self.input_error = None;
                 self.persist_checked()?;
-                if self.active_id.as_deref() == Some(profile_id.as_str()) {
+                if changed && self.active_id.as_deref() == Some(profile_id.as_str()) {
                     self.reload_active_composite_profile(kernel);
                 }
             }
@@ -10312,10 +10985,12 @@ impl ProfileBook {
         match self.synthesize_composite_yaml(&config) {
             Ok(synthesized) => {
                 config.missing_members = synthesized.missing_members.clone();
-                if !self.profiles[index].content.trim().is_empty()
-                    && self.profiles[index].content != synthesized.yaml
-                {
-                    self.capture_profile_snapshot(index, SnapshotTrigger::SubscriptionUpdate);
+                let changed = self.profiles[index].content != synthesized.yaml;
+                if changed {
+                    self.invalidate_offline_probe_catalog_for(id);
+                    if !self.profiles[index].content.trim().is_empty() {
+                        self.capture_profile_snapshot(index, SnapshotTrigger::SubscriptionUpdate);
+                    }
                 }
                 let now = now_ms();
                 let profile = &mut self.profiles[index];
@@ -10330,8 +11005,7 @@ impl ProfileBook {
                 profile.composite = Some(config.clone());
                 self.persist_checked()?;
 
-                let active = self.active_id.as_deref() == Some(id);
-                if active {
+                if changed && self.active_id.as_deref() == Some(id) {
                     self.reload_active_composite_profile(kernel);
                 }
                 if !config.missing_members.is_empty() {
@@ -10727,8 +11401,14 @@ impl ProfileBook {
             return self.snapshot();
         };
         let name = clean_name(name, &self.profiles[index].name.clone());
+        let changed = name != self.profiles[index].name;
         self.profiles[index].name = name;
         self.profiles[index].node_metadata.take();
+        if changed {
+            // Profile names are passed to JS overrides, so a rename can change
+            // effective group members even when the profile ID and YAML stay put.
+            self.invalidate_offline_probe_catalog_for(id);
+        }
         self.persist();
         self.snapshot()
     }
@@ -10853,7 +11533,7 @@ impl ProfileBook {
             return self.snapshot();
         };
         if self.settings.dns_override
-            && let Err(message) = self.check_profile_dns(&self.profiles[index], content, kernel)
+            && let Err(message) = self.check_profile_dns(index, content, kernel)
         {
             self.profiles[index].failure = Some(message.clone());
             self.input_error = Some(message);
@@ -10862,6 +11542,9 @@ impl ProfileBook {
         if !self.profiles[index].content.trim().is_empty() && self.profiles[index].content != content
         {
             self.capture_profile_snapshot(index, SnapshotTrigger::YamlEdit);
+        }
+        if self.profiles[index].content != content {
+            self.invalidate_offline_probe_catalog_for(id);
         }
         let profile = &mut self.profiles[index];
         profile.node_metadata.take();
@@ -10939,7 +11622,7 @@ impl ProfileBook {
             }
         };
         if self.settings.dns_override && self.profiles[index].content != fetched.content
-            && let Err(message) = self.check_profile_dns(&self.profiles[index], &fetched.content, kernel)
+            && let Err(message) = self.check_profile_dns(index, &fetched.content, kernel)
         {
             self.profiles[index].failure = Some(message.clone());
             self.profiles[index].refresh_failure = Some(message);
@@ -10951,8 +11634,12 @@ impl ProfileBook {
         {
             self.capture_profile_snapshot(index, SnapshotTrigger::SubscriptionUpdate);
         }
+        let content_changed = self.profiles[index].content != fetched.content;
+        if content_changed {
+            self.invalidate_offline_probe_catalog_for(&request.id);
+        }
         let profile = &mut self.profiles[index];
-        let previous_content = if profile.content == fetched.content {
+        let previous_content = if !content_changed {
             None
         } else {
             profile.node_metadata.take();
@@ -11015,9 +11702,9 @@ impl ProfileBook {
             return;
         }
         let mut known: BTreeSet<String> = BTreeSet::new();
-        if let Some(meta) = self.profiles[index].node_metadata_with(&self.override_library) {
-            known.extend(meta.types.keys().cloned());
-            for group in &meta.groups {
+        if let Some(meta) = self.node_metadata_for_index(index) {
+            known.extend(meta.topology.types.keys().cloned());
+            for group in &meta.topology.groups {
                 known.extend(group.proxies.iter().cloned());
             }
         }
@@ -11099,7 +11786,7 @@ impl ProfileBook {
         // child; Mihomo receives the same descriptor number in the new YAML.
         let filtered = self.filtered_runtime_yaml(&yaml).map_err(StartError::Failed)?;
         kernel.reload_config(&filtered).map_err(StartError::Failed)?;
-        self.runtime_base = Some(yaml);
+        self.set_runtime_base(yaml);
         self.mixed_port = Some(i64::from(port));
         self.apply_live_selections(kernel);
         Ok(port)
@@ -11524,7 +12211,7 @@ impl ProfileBook {
             }
             if settings.dns_override && !impact.fingerprint.is_empty()
                 && let Some(index) = self.active_id.as_deref().and_then(|id| self.index_of(id))
-                && let Err(message) = self.check_profile_dns(&self.profiles[index], &self.profiles[index].content, kernel)
+                && let Err(message) = self.check_profile_dns(index, &self.profiles[index].content, kernel)
             {
                 self.input_error = Some(message);
                 return self.snapshot();
@@ -11682,45 +12369,48 @@ impl ProfileBook {
     }
 
     fn delay_target_groups(&self, target: NodesTarget) -> Option<Vec<(String, Vec<String>)>> {
+        if let Some(probe) = self.active_offline_probe() {
+            return Some(self.delay_groups_from_topology(&probe.topology, &probe.catalog, true));
+        }
         let document = self.nodes_document(target)?;
-        Some(
-            nodes::resolved_groups_with_global(&document, &self.runtime_catalog)
-                .into_iter()
-                .map(|group| {
-                    let mut members = group.proxies;
-                    if let Some(now) = self.auto_now.get(&group.name) {
-                        if !members.iter().any(|item| item == now) {
-                            members.push(now.clone());
-                        }
-                    }
-                    (group.name, members)
-                })
-                .collect(),
-        )
+        Some(self.delay_groups(&document, self.active_node_catalog(), true))
     }
 
-    fn tested_groups(&self, target: NodesTarget) -> Option<Vec<(String, Vec<String>)>> {
-        let document = self.nodes_document(target)?;
-        let mut parsed = nodes::resolved_groups(&document, &self.runtime_catalog);
-        if parsed.is_empty() && self.mode.as_deref() == Some("global") {
-            if let Some(global) = nodes::global_group(&document, &parsed, &self.runtime_catalog) {
-                parsed.push(global);
-            }
+    /// Record marks in GLOBAL as well, but only test a synthetic GLOBAL when
+    /// there are no configured groups and global mode is selected.
+    fn delay_groups(
+        &self,
+        document: &Value,
+        catalog: &nodes::RuntimeCatalog,
+        include_global: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        self.delay_groups_from_topology(&NodeTopology::from_value(document), catalog, include_global)
+    }
+
+    fn delay_groups_from_topology(
+        &self,
+        topology: &NodeTopology,
+        catalog: &nodes::RuntimeCatalog,
+        include_global: bool,
+    ) -> Vec<(String, Vec<String>)> {
+        let mut parsed = topology.resolved_groups(catalog);
+        if (include_global || (parsed.is_empty() && self.mode.as_deref() == Some("global")))
+            && let Some(global) = topology.global_group(catalog, &parsed)
+        {
+            parsed.insert(0, global);
         }
-        Some(
-            parsed
-                .into_iter()
-                .map(|group| {
-                    let mut members = group.proxies;
-                    if let Some(now) = self.auto_now.get(&group.name) {
-                        if !members.iter().any(|item| item == now) {
-                            members.push(now.clone());
-                        }
-                    }
-                    (group.name, members)
-                })
-                .collect(),
-        )
+        parsed
+            .into_iter()
+            .map(|group| {
+                let mut members = group.proxies;
+                if let Some(now) = catalog.now.get(&group.name)
+                    && !members.contains(now)
+                {
+                    members.push(now.clone());
+                }
+                (group.name, members)
+            })
+            .collect()
     }
 
     /// Tests every distinct node once and writes the result into every group that lists it.
@@ -11741,10 +12431,11 @@ impl ProfileBook {
             self.nodes_error = Some(NEED_PROFILE.to_string());
             return self.snapshot();
         };
-        let Some(groups) = self.tested_groups(target) else {
+        let Some(document) = self.nodes_document(target) else {
             self.nodes_error = Some(NO_NODES.to_string());
             return self.snapshot();
         };
+        let groups = self.delay_groups(&document, self.active_node_catalog(), false);
         let mut unique: Vec<String> = Vec::new();
         let mut seen = BTreeSet::new();
         for (_, members) in &groups {
@@ -11762,7 +12453,7 @@ impl ProfileBook {
             on_progress(name, delay, failed, tested, total);
         }) {
             Ok(results) => {
-                let target_groups = self.delay_target_groups(target).unwrap_or(groups);
+                let target_groups = self.delay_groups(&document, self.active_node_catalog(), true);
                 self.record_delays(&profile_id, &target_groups, results);
                 self.nodes_error = None;
             }
@@ -11788,7 +12479,7 @@ impl ProfileBook {
             self.nodes_error = Some(NO_NODES.to_string());
             return self.snapshot();
         };
-        let node = node.trim().to_string();
+        let node = node.to_string();
         let profile_id = self.target_id(target);
         match kernel.probe_delays("", std::slice::from_ref(&node)) {
             Ok(results) => {
@@ -11802,21 +12493,23 @@ impl ProfileBook {
         self.snapshot()
     }
 
-    fn failed_nodes_for(&self, target: NodesTarget, group: Option<&str>) -> Result<Vec<String>, String> {
-        let profile_id = self.target_id(target);
-        let profile_delays = self.delays.get(&profile_id);
-        match group.map(str::trim).filter(|name| !name.is_empty()) {
+    fn failed_nodes_for(
+        &self,
+        profile_id: &str,
+        topology: &NodeTopology,
+        catalog: &nodes::RuntimeCatalog,
+        group: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let profile_delays = self.delays.get(profile_id);
+        match group.filter(|name| !name.is_empty()) {
             Some(group_name) => {
-                let Some(document) = self.nodes_document(target) else {
-                    return Err(NO_NODES.to_string());
-                };
-                let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
+                let parsed = topology.resolved_groups_with_global(catalog);
                 let Some(found) = parsed.iter().find(|item| item.name == group_name) else {
                     return Err("没有这个代理组".to_string());
                 };
                 let mut members = found.proxies.clone();
                 if !found.manual {
-                    if let Some(now) = self.auto_now.get(&found.name).cloned() {
+                    if let Some(now) = catalog.now.get(&found.name).cloned() {
                         if !members.iter().any(|item| item == &now) {
                             members.push(now);
                         }
@@ -11836,9 +12529,7 @@ impl ProfileBook {
                 Ok(unique)
             }
             None => {
-                let Some(groups) = self.tested_groups(target) else {
-                    return Err(NO_NODES.to_string());
-                };
+                let groups = self.delay_groups_from_topology(topology, catalog, false);
                 let mut unique = Vec::new();
                 let mut seen = BTreeSet::new();
                 for (group_name, members) in &groups {
@@ -11876,6 +12567,122 @@ impl ProfileBook {
         }
     }
 
+    pub(crate) fn set_nodes_error(&mut self, message: Option<String>) {
+        self.nodes_error = message;
+    }
+
+    /// True when an offline latency test can start a throwaway local kernel.
+    /// Only process engines with a local controller are supported; iOS packet
+    /// tunnel and the Mac extension keep their existing connect-first behavior.
+    pub(crate) fn supports_offline_node_test(&self) -> bool {
+        matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::Android)
+    }
+
+    /// YAML for a throwaway latency-probe kernel: the target profile's config
+    /// with every local listener and TUN disabled, so it can run beside (or
+    /// without) the real connection and never touches the system proxy/VPN.
+    /// The controller is always replaced with a dedicated loopback listener and
+    /// a fresh secret so a formal config's LAN controller cannot leak into the probe.
+    pub(crate) fn probe_kernel_yaml(&self) -> Result<String, String> {
+        if !self.supports_offline_node_test() {
+            return Err(KERNEL_DOWN.to_string());
+        }
+        let target = self.nodes_target().ok_or_else(|| NEED_PROFILE.to_string())?;
+        let target_id = self.target_id(target);
+        let (yaml, _) = self.kernel_yaml_for_id(self.engine, false, None, &target_id, true).map_err(|err| match err {
+            StartError::Idle(message) | StartError::Failed(message) => message,
+        })?;
+        let mut value: Value = serde_yaml::from_str(&yaml).map_err(|_| content_error())?;
+        // Reject ambiguous group references before starting the probe process.
+        nodes::probe_provider_names(&value)?;
+        let map = value.as_mapping_mut().ok_or_else(content_error)?;
+        for key in ["mixed-port", "port", "socks-port", "redir-port", "tproxy-port"] {
+            map.insert(Value::String(key.to_string()), Value::Number(0.into()));
+        }
+        for key in ["listeners", "tunnels", "ss-config", "vmess-config", "tuic-server"] {
+            map.remove(Value::String(key.to_string()));
+        }
+        for key in ["external-controller-tls", "external-controller-unix", "external-controller-pipe"] {
+            map.remove(Value::String(key.to_string()));
+        }
+        // A throwaway probe kernel must not test HTTP/file fallback payloads as
+        // if they were the subscription's real nodes. Mihomo publishes fallback
+        // proxies before Fetcher::Initial finishes (and even after a corrupted
+        // cache bumps updatedAt), so strip fallback payloads from remote/file
+        // providers here. Inline providers carry their actual nodes in payload.
+        if let Some(providers) = map
+            .get_mut(Value::String("proxy-providers".to_string()))
+            .and_then(Value::as_mapping_mut)
+        {
+            for provider in providers.values_mut() {
+                let mapping = provider.as_mapping_mut().ok_or_else(content_error)?;
+                // Only field names fold case. Mihomo switches on the literal value.
+                match nodes::mihomo_field(mapping, "type")?.and_then(Value::as_str) {
+                    Some("http" | "file") => mapping.retain(|key, _| {
+                        !key.as_str()
+                            .is_some_and(|key| key.eq_ignore_ascii_case("payload"))
+                    }),
+                    Some("inline") => {}
+                    _ => return Err(content_error()),
+                }
+            }
+        }
+        if let Some(dns) = map.get_mut(Value::String("dns".to_string())).and_then(Value::as_mapping_mut) {
+            dns.insert(
+                Value::String("listen".to_string()),
+                Value::String("127.0.0.1:0".to_string()),
+            );
+        }
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
+        let port = free.local_addr().map_err(|error| error.to_string())?.port();
+        drop(free);
+        map.insert(
+            Value::String("external-controller".to_string()),
+            Value::String(format!("127.0.0.1:{port}")),
+        );
+        let secret = {
+            use std::hash::{BuildHasher, Hasher};
+            let state = std::collections::hash_map::RandomState::new();
+            let mut first = state.build_hasher();
+            first.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+            first.write_u32(std::process::id());
+            let high = first.finish();
+            let mut second = state.build_hasher();
+            second.write_u64(high);
+            second.write_u32(port as u32);
+            format!("{high:016x}{:016x}", second.finish())
+        };
+        map.insert(Value::String("secret".to_string()), Value::String(secret));
+        serde_yaml::to_string(&value).map_err(|_| content_error())
+    }
+
+    /// Phase 1 for an offline test: the caller has started a temporary probe
+    /// kernel and passes its launch YAML here. Keep its catalog private to the
+    /// plan until commit, so a cancelled test cannot replace the previous one.
+    #[cfg(test)]
+    pub(crate) fn prepare_probe_node_test(
+        &mut self,
+        scope: NodeTestScope<'_>,
+        kernel: &mut dyn KernelLaunch,
+        probe_yaml: &str,
+    ) -> NodeTestPrep {
+        self.prepare_probe_node_test_cancellable(scope, kernel, probe_yaml, None)
+    }
+
+    pub(crate) fn prepare_probe_node_test_cancellable(
+        &mut self,
+        scope: NodeTestScope<'_>,
+        kernel: &mut dyn KernelLaunch,
+        probe_yaml: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> NodeTestPrep {
+        if !self.supports_offline_node_test() || !kernel.running() {
+            self.nodes_error = Some(KERNEL_DOWN.to_string());
+            return NodeTestPrep::Immediate(self.snapshot());
+        }
+        self.plan_node_test(scope, kernel, None, Some(probe_yaml), cancel)
+    }
+
     /// Phase 1 of a lock-free node latency test: validates runtime state under a
     /// short lock and returns the controller/catalog/targets needed to probe
     /// without holding the profile session mutex.
@@ -11890,6 +12697,17 @@ impl ProfileBook {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return NodeTestPrep::Immediate(self.snapshot());
         }
+        self.plan_node_test(scope, kernel, session, None, None)
+    }
+
+    fn plan_node_test(
+        &mut self,
+        scope: NodeTestScope<'_>,
+        kernel: &mut dyn KernelLaunch,
+        session: Option<KernelSession>,
+        probe_yaml: Option<&str>,
+        cancel: Option<&AtomicBool>,
+    ) -> NodeTestPrep {
         let Some(endpoint) = kernel.controller() else {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return NodeTestPrep::Immediate(self.snapshot());
@@ -11899,12 +12717,89 @@ impl ProfileBook {
             return NodeTestPrep::Immediate(self.snapshot());
         };
         let profile_id = self.target_id(target);
+        let inputs = self.node_test_inputs(&profile_id);
+        // Always plan against the controller that actually runs this probe.
+        // The probe launch YAML itself comes from the cached rendered snapshot,
+        // so group identities stay stable while fresh provider membership and
+        // dynamically generated node names are read from the new controller.
+        let catalog = if probe_yaml.is_some() {
+            match kernel.try_node_catalog() {
+                Ok(catalog) => catalog,
+                Err(message) => {
+                    self.nodes_error = if Self::node_test_cancelled(cancel) {
+                        None
+                    } else if message.is_empty() {
+                        Some(KERNEL_DOWN.to_string())
+                    } else {
+                        Some(message)
+                    };
+                    return NodeTestPrep::Immediate(self.snapshot());
+                }
+            }
+        } else {
+            Arc::clone(&self.runtime_catalog)
+        };
+        // The controller expanded the groups from this render, not a second
+        // invocation of a potentially time-dependent JS override.
+        let document = match probe_yaml
+            .or_else(|| kernel.applied_node_yaml())
+            .or(self.runtime_base.as_deref())
+        {
+            Some(yaml) => serde_yaml::from_str(yaml).expect("validated launch YAML"),
+            None => {
+                // An externally attached tunnel may have no local launch base.
+                // Only the current controller can identify its rendered groups.
+                let mut names: BTreeSet<_> = catalog
+                    .members
+                    .keys()
+                    .filter(|name| *name != nodes::GLOBAL_GROUP && !nodes::is_probe_group(name))
+                    .collect();
+                let mut ordered = Vec::new();
+                if let NodesTarget::Profile(i) = target
+                    && let Some(Some(meta)) = self.profiles[i].node_metadata.get()
+                {
+                    for group in &meta.topology.groups {
+                        if let Some(name) = names.take(&group.name) {
+                            ordered.push(name);
+                        }
+                    }
+                }
+                let mut groups = Vec::new();
+                for name in ordered.into_iter().chain(names) {
+                    let mut group = Value::Mapping(Default::default());
+                    group["name"] = Value::String(name.clone());
+                    if let Some(kind) = catalog.proxy(name).kind {
+                        group["type"] = Value::String(kind.into());
+                    }
+                    groups.push(group);
+                }
+                let mut document = Value::Mapping(Default::default());
+                document["proxy-groups"] = Value::Sequence(groups);
+                document
+            }
+        };
+        let topology = Arc::new(NodeTopology::from_value(&document));
+        if probe_yaml.is_none() {
+            self.runtime_topology = OnceLock::from(NodeTopology::from_value(&document));
+        }
+        let probe_rendered_yaml = if probe_yaml.is_some() {
+            if let NodesTarget::Profile(index) = target {
+                self.active_offline_probe()
+                    .filter(|probe| probe.profile_id == profile_id)
+                    .and_then(|probe| probe.rendered_yaml.clone())
+                    .or_else(|| {
+                        self.node_metadata_for_index(index)
+                            .and_then(|meta| meta.rendered_yaml.clone())
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let (nodes, emit_progress) = match scope {
             NodeTestScope::All => {
-                let Some(groups) = self.tested_groups(target) else {
-                    self.nodes_error = Some(NO_NODES.to_string());
-                    return NodeTestPrep::Immediate(self.snapshot());
-                };
+                let groups = self.delay_groups_from_topology(&topology, &catalog, false);
                 let mut unique = Vec::new();
                 let mut seen = BTreeSet::new();
                 for (_, members) in &groups {
@@ -11917,18 +12812,25 @@ impl ProfileBook {
                 (unique, true)
             }
             NodeTestScope::Group(group) => {
-                let Some(document) = self.nodes_document(target) else {
-                    self.nodes_error = Some(NO_NODES.to_string());
-                    return NodeTestPrep::Immediate(self.snapshot());
-                };
-                let parsed = nodes::resolved_groups_with_global(&document, &self.runtime_catalog);
-                let Some(found) = parsed.iter().find(|item| item.name == group.trim()) else {
+                let parsed = topology.resolved_groups_with_global(&catalog);
+                let Some(found) = parsed.iter().find(|item| item.name == group) else {
+                    if probe_yaml.is_some() {
+                        return self.immediate_probe_snapshot(
+                            Some("没有这个代理组".to_string()),
+                            &profile_id,
+                            &inputs,
+                            &topology,
+                            &catalog,
+                            probe_rendered_yaml.as_ref(),
+                            cancel,
+                        );
+                    }
                     self.nodes_error = Some("没有这个代理组".to_string());
                     return NodeTestPrep::Immediate(self.snapshot());
                 };
                 let mut members = found.proxies.clone();
                 if !found.manual {
-                    if let Some(now) = self.auto_now.get(&found.name).cloned() {
+                    if let Some(now) = catalog.now.get(&found.name).cloned() {
                         if !members.iter().any(|item| item == &now) {
                             members.push(now);
                         }
@@ -11939,36 +12841,71 @@ impl ProfileBook {
                 (members, true)
             }
             NodeTestScope::Single(node) => {
-                if self.delay_target_groups(target).is_none() {
-                    self.nodes_error = Some(NO_NODES.to_string());
-                    return NodeTestPrep::Immediate(self.snapshot());
-                }
-                let trimmed = node.trim();
-                if trimmed.is_empty() {
+                if node.trim().is_empty() {
                     self.nodes_error = None;
                     return NodeTestPrep::Immediate(self.snapshot());
                 }
-                (vec![trimmed.to_string()], false)
-            }
-            NodeTestScope::Failed(group) => match self.failed_nodes_for(target, group) {
-                Ok(nodes) => (nodes, true),
-                Err(message) => {
-                    self.nodes_error = Some(message);
-                    return NodeTestPrep::Immediate(self.snapshot());
+                if probe_yaml.is_some() && !Self::topology_contains_node(&topology, &catalog, node) {
+                    return self.immediate_probe_snapshot(
+                        Some("没有这个节点".to_string()),
+                        &profile_id,
+                        &inputs,
+                        &topology,
+                        &catalog,
+                        probe_rendered_yaml.as_ref(),
+                        cancel,
+                    );
                 }
-            },
+                (vec![node.to_string()], false)
+            }
+            NodeTestScope::Failed(group) => {
+                match self.failed_nodes_for(&profile_id, &topology, &catalog, group) {
+                    Ok(nodes) => (nodes, true),
+                    Err(message) => {
+                        if probe_yaml.is_some() {
+                            return self.immediate_probe_snapshot(
+                                Some(message),
+                                &profile_id,
+                                &inputs,
+                                &topology,
+                                &catalog,
+                                probe_rendered_yaml.as_ref(),
+                                cancel,
+                            );
+                        }
+                        self.nodes_error = Some(message);
+                        return NodeTestPrep::Immediate(self.snapshot());
+                    }
+                }
+            }
         };
         if nodes.is_empty() {
+            if probe_yaml.is_some() {
+                return self.immediate_probe_snapshot(
+                    None,
+                    &profile_id,
+                    &inputs,
+                    &topology,
+                    &catalog,
+                    probe_rendered_yaml.as_ref(),
+                    cancel,
+                );
+            }
             self.nodes_error = None;
             return NodeTestPrep::Immediate(self.snapshot());
         }
+        let groups = self.delay_groups_from_topology(&topology, &catalog, true);
         NodeTestPrep::Plan(NodeTestPlan {
             endpoint,
-            catalog: Arc::clone(&self.runtime_catalog),
+            catalog,
             profile_id,
+            inputs,
             session,
             nodes,
             emit_progress,
+            groups,
+            probe_topology: probe_yaml.map(|_| topology),
+            probe_rendered_yaml,
         })
     }
 
@@ -11982,21 +12919,27 @@ impl ProfileBook {
         kernel: &mut dyn KernelLaunch,
         current_session: Option<KernelSession>,
     ) -> bool {
-        let current_target = self.nodes_target().map(|target| self.target_id(target));
-        let still_valid = self.kernel_running
-            && kernel.running()
-            && current_target.as_deref() == Some(plan.profile_id.as_str())
-            && current_session == plan.session
-            && kernel.controller().as_ref() == Some(&plan.endpoint);
+        let live_matches = if plan.ephemeral() {
+            !self.kernel_running
+                && !self.connected
+                && kernel.running()
+                && current_session.is_none()
+                && current_session == plan.session
+                && kernel.controller().as_ref() == Some(&plan.endpoint)
+        } else {
+            self.kernel_running
+                && kernel.running()
+                && current_session == plan.session
+                && kernel.controller().as_ref() == Some(&plan.endpoint)
+        };
+        let still_valid =
+            live_matches && self.current_node_test_inputs().as_ref() == Some(&plan.inputs);
         if !still_valid {
             return false;
         }
         match outcome {
             Ok(results) => {
-                if let Some(target) = self.nodes_target() {
-                    let groups = self.delay_target_groups(target).unwrap_or_default();
-                    self.record_delays(&plan.profile_id, &groups, results);
-                }
+                self.record_delays(&plan.profile_id, &plan.groups, results);
                 self.nodes_error = None;
             }
             Err(message) => {
@@ -12525,6 +13468,8 @@ impl ProfileBook {
     where
         F: FnOnce(&mut ProfileBook) -> Result<(), String>,
     {
+        let cached_before = self.offline_probe_inputs();
+        let active_before = self.active_node_test_inputs();
         let point = self.restore_point();
         let was_connected = point.connected;
         let was_live = self.connected || self.kernel_running;
@@ -12565,8 +13510,10 @@ impl ProfileBook {
             );
             return Err(reason);
         }
-
-        if was_live {
+        // Visual routing metadata depends on enabled custom-node targets.
+        self.invalidate_all_node_metadata();
+        let active_changed = active_before != self.active_node_test_inputs();
+        if was_live && active_changed {
             let (tun_enable, fd) =
                 self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
             if let Err(err) = self.reload(kernel, tun_enable, fd) {
@@ -12587,7 +13534,7 @@ impl ProfileBook {
                 );
                 return Err(reason);
             }
-        } else {
+        } else if !was_live {
             self.runtime_base = None;
             if self.active_id.as_deref() == Some(CUSTOM_PROFILE_ID) {
                 if !self.custom_nodes.has_enabled_nodes() {
@@ -12629,13 +13576,18 @@ impl ProfileBook {
                 release_before,
                 runtime_base_before,
                 disabled_rules_before,
-                was_live,
+                was_live && active_changed,
                 kernel,
             );
             return Err(reason);
         }
 
-        self.recompute_effective();
+        if cached_before != self.offline_probe_inputs() {
+            self.clear_offline_probe_catalog();
+        }
+        if active_changed {
+            self.recompute_effective();
+        }
         Ok(self.publish(kernel))
     }
 
@@ -12891,6 +13843,39 @@ impl ProfileBook {
 
     // ── Unified configuration preparation pipeline (R1, R2) ──
 
+    fn node_metadata_for_index(&self, index: usize) -> Option<&NodeMetadata> {
+        if self.profiles.get(index)?.node_metadata.get().is_none() {
+            let profile = &self.profiles[index];
+            let candidate = if profile.content.trim().is_empty() {
+                None
+            } else {
+                match self.prepare_profile_pipeline(
+                    &profile.content,
+                    &profile.id,
+                    &profile.name,
+                    &profile.override_ids,
+                    &profile.applied_override,
+                    ChainApplyOptions::default(),
+                ) {
+                    Ok(prepared) => Some(NodeMetadata::from_render(
+                        &prepared.value,
+                        Some(prepared.yaml),
+                        None,
+                    )),
+                    Err(PrepareError::Content) => None,
+                    Err(PrepareError::Override(reason)) => {
+                        let message = format!("{}: {reason}", crate::i18n::tr(crate::i18n::Key::OverrideError));
+                        parse_config(&profile.content).ok().map(|value| {
+                            NodeMetadata::from_render(&value, None, Some(message))
+                        })
+                    }
+                }
+            };
+            let _ = profile.node_metadata.set(candidate);
+        }
+        self.profiles[index].node_metadata.get().and_then(Option::as_ref)
+    }
+
     fn invalidate_all_node_metadata(&mut self) {
         for profile in &mut self.profiles {
             profile.node_metadata.take();
@@ -13000,6 +13985,8 @@ impl ProfileBook {
     where
         F: FnOnce(&mut ProfileBook) -> Result<(), String>,
     {
+        let cached_before = self.offline_probe_inputs();
+        let active_before = self.active_node_test_inputs();
         let point = self.restore_point();
         let was_connected = point.connected;
         let was_live = self.connected || self.kernel_running;
@@ -13027,7 +14014,8 @@ impl ProfileBook {
 
         self.invalidate_all_node_metadata();
 
-        if was_live && self.active_id.is_some() {
+        let active_changed = active_before != self.active_node_test_inputs();
+        if was_live && active_changed && self.active_id.is_some() {
             let (tun_enable, fd) =
                 self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
             if let Err(err) = self.reload(kernel, tun_enable, fd) {
@@ -13048,7 +14036,7 @@ impl ProfileBook {
                 );
                 return Err(reason);
             }
-        } else {
+        } else if active_changed {
             self.runtime_base = None;
         }
 
@@ -13062,13 +14050,18 @@ impl ProfileBook {
                 release_before,
                 runtime_base_before,
                 disabled_rules_before,
-                was_live,
+                was_live && active_changed,
                 kernel,
             );
             return Err(reason);
         }
 
-        self.recompute_effective();
+        if cached_before != self.offline_probe_inputs() {
+            self.clear_offline_probe_catalog();
+        }
+        if active_changed {
+            self.recompute_effective();
+        }
         Ok(self.publish(kernel))
     }
 
@@ -13473,8 +14466,8 @@ impl ProfileBook {
             self.capture_rules_and_overrides_snapshot(SnapshotTrigger::OverrideSave);
         }
 
-        let item_id = request.id.clone();
-        let affects_active = self.override_item_affects_active(&item_id);
+        let cached_before = self.offline_probe_inputs();
+        let active_before = self.active_node_test_inputs();
         let prev_content = self.override_library.items[pos].content.clone();
         let prev_confirmed = self.override_library.items[pos].confirmed_script_sha256.clone();
         let prev_updated_ms = self.override_library.items[pos].updated_ms;
@@ -13490,10 +14483,16 @@ impl ProfileBook {
                 item.confirmed_script_sha256 = None;
             }
         }
-        self.invalidate_all_node_metadata();
+        if changed {
+            self.invalidate_all_node_metadata();
+            if cached_before != self.offline_probe_inputs() {
+                self.clear_offline_probe_catalog();
+            }
+        }
 
-        let live = affects_active && (self.connected || self.kernel_running) && kernel.running();
-        if live && changed {
+        let active_changed = changed && active_before != self.active_node_test_inputs();
+        let live = active_changed && (self.connected || self.kernel_running) && kernel.running();
+        if live {
             let (tun_enable, fd) =
                 self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
             if let Err(StartError::Failed(message) | StartError::Idle(message)) =
@@ -13510,11 +14509,11 @@ impl ProfileBook {
                 return false;
             }
             self.sync_runtime(kernel);
-        } else {
+        } else if active_changed {
             self.recompute_effective();
         }
         self.persist();
-        live && changed
+        live
     }
 
     #[allow(dead_code)]
@@ -13536,28 +14535,6 @@ impl ProfileBook {
             return Err(err);
         }
         Ok(self.publish(kernel))
-    }
-
-    fn override_item_affects_active(&self, item_id: &str) -> bool {
-        let Some(item) = self.override_library.find(item_id) else {
-            return false;
-        };
-        if !item.enabled {
-            return false;
-        }
-        let Some(active) = self.active_id.as_deref() else {
-            return false;
-        };
-        if active == CUSTOM_PROFILE_ID {
-            return false;
-        }
-        if item.global {
-            return true;
-        }
-        self.profiles
-            .iter()
-            .find(|p| p.id == active)
-            .is_some_and(|p| p.override_ids.iter().any(|oid| oid == item_id))
     }
 
     // ── Visual routing rules (R2) ──
@@ -15218,6 +16195,109 @@ mod tests {
             seen
         });
         (port, handle)
+    }
+
+    /// Minimal loopback controller that records every `/proxies/.../delay`
+    /// request and answers with a fixed delay, so tests can verify which node
+    /// identity the latency probe actually sent to the kernel controller.
+    struct ProbeController {
+        port: u16,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ProbeController {
+        fn start() -> Self {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&requests);
+            let stop_thread = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            loop {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(read) => {
+                                        buf.extend_from_slice(&chunk[..read]);
+                                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(error)
+                                        if matches!(
+                                            error.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                                | std::io::ErrorKind::Interrupted
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let first = String::from_utf8_lossy(&buf)
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_string();
+                            if first.is_empty() {
+                                continue;
+                            }
+                            seen.lock().unwrap().push(first);
+                            let body = r#"{"delay":123}"#;
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn endpoint(&self, secret: &str) -> ControllerEndpoint {
+            ControllerEndpoint {
+                host: "127.0.0.1".into(),
+                port: self.port,
+                secret: secret.into(),
+            }
+        }
+
+        fn take_requests(&self) -> Vec<String> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+
+        fn finish(mut self) -> Vec<String> {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.join().unwrap();
+            }
+            self.requests.lock().unwrap().clone()
+        }
     }
 
     /// Sends one HTTP CONNECT through the proxy and returns the target's reply.
@@ -24349,6 +25429,12 @@ rules:
         };
         assert_eq!(plan_all.nodes, ["HK-1", "JP-1", "US-1"]);
         assert!(plan_all.emit_progress);
+        // Normal runtime-state polling while connected must not change the
+        // effective config and discard this in-flight online plan.
+        let config_before_poll = book.node_test_inputs(&id_a);
+        book.sync_runtime_view(&mut runtime, true);
+        book.sync_runtime_view(&mut runtime, true);
+        assert!(book.node_test_inputs(&id_a) == config_before_poll);
         assert!(book.finish_node_test(
             &plan_all,
             Ok(vec![
@@ -24412,6 +25498,2861 @@ rules:
             book.prepare_node_test(NodeTestScope::Failed(None), &mut runtime, sess1),
             NodeTestPrep::Immediate(snapshot) if snapshot.nodes_error.is_none()
         ));
+    }
+
+    fn cache_test_catalog(book: &mut ProfileBook, catalog: Arc<nodes::RuntimeCatalog>) {
+        let target = book.nodes_target().unwrap();
+        let profile_id = book.target_id(target);
+        let inputs = book.node_test_inputs(&profile_id);
+        let document = book.nodes_document(target).unwrap();
+        let rendered_yaml = match target {
+            NodesTarget::Profile(index) => book
+                .node_metadata_for_index(index)
+                .and_then(|meta| meta.rendered_yaml.clone()),
+            NodesTarget::Custom => None,
+        };
+        book.offline_probe_catalog = Some(OfflineProbeCatalog::new(
+            profile_id,
+            inputs,
+            catalog,
+            Arc::new(NodeTopology::from_value(&document)),
+            rendered_yaml,
+        ));
+    }
+
+    #[test]
+    fn unrelated_profile_refresh_does_not_discard_in_flight_node_test() {
+        let dir = temp_dir("unrelated-refresh-node-test");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml_a = "mixed-port: 7890\nmode: rule\nproxies:\n  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443 }\nproxy-groups:\n  - { name: Main, type: select, proxies: [HK-1] }\nrules:\n  - MATCH,Main\n";
+        let yaml_b1 = "mixed-port: 7891\nmode: rule\nproxies:\n  - { name: B1, type: ss, server: 1.1.1.2, port: 443 }\nproxy-groups:\n  - { name: BGroup, type: select, proxies: [B1] }\nrules:\n  - MATCH,BGroup\n";
+        let yaml_b2 = "mixed-port: 7891\nmode: rule\nproxies:\n  - { name: B2, type: ss, server: 1.1.1.3, port: 443 }\nproxy-groups:\n  - { name: BGroup, type: select, proxies: [B2] }\nrules:\n  - MATCH,BGroup\n";
+        let snap_a = book.add_local("A", yaml_a);
+        let id_a = snap_a.profiles[0].id.clone();
+        book.add_subscription("https://example.com/b.yaml");
+        let id_b = book.profiles[1].id.clone();
+        book.active_id = Some(id_a.clone());
+
+        let catalog = Arc::new(
+            nodes::runtime_catalog(&serde_json::json!({"proxies": {
+                "Main": {"type": "Selector", "all": ["HK-1"], "now": "HK-1"},
+                "HK-1": {"type": "Shadowsocks"}
+            }}))
+            .unwrap(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port: 17692, secret: String::new() };
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(endpoint.clone(), (*catalog).clone(), 21);
+        book.kernel_running = true;
+        let session = runtime.kernel_session();
+        let online_plan = match book.prepare_node_test(NodeTestScope::All, &mut runtime, session) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(snapshot) => panic!("expected online plan: {:?}", snapshot.nodes_error),
+        };
+
+        // Refreshing an independent subscription changes B's content while A
+        // is being tested; A's effective config is untouched so its result commits.
+        let request_b = book.prepare_refresh(&id_b).unwrap();
+        let data_b = FetchedSubscription { content: yaml_b2.into(), userinfo: None }.into_profile("").unwrap();
+        book.finish_refresh(&request_b, Ok(data_b), &mut runtime);
+        assert!(book.finish_node_test(
+            &online_plan,
+            Ok(vec![NodeDelay { name: "HK-1".into(), delay_ms: Some(31) }]),
+            &mut runtime,
+            session,
+        ));
+        let main = book.snapshot().node_catalog.into_iter().find(|g| g.name == "Main").unwrap();
+        assert_eq!(main.nodes[0].delay_ms, Some(31), "online result must survive an unrelated refresh");
+
+        // Same guarantee for an offline probe plan: B refreshing mid-test must
+        // not prevent A's delays or its provider/dynamic catalog from committing.
+        book.kernel_running = false;
+        book.active_id = Some(id_a.clone());
+        // A previously retained catalog for A also survives B's refresh (and
+        // B's content change), since A's effective config is untouched.
+        cache_test_catalog(&mut book, Arc::clone(&catalog));
+        let request_cached = book.prepare_refresh(&id_b).unwrap();
+        let data_b1 = FetchedSubscription { content: yaml_b1.into(), userinfo: None }.into_profile("").unwrap();
+        let mut inactive_kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        book.finish_refresh(&request_cached, Ok(data_b1), &mut inactive_kernel);
+        assert!(book.has_offline_probe_catalog(), "retained catalog for A must survive an unrelated B refresh");
+
+        let mut probe = ProcessRuntime::new(&dir.0);
+        let probe_endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port: 17693, secret: "probe".into() };
+        probe.attach_test_controller(probe_endpoint.clone(), (*catalog).clone(), 22);
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let offline_plan = match book.prepare_probe_node_test(NodeTestScope::All, &mut probe, &yaml)
+        {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(snapshot) => panic!("expected offline plan: {:?}", snapshot.nodes_error),
+        };
+        let request_b2 = book.prepare_refresh(&id_b).unwrap();
+        let data_b2 = FetchedSubscription { content: yaml_b2.into(), userinfo: None }.into_profile("").unwrap();
+        book.finish_refresh(&request_b2, Ok(data_b2), &mut inactive_kernel);
+        let mut finish_kernel = ProcessRuntime::new(&dir.0);
+        finish_kernel.attach_test_controller(probe_endpoint, (*catalog).clone(), 23);
+        assert!(book.finish_node_test(
+            &offline_plan,
+            Ok(vec![NodeDelay { name: "HK-1".into(), delay_ms: Some(47) }]),
+            &mut finish_kernel,
+            None,
+        ));
+        book.retain_offline_probe_catalog(&offline_plan);
+        assert!(book.has_offline_probe_catalog(), "offline catalog must survive an unrelated refresh");
+        let main = book.snapshot().node_catalog.into_iter().find(|g| g.name == "Main").unwrap();
+        assert_eq!(main.nodes[0].delay_ms, Some(47), "offline result must survive an unrelated refresh");
+    }
+
+    #[test]
+    fn node_test_inputs_track_launch_parameters_and_ignore_unapplied_or_unrelated_edits() {
+        let dir = temp_dir("node-test-launch-inputs");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Target", &config(7890));
+        book.add_local("Other", &config(7891));
+        let id = book.profiles[0].id.clone();
+        book.active_id = Some(id.clone());
+        book.settings.node_probe = true;
+        book.override_library.items = ["first", "second", "bound", "unrelated"]
+            .map(|name| OverrideItem {
+                id: name.into(),
+                enabled: true,
+                global: matches!(name, "first" | "second"),
+                content: "mixed-port: 7890".into(),
+                ..Default::default()
+            })
+            .into();
+        book.profiles[0].override_ids.push("bound".into());
+        let initial = book.node_test_inputs(&id);
+        book.profiles[0].override_text = "draft only".into();
+        book.profiles[0].last_success_ms = Some(42);
+        book.override_library.items[0].updated_ms = Some(42);
+        book.override_library.items[3].content = "mixed-port: 7894".into();
+        book.profiles[1].override_ids.push("unrelated".into());
+        book.visual_rules.rules.push(VisualRule {
+            scope: visual_rules::VisualRuleScope::Profile {
+                profile_id: book.profiles[1].id.clone(),
+            },
+            value: "example.com".into(),
+            policy: "DIRECT".into(),
+            ..Default::default()
+        });
+        assert!(initial == book.node_test_inputs(&id));
+        book.visual_rules.rules[0].scope = visual_rules::VisualRuleScope::Global;
+        assert!(initial != book.node_test_inputs(&id));
+        book.visual_rules.rules.clear();
+        book.override_library.items.swap(0, 1);
+        assert!(
+            initial != book.node_test_inputs(&id),
+            "global order matters even with identical YAML"
+        );
+        book.override_library.items.swap(0, 1);
+        book.override_library.items[2].content = "mixed-port: 7895".into();
+        assert!(initial != book.node_test_inputs(&id));
+        book.override_library.items[2].content = "mixed-port: 7890".into();
+        book.profiles[0].applied_override = "mixed-port: 7890".into();
+        assert!(initial != book.node_test_inputs(&id));
+        book.profiles[0].applied_override.clear();
+        book.profiles[0].selected.insert("Main".into(), "HK".into());
+        assert!(initial != book.node_test_inputs(&id));
+        book.profiles[0].selected.clear();
+        book.custom_nodes.overlay_enabled = false;
+        assert!(
+            initial == book.node_test_inputs(&id),
+            "no enabled overlay nodes"
+        );
+        book.custom_nodes.nodes.push(CustomNode::default());
+        assert!(initial == book.node_test_inputs(&id));
+        book.custom_nodes.overlay_enabled = true;
+        assert!(initial != book.node_test_inputs(&id));
+        book.custom_nodes.nodes.clear();
+        book.node_probe_single_slot = true;
+        assert!(initial != book.node_test_inputs(&id));
+        book.node_probe_single_slot = false;
+        book.node_probe_suppressed = true;
+        assert!(initial != book.node_test_inputs(&id));
+        book.node_probe_suppressed = false;
+        book.settings.ipv6 = Some(true);
+        assert!(initial != book.node_test_inputs(&id));
+        book.settings.ipv6 = None;
+        assert!(initial == book.node_test_inputs(&id));
+        book.mode = Some("global".into());
+        assert!(initial != book.node_test_inputs(&id));
+        let item = &mut book.override_library.items[2];
+        item.source_kind = OverrideSourceKind::Remote;
+        item.content = "function main(config) { return config }".into();
+        let unconfirmed = book.node_test_inputs(&id);
+        let item = &mut book.override_library.items[2];
+        item.confirmed_script_sha256 = Some(item.content_sha256());
+        assert!(unconfirmed != book.node_test_inputs(&id));
+    }
+
+    #[test]
+    fn dynamic_js_node_test_commits_online_and_retains_offline_provider_results() {
+        let dir = temp_dir("dynamic-js-node-test");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local("Dynamic", "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n");
+        let id = book.profiles[0].id.clone();
+        book.save_override(
+            &id,
+            "function main(config) { config['proxy-groups'][0].name = 'Main-' + Date.now(); return config }",
+        );
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 17694,
+            secret: "probe".into(),
+        };
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        for (offline, delay) in [(false, 31), (true, 47)] {
+            let yaml = if offline {
+                book.probe_kernel_yaml().unwrap()
+            } else {
+                live.loaded.last().unwrap().clone()
+            };
+            let rendered: Value = serde_yaml::from_str(&yaml).unwrap();
+            let group = rendered["proxy-groups"][0]["name"].as_str().unwrap();
+            assert!(group.starts_with("Main-"));
+            let mut catalog = nodes::RuntimeCatalog::default();
+            catalog
+                .members
+                .insert(group.into(), vec!["Dynamic-HK".into()]);
+            runtime.attach_test_controller(endpoint.clone(), catalog, 42);
+            // A second JS evaluation would produce a different group name.
+            std::thread::sleep(Duration::from_millis(25));
+            let session = if offline {
+                None
+            } else {
+                runtime.kernel_session()
+            };
+            let prep = if offline {
+                book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+            } else {
+                book.prepare_node_test(NodeTestScope::All, &mut runtime, session)
+            };
+            let NodeTestPrep::Plan(plan) = prep else {
+                panic!("expected dynamic JS plan")
+            };
+            assert_eq!(plan.nodes, ["Dynamic-HK"]);
+            assert!(plan.groups.iter().any(|(name, _)| name == group));
+            let result = vec![NodeDelay {
+                name: "Dynamic-HK".into(),
+                delay_ms: Some(delay),
+            }];
+            assert!(book.finish_node_test(&plan, Ok(result), &mut runtime, session));
+            if offline {
+                book.sync_runtime_view(&mut stopped, false);
+                book.retain_offline_probe_catalog(&plan);
+                assert!(book.has_offline_probe_catalog());
+            }
+            let main = book
+                .snapshot()
+                .node_catalog
+                .into_iter()
+                .find(|g| g.name == group)
+                .unwrap();
+            assert_eq!(main.nodes[0].name, "Dynamic-HK");
+            assert_eq!(main.nodes[0].delay_ms, Some(delay));
+            book.sync_runtime_view(&mut stopped, false);
+        }
+    }
+
+    #[test]
+    fn dynamic_js_first_group_test_uses_snapshot_render_identity() {
+        let dir = temp_dir("dynamic-js-first-group");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Dynamic",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        book.save_override(
+            &id,
+            "function main(config) { config['proxy-groups'][0].name = 'Main-' + Date.now(); return config }",
+        );
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+
+        // Opening Proxies renders one dynamic identity before any test runs.
+        let shown_group = book
+            .snapshot()
+            .node_catalog
+            .into_iter()
+            .next()
+            .expect("snapshot must show the provider group")
+            .name;
+        assert!(shown_group.starts_with("Main-"));
+        std::thread::sleep(Duration::from_millis(25));
+
+        // First direct group test (no prior All probe cache) launches the same
+        // cached render instead of evaluating Date.now() again.
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let rendered: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(rendered["proxy-groups"][0]["name"].as_str(), Some(shown_group.as_str()));
+
+        let server = ProbeController::start();
+        let endpoint = server.endpoint("probe");
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert(shown_group.clone(), vec!["Provider-HK".into()]);
+        runtime.attach_test_controller(endpoint.clone(), catalog, 60);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::Group(&shown_group), &mut runtime, &yaml)
+        else {
+            panic!("first direct group test must resolve the rendered group: {:?}", book.nodes_error)
+        };
+        assert_eq!(plan.nodes, ["Provider-HK"]);
+        assert!(plan
+            .groups
+            .iter()
+            .any(|(name, members)| name == &shown_group && members == &vec!["Provider-HK".to_string()]));
+
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan.endpoint,
+            &plan.nodes,
+            &plan.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(results[0].delay_ms, Some(123));
+        let requests = server.take_requests();
+        assert!(!requests.is_empty(), "probe sent no HTTP requests");
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("GET /proxies/Provider-HK/delay?")),
+            "{requests:?}"
+        );
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK".into(),
+                delay_ms: Some(45),
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let _ = server.finish();
+
+        let snapshot = book.snapshot();
+        let group = snapshot
+            .node_catalog
+            .into_iter()
+            .find(|group| group.name == shown_group)
+            .expect("tested group must stay under the displayed identity");
+        assert_eq!(group.nodes[0].name, "Provider-HK");
+        assert_eq!(group.nodes[0].delay_ms, Some(45));
+    }
+
+    #[test]
+    fn dynamic_js_with_custom_overlay_keeps_snapshot_and_probe_render_identity() {
+        let dir = temp_dir("dynamic-js-overlay-identity");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Dynamic",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        book.save_override(
+            &id,
+            "function main(config) { config['proxy-groups'][0].name = 'Main-' + Date.now(); return config }",
+        );
+        let mut live = CustomTestKernel::default();
+        book.import_custom_nodes("socks5://127.0.0.1:1080#Custom", None, &mut live)
+            .unwrap();
+        assert!(book.custom_nodes.overlay_enabled);
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+
+        let shown_group = book
+            .snapshot()
+            .node_catalog
+            .into_iter()
+            .find(|group| group.name.starts_with("Main-"))
+            .expect("snapshot must show the overlaid dynamic provider group")
+            .name;
+        let custom_visible = book
+            .snapshot()
+            .node_catalog
+            .iter()
+            .any(|group| group.nodes.iter().any(|node| node.name == "Custom"));
+        assert!(custom_visible, "snapshot must include the custom overlay node");
+        std::thread::sleep(Duration::from_millis(25));
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let rendered: Value = serde_yaml::from_str(&yaml).unwrap();
+        let groups = rendered["proxy-groups"].as_sequence().expect("proxy groups");
+        assert!(groups.iter().any(|group| group["name"].as_str() == Some(shown_group.as_str())));
+        assert!(
+            rendered["proxies"].as_sequence().is_some_and(|proxies| proxies
+                .iter()
+                .any(|proxy| proxy["name"].as_str() == Some("Custom"))),
+            "{yaml}"
+        );
+
+        let server = ProbeController::start();
+        let endpoint = server.endpoint("probe");
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert(shown_group.clone(), vec!["Provider-HK".into()]);
+        runtime.attach_test_controller(endpoint, catalog, 60);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::Group(&shown_group), &mut runtime, &yaml)
+        else {
+            panic!("overlaid group test must resolve the displayed group: {:?}", book.nodes_error)
+        };
+        assert!(plan.nodes.iter().any(|name| name == "Provider-HK"), "{:?}", plan.nodes);
+        assert!(plan.groups.iter().any(|(name, _)| name == &shown_group));
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn offline_single_and_empty_failed_retest_adopt_fresh_probe_directory() {
+        let dir = temp_dir("offline-single-stale");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Provider",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        let yaml = book.probe_kernel_yaml().unwrap();
+
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["Provider-HK-1".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 60);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("initial provider probe must plan: {:?}", book.nodes_error)
+        };
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-1".into(),
+                delay_ms: None,
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let first = book.snapshot();
+        let main = first.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert!(main.nodes[0].failed, "initial failure must be recorded before rotation");
+        let _ = server.finish();
+
+        // The provider rotated its only node; the UI still shows the old id.
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["Provider-HK-2".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 60);
+        let NodeTestPrep::Immediate(_) =
+            book.prepare_probe_node_test(NodeTestScope::Single("Provider-HK-1"), &mut runtime, &yaml)
+        else {
+            panic!("a vanished single node must not be sent to the new controller")
+        };
+        assert_eq!(book.nodes_error.as_deref(), Some("没有这个节点"));
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(
+            main.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Provider-HK-2"],
+            "fresh directory must replace the vanished node"
+        );
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn offline_empty_failed_retest_adopts_fresh_probe_directory() {
+        let dir = temp_dir("offline-empty-failed-stale");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Provider",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        let yaml = book.probe_kernel_yaml().unwrap();
+
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["Provider-HK-1".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 60);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("initial provider probe must plan: {:?}", book.nodes_error)
+        };
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-1".into(),
+                delay_ms: None,
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let first = book.snapshot();
+        let main = first.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert!(main.nodes[0].failed, "old failure must exist before the retest");
+        let _ = server.finish();
+
+        // Every old failed node vanished; clicking failed retest directly must
+        // adopt the fresh directory instead of keeping the stale failed list.
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["Provider-HK-2".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 61);
+        let NodeTestPrep::Immediate(_) =
+            book.prepare_probe_node_test(NodeTestScope::Failed(None), &mut runtime, &yaml)
+        else {
+            panic!("empty failed retest should return an updated snapshot")
+        };
+        assert!(book.nodes_error.is_none());
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(
+            main.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Provider-HK-2"],
+            "empty failed retest must adopt the new controller directory"
+        );
+        assert!(main.nodes.iter().all(|node| !node.failed));
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn offline_fixed_auto_node_vanishes_after_provider_rotation_and_failed_retest() {
+        let dir = temp_dir("offline-auto-fixed-provider-rotation");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Provider",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: url-test, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        book.profiles[0].fixed.insert("Main".into(), "Provider-HK-1".into());
+        let yaml = book.probe_kernel_yaml().unwrap();
+
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut old_catalog = nodes::RuntimeCatalog::default();
+        old_catalog.members.insert("Main".into(), vec!["Provider-HK-1".into()]);
+        old_catalog.now.insert("Main".into(), "Provider-HK-1".into());
+        runtime.attach_test_controller(server.endpoint("probe"), old_catalog, 63);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("initial fixed-group probe must plan: {:?}", book.nodes_error)
+        };
+        assert_eq!(plan.nodes, ["Provider-HK-1"]);
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-1".into(),
+                delay_ms: None,
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let first = book.snapshot();
+        let main = first.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(main.kind, "auto");
+        assert_eq!(main.fixed.as_deref(), Some("Provider-HK-1"));
+        assert_eq!(main.now, "Provider-HK-1");
+        assert!(main.nodes[0].failed, "old fixed node failure must exist before rotation");
+        let _ = server.finish();
+
+        // The provider replaced the pinned node. The direct failed retest must
+        // adopt the new directory and stop re-adding the vanished fixed node.
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut new_catalog = nodes::RuntimeCatalog::default();
+        new_catalog.members.insert("Main".into(), vec!["Provider-HK-2".into()]);
+        new_catalog.now.insert("Main".into(), "Provider-HK-2".into());
+        runtime.attach_test_controller(server.endpoint("probe"), new_catalog, 64);
+        let NodeTestPrep::Immediate(_) =
+            book.prepare_probe_node_test(NodeTestScope::Failed(None), &mut runtime, &yaml)
+        else {
+            panic!("empty failed retest after fixed provider rotation should be immediate")
+        };
+        assert!(book.nodes_error.is_none());
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(
+            main.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Provider-HK-2"],
+            "vanished fixed node must not be re-added to the retained provider directory"
+        );
+        assert!(main.nodes.iter().all(|node| !node.failed));
+        assert_eq!(main.now, "Provider-HK-2");
+        assert!(main.nodes[0].selected);
+        assert!(main.fixed.is_none(), "absent fixed node must not be shown as active pin");
+        assert_eq!(
+            book.profiles[0].fixed.get("Main").map(String::as_str),
+            Some("Provider-HK-1"),
+            "persisted pin remains for a later reconnect or reappearing node"
+        );
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn offline_selection_keeps_retained_provider_catalog_and_retest_uses_selection() {
+        let dir = temp_dir("offline-selection-retained-catalog");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Provider",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        let yaml = book.probe_kernel_yaml().unwrap();
+
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert("Main".into(), vec!["Provider-HK-1".into(), "Provider-HK-2".into()]);
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog.clone(), 60);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("initial provider probe must plan: {:?}", book.nodes_error)
+        };
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan.endpoint,
+            &plan.nodes,
+            &plan.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(book.finish_node_test(&plan, Ok(results), &mut runtime, None));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let _ = server.finish();
+
+        // Selecting a provider member offline must not discard the directory
+        // obtained by the probe, and the selection must be reflected.
+        let selected = book.select_node("Main", "Provider-HK-2", &mut stopped);
+        assert!(book.has_offline_probe_catalog(), "selection alone must keep the retained directory");
+        let main = selected.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(
+            main.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Provider-HK-1", "Provider-HK-2"]
+        );
+        assert!(main.nodes.iter().all(|node| node.delay_ms == Some(123)));
+        assert_eq!(main.now, "Provider-HK-2");
+        assert!(main.nodes.iter().find(|node| node.name == "Provider-HK-2").unwrap().selected);
+
+        // A retest after selection uses the selected profile input and still
+        // resolves the retained provider group against a fresh controller.
+        let retest_yaml = book.probe_kernel_yaml().unwrap();
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 61);
+        let NodeTestPrep::Plan(retest) =
+            book.prepare_probe_node_test(NodeTestScope::Group("Main"), &mut runtime, &retest_yaml)
+        else {
+            panic!("retest after offline selection must plan: {:?}", book.nodes_error)
+        };
+        assert_eq!(retest.nodes, ["Provider-HK-1", "Provider-HK-2"]);
+        let results = nodes::fetch_provider_delays_cancellable(
+            &retest.endpoint,
+            &retest.nodes,
+            &retest.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(book.finish_node_test(&retest, Ok(results), &mut runtime, None));
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(main.now, "Provider-HK-2");
+
+        // The in-flight plan still checks the complete inputs, including the
+        // selected node, so changing selection cancels its commit.
+        let mid_plan = match book.prepare_probe_node_test(
+            NodeTestScope::Group("Main"),
+            &mut runtime,
+            &retest_yaml,
+        ) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(snapshot) => panic!("expected plan: {:?}", snapshot.nodes_error),
+        };
+        book.select_node("Main", "Provider-HK-1", &mut stopped);
+        assert!(!book.finish_node_test(
+            &mid_plan,
+            Ok(vec![
+                NodeDelay { name: "Provider-HK-1".into(), delay_ms: Some(1) },
+                NodeDelay { name: "Provider-HK-2".into(), delay_ms: Some(1) },
+            ]),
+            &mut runtime,
+            None,
+        ));
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(main.now, "Provider-HK-1");
+        assert!(main.nodes.iter().all(|node| node.delay_ms == Some(123)), "cancelled retest must not commit delays");
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn cancelled_probe_directory_read_does_not_replace_retained_catalog() {
+        let dir = temp_dir("offline-cancel-during-directory");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Provider",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+
+        let mut old_catalog = nodes::RuntimeCatalog::default();
+        old_catalog.members.insert("Main".into(), vec!["Provider-HK-1".into()]);
+        cache_test_catalog(&mut book, Arc::new(old_catalog));
+
+        struct CancelOnCatalogKernel {
+            endpoint: ControllerEndpoint,
+            catalog: Arc<nodes::RuntimeCatalog>,
+            cancel: Arc<AtomicBool>,
+        }
+        impl KernelLaunch for CancelOnCatalogKernel {
+            fn start_or_reload(&mut self, _config_yaml: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn running(&mut self) -> bool {
+                true
+            }
+            fn controller(&mut self) -> Option<ControllerEndpoint> {
+                Some(self.endpoint.clone())
+            }
+            fn try_node_catalog(&mut self) -> Result<Arc<nodes::RuntimeCatalog>, String> {
+                self.cancel.store(true, Ordering::Release);
+                Ok(Arc::clone(&self.catalog))
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut new_catalog = nodes::RuntimeCatalog::default();
+        new_catalog.members.insert("Main".into(), vec!["Provider-HK-2".into()]);
+        let mut kernel = CancelOnCatalogKernel {
+            endpoint: ControllerEndpoint { host: "127.0.0.1".into(), port: 9, secret: "probe".into() },
+            catalog: Arc::new(new_catalog),
+            cancel: Arc::clone(&cancel),
+        };
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let NodeTestPrep::Immediate(_) = book.prepare_probe_node_test_cancellable(
+            NodeTestScope::Single("Provider-HK-1"),
+            &mut kernel,
+            &yaml,
+            Some(&cancel),
+        ) else {
+            panic!("cancelled directory read must return immediately")
+        };
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(book.nodes_error.is_none(), "cancelled probe must not report a vanished node: {:?}", book.nodes_error);
+        assert!(book.has_offline_probe_catalog());
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(
+            main.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Provider-HK-1"],
+            "cancel during directory read must not replace the retained catalog"
+        );
+    }
+
+    #[test]
+    fn probe_catalog_read_failure_keeps_retained_directory() {
+        let dir = temp_dir("offline-catalog-read-failure");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Provider",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+
+        let mut old_catalog = nodes::RuntimeCatalog::default();
+        old_catalog.members.insert("Main".into(), vec!["Provider-HK-1".into()]);
+        cache_test_catalog(&mut book, Arc::new(old_catalog));
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(server.endpoint("probe"), nodes::RuntimeCatalog::default(), 62);
+        runtime.catalog_updated = None;
+        let cancel = AtomicBool::new(false);
+        let NodeTestPrep::Immediate(_) = book.prepare_probe_node_test_cancellable(
+            NodeTestScope::Single("Provider-HK-1"),
+            &mut runtime,
+            &yaml,
+            Some(&cancel),
+        ) else {
+            panic!("directory read failure must return immediately")
+        };
+        let error = book.nodes_error.clone().expect("directory read failure must surface");
+        assert!(error.contains("节点列表没有读取"), "{error}");
+        assert_ne!(error, "没有这个节点");
+        assert!(book.has_offline_probe_catalog());
+        let snapshot = book.snapshot();
+        let main = snapshot.node_catalog.iter().find(|group| group.name == "Main").unwrap();
+        assert_eq!(
+            main.nodes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(),
+            ["Provider-HK-1"],
+            "read failure must not be treated as a successfully read empty directory"
+        );
+        let requests = server.finish();
+        assert!(requests.iter().any(|line| line.starts_with("GET /proxies ")), "{requests:?}");
+    }
+
+    #[test]
+    fn dynamic_js_disabled_override_binding_keeps_retained_render_for_group_retest() {
+        let dir = temp_dir("dynamic-js-disabled-binding");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Dynamic",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        book.save_override(
+            &id,
+            "function main(config) { config['proxy-groups'][0].name = 'Main-' + Date.now(); return config }",
+        );
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        let shown_group = book
+            .snapshot()
+            .node_catalog
+            .into_iter()
+            .find(|group| group.name.starts_with("Main-"))
+            .expect("snapshot must show the dynamic group")
+            .name;
+        std::thread::sleep(Duration::from_millis(25));
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert(shown_group.clone(), vec!["Provider-HK".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 60);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("initial all probe must plan: {:?}", book.nodes_error)
+        };
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan.endpoint,
+            &plan.nodes,
+            &plan.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(book.finish_node_test(&plan, Ok(results), &mut runtime, None));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let _ = server.finish();
+
+        // Binding a disabled override invalidates metadata but not effective inputs.
+        book.override_library.items.push(OverrideItem {
+            id: "disabled".into(),
+            enabled: false,
+            content: "mixed-port: 7891".into(),
+            ..Default::default()
+        });
+        book.set_profile_overrides(&id, vec!["disabled".into()], &mut stopped)
+            .unwrap();
+        assert!(book.has_offline_probe_catalog());
+        let refreshed = book.profiles[0]
+            .node_metadata
+            .get()
+            .and_then(|meta| meta.as_ref())
+            .and_then(|meta| meta.topology.groups.first())
+            .map(|group| group.name.clone())
+            .expect("publish refreshes display metadata after invalidation");
+        assert_ne!(refreshed, shown_group, "metadata invalidation reran the dynamic JS");
+        assert!(book.snapshot().node_catalog.iter().any(|group| group.name == shown_group));
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Retest must launch the retained render rather than rerun Date.now().
+        let retest_yaml = book.probe_kernel_yaml().unwrap();
+        let rendered: Value = serde_yaml::from_str(&retest_yaml).unwrap();
+        assert_eq!(rendered["proxy-groups"][0]["name"].as_str(), Some(shown_group.as_str()));
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert(shown_group.clone(), vec!["Provider-HK".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 60);
+        let NodeTestPrep::Plan(retest) =
+            book.prepare_probe_node_test(NodeTestScope::Group(&shown_group), &mut runtime, &retest_yaml)
+        else {
+            panic!("retest after inactive binding edit must resolve displayed group: {:?}", book.nodes_error)
+        };
+        assert!(retest.groups.iter().any(|(name, _)| name == &shown_group));
+        let results = nodes::fetch_provider_delays_cancellable(
+            &retest.endpoint,
+            &retest.nodes,
+            &retest.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(book.finish_node_test(&retest, Ok(results), &mut runtime, None));
+        let snapshot = book.snapshot();
+        assert!(snapshot
+            .node_catalog
+            .iter()
+            .any(|group| group.name == shown_group
+                && group.nodes.iter().any(|node| node.delay_ms == Some(123))));
+        let _ = server.finish();
+    }
+
+    #[test]
+    fn probe_yaml_rejects_failed_override_and_includes_visual_rules() {
+        let dir = temp_dir("probe-pipeline-parity");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Parity",
+            "mixed-port: 7890\nmode: rule\nproxies:\n  - { name: HK, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }\nproxy-groups:\n  - { name: Main, type: select, proxies: [HK] }\nrules:\n  - MATCH,Main\n",
+        );
+        book.visual_rules.rules.push(VisualRule {
+            id: "visual".into(),
+            enabled: true,
+            scope: visual_rules::VisualRuleScope::Global,
+            rule_type: visual_rules::VisualRuleType::DomainSuffix,
+            value: "probe-visual.example".into(),
+            policy: "Main".into(),
+            ..Default::default()
+        });
+        book.invalidate_all_node_metadata();
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let rendered: Value = serde_yaml::from_str(&yaml).unwrap();
+        let rules: Vec<&str> = rendered["rules"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            rules.iter().any(|rule| rule.contains("probe-visual.example") && rule.contains("Main")),
+            "probe YAML must include visual rules like the normal launch pipeline: {rules:?}"
+        );
+
+        // Display metadata may fall back to the raw subscription, but the
+        // probe launch must surface the override error instead of running it.
+        book.profiles[0].applied_override = "function main(config) {\n  return config.a.b\n}\n".into();
+        book.invalidate_all_node_metadata();
+        let snapshot = book.snapshot();
+        assert!(snapshot.node_catalog.iter().any(|group| group.name == "Main"));
+        let error = book.probe_kernel_yaml().unwrap_err();
+        assert!(error.starts_with(override_error().as_str()) && error.contains("第 2 行"), "{error}");
+    }
+
+    #[test]
+    fn dynamic_js_offline_retests_use_fresh_controller_and_provider_members() {
+        let dir = temp_dir("dynamic-js-offline-retests");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Dynamic",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        book.save_override(
+            &id,
+            "function main(config) { config['proxy-groups'][0].name = 'Main-' + Date.now(); return config }",
+        );
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        let shown_group = book
+            .snapshot()
+            .node_catalog
+            .into_iter()
+            .next()
+            .expect("snapshot must show the provider group")
+            .name;
+        assert!(shown_group.starts_with("Main-"));
+
+        let server = ProbeController::start();
+        let endpoint = server.endpoint("probe");
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let attach = |runtime: &mut ProcessRuntime, group: &str, members: &[&str], nonce: u64| {
+            let mut catalog = nodes::RuntimeCatalog::default();
+            catalog.members.insert(
+                group.into(),
+                members.iter().map(|name| (*name).to_string()).collect(),
+            );
+            runtime.attach_test_controller(endpoint.clone(), catalog, nonce);
+        };
+
+        // All: first probe render and controller use Provider-HK-1.
+        std::thread::sleep(Duration::from_millis(25));
+        let yaml_all = book.probe_kernel_yaml().unwrap();
+        let rendered_all: Value = serde_yaml::from_str(&yaml_all).unwrap();
+        assert_eq!(
+            rendered_all["proxy-groups"][0]["name"].as_str(),
+            Some(shown_group.as_str())
+        );
+        attach(&mut runtime, &shown_group, &["Provider-HK-1"], 50);
+        let NodeTestPrep::Plan(plan_all) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml_all)
+        else {
+            panic!("expected All plan")
+        };
+        assert_eq!(plan_all.nodes, ["Provider-HK-1"]);
+        assert!(plan_all.groups.iter().any(|(name, _)| name == &shown_group));
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan_all.endpoint,
+            &plan_all.nodes,
+            &plan_all.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(results[0].delay_ms, Some(123));
+        let requests = server.take_requests();
+        assert!(!requests.is_empty(), "probe sent no HTTP requests");
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("GET /proxies/Provider-HK-1/delay?")),
+            "{requests:?}"
+        );
+        assert!(book.finish_node_test(
+            &plan_all,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-1".into(),
+                delay_ms: None,
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan_all);
+
+        // Group test: a newer probe kernel has changed provider membership to
+        // Provider-HK-2. The retained group name stays Main-*, but the plan and
+        // real controller request must target the fresh member, never HK-1.
+        std::thread::sleep(Duration::from_millis(25));
+        let yaml_group = book.probe_kernel_yaml().unwrap();
+        let rendered_group: Value = serde_yaml::from_str(&yaml_group).unwrap();
+        assert_eq!(
+            rendered_group["proxy-groups"][0]["name"].as_str(),
+            Some(shown_group.as_str())
+        );
+        attach(&mut runtime, &shown_group, &["Provider-HK-2"], 51);
+        let NodeTestPrep::Plan(plan_group) = book.prepare_probe_node_test(
+            NodeTestScope::Group(&shown_group),
+            &mut runtime,
+            &yaml_group,
+        ) else {
+            panic!("displayed group must resolve after a fresh probe render")
+        };
+        assert_eq!(plan_group.nodes, ["Provider-HK-2"]);
+        assert!(plan_group
+            .groups
+            .iter()
+            .any(|(name, members)| name == &shown_group && members == &vec!["Provider-HK-2".to_string()]));
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan_group.endpoint,
+            &plan_group.nodes,
+            &plan_group.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(results[0].delay_ms, Some(123));
+        let requests = server.take_requests();
+        assert!(!requests.is_empty(), "probe sent no HTTP requests");
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("GET /proxies/Provider-HK-2/delay?")),
+            "{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|line| !line.contains("Provider-HK-1")),
+            "fresh probe must not request a stale provider member: {requests:?}"
+        );
+        assert!(book.finish_node_test(
+            &plan_group,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-2".into(),
+                delay_ms: None,
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan_group);
+
+        // Failed retest for the displayed group must use the fresh controller
+        // catalog and its own HK-2 failure record, not the old cached HK-1.
+        std::thread::sleep(Duration::from_millis(25));
+        let yaml_failed_group = book.probe_kernel_yaml().unwrap();
+        let rendered_failed_group: Value = serde_yaml::from_str(&yaml_failed_group).unwrap();
+        assert_eq!(
+            rendered_failed_group["proxy-groups"][0]["name"].as_str(),
+            Some(shown_group.as_str())
+        );
+        attach(&mut runtime, &shown_group, &["Provider-HK-2"], 52);
+        let NodeTestPrep::Plan(plan_failed_group) = book.prepare_probe_node_test(
+            NodeTestScope::Failed(Some(&shown_group)),
+            &mut runtime,
+            &yaml_failed_group,
+        ) else {
+            panic!("failed retest must resolve the fresh failed member")
+        };
+        assert_eq!(plan_failed_group.nodes, ["Provider-HK-2"]);
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan_failed_group.endpoint,
+            &plan_failed_group.nodes,
+            &plan_failed_group.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(results[0].delay_ms, Some(123));
+        let requests = server.take_requests();
+        assert!(!requests.is_empty(), "probe sent no HTTP requests");
+        assert!(
+            requests
+                .iter()
+                .all(|line| line.starts_with("GET /proxies/Provider-HK-2/delay?")),
+            "{requests:?}"
+        );
+        assert!(book.finish_node_test(
+            &plan_failed_group,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-2".into(),
+                delay_ms: None,
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan_failed_group);
+
+        // Global failed retest must also use HK-2 and commit under the shown group.
+        std::thread::sleep(Duration::from_millis(25));
+        let yaml_failed_all = book.probe_kernel_yaml().unwrap();
+        let rendered_failed_all: Value = serde_yaml::from_str(&yaml_failed_all).unwrap();
+        assert_eq!(
+            rendered_failed_all["proxy-groups"][0]["name"].as_str(),
+            Some(shown_group.as_str())
+        );
+        attach(&mut runtime, &shown_group, &["Provider-HK-2"], 53);
+        let NodeTestPrep::Plan(plan_failed_all) = book.prepare_probe_node_test(
+            NodeTestScope::Failed(None),
+            &mut runtime,
+            &yaml_failed_all,
+        ) else {
+            panic!("global failed retest must use the fresh failed member")
+        };
+        assert_eq!(plan_failed_all.nodes, ["Provider-HK-2"]);
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan_failed_all.endpoint,
+            &plan_failed_all.nodes,
+            &plan_failed_all.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(results[0].delay_ms, Some(123));
+        let requests = server.take_requests();
+        assert!(!requests.is_empty(), "probe sent no HTTP requests");
+        assert!(
+            requests
+                .iter()
+                .all(|line| line.starts_with("GET /proxies/Provider-HK-2/delay?")),
+            "{requests:?}"
+        );
+        assert!(book.finish_node_test(
+            &plan_failed_all,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK-2".into(),
+                delay_ms: Some(64),
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan_failed_all);
+        let _ = server.finish();
+
+        let snapshot = book.snapshot();
+        assert!(snapshot.node_catalog.iter().all(|group| group.name == shown_group));
+        let group = snapshot
+            .node_catalog
+            .into_iter()
+            .find(|group| group.name == shown_group)
+            .unwrap();
+        assert_eq!(group.nodes.len(), 1);
+        assert_eq!(group.nodes[0].name, "Provider-HK-2");
+        assert_eq!(group.nodes[0].delay_ms, Some(64));
+        assert!(!group.nodes[0].failed);
+    }
+
+    #[test]
+    fn dynamic_js_node_rename_keeps_snapshot_node_and_requests_it() {
+        let dir = temp_dir("dynamic-js-node-rename");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "DynamicNode",
+            "mixed-port: 7890\nproxies:\n  - {name: 'Dynamic-HK', type: ss, server: 1.1.1.1, port: 443}\nproxy-groups:\n  - {name: Main, type: select, proxies: ['Dynamic-HK']}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        book.save_override(
+            &id,
+            "function main(config) { const stamp = Date.now(); const node = 'Dynamic-HK-' + stamp; config.proxies[0].name = node; config['proxy-groups'][0].name = 'Main-' + stamp; config['proxy-groups'][0].proxies = [node]; return config }",
+        );
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+        let snapshot = book.snapshot();
+        let shown_group = snapshot.node_catalog[0].name.clone();
+        let shown_node = snapshot.node_catalog[0].nodes[0].name.clone();
+        assert!(shown_group.starts_with("Main-"));
+        assert!(shown_node.starts_with("Dynamic-HK-"));
+        std::thread::sleep(Duration::from_millis(25));
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let rendered: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(rendered["proxy-groups"][0]["name"].as_str(), Some(shown_group.as_str()));
+        assert_eq!(rendered["proxies"][0]["name"].as_str(), Some(shown_node.as_str()));
+
+        let server = ProbeController::start();
+        let endpoint = server.endpoint("probe");
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert(shown_group.clone(), vec![shown_node.clone()]);
+        runtime.attach_test_controller(endpoint.clone(), catalog, 61);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("dynamic node probe must produce a plan")
+        };
+        assert_eq!(plan.nodes, [shown_node.clone()]);
+        assert!(plan.groups.iter().any(|(name, _)| name == &shown_group));
+        let results = nodes::fetch_provider_delays_cancellable(
+            &plan.endpoint,
+            &plan.nodes,
+            &plan.catalog,
+            None,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(results[0].delay_ms, Some(123));
+        let requests = server.take_requests();
+        let expected = format!("GET /proxies/{shown_node}/delay?");
+        assert!(
+            requests.iter().any(|line| line.starts_with(&expected)),
+            "expected request for {expected:?}, got {requests:?}"
+        );
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay {
+                name: shown_node.clone(),
+                delay_ms: Some(77),
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        let _ = server.finish();
+
+        let snapshot = book.snapshot();
+        let group = snapshot
+            .node_catalog
+            .into_iter()
+            .find(|group| group.name == shown_group)
+            .expect("dynamic group name must remain stable");
+        assert_eq!(group.nodes[0].name, shown_node);
+        assert_eq!(group.nodes[0].delay_ms, Some(77));
+    }
+
+    #[test]
+    fn select_node_and_single_node_test_keep_surrounding_whitespace() {
+        let dir = temp_dir("whitespace-node-names");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Spaced",
+            "mixed-port: 7890\nproxies:\n  - {name: ' Child ', type: ss, server: 1.1.1.1, port: 443}\n  - {name: Other, type: ss, server: 1.1.1.2, port: 443}\nproxy-groups:\n  - {name: ' Main ', type: select, proxies: [' Child ', Other]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        book.active_id = Some(id.clone());
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        let selected = book.select_node(" Main ", " Child ", &mut stopped);
+        assert!(selected.nodes_error.is_none(), "{:?}", selected.nodes_error);
+        let target = book.nodes_target().unwrap();
+        assert_eq!(
+            book.target_selected(target).get(" Main ").map(String::as_str),
+            Some(" Child ")
+        );
+        let snapshot = book.snapshot();
+        let group = snapshot
+            .node_catalog
+            .iter()
+            .find(|group| group.name == " Main ")
+            .expect("group name with surrounding whitespace must stay intact");
+        assert_eq!(group.nodes[0].name, " Child ");
+        assert!(group.nodes[0].selected);
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 17697,
+                secret: "probe".into(),
+            },
+            nodes::RuntimeCatalog::default(),
+            72,
+        );
+        let NodeTestPrep::Plan(plan) = book.prepare_probe_node_test(
+            NodeTestScope::Single(" Child "),
+            &mut runtime,
+            &yaml,
+        ) else {
+            panic!("single node test must keep the surrounding spaces")
+        };
+        assert_eq!(plan.nodes, [" Child "]);
+        assert!(plan
+            .groups
+            .iter()
+            .any(|(name, members)| name == " Main " && members.contains(&" Child ".to_string())));
+    }
+
+    #[test]
+    fn offline_probe_preserves_whitespace_proxy_group_names() {
+        let dir = temp_dir("whitespace-group-offline-probe");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local(
+            "Spaced",
+            "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: ' Main ', type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n",
+        );
+        let id = book.profiles[0].id.clone();
+        let mut live = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut live);
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.sync_runtime_view(&mut stopped, false);
+
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let rendered: Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(rendered["proxy-groups"][0]["name"].as_str(), Some(" Main "));
+        let catalog = nodes::runtime_catalog(&serde_json::json!({"proxies": {
+            " Main ": {"type": "Selector", "all": ["Airport-HK"], "now": "Airport-HK"},
+            "Airport-HK": {"type": "Shadowsocks"}
+        }}))
+        .unwrap();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 17696,
+            secret: "probe".into(),
+        };
+        runtime.attach_test_controller(endpoint.clone(), catalog.clone(), 70);
+        let NodeTestPrep::Plan(plan_all) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut runtime, &yaml)
+        else {
+            panic!("provider-only whitespace group must yield an offline plan")
+        };
+        assert_eq!(plan_all.nodes, ["Airport-HK"]);
+        assert!(plan_all
+            .groups
+            .iter()
+            .any(|(name, members)| name == " Main " && members == &vec!["Airport-HK".to_string()]));
+        assert!(book.finish_node_test(
+            &plan_all,
+            Ok(vec![NodeDelay {
+                name: "Airport-HK".into(),
+                delay_ms: Some(55),
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan_all);
+
+        let snapshot = book.snapshot();
+        let group = snapshot
+            .node_catalog
+            .iter()
+            .find(|group| group.name == " Main ")
+            .expect("snapshot must keep the exact group name");
+        assert_eq!(group.nodes.len(), 1);
+        assert_eq!(group.nodes[0].name, "Airport-HK");
+        assert_eq!(group.nodes[0].delay_ms, Some(55));
+
+        // Testing the group by its exact name hits the same provider group.
+        runtime.attach_test_controller(endpoint, catalog, 71);
+        let NodeTestPrep::Plan(plan_group) = book.prepare_probe_node_test(
+            NodeTestScope::Group(" Main "),
+            &mut runtime,
+            &yaml,
+        ) else {
+            panic!("whitespace group test must resolve the provider group")
+        };
+        assert_eq!(plan_group.nodes, ["Airport-HK"]);
+        assert!(plan_group
+            .groups
+            .iter()
+            .any(|(name, _)| name == " Main "));
+        assert!(book.finish_node_test(
+            &plan_group,
+            Ok(vec![NodeDelay {
+                name: "Airport-HK".into(),
+                delay_ms: Some(66),
+            }]),
+            &mut runtime,
+            None,
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan_group);
+        let snapshot = book.snapshot();
+        let group = snapshot
+            .node_catalog
+            .into_iter()
+            .find(|group| group.name == " Main ")
+            .unwrap();
+        assert_eq!(group.nodes[0].delay_ms, Some(66));
+    }
+
+    #[test]
+    fn node_test_attached_session_uses_controller_groups_without_a_launch_base() {
+        let dir = temp_dir("node-test-attached-session");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Local", "mixed-port: 7890\nproxy-groups:\n  - {name: Local, type: select, proxies: [Old]}\n");
+        book.active_id = Some(book.profiles[0].id.clone());
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Live".into(), vec!["HK".into()]);
+        catalog.members.insert("GLOBAL".into(), vec!["Live".into()]);
+        catalog
+            .members
+            .insert("BILLOW-PROBE-2".into(), vec!["Internal".into()]);
+        runtime.attach_test_controller(
+            ControllerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 17699,
+                secret: "probe".into(),
+            },
+            catalog,
+            1,
+        );
+        let session = runtime.kernel_session();
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_node_test(NodeTestScope::All, &mut runtime, session)
+        else {
+            panic!("expected controller-backed plan")
+        };
+        assert_eq!(plan.nodes, ["HK"]);
+        let snapshot = book.snapshot();
+        assert_eq!(snapshot.node_catalog[0].name, "Live");
+        assert_eq!(snapshot.node_catalog[0].nodes[0].name, "HK");
+    }
+
+    #[test]
+    fn offline_probe_unconfirmed_refresh_preserves_catalog_until_script_execution_changes() {
+        let dir = temp_dir("probe-unconfirmed-refresh");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Preview", &config(7890));
+        let mut stopped = CustomTestKernel::default();
+        book.override_library.items.push(OverrideItem {
+            id: "remote".into(),
+            source_kind: OverrideSourceKind::Remote,
+            url: "https://example.com/override.js".into(),
+            interval_hours: 6,
+            enabled: true,
+            global: true,
+            content: "function main(config) { return config }".into(),
+            ..Default::default()
+        });
+        assert_eq!(book.due_remote_override_ids(now_ms()), ["remote"]);
+        let request = book.prepare_override_refresh("remote").unwrap();
+        let before = book.current_node_test_inputs();
+        cache_test_catalog(&mut book, Arc::default());
+        let script = "function main(config) { config['mixed-port'] = 7891; return config }";
+        book.finish_override_refresh(&request, Ok(script.into()), &mut stopped);
+        let item = &book.override_library.items[0];
+        assert_eq!(item.content, script);
+        assert!(item.needs_script_confirmation());
+        assert!(before == book.current_node_test_inputs());
+        assert!(book.has_offline_probe_catalog());
+
+        let sha = item.content_sha256();
+        book.confirm_override_script("remote", &sha, &mut stopped)
+            .unwrap();
+        assert!(!book.has_offline_probe_catalog());
+        let confirmed = book.current_node_test_inputs();
+        cache_test_catalog(&mut book, Arc::default());
+        book.finish_override_refresh(&request, Ok(script.replace("7891", "7892")), &mut stopped);
+        assert!(book.override_library.items[0].needs_script_confirmation());
+        assert!(confirmed != book.current_node_test_inputs());
+        assert!(!book.has_offline_probe_catalog());
+    }
+
+    #[test]
+    fn offline_probe_draft_is_not_applied_until_successful_activation() {
+        let dir = temp_dir("probe-draft");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Preview", &config(7890));
+        let id = book.profiles[0].id.clone();
+        let before = book.current_node_test_inputs();
+        cache_test_catalog(&mut book, Arc::default());
+        let draft = "mixed-port: 7891";
+        book.save_override(&id, draft);
+        assert_eq!(book.profiles[0].override_text, draft);
+        assert!(book.profiles[0].applied_override.is_empty());
+        assert!(before == book.current_node_test_inputs());
+        assert!(book.has_offline_probe_catalog());
+        let mut kernel = CustomTestKernel::default();
+        book.enable(&id, &RejectSource, &mut kernel);
+        assert_eq!(book.profiles[0].applied_override, draft);
+        assert_eq!(port_of(&kernel.loaded[0]), 7891);
+        assert!(!book.has_offline_probe_catalog());
+        assert!(before != book.current_node_test_inputs());
+    }
+
+    #[test]
+    fn offline_probe_skips_inactive_bindings_and_disabled_custom_edits() {
+        let dir = temp_dir("probe-inactive-inputs");
+        let mut book = ProfileBook::open(&dir.0);
+        book.add_local("Preview", "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\n");
+        let id = book.profiles[0].id.clone();
+        let mut stopped = CustomTestKernel::default();
+        let imported = book
+            .import_custom_nodes(
+                "socks5://127.0.0.1:1080#Enabled\nsocks5://127.0.0.1:1081#Disabled",
+                None,
+                &mut stopped,
+            )
+            .unwrap();
+        let disabled = imported.imported[1].id.clone();
+        book.set_custom_node_enabled(&disabled, false, &mut stopped)
+            .unwrap();
+        book.override_library.items = vec![
+            OverrideItem {
+                id: "disabled".into(),
+                enabled: false,
+                content: "mixed-port: 7891".into(),
+                ..Default::default()
+            },
+            OverrideItem {
+                id: "pending".into(),
+                enabled: true,
+                source_kind: OverrideSourceKind::Remote,
+                content: "function main(config) { return config }".into(),
+                ..Default::default()
+            },
+        ];
+        let mut probe = ProcessRuntime::new(&dir.0);
+        let mut previous = nodes::RuntimeCatalog::default();
+        previous.members.insert("Main".into(), vec!["Old".into()]);
+        cache_test_catalog(&mut book, Arc::new(previous));
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["HK".into()]);
+        let yaml = book.probe_kernel_yaml().unwrap();
+        probe.attach_test_controller(nodes::controller_from_yaml(&yaml).unwrap(), catalog, 1);
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut probe, &yaml)
+        else {
+            panic!("expected provider plan")
+        };
+        assert_eq!(book.active_node_catalog().members["Main"], ["Old"]);
+        assert!(plan.nodes.iter().any(|node| node == "HK"));
+        book.set_profile_overrides(&id, vec!["disabled".into(), "pending".into()], &mut stopped)
+            .unwrap();
+        assert!(book.has_offline_probe_catalog());
+        let edit = |name: &str| SaveCustomNodeInput {
+            id: Some(disabled.clone()),
+            name: Some(name.into()),
+            enabled: false,
+            note: String::new(),
+            dialer: DialerTarget::Direct,
+            simple: None,
+            raw_yaml: None,
+        };
+        book.save_custom_node(edit("Edited"), &mut stopped).unwrap();
+        assert_eq!(book.custom_nodes.nodes[1].name, "Edited");
+        assert!(book.has_offline_probe_catalog());
+        assert!(book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
+        book.retain_offline_probe_catalog(&plan);
+        assert_eq!(book.active_node_catalog().members["Main"], ["HK"]);
+        book.set_custom_node_enabled(&disabled, true, &mut stopped)
+            .unwrap();
+        assert!(!book.has_offline_probe_catalog());
+        assert!(!book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
+        book.set_custom_node_enabled(&disabled, false, &mut stopped)
+            .unwrap();
+        book.enable(&id, &RejectSource, &mut stopped);
+        book.save_custom_node(edit("EditedAgain"), &mut stopped)
+            .unwrap();
+        assert_eq!(
+            stopped.loaded.len(),
+            1,
+            "no live reload for a disabled node"
+        );
+    }
+
+    #[test]
+    fn offline_probe_preview_survives_unrelated_remote_refresh_rollback_and_deletion() {
+        let dir = temp_dir("offline-preview-mutations");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local("Other", &config(7891));
+        book.add_local("Preview", "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\n");
+        let other = book.profiles[0].id.clone();
+        let preview = book.profiles[1].id.clone();
+        book.active_id = None;
+        book.override_library.items.push(OverrideItem {
+            id: "remote".into(),
+            source_kind: OverrideSourceKind::Remote,
+            url: "https://example.com/override".into(),
+            enabled: true,
+            global: false,
+            content: "mixed-port: 7892".into(),
+            ..Default::default()
+        });
+        book.profiles[0].override_ids.push("remote".into());
+        let request = book.prepare_override_refresh("remote").unwrap();
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog
+            .members
+            .insert("Main".into(), vec!["Provider-HK".into()]);
+        let mut probe = ProcessRuntime::new(&dir.0);
+        probe.attach_test_controller(
+            ControllerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 17695,
+                secret: "probe".into(),
+            },
+            catalog,
+            1,
+        );
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut probe, &yaml)
+        else {
+            panic!("expected preview plan")
+        };
+        assert_eq!(plan.profile_id, preview);
+        book.finish_override_refresh(&request, Ok("mixed-port: 7893".into()), &mut stopped);
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay {
+                name: "Provider-HK".into(),
+                delay_ms: Some(33)
+            },]),
+            &mut probe,
+            None
+        ));
+        book.sync_runtime_view(&mut stopped, false);
+        book.retain_offline_probe_catalog(&plan);
+        book.finish_override_refresh(&request, Ok("mixed-port: 7894".into()), &mut stopped);
+        assert_eq!(book.override_library.items[0].content, "mixed-port: 7894");
+        assert!(book.has_offline_probe_catalog());
+        let snapshot = book
+            .capture_profile_snapshot(0, SnapshotTrigger::ManualRollback)
+            .unwrap();
+        book.save_profile_content(&other, &config(7895), &mut stopped);
+        book.rollback_snapshot(&snapshot.id, &RejectSource, &mut stopped)
+            .unwrap();
+        assert_eq!(book.profiles[0].content, config(7891));
+        book.delete_profile(&other);
+        assert!(
+            book.rollback_snapshot(&snapshot.id, &RejectSource, &mut stopped)
+                .is_err()
+        );
+        book.override_library.items[0].enabled = false;
+        book.override_library.items[0].global = true;
+        book.finish_override_refresh(&request, Ok("mixed-port: 7896".into()), &mut stopped);
+        let main = book
+            .snapshot()
+            .node_catalog
+            .into_iter()
+            .find(|g| g.name == "Main")
+            .unwrap();
+        assert_eq!(main.nodes[0].name, "Provider-HK");
+        assert_eq!(main.nodes[0].delay_ms, Some(33));
+        assert!(book.active_id.is_none());
+        book.override_library.items[0].enabled = true;
+        book.finish_override_refresh(&request, Ok("mixed-port: 7897".into()), &mut stopped);
+        assert!(
+            !book.has_offline_probe_catalog(),
+            "enabled global override affects preview"
+        );
+        book.retain_offline_probe_catalog(&plan);
+        assert!(
+            !book.has_offline_probe_catalog(),
+            "old plan cannot restore the catalog"
+        );
+    }
+
+    #[test]
+    fn offline_probe_tracks_transitive_composite_members_and_their_bound_overrides() {
+        let dir = temp_dir("offline-composite-inputs");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.add_local("Leaf", &config(7890));
+        book.add_local("Middle", &config(7891));
+        book.add_local(
+            "Root",
+            "mixed-port: 7892\nproxy-groups:\n  - {name: Main, type: select, proxies: [HK]}\n",
+        );
+        let leaf = book.profiles[0].id.clone();
+        for i in 1..=2 {
+            let member = book.profiles[i - 1].id.clone();
+            book.profiles[i].kind = ProfileKind::Composite;
+            book.profiles[i].composite = Some(CompositeConfig {
+                member_ids: vec![member],
+                ..Default::default()
+            });
+        }
+        book.active_id = None;
+        book.override_library.items.push(OverrideItem {
+            id: "leaf-only".into(),
+            source_kind: OverrideSourceKind::Remote,
+            url: "https://example.com/leaf".into(),
+            enabled: true,
+            global: false,
+            content: "mixed-port: 7893".into(),
+            ..Default::default()
+        });
+        book.profiles[0].override_ids.push("leaf-only".into());
+        let request = book.prepare_override_refresh("leaf-only").unwrap();
+        let mut probe = ProcessRuntime::new(&dir.0);
+        probe.attach_test_controller(
+            ControllerEndpoint {
+                host: "127.0.0.1".into(),
+                port: 17696,
+                secret: "probe".into(),
+            },
+            nodes::RuntimeCatalog::default(),
+            1,
+        );
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let NodeTestPrep::Plan(plan) =
+            book.prepare_probe_node_test(NodeTestScope::All, &mut probe, &yaml)
+        else {
+            panic!("expected composite plan")
+        };
+        let mut stopped = FakeKernel {
+            running: None,
+            fail: false,
+            calls: 0,
+        };
+        book.profiles[0].content = config(7895);
+        assert!(!book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
+        book.profiles[0].content = config(7890);
+        book.retain_offline_probe_catalog(&plan);
+        assert!(book.has_offline_probe_catalog());
+        book.finish_override_refresh(&request, Ok("mixed-port: 7894".into()), &mut stopped);
+        assert!(!book.has_offline_probe_catalog());
+        assert!(!book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
+        book.retain_offline_probe_catalog(&plan);
+        assert!(!book.has_offline_probe_catalog());
+        book.finish_override_refresh(&request, Ok("mixed-port: 7893".into()), &mut stopped);
+        book.retain_offline_probe_catalog(&plan);
+        assert!(book.has_offline_probe_catalog());
+        book.delete_profile(&leaf);
+        assert!(!book.has_offline_probe_catalog());
+        assert!(!book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
+    }
+
+    #[test]
+    fn offline_probe_plan_commits_delays_without_a_connected_session() {
+        let dir = temp_dir("offline-probe-node-test");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        let yaml = r#"
+mode: rule
+mixed-port: 7890
+proxies:
+  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443 }
+  - { name: JP-1, type: ss, server: 1.1.1.2, port: 443 }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [HK-1, JP-1]
+rules:
+  - MATCH,Main
+"#;
+        let snap = book.add_local("A", yaml);
+        let id = snap.profiles[0].id.clone();
+        book.active_id = Some(id);
+
+        // The throwaway probe config keeps the profile's proxies/groups but
+        // disables every local listener and still exposes a controller.
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+        let probe_value: Value = serde_yaml::from_str(&probe_yaml).unwrap();
+        assert_eq!(probe_value["mixed-port"].as_i64(), Some(0));
+        assert_eq!(probe_value["port"].as_i64(), Some(0));
+        assert_eq!(probe_value["socks-port"].as_i64(), Some(0));
+        assert!(probe_value.get("listeners").is_none());
+        assert!(nodes::controller_from_yaml(&probe_yaml).is_some());
+
+        let mut probe = ProcessRuntime::new(&dir.0);
+        let endpoint = ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port: 17691,
+            secret: String::new(),
+        };
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["HK-1".into(), "JP-1".into()]);
+        probe.attach_test_controller(endpoint.clone(), catalog, 7);
+        assert!(!book.kernel_running && !book.connected, "the book stays disconnected");
+
+        let plan = match book.prepare_probe_node_test(NodeTestScope::All, &mut probe, &probe_yaml) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(snapshot) => panic!("expected probe plan: {:?}", snapshot.nodes_error),
+        };
+        assert!(plan.ephemeral());
+        assert!(plan.session.is_none());
+        assert_eq!(plan.nodes, ["HK-1", "JP-1"]);
+        assert!(book.finish_node_test(
+            &plan,
+            Ok(vec![
+                NodeDelay { name: "HK-1".into(), delay_ms: Some(55) },
+                NodeDelay { name: "JP-1".into(), delay_ms: None },
+            ]),
+            &mut probe,
+            None,
+        ));
+        assert!(!book.kernel_running && !book.connected, "committing does not connect the book");
+        let main_group = book.snapshot().node_catalog.into_iter().find(|g| g.name == "Main").unwrap();
+        let hk = main_group.nodes.into_iter().find(|n| n.name == "HK-1").unwrap();
+        assert_eq!(hk.delay_ms, Some(55));
+        assert!(!hk.failed);
+
+        // A live connection that started while probing invalidates the result.
+        book.connected = true;
+        book.kernel_running = true;
+        assert!(!book.finish_node_test(
+            &plan,
+            Ok(vec![NodeDelay { name: "HK-1".into(), delay_ms: Some(999) }]),
+            &mut probe,
+            None,
+        ));
+    }
+
+    /// Real-kernel smoke for P1-1: a probe config disables every TCP inbound, so the
+    /// Rust kernel reports `listen=...:0`. Startup must become ready through the
+    /// loopback controller (not by dialing port 0) and finish far below the old 25s timeout.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    #[ignore = "requires BILLOW_TEST_RUST_KERNEL and BILLOW_TEST_RESOURCES"]
+    fn rust_real_kernel_offline_probe_starts_through_loopback_controller() {
+        let rust = PathBuf::from(std::env::var_os("BILLOW_TEST_RUST_KERNEL").expect("BILLOW_TEST_RUST_KERNEL"));
+        let resources = PathBuf::from(std::env::var_os("BILLOW_TEST_RESOURCES").expect("BILLOW_TEST_RESOURCES"));
+        let dir = temp_dir("rust-real-kernel-offline-probe");
+        let mut book = ProfileBook::open(dir.0.join("book"));
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml = r#"
+mode: rule
+mixed-port: 7890
+proxies:
+  - { name: Local, type: ss, server: 127.0.0.1, port: 9, cipher: aes-128-gcm, password: probe }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [Local]
+rules:
+  - MATCH,Main
+"#;
+        let snapshot = book.add_local("Probe", yaml);
+        book.active_id = Some(snapshot.profiles[0].id.clone());
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+
+        let mut runtime = ProcessRuntime::new(dir.0.join("runtime"));
+        runtime.home_dir = dir.0.join("home");
+        runtime.set_bundled_resources(resources);
+        runtime.set_rust_kernel_path(Some(rust));
+        runtime.engine = Engine::Rust;
+        let mut probe = runtime.probe_runtime();
+        let started = Instant::now();
+        probe.start_or_reload_with(&probe_yaml, true).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "probe kernel startup took {:?}", started.elapsed());
+        let endpoint = probe.controller.clone().expect("probe controller endpoint");
+        assert!(nodes::listeners_ready(&endpoint, None, false), "probe controller must be ready with listeners disabled");
+        let plan = match book.prepare_probe_node_test(NodeTestScope::All, &mut probe, &probe_yaml) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(snapshot) => panic!("expected probe plan: {:?}", snapshot.nodes_error),
+        };
+        assert!(plan.ephemeral());
+        assert_eq!(plan.nodes, ["Local"]);
+        probe.stop_probe();
+    }
+
+    #[test]
+    fn offline_probe_cache_is_invalidated_by_custom_node_delete_and_disable() {
+        use std::sync::Arc;
+        let dir = temp_dir("offline-custom-invalidate");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let make_input = |name: &str| SaveCustomNodeInput {
+            id: None,
+            name: Some(name.into()),
+            raw_yaml: Some(
+                "type: ss\nserver: 1.2.3.4\nport: 443\ncipher: aes-128-gcm\npassword: p\n".into(),
+            ),
+            simple: None,
+            enabled: true,
+            note: String::new(),
+            dialer: custom_nodes::DialerTarget::Direct,
+        };
+        book.save_custom_node(make_input("CustomA"), &mut kernel).unwrap();
+        book.save_custom_node(make_input("CustomB"), &mut kernel).unwrap();
+        let nodes = book.snapshot().custom_nodes.nodes.clone();
+        assert_eq!(nodes.len(), 2);
+        let (id_a, name_a) = (nodes[0].id.clone(), nodes[0].name.clone());
+        let (id_b, name_b) = (nodes[1].id.clone(), nodes[1].name.clone());
+        book.active_id = Some(CUSTOM_PROFILE_ID.to_string());
+
+        let offline = || {
+            let group = custom_nodes::STANDALONE_SELECT_GROUP;
+            let auto = custom_nodes::STANDALONE_AUTO_GROUP;
+            let mut proxies = serde_json::Map::new();
+            proxies.insert(
+                group.into(),
+                serde_json::json!({"type":"Selector","all":[name_a, name_b],"now":name_a}),
+            );
+            proxies.insert(
+                auto.into(),
+                serde_json::json!({"type":"URLTest","all":[name_a, name_b],"now":name_a}),
+            );
+            proxies.insert(name_a.clone(), serde_json::json!({"type":"Shadowsocks"}));
+            proxies.insert(name_b.clone(), serde_json::json!({"type":"Shadowsocks"}));
+            Arc::new(nodes::runtime_catalog(&serde_json::json!({"proxies": proxies})).unwrap())
+        };
+
+        // Deleting A must drop the retained offline catalog so A disappears
+        // from the group instead of being served from the stale member list.
+        cache_test_catalog(&mut book, offline());
+        let before = book.snapshot();
+        let group_before = before
+            .node_catalog
+            .iter()
+            .find(|group| group.name == custom_nodes::STANDALONE_SELECT_GROUP)
+            .expect("custom select group");
+        assert!(group_before.nodes.iter().any(|node| node.name == name_a));
+        book.delete_custom_node(&id_a, &mut kernel).unwrap();
+        assert!(book.offline_probe_catalog.is_none(), "deleting a custom node must drop the offline probe catalog");
+        let after = book.snapshot();
+        assert!(
+            after
+                .node_catalog
+                .iter()
+                .find(|group| group.name == custom_nodes::STANDALONE_SELECT_GROUP)
+                .is_some_and(|group| group.nodes.iter().any(|node| node.name == name_b)
+                    && group.nodes.iter().all(|node| node.name != name_a)),
+            "deleted node must not remain selectable in node views"
+        );
+
+        // Disabling the remaining node must clear the cache and hide it too.
+        cache_test_catalog(&mut book, offline());
+        book.set_custom_node_enabled(&id_b, false, &mut kernel).unwrap();
+        assert!(book.offline_probe_catalog.is_none(), "disabling a custom node must drop the offline probe catalog");
+        let after_disable = book.snapshot();
+        assert!(
+            after_disable
+                .node_catalog
+                .iter()
+                .all(|group| group.nodes.iter().all(|node| node.name != name_b)),
+            "disabled node must not remain in node views"
+        );
+    }
+
+    #[test]
+    fn offline_probe_cache_is_invalidated_by_override_enable_toggle() {
+        use std::sync::Arc;
+        let dir = temp_dir("offline-override-invalidate");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let added = book.add_local("P", &config(7890));
+        let profile_id = added.profiles[0].id.clone();
+        book.active_id = Some(profile_id.clone());
+        let saved = book
+            .save_override_item(
+                SaveOverrideItemInput {
+                    id: None,
+                    name: "ItemA".into(),
+                    source_kind: OverrideSourceKind::Local,
+                    global: false,
+                    enabled: true,
+                    content: "mixed-port: 7891\n".into(),
+                    url: String::new(),
+                    user_agent: String::new(),
+                    interval_hours: 0,
+                    confirm_script_sha256: None,
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        let id = saved.override_library[0].id.clone();
+        let catalog = Arc::new(
+            nodes::runtime_catalog(&serde_json::json!({"proxies": {
+                "Proxy": {"type": "Selector", "all": ["Old"], "now": "Old"},
+                "Old": {"type": "Shadowsocks"}
+            }}))
+            .unwrap(),
+        );
+        cache_test_catalog(&mut book, Arc::clone(&catalog));
+        book.set_override_item_enabled(&id, false, &mut kernel)
+            .unwrap();
+        assert!(
+            book.has_offline_probe_catalog(),
+            "unbound override must not affect this profile"
+        );
+        book.set_override_item_enabled(&id, true, &mut kernel)
+            .unwrap();
+        book.set_profile_overrides(&profile_id, vec![id.clone()], &mut kernel)
+            .unwrap();
+        assert!(
+            !book.has_offline_probe_catalog(),
+            "binding an enabled override changes the target"
+        );
+        cache_test_catalog(&mut book, catalog);
+        book.set_override_item_enabled(&id, false, &mut kernel).unwrap();
+        assert!(book.offline_probe_catalog.is_none(), "override toggle must drop the offline probe catalog");
+    }
+
+    #[test]
+    fn renaming_profile_invalidates_offline_catalog_and_rejects_in_flight_plan() {
+        use std::sync::Arc;
+        let dir = temp_dir("offline-rename-invalidate");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml = "mixed-port: 7890\nmode: rule\nproxies:\n  - {name: HK, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p}\n  - {name: JP, type: ss, server: 1.1.1.2, port: 443, cipher: aes-128-gcm, password: p}\nproxy-groups:\n  - {name: Airport, type: select, proxies: [HK, JP]}\nrules:\n  - MATCH,Airport\n";
+        let added = book.add_local("Airport-A", yaml);
+        let profile_id = added.profiles[0].id.clone();
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let saved = book
+            .save_override_item(
+                SaveOverrideItemInput {
+                    id: None,
+                    name: "NameSwitchJS".into(),
+                    source_kind: OverrideSourceKind::Local,
+                    global: false,
+                    enabled: true,
+                    content: "function main(config, name) {\n  config['proxy-groups'][0].proxies = name === 'Airport-A' ? ['HK'] : ['JP']\n  return config\n}\n".into(),
+                    url: String::new(),
+                    user_agent: String::new(),
+                    interval_hours: 0,
+                    confirm_script_sha256: None,
+                },
+                &mut kernel,
+            )
+            .unwrap();
+        let override_id = saved.override_library[0].id.clone();
+        book.set_profile_overrides(&profile_id, vec![override_id], &mut kernel).unwrap();
+        book.active_id = Some(profile_id.clone());
+
+        let catalog = Arc::new(
+            nodes::runtime_catalog(&serde_json::json!({"proxies": {
+                "Airport": {"all": ["HK", "JP"], "now": "HK", "type": "Selector"},
+                "HK": {"type": "Shadowsocks"},
+                "JP": {"type": "Shadowsocks"}
+            }}))
+            .unwrap(),
+        );
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port: 17691, secret: String::new() },
+            (*catalog).clone(),
+            1,
+        );
+        book.kernel_running = true;
+        let session = runtime.kernel_session();
+        let plan = match book.prepare_node_test(NodeTestScope::All, &mut runtime, session) {
+            NodeTestPrep::Plan(plan) => plan,
+            NodeTestPrep::Immediate(snapshot) => panic!("expected plan: {:?}", snapshot.nodes_error),
+        };
+        cache_test_catalog(&mut book, Arc::clone(&catalog));
+
+        let renamed = book.rename_profile(&profile_id, "Airport-B");
+        assert_eq!(renamed.profiles[0].name, "Airport-B");
+        assert!(book.offline_probe_catalog.is_none(), "renaming must drop the offline probe catalog");
+        assert!(
+            !book.finish_node_test(
+                &plan,
+                Ok(vec![NodeDelay { name: "HK".into(), delay_ms: Some(31) }]),
+                &mut runtime,
+                session,
+            ),
+            "an in-flight plan from before the rename must not commit"
+        );
+        // Inspect the stopped-state node catalog without the old live runtime catalog.
+        book.kernel_running = false;
+        book.runtime_catalog = Arc::default();
+        let after = book.snapshot();
+        let group = after.node_catalog.iter().find(|group| group.name == "Airport").unwrap();
+        let names: Vec<&str> = group.nodes.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, ["JP"], "name-dependent JS override must determine the new members");
+        assert!(group.nodes.iter().all(|node| node.delay_ms.is_none() && !node.failed));
+    }
+
+    fn serve_staged_providers(
+        stages: Vec<&'static str>,
+    ) -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_thread = Arc::clone(&requests);
+        let handle = std::thread::spawn(move || {
+            let mut index = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(stream) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 2048];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            request.extend_from_slice(&buf[..n]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                requests_thread.fetch_add(1, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&request);
+                let body = if request.starts_with("GET /providers/proxies ")
+                    && request.contains("Bearer probe-secret")
+                {
+                    stages
+                        .get(index)
+                        .copied()
+                        .or_else(|| stages.last().copied())
+                        .unwrap_or(r#"{"providers":{}}"#)
+                } else {
+                    r#"{"providers":{}}"#
+                };
+                index += 1;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, stop, requests, handle)
+    }
+
+    #[test]
+    fn offline_probe_waits_for_mixed_case_provider_references() {
+        let dir = temp_dir("probe-mixed-case-wait");
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        for field in [
+            "Use: [airport]",
+            "Include-All-Providers: true",
+            "Include-All: true",
+        ] {
+            let (port, stop, requests, handle) = serve_staged_providers(vec![
+                r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]}}}"#,
+                r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{"name":"HK"}]}}}"#,
+            ]);
+            runtime.attach_test_controller(
+                ControllerEndpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                    secret: "probe-secret".into(),
+                },
+                nodes::RuntimeCatalog::default(),
+                1,
+            );
+            let yaml = format!(
+                "proxy-providers:\n  airport: {{type: http, url: 'https://example.com/a'}}\nproxy-groups:\n  - {{name: Main, type: select, {field}}}\n"
+            );
+            let waited =
+                wait_for_probe_providers(&mut runtime, &yaml, Duration::from_secs(2), None);
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap();
+            waited.unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 2, "{field}");
+        }
+    }
+
+    #[test]
+    fn offline_probe_waits_for_numeric_spaced_and_mixed_provider_references() {
+        let dir = temp_dir("probe-literal-provider-wait");
+        for (references, expected) in [
+            ("[123]", 2),
+            ("[' airport ']", 3),
+            ("[123, ' airport ', 12.5]", 4),
+        ] {
+            let (port, stop, requests, handle) = serve_staged_providers(vec![
+                r#"{"providers":{"airport":{"vehicleType":"Compatible","proxies":[{}]}}}"#,
+                r#"{"providers":{"123":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{}]}}}"#,
+                r#"{"providers":{"123":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{}]}," airport ":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{}]}}}"#,
+                r#"{"providers":{"123":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{}]}," airport ":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{}]},"1.25E+01":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{}]}}}"#,
+            ]);
+            let mut runtime = ProcessRuntime::new(&dir.0);
+            runtime.attach_test_controller(
+                ControllerEndpoint {
+                    host: "127.0.0.1".into(),
+                    port,
+                    secret: "probe-secret".into(),
+                },
+                nodes::RuntimeCatalog::default(),
+                1,
+            );
+            let mut book = ProfileBook::open(&dir.0);
+            book.add_local("Mixed", &format!(
+                "mixed-port: 7890\nproxy-providers:\n  '123': {{type: http}}\n  ' airport ': {{type: http}}\n  '1.25E+01': {{type: http}}\n  unused: {{type: file}}\nproxy-groups:\n  - {{name: Main, type: select, Use: {references}}}\n"
+            ));
+            let yaml = book.probe_kernel_yaml().unwrap();
+            let waited =
+                wait_for_probe_providers(&mut runtime, &yaml, Duration::from_secs(2), None);
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap();
+            waited.unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), expected, "{references}");
+        }
+    }
+
+    #[test]
+    fn offline_probe_waits_for_referenced_provider_nodes_before_planning() {
+        let dir = temp_dir("probe-waits-provider");
+        let (port, stop, requests, handle) = serve_staged_providers(vec![
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":null},"unused":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]}}}"#,
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]},"unused":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]}}}"#,
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{"name":"HK-1","type":"Shadowsocks"}]},"unused":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[]}}}"#,
+        ]);
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            9,
+        );
+        let yaml = r#"
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/airport.yaml
+  unused:
+    type: http
+    url: https://example.com/unused.yaml
+proxy-groups:
+  - { name: Main, type: select, use: [airport] }
+rules:
+  - MATCH,Main
+"#;
+        let started = Instant::now();
+        wait_for_probe_providers(&mut runtime, yaml, Duration::from_secs(2), None).unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(elapsed >= Duration::from_millis(250), "must wait through empty provider stages: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn offline_probe_waits_for_remote_init_even_when_fallback_payload_is_present() {
+        let dir = temp_dir("probe-waits-provider-fallback");
+        let (port, stop, requests, handle) = serve_staged_providers(vec![
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[{"name":"Fallback-1","type":"Shadowsocks"}]}}}"#,
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":[{"name":"Fallback-1","type":"Shadowsocks"}]}}}"#,
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{"name":"HK-1","type":"Shadowsocks"},{"name":"JP-1","type":"Shadowsocks"}]}}}"#,
+        ]);
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            9,
+        );
+        let yaml = r#"
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/airport.yaml
+    payload:
+      - { name: Fallback-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }
+proxy-groups:
+  - { name: Main, type: select, use: [airport] }
+rules:
+  - MATCH,Main
+"#;
+        let started = Instant::now();
+        wait_for_probe_providers(&mut runtime, yaml, Duration::from_secs(2), None).unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(elapsed >= Duration::from_millis(250), "fallback nodes must not finish the wait early: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn offline_probe_generated_yaml_ignores_nonzero_timestamp_until_remote_nodes_load() {
+        let dir = temp_dir("probe-provider-corrupt-cache");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml = r#"mixed-port: 7890
+mode: rule
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/airport.yaml
+    payload:
+      - { name: Fallback-1, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }
+proxy-groups:
+  - { name: Main, type: select, use: [airport] }
+rules:
+  - MATCH,Main
+"#;
+        let snapshot = book.add_local("Probe corrupt cache", yaml);
+        book.active_id = Some(snapshot.profiles[0].id.clone());
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+        let parsed: Value = serde_yaml::from_str(&probe_yaml).unwrap();
+        assert!(parsed["proxy-providers"]["airport"].get("payload").is_none());
+
+        // A corrupted local cache can leave a non-zero updatedAt while the
+        // fallback payload was already stripped from the probe YAML; empty
+        // proxies must keep the wait going until the remote nodes arrive.
+        let (port, stop, requests, handle) = serve_staged_providers(vec![
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[]}}}"#,
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:01Z","proxies":[{"name":"HK-1","type":"Shadowsocks"}]}}}"#,
+        ]);
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            14,
+        );
+        let started = Instant::now();
+        wait_for_probe_providers(&mut runtime, &probe_yaml, Duration::from_secs(2), None).unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(elapsed >= Duration::from_millis(90), "must wait for real remote nodes after nonzero timestamp: {elapsed:?}");
+    }
+
+    #[test]
+    fn offline_probe_provider_wait_is_bounded_when_nodes_never_load() {
+        let dir = temp_dir("probe-provider-timeout");
+        let (port, stop, requests, handle) = serve_staged_providers(vec![
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":null}}}"#,
+        ]);
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            10,
+        );
+        let yaml = r#"
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/airport.yaml
+proxy-groups:
+  - { name: Main, type: select, use: [airport] }
+rules:
+  - MATCH,Main
+"#;
+        let started = Instant::now();
+        let err = wait_for_probe_providers(&mut runtime, yaml, Duration::from_millis(250), None).unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(err.contains("订阅节点尚未加载完成"), "{err}");
+        assert!(elapsed >= Duration::from_millis(200), "must wait before giving up: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1500), "wait must stay bounded: {elapsed:?}");
+        assert!(requests.load(Ordering::SeqCst) >= 2);
+    }
+
+    fn serve_provider_slow_response(
+        body: &'static str,
+        delay: Duration,
+    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(stream) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(delay);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (port, stop, handle)
+    }
+
+    fn serve_provider_trickle_response(
+        body: String,
+        chunk_delay: Duration,
+    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(stream) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(header.as_bytes()).is_err() {
+                    continue;
+                }
+                for chunk in body.as_bytes().chunks(8) {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if stream.write_all(chunk).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                    std::thread::sleep(chunk_delay);
+                }
+            }
+        });
+        (port, stop, handle)
+    }
+
+    #[test]
+    fn offline_probe_provider_wait_accepts_slow_response_before_deadline() {
+        let dir = temp_dir("probe-provider-slow-ok");
+        let (port, stop, handle) = serve_provider_slow_response(
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{"name":"HK-1","type":"Shadowsocks"}]}}}"#,
+            Duration::from_millis(120),
+        );
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            11,
+        );
+        let yaml = "proxy-providers:\n  airport: { type: http, url: 'https://example.com/a.yaml' }\nproxy-groups:\n  - { name: Main, type: select, use: [airport] }\n";
+        let started = Instant::now();
+        wait_for_probe_providers(&mut runtime, yaml, Duration::from_millis(600), None).unwrap();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(elapsed >= Duration::from_millis(100), "slow response should be awaited: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(600), "response before deadline must be accepted: {elapsed:?}");
+    }
+
+    #[test]
+    fn offline_probe_provider_wait_rejects_success_after_strict_deadline() {
+        let dir = temp_dir("probe-provider-slow-late");
+        let (port, stop, handle) = serve_provider_slow_response(
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{"name":"HK-1","type":"Shadowsocks"}]}}}"#,
+            Duration::from_millis(500),
+        );
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            12,
+        );
+        let yaml = "proxy-providers:\n  airport: { type: http, url: 'https://example.com/a.yaml' }\nproxy-groups:\n  - { name: Main, type: select, use: [airport] }\n";
+        let started = Instant::now();
+        let err = wait_for_probe_providers(&mut runtime, yaml, Duration::from_millis(200), None).unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(err.contains("订阅节点尚未加载完成"), "{err}");
+        assert!(elapsed < Duration::from_millis(450), "must cut off the slow request at the deadline: {elapsed:?}");
+    }
+
+    #[test]
+    fn offline_probe_provider_wait_honors_cancellation_during_wait() {
+        let dir = temp_dir("probe-provider-cancel");
+        let (port, stop, requests, handle) = serve_staged_providers(vec![
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"0001-01-01T00:00:00Z","proxies":null}}}"#,
+        ]);
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            13,
+        );
+        let yaml = "proxy-providers:\n  airport: { type: http, url: 'https://example.com/a.yaml' }\nproxy-groups:\n  - { name: Main, type: select, use: [airport] }\n";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            cancel_trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = wait_for_probe_providers(
+            &mut runtime,
+            yaml,
+            Duration::from_secs(5),
+            Some(cancel.as_ref()),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(err.contains("测速已取消"), "{err}");
+        assert!(elapsed < Duration::from_secs(1), "cancel must interrupt the wait promptly: {elapsed:?}");
+        assert!(requests.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn offline_probe_provider_wait_bounds_trickling_response_body() {
+        let dir = temp_dir("probe-provider-trickle");
+        // Over 260 chunks at 25ms each: without an overall request deadline
+        // the old per-read timeout implementation would take >6s to finish,
+        // clearly failing the 500ms bound below.
+        let body = serde_json::json!({
+            "providers": {
+                "airport": {
+                    "vehicleType": "HTTP",
+                    "updatedAt": "2026-12-24T12:00:00Z",
+                    "proxies": [{"name": "HK-1", "type": "Shadowsocks"}],
+                    "padding": "x".repeat(2000),
+                }
+            }
+        })
+        .to_string();
+        let (port, stop, handle) = serve_provider_trickle_response(body, Duration::from_millis(25));
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            15,
+        );
+        let yaml = "proxy-providers:\n  airport: { type: http, url: 'https://example.com/a.yaml' }\nproxy-groups:\n  - { name: Main, type: select, use: [airport] }\n";
+        let started = Instant::now();
+        let err = wait_for_probe_providers(&mut runtime, yaml, Duration::from_millis(200), None).unwrap_err();
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(err.contains("订阅节点尚未加载完成"), "{err}");
+        assert!(elapsed < Duration::from_millis(500), "overall request timeout must bound a trickling body: {elapsed:?}");
+    }
+
+    #[test]
+    fn offline_probe_provider_wait_checks_cancel_before_accepting_in_flight_success() {
+        let dir = temp_dir("probe-provider-cancel-race");
+        let (port, stop, handle) = serve_provider_slow_response(
+            r#"{"providers":{"airport":{"vehicleType":"HTTP","updatedAt":"2026-12-24T12:00:00Z","proxies":[{"name":"HK-1","type":"Shadowsocks"}]}}}"#,
+            Duration::from_millis(80),
+        );
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.attach_test_controller(
+            ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe-secret".into() },
+            nodes::RuntimeCatalog::default(),
+            16,
+        );
+        let yaml = "proxy-providers:\n  airport: { type: http, url: 'https://example.com/a.yaml' }\nproxy-groups:\n  - { name: Main, type: select, use: [airport] }\n";
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            cancel_trigger.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let started = Instant::now();
+        let err = wait_for_probe_providers(
+            &mut runtime,
+            yaml,
+            Duration::from_millis(500),
+            Some(cancel.as_ref()),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        canceller.join().unwrap();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(err.contains("测速已取消"), "cancel must win over an in-flight ready response: {err}");
+        assert!(elapsed < Duration::from_millis(400), "{elapsed:?}");
+    }
+
+    #[test]
+    fn offline_probe_yaml_uses_dedicated_loopback_controller_and_follows_the_nodes_target() {
+        let dir = temp_dir("offline-probe-loopback-controller");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml = r#"
+mode: rule
+mixed-port: 7890
+external-controller: 0.0.0.0:9090
+secret: ''
+external-controller-tls: 0.0.0.0:9443
+external-controller-unix: /tmp/billow-probe.sock
+external-controller-pipe: \\.\pipe\billow-probe
+ss-config:
+  listen: 0.0.0.0
+  port: 8388
+vmess-config:
+  listen: 0.0.0.0
+  port: 10086
+tuic-server:
+  listen: 0.0.0.0
+  port: 10087
+proxies:
+  - { name: HK-1, type: ss, server: 1.1.1.1, port: 443 }
+  - { name: JP-1, type: ss, server: 1.1.1.2, port: 443 }
+proxy-groups:
+  - name: Main
+    type: select
+    proxies: [HK-1, JP-1]
+rules:
+  - MATCH,Main
+"#;
+        book.add_local("A", yaml);
+        book.active_id = None;
+
+        // The nodes page previews the last non-empty profile without activating it;
+        // the offline probe must render that same target instead of NEED_PROFILE.
+        assert!(book.nodes_target().is_some());
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+        let probe: Value = serde_yaml::from_str(&probe_yaml).unwrap();
+        assert_eq!(probe["mixed-port"].as_i64(), Some(0));
+        assert_eq!(probe["proxies"].as_sequence().map(Vec::len), Some(2));
+        let controller = probe["external-controller"].as_str().unwrap();
+        assert!(controller.starts_with("127.0.0.1:"), "{controller}");
+        assert_ne!(controller, "0.0.0.0:9090");
+        let secret = probe["secret"].as_str().unwrap();
+        assert!(!secret.is_empty(), "probe controller must keep authentication enabled");
+        for key in [
+            "external-controller-tls",
+            "external-controller-unix",
+            "external-controller-pipe",
+            "ss-config",
+            "vmess-config",
+            "tuic-server",
+        ] {
+            assert!(probe.get(key).is_none(), "{key} must not survive into the probe");
+        }
+
+        let next: Value = serde_yaml::from_str(&book.probe_kernel_yaml().unwrap()).unwrap();
+        assert_ne!(next["secret"].as_str().unwrap(), secret, "each probe gets a fresh secret");
+    }
+
+    #[test]
+    fn rust_probe_readiness_uses_controller_when_tcp_listeners_are_disabled() {
+        use std::io::{Read, Write};
+        let dir = temp_dir("rust-probe-controller-readiness");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"mixed-port":0,"port":0,"socks-port":0,"tun":{"enable":false}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        runtime.controller = Some(ControllerEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            secret: String::new(),
+        });
+        let disabled = "127.0.0.1:0".parse().unwrap();
+        assert!(!runtime.rust_launch_ready(disabled), "a normal launch must wait for its inbound listener");
+        let mut probe = runtime.probe_runtime();
+        probe.controller = runtime.controller.clone();
+        assert!(probe.rust_launch_ready(disabled), "a probe kernel is ready through its loopback controller");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn offline_node_test_capability_is_reported_only_for_process_kernel_platforms() {
+        let dir = temp_dir("offline-probe-capability");
+        let mut book = ProfileBook::open(&dir.0);
+        for (platform, expected) in [
+            (ClientPlatform::Desktop, true),
+            (ClientPlatform::Android, true),
+            (ClientPlatform::Ios, false),
+            (ClientPlatform::MacPacketTunnel, false),
+        ] {
+            book.set_platform(platform);
+            assert_eq!(book.snapshot().offline_node_test, expected, "{platform:?}");
+        }
     }
 
     struct FakeRemoteText {
@@ -25444,6 +29385,156 @@ rules:
         assert!(snapshot.node_catalog.iter().all(|group| group.name != nodes::PROBE_GROUP));
         assert!(snapshot.node_catalog.iter().all(|group| group.nodes.iter().all(|node| node.name != nodes::PROBE_GROUP)));
         assert!(book.node_probe_port().is_none(), "off / kernel down: no probe port");
+    }
+
+    #[test]
+    fn generated_probe_yaml_with_node_probe_enabled_waits_only_for_used_providers() {
+        let dir = temp_dir("probe-provider-generated");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.settings.node_probe = true;
+        let yaml = r#"mixed-port: 7890
+mode: rule
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/airport.yaml
+  unused:
+    type: http
+    url: https://example.com/unused.yaml
+proxy-groups:
+  - { name: Main, type: select, use: [airport] }
+rules:
+  - MATCH,Main
+"#;
+        let snapshot = book.add_local("Probe providers", yaml);
+        book.active_id = Some(snapshot.profiles[0].id.clone());
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+        let value: Value = serde_yaml::from_str(&probe_yaml).unwrap();
+        let groups = value["proxy-groups"].as_sequence().unwrap();
+        assert!(
+            groups.iter().any(|group| {
+                group["name"].as_str() == Some(nodes::PROBE_GROUP)
+                    && group["include-all"].as_bool() == Some(true)
+            }),
+            "enabling node_probe must inject the hidden include-all probe group"
+        );
+        assert_eq!(nodes::proxy_provider_names(&probe_yaml), vec!["airport"]);
+    }
+
+    #[test]
+    fn probe_yaml_prefers_exact_provider_type_and_rejects_ambiguous_or_invalid_types() {
+        let dir = temp_dir("probe-type-priority");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        let yaml = |fields: &str| {
+            format!(
+                "mixed-port: 7890\nproxy-providers:\n  airport: {{{fields}, payload: [{{name: HK}}], Payload: [{{name: JP}}]}}\n\
+             proxy-groups:\n  - {{name: Main, type: select, use: [airport]}}\n"
+            )
+        };
+        book.add_local("Type", &yaml("Type: inline, type: http"));
+        for (index, (fields, keep)) in [
+            ("Type: inline, type: http", false),
+            ("Type: http, type: inline", true),
+            ("TYPE: file, Type: file", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            book.profiles[0].content = yaml(fields);
+            if index > 0 {
+                // Direct test mutation bypasses the profile APIs that clear cached metadata.
+                book.profiles[0].node_metadata.take();
+            }
+            let probe: Value = serde_yaml::from_str(&book.probe_kernel_yaml().unwrap()).unwrap();
+            let provider = &probe["proxy-providers"]["airport"];
+            assert_eq!(provider.get("payload").is_some(), keep, "{fields}");
+            assert_eq!(provider.get("Payload").is_some(), keep, "{fields}");
+        }
+        for fields in [
+            "Type: inline, TYPE: http",
+            "Type: HTTP",
+            "type: Inline",
+            "type: ' file '",
+        ] {
+            book.profiles[0].content = yaml(fields);
+            book.profiles[0].node_metadata.take();
+            assert!(book.probe_kernel_yaml().is_err(), "{fields}");
+        }
+        book.profiles[0].content =
+            yaml("type: http").replace("use: [airport]", "Use: [airport], USE: []");
+        book.profiles[0].node_metadata.take();
+        assert!(book.probe_kernel_yaml().unwrap_err().contains("use"));
+    }
+
+    #[test]
+    fn probe_yaml_strips_http_file_fallback_payloads_but_keeps_inline_payload() {
+        let dir = temp_dir("probe-provider-fallback-strip");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        let yaml = r#"mixed-port: 7890
+mode: rule
+proxy-providers:
+  airport:
+    type: http
+    url: https://example.com/airport.yaml
+    payload:
+      - { name: Fallback-HTTP, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: p }
+  localfile:
+    type: file
+    path: ./local.yaml
+    payload:
+      - { name: Fallback-File, type: ss, server: 1.1.1.2, port: 443, cipher: aes-128-gcm, password: p }
+  inline:
+    type: inline
+    payload:
+      - { name: Inline-1, type: ss, server: 1.1.1.3, port: 443, cipher: aes-128-gcm, password: p }
+  mixedhttp:
+    Type: http
+    Url: https://example.com/mixed.yaml
+    Payload:
+      - { name: Fallback-MixedHTTP, type: ss, server: 1.1.1.4, port: 443, cipher: aes-128-gcm, password: p }
+  mixedfile:
+    tYpE: file
+    path: ./mixed.yaml
+    payload:
+      - { name: Fallback-MixedFile, type: ss, server: 1.1.1.5, port: 443, cipher: aes-128-gcm, password: p }
+  mixedinline:
+    Type: inline
+    Payload:
+      - { name: MixedInline-1, type: ss, server: 1.1.1.6, port: 443, cipher: aes-128-gcm, password: p }
+proxy-groups:
+  - { name: Main, type: select, use: [airport, localfile, inline, mixedhttp, mixedfile, mixedinline] }
+rules:
+  - MATCH,Main
+"#;
+        let snapshot = book.add_local("Probe fallback", yaml);
+        book.active_id = Some(snapshot.profiles[0].id.clone());
+        let probe_yaml = book.probe_kernel_yaml().unwrap();
+        let value: Value = serde_yaml::from_str(&probe_yaml).unwrap();
+        let providers = value["proxy-providers"].as_mapping().unwrap();
+        let payload_key = |provider: &Value| {
+            provider
+                .as_mapping()
+                .unwrap()
+                .keys()
+                .filter_map(Value::as_str)
+                .find(|key| key.eq_ignore_ascii_case("payload"))
+                .map(str::to_string)
+        };
+        assert!(payload_key(&providers["airport"]).is_none(), "HTTP fallback payload must be stripped in probe YAML");
+        assert!(payload_key(&providers["localfile"]).is_none(), "file fallback payload must be stripped in probe YAML");
+        assert!(payload_key(&providers["mixedhttp"]).is_none(), "mixed-case Type/Payload HTTP fallback must be stripped");
+        assert!(payload_key(&providers["mixedfile"]).is_none(), "mixed-case tYpE/file payload must be stripped");
+        for (name, expected) in [("inline", 1), ("mixedinline", 1)] {
+            let key = payload_key(&providers[name]).expect("inline payload key remains");
+            assert_eq!(
+                providers[name][key.as_str()].as_sequence().map(Vec::len),
+                Some(expected),
+                "inline providers keep their actual payload nodes"
+            );
+        }
     }
 
     #[test]
@@ -26528,6 +30619,11 @@ rules:
             .collect();
         assert_eq!(names, vec!["HK 01", "JP 01", "[SubB] HK 01"]);
 
+        cache_test_catalog(&mut book, Arc::default());
+        book.resync_composite_profile(&combo_id, &mut kernel)
+            .unwrap();
+        assert!(book.has_offline_probe_catalog(), "identical synthesis");
+
         // Attach inline override to composite and verify member refresh auto-resyncs while keeping override!
         book.profiles.iter_mut().find(|p| p.id == combo_id).unwrap().override_text =
             "log-level: debug\n".to_string();
@@ -26543,6 +30639,7 @@ rules:
             &mut kernel,
         );
         let updated_combo = book.profiles.iter().find(|p| p.id == combo_id).unwrap();
+        assert!(!book.has_offline_probe_catalog(), "member content changed");
         assert!(updated_combo.content.contains("SG 01"), "auto_resync picked up SG 01");
         assert_eq!(updated_combo.override_text, "log-level: debug\n", "overrides preserved");
 

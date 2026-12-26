@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,6 +217,159 @@ struct ProviderCatalogResponse { providers: BTreeMap<String, ProviderNodes> }
 
 #[derive(Deserialize)]
 struct ProviderNodes { proxies: Vec<ControllerProxy> }
+
+#[derive(Deserialize)]
+struct ProviderCountsResponse { providers: BTreeMap<String, ProviderCountNodes> }
+
+#[derive(Deserialize)]
+struct ProviderCountNodes {
+    // Mihomo marshals a nil slice as `null` until a provider finishes loading.
+    #[serde(default)]
+    proxies: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default, rename = "vehicleType")]
+    vehicle_type: Option<String>,
+    #[serde(default, rename = "updatedAt")]
+    updated_at: Option<String>,
+}
+
+/// Readiness of one proxy provider as reported by the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderStatus {
+    pub count: usize,
+    pub initialized: bool,
+}
+
+impl ProviderStatus {
+    pub fn ready(&self) -> bool {
+        self.count > 0 && self.initialized
+    }
+}
+
+/// Mihomo's structure.Decoder checks the exact tag before EqualFold. Go map
+/// iteration cannot break ties reliably, so reject conflicting fallback keys.
+pub(crate) fn mihomo_field<'a>(
+    map: &'a serde_yaml::Mapping,
+    field: &str,
+) -> Result<Option<&'a Value>, String> {
+    if let Some(value) = map.get(field) {
+        return Ok(Some(value));
+    }
+    let mut matches = map.iter().filter_map(|(key, value)| {
+        key.as_str()
+            .is_some_and(|key| key.eq_ignore_ascii_case(field))
+            .then_some(value)
+    });
+    let first = matches.next();
+    if matches.any(|value| Some(value) != first) {
+        return Err(format!("配置字段 {field} 的大小写变体存在冲突"));
+    }
+    Ok(first)
+}
+
+/// Names of proxy providers that the configured proxy groups actually consume.
+/// Parsed from the probe YAML before launch so readiness can ignore providers
+/// that no target group references. Billow's own hidden `BILLOW-PROBE*` groups
+/// are excluded because latency-test targets never include them; otherwise
+/// their `include-all: true` would wait for every declared provider.
+pub fn proxy_provider_names(config_yaml: &str) -> Vec<String> {
+    let Ok(value) = serde_yaml::from_str::<Value>(config_yaml) else {
+        return Vec::new();
+    };
+    // Probe creation rejects ambiguity before launch. For callers inspecting
+    // unvalidated YAML, never mistake a conflicting reference for no providers.
+    match probe_provider_names(&value) {
+        Ok(names) => names,
+        Err(reason) => {
+            eprintln!("[billow] {reason}");
+            declared_provider_names(&value)
+        }
+    }
+}
+
+fn declared_provider_names(value: &Value) -> Vec<String> {
+    let Some(declared) = value.get("proxy-providers").and_then(Value::as_mapping) else {
+        return Vec::new();
+    };
+    declared
+        .keys()
+        .filter_map(|key| match key {
+            Value::String(name) => Some(name.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+// Mihomo decodes use as []string. A null element keeps the slice's zero
+// value; floats use strconv.FormatFloat(f, 'E', -1, 64), not YAML notation.
+fn mihomo_provider_reference(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(name) => Ok(name.clone()),
+        Value::Null => Ok(String::new()),
+        Value::Number(n) if n.is_f64() => {
+            let f = n.as_f64().unwrap();
+            if !f.is_finite() {
+                return Ok(match f {
+                    f64::INFINITY => "+Inf",
+                    f64::NEG_INFINITY => "-Inf",
+                    _ => "NaN",
+                }
+                .into());
+            }
+            let scientific = format!("{f:E}");
+            let (mantissa, exponent) = scientific.split_once('E').unwrap();
+            Ok(format!(
+                "{mantissa}E{:+03}",
+                exponent.parse::<i32>().unwrap()
+            ))
+        }
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err("代理组 use 列表项无法转换为 provider 名称".into()),
+    }
+}
+
+pub(crate) fn probe_provider_names(value: &Value) -> Result<Vec<String>, String> {
+    let mut referenced = BTreeSet::new();
+    let mut include_all = false;
+    for group in value
+        .get("proxy-groups")
+        .and_then(serde_yaml::Value::as_sequence)
+        .into_iter()
+        .flatten()
+    {
+        let Some(group) = group.as_mapping() else {
+            continue;
+        };
+        if mihomo_field(group, "name")?
+            .and_then(Value::as_str)
+            .is_some_and(is_probe_group)
+        {
+            continue;
+        }
+        for field in ["include-all-providers", "include-all"] {
+            include_all |= match mihomo_field(group, field)? {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(Value::Number(n)) if !n.is_f64() => n.as_u64() != Some(0),
+                _ => return Err(format!("代理组 {field} 必须是布尔值或整数")),
+            };
+        }
+        match mihomo_field(group, "use")? {
+            None | Some(Value::Null) => {}
+            Some(Value::Sequence(names)) => {
+                for name in names {
+                    referenced.insert(mihomo_provider_reference(name)?);
+                }
+            }
+            _ => return Err("代理组 use 必须是列表".into()),
+        }
+    }
+    Ok(declared_provider_names(value)
+        .into_iter()
+        .filter(|name| include_all || referenced.contains(name))
+        .collect())
+}
 
 fn providers_from_reader(reader: impl Read) -> Result<ProviderCatalog, String> {
     let response: ProviderCatalogResponse = serde_json::from_reader(reader)
@@ -499,7 +652,7 @@ pub fn proxy_types(value: &Value) -> BTreeMap<String, String> {
     }
     if let Some(list) = mapping_get(value, "proxy-groups").and_then(Value::as_sequence) {
         for item in list {
-            if let (Some(name), Some(kind)) = (read_string(item, "name"), read_string(item, "type")) {
+            if let (Some(name), Some(kind)) = (read_raw_string(item, "name"), read_string(item, "type")) {
                 if !is_probe_group(&name) {
                     out.entry(name).or_insert(kind);
                 }
@@ -683,7 +836,7 @@ pub fn parse_proxy_groups(value: &Value) -> Vec<ParsedGroup> {
     };
     let mut parsed = Vec::new();
     for group in groups {
-        let Some(name) = read_string(group, "name") else {
+        let Some(name) = read_raw_string(group, "name") else {
             continue;
         };
         if name.is_empty()
@@ -755,7 +908,7 @@ pub fn prioritize_selections(yaml: &str, selected: &BTreeMap<String, String>) ->
         if !is_manual(group) {
             continue;
         }
-        let Some(name) = read_string(group, "name") else {
+        let Some(name) = read_raw_string(group, "name") else {
             continue;
         };
         let Some(choice) = selected.get(&name) else {
@@ -1317,6 +1470,52 @@ pub fn fetch_provider_catalog(endpoint: &ControllerEndpoint) -> Result<ProviderC
     providers_from_reader(BufReader::new(response.into_reader().take(8_000_000)))
 }
 
+/// Readiness of every proxy provider: loaded node count plus whether Mihomo's
+/// initializer finished. HTTP/file providers with a fallback `payload` publish
+/// fallback nodes before the initial remote/file load completes, so node count
+/// alone is not enough. Non-compatible vehicles report a zero `updatedAt`
+/// until `Fetcher::Initial` (or a successful update) commits real contents.
+fn provider_initialized(vehicle_type: Option<&str>, updated_at: Option<&str>) -> bool {
+    if vehicle_type == Some("Compatible") {
+        return true;
+    }
+    updated_at.is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && !value.starts_with("0001-01-01")
+    })
+}
+
+pub fn fetch_provider_status(
+    endpoint: &ControllerEndpoint,
+    timeout: Duration,
+) -> Result<BTreeMap<String, ProviderStatus>, String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 { return Err(KERNEL_DOWN.to_string()); }
+    let budget = timeout.clamp(Duration::from_millis(1), Duration::from_millis(800));
+    let url = format!("http://{}:{}/providers/proxies", endpoint.host, endpoint.port);
+    let response = ureq::AgentBuilder::new()
+        .timeout(budget)
+        .timeout_connect(budget.min(Duration::from_millis(400)))
+        .timeout_read(budget)
+        .timeout_write(budget.min(Duration::from_millis(400)))
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .build()
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", endpoint.secret))
+        .call().map_err(|_| "订阅节点资料没有读取".to_string())?;
+    let decoded: ProviderCountsResponse = serde_json::from_reader(BufReader::new(response.into_reader().take(8_000_000)))
+        .map_err(|_| "订阅节点资料没有读取".to_string())?;
+    Ok(decoded.providers.into_iter()
+        .map(|(name, nodes)| {
+            let status = ProviderStatus {
+                count: nodes.proxies.map_or(0, |proxies| proxies.len()),
+                initialized: provider_initialized(nodes.vehicle_type.as_deref(), nodes.updated_at.as_deref()),
+            };
+            (name, status)
+        })
+        .collect())
+}
+
 /// Read actual listener state; Mihomo can stay alive after failing to bind a port or TUN.
 pub fn listeners_ready(endpoint: &ControllerEndpoint, port: Option<u16>, tun: bool) -> bool {
     let Ok(value) = fetch_configs(endpoint, Duration::from_millis(150)) else { return false; };
@@ -1753,7 +1952,6 @@ fn read_string_list(value: &Value, key: &str) -> Vec<String> {
     let mut out = Vec::new();
     for item in list {
         if let Some(name) = item.as_str() {
-            let name = name.trim();
             if !name.is_empty() && !out.iter().any(|existing| existing == name) {
                 out.push(name.to_string());
             }
@@ -1768,6 +1966,15 @@ fn read_string(value: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .map(ToString::to_string)
         .filter(|text| !text.is_empty())
+}
+
+/// Read an identifier exactly as Mihomo sees it: surrounding whitespace is
+/// part of a proxy group's name and must not be folded when matching groups.
+fn read_raw_string(value: &Value, key: &str) -> Option<String> {
+    mapping_get(value, key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
 }
 
 fn mapping_get<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
@@ -2784,6 +2991,57 @@ proxy-groups:
     }
 
     #[test]
+    fn proxy_group_names_keep_surrounding_whitespace_across_parse_merge_and_prioritize() {
+        let yaml = r#"
+mixed-port: 7890
+proxies:
+  - {name: HK, type: ss, server: 1.1.1.1, port: 443}
+proxy-groups:
+  - name: ' Main '
+    type: select
+    proxies: [HK, ' Child ']
+  - name: ' Child '
+    type: url-test
+    proxies: [HK]
+  - name: Plain
+    type: select
+    proxies: [' Main ']
+"#;
+        let value: Value = serde_yaml::from_str(yaml).unwrap();
+        let groups = parse_proxy_groups(&value);
+        assert_eq!(
+            groups.iter().map(|group| group.name.as_str()).collect::<Vec<_>>(),
+            [" Main ", " Child ", "Plain"]
+        );
+        assert_eq!(groups[0].proxies, ["HK", " Child "]);
+        assert_eq!(groups[2].proxies, [" Main "]);
+
+        let types = proxy_types(&value);
+        assert_eq!(types.get(" Main ").map(String::as_str), Some("select"));
+        assert_eq!(types.get(" Child ").map(String::as_str), Some("url-test"));
+        assert!(!types.contains_key("Main"));
+
+        let runtime = runtime_catalog(&serde_json::json!({"proxies": {
+            " Main ": {"type": "Selector", "all": ["HK"], "now": "HK"},
+            " Child ": {"type": "URLTest", "all": ["HK"], "now": "HK"}
+        }}))
+        .unwrap();
+        let merged = merge_runtime_groups(groups, &runtime);
+        assert_eq!(merged[0].name, " Main ");
+        assert_eq!(merged[0].proxies, ["HK"], "runtime members must match the exact spaced name");
+        assert_eq!(merged[1].name, " Child ");
+        assert_eq!(merged[1].proxies, ["HK"]);
+
+        let mut selected = BTreeMap::new();
+        selected.insert(" Main ".to_string(), " Child ".to_string());
+        let prioritized = prioritize_selections(yaml, &selected);
+        let updated: Value = serde_yaml::from_str(&prioritized).unwrap();
+        let reordered = parse_proxy_groups(&updated);
+        assert_eq!(reordered[0].name, " Main ");
+        assert_eq!(reordered[0].proxies, [" Child ", "HK"]);
+    }
+
+    #[test]
     fn group_icons_keep_remote_and_inline_images_only() {
         assert_eq!(
             usable_icon(" https://icons.example.com/a.png ").as_deref(),
@@ -3437,6 +3695,108 @@ proxy-groups:
         assert!(runtime.now.keys().all(|k| !is_probe_group(k)));
         assert_eq!(runtime.members["GLOBAL"], ["Proxy", "HK"]);
         assert_eq!(runtime.members["Proxy"], ["HK"]);
+    }
+
+    #[test]
+    fn probe_provider_references_prefer_exact_tags_and_reject_ambiguous_fallbacks() {
+        let names = |fields: &str| {
+            let yaml = format!(
+                "proxy-providers:\n  airport: {{type: http}}\n  extra: {{type: file}}\n\
+                 proxy-groups:\n  - {{type: select, {fields}}}\n"
+            );
+            probe_provider_names(&serde_yaml::from_str(&yaml).unwrap())
+        };
+        assert_eq!(names("name: Main, Use: [airport]").unwrap(), ["airport"]);
+        assert_eq!(
+            names("Name: Main, USE: [airport], Use: [airport]").unwrap(),
+            ["airport"]
+        );
+        assert_eq!(
+            names("name: Main, Use: [extra], use: [airport]").unwrap(),
+            ["airport"]
+        );
+        assert_eq!(
+            names("Name: BILLOW-PROBE, name: Main, Use: [extra]").unwrap(),
+            ["extra"]
+        );
+        assert!(
+            names("Name: BILLOW-PROBE-2, Include-All: true")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            names("name: Main, Use: [extra], USE: [airport]")
+                .unwrap_err()
+                .contains("use")
+        );
+        for field in ["Include-All-Providers", "Include-All"] {
+            let exact = field.to_ascii_lowercase();
+            let upper = field.to_ascii_uppercase();
+            assert_eq!(
+                names(&format!("name: Main, {field}: true")).unwrap(),
+                ["airport", "extra"]
+            );
+            assert_eq!(
+                names(&format!("name: Main, {field}: 1")).unwrap(),
+                ["airport", "extra"]
+            );
+            assert_eq!(
+                names(&format!(
+                    "name: Main, {field}: true, {exact}: false, Use: [extra]"
+                ))
+                .unwrap(),
+                ["extra"]
+            );
+            assert!(names(&format!("name: Main, {field}: false, {upper}: true")).is_err());
+        }
+    }
+
+    #[test]
+    fn probe_provider_references_follow_mihomo_weak_types_and_literal_names() {
+        let names = |fields: &str| {
+            let yaml = format!(
+                "proxy-providers:\n  ' airport ': {{}}\n  Airport: {{}}\n  '': {{}}\n  123: {{}}\n  '-4': {{}}\n  '18446744073709551615': {{}}\n  '1.25E+01': {{}}\n  '5E-03': {{}}\n\
+                 proxy-groups:\n  - {{name: Main, type: select, {fields}}}\n"
+            );
+            probe_provider_names(&serde_yaml::from_str(&yaml).unwrap())
+        };
+        assert_eq!(
+            names("Use: [' airport ', null, 123, -4, 18446744073709551615, 12.5, 0.005]").unwrap(),
+            [
+                " airport ",
+                "",
+                "123",
+                "-4",
+                "18446744073709551615",
+                "1.25E+01",
+                "5E-03"
+            ]
+        );
+        assert!(names("use: [airport, ' Airport ']").unwrap().is_empty());
+        assert!(names("use: null, include-all: 0").unwrap().is_empty());
+        assert_eq!(names("include-all-providers: -1").unwrap().len(), 8);
+        assert_eq!(names("include-all: 18446744073709551615").unwrap().len(), 8);
+        for invalid in [
+            "use: 123",
+            "use: [Airport, true]",
+            "use: [{}], include-all: true",
+            "use: [[123]]",
+            "include-all: 'true'",
+            "include-all-providers: 1.0",
+        ] {
+            assert!(names(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn probe_group_include_all_does_not_pull_unused_providers_into_readiness_wait() {
+        let yaml = format!(
+            "proxy-providers:\n  airport: {{type: http, url: 'https://example.com/a.yaml'}}\n  unused: {{type: http, url: 'https://example.com/u.yaml'}}\nproxy-groups:\n  - {{name: Main, type: select, use: [airport]}}\n  - {{name: {PROBE_GROUP}, type: select, hidden: true, include-all: true}}\n"
+        );
+        assert_eq!(proxy_provider_names(&yaml), ["airport"]);
+
+        let real_include_all = "proxy-providers:\n  airport: {type: http, url: 'https://example.com/a.yaml'}\n  extra: {type: http, url: 'https://example.com/e.yaml'}\nproxy-groups:\n  - {name: All, type: select, include-all: true}\n";
+        assert_eq!(proxy_provider_names(real_include_all), ["airport", "extra"]);
     }
 
     #[test]

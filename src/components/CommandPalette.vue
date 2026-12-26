@@ -55,10 +55,13 @@ const props = withDefaults(
     compact?: boolean
     /** Android hides the TUN category in settings, so the palette must skip it too. */
     packetTunnel?: boolean
+    /** Backend capability: a temporary probe kernel can test latency while disconnected. Null keeps the platform fallback. */
+    offlineNodeTest?: boolean | null
     platform?: 'desktop' | 'android' | 'ios'
   }>(),
   {
     open: true,
+    offlineNodeTest: null,
     pages: () =>
       PAGES.map((page) => ({ id: page.id, get label() { return page.label }, icon: page.icon })),
     settings: () => [
@@ -131,6 +134,9 @@ const settings = computed(() =>
 /** Config `hidden: true` groups are not offered here (R29). */
 const listedCatalog = computed(() => listedGroups(props.nodeCatalog))
 
+/** Prefer the backend capability; fall back to platform only when a standalone caller omits it. */
+const offlineProbe = computed(() => props.offlineNodeTest ?? (props.platform !== 'ios' && !props.packetTunnel))
+
 const primaryManualGroup = computed(() => {
   const manual = listedCatalog.value.filter((group) => group.kind === 'manual')
   if (props.mode === 'global') {
@@ -159,15 +165,15 @@ const defaultActions = computed<PaletteAction[]>(() => [
     get label() { return tr('测速当前分组') },
     icon: 'zap',
     hint: primaryManualGroup.value?.name,
-    disabled: !props.connected || !primaryManualGroup.value,
-    reason: !props.connected ? tr('连接后可测速') : tr('没有代理组'),
+    disabled: (!props.connected && !offlineProbe.value) || !primaryManualGroup.value,
+    reason: !props.connected && !offlineProbe.value ? tr('连接后可测速') : tr('没有代理组'),
   },
   {
     id: 'test-all',
     get label() { return tr('全部测速') },
     icon: 'zap',
-    disabled: !props.connected,
-    reason: !props.connected ? tr('连接后可测速') : undefined,
+    disabled: !props.connected && !offlineProbe.value,
+    reason: !props.connected && !offlineProbe.value ? tr('连接后可测速') : undefined,
   },
   {
     id: 'refresh-profiles',

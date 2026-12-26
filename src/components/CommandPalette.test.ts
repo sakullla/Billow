@@ -121,7 +121,7 @@ describe('CommandPalette', () => {
   })
 
   it('shows why an action cannot run and does not execute it', async () => {
-    const { wrapper } = mountPalette({ connected: false })
+    const { wrapper } = mountPalette({ connected: false, platform: 'ios' })
     await settle()
     const disabled = option('action:test-all')
     expect(disabled?.getAttribute('aria-disabled')).toBe('true')
@@ -497,8 +497,8 @@ describe('CommandPalette', () => {
     expect(first.wrapper.emitted('action')).toEqual([['test-all']])
     first.wrapper.unmount()
 
-    // Reopen while disconnected: recent entry reflects live disabled state & reason.
-    const second = mountPalette({ connected: false, profiles, nodeCatalog })
+    // Reopen while disconnected on iOS (no offline probe): recent entry reflects live disabled state & reason.
+    const second = mountPalette({ connected: false, profiles, nodeCatalog, platform: 'ios' })
     await settle()
     const recentTestAll = option('recent:action:test-all')
     expect(recentTestAll).not.toBeNull()
@@ -650,15 +650,39 @@ describe('CommandPalette', () => {
     expect(overflow?.textContent).toContain('还有 5 个匹配节点')
     wrapper.unmount()
 
-    // Disconnected disables test-active-group with a clear reason
-    const offline = mountPalette({ connected: false, nodeCatalog: catalog })
+    // iOS cannot start a local probe kernel, so disconnected keeps the clear reason.
+    const offlineIos = mountPalette({ connected: false, nodeCatalog: catalog, platform: 'ios' })
     await settle()
     const offlineTestGroup = option('action:test-active-group')
     expect(offlineTestGroup?.getAttribute('aria-disabled')).toBe('true')
     expect(offlineTestGroup?.textContent).toContain('连接后可测速')
     expect(option('action:bandwidth-start')?.getAttribute('aria-disabled')).toBe('true')
     expect(option('action:troubleshooting')?.getAttribute('aria-disabled')).not.toBe('true')
+    offlineIos.wrapper.unmount()
+
+    // Desktop/Android probe offline, so the action stays available.
+    const offline = mountPalette({ connected: false, nodeCatalog: catalog })
+    await settle()
+    expect(option('action:test-active-group')?.getAttribute('aria-disabled')).not.toBe('true')
     offline.wrapper.unmount()
+  })
+
+  it('gates disconnected speed tests on the backend offline-probe capability, including macOS Packet Tunnel', async () => {
+    const macPacketTunnel = mountPalette({
+      connected: false,
+      platform: 'desktop',
+      packetTunnel: true,
+      offlineNodeTest: false,
+    })
+    await settle()
+    expect(option('action:test-all')?.getAttribute('aria-disabled')).toBe('true')
+    expect(option('action:test-all')?.textContent).toContain('连接后可测速')
+    macPacketTunnel.wrapper.unmount()
+
+    const capable = mountPalette({ connected: false, platform: 'desktop', packetTunnel: true, offlineNodeTest: true })
+    await settle()
+    expect(option('action:test-all')?.getAttribute('aria-disabled')).not.toBe('true')
+    capable.wrapper.unmount()
   })
 })
 
