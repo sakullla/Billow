@@ -3350,6 +3350,7 @@ impl ProcessRuntime {
     /// Stop only this probe process. Unlike [`KernelLaunch::stop_kernel`] it
     /// must not reap stray kernels from the shared work directory: a real
     /// connection may have started there while the offline test was running.
+    #[cfg(test)]
     pub(crate) fn stop_probe(&mut self) {
         self.stop();
     }
@@ -3602,7 +3603,9 @@ impl ProcessRuntime {
         } else { None };
         self.stop();
         #[cfg(all(unix, not(target_os = "android")))]
-        reap_stale_unix_kernel(&self.work_dir);
+        if !self.controller_only {
+            reap_stale_unix_kernel(&self.work_dir);
+        }
         let effective_yaml = ensure_free_controller_port(config_yaml);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -3692,7 +3695,7 @@ impl ProcessRuntime {
         // A reused helper or live Windows service stops and awaits the previous
         // privileged kernel itself before spawning the replacement.
         #[cfg(target_os = "windows")]
-        if reused.is_none() && service_session.is_none() {
+        if !self.controller_only && reused.is_none() && service_session.is_none() {
             let stuck = kernel_root(&path)
                 .map(|root| crate::win_process::end_stray_kernels(&root, None))
                 .unwrap_or_default();
@@ -3705,7 +3708,9 @@ impl ProcessRuntime {
             }
         }
         #[cfg(not(target_os = "android"))]
-        remove_stale_runtime_configs(&self.work_dir, &config_path);
+        if !self.controller_only {
+            remove_stale_runtime_configs(&self.work_dir, &config_path);
+        }
         let started = Instant::now();
         let mut spawn_normal = || -> Result<Vec<LogReader>, String> {
             let mut child = command.spawn().map_err(|error| {
@@ -3715,7 +3720,9 @@ impl ProcessRuntime {
             #[cfg(target_os = "windows")]
             crate::win_process::bind_to_app_lifetime(&child);
             #[cfg(all(unix, not(target_os = "android")))]
-            let _ = fs::write(self.work_dir.join("kernel.pid"), format!("{}\n{}", child.id(), path.display()));
+            if !self.controller_only {
+                let _ = fs::write(self.work_dir.join("kernel.pid"), format!("{}\n{}", child.id(), path.display()));
+            }
             let mut streams: Vec<LogReader> = Vec::new();
             if let Some(stdout) = child.stdout.take() { streams.push((Box::new(stdout), false)); }
             if let Some(stderr) = child.stderr.take() { streams.push((Box::new(stderr), true)); }
