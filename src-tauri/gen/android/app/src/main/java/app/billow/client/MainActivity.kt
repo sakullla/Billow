@@ -180,9 +180,9 @@ class MainActivity : TauriActivity() {
 
     private fun moveHiddenTaskToBack(): Boolean {
         if (!moveTaskToBack(true)) return false
+        BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
         @Suppress("DEPRECATION")
         overridePendingTransition(0, 0)
-        BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
         return true
     }
 

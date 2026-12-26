@@ -142,8 +142,8 @@ class BillowTileService : TileService() {
         val appContext = applicationContext
         Thread {
             try {
-                if (reopen.awaitMove(generation, QS_REOPEN_MOVE_TIMEOUT_MS) != QuickSettingsReopen.Move.MOVED) return@Thread
-                SystemClock.sleep(QS_REOPEN_FIRST_DELAY_MS)
+                val move = reopen.awaitMove(generation, QS_REOPEN_MOVE_TIMEOUT_MS)
+                if (move != QuickSettingsReopen.Move.MOVED) return@Thread
                 repeat(QS_REOPEN_ATTEMPTS) { attempt ->
                     if (attempt > 0) SystemClock.sleep(QS_REOPEN_INTERVAL_MS)
                     val sent = QsPanel.expandQuickSettings(appContext) { reopen.commitAttempt(generation) }
@@ -192,7 +192,6 @@ class BillowTileService : TileService() {
         private const val POLL_INTERVAL_MS = 200L
         private const val POLL_TIMEOUT_MS = 20_000L
         private const val QS_REOPEN_MOVE_TIMEOUT_MS = 3_000L
-        private const val QS_REOPEN_FIRST_DELAY_MS = 200L
         private const val QS_REOPEN_INTERVAL_MS = 100L
         private const val QS_REOPEN_ATTEMPTS = 8
         private val reopen = QuickSettingsReopen()
