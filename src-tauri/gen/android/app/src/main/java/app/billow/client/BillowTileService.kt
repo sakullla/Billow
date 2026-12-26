@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Quick Settings tile: connected, disconnected or connecting, and a tap that
@@ -19,12 +20,15 @@ import android.util.Log
  * after the process was restarted for the tap. In a warm process a tap only
  * toggles the connection and never leaves Quick Settings. Android has no way
  * to run Tauri without an Activity, so on a cold process the tile asks the
- * system to start the zero-window TileLaunchActivity behind the panel and
- * collapse Quick Settings once it starts (API 34+ uses the PendingIntent
- * overload, API 24–33 the legacy Intent overload). TileLaunchActivity forwards
- * the tap to MainActivity after the process is already running, which hides its
- * window, moves itself behind the current task and finishes the same tap once
- * the runtime is ready.
+ * system to start the zero-window TileLaunchActivity and collapse Quick
+ * Settings once it starts (API 34+ uses the PendingIntent overload, API 24–33
+ * the legacy Intent overload). TileLaunchActivity forwards the tap to
+ * MainActivity after the process is already running, which hides its window,
+ * moves its task back early to cancel the tile launch transition and finishes
+ * the same tap once the runtime is ready. SystemUI still hides the panel for
+ * that transition, so the tile asks for Quick Settings to be expanded again
+ * once the hidden activity is in place, keeping the user on the tile while the
+ * connection starts.
  */
 class BillowTileService : TileService() {
     private val main = Handler(Looper.getMainLooper())
@@ -127,13 +131,38 @@ class BillowTileService : TileService() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
                 startActivityAndCollapse(pending)
+                reopenQuickSettings()
             } else {
                 @Suppress("DEPRECATION")
                 startActivityAndCollapse(intent)
+                reopenQuickSettings()
             }
         } catch (e: RuntimeException) {
             Log.w("BillowTile", "background tap start failed", e)
         }
+    }
+
+    /**
+     * SystemUI hides Quick Settings for the tile launch transition. MainActivity
+     * moves its task back early so the transition is cancelled, but the panel
+     * becomes expandable only after that transition settles. Poll briefly from a
+     * worker thread (the main thread is busy starting Tauri) until the panel
+     * accepts the expand request; expanding an already open panel is a no-op.
+     */
+    private fun reopenQuickSettings() {
+        if (!qsReopenInFlight.compareAndSet(false, true)) return
+        val appContext = applicationContext
+        Thread {
+            try {
+                SystemClock.sleep(QS_REOPEN_FIRST_DELAY_MS)
+                repeat(QS_REOPEN_ATTEMPTS) {
+                    QsPanel.expandQuickSettings(appContext)
+                    SystemClock.sleep(QS_REOPEN_INTERVAL_MS)
+                }
+            } finally {
+                qsReopenInFlight.set(false)
+            }
+        }.start()
     }
 
     private fun render(
@@ -170,6 +199,10 @@ class BillowTileService : TileService() {
         private const val BACKGROUND_TAP_REQUEST_CODE = 5
         private const val POLL_INTERVAL_MS = 200L
         private const val POLL_TIMEOUT_MS = 20_000L
+        private const val QS_REOPEN_FIRST_DELAY_MS = 250L
+        private const val QS_REOPEN_INTERVAL_MS = 100L
+        private const val QS_REOPEN_ATTEMPTS = 14
+        private val qsReopenInFlight = AtomicBoolean(false)
 
         /** The instance the panel is listening to, so a published change is drawn at once. */
         @Volatile

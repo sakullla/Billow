@@ -28,6 +28,7 @@ class MainActivity : TauriActivity() {
     private var pendingTap = false
     private var backgroundTap = false
     private var movedToBack = false
+    private var earlyBackMove = false
     private var started = false
     private var tapAttempts = 0
     private var tapping = false
@@ -74,7 +75,19 @@ class MainActivity : TauriActivity() {
         }
         // Hide before super.onCreate(): Tauri's native setup blocks the main thread,
         // and the window must stay invisible during that whole first frame.
-        if (backgroundTap) hideWindow()
+        if (backgroundTap) {
+            hideWindow()
+            if (!movedToBack) {
+                // Move the task back before Tauri initializes so SystemUI cancels
+                // the tile launch transition early and the hidden activity stays
+                // behind the launcher instead of covering Quick Settings.
+                earlyBackMove = moveTaskToBack(true)
+                if (earlyBackMove) {
+                    @Suppress("DEPRECATION")
+                    overridePendingTransition(0, 0)
+                }
+            }
+        }
         super.onCreate(savedInstanceState)
         if (backgroundTap) hideWindow()
         BillowVpnBridge.attach(this)
@@ -147,7 +160,11 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         if (backgroundTap) {
-            if (!movedToBack) {
+            if (earlyBackMove) {
+                earlyBackMove = false
+                movedToBack = true
+                hideWindow()
+            } else if (!movedToBack) {
                 movedToBack = true
                 hideWindow()
                 moveTaskToBack(true)
