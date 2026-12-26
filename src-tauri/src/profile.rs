@@ -2919,7 +2919,29 @@ impl ProcessRuntime {
         if self.running() { self.launched_kernel.clone() } else { None }
     }
 
+    // Never fork a signal helper while holding the Android profile session.
+    // An owned, unreaped Child pins its PID. Signal a group only if this child
+    // is still its leader; otherwise address just the child, never our group.
+    #[cfg(target_os = "android")]
+    fn signal_kernel(child: &mut Child, signal: i32) -> std::io::Result<()> {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        let pid = child.id() as libc::pid_t;
+        let group = unsafe { libc::getpgid(pid) };
+        if group == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let target = if group == pid && pid > 1 { -pid } else { pid };
+        wifi_trace!("kernel signal={signal} pid={pid} pgid={group} target={target}");
+        if unsafe { libc::kill(target, signal) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn stop(&mut self) {
+        wifi_trace!("kernel stop begin child={:?}", self.child.as_ref().map(Child::id));
         self.halt_metrics();
         if self.tun_active {
             if let Some(endpoint) = self.controller.as_ref() {
@@ -2942,17 +2964,24 @@ impl ProcessRuntime {
             }
         }
         if let Some(mut child) = self.child.take() {
+            #[cfg(target_os = "android")]
+            if let Err(error) = Self::signal_kernel(&mut child, libc::SIGTERM) {
+                eprintln!("Billow kernel SIGTERM: {error}");
+            }
             #[cfg(unix)]
             {
+                #[cfg(not(target_os = "android"))]
                 let pid = child.id();
                 // procps 3.3.x can interpret a bare negative PID as options and
                 // signal process group 0 (the app/runner) instead of this child.
+                #[cfg(not(target_os = "android"))]
                 let _ = Command::new("kill")
                     .args(["-TERM", "--", &format!("-{pid}")])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
+                #[cfg(not(target_os = "android"))]
                 let _ = Command::new("kill")
                     .args(["-TERM", &pid.to_string()])
                     .stdin(Stdio::null())
@@ -2966,6 +2995,11 @@ impl ProcessRuntime {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 if matches!(child.try_wait(), Ok(None)) {
+                    #[cfg(target_os = "android")]
+                    if let Err(error) = Self::signal_kernel(&mut child, libc::SIGKILL) {
+                        eprintln!("Billow kernel SIGKILL: {error}");
+                    }
+                    #[cfg(not(target_os = "android"))]
                     let _ = Command::new("kill")
                         .args(["-KILL", "--", &format!("-{pid}")])
                         .stdin(Stdio::null())
@@ -2977,7 +3011,9 @@ impl ProcessRuntime {
             if matches!(child.try_wait(), Ok(None)) {
                 let _ = child.kill();
             }
-            let _ = child.wait();
+            wifi_trace!("kernel wait begin pid={}", child.id());
+            let _exit = child.wait();
+            wifi_trace!("kernel wait end result={_exit:?}");
             #[cfg(all(unix, not(target_os = "android")))]
             remove_kernel_pid(&self.work_dir, child.id());
         }

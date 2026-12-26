@@ -18,9 +18,48 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import java.lang.ref.WeakReference
+
+// Accessed under the monitor lock. Only losing the last network confirms departure.
+internal class WifiNetworkEvents {
+    private val active = mutableMapOf<Long, String?>()
+    private var preferred: Long? = null
+    private var confirmedLoss = false
+    private var sequence = 0L
+    fun nextOrder() = ++sequence
+    fun clear() {
+        active.clear()
+        preferred = null
+        confirmedLoss = false
+    }
+    fun ssid(handle: Long) = active[handle]
+    fun available(handle: Long, ssid: String?) {
+        confirmedLoss = false
+        active[handle] = ssid
+    }
+    // A VPN can hide the physical default. Keep an existing choice among
+    // multiple candidates; neither callback nor allNetworks order is priority.
+    fun current(primary: Long? = null, enumerated: Collection<Long> = emptyList()): Long {
+        val handle = primary ?: preferred ?: enumerated.minOrNull()
+            ?: return active.keys.minOrNull() ?: if (confirmedLoss) 0L else UNKNOWN
+        preferred = handle
+        available(handle, active[handle])
+        return handle
+    }
+    fun lost(handle: Long) {
+        if (!active.containsKey(handle)) return
+        active.remove(handle)
+        if (preferred == handle) preferred = null
+        confirmedLoss = active.isEmpty()
+    }
+
+    companion object {
+        const val UNKNOWN = -1L
+    }
+}
 
 /**
  * Independent Android Wi-Fi SSID monitor for Wi-Fi scene automation (R5).
@@ -45,12 +84,11 @@ object WifiSceneMonitor {
     private var registeredWithPermission = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var stateReceiver: BroadcastReceiver? = null
-    private val activeWifiNetworks = LinkedHashMap<Long, String?>()
+    private val networks = WifiNetworkEvents()
+    private var generation = 0L
 
-    private var lastKnownSsid: String? = null
-    private var lastReportedSsid: String? = null
-    private var lastReportedPermission: String? = null
-    private var hasReported = false
+    private data class Sample(val handle: Long, val ssid: String?, val permission: String)
+    private var lastReport: Sample? = null
 
     fun attach(activity: MainActivity) {
         synchronized(lock) {
@@ -74,7 +112,7 @@ object WifiSceneMonitor {
     fun onActivityResume(context: Context) {
         val appContext = context.applicationContext
         val permission = permissionState(appContext)
-        val shouldEmit: Pair<String?, String>? = synchronized(lock) {
+        val report = synchronized(lock) {
             if (!started) return
             val nowGranted = permission == PERMISSION_GRANTED
             var reregistered = false
@@ -84,19 +122,16 @@ object WifiSceneMonitor {
             } else if (!nowGranted) {
                 registeredWithPermission = false
             }
-            val probe = probeCurrentSsidWithPresenceLocked(appContext, permission, backfillCache = true)
-            if (nowGranted && probe.hasPhysicalWifi && probe.ssid == null && !reregistered && Build.VERSION.SDK_INT >= 31) {
+            val probe = sampleLocked(appContext, permission)
+            if (nowGranted && probe.handle > 0L && probe.ssid == null && !reregistered && Build.VERSION.SDK_INT >= 31) {
                 // Joining Wi-Fi while backgrounded caches a redacted null SSID; re-register
                 // in foreground so Android replays unredacted WifiInfo via FLAG_INCLUDE_LOCATION_INFO.
                 reregisterNetworkCallbackLocked(appContext, true)
+                networks.current(probe.handle)
             }
-            val ssid = probe.ssid
-            lastKnownSsid = ssid
-            prepareReportLocked(ssid, permission, force = false)
+            prepareReportLocked("resume", probe, force = false)
         }
-        if (shouldEmit != null) {
-            dispatchNative(shouldEmit.first, shouldEmit.second)
-        }
+        report?.let(::dispatchNative)
     }
 
     /**
@@ -112,13 +147,9 @@ object WifiSceneMonitor {
             if (started && nowGranted) {
                 reregisterNetworkCallbackLocked(appContext, true)
             }
-            val ssid = probeCurrentSsidLocked(appContext, permission)
-            lastKnownSsid = ssid
-            prepareReportLocked(ssid, permission, force = true)
+            prepareReportLocked("permission", sampleLocked(appContext, permission), force = true)
         }
-        if (report != null) {
-            dispatchNative(report.first, report.second)
-        }
+        report?.let(::dispatchNative)
     }
 
     /** Starts independent Wi-Fi monitoring. Idempotent; never prompts for permission. */
@@ -135,26 +166,12 @@ object WifiSceneMonitor {
                 } else if (!nowGranted) {
                     registeredWithPermission = false
                 }
-                val ssid = probeCurrentSsidLocked(appContext, permission)
-                lastKnownSsid = ssid
-                true to prepareReportLocked(ssid, permission, force = true)
             } else {
-                val nowGranted = permission == PERMISSION_GRANTED
-                val registered = registerMonitorsLocked(appContext, nowGranted)
-                started = registered
-                hasReported = false
-                if (registered) {
-                    val ssid = probeCurrentSsidLocked(appContext, permission)
-                    lastKnownSsid = ssid
-                    true to prepareReportLocked(ssid, permission, force = true)
-                } else {
-                    false to prepareReportLocked(null, permission, force = true)
-                }
+                started = registerMonitorsLocked(appContext, permission == PERMISSION_GRANTED)
             }
+            started to prepareReportLocked("start", sampleLocked(appContext, permission), force = true)
         }
-        if (report != null) {
-            dispatchNative(report.first, report.second)
-        }
+        report?.let(::dispatchNative)
         return active
     }
 
@@ -167,11 +184,8 @@ object WifiSceneMonitor {
             unregisterMonitorsLocked(appContext)
             started = false
             registeredWithPermission = false
-            activeWifiNetworks.clear()
-            lastKnownSsid = null
-            lastReportedSsid = null
-            lastReportedPermission = null
-            hasReported = false
+            networks.clear()
+            lastReport = null
         }
     }
 
@@ -186,7 +200,7 @@ object WifiSceneMonitor {
         val permission = permissionState(appContext)
         if (permission != PERMISSION_GRANTED) return null
         return synchronized(lock) {
-            probeCurrentSsidLocked(appContext, permission)
+            sampleLocked(appContext, permission).ssid
         }
     }
 
@@ -239,13 +253,9 @@ object WifiSceneMonitor {
                 if (started && permission == PERMISSION_GRANTED && !registeredWithPermission) {
                     reregisterNetworkCallbackLocked(appContext, true)
                 }
-                val ssid = probeCurrentSsidLocked(appContext, permission)
-                lastKnownSsid = ssid
-                prepareReportLocked(ssid, permission, force = true)
+                prepareReportLocked("request", sampleLocked(appContext, permission), force = true)
             }
-            if (report != null) {
-                dispatchNative(report.first, report.second)
-            }
+            report?.let(::dispatchNative)
             return permission == PERMISSION_GRANTED
         }
 
@@ -253,7 +263,7 @@ object WifiSceneMonitor {
             activityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
         }
         if (activity == null) {
-            dispatchNative(null, permissionState(appContext))
+            onPermissionResult(appContext, false)
             return false
         }
         activity.requestWifiSceneLocationPermission()
@@ -306,7 +316,7 @@ object WifiSceneMonitor {
 
     private fun reregisterNetworkCallbackLocked(appContext: Context, withPermission: Boolean) {
         unregisterNetworkCallbackLocked(appContext)
-        activeWifiNetworks.clear()
+        networks.clear()
         registerNetworkCallbackLocked(appContext, withPermission)
     }
 
@@ -328,6 +338,7 @@ object WifiSceneMonitor {
                 cm.registerNetworkCallback(request, callback)
             }
             networkCallback = callback
+            generation++
             registeredWithPermission = withPermission
             true
         } catch (_: Throwable) {
@@ -397,13 +408,9 @@ object WifiSceneMonitor {
             } else if (!nowGranted) {
                 registeredWithPermission = false
             }
-            val ssid = probeCurrentSsidLocked(appContext, permission)
-            lastKnownSsid = ssid
-            prepareReportLocked(ssid, permission, force = false)
+            prepareReportLocked("broadcast", sampleLocked(appContext, permission), force = false)
         }
-        if (report != null) {
-            dispatchNative(report.first, report.second)
-        }
+        report?.let(::dispatchNative)
     }
 
     private fun handleNetworkUpdate(
@@ -418,109 +425,57 @@ object WifiSceneMonitor {
         val report = synchronized(lock) {
             if (!started || networkCallback !== callback) return
             if (present) {
-                val previous = activeWifiNetworks.remove(networkHandle)
                 val nextSsid = when {
                     permission != PERMISSION_GRANTED -> null
                     ssid != null -> ssid
-                    preserveExistingOnNull -> previous
+                    preserveExistingOnNull -> networks.ssid(networkHandle)
                     else -> null
                 }
-                activeWifiNetworks[networkHandle] = nextSsid
+                networks.available(networkHandle, nextSsid)
             } else {
-                activeWifiNetworks.remove(networkHandle)
+                networks.lost(networkHandle)
             }
-            val resolved = if (permission != PERMISSION_GRANTED) {
-                null
-            } else if (activeWifiNetworks.isEmpty()) {
-                null
-            } else {
-                resolveEffectiveSsidLocked(appContext) ?: queryLegacyWifiManagerSsid(appContext)
+            val sample = sampleLocked(appContext, permission, lost = if (present) null else networkHandle)
+            val source = when {
+                !present -> "lost"
+                preserveExistingOnNull -> "available"
+                else -> "capabilities"
             }
-            lastKnownSsid = resolved
-            prepareReportLocked(resolved, permission, force = false)
+            prepareReportLocked(source, sample, force = false, callbackHandle = networkHandle)
         }
-        if (report != null) {
-            dispatchNative(report.first, report.second)
-        }
+        report?.let(::dispatchNative)
     }
 
-    private fun handleNetworksCleared(
-        appContext: Context,
-        callback: ConnectivityManager.NetworkCallback,
-    ) {
-        val permission = permissionState(appContext)
-        val report = synchronized(lock) {
-            if (!started || networkCallback !== callback) return
-            activeWifiNetworks.clear()
-            lastKnownSsid = null
-            prepareReportLocked(null, permission, force = false)
+    /** Assign the tap and callbacks a single order before either can wait on Rust. */
+    @Keep
+    @JvmStatic
+    fun tileWifiEvent(context: Context): LongArray = synchronized(lock) {
+        val handle = sampleLocked(context, PERMISSION_UNKNOWN).handle
+        // An already queued report can now be obsolete, even for the same handle.
+        lastReport = null
+        val order = networks.nextOrder()
+        if (Log.isLoggable("BillowWifi", Log.DEBUG)) {
+            Log.d("BillowWifi", "tile generation=$generation order=$order handle=$handle identityOnly=true")
         }
-        if (report != null) {
-            dispatchNative(report.first, report.second)
-        }
+        longArrayOf(order, handle)
     }
 
-    private fun resolveEffectiveSsidLocked(appContext: Context): String? {
+    private fun sampleLocked(appContext: Context, permission: String, lost: Long? = null): Sample {
         val cm = appContext.getSystemService(ConnectivityManager::class.java)
-        val activeHandle = cm?.activeNetwork?.networkHandle
-        if (activeHandle != null) {
-            val activeSsid = activeWifiNetworks[activeHandle]
-            if (activeSsid != null) return activeSsid
-        }
-        return activeWifiNetworks.values.lastOrNull { it != null }
+        val physicalWifi = mutableMapOf<Long, NetworkCapabilities>()
+        val primary = cm?.let { findPhysicalWifiNetworks(it, physicalWifi) }
+        if (lost != null) physicalWifi.remove(lost)
+        // A cold tile without a registered callback cannot observe future losses.
+        val events = if (started) networks else WifiNetworkEvents()
+        val handle = events.current(primary?.takeUnless { it == lost }, physicalWifi.keys)
+        if (permission != PERMISSION_GRANTED) return Sample(handle, null, permission)
+        // Never borrow a secondary network's SSID for the primary handle.
+        val ssid = events.ssid(handle) ?: extractSsidFromCapabilities(physicalWifi[handle])
+            ?: if (physicalWifi.size == 1 && handle in physicalWifi) queryLegacyWifiManagerSsid(appContext) else null
+        return Sample(handle, ssid, permission)
     }
 
-    private data class WifiProbeResult(val hasPhysicalWifi: Boolean, val ssid: String?)
-
-    private fun probeCurrentSsidLocked(appContext: Context, permission: String): String? =
-        probeCurrentSsidWithPresenceLocked(appContext, permission, backfillCache = started).ssid
-
-    private fun probeCurrentSsidWithPresenceLocked(
-        appContext: Context,
-        permission: String,
-        backfillCache: Boolean,
-    ): WifiProbeResult {
-        val cm = appContext.getSystemService(ConnectivityManager::class.java)
-            ?: return WifiProbeResult(hasPhysicalWifi = false, ssid = null)
-        val physicalWifi = findPhysicalWifiNetworks(cm)
-        if (physicalWifi.isEmpty()) {
-            if (backfillCache) activeWifiNetworks.clear()
-            return WifiProbeResult(hasPhysicalWifi = false, ssid = null)
-        }
-        if (permission != PERMISSION_GRANTED) {
-            return WifiProbeResult(hasPhysicalWifi = true, ssid = null)
-        }
-
-        // Prefer SSID already delivered by the active API 31+ FLAG_INCLUDE_LOCATION_INFO callback.
-        if (started && activeWifiNetworks.isNotEmpty()) {
-            for ((network, _) in physicalWifi) {
-                val cached = activeWifiNetworks[network.networkHandle]
-                if (cached != null) {
-                    return WifiProbeResult(hasPhysicalWifi = true, ssid = cached)
-                }
-            }
-        }
-        for ((network, caps) in physicalWifi) {
-            val fromCaps = extractSsidFromCapabilities(caps)
-            if (fromCaps != null) {
-                if (backfillCache) {
-                    activeWifiNetworks.remove(network.networkHandle)
-                    activeWifiNetworks[network.networkHandle] = fromCaps
-                }
-                return WifiProbeResult(hasPhysicalWifi = true, ssid = fromCaps)
-            }
-        }
-        val legacy = queryLegacyWifiManagerSsid(appContext)
-        if (legacy != null && backfillCache) {
-            val primaryHandle = physicalWifi.first().first.networkHandle
-            activeWifiNetworks.remove(primaryHandle)
-            activeWifiNetworks[primaryHandle] = legacy
-        }
-        return WifiProbeResult(hasPhysicalWifi = true, ssid = legacy)
-    }
-
-    private fun findPhysicalWifiNetworks(cm: ConnectivityManager): List<Pair<Network, NetworkCapabilities>> {
-        val result = mutableListOf<Pair<Network, NetworkCapabilities>>()
+    private fun findPhysicalWifiNetworks(cm: ConnectivityManager, result: MutableMap<Long, NetworkCapabilities>): Long? {
         val active = try {
             cm.activeNetwork
         } catch (_: Throwable) {
@@ -533,7 +488,7 @@ object WifiSceneMonitor {
                 null
             }
             if (caps != null && isPhysicalWifi(caps)) {
-                result.add(active to caps)
+                result[active.networkHandle] = caps
             }
         }
         @Suppress("DEPRECATION")
@@ -550,10 +505,10 @@ object WifiSceneMonitor {
                 null
             } ?: continue
             if (isPhysicalWifi(caps)) {
-                result.add(network to caps)
+                result[network.networkHandle] = caps
             }
         }
-        return result
+        return active?.networkHandle?.takeIf { it in result }
     }
 
     private fun isPhysicalWifi(caps: NetworkCapabilities): Boolean =
@@ -611,22 +566,22 @@ object WifiSceneMonitor {
         return unquoted
     }
 
-    private fun prepareReportLocked(ssid: String?, permission: String, force: Boolean): Pair<String?, String>? {
-        if (!force && hasReported && ssid == lastReportedSsid && permission == lastReportedPermission) {
-            return null
+    private fun prepareReportLocked(
+        source: String, sample: Sample, force: Boolean, callbackHandle: Long? = null,
+    ): Pair<Long, Sample>? {
+        val order = if (force || sample != lastReport) networks.nextOrder() else null
+        if (Log.isLoggable("BillowWifi", Log.DEBUG)) {
+            Log.d("BillowWifi", "$source generation=$generation order=${order ?: "duplicate"} callback=$callbackHandle " +
+                "handle=${sample.handle} resolved=${sample.ssid != null} permission=${sample.permission}")
         }
-        hasReported = true
-        lastReportedSsid = ssid
-        lastReportedPermission = permission
-        return ssid to permission
+        if (order == null) return null
+        lastReport = sample
+        return order to sample
     }
 
-    private fun dispatchNative(ssid: String?, permission: String) {
-        try {
-            nativeWifiSsidChanged(ssid, permission)
-        } catch (_: Throwable) {
-            // Native library may not be loaded yet during early process startup.
-        }
+    private fun dispatchNative(report: Pair<Long, Sample>) {
+        val (order, sample) = report
+        nativeWifiSsidChanged(order, sample.handle, sample.ssid, sample.permission)
     }
 
     @RequiresApi(31)
@@ -634,18 +589,11 @@ object WifiSceneMonitor {
         private val appContext: Context,
     ) : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
         override fun onAvailable(network: Network) {
-            val cm = appContext.getSystemService(ConnectivityManager::class.java)
-            val caps = try {
-                cm?.getNetworkCapabilities(network)
-            } catch (_: Throwable) {
-                null
-            }
-            val ssid = extractSsidFromCapabilities(caps)
             handleNetworkUpdate(
                 appContext,
                 this,
                 network.networkHandle,
-                ssid,
+                null,
                 present = true,
                 preserveExistingOnNull = true,
             )
@@ -653,23 +601,17 @@ object WifiSceneMonitor {
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val ssid = extractSsidFromCapabilities(networkCapabilities)
-                ?: queryLegacyWifiManagerSsid(appContext)
             handleNetworkUpdate(
                 appContext,
                 this,
                 network.networkHandle,
                 ssid,
                 present = true,
-                preserveExistingOnNull = true,
             )
         }
 
         override fun onLost(network: Network) {
             handleNetworkUpdate(appContext, this, network.networkHandle, null, present = false)
-        }
-
-        override fun onUnavailable() {
-            handleNetworksCleared(appContext, this)
         }
     }
 
@@ -677,12 +619,11 @@ object WifiSceneMonitor {
         private val appContext: Context,
     ) : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            val ssid = queryLegacyWifiManagerSsid(appContext)
             handleNetworkUpdate(
                 appContext,
                 this,
                 network.networkHandle,
-                ssid,
+                null,
                 present = true,
                 preserveExistingOnNull = true,
             )
@@ -690,26 +631,20 @@ object WifiSceneMonitor {
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
             val ssid = extractSsidFromCapabilities(networkCapabilities)
-                ?: queryLegacyWifiManagerSsid(appContext)
             handleNetworkUpdate(
                 appContext,
                 this,
                 network.networkHandle,
                 ssid,
                 present = true,
-                preserveExistingOnNull = true,
             )
         }
 
         override fun onLost(network: Network) {
             handleNetworkUpdate(appContext, this, network.networkHandle, null, present = false)
         }
-
-        override fun onUnavailable() {
-            handleNetworksCleared(appContext, this)
-        }
     }
 
     @JvmStatic
-    private external fun nativeWifiSsidChanged(ssid: String?, permission: String)
+    private external fun nativeWifiSsidChanged(order: Long, handle: Long, ssid: String?, permission: String)
 }

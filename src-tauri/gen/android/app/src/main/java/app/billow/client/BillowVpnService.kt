@@ -485,8 +485,12 @@ class BillowVpnBridge {
             // Android keeps an established VPN bound after stopService until its fd closes.
             // A user disconnect, turning the Kill Switch off or 恢复网络 always ends here,
             // so a held tunnel is released too (R5).
-            BillowStatus.service?.closeTunnel()
-            context.stopService(Intent(context, BillowVpnService::class.java))
+            val trace = android.util.Log.isLoggable("BillowWifi", android.util.Log.DEBUG)
+            if (trace) android.util.Log.d("BillowWifi", "VPN release begin")
+            val closed = BillowStatus.service?.closeTunnel()
+            if (trace) android.util.Log.d("BillowWifi", "VPN tunnel released=${closed != null}")
+            val stopped = context.stopService(Intent(context, BillowVpnService::class.java))
+            if (trace) android.util.Log.d("BillowWifi", "VPN stopService=$stopped")
         }
 
         @Volatile
