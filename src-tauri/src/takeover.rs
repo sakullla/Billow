@@ -1999,6 +1999,10 @@ impl VpnFdTransfer {
         *self.state.lock().unwrap_or_else(|error| error.into_inner()) == (request, status)
     }
 
+    fn request(&self) -> i64 {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).0
+    }
+
     fn report(&self, request: i64, fd: i32) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if *state != (request, VpnFdStatus::Starting) {
@@ -2049,6 +2053,11 @@ impl VpnFdTransfer {
 
 #[cfg(target_os = "android")]
 static VPN_FD_TRANSFER: VpnFdTransfer = VpnFdTransfer::new();
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_vpn_request() -> i64 {
+    VPN_FD_TRANSFER.request()
+}
 
 #[cfg(target_os = "android")]
 pub(crate) fn android_vpn_was_closed(request: i64) -> bool {
@@ -2466,13 +2475,23 @@ impl AndroidStatus {
 
 /// Remembers the last published status so an unchanged one stays in Rust.
 #[cfg(any(target_os = "android", test))]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StatusPublisher {
     last: Option<AndroidStatus>,
+    generation: (i64, Option<crate::profile::KernelSession>),
 }
 
 #[cfg(any(target_os = "android", test))]
 impl StatusPublisher {
+    // Kotlin can reconcile a missing service to disconnected between two
+    // identical Rust snapshots. The new tunnel needs its own first publish.
+    fn observe(&mut self, request: i64, launch: Option<crate::profile::KernelSession>) {
+        if self.generation != (request, launch) {
+            self.generation = (request, launch);
+            self.last = None;
+        }
+    }
+
     /// `Some` means the tile, widget or notification must be told; `None` means
     /// nothing they render has changed.
     pub fn changed(&mut self, next: AndroidStatus) -> Option<AndroidStatus> {
@@ -2485,20 +2504,20 @@ impl StatusPublisher {
 }
 
 #[cfg(target_os = "android")]
-static STATUS: Mutex<StatusPublisher> = Mutex::new(StatusPublisher { last: None });
+static STATUS: Mutex<StatusPublisher> = Mutex::new(StatusPublisher { last: None, generation: (0, None) });
 
 /// Push a status to Kotlin when it changed. Returns whether it was sent.
 #[cfg(target_os = "android")]
-pub fn publish_status(next: AndroidStatus) -> bool {
-    let changed = match STATUS.lock() {
-        Ok(mut publisher) => publisher.changed(next),
-        Err(poisoned) => poisoned.into_inner().changed(next),
-    };
-    let Some(status) = changed else {
+pub fn publish_status(next: AndroidStatus, request: i64, launch: Option<crate::profile::KernelSession>) -> bool {
+    let mut publisher = STATUS.lock().unwrap_or_else(|error| error.into_inner());
+    publisher.observe(request, launch);
+    let Some(status) = publisher.changed(next) else {
         return false;
     };
     if let Err(error) = android_push_status(&status) {
+        publisher.last = None;
         eprintln!("Billow status was not published: {error}");
+        return false;
     }
     true
 }
@@ -6803,6 +6822,33 @@ mod tests {
         assert_eq!(plan_tap(false, true, false, true), TapPlan::Toggle);
         assert_eq!(plan_tap(false, true, true, false), TapPlan::Toggle);
         assert_eq!(plan_tap(false, true, true, true), TapPlan::Toggle);
+    }
+
+    #[test]
+    fn service_gap_read_then_identical_recovery_republishes_once_per_tunnel_or_kernel() {
+        let transfer = VpnFdTransfer::new();
+        let mut publisher = StatusPublisher::default();
+        let link = LinkStatus { connected: true, ..Default::default() };
+        let status = AndroidStatus::of(&link, false, crate::i18n::Locale::En);
+        let first = transfer.begin();
+        assert!(transfer.report(first, 12));
+        publisher.observe(transfer.request(), None);
+        assert_eq!(publisher.changed(status.clone()).unwrap().state, LinkState::Connected);
+        transfer.closed(first);
+        assert!(transfer.is(first, VpnFdStatus::Closed));
+        // Model the intervening Kotlin reconciled() read, invisible to Rust.
+        let mut surface = LinkState::Disconnected;
+        let second = transfer.begin();
+        assert!(transfer.report(second, 12));
+        publisher.observe(transfer.request(), None);
+        if let Some(update) = publisher.changed(status.clone()) {
+            surface = update.state;
+        }
+        assert_eq!(surface, LinkState::Connected);
+        publisher.observe(transfer.request(), None);
+        assert!(publisher.changed(status.clone()).is_none());
+        publisher.observe(second, Some(crate::profile::KernelSession::Process(std::time::Instant::now())));
+        assert!(publisher.changed(status).is_some());
     }
 
     #[test]

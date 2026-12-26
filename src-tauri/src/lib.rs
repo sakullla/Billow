@@ -7342,7 +7342,7 @@ fn publish_android_status() {
     // Serialize snapshot and publication so a delayed JNI call cannot replace
     // a newer disconnected status while the ticker is parked.
     let mut observed = OBSERVED.lock().unwrap_or_else(|error| error.into_inner());
-    let (link, launch, kill_switch) = host.profile(|session| {
+    let (link, launch, request, kill_switch) = host.profile(|session| {
         let kill_switch = take_kill_switch_change(&session.book);
         let mut link = session.book.link_status();
         let sample = (link.connected && current_android_metric_demand().widget_rates)
@@ -7353,7 +7353,7 @@ fn publish_android_status() {
         let launch = link.connected.then(|| session.runtime.kernel_session()).flatten();
         // Order transitions with sample reservations and disconnect checkpoints.
         host.traffic.observe_android_vpn(link.connected, launch);
-        (link, launch, kill_switch)
+        (link, launch, takeover::android_vpn_request(), kill_switch)
     });
     if let Some(app) = android_app() {
         emit_kill_switch_change(&app, kill_switch);
@@ -7370,11 +7370,11 @@ fn publish_android_status() {
     // A tap that is connecting shows 连接中 instead of the state of the kernel
     // it is about to replace.
     let connecting = ANDROID_CONNECTING.load(Ordering::SeqCst);
-    takeover::publish_status(takeover::AndroidStatus::of(
-        &link,
-        connecting,
-        i18n::locale(),
-    ));
+    takeover::publish_status(
+        takeover::AndroidStatus::of(&link, connecting, i18n::locale()),
+        request,
+        launch,
+    );
 }
 
 #[cfg(not(target_os = "android"))]
