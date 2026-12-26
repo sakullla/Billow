@@ -501,9 +501,13 @@ class BillowVpnBridge {
             BillowShortcuts.NOT_READY
         }
 
-        fun tileTap(application: Context): Int = try {
+        fun registerApplication(application: Context): Boolean {
             System.loadLibrary("billow_lib")
-            nativeTileTap(application)
+            return nativeRegisterApplication(application)
+        }
+
+        fun tileTap(application: Context): Int = try {
+            if (registerApplication(application)) nativeTileTap() else BillowShortcuts.NOT_READY
         } catch (error: UnsatisfiedLinkError) {
             android.util.Log.e("BillowTile", "tile runtime unavailable", error)
             BillowShortcuts.NOT_READY
@@ -664,7 +668,10 @@ class BillowVpnBridge {
         private external fun nativeTap(inApp: Int, allowOpen: Int): Int
 
         @JvmStatic
-        private external fun nativeTileTap(application: Context): Int
+        private external fun nativeRegisterApplication(application: Context): Boolean
+
+        @JvmStatic
+        private external fun nativeTileTap(): Int
 
         @JvmStatic
         private external fun nativeSetMode(mode: String): Int

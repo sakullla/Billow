@@ -90,28 +90,10 @@ pub(super) fn refresh(profiles: &[String], overrides: &[String]) {
     host.changed(host.profile(|session| session.book.snapshot()));
 }
 
-// Do not initialize ndk-context ourselves: Tao initializes it exactly once.
-pub(crate) struct Context(*mut std::ffi::c_void, *mut std::ffi::c_void);
-
-impl Context {
-    pub(crate) fn vm(&self) -> *mut std::ffi::c_void {
-        self.0
-    }
-    pub(crate) fn context(&self) -> *mut std::ffi::c_void {
-        self.1
-    }
-}
-
-pub(crate) fn context() -> Context {
-    if let Some((vm, application)) = APPLICATION.get() {
-        Context(
-            vm.get_java_vm_pointer().cast(),
-            application.as_obj().as_raw().cast(),
-        )
-    } else {
-        let ctx = ndk_context::android_context();
-        Context(ctx.vm(), ctx.context())
-    }
+// Both entry points register Application before starting any Rust workers.
+pub(crate) fn context() -> (&'static jni::JavaVM, &'static JObject<'static>) {
+    let (vm, application) = APPLICATION.get().expect("Application not registered");
+    (vm, application.as_obj())
 }
 
 pub(super) fn rust_kernel() -> Option<std::path::PathBuf> {
@@ -163,18 +145,26 @@ fn open(root: &std::path::Path, from_tile: bool) -> Runtime {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTileTap(
+pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeRegisterApplication(
     env: jni::JNIEnv,
     _class: JClass,
     application: JObject,
-) -> i32 {
+) -> jni::sys::jboolean {
     if APPLICATION.get().is_none() {
-        let Ok(vm) = env.get_java_vm() else { return 2 };
+        let Ok(vm) = env.get_java_vm() else { return 0 };
         let Ok(reference) = env.new_global_ref(application) else {
-            return 2;
+            return 0;
         };
         APPLICATION.get_or_init(|| (vm, reference));
     }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTileTap(
+    _env: jni::JNIEnv,
+    _class: JClass,
+) -> i32 {
     let Some(root) = kernel::android_app_dir("dataDir") else {
         return 2;
     };

@@ -392,7 +392,6 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "md-5",
- "ndk-context",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",

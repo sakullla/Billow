@@ -807,16 +807,13 @@ mod platform {
     fn with_monitor<T>(
         call: impl FnOnce(&mut jni::JNIEnv<'_>, &JClass<'_>, &JObject<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-            .map_err(|_| "Android JVM 不可用".to_string())?;
+        let (vm, context) = crate::android_tile::context();
         let mut env = vm
             .attach_current_thread()
             .map_err(|err| format!("JNI attach 失败: {err}"))?;
-        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
         env.with_local_frame(16, |env| -> jni::errors::Result<Result<T, String>> {
             let loader = env
-                .call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
                 .l()?;
             let name = env.new_string(CLASS_NAME)?;
             let loaded = env
@@ -828,7 +825,7 @@ mod platform {
                 )?
                 .l()?;
             let class = JClass::from(loaded);
-            Ok(call(env, &class, &activity))
+            Ok(call(env, &class, context))
         })
         .map_err(|err| format!("WifiSceneMonitor JNI 调用失败: {err}"))?
     }

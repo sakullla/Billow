@@ -70,6 +70,7 @@ class MainActivity : TauriActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
+        check(BillowVpnBridge.registerApplication(application))
         super.onCreate(savedInstanceState)
         BillowVpnBridge.attach(this)
         WifiSceneMonitor.attach(this)

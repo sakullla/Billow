@@ -1923,12 +1923,10 @@ impl VpnBridge for OsVpnBridge {
 /// reports `nativeTunClosed` back into that lock.
 #[cfg(target_os = "android")]
 fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Option<bool> {
-    let ctx = crate::android_tile::context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &context).ok()?;
-    let mut args = vec![jni::objects::JValue::Object(&context)];
+    let bridge = vpn_bridge_class(&mut env, context).ok()?;
+    let mut args = vec![jni::objects::JValue::Object(context)];
     if let Some(flag) = flag {
         args.push(jni::objects::JValue::Bool(u8::from(flag)));
     }
@@ -1944,11 +1942,9 @@ fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Opt
 
 #[cfg(target_os = "android")]
 fn android_bridge_resume() -> Option<()> {
-    let ctx = crate::android_tile::context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &context).ok()?;
+    let bridge = vpn_bridge_class(&mut env, context).ok()?;
     if env.call_static_method(bridge, "resume", "()V", &[]).is_err() {
         let _ = env.exception_clear();
         return None;
@@ -2109,12 +2105,10 @@ fn vpn_bridge_class<'local>(env: &mut jni::JNIEnv<'local>, activity: &jni::objec
 
 #[cfg(target_os = "android")]
 pub fn process_lookup_socket() -> Option<String> {
-    let context = crate::android_tile::context();
-    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let activity = unsafe { jni::objects::JObject::from_raw(context.context().cast()) };
     let answer = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
-        let Ok(class) = vpn_bridge_class(env, &activity) else { return Ok(None); };
+        let Ok(class) = vpn_bridge_class(env, context) else { return Ok(None); };
         let value = env.call_static_method(class, "processLookupSocket", "()Ljava/lang/String;", &[])?.l()?;
         if value.is_null() { return Ok(None); }
         let value = jni::objects::JString::from(value);
@@ -2133,20 +2127,17 @@ fn android_prepare() -> Result<bool, String> {
     VPN_CONSENT.store(false, Ordering::SeqCst);
     VPN_CONSENT_READY.store(false, Ordering::SeqCst);
     // BillowVpnBridge.prepare shows the system dialog and reports back through nativeConsent.
-    let ctx = crate::android_tile::context();
-    let vm =
-        unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| "VPN 不可用".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "VPN 不可用".to_string())?;
-    let activity = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &activity)?;
+    let bridge = vpn_bridge_class(&mut env, context)?;
     let already = env
         .call_static_method(
             bridge,
             "prepare",
             "(Landroid/content/Context;)Z",
-            &[jni::objects::JValue::Object(&activity)],
+            &[jni::objects::JValue::Object(context)],
         )
         .map_err(|_| { let _ = env.exception_clear(); "VPN 不可用".to_string() })?
         .z()
@@ -2163,9 +2154,7 @@ fn android_prepare() -> Result<bool, String> {
 
 #[cfg(target_os = "android")]
 fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
-    let ctx = crate::android_tile::context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-        .map_err(|_| "VPN 没有建立".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "VPN 没有建立".to_string())?;
@@ -2184,15 +2173,14 @@ fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> 
         )
         .map_err(|_| "VPN 没有建立".to_string())?;
     }
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &context)?;
+    let bridge = vpn_bridge_class(&mut env, context)?;
     let request = VPN_FD_TRANSFER.begin();
     if env.call_static_method(
         bridge,
         "start",
         "(Landroid/content/Context;Ljava/util/List;ZZJ)V",
         &[
-            jni::objects::JValue::Object(&context),
+            jni::objects::JValue::Object(context),
             jni::objects::JValue::Object(&list),
             jni::objects::JValue::Bool(u8::from(filter.only)),
             jni::objects::JValue::Bool(u8::from(capture_ipv6)),
@@ -2210,16 +2198,14 @@ fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> 
 fn android_stop() {
     VPN_FD_TRANSFER.cancel(None);
     let _ = (|| -> Result<(), ()> {
-        let ctx = crate::android_tile::context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| ())?;
+        let (vm, context) = crate::android_tile::context();
         let mut env = vm.attach_current_thread().map_err(|_| ())?;
-        let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let bridge = vpn_bridge_class(&mut env, &context).map_err(|_| ())?;
+        let bridge = vpn_bridge_class(&mut env, context).map_err(|_| ())?;
         env.call_static_method(
             bridge,
             "stop",
             "(Landroid/content/Context;)V",
-            &[jni::objects::JValue::Object(&context)],
+            &[jni::objects::JValue::Object(context)],
         )
         .map_err(|_| ())?;
         Ok(())
@@ -2255,17 +2241,14 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeConsent(
 
 #[cfg(target_os = "android")]
 fn android_installed_apps() -> Result<Vec<InstalledApp>, String> {
-    let ctx = crate::android_tile::context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-        .map_err(|_| "已安装应用没有读取".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut guard = vm
         .attach_current_thread()
         .map_err(|_| "已安装应用没有读取".to_string())?;
     let env = &mut *guard;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
     let pm = env
         .call_method(
-            &context,
+            context,
             "getPackageManager",
             "()Landroid/content/pm/PackageManager;",
             &[],
@@ -2291,15 +2274,11 @@ fn android_installed_apps() -> Result<Vec<InstalledApp>, String> {
             let _ = env.exception_clear();
             "已安装应用没有读取".to_string()
         })?;
-    let pm_raw = pm.as_raw();
-    let list_raw = list.as_raw();
     let mut apps = Vec::new();
     for index in 0..size {
         let read = env.with_local_frame(
             16,
             |env| -> Result<Option<InstalledApp>, jni::errors::Error> {
-                let pm = unsafe { jni::objects::JObject::from_raw(pm_raw) };
-                let list = unsafe { jni::objects::JObject::from_raw(list_raw) };
                 let info = env
                     .call_method(
                         &list,
@@ -2556,19 +2535,16 @@ pub fn plan_tap(connected: bool, has_profile: bool, consent: bool, in_app: bool)
 #[cfg(target_os = "android")]
 pub fn android_has_consent() -> bool {
     let ask = || -> Result<bool, String> {
-        let ctx = crate::android_tile::context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-            .map_err(|_| "Android 桥接不可用".to_string())?;
+        let (vm, context) = crate::android_tile::context();
         let mut env = vm
             .attach_current_thread()
             .map_err(|_| "Android 桥接不可用".to_string())?;
-        let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let bridge = android_class(&mut env, &context, "app.billow.client.BillowVpnBridge")?;
+        let bridge = android_class(&mut env, context, "app.billow.client.BillowVpnBridge")?;
         env.call_static_method(
             bridge,
             "hasConsent",
             "(Landroid/content/Context;)Z",
-            &[jni::objects::JValue::Object(&context)],
+            &[jni::objects::JValue::Object(context)],
         )
         .map_err(|_| {
             let _ = env.exception_clear();
@@ -2590,17 +2566,14 @@ pub fn android_has_consent() -> bool {
 /// node, delay_ms, mode)`; a negative delay means unknown (R8).
 #[cfg(target_os = "android")]
 fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
-    let ctx = crate::android_tile::context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-        .map_err(|_| "Android 桥接不可用".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "Android 桥接不可用".to_string())?;
     // A caller can already be attached to the JVM. Bound local references to
     // this publish even when dropping the attach guard will not detach it.
     env.with_local_frame(16, |env| -> jni::errors::Result<Result<(), String>> {
-        let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let status_class = match android_class(env, &context, "app.billow.client.BillowStatus") {
+        let status_class = match android_class(env, context, "app.billow.client.BillowStatus") {
             Ok(class) => class,
             Err(error) => return Ok(Err(error)),
         };
@@ -2617,7 +2590,7 @@ fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
             "publish",
             "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V",
             &[
-                jni::objects::JValue::Object(&context),
+                jni::objects::JValue::Object(context),
                 jni::objects::JValue::Object(&state),
                 jni::objects::JValue::Object(&profile),
                 jni::objects::JValue::Long(rate(status.upload)),
