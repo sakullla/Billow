@@ -4656,6 +4656,17 @@ fn restore_backup_text(
     profile_conflict: Option<backup::ProfileNameConflictPolicy>,
 ) -> Result<ProfileSnapshot, String> {
     let incoming = backup::parse_with_passphrase(&text, passphrase.as_deref())?;
+    let restored = apply_manual_backup(app.clone(), incoming, categories, profile_conflict)?;
+    notify_sync_local_change(&app);
+    Ok(restored)
+}
+
+fn apply_manual_backup(
+    app: AppHandle,
+    incoming: backup::BackupFile,
+    categories: Option<Vec<backup::BackupCategory>>,
+    profile_conflict: Option<backup::ProfileNameConflictPolicy>,
+) -> Result<ProfileSnapshot, String> {
     let shell_before = {
         let store = app.state::<Store>();
         lock(&store.state).clone()
@@ -4800,7 +4811,6 @@ fn restore_backup_text(
     }
     refresh_tray(&app, &restored);
     sync_ios_shortcuts_index(&restored);
-    notify_sync_local_change(&app);
     Ok(restored)
 }
 
@@ -4970,8 +4980,45 @@ fn restore_remote_backup(
     categories: Option<Vec<backup::BackupCategory>>,
     profile_conflict: Option<backup::ProfileNameConflictPolicy>,
 ) -> Result<ProfileSnapshot, String> {
-    let text = backup::download(&webdav_account(&app), &name)?;
-    restore_backup_text(app, text, passphrase, categories, profile_conflict)
+    let account = webdav_account(&app);
+    let text = backup::download(&account, &name)?;
+    let incoming = backup::parse_with_passphrase(&text, passphrase.as_deref())?;
+    let store = app.state::<SyncStore>();
+    if store.syncing.swap(true, Ordering::AcqRel) {
+        return Err("正在同步中，请稍候重试".to_string());
+    }
+    let result = (|| {
+        let reconcile = webdav_auto_sync_is_enabled(&app) || lock_mutex(&store.cursor).conflict.is_some();
+        let source_hash = (reconcile && categories.is_none())
+            .then(|| backup::canonical_content_hash(&incoming));
+        let restored = apply_manual_backup(app.clone(), incoming, categories, profile_conflict)?;
+        if reconcile && account == webdav_account(&app) {
+            let mut cursor = lock_mutex(&store.cursor).clone();
+            let check = webdav_sync_context(&app, &store, true, None).and_then(|ctx| {
+                sync::reconcile_restore(
+                    &sync::WebDavSyncTransport::new(&account),
+                    &mut cursor,
+                    &ctx,
+                    source_hash.as_deref(),
+                )
+            });
+            // The restore has committed. Report a failed comparison as a sync
+            // error, not a failed restore, and never acknowledge an unseen head.
+            if let Err(error) = check {
+                sync::record_failure(&mut cursor, &store.cursor_path, diagnostics::now_ms(), &error);
+            }
+            *lock_mutex(&store.cursor) = cursor;
+        }
+        Ok(restored)
+    })();
+    store.syncing.store(false, Ordering::Release);
+    let status = sync_status_snapshot(&app);
+    if result.is_ok() && status.local_dirty {
+        notify_sync_local_change(&app);
+    }
+    store.wake_worker();
+    let _ = app.emit("sync-state-changed", status);
+    result
 }
 
 #[tauri::command(async)]
@@ -8764,6 +8811,38 @@ fn apply_remote_sync_backup(
     Ok(backup::canonical_content_hash(&post_backup))
 }
 
+fn webdav_sync_context<'a>(
+    app: &AppHandle,
+    store: &'a SyncStore,
+    manual: bool,
+    explicit_passphrase: Option<String>,
+) -> Result<sync::SyncContext<'a>, String> {
+    let (encrypted, max_remote) = {
+        let store = app.state::<Store>();
+        let state = lock(&store.state);
+        (state.webdav_sync_encrypted, state.webdav_sync_max_remote)
+    };
+    let passphrase = match explicit_passphrase.filter(|s| !s.is_empty()) {
+        Some(p) => Some(p),
+        None if encrypted => secret_store::get(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
+            .map_err(|err| err.to_string())?,
+        None => None,
+    };
+    let local_file = current_backup(app)?;
+    let local_is_empty = local_file.profiles.profiles.is_empty()
+        && local_file.profiles.custom_nodes.nodes.is_empty();
+    Ok(sync::SyncContext {
+        local_file,
+        local_is_empty,
+        encrypted,
+        passphrase,
+        max_remote,
+        now_ms: diagnostics::now_ms(),
+        manual,
+        cursor_path: &store.cursor_path,
+    })
+}
+
 #[allow(dead_code)]
 pub(crate) fn run_webdav_sync_once(
     app: &AppHandle,
@@ -8780,32 +8859,7 @@ pub(crate) fn run_webdav_sync_once(
 
     let result = (|| {
         let account = webdav_account(app);
-        let (encrypted, max_remote) = {
-            let store = app.state::<Store>();
-            let state = lock(&store.state);
-            (state.webdav_sync_encrypted, state.webdav_sync_max_remote)
-        };
-        let passphrase = match explicit_passphrase.filter(|s| !s.is_empty()) {
-            Some(p) => Some(p),
-            None if encrypted => {
-                secret_store::get(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
-                    .map_err(|err| err.to_string())?
-            }
-            None => None,
-        };
-        let local_file = current_backup(app)?;
-        let local_is_empty = local_file.profiles.profiles.is_empty()
-            && local_file.profiles.custom_nodes.nodes.is_empty();
-        let ctx = sync::SyncContext {
-            local_file,
-            local_is_empty,
-            encrypted,
-            passphrase,
-            max_remote,
-            now_ms: diagnostics::now_ms(),
-            manual,
-            cursor_path: &sync_store.cursor_path,
-        };
+        let ctx = webdav_sync_context(app, &sync_store, manual, explicit_passphrase)?;
         let transport = sync::WebDavSyncTransport::new(&account);
         let mut cursor = lock_mutex(&sync_store.cursor).clone();
         let outcome = sync::run_sync_cycle(&transport, &mut cursor, &ctx, &mut |remote_file| {
@@ -8817,6 +8871,9 @@ pub(crate) fn run_webdav_sync_once(
 
     sync_store.syncing.store(false, Ordering::Release);
     let status = sync_status_snapshot(app);
+    if manual && status.phase == sync::SyncPhase::Synced {
+        sync_store.wake_worker();
+    }
     let _ = app.emit("sync-state-changed", &status);
     result.map(|outcome| (status, outcome))
 }
@@ -8836,31 +8893,7 @@ pub(crate) fn resolve_webdav_sync_conflict_inner(
 
     let result = (|| {
         let account = webdav_account(app);
-        let (encrypted, max_remote) = {
-            let store = app.state::<Store>();
-            let state = lock(&store.state);
-            (state.webdav_sync_encrypted, state.webdav_sync_max_remote)
-        };
-        let passphrase = match explicit_passphrase.filter(|s| !s.is_empty()) {
-            Some(p) => Some(p),
-            None if encrypted => {
-                secret_store::get(secret_store::WEBDAV_SYNC_PASSPHRASE_KEY)
-                    .map_err(|err| err.to_string())?
-            }
-            None => None,
-        };
-        let local_file = current_backup(app)?;
-        let local_is_empty = local_file.profiles.profiles.is_empty();
-        let ctx = sync::SyncContext {
-            local_file,
-            local_is_empty,
-            encrypted,
-            passphrase,
-            max_remote,
-            now_ms: diagnostics::now_ms(),
-            manual: true,
-            cursor_path: &sync_store.cursor_path,
-        };
+        let ctx = webdav_sync_context(app, &sync_store, true, explicit_passphrase)?;
         let transport = sync::WebDavSyncTransport::new(&account);
         let mut cursor = lock_mutex(&sync_store.cursor).clone();
         let res = sync::resolve_conflict(
