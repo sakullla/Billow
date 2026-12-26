@@ -552,17 +552,14 @@ mod platform {
     fn with_store_class<T>(
         call: impl FnOnce(&mut jni::JNIEnv<'_>, &JClass<'_>, &JObject<'_>) -> Result<T, String>,
     ) -> Result<T, SecretStoreError> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-            .map_err(|_| SecretStoreError::Unavailable(i18n::tr(Key::SecretStoreUnavailable).to_string()))?;
+        let (vm, context) = crate::android_tile::context();
         let mut env = vm
             .attach_current_thread()
             .map_err(|err| SecretStoreError::Backend(format!("JNI attach failed: {err}")))?;
-        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
         let class = env
             .with_local_frame(16, |env| -> jni::errors::Result<Result<T, String>> {
                 let loader = env
-                    .call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
+                    .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?
                     .l()?;
                 let name = env.new_string(CLASS_NAME)?;
                 let loaded = env
@@ -574,7 +571,7 @@ mod platform {
                     )?
                     .l()?;
                 let class = JClass::from(loaded);
-                Ok(call(env, &class, &activity))
+                Ok(call(env, &class, context))
             })
             .map_err(|err| SecretStoreError::Backend(format!("Android KeyStore JNI error: {err}")))?;
         class.map_err(SecretStoreError::Backend)

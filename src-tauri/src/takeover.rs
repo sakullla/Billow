@@ -1923,12 +1923,10 @@ impl VpnBridge for OsVpnBridge {
 /// reports `nativeTunClosed` back into that lock.
 #[cfg(target_os = "android")]
 fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Option<bool> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &context).ok()?;
-    let mut args = vec![jni::objects::JValue::Object(&context)];
+    let bridge = vpn_bridge_class(&mut env, context).ok()?;
+    let mut args = vec![jni::objects::JValue::Object(context)];
     if let Some(flag) = flag {
         args.push(jni::objects::JValue::Bool(u8::from(flag)));
     }
@@ -1943,12 +1941,23 @@ fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Opt
 }
 
 #[cfg(target_os = "android")]
+pub(crate) fn android_allow_startup_connect() -> Result<bool, String> {
+    let (vm, context) = crate::android_tile::context();
+    let mut env = vm.attach_current_thread().map_err(|err| err.to_string())?;
+    let bridge = vpn_bridge_class(&mut env, context)?;
+    env.call_static_method(bridge, "allowStartupConnect", "()Z", &[])
+        .and_then(|value| value.z())
+        .map_err(|err| {
+            let _ = env.exception_clear();
+            err.to_string()
+        })
+}
+
+#[cfg(target_os = "android")]
 fn android_bridge_resume() -> Option<()> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &context).ok()?;
+    let bridge = vpn_bridge_class(&mut env, context).ok()?;
     if env.call_static_method(bridge, "resume", "()V", &[]).is_err() {
         let _ = env.exception_clear();
         return None;
@@ -1997,6 +2006,10 @@ impl VpnFdTransfer {
 
     fn is(&self, request: i64, status: VpnFdStatus) -> bool {
         *self.state.lock().unwrap_or_else(|error| error.into_inner()) == (request, status)
+    }
+
+    fn request(&self) -> i64 {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).0
     }
 
     fn report(&self, request: i64, fd: i32) -> bool {
@@ -2051,6 +2064,11 @@ impl VpnFdTransfer {
 static VPN_FD_TRANSFER: VpnFdTransfer = VpnFdTransfer::new();
 
 #[cfg(target_os = "android")]
+pub(crate) fn android_vpn_request() -> i64 {
+    VPN_FD_TRANSFER.request()
+}
+
+#[cfg(target_os = "android")]
 pub(crate) fn android_vpn_was_closed(request: i64) -> bool {
     VPN_FD_TRANSFER.is(request, VpnFdStatus::Closed)
 }
@@ -2100,12 +2118,10 @@ fn vpn_bridge_class<'local>(env: &mut jni::JNIEnv<'local>, activity: &jni::objec
 
 #[cfg(target_os = "android")]
 pub fn process_lookup_socket() -> Option<String> {
-    let context = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let activity = unsafe { jni::objects::JObject::from_raw(context.context().cast()) };
     let answer = env.with_local_frame(8, |env| -> jni::errors::Result<_> {
-        let Ok(class) = vpn_bridge_class(env, &activity) else { return Ok(None); };
+        let Ok(class) = vpn_bridge_class(env, context) else { return Ok(None); };
         let value = env.call_static_method(class, "processLookupSocket", "()Ljava/lang/String;", &[])?.l()?;
         if value.is_null() { return Ok(None); }
         let value = jni::objects::JString::from(value);
@@ -2118,23 +2134,23 @@ pub fn process_lookup_socket() -> Option<String> {
 
 #[cfg(target_os = "android")]
 fn android_prepare() -> Result<bool, String> {
+    if crate::android_tile::TILE_TAP.get() {
+        return Ok(android_has_consent());
+    }
     VPN_CONSENT.store(false, Ordering::SeqCst);
     VPN_CONSENT_READY.store(false, Ordering::SeqCst);
     // BillowVpnBridge.prepare shows the system dialog and reports back through nativeConsent.
-    let ctx = ndk_context::android_context();
-    let vm =
-        unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| "VPN 不可用".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "VPN 不可用".to_string())?;
-    let activity = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &activity)?;
+    let bridge = vpn_bridge_class(&mut env, context)?;
     let already = env
         .call_static_method(
             bridge,
             "prepare",
             "(Landroid/content/Context;)Z",
-            &[jni::objects::JValue::Object(&activity)],
+            &[jni::objects::JValue::Object(context)],
         )
         .map_err(|_| { let _ = env.exception_clear(); "VPN 不可用".to_string() })?
         .z()
@@ -2151,9 +2167,7 @@ fn android_prepare() -> Result<bool, String> {
 
 #[cfg(target_os = "android")]
 fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-        .map_err(|_| "VPN 没有建立".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "VPN 没有建立".to_string())?;
@@ -2172,15 +2186,14 @@ fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> 
         )
         .map_err(|_| "VPN 没有建立".to_string())?;
     }
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let bridge = vpn_bridge_class(&mut env, &context)?;
+    let bridge = vpn_bridge_class(&mut env, context)?;
     let request = VPN_FD_TRANSFER.begin();
     if env.call_static_method(
         bridge,
         "start",
         "(Landroid/content/Context;Ljava/util/List;ZZJ)V",
         &[
-            jni::objects::JValue::Object(&context),
+            jni::objects::JValue::Object(context),
             jni::objects::JValue::Object(&list),
             jni::objects::JValue::Bool(u8::from(filter.only)),
             jni::objects::JValue::Bool(u8::from(capture_ipv6)),
@@ -2198,16 +2211,14 @@ fn android_start(filter: &AppFilter, capture_ipv6: bool) -> Result<i32, String> 
 fn android_stop() {
     VPN_FD_TRANSFER.cancel(None);
     let _ = (|| -> Result<(), ()> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.map_err(|_| ())?;
+        let (vm, context) = crate::android_tile::context();
         let mut env = vm.attach_current_thread().map_err(|_| ())?;
-        let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let bridge = vpn_bridge_class(&mut env, &context).map_err(|_| ())?;
+        let bridge = vpn_bridge_class(&mut env, context).map_err(|_| ())?;
         env.call_static_method(
             bridge,
             "stop",
             "(Landroid/content/Context;)V",
-            &[jni::objects::JValue::Object(&context)],
+            &[jni::objects::JValue::Object(context)],
         )
         .map_err(|_| ())?;
         Ok(())
@@ -2243,17 +2254,14 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeConsent(
 
 #[cfg(target_os = "android")]
 fn android_installed_apps() -> Result<Vec<InstalledApp>, String> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-        .map_err(|_| "已安装应用没有读取".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut guard = vm
         .attach_current_thread()
         .map_err(|_| "已安装应用没有读取".to_string())?;
     let env = &mut *guard;
-    let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
     let pm = env
         .call_method(
-            &context,
+            context,
             "getPackageManager",
             "()Landroid/content/pm/PackageManager;",
             &[],
@@ -2279,15 +2287,11 @@ fn android_installed_apps() -> Result<Vec<InstalledApp>, String> {
             let _ = env.exception_clear();
             "已安装应用没有读取".to_string()
         })?;
-    let pm_raw = pm.as_raw();
-    let list_raw = list.as_raw();
     let mut apps = Vec::new();
     for index in 0..size {
         let read = env.with_local_frame(
             16,
             |env| -> Result<Option<InstalledApp>, jni::errors::Error> {
-                let pm = unsafe { jni::objects::JObject::from_raw(pm_raw) };
-                let list = unsafe { jni::objects::JObject::from_raw(list_raw) };
                 let info = env
                     .call_method(
                         &list,
@@ -2463,13 +2467,23 @@ impl AndroidStatus {
 
 /// Remembers the last published status so an unchanged one stays in Rust.
 #[cfg(any(target_os = "android", test))]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StatusPublisher {
     last: Option<AndroidStatus>,
+    generation: (i64, Option<crate::profile::KernelSession>),
 }
 
 #[cfg(any(target_os = "android", test))]
 impl StatusPublisher {
+    // Kotlin can reconcile a missing service to disconnected between two
+    // identical Rust snapshots. The new tunnel needs its own first publish.
+    fn observe(&mut self, request: i64, launch: Option<crate::profile::KernelSession>) {
+        if self.generation != (request, launch) {
+            self.generation = (request, launch);
+            self.last = None;
+        }
+    }
+
     /// `Some` means the tile, widget or notification must be told; `None` means
     /// nothing they render has changed.
     pub fn changed(&mut self, next: AndroidStatus) -> Option<AndroidStatus> {
@@ -2482,20 +2496,20 @@ impl StatusPublisher {
 }
 
 #[cfg(target_os = "android")]
-static STATUS: Mutex<StatusPublisher> = Mutex::new(StatusPublisher { last: None });
+static STATUS: Mutex<StatusPublisher> = Mutex::new(StatusPublisher { last: None, generation: (0, None) });
 
 /// Push a status to Kotlin when it changed. Returns whether it was sent.
 #[cfg(target_os = "android")]
-pub fn publish_status(next: AndroidStatus) -> bool {
-    let changed = match STATUS.lock() {
-        Ok(mut publisher) => publisher.changed(next),
-        Err(poisoned) => poisoned.into_inner().changed(next),
-    };
-    let Some(status) = changed else {
+pub fn publish_status(next: AndroidStatus, request: i64, launch: Option<crate::profile::KernelSession>) -> bool {
+    let mut publisher = STATUS.lock().unwrap_or_else(|error| error.into_inner());
+    publisher.observe(request, launch);
+    let Some(status) = publisher.changed(next) else {
         return false;
     };
     if let Err(error) = android_push_status(&status) {
+        publisher.last = None;
         eprintln!("Billow status was not published: {error}");
+        return false;
     }
     true
 }
@@ -2516,14 +2530,15 @@ pub enum TapPlan {
 /// activity has to run the system dialog. A tap that happens inside the app skips
 /// the permission branch, because the activity is already there to show it.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub fn plan_tap(connected: bool, has_profile: bool, consent: bool, in_app: bool) -> TapPlan {
+pub fn plan_tap(connected: bool, has_profile: bool, consent: impl FnOnce() -> bool, in_app: bool) -> TapPlan {
     if connected {
         return TapPlan::Toggle;
     }
     if !has_profile {
         return TapPlan::OpenProfiles;
     }
-    if !in_app && !consent {
+    // VpnService.prepare can take VPN ownership even without a dialog.
+    if !in_app && !consent() {
         return TapPlan::OpenForConsent;
     }
     TapPlan::Toggle
@@ -2534,19 +2549,16 @@ pub fn plan_tap(connected: bool, has_profile: bool, consent: bool, in_app: bool)
 #[cfg(target_os = "android")]
 pub fn android_has_consent() -> bool {
     let ask = || -> Result<bool, String> {
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-            .map_err(|_| "Android 桥接不可用".to_string())?;
+        let (vm, context) = crate::android_tile::context();
         let mut env = vm
             .attach_current_thread()
             .map_err(|_| "Android 桥接不可用".to_string())?;
-        let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let bridge = android_class(&mut env, &context, "app.billow.client.BillowVpnBridge")?;
+        let bridge = android_class(&mut env, context, "app.billow.client.BillowVpnBridge")?;
         env.call_static_method(
             bridge,
             "hasConsent",
             "(Landroid/content/Context;)Z",
-            &[jni::objects::JValue::Object(&context)],
+            &[jni::objects::JValue::Object(context)],
         )
         .map_err(|_| {
             let _ = env.exception_clear();
@@ -2568,17 +2580,14 @@ pub fn android_has_consent() -> bool {
 /// node, delay_ms, mode)`; a negative delay means unknown (R8).
 #[cfg(target_os = "android")]
 fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }
-        .map_err(|_| "Android 桥接不可用".to_string())?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm
         .attach_current_thread()
         .map_err(|_| "Android 桥接不可用".to_string())?;
     // A caller can already be attached to the JVM. Bound local references to
     // this publish even when dropping the attach guard will not detach it.
     env.with_local_frame(16, |env| -> jni::errors::Result<Result<(), String>> {
-        let context = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-        let status_class = match android_class(env, &context, "app.billow.client.BillowStatus") {
+        let status_class = match android_class(env, context, "app.billow.client.BillowStatus") {
             Ok(class) => class,
             Err(error) => return Ok(Err(error)),
         };
@@ -2595,7 +2604,7 @@ fn android_push_status(status: &AndroidStatus) -> Result<(), String> {
             "publish",
             "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;JJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;JLjava/lang/String;)V",
             &[
-                jni::objects::JValue::Object(&context),
+                jni::objects::JValue::Object(context),
                 jni::objects::JValue::Object(&state),
                 jni::objects::JValue::Object(&profile),
                 jni::objects::JValue::Long(rate(status.upload)),
@@ -6788,18 +6797,43 @@ mod tests {
     #[test]
     fn a_tap_only_opens_the_app_when_it_cannot_run_the_toggle_itself() {
         // Connected: a tap disconnects, whatever else is missing.
-        assert_eq!(plan_tap(true, true, true, false), TapPlan::Toggle);
-        assert_eq!(plan_tap(true, true, false, false), TapPlan::Toggle);
-        assert_eq!(plan_tap(true, false, false, false), TapPlan::Toggle);
+        let never = || panic!("must not prepare a VPN without a new connection");
+        assert_eq!(plan_tap(true, true, never, false), TapPlan::Toggle);
+        assert_eq!(plan_tap(true, false, never, false), TapPlan::Toggle);
         // Nothing to run: the profiles page is the useful answer, permission or not.
-        assert_eq!(plan_tap(false, false, false, false), TapPlan::OpenProfiles);
-        assert_eq!(plan_tap(false, false, true, false), TapPlan::OpenProfiles);
+        assert_eq!(plan_tap(false, false, never, false), TapPlan::OpenProfiles);
         // A profile but no VPN permission: only the activity can show the dialog.
-        assert_eq!(plan_tap(false, true, false, false), TapPlan::OpenForConsent);
+        assert_eq!(plan_tap(false, true, || false, false), TapPlan::OpenForConsent);
         // A tap already inside the app has the activity it needs.
-        assert_eq!(plan_tap(false, true, false, true), TapPlan::Toggle);
-        assert_eq!(plan_tap(false, true, true, false), TapPlan::Toggle);
-        assert_eq!(plan_tap(false, true, true, true), TapPlan::Toggle);
+        assert_eq!(plan_tap(false, true, never, true), TapPlan::Toggle);
+        assert_eq!(plan_tap(false, true, || true, false), TapPlan::Toggle);
+    }
+
+    #[test]
+    fn service_gap_read_then_identical_recovery_republishes_once_per_tunnel_or_kernel() {
+        let transfer = VpnFdTransfer::new();
+        let mut publisher = StatusPublisher::default();
+        let link = LinkStatus { connected: true, ..Default::default() };
+        let status = AndroidStatus::of(&link, false, crate::i18n::Locale::En);
+        let first = transfer.begin();
+        assert!(transfer.report(first, 12));
+        publisher.observe(transfer.request(), None);
+        assert_eq!(publisher.changed(status.clone()).unwrap().state, LinkState::Connected);
+        transfer.closed(first);
+        assert!(transfer.is(first, VpnFdStatus::Closed));
+        // Model the intervening Kotlin reconciled() read, invisible to Rust.
+        let mut surface = LinkState::Disconnected;
+        let second = transfer.begin();
+        assert!(transfer.report(second, 12));
+        publisher.observe(transfer.request(), None);
+        if let Some(update) = publisher.changed(status.clone()) {
+            surface = update.state;
+        }
+        assert_eq!(surface, LinkState::Connected);
+        publisher.observe(transfer.request(), None);
+        assert!(publisher.changed(status.clone()).is_none());
+        publisher.observe(second, Some(crate::profile::KernelSession::Process(std::time::Instant::now())));
+        assert!(publisher.changed(status).is_some());
     }
 
     #[test]

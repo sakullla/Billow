@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.view.View
 import android.view.ViewGroup
@@ -22,10 +24,11 @@ class MainActivity : TauriActivity() {
     @Volatile private var insetsJson = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"ime\":0}"
     private var webView: WebView? = null
     private var insetsTarget: View? = null
-    /** A tile or widget tap that still has to reach Rust (R41). */
+    /** Only the widget can ask a visible Activity to continue a tap. */
     private var pendingTap = false
     private var tapAttempts = 0
     private var tapping = false
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val tapRetry = Runnable { runPendingTap() }
     /** Last OS night mode pushed to the page; uiMode changes keep this activity alive. */
     private var lastSystemDark: Boolean? = null
@@ -52,7 +55,14 @@ class MainActivity : TauriActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        pendingTap = takeTap(intent)
+        // After process death Android can supply the original launch extras
+        // again. Only the saved state knows whether that tap is still pending.
+        if (savedInstanceState == null) {
+            pendingTap = takeTap(intent)
+        } else {
+            pendingTap = savedInstanceState.getBoolean(KEY_PENDING_TAP)
+            if (pendingTap) tapAttempts = savedInstanceState.getInt(KEY_TAP_ATTEMPTS)
+        }
         enableEdgeToEdge()
         // The glass tab bar draws under the navigation bar itself; the system scrim
         // for three-button navigation would paint a second, mismatched band.
@@ -60,10 +70,12 @@ class MainActivity : TauriActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
+        check(BillowVpnBridge.registerApplication(application))
         super.onCreate(savedInstanceState)
         BillowVpnBridge.attach(this)
         WifiSceneMonitor.attach(this)
         requestNotificationPermission()
+        if (pendingTap) mainHandler.post(tapRetry)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -72,7 +84,17 @@ class MainActivity : TauriActivity() {
         if (takeTap(intent)) {
             pendingTap = true
             tapAttempts = 0
+            mainHandler.removeCallbacks(tapRetry)
+            mainHandler.post(tapRetry)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        // A tap already handed to Rust is not replayed after recreation: toggling
+        // is not idempotent, so replaying it could connect and immediately disconnect.
+        outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapping)
+        outState.putInt(KEY_TAP_ATTEMPTS, tapAttempts)
     }
 
     /** Reads the tap flag and clears it, so a configuration change cannot repeat it. */
@@ -128,7 +150,7 @@ class MainActivity : TauriActivity() {
         qrScanPending = false
         wifiPermissionPending = false
         WifiSceneMonitor.detach(this)
-        window.decorView.removeCallbacks(tapRetry)
+        mainHandler.removeCallbacks(tapRetry)
         insetsTarget?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
         insetsTarget = null
         webView?.removeJavascriptInterface("BillowInsets")
@@ -138,15 +160,11 @@ class MainActivity : TauriActivity() {
         super.onDestroy()
     }
 
-    /**
-     * A tile tap that needed the app continues here (R41). Rust keeps the tap
-     * until its runtime is up, so a cold start still reaches the same toggle,
-     * and the permission dialog appears with this activity in front.
-     */
+    /** Continue a widget tap with an Activity available for the VPN consent dialog. */
     private fun runPendingTap() {
         if (!pendingTap || tapping) return
         tapping = true
-        BillowShortcuts.tap(true) { result ->
+        BillowShortcuts.tap(inApp = true) { result ->
             if (isDestroyed) return@tap
             tapping = false
             when (result) {
@@ -156,7 +174,7 @@ class MainActivity : TauriActivity() {
                     if (tapAttempts > TAP_ATTEMPTS) {
                         pendingTap = false
                     } else {
-                        window.decorView.postDelayed(tapRetry, TAP_RETRY_MS)
+                        mainHandler.postDelayed(tapRetry, TAP_RETRY_MS)
                     }
                 }
             }
@@ -385,11 +403,12 @@ class MainActivity : TauriActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
-    private companion object {
-        /** 40 tries × 250 ms: long enough for the runtime to come up on a cold start. */
-        const val TAP_ATTEMPTS = 40
-        const val TAP_RETRY_MS = 250L
-        const val REQUEST_NOTIFICATIONS = 45
-        const val REQUEST_QR_SCAN = 46
+    companion object {
+        private const val TAP_ATTEMPTS = 40
+        private const val TAP_RETRY_MS = 250L
+        private const val REQUEST_NOTIFICATIONS = 45
+        private const val REQUEST_QR_SCAN = 46
+        private const val KEY_PENDING_TAP = "billow.pendingTap"
+        private const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
     }
 }

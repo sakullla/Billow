@@ -31,6 +31,7 @@ import android.os.SystemClock
 class BillowVpnService : VpnService() {
     private data class Tunnel(val request: Long, val descriptor: ParcelFileDescriptor)
 
+    @Volatile
     private var tunnel: Tunnel? = null
     private var ownerLookup: ConnectionOwnerLookup? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -45,6 +46,10 @@ class BillowVpnService : VpnService() {
      */
     @Volatile
     private var blocking = false
+
+    /** True while Builder.establish() / native fd handoff is in progress. */
+    @Volatile
+    private var establishing = false
 
     private fun enterForeground(status: BillowStatus.Status) {
         val notif = notification(status)
@@ -78,7 +83,9 @@ class BillowVpnService : VpnService() {
     override fun onDestroy() {
         val closed = closeTunnel()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        if (BillowStatus.service === this) BillowStatus.service = null
+        synchronized(BillowStatus::class.java) {
+            if (BillowStatus.service === this) BillowStatus.service = null
+        }
         if (closed != null) {
             BillowVpnBridge.reportServiceDestroyed(closed)
         }
@@ -126,6 +133,10 @@ class BillowVpnService : VpnService() {
         if (!established) {
             BillowVpnBridge.reportFd(request, -1)
             stopIfNoTunnel(startId)
+        } else {
+            // A CONNECTED publish can race the fd handoff. Redraw once the TUN
+            // is adopted so the tile reflects the live tunnel even then.
+            BillowStatus.refreshSurfaces(this)
         }
         return START_NOT_STICKY
     }
@@ -167,6 +178,12 @@ class BillowVpnService : VpnService() {
     }
 
     internal fun isBlocking(): Boolean = blocking
+
+    /** True while this process owns a live TUN; false after revoke or process death. */
+    internal fun hasTunnel(): Boolean = tunnel != null
+
+    /** True while the live service is still creating its TUN. */
+    internal fun isEstablishing(): Boolean = establishing
 
     /** Re-render the foreground notification after Rust published a new status. */
     fun render(status: BillowStatus.Status) {
@@ -218,6 +235,16 @@ class BillowVpnService : VpnService() {
 
     @Synchronized
     private fun establishTun(packages: List<String>, only: Boolean, captureIpv6: Boolean, request: Long): Boolean {
+        establishing = true
+        return try {
+            establishTunLocked(packages, only, captureIpv6, request)
+        } finally {
+            establishing = false
+        }
+    }
+
+    @Synchronized
+    private fun establishTunLocked(packages: List<String>, only: Boolean, captureIpv6: Boolean, request: Long): Boolean {
         val builder = Builder()
             .setSession("Billow")
             .setMtu(1500)
@@ -415,6 +442,14 @@ class BillowVpnService : VpnService() {
         const val EXTRA_CAPTURE_IPV6 = "capture_ipv6"
         const val EXTRA_REQUEST = "tun_request"
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 1200L
+
+        /**
+         * A tile or widget can be started in a fresh process while preferences
+         * still hold the last "connected" state from before the OS killed the
+         * VpnService. Only this process's live service can prove the tunnel is up.
+         */
+        @JvmStatic
+        fun tunnelActive(): Boolean = BillowStatus.service?.hasTunnel() == true
     }
 }
 
@@ -453,16 +488,32 @@ class BillowVpnBridge {
         @JvmStatic
         fun hasConsent(context: Context): Boolean = VpnService.prepare(context) == null
 
+        @JvmStatic
+        fun allowStartupConnect(): Boolean = BillowTileService.allowStartupConnect()
+
         /**
          * One tap on the tile or the widget switch, answered by Rust (R41):
          * 0 = handled, 1 = the app has to show a page, 2 = the runtime is not
          * loaded yet (a tap can start the process before Tauri is up).
+         * [allowOpen] false makes the tile-only path avoid page navigation.
          */
         @JvmStatic
-        fun tap(inApp: Boolean): Int = try {
-            nativeTap(if (inApp) 1 else 0)
-        } catch (_: Throwable) {
-            2
+        fun tap(inApp: Boolean, allowOpen: Boolean = true): Int = try {
+            nativeTap(if (inApp) 1 else 0, if (allowOpen) 1 else 0)
+        } catch (_: UnsatisfiedLinkError) {
+            BillowShortcuts.NOT_READY
+        }
+
+        fun registerApplication(application: Context): Boolean {
+            System.loadLibrary("billow_lib")
+            return nativeRegisterApplication(application)
+        }
+
+        fun tileTap(application: Context): Int = try {
+            if (registerApplication(application)) nativeTileTap() else BillowShortcuts.NOT_READY
+        } catch (error: UnsatisfiedLinkError) {
+            android.util.Log.e("BillowTile", "tile runtime unavailable", error)
+            BillowShortcuts.NOT_READY
         }
 
         @JvmStatic
@@ -561,19 +612,13 @@ class BillowVpnBridge {
         /** System destroyed the VPN service while its tunnel was still open. */
         @JvmStatic
         fun reportServiceDestroyed(request: Long) {
-            try {
-                nativeServiceDestroyed(request)
-            } catch (_: Throwable) {
-            }
+            nativeServiceDestroyed(request)
         }
 
         /** A route change invalidates upstream sockets. A DNS-only change preserves them. */
         @JvmStatic
         internal fun reportNetworkChanged(change: UpstreamChange) {
-            try {
-                nativeNetworkChanged(change.code, SystemClock.elapsedRealtimeNanos())
-            } catch (_: Throwable) {
-            }
+            nativeNetworkChanged(change.code, SystemClock.elapsedRealtimeNanos())
         }
 
         /** App returned to foreground: verify kernel liveness so UI never shows a stale connected state. */
@@ -623,7 +668,13 @@ class BillowVpnBridge {
         private external fun nativeTunClosed(request: Long)
 
         @JvmStatic
-        private external fun nativeTap(inApp: Int): Int
+        private external fun nativeTap(inApp: Int, allowOpen: Int): Int
+
+        @JvmStatic
+        private external fun nativeRegisterApplication(application: Context): Boolean
+
+        @JvmStatic
+        private external fun nativeTileTap(): Int
 
         @JvmStatic
         private external fun nativeSetMode(mode: String): Int

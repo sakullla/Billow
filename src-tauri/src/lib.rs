@@ -5,6 +5,8 @@ mod bundled_geo;
 mod custom_nodes;
 #[cfg(any(target_os = "android", test))]
 mod android_network;
+#[cfg(target_os = "android")]
+mod android_tile;
 mod diagnostics;
 mod engine;
 #[cfg(target_os = "windows")]
@@ -37,7 +39,7 @@ mod wifi_scene;
 mod win_process;
 mod win_service;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Emitter, Manager};
@@ -94,15 +96,20 @@ struct ActiveNodeTest {
 }
 
 struct ProfileStore {
-    session: Mutex<ProfileSession>,
+    session: Arc<Mutex<ProfileSession>>,
     active_test: Mutex<Option<ActiveNodeTest>>,
     test_seq: std::sync::atomic::AtomicU64,
 }
 
 impl ProfileStore {
+    #[cfg(any(not(target_os = "android"), test))]
     fn new(session: ProfileSession) -> Self {
+        Self::shared(Arc::new(Mutex::new(session)))
+    }
+
+    fn shared(session: Arc<Mutex<ProfileSession>>) -> Self {
         Self {
-            session: Mutex::new(session),
+            session,
             active_test: Mutex::new(None),
             test_seq: std::sync::atomic::AtomicU64::new(0),
         }
@@ -292,9 +299,10 @@ fn run_node_test(app: &AppHandle, scope: profile::NodeTestScope<'_>) -> ProfileS
 
 /// The traffic aggregate and the file it lives in (R43). The recorder thread
 /// and the stats dialog share it; nothing here depends on a window existing.
+#[derive(Clone)]
 struct TrafficStore {
-    state: Mutex<TrafficState>,
-    changed: std::sync::Condvar,
+    state: Arc<Mutex<TrafficState>>,
+    changed: Arc<std::sync::Condvar>,
 }
 
 struct TrafficState {
@@ -320,8 +328,8 @@ impl TrafficState {
 impl TrafficStore {
     fn new(history: traffic_history::TrafficHistory, connection: TrafficConnection) -> Self {
         Self {
-            state: Mutex::new(TrafficState { history, connection, schedule_revision: 0 }),
-            changed: std::sync::Condvar::new(),
+            state: Arc::new(Mutex::new(TrafficState { history, connection, schedule_revision: 0 })),
+            changed: Arc::new(std::sync::Condvar::new()),
         }
     }
 
@@ -972,9 +980,7 @@ fn rust_kernel_path(app: &AppHandle) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "android")]
     {
         let _ = app;
-        return kernel::android_app_dir("nativeLibraryDir")
-            .map(|dir| dir.join("libbillow_kernel.so"))
-            .filter(|path| path.is_file());
+        return android_tile::rust_kernel();
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -1090,6 +1096,7 @@ fn linux_startup_cleanup_needed(kill_switch_enabled: bool, rust_kernel: Option<&
     kill_switch_enabled && rust_kernel.is_some()
 }
 
+#[cfg(not(target_os = "android"))]
 fn prepare_profiles(app: &tauri::App) {
     let directory = match profiles_dir(app.handle()) {
         Ok(directory) => directory,
@@ -1154,6 +1161,7 @@ fn prepare_profiles(app: &tauri::App) {
 }
 
 /// `<app_data_dir>/traffic-history.json`, next to the kernels, never in a backup.
+#[cfg(not(target_os = "android"))]
 fn traffic_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     let directory = app
         .path()
@@ -1167,6 +1175,7 @@ fn traffic_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
 ///
 /// The recorder samples from a Rust thread (see [`spawn_traffic_recorder`]), so
 /// it keeps running while the window is hidden, closed or released (R43, R44).
+#[cfg(not(target_os = "android"))]
 fn prepare_traffic_history(app: &tauri::App) {
     let enabled = {
         let store = app.state::<Store>();
@@ -1185,6 +1194,10 @@ fn prepare_traffic_history(app: &tauri::App) {
         let store = app.state::<Store>();
         lock(&store.state).traffic_insights
     };
+    app.manage(open_traffic_history(path, enabled, insights));
+}
+
+fn open_traffic_history(path: std::path::PathBuf, enabled: bool, insights: bool) -> TrafficStore {
     let mut history = traffic_history::TrafficHistory::new(path);
     history.set_enabled(enabled);
     history.set_insights_enabled(insights);
@@ -1193,7 +1206,7 @@ fn prepare_traffic_history(app: &tauri::App) {
         history.save_if_dirty();
     }
     let connection = if cfg!(target_os = "android") { TrafficConnection::Disconnected } else { TrafficConnection::Poll };
-    app.manage(TrafficStore::new(history, connection));
+    TrafficStore::new(history, connection)
 }
 
 fn flush_traffic_history(app: &AppHandle) {
@@ -1264,17 +1277,19 @@ fn prepare_traffic_read(store: &TrafficStore, session: &mut ProfileSession) -> O
 /// or changes the active profile. The profile lock orders this with the recorder.
 fn checkpoint_traffic_history(app: &AppHandle, session: &mut ProfileSession) {
     let Some(store) = app.try_state::<TrafficStore>() else { return };
-    let Some(read) = prepare_traffic_read(&store, session) else { return };
-    sample_traffic_history(&store, &read.endpoint, &read.name, None, read.revision);
+    checkpoint_store(&store, session);
+}
+
+fn checkpoint_store(store: &TrafficStore, session: &mut ProfileSession) {
+    let Some(read) = prepare_traffic_read(store, session) else { return };
+    sample_traffic_history(store, &read.endpoint, &read.name, None, read.revision);
     store.lock().history.save_if_dirty();
 }
 
 /// Sample while recording is on and a profile is running. A change of kernel
 /// session clears the baselines even when the active profile stays the same.
-fn spawn_traffic_recorder(app: &AppHandle) {
-    let handle = app.clone();
+fn spawn_traffic_recorder(handle: impl SessionHost, store: TrafficStore) {
     std::thread::spawn(move || {
-        let store = handle.state::<TrafficStore>();
         let mut next_sleep = std::time::Duration::from_secs(1);
         let mut revision = 0;
         loop {
@@ -1288,7 +1303,7 @@ fn spawn_traffic_recorder(app: &AppHandle) {
             if !store.lock().can_sample() {
                 continue;
             }
-            let (connected, read) = with_profile(&handle, |session| {
+            let (connected, read) = handle.profile(|session| {
                 let connected = session.book.is_connected();
                 #[cfg(target_os = "android")]
                 store.observe_android_vpn(connected, session.runtime.kernel_session());
@@ -2055,11 +2070,11 @@ fn preview_override_item(
 }
 
 fn refresh_one_override(
-    app: &AppHandle,
+    app: &impl SessionHost,
     client: &HttpSubscriptionClient,
     id: &str,
 ) -> Result<ProfileSnapshot, (String, Option<ProfileSnapshot>)> {
-    let Some(request) = with_profile(app, |session| session.book.prepare_override_refresh(id)) else {
+    let Some(request) = app.profile(|session| session.book.prepare_override_refresh(id)) else {
         return Err(("找不到对应的远程覆写条目".to_string(), None));
     };
     let fetched = override_library::RemoteTextSource::fetch_text(
@@ -2068,7 +2083,7 @@ fn refresh_one_override(
         &request.user_agent,
     );
     let fetch_err = fetched.as_ref().err().cloned();
-    let (snapshot, item_err) = with_session_raw(app, |session| {
+    let (snapshot, item_err) = app.change(|session| {
         let ProfileSession {
             book,
             runtime,
@@ -2420,8 +2435,9 @@ fn disconnect_profile_session(app: &AppHandle, session: &mut ProfileSession) -> 
     book.disconnect(runtime, proxy, tun, vpn)
 }
 
-/// The tray, a global shortcut and the Android tile all toggle the same way
+/// The tray and global shortcuts toggle the same way
 /// (R39, R41): connect when disconnected, disconnect when connected.
+#[cfg(desktop)]
 fn toggle_connection(app: &AppHandle) -> Result<ProfileSnapshot, String> {
     #[cfg(target_os = "macos")]
     if ios_vpn::mac_packet_tunnel() {
@@ -3281,10 +3297,10 @@ fn save_profile_content(app: AppHandle, id: String, content: String) -> ProfileS
     snapshot
 }
 
-fn refresh_one(app: &AppHandle, client: &HttpSubscriptionClient, id: &str) {
-    let Some(request) = with_profile(app, |session| session.book.prepare_refresh(id)) else { return };
+fn refresh_one(app: &impl SessionHost, client: &HttpSubscriptionClient, id: &str) {
+    let Some(request) = app.profile(|session| session.book.prepare_refresh(id)) else { return };
     let fetched = request.fetch(client);
-    with_session_raw(app, |session| {
+    app.change(|session| {
         let ProfileSession { book, runtime, proxy, tun, vpn } = session;
         let reloaded = book.finish_refresh(&request, fetched, runtime);
         book.apply_release(proxy, tun, vpn);
@@ -3292,7 +3308,9 @@ fn refresh_one(app: &AppHandle, client: &HttpSubscriptionClient, id: &str) {
             book.reconcile_system_proxy(proxy);
         }
     });
-    auto_test_after_refresh(app, id);
+    if let Some(ui) = app.ui() {
+        auto_test_after_refresh(&ui, id);
+    }
 }
 
 #[tauri::command]
@@ -5600,9 +5618,39 @@ fn with_session_raw<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession)
     outcome
 }
 
+// Android can own a live kernel before there is a Tauri window. Keep the
+// workers independent of UI lifetime, including across the first UI attach.
+trait SessionHost: Send + Sync + 'static {
+    fn profile<T>(&self, f: impl FnOnce(&mut ProfileSession) -> T) -> T;
+    fn change<T>(&self, f: impl FnOnce(&mut ProfileSession) -> T) -> T;
+    fn ui(&self) -> Option<AppHandle>;
+
+    fn changed(&self, snapshot: ProfileSnapshot) {
+        #[cfg(target_os = "android")]
+        publish_android_status();
+        if let Some(app) = self.ui() {
+            refresh_tray(&app, &snapshot);
+            let _ = app.emit("profile-changed", snapshot);
+        }
+    }
+}
+
+impl SessionHost for AppHandle {
+    fn profile<T>(&self, f: impl FnOnce(&mut ProfileSession) -> T) -> T {
+        with_profile(self, f)
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut ProfileSession) -> T) -> T {
+        with_session_raw(self, f)
+    }
+
+    fn ui(&self) -> Option<AppHandle> {
+        Some(self.clone())
+    }
+}
+
 /// Checks subscription and remote-override update intervals once a minute (R1).
-fn spawn_auto_update(app: &AppHandle) {
-    let handle = app.clone();
+fn spawn_auto_update(handle: impl SessionHost) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
@@ -5613,7 +5661,7 @@ fn spawn_auto_update(app: &AppHandle) {
                 continue;
             }
             let now = diagnostics::now_ms();
-            let (due_profiles, due_overrides) = with_profile(&handle, |session| {
+            let (due_profiles, due_overrides) = handle.profile(|session| {
                 (
                     session.book.due_profiles(now),
                     session.book.due_remote_override_ids(now),
@@ -5622,6 +5670,11 @@ fn spawn_auto_update(app: &AppHandle) {
             if due_profiles.is_empty() && due_overrides.is_empty() {
                 continue;
             }
+            let Some(handle) = handle.ui() else {
+                #[cfg(target_os = "android")]
+                android_tile::refresh(&due_profiles, &due_overrides);
+                continue;
+            };
             let mut snapshot = if !due_profiles.is_empty() {
                 refresh_ids(&handle, &due_profiles)
             } else {
@@ -5642,6 +5695,7 @@ fn spawn_auto_update(app: &AppHandle) {
             // A background subscription or override update can change node names and the
             // active profile while no window exists (R44), so the tray is told.
             refresh_tray(&handle, &snapshot);
+            publish_android(&handle);
             let _ = handle.emit("profile-changed", snapshot);
         }
     });
@@ -5810,8 +5864,10 @@ fn desktop_network_signature() -> Option<String> {
 /// crash guard once the kernel has stayed up, watches for unexpected exits,
 /// and on desktop Sidecar also runs the optional system proxy guard and
 /// sleep-wake / network-change recovery (R4, R10).
-fn spawn_kernel_guardian(app: &AppHandle) {
-    let handle = app.clone();
+fn spawn_kernel_guardian(
+    #[cfg(not(target_os = "android"))] handle: AppHandle,
+    #[cfg(target_os = "android")] handle: &'static android_tile::Runtime,
+) {
     #[cfg(target_os = "ios")]
     std::thread::spawn(move || {
         let snapshot = with_profile(&handle, |session| {
@@ -5826,7 +5882,16 @@ fn spawn_kernel_guardian(app: &AppHandle) {
     });
     #[cfg(not(target_os = "ios"))]
     std::thread::spawn(move || {
-        let auto = with_session_raw(&handle, |session| {
+        let auto = handle.change(|session| {
+            #[cfg(target_os = "android")]
+            match takeover::android_allow_startup_connect() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    eprintln!("Billow startup intent unavailable: {error}");
+                    return None;
+                }
+            }
             let ProfileSession {
                 book,
                 runtime,
@@ -5846,9 +5911,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
         });
         if let Some(snapshot) = auto {
             if !shutdown::suppress_background_work() {
-                publish_android(&handle);
-                refresh_tray(&handle, &snapshot);
-                let _ = handle.emit("profile-changed", snapshot);
+                handle.changed(snapshot);
             }
         }
         #[cfg(target_os = "macos")]
@@ -5924,7 +5987,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
 
             // Kill Switch fail-closed restarts ride on this loop (R5): no extra
             // timer exists while nothing blocks.
-            let (blocking, retried, change) = with_profile(&handle, |session| {
+            let (blocking, retried, change) = handle.profile(|session| {
                 let ProfileSession { book, runtime, tun, vpn, .. } = session;
                 if !book.kill_switch_blocking() {
                     return (false, None, None);
@@ -5935,13 +5998,13 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             });
             if let Some(snapshot) = retried {
                 if !shutdown::suppress_background_work() {
-                    emit_kill_switch_change(&handle, change);
-                    publish_android(&handle);
-                    refresh_tray(&handle, &snapshot);
-                    let _ = handle.emit("profile-changed", snapshot);
+                    if let Some(ui) = handle.ui() {
+                        emit_kill_switch_change(&ui, change);
+                    }
+                    handle.changed(snapshot);
                 }
             }
-            let (exited, connected, guard_pending) = with_profile(&handle, |session| {
+            let (exited, connected, guard_pending) = handle.profile(|session| {
                 let ProfileSession {
                     book,
                     runtime,
@@ -6049,7 +6112,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             if !exited || shutdown::suppress_background_work() {
                 continue;
             }
-            let recovered = with_session_raw(&handle, |session| {
+            let recovered = handle.change(|session| {
                 let ProfileSession {
                     book,
                     runtime,
@@ -6061,9 +6124,7 @@ fn spawn_kernel_guardian(app: &AppHandle) {
             });
             if let Some(snapshot) = recovered {
                 if !shutdown::suppress_background_work() {
-                    publish_android(&handle);
-                    refresh_tray(&handle, &snapshot);
-                    let _ = handle.emit("profile-changed", snapshot);
+                    handle.changed(snapshot);
                 }
             }
         }
@@ -7253,8 +7314,9 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
 // from here after it changed.
 // ---------------------------------------------------------------------------
 
-/// Set once the Tauri runtime exists. A tile tap before that opens the app,
-/// which is also the only place the VPN permission dialog can appear (R41).
+/// Set once the Tauri runtime exists. A tile tap before that cannot toggle and
+/// stays on the panel; the widget can still open the app, which is also the
+/// only place the VPN permission dialog can appear (R41).
 #[cfg(target_os = "android")]
 static ANDROID_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
@@ -7273,12 +7335,18 @@ fn android_app() -> Option<AppHandle> {
 
 /// Push what the tile, the widget and the notification show (R41).
 #[cfg(target_os = "android")]
-fn publish_android(app: &AppHandle) {
+fn publish_android(_app: &AppHandle) {
+    publish_android_status();
+}
+
+#[cfg(target_os = "android")]
+fn publish_android_status() {
+    let Some(host) = android_tile::runtime() else { return };
     static OBSERVED: Mutex<(bool, Option<profile::KernelSession>)> = Mutex::new((false, None));
     // Serialize snapshot and publication so a delayed JNI call cannot replace
     // a newer disconnected status while the ticker is parked.
     let mut observed = OBSERVED.lock().unwrap_or_else(|error| error.into_inner());
-    let (link, launch, kill_switch) = with_profile(app, |session| {
+    let (link, launch, request, kill_switch) = host.profile(|session| {
         let kill_switch = take_kill_switch_change(&session.book);
         let mut link = session.book.link_status();
         let sample = (link.connected && current_android_metric_demand().widget_rates)
@@ -7287,14 +7355,13 @@ fn publish_android(app: &AppHandle) {
         link.upload = rate.map(|(upload, _)| upload);
         link.download = rate.map(|(_, download)| download);
         let launch = link.connected.then(|| session.runtime.kernel_session()).flatten();
-        if let Some(traffic) = app.try_state::<TrafficStore>() {
-            // The profile lock orders the event with sample reservations and
-            // the disconnect checkpoint, even with an in-flight HTTP read.
-            traffic.observe_android_vpn(link.connected, launch);
-        }
-        (link, launch, kill_switch)
+        // Order transitions with sample reservations and disconnect checkpoints.
+        host.traffic.observe_android_vpn(link.connected, launch);
+        (link, launch, takeover::android_vpn_request(), kill_switch)
     });
-    emit_kill_switch_change(app, kill_switch);
+    if let Some(app) = android_app() {
+        emit_kill_switch_change(&app, kill_switch);
+    }
     ANDROID_LINK_CONNECTED.store(link.connected, Ordering::SeqCst);
     let (was_connected, previous_launch) =
         std::mem::replace(&mut *observed, (link.connected, launch));
@@ -7302,16 +7369,16 @@ fn publish_android(app: &AppHandle) {
         wake_android_status();
     }
     if launch.is_some() && launch != previous_launch {
-        pump_android_network(app, android_network::Queue::rearm);
+        pump_android_network(android_network::Queue::rearm);
     }
     // A tap that is connecting shows 连接中 instead of the state of the kernel
     // it is about to replace.
     let connecting = ANDROID_CONNECTING.load(Ordering::SeqCst);
-    takeover::publish_status(takeover::AndroidStatus::of(
-        &link,
-        connecting,
-        i18n::locale(),
-    ));
+    takeover::publish_status(
+        takeover::AndroidStatus::of(&link, connecting, i18n::locale()),
+        request,
+        launch,
+    );
 }
 
 #[cfg(not(target_os = "android"))]
@@ -7528,12 +7595,11 @@ fn kernel_guardian_interval(connected: bool, guard_pending: bool) -> std::time::
 /// Lifecycle and connection updates wake the worker. Only an interactive
 /// widget needs periodic status pushes. The activity reads its own metrics.
 #[cfg(target_os = "android")]
-fn spawn_android_status(app: &AppHandle) {
-    let handle = app.clone();
+fn spawn_android_status(handle: &'static android_tile::Runtime) {
     let mut was_foreground = false;
     std::thread::spawn(move || loop {
         let demand = current_android_metric_demand();
-        let wait = with_profile(&handle, |session| {
+        let wait = handle.profile(|session| {
             let connected = session.book.is_connected();
             let traffic = demand.traffic.filter(|_| connected || demand.memory);
             session.runtime.set_controller_metrics(traffic, demand.memory);
@@ -7541,11 +7607,11 @@ fn spawn_android_status(app: &AppHandle) {
                 && session.runtime.android_traffic_sample().is_some_and(diagnostics::TrafficRate::has_kernel_interval);
             demand.widget_refresh_interval(connected, native_widget_stream)
         });
-        publish_android(&handle);
+        publish_android_status();
         // A visible, interactive activity requests live metrics. Resume the
         // independent recorder promptly when it enters that state as well.
         if demand.memory && !was_foreground {
-            handle.state::<TrafficStore>().request_foreground_sample();
+            handle.traffic.request_foreground_sample();
         }
         was_foreground = demand.memory;
         let (pending, wake) = &ANDROID_STATUS_WAKE;
@@ -7583,12 +7649,14 @@ fn open_page(app: &AppHandle, target: &str) {
 ///
 /// 0 = handled in the background, 1 = the app has to show a page (or ask for the
 /// VPN permission), 2 = the runtime is not ready yet, try again after it starts.
+/// `allow_open` false is the tile path: it toggles when possible and never
+/// navigates or stores a page to open later.
 #[cfg(target_os = "android")]
-fn android_tap(in_app: bool) -> i32 {
-    let Some(app) = android_app() else {
+fn android_tap(in_app: bool, allow_open: bool) -> i32 {
+    let Some(host) = android_tile::runtime() else {
         return 2;
     };
-    let (connected, has_profile) = with_profile(&app, |session| {
+    let (connected, has_profile) = host.profile(|session| {
         (
             session.book.is_connected(),
             session.book.active_profile().is_some(),
@@ -7597,38 +7665,58 @@ fn android_tap(in_app: bool) -> i32 {
     match takeover::plan_tap(
         connected,
         has_profile,
-        takeover::android_has_consent(),
+        takeover::android_has_consent,
         in_app,
     ) {
         takeover::TapPlan::Toggle => {
-            let handle = app.clone();
-            tauri::async_runtime::spawn_blocking(move || {
+            let toggle = move || {
+                if let Some(app) = android_app() {
+                    note_wifi_scene_manual_override(&app);
+                }
                 if !connected {
                     ANDROID_CONNECTING.store(true, Ordering::SeqCst);
-                    publish_android(&handle);
+                    publish_android_status();
                 }
-                let result = toggle_connection(&handle);
+                let snapshot = host.change(|session| {
+                    if session.book.is_connected() != connected {
+                        return session.book.snapshot();
+                    }
+                    if connected {
+                        return android_disconnect(host, session);
+                    }
+                    let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+                    book.connect(runtime, proxy, tun, vpn)
+                });
                 ANDROID_CONNECTING.store(false, Ordering::SeqCst);
-                let snapshot = match result {
-                    Ok(snapshot) => snapshot,
-                    Err(message) => with_profile(&handle, |session| {
-                        session.book.report_failure(message)
-                    }),
-                };
-                // A failed connect leaves the tile on 未连接 and hands the
-                // reason to the notification (R41).
-                publish_android(&handle);
-                refresh_tray(&handle, &snapshot);
-                let _ = handle.emit("profile-changed", snapshot);
-            });
+                host.changed(snapshot);
+            };
+            if allow_open {
+                // A widget receiver must finish promptly even during VPN consent.
+                tauri::async_runtime::spawn_blocking(toggle);
+            } else {
+                // Keep the tile's request in flight until the toggle settles.
+                toggle();
+            }
             0
         }
         takeover::TapPlan::OpenProfiles => {
-            open_page(&app, "profiles");
+            if allow_open && let Some(app) = android_app() {
+                open_page(&app, "profiles");
+            }
             1
         }
         takeover::TapPlan::OpenForConsent => 1,
     }
+}
+
+#[cfg(target_os = "android")]
+fn android_disconnect(host: &android_tile::Runtime, session: &mut ProfileSession) -> ProfileSnapshot {
+    if let Some(app) = android_app() {
+        return disconnect_profile_session(&app, session);
+    }
+    checkpoint_store(&host.traffic, session);
+    let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+    book.disconnect(runtime, proxy, tun, vpn)
 }
 
 /// `BillowVpnBridge.tap` from the tile and the widget switch (R41).
@@ -7638,8 +7726,9 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTap(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
     in_app: i32,
+    allow_open: i32,
 ) -> i32 {
-    android_tap(in_app != 0)
+    android_tap(in_app != 0, allow_open != 0)
 }
 
 /// The system revoked our VPN permission: disconnect and keep the app, the tile,
@@ -7651,24 +7740,20 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeRevoked(
     _class: *mut std::ffi::c_void,
     request: i64,
 ) {
-    let Some(app) = android_app() else {
-        return;
-    };
+    let Some(host) = android_tile::runtime() else { return };
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
-        let snapshot = with_session_raw(&app, |session| {
+        let snapshot = host.change(|session| {
             if !takeover::android_vpn_was_closed(request) {
                 return None;
             }
             ANDROID_CONNECTING.store(false, Ordering::SeqCst);
             let text = i18n::tr(i18n::Key::AndroidVpnRevoked).to_string();
             session.book.record_failure_log(&text);
-            Some(disconnect_profile_session(&app, session))
+            Some(android_disconnect(host, session))
         });
         if let Some(snapshot) = snapshot {
-            publish_android(&app);
-            refresh_tray(&app, &snapshot);
-            let _ = app.emit("profile-changed", snapshot);
+            host.changed(snapshot);
         }
     });
 }
@@ -7692,12 +7777,19 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeSetMode(
     } else {
         env.get_string(&mode).ok().map(Into::into).unwrap_or_default()
     };
-    let Some(app) = android_app() else { return 2 };
+    let Some(host) = android_tile::runtime() else { return 2 };
     if android_mode_ready(&mode, ANDROID_LINK_CONNECTED.load(Ordering::SeqCst)) != 0 {
         return 2;
     }
     tauri::async_runtime::spawn_blocking(move || {
-        android_set_mode(&app, &mode);
+        if let Some(app) = android_app() {
+            android_set_mode(&app, &mode);
+        } else if let Some(snapshot) = host.change(|session| {
+            (session.book.is_connected() && session.runtime.running())
+                .then(|| session.book.set_outbound_mode(&mode, &mut session.runtime))
+        }) {
+            host.changed(snapshot);
+        }
     });
     0
 }
@@ -7710,12 +7802,10 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeServiceDestr
     _class: *mut std::ffi::c_void,
     request: i64,
 ) {
-    let Some(app) = android_app() else {
-        return;
-    };
+    let Some(host) = android_tile::runtime() else { return };
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
-        let snapshot = with_session_raw(&app, |session| {
+        let snapshot = host.change(|session| {
             let ProfileSession { book, runtime, proxy, tun, vpn } = session;
             if !book.is_connected() || !takeover::android_vpn_was_closed(request) {
                 return None;
@@ -7729,9 +7819,7 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeServiceDestr
             }
         });
         if let Some(snapshot) = snapshot {
-            publish_android(&app);
-            refresh_tray(&app, &snapshot);
-            let _ = app.emit("profile-changed", snapshot);
+            host.changed(snapshot);
         }
     });
 }
@@ -7762,16 +7850,14 @@ fn wake_android_status() {
 /// A fresh metrics sample can resume parked network delivery even with no widget.
 #[cfg(target_os = "android")]
 fn android_traffic_available() {
-    if let Some(app) = android_app() {
-        pump_android_network(&app, android_network::Queue::rearm);
-    }
+    pump_android_network(android_network::Queue::rearm);
 }
 
 /// Serialize wake checks and handovers so a concurrent read-only probe cannot drop a roam.
 #[cfg(target_os = "android")]
-fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecovery, id: Option<u64>) -> bool {
+fn recover_android_connection(host: &android_tile::Runtime, change: diagnostics::AndroidRecovery, id: Option<u64>) -> bool {
     let _guard = ANDROID_RECOVERY.lock().unwrap_or_else(|err| err.into_inner());
-    let connection = with_profile(&app, |session| {
+    let connection = host.profile(|session| {
         session.book.is_connected().then(|| {
             let endpoint = ProfileBook::controller_of(&mut session.runtime);
             let instance = session.runtime.identity().and_then(|identity| identity.instance);
@@ -7782,7 +7868,7 @@ fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecove
     if endpoint.as_ref().is_some_and(|ep| {
         diagnostics::android_event_acknowledged(ep, change, engine == Engine::Rust, id, instance.as_deref())
     }) {
-        return with_profile(&app, |session| {
+        return host.profile(|session| {
             session.book.is_connected() && session.runtime.kernel_session() == launch
         });
     }
@@ -7797,7 +7883,7 @@ fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecove
         }
     }
 
-    let snapshot = with_session_raw(&app, |session| {
+    let snapshot = host.change(|session| {
         let ProfileSession { book, runtime, proxy, tun, vpn } = session;
         if !book.is_connected() || runtime.kernel_session() != launch || ProfileBook::controller_of(runtime) != endpoint {
             return None;
@@ -7814,9 +7900,7 @@ fn recover_android_connection(app: AppHandle, change: diagnostics::AndroidRecove
         book.restart_kernel(runtime, proxy, tun, vpn).ok()
     });
     if let Some(snapshot) = snapshot {
-        publish_android(&app);
-        refresh_tray(&app, &snapshot);
-        let _ = app.emit("profile-changed", snapshot);
+        host.changed(snapshot);
     }
     false
 }
@@ -7850,11 +7934,10 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChang
         4 => Route,
         _ => return,
     };
-    let Some(app) = android_app() else { return; };
-    if kind == 1 || kind == 3 || kind == 4 {
+    if matches!(kind, 1 | 3 | 4) && let Some(app) = android_app() {
         request_webdav_sync_check(&app);
     }
-    pump_android_network(&app, |queue, now| {
+    pump_android_network(|queue, now| {
         let id = elapsed_nanos.max(1) as u64;
         if kind == 4 {
             queue.online_baseline(id, now);
@@ -7865,9 +7948,10 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeNetworkChang
 }
 
 #[cfg(target_os = "android")]
-fn pump_android_network(app: &AppHandle, update: impl FnOnce(&mut android_network::Queue, std::time::Instant)) {
+fn pump_android_network(update: impl FnOnce(&mut android_network::Queue, std::time::Instant)) {
     use android_network::Work;
     use std::time::Instant;
+    let Some(host) = android_tile::runtime() else { return };
     let (lock, signal) = &*ANDROID_NETWORK_QUEUE;
     let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
     update(&mut queue, Instant::now());
@@ -7875,14 +7959,13 @@ fn pump_android_network(app: &AppHandle, update: impl FnOnce(&mut android_networ
     if matches!(queue.next(Instant::now()), Work::Idle) { return; }
     queue.running = true;
     drop(queue);
-    let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match queue.next(Instant::now()) {
                 Work::Send(event) => {
                     drop(queue);
-                    let ack = recover_android_connection(app.clone(), event.change, Some(event.id));
+                    let ack = recover_android_connection(host, event.change, Some(event.id));
                     queue = lock.lock().unwrap_or_else(|e| e.into_inner());
                     queue.finish(event, ack, Instant::now());
                 }
@@ -7902,12 +7985,10 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeResumeCheck(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
 ) {
-    let Some(app) = android_app() else {
-        return;
-    };
+    let Some(host) = android_tile::runtime() else { return };
     tauri::async_runtime::spawn_blocking(move || {
-        if recover_android_connection(app.clone(), diagnostics::AndroidRecovery::Check, None) {
-            pump_android_network(&app, android_network::Queue::rearm);
+        if recover_android_connection(host, diagnostics::AndroidRecovery::Check, None) {
+            pump_android_network(android_network::Queue::rearm);
         }
     });
 }
@@ -7923,8 +8004,8 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeScreenIntera
     let is_on = interactive != 0;
     if ANDROID_SCREEN_INTERACTIVE.swap(is_on, Ordering::SeqCst) != is_on {
         wake_android_status();
-        if is_on && let Some(app) = android_app() {
-            pump_android_network(&app, android_network::Queue::rearm);
+        if is_on {
+            pump_android_network(android_network::Queue::rearm);
         }
     }
 }
@@ -9457,19 +9538,19 @@ pub fn run() {
             }
             prepare_shell(app);
             prepare_kernel(app);
-            prepare_profiles(app);
-            // Populate ANDROID_APP before starting WifiSceneMonitor so its
-            // immediate initial SSID/permission JNI callback is never dropped.
             #[cfg(target_os = "android")]
-            if let Ok(mut slot) = ANDROID_APP.lock() {
-                *slot = Some(app.handle().clone());
-            }
+            android_tile::attach(app)?;
+            #[cfg(not(target_os = "android"))]
+            prepare_profiles(app);
             prepare_wifi_scene(app);
-            prepare_sync(app);
-            prepare_traffic_history(app);
+            #[cfg(not(target_os = "android"))]
+            {
+                prepare_sync(app);
+                prepare_traffic_history(app);
+                spawn_auto_update(app.handle().clone());
+            }
             #[cfg(target_os = "windows")]
             shutdown::spawn_windows_shutdown_listener(app.handle().clone());
-            spawn_auto_update(app.handle());
             spawn_webdav_sync_worker(app.handle());
             #[cfg(desktop)]
             {
@@ -9518,14 +9599,10 @@ pub fn run() {
                     }
                 }
             }
-            spawn_kernel_guardian(app.handle());
-            spawn_traffic_recorder(app.handle());
-            // The tile and widget exist without a window, so they get their
-            // first status as soon as the runtime is up (R41).
-            #[cfg(target_os = "android")]
+            #[cfg(not(target_os = "android"))]
             {
-                publish_android(app.handle());
-                spawn_android_status(app.handle());
+                spawn_kernel_guardian(app.handle().clone());
+                spawn_traffic_recorder(app.handle().clone(), app.state::<TrafficStore>().inner().clone());
             }
             Ok(())
         })
@@ -9829,15 +9906,34 @@ mod tests {
     }
 
     #[test]
+    fn shared_profile_store_observes_failure_after_session_lock_is_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(Mutex::new(ProfileSession {
+            book: ProfileBook::open(dir.path()),
+            runtime: ProcessRuntime::new(dir.path()),
+            proxy: takeover::host_proxy(),
+            tun: takeover::host_tun(),
+            vpn: takeover::host_vpn(),
+        }));
+        let mut connecting = lock_profiles(&session);
+        let ui = ProfileStore::shared(session.clone());
+        assert!(ui.session.try_lock().is_err());
+        connecting.book.report_failure("test failed connection".to_owned());
+        drop(connecting);
+        let ui_session = lock_profiles(&ui.session);
+        assert_eq!(ui_session.book.snapshot().failure.as_deref(), Some("test failed connection"));
+    }
+
+    #[test]
     fn android_traffic_recorder_parks_and_invalidates_samples_at_vpn_transitions() {
-        use std::sync::{Arc, mpsc};
+        use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(TrafficStore::new(
+        let store = TrafficStore::new(
             traffic_history::TrafficHistory::new(directory.path().join("traffic.json")),
             TrafficConnection::Disconnected,
-        ));
+        );
         store.set_enabled(true);
         let (samples, observed) = mpsc::channel();
         let worker = {

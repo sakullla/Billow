@@ -702,11 +702,9 @@ pub struct ConnectResult {
 
 #[cfg(target_os = "android")]
 pub fn android_app_dir(field: &str) -> Option<PathBuf> {
-    let ctx = ndk_context::android_context();
-    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;
-    let activity = unsafe { jni::objects::JObject::from_raw(ctx.context().cast()) };
-    let info = env.call_method(&activity, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[]).ok()?.l().ok()?;
+    let info = env.call_method(context, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;", &[]).ok()?.l().ok()?;
     let directory = env.get_field(&info, field, "Ljava/lang/String;").ok()?.l().ok()?;
     let directory: String = env.get_string(&jni::objects::JString::from(directory)).ok()?.into();
     Some(PathBuf::from(directory))
