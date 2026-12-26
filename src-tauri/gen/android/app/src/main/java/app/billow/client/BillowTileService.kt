@@ -10,7 +10,6 @@ import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Quick Settings tile: connected, disconnected or connecting, and a tap that
@@ -59,10 +58,12 @@ class BillowTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         listening = this
+        onQsPanelListening()
         render()
     }
 
     override fun onStopListening() {
+        onQsPanelStoppedListening()
         // Stop UI polling only: an in-flight cold tap must still reach the runtime.
         stopPolling()
         if (listening === this) listening = null
@@ -78,6 +79,7 @@ class BillowTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        cancelPendingQuickSettingsReopen()
         val request = startTapRefresh()
         BillowShortcuts.tap(false, allowOpen = false) { result ->
             if (!tapLifecycle.isCurrent(request)) return@tap
@@ -145,24 +147,55 @@ class BillowTileService : TileService() {
     /**
      * SystemUI hides Quick Settings for the tile launch transition. MainActivity
      * moves its task back early so the transition is cancelled, but the panel
-     * becomes expandable only after that transition settles. Poll briefly from a
-     * worker thread (the main thread is busy starting Tauri) until the panel
-     * accepts the expand request; expanding an already open panel is a no-op.
+     * becomes expandable only after that transition settles. Try a bounded
+     * number of expand requests from a worker thread (the main thread is busy
+     * starting Tauri). The retry loop stops as soon as the panel reports it is
+     * listening again, a deterministic platform failure is seen, or the user
+     * starts another action (tap, long press, normal launch).
      */
     private fun reopenQuickSettings() {
-        if (!qsReopenInFlight.compareAndSet(false, true)) return
+        val generation: Int
+        synchronized(qsReopenLock) {
+            generation = ++qsReopenGeneration
+            qsReopenActive = true
+            qsReopenSawStop = false
+        }
         val appContext = applicationContext
         Thread {
+            var attempts = 0
             try {
                 SystemClock.sleep(QS_REOPEN_FIRST_DELAY_MS)
-                repeat(QS_REOPEN_ATTEMPTS) {
-                    QsPanel.expandQuickSettings(appContext)
+                while (attempts < QS_REOPEN_ATTEMPTS) {
+                    if (!isQuickSettingsReopenActive(generation)) return@Thread
+                    if (!QsPanel.expandQuickSettings(appContext)) {
+                        finishQuickSettingsReopen(generation)
+                        return@Thread
+                    }
+                    attempts++
                     SystemClock.sleep(QS_REOPEN_INTERVAL_MS)
                 }
             } finally {
-                qsReopenInFlight.set(false)
+                finishQuickSettingsReopen(generation)
             }
         }.start()
+    }
+
+    private fun onQsPanelListening() {
+        synchronized(qsReopenLock) {
+            if (!qsReopenActive || !qsReopenSawStop) return
+            qsReopenGeneration++
+            qsReopenActive = false
+        }
+    }
+
+    private fun onQsPanelStoppedListening() {
+        synchronized(qsReopenLock) {
+            if (!qsReopenActive) return
+            // The first stop is normally SystemUI collapsing the panel for the
+            // tile launch transition. Keep recovering until the panel reports
+            // listening again (or the bounded retry budget runs out).
+            qsReopenSawStop = true
+        }
     }
 
     private fun render(
@@ -199,10 +232,33 @@ class BillowTileService : TileService() {
         private const val BACKGROUND_TAP_REQUEST_CODE = 5
         private const val POLL_INTERVAL_MS = 200L
         private const val POLL_TIMEOUT_MS = 20_000L
-        private const val QS_REOPEN_FIRST_DELAY_MS = 250L
-        private const val QS_REOPEN_INTERVAL_MS = 100L
-        private const val QS_REOPEN_ATTEMPTS = 14
-        private val qsReopenInFlight = AtomicBoolean(false)
+        private const val QS_REOPEN_FIRST_DELAY_MS = 200L
+        private const val QS_REOPEN_INTERVAL_MS = 90L
+        private const val QS_REOPEN_ATTEMPTS = 8
+        private val qsReopenLock = Any()
+        private var qsReopenGeneration = 0
+        private var qsReopenActive = false
+        private var qsReopenSawStop = false
+
+        private fun isQuickSettingsReopenActive(generation: Int): Boolean =
+            synchronized(qsReopenLock) {
+                qsReopenActive && qsReopenGeneration == generation
+            }
+
+        private fun finishQuickSettingsReopen(generation: Int) {
+            synchronized(qsReopenLock) {
+                if (qsReopenGeneration == generation) qsReopenActive = false
+            }
+        }
+
+        /** Stops any pending Quick Settings recovery before a new user action. */
+        fun cancelPendingQuickSettingsReopen() {
+            synchronized(qsReopenLock) {
+                if (!qsReopenActive) return
+                qsReopenGeneration++
+                qsReopenActive = false
+            }
+        }
 
         /** The instance the panel is listening to, so a published change is drawn at once. */
         @Volatile
