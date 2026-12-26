@@ -216,9 +216,10 @@ class MainActivity : TauriActivity() {
     }
 
     /**
-     * A widget tap that needed the app continues here (R41). Rust keeps the tap
-     * until its runtime is up, so a cold start still reaches the same toggle,
-     * and the permission dialog appears with this activity in front.
+     * A tile or widget tap that needed the app continues here (R41). Rust keeps
+     * the tap until its runtime is up, so a cold start still reaches the same
+     * toggle; a tile tap stays hidden, and the widget gets the permission dialog
+     * with this activity in front.
      */
     private fun runPendingTap() {
         if (!pendingTap || tapping) return

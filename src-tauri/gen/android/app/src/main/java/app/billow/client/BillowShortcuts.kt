@@ -9,7 +9,8 @@ import android.os.Looper
  * The ways the tile and the widget reach the connection and the app (R41).
  *
  * Rust owns the toggle, so a tap asks it first. The tile sets [allowOpen] to
- * false so it never launches Billow; the widget lets the activity continue a
+ * false so it never opens a visible Billow window (a cold tap still starts the
+ * runtime inside a hidden MainActivity); the widget lets the activity continue a
  * tap it cannot serve (no profile, no VPN permission, or a runtime that is not
  * loaded yet).
  */
