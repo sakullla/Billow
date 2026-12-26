@@ -26,27 +26,26 @@ import android.util.Log
  */
 class BillowTileService : TileService() {
     private val main = Handler(Looper.getMainLooper())
+    private val tapLifecycle = TileTapLifecycle()
     private var renderedKey: String? = null
     private var pollStartedAt = 0L
     private var pollInitialState: String? = null
     private var pollSawChange = false
-    private var polling = false
-    private var pollToken = 0
 
     private val poll = object : Runnable {
         override fun run() {
-            if (!polling) return
+            if (!tapLifecycle.polling) return
             val status = BillowStatus.reconciled(this@BillowTileService)
             if (status.state != pollInitialState) pollSawChange = true
-            render(force = false, status)
+            val updated = render(force = false, status)
             val settled = pollSawChange &&
                 (status.state == BillowStatus.CONNECTED || status.state == BillowStatus.DISCONNECTED)
-            if (settled) {
-                polling = false
+            if (settled && updated) {
+                tapLifecycle.finishPolling()
             } else if (SystemClock.uptimeMillis() - pollStartedAt < POLL_TIMEOUT_MS) {
                 main.postDelayed(this, POLL_INTERVAL_MS)
             } else {
-                polling = false
+                tapLifecycle.finishPolling()
             }
         }
     }
@@ -58,32 +57,30 @@ class BillowTileService : TileService() {
     }
 
     override fun onStopListening() {
-        stopTapRefresh()
+        // Stop UI polling only: an in-flight cold tap must still reach the runtime.
+        stopPolling()
         if (listening === this) listening = null
         super.onStopListening()
     }
 
     override fun onDestroy() {
-        stopTapRefresh()
+        stopPolling()
+        tapLifecycle.destroy()
         if (listening === this) listening = null
         super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        val token = startTapRefresh()
+        val request = startTapRefresh()
         BillowShortcuts.tap(false, allowOpen = false) { result ->
-            if (token != pollToken) {
-                // A newer tap or onStopListening already owns the refresh cycle.
-                render()
-                return@tap
-            }
+            if (!tapLifecycle.isCurrent(request)) return@tap
             render()
             if (result == BillowShortcuts.NOT_READY) {
-                stopTapRefresh()
-                startBackgroundTap()
+                stopPolling()
+                tapLifecycle.dispatch(request, notReady = true) { startBackgroundTap() }
             } else if (result != BillowShortcuts.HANDLED) {
-                stopTapRefresh()
+                stopPolling()
             }
         }
     }
@@ -94,21 +91,19 @@ class BillowTileService : TileService() {
      * settling, poll the shared state briefly so the tile in place still turns
      * active as soon as Rust persists the new state.
      */
-    private fun startTapRefresh(): Int {
+    private fun startTapRefresh(): TileTapLifecycle.Request {
         val status = BillowStatus.reconciled(this)
         pollInitialState = status.state
         pollSawChange = false
         pollStartedAt = SystemClock.uptimeMillis()
         main.removeCallbacks(poll)
-        polling = true
-        pollToken += 1
+        val request = tapLifecycle.startTap()
         main.postDelayed(poll, POLL_INTERVAL_MS)
-        return pollToken
+        return request
     }
 
-    private fun stopTapRefresh() {
-        polling = false
-        pollToken += 1
+    private fun stopPolling() {
+        tapLifecycle.stopListening()
         main.removeCallbacks(poll)
     }
 
@@ -142,10 +137,10 @@ class BillowTileService : TileService() {
     private fun render(
         force: Boolean = true,
         status: BillowStatus.Status = BillowStatus.reconciled(this),
-    ) {
-        val tile = qsTile ?: return
+    ): Boolean {
+        val tile = qsTile ?: return false
         val key = "${status.state}|${status.language}"
-        if (!force && key == renderedKey) return
+        if (!force && key == renderedKey) return true
         val view = BillowStatus.localized(this, status)
         val state = BillowStatus.stateText(view, status.state)
         tile.label = if (Build.VERSION.SDK_INT >= 29) {
@@ -159,11 +154,13 @@ class BillowTileService : TileService() {
             tile.contentDescription = view.getString(R.string.tile_description, state)
         }
         tile.state = if (status.state == BillowStatus.CONNECTED) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        try {
+        return try {
             tile.updateTile()
             renderedKey = key
+            true
         } catch (e: RuntimeException) {
             Log.w("BillowTile", "tile update failed", e)
+            false
         }
     }
 

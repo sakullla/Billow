@@ -24,7 +24,7 @@ class MainActivity : TauriActivity() {
     @Volatile private var insetsJson = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"ime\":0}"
     private var webView: WebView? = null
     private var insetsTarget: View? = null
-    /** A widget tap that still has to reach Rust (R41). */
+    /** A tile or widget tap that still has to reach Rust (R41). */
     private var pendingTap = false
     private var backgroundTap = false
     private var movedToBack = false

@@ -15,7 +15,7 @@ import android.os.Looper
  * loaded yet).
  */
 object BillowShortcuts {
-    /** Marks an activity launch that should continue a widget tap. */
+    /** Marks an activity launch that should continue a tile or widget tap. */
     const val EXTRA_TAP = "app.billow.client.extra.TAP"
 
     /** A tile tap on a cold process: start Tauri behind the current task and connect. */
